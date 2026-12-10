@@ -16,14 +16,15 @@ Every version is pinned exactly, and a check fails on any other.
 | Node.js | `26.13.1` | [web/.node-version](web/.node-version) and `engines.node`. Build and test only: nothing runs on Node in production |
 | pnpm | `12.18.0` | `packageManager` in [web/package.json](web/package.json) |
 | `jq` | any recent | `scripts/check-workspace.sh` reads `cargo metadata` with it |
-| `shellcheck` | any recent | lints the shell scripts |
+| `shellcheck`, `actionlint` | any recent | lint the shell scripts and the GitHub Actions workflows |
+| `perl` | any recent | ships with macOS and Linux; one script test edits files with it |
 | PostgreSQL | `18` | needed from `P0.6`, when the first migrations land |
 | Git | any recent | |
 
 On macOS with Homebrew:
 
 ```sh
-brew install rustup jq shellcheck postgresql@18
+brew install rustup jq shellcheck actionlint postgresql@18
 rustup-init                       # then open a new shell
 ```
 
@@ -95,15 +96,43 @@ Rules the build and the tests enforce:
 
 SvelteKit 3 keeps its options in [web/vite.config.ts](web/vite.config.ts), not `svelte.config.js`. Components use runes.
 
-## Shell scripts
+## Scripts and CI
+
+From the repository root. Each runs offline in a few seconds.
 
 ```sh
 shellcheck scripts/*.sh
+actionlint                          # the workflows under .github/workflows/
+./scripts/check-workflows.sh        # the workflows' own rules
+./scripts/test-check-workflows.sh   # proves that check fails when it should
+./scripts/test-ci-filter.sh         # the path filter's rules
+./scripts/test-pe-machine.sh        # the reader CI checks the Windows builds with
 ```
+
+Every push to `main` runs [.github/workflows/ci.yml](.github/workflows/ci.yml). Its first job, the path filter ([scripts/ci-filter.sh](scripts/ci-filter.sh)), looks at what changed since the last run that passed and starts only the jobs those files need:
+
+- **The Rust gate** on Linux (with a PostgreSQL 18 service), Windows and macOS, and a release build of `ownrmm-agent` for x64 and ARM64 Windows.
+- **The web gate**, with the browser tests in all five projects.
+- **Scripts and workflows:** the commands above.
+
+A push that changes only prose runs the filter and nothing else. To see what a change would start, and what CI made of the last pushes:
+
+```sh
+git diff --name-only origin/main | ./scripts/ci-filter.sh
+gh run list --limit 3
+```
+
+Rules the checks enforce:
+
+- **Every action is pinned to a commit,** with its release in a comment: `uses: owner/name@<40-character commit id> # v1.2.3`.
+- **The workflow's token is read-only, and no workflow uses a secret.**
+- **A workflow names no toolchain version.** Rust is read from `rust-toolchain.toml`, Node from `web/.node-version` and pnpm from `packageManager`.
+- **Every tracked file has a rule in the path filter.** A new directory, or a new file at the repository root, needs one in `scripts/ci-filter.sh`; until then CI runs every job for it and `./scripts/test-ci-filter.sh` fails.
+- **Scripts run on macOS and Linux alike,** so they keep to what BSD and GNU tools share: no GNU-only `sed`.
 
 ## Before you commit
 
-1. Run the gate for every area you changed: the Rust block, the web block, or both ([AGENTS.md](AGENTS.md#4-git) has the full list).
+1. Run the gate for every area you changed: the Rust block, the web block, the scripts and CI block, or several ([AGENTS.md](AGENTS.md#4-git) has the full list).
 2. Run `git status` and stage explicit paths. Nothing under `artifacts/`, `target/` or `node_modules/` is committed, and no secret ever is. `.gitignore` also ignores key files (`*.pem`, `*.key` and similar), so a fixture with such a name is silently left out: check `git status --short --ignored <dir>` after adding fixtures.
 3. Write a short imperative summary line and a brief body saying what changed and why, naming the `BUILD.md` step.
 

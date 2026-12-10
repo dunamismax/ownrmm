@@ -17,8 +17,9 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 </div>
 
 > **Status: there is nothing to install yet.** This repository holds the plan and
-> the workspace skeleton: seven empty Rust crates and a placeholder console. No
-> feature works yet. Everything below describes what OwnRMM is being built to do.
+> the workspace skeleton: seven empty Rust crates and a placeholder console,
+> checked on Linux, Windows and macOS on every push. No feature works yet.
+> Everything below describes what OwnRMM is being built to do.
 > [BUILD.md](BUILD.md) records what has actually been built and what comes next.
 
 ## What OwnRMM is
@@ -176,7 +177,7 @@ settled decisions and the questions still open.
 
 | Phase | What | Status |
 | --- | --- | --- |
-| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | In progress: the workspace skeleton is in |
+| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | In progress: the workspace skeleton and CI are in |
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Not started |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
@@ -206,6 +207,7 @@ ownrmm/
 ├── deploy/                          systemd units, Caddy configuration, the Docker Compose kit
 ├── docs/                            Specs, threat model, self-hosting guide
 ├── scripts/                         Repository checks, such as the dependency walls between crates
+├── .github/                         The checks every push gets, on Linux, Windows and macOS
 └── licenses/                        Every third-party crate and package, with its license
 ```
 
