@@ -1,0 +1,134 @@
+//! Tests that start the server on real sockets and ask it as the reverse proxy would, and as nothing but the
+//! reverse proxy may.
+//!
+//! Each test starts its own server on two ports the system chose. Most need no database: their server is
+//! given a connection string that nothing answers, which is itself the case `GET /healthz` must report. The
+//! tests in `health` that need a real one get a throwaway database from `ownrmm-db`'s harness.
+
+mod baseline;
+pub(crate) mod client;
+mod health;
+mod lifecycle;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::config::{Config, Secret};
+use crate::log::{Captured, Log};
+use crate::routes::{self, Route};
+use crate::serve::{Running, start_with_routes};
+use crate::state::{Bounds, Listener};
+
+use client::{Reply, Request, request};
+
+pub(crate) const AGENT_MARK: &str = "test-agent-mark-0123456789abcdef0123456789";
+pub(crate) const OPERATOR_MARK: &str = "test-operator-mark-0123456789abcdef01234567";
+pub(crate) const ORIGIN: &str = "https://rmm.example.test";
+/// A client address from a range reserved for documentation.
+pub(crate) const CLIENT: &str = "203.0.113.7";
+/// A connection string nothing answers: port 1 on loopback refuses every connection.
+pub(crate) const NO_DATABASE: &str = "postgres://nobody:not-a-real-password@127.0.0.1:1/ownrmm";
+
+pub(crate) fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+pub(crate) fn config(database_url: &str) -> Config {
+    Config {
+        database_url: Secret::new(database_url.to_owned()),
+        pool_size: 4,
+        agent_listen: any_port(),
+        operator_listen: any_port(),
+        agent_proxy_secret: Secret::new(AGENT_MARK.to_owned()),
+        operator_proxy_secret: Secret::new(OPERATOR_MARK.to_owned()),
+        operator_origin: ORIGIN.to_owned(),
+    }
+}
+
+/// Production's bounds, with the two waits a test would otherwise sit through made short.
+pub(crate) fn quick_bounds() -> Bounds {
+    Bounds { health_timeout: Duration::from_millis(300), drain_timeout: Duration::from_secs(5), ..Bounds::default() }
+}
+
+/// A server a test started, and everything it logged.
+pub(crate) struct TestServer {
+    pub(crate) running: Running,
+    pub(crate) log: Arc<Captured>,
+}
+
+impl TestServer {
+    pub(crate) async fn start(bounds: Bounds) -> Self {
+        Self::start_with(bounds, NO_DATABASE, Vec::new()).await
+    }
+
+    /// Starts a server with the real route tables and, on the operator listener, a test's own routes besides.
+    pub(crate) async fn start_with(bounds: Bounds, database_url: &str, extra_operator_routes: Vec<Route>) -> Self {
+        let (log, captured) = Log::captured();
+        let mut operator_routes = routes::operator_routes();
+        operator_routes.extend(extra_operator_routes);
+        let running = start_with_routes(&config(database_url), bounds, log, routes::agent_routes(), operator_routes)
+            .await
+            .expect("the server starts");
+        Self { running, log: captured }
+    }
+
+    pub(crate) fn address(&self, listener: Listener) -> SocketAddr {
+        match listener {
+            Listener::Agent => self.running.agent,
+            Listener::Operator => self.running.operator,
+        }
+    }
+
+    /// Sends a request to a listener exactly as given.
+    pub(crate) async fn send(&self, listener: Listener, request: &Request) -> Reply {
+        client::send(self.address(listener), request).await
+    }
+
+    /// Sends a request to a listener as the proxy would: with that listener's mark and a client address.
+    pub(crate) async fn via_proxy(&self, listener: Listener, request: Request) -> Reply {
+        self.send(listener, &request.mark(mark_of(listener)).from(CLIENT)).await
+    }
+
+    /// The log's lines for one event.
+    pub(crate) fn logged(&self, event: &str) -> Vec<serde_json::Value> {
+        self.log
+            .lines()
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("every log line is one JSON object"))
+            .filter(|line| line["event"] == event)
+            .collect()
+    }
+
+    pub(crate) async fn stop(self) -> bool {
+        self.running.stop().await
+    }
+}
+
+pub(crate) fn mark_of(listener: Listener) -> &'static str {
+    match listener {
+        Listener::Agent => AGENT_MARK,
+        Listener::Operator => OPERATOR_MARK,
+    }
+}
+
+pub(crate) const BOTH: [Listener; 2] = [Listener::Agent, Listener::Operator];
+
+/// A `GET` as the proxy would send it.
+pub(crate) fn get(path: &str) -> Request {
+    request("GET", path)
+}
+
+/// The `error` member of a refusal's body, on either listener.
+pub(crate) fn error_code(reply: &Reply) -> String {
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).expect("a JSON body");
+    body["error"].as_str().expect("an error code").to_owned()
+}
+
+/// Every response carries the security headers, each exactly once, and is never stored.
+pub(crate) fn assert_baseline_headers(reply: &Reply) {
+    for (name, value) in crate::headers::SECURITY_HEADERS {
+        assert_eq!(reply.all(name), [value], "{name} on a {}", reply.status);
+    }
+    assert_eq!(reply.all("cache-control"), ["no-store"], "cache-control on a {}", reply.status);
+}

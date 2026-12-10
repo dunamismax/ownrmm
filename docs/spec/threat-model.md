@@ -101,8 +101,8 @@ Not modelled: an attacker with physical access to a machine and unlimited time (
 | TM-9 | The agent never listens (PR-1) | [`P1.6`] A lab test lists the agent's sockets while it runs and finds none listening |
 | TM-10 | Everything read from the network is bounded in size, depth and rate before it is parsed, and no decoder panics (PR-18, section 16) | [`P0.5`] A fuzz target on every decoder, and tests at each limit and one past it. [`P1.3`] Tests that an oversized or too-frequent frame closes that connection with its code and leaves every other connection untouched |
 | TM-11 | Before the handshake the server holds no per-device state and reads one small frame (PR-43) | [`P1.3`] A test opens many unauthenticated connections and measures the server's memory for each against the 16 KiB of the protocol's limits |
-| TM-12 | The agent endpoint serves no operator route, on its own listener (D-16) | [`P1.1`] A test asks the agent listener for every operator route and gets `404` |
-| TM-13 | Rate limits exist in the proxy and in the server, keyed by a salted hash of the client address, tighter for enrollment and for failed handshakes (PR-114, section 16) | [`P1.1`, `P1.9`] Tests for each limit in the server; `deploy/smoke.sh` shows the proxy's limit answering `429` |
+| TM-12 | The agent endpoint serves no operator route, on its own listener (D-16) | [`P1.1`, done] `tm_12_every_operator_route_is_a_404_on_the_agent_listener` asks the agent listener, on a real socket, for every route in the operator's table under every method, and `tm_12_the_two_tables_share_no_route_and_each_keeps_to_its_own_paths` holds the two tables apart |
+| TM-13 | Rate limits exist in the proxy and in the server, keyed by a salted hash of the client address, tighter for enrollment and for failed handshakes (PR-114, section 16) | [`P1.1`, done for the limiter and the operator API: the `tm_13_` tests in `ratelimit.rs` hold each address limit of section 16 at its number, and one on a real socket shows the operator API answering `429`. `P1.3` attaches the agent limits to their routes. `P1.9`] `deploy/smoke.sh` shows the proxy's limit answering `429` |
 
 ### What the server may make an agent do
 
@@ -126,7 +126,7 @@ Not modelled: an attacker with physical access to a machine and unlimited time (
 | TM-24 | The server enforces the permission table on every route; another tenant's resource is `404` (MT-64, MT-65) | [`P1.2`] The table-walking test of MT-80 |
 | TM-25 | Sign-in is rate-limited by client and by account and does not reveal whether an account exists | [`P1.2`] Tests compare responses and timing classes for a known and an unknown account |
 | TM-26 | The console runs under a strict Content-Security-Policy, loads nothing from another origin, and renders everything that came from an endpoint as text (D-8) | [`P0.1`, done] The build fails on inline script or style and on `{@html}`. [`P1.8`] Browser tests show a hostname, a software name and script output containing markup rendered as text, with no console error |
-| TM-27 | Unsafe methods are refused unless `Origin` is the operator hostname | [`P1.1`] A test sends each unsafe method with a foreign and a missing `Origin` |
+| TM-27 | Unsafe methods, and requests to upgrade the connection, are refused unless `Origin` is the operator hostname | [`P1.1`, done] `tm_27_an_unsafe_method_needs_the_operator_origin` sends each unsafe method, and a request to upgrade, with a foreign, a missing, a doubled and a nearly right `Origin` |
 | TM-28 | On the owner's instance the operator hostname answers only on the tailnet (D-16, Q-19) | [`P1.9`] `deploy/smoke.sh` requests it from an address outside the tailnet and is refused |
 
 ### Data and the record
@@ -164,7 +164,7 @@ Not modelled: an attacker with physical access to a machine and unlimited time (
 | TM-45 | `unsafe` exists only in the agent's operating-system backends; no input reaches `unwrap`, `expect` or unchecked arithmetic | [`P0.1`, done] The workspace lint tables and the wall script |
 | TM-46 | The release key signs only a binary the owner has reason to trust: `P4.5` must say how the owner knows that the file whose hash he signs was built from the source he reviewed | [`P4.5`] Written in `docs/release-signing.md`, with the check the owner runs before signing |
 | TM-47 | The server runs as its own user in a sandboxed unit with hard memory and CPU limits, on loopback, and can write only its own state (D-21, Q-15) | [`P1.9`] `systemd-analyze security` output recorded; a test in the smoke script |
-| TM-48 | Only the reverse proxy can reach the server's two listeners, and the server believes the client address only from it. On a host that other sites share, loopback alone does not say this: any local account can connect to a loopback port (PR-114) | [`P1.1`, `P1.9`] A test sends each listener a request without the proxy's mark and is refused. `deploy/smoke.sh`, run as another unprivileged user on the host, cannot use either listener, and a forged address header from outside does not reach the rate limiter |
+| TM-48 | Only the reverse proxy can reach the server's two listeners, and the server believes the client address only from it. On a host that other sites share, loopback alone does not say this: any local account can connect to a loopback port (PR-114) | [`P1.1`, done: `tm_48_a_request_without_the_proxys_mark_is_refused_on_both_listeners` and `pr_114_the_client_address_is_believed_only_from_the_proxy_and_only_when_it_is_one_address`; the mark is a secret header, one for each listener (`docs/security.md`, section 2). `P1.9`] `deploy/smoke.sh`, run as another unprivileged user on the host, cannot use either listener, and a forged address header from outside does not reach the rate limiter |
 
 ## 5. What each compromise is worth
 
@@ -209,6 +209,8 @@ These are true after every control above is built. None is hidden behind a contr
 14. **A cloned machine is a second holder of one identity.** An image taken from an enrolled machine carries its key. The server notices two live holders (TM-7) and cannot tell which is the original; the operator revokes and both enroll again. Images are made before enrollment, and the install guide says so.
 15. **Privacy.** Inventory names software, accounts and addresses, and script output can hold anything on the machine, including personal or clinical data (Q-11). Both are kept for the stated times and are visible to every operator of the tenant with a reading role. OwnRMM sends nothing to this project or to anyone else.
 
+16. **A neighbour on the host can still occupy the server's connections.** TM-48 as built is a secret mark that the proxy adds, so a local account that is not the proxy cannot get a request served. It can still open connections to a loopback port and hold each until the header timeout, up to the listener's bound, and so delay real ones. It reads and changes nothing. A Unix socket that only the proxy's account may open would close this; `P1.9` chooses between the two when it reads the host's contract (`docs/security.md`, section 10).
+
 ## 7. Assumptions
 
 The model holds only while these do. Each is the owner's or the instance administrator's to keep.
@@ -244,3 +246,12 @@ Not adopted: a control for secrets in script parameters. The audit log keeps par
 - **Secrets in script parameters (Q-29).** The second pass left this to the owner. The answer: a parameter declared secret is recorded in the audit entry by name only. A hash was considered and refused, because a hash of a short secret in a log that is kept for good can be guessed. Added TM-50, and item 7 of section 6 now states it.
 - **Step-up on library scripts (Q-26) and a second release key (Q-27).** Items 5 and 9 of section 6 now state decisions, not proposals.
 - **An auditor's session (Q-32).** The row in section 5 listed job output among what an auditor reads. An auditor does not read it (MT-88), and the row is corrected.
+
+## Built
+
+`P1.1` built TM-12, TM-27, TM-48 and the server's half of TM-13 on 2026-12-10. `docs/security.md` states each as the code enforces it. What building them settled:
+
+- **TM-48 is a mark, one for each listener.** The step's own words ask for two loopback ports, so the proxy proves itself with a secret header, not a socket's permissions. Each listener has its own secret, and the server refuses to start if they are equal: a proxy route for the agent hostname that is pointed at the operator listener by mistake is refused there. What a mark does not stop is item 16 of section 6, added with it.
+- **TM-27 also covers a request to upgrade.** A WebSocket opens with a `GET`, which a page on any site can make a browser send with the operator's cookie. The guard asks it for the operator origin as it does an unsafe method. The control's text now says so.
+- **The health route is the operator listener's alone.** Nothing under the agent origin reports the server's state or its revision, so the public hostname has exactly the three paths of PR-7.
+- **A request without the mark is counted, not logged one by one,** so that the account TM-48 is about cannot fill the log.

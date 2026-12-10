@@ -153,6 +153,20 @@ impl TestDatabase {
     /// If the variable is not set and [`REQUIRED_VARIABLE`] is; if it names a database whose name does not
     /// contain `test`; or if the database cannot be provisioned or migrated.
     pub async fn create() -> Option<Self> {
+        let database = Self::create_unmigrated().await?;
+        if let Err(error) = crate::migrate::migrate_with(database.migration_options()).await {
+            panic!("migrating a test database failed: {error}");
+        }
+        Some(database)
+    }
+
+    /// Makes a database for one test as [`TestDatabase::create`] does, provisioned and with no migration
+    /// applied: for a test of the command that applies them.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestDatabase::create`] does.
+    pub async fn create_unmigrated() -> Option<Self> {
         let Ok(url) = std::env::var(URL_VARIABLE) else {
             assert!(
                 std::env::var_os(REQUIRED_VARIABLE).is_none(),
@@ -187,10 +201,6 @@ impl TestDatabase {
         let mut connection = database.connect_as_superuser(true).await;
         execute_each(&mut connection, statements(DATABASE_SQL, &database.name, &database.password)).await;
         let _ = connection.close().await;
-
-        if let Err(error) = crate::migrate::migrate_with(database.migration_options()).await {
-            panic!("migrating a test database failed: {error}");
-        }
         Some(database)
     }
 

@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); `ownrmm-db` holds the schema and its migrations, `TenantScope`, the audit chains and the job queue, and `ownrmm-cli` has its first command, `audit verify` (`P0.6`); the other four crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); `ownrmm-db` holds the schema and its migrations, `TenantScope`, the audit chains and the job queue, and `ownrmm-cli` has its first command, `audit verify` (`P0.6`); `ownrmm-server` has its skeleton and security baseline, two listeners that share no route and one route, `GET /healthz` (`P1.1`); the policy crate and the two agent crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -127,7 +127,7 @@ At most **three** sessions work on OwnRMM at once (Q-14), in this one checkout, 
 
 OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `ownrmm-agent`, over small library crates), **PostgreSQL 18**, a static **SvelteKit 3 · Svelte 5 · strict TypeScript 6 · Tailwind CSS 4** console (`@sveltejs/adapter-static`), and **Caddy**. There is no Node process, no Redis and no message broker in production.
 
-**Every crate and `web/` exist** (`P0.1`); `ownrmm-proto` and `ownrmm-db` hold code, and the rest are skeletons. Each row names the step where its code lands.
+**Every crate and `web/` exist** (`P0.1`); `ownrmm-proto`, `ownrmm-db` and `ownrmm-server` hold code, and the rest are skeletons. Each row names the step where its code lands.
 
 | Layer | Location | Lands at |
 | --- | --- | --- |
@@ -263,12 +263,31 @@ OWNRMM_MIGRATION_DATABASE_URL=... cargo run -p ownrmm-cli --locked -- audit veri
 - `scripts/sqlx-prepare.sh` needs `psql` and sqlx-cli at the version of sqlx in `Cargo.lock`: `./scripts/ci-install-sqlx-cli.sh` installs it. With `DATABASE_URL` unset, a build reads `.sqlx/` and needs no database.
 - A test that panics leaves its database behind; the next run drops any that are more than an hour old.
 
-**Not yet applicable, and never run:** once `ownrmm-server` has code (`P1.1`):
+The server (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P1.1`). It reads every setting from its environment; [CONTRIBUTING.md](CONTRIBUTING.md#the-server) lists them and [docs/security.md](docs/security.md) says what each enforces.
 
 ```sh
-DATABASE_URL=postgres://localhost/ownrmm cargo run -p ownrmm-server --locked -- migrate
-DATABASE_URL=postgres://localhost/ownrmm cargo run -p ownrmm-server --locked -- serve --static-dir web/build
+cargo test -p ownrmm-server --locked            # 56 tests, about 7 s; 3 use OWNRMM_TEST_DATABASE_URL and print SKIPPED without it
+
+# A throwaway database, provisioned and migrated as the host's is, and the server on it.
+eval "$(./scripts/sqlx-prepare.sh --keep | head -1)"     # its output says how to drop the database
+export OWNRMM_MIGRATION_DATABASE_URL="$DATABASE_URL"
+export OWNRMM_DATABASE_URL="$(printf '%s' "$DATABASE_URL" | sed -e 's/_migration:/_web:/' -e 's/?.*//')"
+unset DATABASE_URL                                       # or the next build checks every query against that database
+export OWNRMM_AGENT_LISTEN=127.0.0.1:4431 OWNRMM_OPERATOR_LISTEN=127.0.0.1:4432
+export OWNRMM_AGENT_PROXY_SECRET="$(openssl rand -hex 24)" OWNRMM_OPERATOR_PROXY_SECRET="$(openssl rand -hex 24)"
+export OWNRMM_OPERATOR_ORIGIN=http://localhost:4197
+cargo run -p ownrmm-server --locked -- migrate
+cargo run -p ownrmm-server --locked -- serve             # stops on SIGTERM or SIGINT
+
+# Ask as the reverse proxy would. Without the two headers the answer is 403 or 400, by design.
+curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' http://127.0.0.1:4432/healthz
+
+# The commit in /healthz comes from the build's environment. Without it, `revision` is "unknown".
+OWNRMM_REVISION=$(git rev-parse HEAD) cargo build -p ownrmm-server --locked
 ```
+
+- **The server's variable is `OWNRMM_DATABASE_URL`, never `DATABASE_URL`:** sqlx's macros read `DATABASE_URL` when the workspace is compiled, and would check every query against whatever it names.
+- **The server does not serve the console's files.** Caddy does, in production ([section 10](#10-the-live-server)). How a developer's browser reaches both from one origin is `P1.8`'s to add.
 
 The agent on a developer's machine runs without privilege, against a local server, with the simulated driver, and never enforces anything on the machine you are sitting at. `P1.5` adds its command here. The agent has no plaintext mode in any build, so a local run needs a development certificate.
 
@@ -411,6 +430,21 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **Encoding checks what decoding checks.** A message is written through its type's `encode`, which refuses a value its own decoder would refuse, so nothing OwnRMM sends is rejected by a peer that follows the spec.
 - **A signature is made and checked through `ownrmm_proto::sign`,** which puts the purpose in front of the payload, verifies strictly, and refuses a key of the wrong family (PR-20 to PR-26). No other crate calls an Ed25519 library directly.
 
+### The server
+
+`docs/security.md` states every rule and number below in full, with its test.
+
+- **A route is a row in a table.** `agent_routes` and `operator_routes` in `crates/ownrmm-server/src/routes.rs` are the only places a route is added, each listener's router is built from its table alone, and the tests read the same tables. Agent paths are under `/v1/agent/`; operator paths are `/healthz` and `/api/`. No path is ever in both (D-16, TM-12).
+- **Nothing answers without the proxy's mark, and no switch turns that off** (TM-48). A test, a developer and a deploy's smoke check all send the two headers the proxy would. The client address is believed only after the mark, and is used only as a salted hash.
+- **The guard's order is fixed:** mark, client address, rate limit, `Origin`, declared size, then the router. A new check takes its place in `guard.rs` and in the table in `docs/security.md`, not in a handler.
+- **A request to upgrade on the operator API is an unsafe request.** A WebSocket opens with a `GET`, so the guard asks it for the operator origin as it does a `POST` (TM-27).
+- **A handler reads a body with `guard::read_body`** and parses it with `ownrmm-proto`. axum is built without its JSON, form and query extractors so that nothing else can.
+- **A refusal is a `Refusal`,** which writes the body in the listener's own shape. A handler never builds an error body by hand.
+- **Every number is a field of `Bounds`** (`state.rs`) and a row in `docs/security.md`, added in the same commit. Nothing but a test changes a default.
+- **A log value is never something a request sent.** It is a number, a flag, or text from a fixed set: a route's template, an error's kind, a salted hash. No path, header, body or address reaches a line, and a secret's `Debug` shows nothing.
+- **The clock and the random source are in `entropy.rs`, and nowhere else.** Everything else is passed a time or bytes, so its tests are exact. A limit's window is measured on the monotonic clock.
+- **The server starts whether or not the database is up,** and says which on `GET /healthz`. A setting that is missing or wrong stops it, naming the variable and never its value.
+
 ### Web
 
 - **Strict Content-Security-Policy: no inline script or style.** The build fails on any (`web/scripts/check-csp.js`), and on a `style:` directive or an `{@html}` tag in a component. Dynamic sizes and colours are SVG attributes or generated classes, never `style="..."`. The headers themselves are listed once, in `web/scripts/lib/security-headers.js`; the server's and Caddy's must match it.
@@ -459,6 +493,14 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **A statement cancelled from Rust is still running in PostgreSQL.** Dropping the future does not stop it, and its connection is not reusable until it ends. A test that cancels a query should cancel a short one.
 - **A crate that becomes a real dependency breaks the stand-in the workspace test made for it.** `scripts/test-check-workspace.sh` uses the real crate when the workspace already pins one of that name.
 
+- **`DATABASE_URL` in your shell changes how the workspace compiles.** sqlx's macros read it and check every query against that database. The server's own variable is `OWNRMM_DATABASE_URL`; unset `DATABASE_URL` after `scripts/sqlx-prepare.sh --keep`.
+- **Code that only a `#[cfg(unix)]` test uses is dead code on Windows,** and `-D warnings` fails CI's Windows job on it. Put the helpers and their imports in a `#[cfg(unix)]` module. Check before pushing: `rustup target add x86_64-pc-windows-msvc`, then `SQLX_OFFLINE=true cargo clippy -p <crate> --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` type-checks on a Mac with no linker.
+- **Stopping an accept loop does not stop the connections it spawned.** They are tasks of their own unless they sit in a `JoinSet` the loop owns. A test of the drain timeout found this (`P1.1`).
+- **hyper-util's `GracefulShutdown` (0.1.22) cannot watch an HTTP/1 connection that allows upgrades,** which the agent channel needs. `listener.rs` does its own; do not swap it back.
+- **hyper answers a request it cannot parse by itself,** with a bare `400` or `431`, before any middleware runs. A test of the server's own check must send a request hyper accepts: a `content-length` of `u64::MAX` is hyper's `431`, not the server's `413`.
+- **A server that answers before it has read a whole body may reset the connection, and the client can lose the answer.** A test of "too large" declares the size without sending it, or sends only a little more than the limit.
+- **A crate that the ledger lists under tests can start to ship.** Comparing a new tree with "what is already in `licenses/rust-crates.md`" hides it. Compare each binary's `cargo tree -e no-dev --target all` with the sections that say what ships (`P1.1` found thirteen such rows).
+
 Add a pitfall here when one costs you time; put a temporary workaround in `BUILD.md` instead.
 
 ## 10. The live server
@@ -468,7 +510,8 @@ Add a pitfall here when one costs you time; put a temporary workaround in `BUILD
 The owner's instance will run on `ubuntu-vm` under that host's web platform contract, `docs/web-platform.md` in the owner's `ubuntu-vm-backup` repository on the host, **which wins over this file where they differ**. Read it before any host work. What follows comes from the owner's plan and from what the owner's other repositories record about the host. **None of it has been checked for OwnRMM;** `P1.9` checks it and corrects this section.
 
 - **The host is shared.** It serves a dozen public sites. Touch only OwnRMM's own release tree, unit, Caddy fragment, database and configuration directory. Never restart Caddy, PostgreSQL or another site's unit. Take the host's deploy lock around the whole of any operation that changes shared state.
-- **Services.** `ownrmm-server` is one Rust binary under its own sandboxed systemd unit with hard memory and CPU limits (Q-15), listening on loopback only, on two ports: one for the agent API and one for the operator API (`P1.1`). The console's static files are served directly by Caddy.
+- **Services.** `ownrmm-server` is one Rust binary under its own sandboxed systemd unit with hard memory and CPU limits (Q-15), listening on loopback only, on two ports: one for the agent API and one for the operator API. The console's static files are served directly by Caddy.
+- **What the server asks of the host** (built and tested, `P1.1`; `docs/security.md`, section 9). Its unit's root-only environment file holds `OWNRMM_DATABASE_URL`, the two listen addresses, the operator origin, and two proxy secrets. Caddy must add `x-ownrmm-proxy` (that listener's secret) and `x-ownrmm-client-address` (the peer's address) to every request it forwards, replacing anything a client sent, and must keep its idle connections to the server under 60 seconds. The server refuses a request without the mark, so a smoke check that goes around Caddy sends the headers itself. Migrations run with `ownrmm-server migrate` and `OWNRMM_MIGRATION_DATABASE_URL`. The build is given the commit in `OWNRMM_REVISION`, which `/healthz` reports.
 - **Ports are not assigned.** The plan guessed `4330` and `4331`, and `4330` was already in use on 2026-12-09. Choose from what `ss -ltn` and `/etc/caddy/sites` show free, and record the choice in `BUILD.md`.
 - **The hostnames are `rmm-agent.<business domain>` for agents and `rmm.<business domain>` for operators** (Q-2, Q-19, Q-34). The business domain itself is not named yet and is never written in this repository; its DNS is on Cloudflare, and the operator hostname gets its certificate by ACME DNS-01. The agent hostname is public and forwards `/v1/agent/*` and nothing else. The operator hostname answers only on the tailnet (`100.64.0.0/10` and the tailnet's IPv6 range). The agent hostname is written into every installed agent and passkeys are bound to the operator hostname, so each is chosen once.
 - **Releases are immutable and fix-forward; there is no rollback.** A release is built from `git archive` of `origin/main` outside the deploy lock, staged in its own directory named for the commit, run as a candidate, and switched in by a `current` symlink. A release that misbehaves is fixed in a new commit. Migrations are additive so the release still serving keeps working.
@@ -508,7 +551,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/schema.md](docs/schema.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
@@ -525,7 +568,8 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | `docs/spec/patching.md` | Rings, windows and reboots (`P3.2`) |
 | [docs/schema.md](docs/schema.md) | Every table, index and function, the roles and what each may do, the audit chains, the job queue, measured sizes for metrics and measured query plans. A step that adds a table or a function adds it here |
 | `docs/design.md` | The console's visual identity and tokens (`P1.8`) |
-| `docs/security.md`, `docs/security-review.md` | Security parameters and decisions; the audit (`P1.2`, `P6.2`) |
+| [docs/security.md](docs/security.md) | Every rule and number the server enforces, with the place that enforces it and the test that proves it: the two listeners, the proxy's mark, `Origin`, rate limits, bounds, response headers, logs, and what the reverse proxy must do. A step that adds a security parameter adds it here; `P1.2` adds sign-in, sessions and how to report a vulnerability |
+| `docs/security-review.md` | The audit (`P6.2`) |
 | `docs/release-signing.md` | How the owner creates, keeps and uses the release key (`P4.5`) |
 | `docs/self-hosting.md` | Docker and bare-metal installation, upgrades, backups and restores (`P5.3`) |
 | `docs/load-test.md`, `docs/shadow-run.md` | Load-test commands, conditions and results; the weekly comparison with the old tools (`P6.1`, `P6.4`) |
@@ -542,7 +586,7 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | Tool | Version | Where pinned |
 | --- | --- | --- |
 | Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024, resolver 3 | `rust-toolchain.toml`; `rust-version` in the root `Cargo.toml` |
-| Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1`. From `P0.6`, in `ownrmm-db` alone: `sqlx` `0.9.1` (PostgreSQL, the macros and the migrator; no TLS backend) and `tokio` `1.54.1` | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
+| Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1`. From `P0.6`, in `ownrmm-db` alone: `sqlx` `0.9.1` (PostgreSQL, the macros and the migrator; no TLS backend) and `tokio` `1.54.1`. From `P1.1`, in `ownrmm-server` alone: `axum` `0.8.9` (its router and middleware; no JSON, form or query extractor), `hyper` `1.13.1` (HTTP/1.1 server only), `hyper-util` `0.1.22` and `getrandom` `0.4.4` | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
 | sqlx-cli | The version of `sqlx` in `Cargo.lock` (`0.9.1`), built with the PostgreSQL driver alone. A developer's and CI's tool for `scripts/sqlx-prepare.sh`; nothing ships with it | `scripts/ci-install-sqlx-cli.sh` reads the version from `Cargo.lock` |
 | cargo-fuzz | `0.13.2` with a nightly toolchain (`nightly-2026-12-06` on the owner's Mac) and `libfuzzer-sys` `0.4.13`. A developer's tool: CI does not run it | `crates/ownrmm-proto/fuzz/Cargo.toml` and its own `Cargo.lock` |
 | Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version` and `site/.node-version`, and `engines.node` in each `package.json` |

@@ -12,6 +12,16 @@ publish.workspace = true
 ownrmm-proto.workspace = true
 ownrmm-policy.workspace = true
 ownrmm-db.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "signal"] }
+
+[dev-dependencies]
+ownrmm-db = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

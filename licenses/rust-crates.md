@@ -6,7 +6,7 @@ A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in t
 
 ## Built with
 
-Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, and `P0.6` for the database layer). axum, rustls and the Argon2 and WebAuthn crates are chosen and pinned at first use.
+Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, and `P1.1` for the server). rustls and the Argon2 and WebAuthn crates are chosen and pinned at first use.
 
 Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice, except where a section names another permissive license; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
 
@@ -59,13 +59,18 @@ The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or
 
 `Cargo.lock` also names crates that no OwnRMM build compiles, because Cargo resolves every optional dependency of every crate: sqlx's MySQL and SQLite drivers and what only they need. They have no row here. `cargo tree` is what says a crate is built.
 
+`sqlx-postgres` signs in with SCRAM, which needs random bytes, so `rand`, `getrandom` and what they bring are linked into the server and the operator tool. They entered this ledger with `proptest` (`P0.5`) and were listed under tests only until `P1.1` corrected it; their versions and licenses were right throughout. The same goes for `thiserror`, `bitflags`, `num-traits`, `once_cell` and the two `windows` crates.
+
 | Crate | Version | License | Purpose |
 | --- | --- | --- | --- |
 | `allocator-api2` | `0.2.22` | MIT OR Apache-2.0 | Brought in by `hashbrown` |
 | `atoi` | `2.0.0` | MIT | Brought in by `sqlx-postgres` |
+| `autocfg` | `1.5.1` | Apache-2.0 OR MIT | Brought in by `num-traits` |
 | `base64` | `0.22.1` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres` |
+| `bitflags` | `2.13.2` | MIT OR Apache-2.0 | Brought in by `objc2-core-foundation`, `redox_syscall`, `sqlx-postgres` |
 | `byteorder` | `1.5.1` | Unlicense OR MIT | Brought in by `sqlx-postgres` |
 | `bytes` | `1.12.2` | MIT | Brought in by `sqlx-core`, `tokio` |
+| `chacha20` | `0.10.2` | MIT OR Apache-2.0 | Brought in by `rand` |
 | `cmov` | `0.5.4` | Apache-2.0 OR MIT | Brought in by `ctutils` |
 | `crc` | `3.4.0` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres` |
 | `crc-catalog` | `2.5.0` | MIT OR Apache-2.0 | Brought in by `crc` |
@@ -87,6 +92,7 @@ The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or
 | `futures-sink` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `futures-channel`, `futures-util` |
 | `futures-task` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `futures-util` |
 | `futures-util` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres` |
+| `getrandom` | `0.4.4` | MIT OR Apache-2.0 | The server's random source, as a direct dependency of `ownrmm-server` (`P1.1`); also brought in by `rand` |
 | `hashbrown` | `0.16.1` | MIT OR Apache-2.0 | Brought in by `hashlink`, `sqlx-core` |
 | `hashbrown` | `0.17.2` | MIT OR Apache-2.0 | Brought in by `indexmap` |
 | `hashlink` | `0.11.1` | MIT OR Apache-2.0 | Brought in by `sqlx-core` |
@@ -110,14 +116,19 @@ The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or
 | `log` | `0.4.35` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres`, `tracing` |
 | `md-5` | `0.11.0` | MIT OR Apache-2.0 | Brought in by `sqlx-postgres` |
 | `mio` | `1.2.5` | MIT | Brought in by `tokio` |
+| `num-traits` | `0.2.19` | MIT OR Apache-2.0 | Brought in by `atoi` |
 | `objc2-core-foundation` | `0.3.2` | Zlib OR Apache-2.0 OR MIT | Brought in by `objc2-system-configuration` |
 | `objc2-system-configuration` | `0.3.2` | Zlib OR Apache-2.0 OR MIT | Brought in by `whoami` |
+| `once_cell` | `1.21.4` | MIT OR Apache-2.0 | Brought in by `tracing-core` |
 | `parking` | `2.2.1` | Apache-2.0 OR MIT | Brought in by `event-listener` |
 | `parking_lot` | `0.12.5` | MIT OR Apache-2.0 | Brought in by `futures-intrusive` |
 | `parking_lot_core` | `0.9.12` | MIT OR Apache-2.0 | Brought in by `parking_lot` |
 | `percent-encoding` | `2.3.2` | MIT OR Apache-2.0 | Brought in by `form_urlencoded`, `sqlx-core`, `url` |
 | `pin-project-lite` | `0.2.19` | Apache-2.0 OR MIT | Brought in by `event-listener`, `futures-util`, `tokio`, `tokio-stream`, `tracing` |
 | `potential_utf` | `0.1.6` | Unicode-3.0 | Brought in by `icu_collections` |
+| `r-efi` | `7.2.0` | MIT OR Apache-2.0 OR LGPL-2.1-or-later | Brought in by `getrandom` |
+| `rand` | `0.10.5` | MIT OR Apache-2.0 | Brought in by `sqlx-postgres` |
+| `rand_core` | `0.10.1` | MIT OR Apache-2.0 | Brought in by `chacha20`, `getrandom`, `rand` |
 | `redox_syscall` | `0.5.18` | MIT | Brought in by `parking_lot_core` |
 | `scopeguard` | `1.2.0` | MIT OR Apache-2.0 | Brought in by `lock_api` |
 | `slab` | `0.4.12` | MIT | Brought in by `futures-util` |
@@ -131,6 +142,8 @@ The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or
 | `stable_deref_trait` | `1.2.1` | MIT OR Apache-2.0 | Brought in by `yoke` |
 | `stringprep` | `0.1.5` | MIT/Apache-2.0 | Brought in by `sqlx-postgres` |
 | `synstructure` | `0.14.0` | MIT | Brought in by `yoke-derive`, `zerofrom-derive` |
+| `thiserror` | `2.0.21` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-macros-core`, `sqlx-postgres` |
+| `thiserror-impl` | `2.0.21` | MIT OR Apache-2.0 | Brought in by `thiserror` |
 | `tinystr` | `0.8.5` | Unicode-3.0 | Brought in by `icu_locale_core` |
 | `tinyvec` | `1.13.3` | Zlib OR Apache-2.0 OR MIT | Brought in by `unicode-normalization` |
 | `tokio` | `1.54.1` | MIT | The async runtime that sqlx runs on, and the one the server will use (D-3) |
@@ -147,6 +160,8 @@ The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or
 | `uuid` | `1.29.3` | Apache-2.0 OR MIT | Brought in by `sqlx-core`, `sqlx-postgres` |
 | `wasi` | `0.11.1+wasi-snapshot-preview1` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Brought in by `mio` |
 | `whoami` | `2.1.3` | Apache-2.0 OR BSL-1.0 OR MIT | Brought in by `sqlx-postgres` |
+| `windows-link` | `0.2.1` | MIT OR Apache-2.0 | Brought in by `parking_lot_core`, `windows-sys` |
+| `windows-sys` | `0.61.2` | MIT OR Apache-2.0 | Brought in by `etcetera`, `mio`, `socket2`, `tokio` |
 | `writeable` | `0.6.4` | Unicode-3.0 | Brought in by `icu_locale_core`, `icu_provider` |
 | `yoke` | `0.8.4` | Unicode-3.0 | Brought in by `icu_collections`, `icu_provider`, `zerotrie`, `zerovec` |
 | `yoke-derive` | `0.8.4` | Unicode-3.0 | Brought in by `yoke` |
@@ -156,45 +171,63 @@ The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or
 | `zerovec` | `0.11.9` | Unicode-3.0 | Brought in by `icu_collections`, `icu_locale_core`, `icu_normalizer`, `icu_properties`, `icu_provider`, `potential_utf`, `tinystr` |
 | `zerovec-derive` | `0.11.7` | Unicode-3.0 | Brought in by `zerovec` |
 
+### The server
+
+Added on 2026-12-10 (`P1.1`), read from `cargo metadata --locked` and `cargo tree -p ownrmm-server -e no-dev --target all`. `axum`, `hyper` and `hyper-util` are direct dependencies of `ownrmm-server` alone, so these are in the server and in nothing else: not the operator tool, and never the agent. `axum` is taken with one feature, `matched-path`, and `hyper` with `http1` and `server`: no HTTP/2, no client, no TLS (the reverse proxy ends TLS, D-21), no JSON, form or query extractor, and no `tracing`. The server also turns on four more features of `tokio`: `net`, `signal`, `io-util` and `macros`, which is where `tokio-macros` and, on Unix, `signal-hook-registry` and `errno` come from.
+
+`getrandom` (in the table above) is the server's random source, and `P1.1` made it a direct dependency of `ownrmm-server`; `rand` had already linked it in.
+
+Every license here is MIT or Apache-2.0, or offers one of them. `matchit` is MIT and carries a BSD-3-Clause notice for code it took from another router; both are permissive.
+
+| Crate | Version | License | Purpose |
+| --- | --- | --- | --- |
+| `atomic-waker` | `1.1.2` | Apache-2.0 OR MIT | Brought in by `hyper` |
+| `axum` | `0.8.9` | MIT | The router, extractors and middleware of both APIs (D-3). No JSON extractor: every body goes through `ownrmm-proto` |
+| `axum-core` | `0.5.6` | MIT | Brought in by `axum` |
+| `errno` | `0.3.15` | MIT OR Apache-2.0 | Brought in by `signal-hook-registry` |
+| `http` | `1.6.0` | MIT OR Apache-2.0 | Brought in by `axum`, `axum-core`, `http-body`, `http-body-util`, `hyper`, `hyper-util` |
+| `http-body` | `1.1.0` | MIT | Brought in by `axum`, `axum-core`, `http-body-util`, `hyper`, `hyper-util` |
+| `http-body-util` | `0.1.5` | MIT | Brought in by `axum`, `axum-core` |
+| `httparse` | `1.10.1` | MIT OR Apache-2.0 | Brought in by `hyper` |
+| `httpdate` | `1.0.3` | MIT OR Apache-2.0 | Brought in by `hyper` |
+| `hyper` | `1.13.1` | MIT | HTTP/1.1 on each connection, driven by the server itself so that it can bound headers and connections |
+| `hyper-util` | `0.1.22` | MIT | The glue between hyper, tokio and axum's router |
+| `matchit` | `0.8.4` | MIT AND BSD-3-Clause | Brought in by `axum` |
+| `mime` | `0.3.18` | MIT OR Apache-2.0 | Brought in by `axum`, `axum-core` |
+| `signal-hook-registry` | `1.4.9` | MIT OR Apache-2.0 | Brought in by `tokio` |
+| `sync_wrapper` | `1.0.3` | Apache-2.0 | Brought in by `axum`, `axum-core`, `tower` |
+| `tokio-macros` | `2.7.2` | MIT | Brought in by `tokio` |
+| `tower` | `0.5.3` | MIT | Brought in by `axum` |
+| `tower-layer` | `0.3.3` | MIT | Brought in by `axum`, `axum-core`, `tower` |
+| `tower-service` | `0.3.3` | MIT | Brought in by `axum`, `axum-core`, `hyper-util`, `tower` |
+
+`tokio-macros` runs only while the workspace is compiled.
+
 ### Tests and code generation only
 
 Never in a release build of any binary: `proptest` is a dev-dependency, and `ts-rs` is a dev-dependency and an optional dependency behind the `typescript` feature, which only the TypeScript generator enables.
 
 | Crate | Version | License | Used by | Purpose |
 | --- | --- | --- | --- | --- |
-| `autocfg` | `1.5.1` | Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `num-traits` |
 | `bit-set` | `0.11.1` | Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `bit-vec` | `0.10.2` | Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `bit-set`, `proptest` |
-| `bitflags` | `2.13.2` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest`, `rustix` |
-| `chacha20` | `0.10.2` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `core_detect` | `1.0.0` | MIT/Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
-| `errno` | `0.3.15` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `rustix` |
 | `fastrand` | `2.5.0` | Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `tempfile` |
 | `fnv` | `1.0.7` | Apache-2.0 / MIT | `ownrmm-proto` (tests and the generator) | Brought in by `rusty-fork` |
-| `getrandom` | `0.4.4` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `rand`, `tempfile` |
 | `linux-raw-sys` | `0.12.1` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `rustix` |
-| `num-traits` | `0.2.19` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
-| `once_cell` | `1.21.4` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `borsh-derive`, `tempfile` |
 | `proptest` | `1.12.0` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Property tests of every message |
 | `quick-error` | `1.2.3` | MIT/Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `rusty-fork` |
-| `r-efi` | `7.2.0` | MIT OR Apache-2.0 OR LGPL-2.1-or-later | `ownrmm-proto` (tests and the generator) | Brought in by `getrandom` |
-| `rand` | `0.10.5` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
-| `rand_core` | `0.10.1` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `chacha20`, `getrandom`, `rand`, `rand_xorshift` |
 | `rand_xorshift` | `0.5.0` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `regex-syntax` | `0.8.12` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `rustix` | `1.1.6` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `tempfile` |
 | `rusty-fork` | `0.3.1` | MIT/Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `tempfile` | `3.27.0` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest`, `rusty-fork` |
 | `termcolor` | `1.4.1` | Unlicense OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `ts-rs-macros` |
-| `thiserror` | `2.0.21` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `ts-rs` |
-| `thiserror-impl` | `2.0.21` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `thiserror` |
 | `ts-rs` | `12.0.1` | MIT | `ownrmm-proto` (tests and the generator) | Generates `web/src/lib/api/` from the operator API's types |
 | `ts-rs-macros` | `12.0.1` | MIT | `ownrmm-proto` (tests and the generator) | Brought in by `ts-rs` |
 | `unarray` | `0.1.4` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `wait-timeout` | `0.2.1` | MIT/Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `rusty-fork` |
 | `winapi-util` | `0.1.11` | Unlicense OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `termcolor` |
-| `windows-link` | `0.2.1` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `windows-sys` |
-| `windows-sys` | `0.61.2` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `errno`, `rustix`, `tempfile`, `winapi-util` |
 
 ### The fuzz harness
 

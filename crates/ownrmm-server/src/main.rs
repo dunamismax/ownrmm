@@ -1,3 +1,8 @@
-//! The OwnRMM server: the operator API, the agent channel, sign-in, the scheduler and alert dispatch.
+//! `ownrmm-server`: the OwnRMM server. See `ownrmm_server::cli` for its commands.
 
-fn main() {}
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    ownrmm_server::cli::main(&arguments, |name| std::env::var(name).ok())
+}

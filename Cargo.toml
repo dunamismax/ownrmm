@@ -51,6 +51,17 @@ sha2 = "=0.11.3"
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync"] }
 
+# ownrmm-server (P1.1). Server side only, as above. axum is taken for its router,
+# extractors and middleware alone: the server drives hyper's HTTP/1.1 connection
+# itself, so that each connection has a header timeout and each listener a
+# connection cap, and takes no JSON extractor, because every body goes through
+# ownrmm-proto's one parser (AGENTS.md section 8). getrandom is the server's
+# random source: the operating system's, and nothing seeded from it.
+axum = { version = "=0.8.9", default-features = false, features = ["matched-path"] }
+getrandom = "=0.4.4"
+hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["service", "tokio"] }
+
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"
 ts-rs = "=12.0.1"

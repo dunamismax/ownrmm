@@ -20,9 +20,10 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 > the specs, and the first real code: the wire types, signatures and release
 > manifest checks that the server and the agent will share, and the database
 > layer, with tenant isolation enforced by PostgreSQL itself and a hash-chained
-> audit log. The server and the agent are not written yet and the console is a
-> placeholder, all checked on Linux, Windows and macOS on every push. No feature
-> works yet.
+> audit log. The server has its skeleton and its security baseline: two
+> listeners that share no route, and one route, a health check. The agent is not
+> written yet and the console is a placeholder, all checked on Linux, Windows
+> and macOS on every push. No feature works yet.
 > Everything below describes what OwnRMM is being built to do.
 > [BUILD.md](BUILD.md) records what has actually been built and what comes next.
 
@@ -183,7 +184,7 @@ settled decisions and the questions still open.
 | Phase | What | Status |
 | --- | --- | --- |
 | 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | In progress: the workspace skeleton, CI, the four specs, the wire types and the tenant schema are in; the project site is built and not yet deployed |
-| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Not started |
+| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | In progress: the server's skeleton and security baseline are in |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |

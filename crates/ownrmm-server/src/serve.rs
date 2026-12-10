@@ -1,0 +1,202 @@
+//! Starting the server, and stopping it.
+//!
+//! [`start`] brings up both listeners and returns at once with where they are; [`Running::stop`] ends them
+//! and waits for requests in flight. [`run`] is what `ownrmm-server serve` does: start, wait for `SIGTERM`
+//! or `SIGINT`, stop.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use ownrmm_db::Db;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::client::Salt;
+use crate::config::Config;
+use crate::entropy::{EntropyError, random_bytes};
+use crate::guard;
+use crate::listener::{self, Serving};
+use crate::log::{Log, Value};
+use crate::routes;
+use crate::state::{AppState, Bounds, Listener, build_revision};
+
+/// Why the server did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// The operating system gave no random bytes.
+    Entropy(EntropyError),
+    /// The database's settings are not usable. Its text never holds the connection string.
+    Database(ownrmm_db::Error),
+    /// A listener's address could not be bound.
+    Bind {
+        /// Which listener.
+        listener: Listener,
+        /// What the operating system said.
+        kind: std::io::ErrorKind,
+    },
+    /// The signal handlers could not be installed.
+    Signals,
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Entropy(error) => write!(f, "{error}"),
+            Self::Database(error) => write!(f, "{error}"),
+            Self::Bind { listener, kind } => {
+                write!(f, "the {} listener's address could not be bound: {kind}", listener.name())
+            }
+            Self::Signals => f.write_str("the signal handlers could not be installed"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// A server that is listening.
+pub struct Running {
+    /// Where the agent API is listening.
+    pub agent: SocketAddr,
+    /// Where the operator API is listening.
+    pub operator: SocketAddr,
+    closing: watch::Sender<bool>,
+    listeners: Vec<JoinHandle<()>>,
+    db: Db,
+    log: Log,
+    drain_timeout: Duration,
+}
+
+impl fmt::Debug for Running {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Running").field("agent", &self.agent).field("operator", &self.operator).finish_non_exhaustive()
+    }
+}
+
+async fn bound(listener: Listener, address: SocketAddr) -> Result<(tokio::net::TcpListener, SocketAddr), StartError> {
+    let failed = |error: std::io::Error| StartError::Bind { listener, kind: error.kind() };
+    let socket = listener::bind(address).await.map_err(failed)?;
+    let local = socket.local_addr().map_err(failed)?;
+    Ok((socket, local))
+}
+
+/// Brings the server up: the pool, then both listeners.
+///
+/// The pool opens no connection here. A database that is down does not stop the server from starting: it
+/// starts, says so in the log, and answers `503` on `GET /healthz` until the database answers.
+///
+/// # Errors
+///
+/// A [`StartError`] when the server cannot listen.
+pub async fn start(config: &Config, bounds: Bounds, log: Log) -> Result<Running, StartError> {
+    start_with_routes(config, bounds, log, routes::agent_routes(), routes::operator_routes()).await
+}
+
+/// [`start`], with each listener's routes given: the two tables in production, and a test's own besides.
+pub(crate) async fn start_with_routes(
+    config: &Config,
+    bounds: Bounds,
+    log: Log,
+    agent_routes: Vec<routes::Route>,
+    operator_routes: Vec<routes::Route>,
+) -> Result<Running, StartError> {
+    let salt = Salt::new(random_bytes().map_err(StartError::Entropy)?);
+    let db = Db::connect_lazy(config.database_url.expose(), config.pool_size).map_err(StartError::Database)?;
+    let state = AppState::new(config, bounds, db.clone(), log.clone(), salt);
+
+    // Both addresses are bound before either is served, so a port that is taken stops the start whole.
+    let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
+    let (operator_socket, operator) = bound(Listener::Operator, config.operator_listen).await?;
+
+    let (closing, closing_seen) = watch::channel(false);
+    let mut listeners = Vec::with_capacity(2);
+    for (listener, socket, local, routes, max_connections) in [
+        (Listener::Agent, agent_socket, agent, agent_routes, bounds.agent_connections),
+        (Listener::Operator, operator_socket, operator, operator_routes, bounds.operator_connections),
+    ] {
+        let app = guard::app(routes, listener, state.clone());
+        let serving = Serving {
+            listener,
+            max_connections,
+            header_timeout: bounds.header_timeout,
+            closing: closing_seen.clone(),
+            log: log.clone(),
+        };
+        listeners.push(tokio::spawn(listener::serve(socket, app, serving)));
+        log.info(
+            "listening",
+            &[
+                ("listener", Value::Text(listener.name())),
+                ("address", Value::Text(&local.to_string())),
+                ("max_connections", Value::Number(u64::try_from(max_connections).unwrap_or(u64::MAX))),
+            ],
+        );
+    }
+
+    match tokio::time::timeout(bounds.health_timeout, db.ping()).await {
+        Ok(Ok(())) => log.info("database_ready", &[("pool", Value::Number(u64::from(config.pool_size)))]),
+        Ok(Err(error)) => {
+            log.error("database_unavailable_at_start", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+        }
+        Err(_) => log.error("database_unavailable_at_start", &[("kind", Value::Text("Timeout"))]),
+    }
+    log.info("started", &[("revision", Value::Text(build_revision()))]);
+
+    Ok(Running { agent, operator, closing, listeners, db, log, drain_timeout: bounds.drain_timeout })
+}
+
+impl Running {
+    /// Stops the server: no new connection is accepted, every request in flight is answered, and the pool is
+    /// closed. Returns `true` when every connection finished inside the drain timeout, and `false` when the
+    /// wait ran out and the rest were cut off.
+    pub async fn stop(self) -> bool {
+        let Self { closing, listeners, db, log, drain_timeout, .. } = self;
+        let _ = closing.send(true);
+        let aborts: Vec<_> = listeners.iter().map(JoinHandle::abort_handle).collect();
+        let all = async {
+            for listener in listeners {
+                let _ = listener.await;
+            }
+        };
+        let drained = tokio::time::timeout(drain_timeout, all).await.is_ok();
+        if !drained {
+            for abort in aborts {
+                abort.abort();
+            }
+        }
+        // Closing the pool waits for connections that are in use, so it is bounded too.
+        let _ = tokio::time::timeout(Duration::from_secs(5), db.close()).await;
+        log.info("stopped", &[("drained", Value::Flag(drained))]);
+        drained
+    }
+}
+
+#[cfg(unix)]
+async fn stop_signal() -> Result<&'static str, StartError> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).map_err(|_| StartError::Signals)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| StartError::Signals)?;
+    Ok(tokio::select! {
+        _ = terminate.recv() => "SIGTERM",
+        _ = interrupt.recv() => "SIGINT",
+    })
+}
+
+#[cfg(not(unix))]
+async fn stop_signal() -> Result<&'static str, StartError> {
+    tokio::signal::ctrl_c().await.map_err(|_| StartError::Signals)?;
+    Ok("ctrl-c")
+}
+
+/// Runs the server until it is told to stop: `SIGTERM` (what systemd sends) or `SIGINT`.
+///
+/// # Errors
+///
+/// A [`StartError`] when the server could not start.
+pub async fn run(config: &Config, bounds: Bounds, log: Log) -> Result<(), StartError> {
+    let running = start(config, bounds, log.clone()).await?;
+    let signal = stop_signal().await;
+    log.info("stopping", &[("signal", Value::Text(signal.as_ref().copied().unwrap_or("none")))]);
+    running.stop().await;
+    signal.map(|_| ())
+}

@@ -10,8 +10,9 @@ use crate::error::{Error, ErrorKind};
 
 /// A pool of connections to the database, as the web role (MT-22).
 ///
-/// It has no method that runs a statement: reading or writing goes through a [`crate::TenantScope`], a
-/// [`crate::SuperAdminView`] or a function of [`crate::cross_tenant`].
+/// It has no method that reads or writes a table: that goes through a [`crate::TenantScope`], a
+/// [`crate::SuperAdminView`] or a function of [`crate::cross_tenant`]. [`Db::ping`] asks the database for a
+/// constant and touches no table.
 #[derive(Clone)]
 pub struct Db {
     pub(crate) pool: PgPool,
@@ -39,15 +40,45 @@ impl Db {
     }
 
     pub(crate) async fn connect_with(options: PgConnectOptions, max_connections: u32) -> Result<Self, Error> {
+        let pool = Self::pool_options(max_connections)?.connect_with(options.application_name("ownrmm-server")).await?;
+        Ok(Self { pool })
+    }
+
+    /// Makes a pool as [`Db::connect`] does, without opening a connection: the first is opened when one is
+    /// first needed. The server starts this way, so that it comes up whether or not the database is up yet,
+    /// and says which through [`Db::ping`]. It must be called inside a tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when the settings are not valid, and [`ErrorKind::Invalid`] when the pool
+    /// size is out of range.
+    pub fn connect_lazy(url: &str, max_connections: u32) -> Result<Self, Error> {
+        let options = PgConnectOptions::from_str(url)
+            .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+        let pool = Self::pool_options(max_connections)?.connect_lazy_with(options.application_name("ownrmm-server"));
+        Ok(Self { pool })
+    }
+
+    fn pool_options(max_connections: u32) -> Result<PgPoolOptions, Error> {
         if !(1..=crate::MAX_POOL_CONNECTIONS).contains(&max_connections) {
             return Err(Error::new(ErrorKind::Invalid, "the pool size is out of range"));
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(Duration::from_secs(10))
-            .connect_with(options.application_name("ownrmm-server"))
-            .await?;
-        Ok(Self { pool })
+        Ok(PgPoolOptions::new().max_connections(max_connections).acquire_timeout(Duration::from_secs(10)))
+    }
+
+    /// Asks the database one real question, `SELECT 1`, on a connection from the pool: what `GET /healthz`
+    /// reports. It reads no table, so it says that the database answers the web role, not that the schema
+    /// is current.
+    ///
+    /// A pool waits up to 10 seconds for a connection, so a caller that must answer sooner bounds this with
+    /// its own timeout.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when no connection could be had, and whatever else the database reported.
+    pub async fn ping(&self) -> Result<(), Error> {
+        let one = sqlx::query_scalar!(r#"SELECT 1 AS "one!""#).fetch_one(&self.pool).await?;
+        if one == 1 { Ok(()) } else { Err(Error::new(ErrorKind::Invalid, "the database did not answer 1 to SELECT 1")) }
     }
 
     /// Closes every connection. A pool that is dropped closes them too; this waits for it.

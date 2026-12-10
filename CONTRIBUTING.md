@@ -99,6 +99,44 @@ cargo test -p ownrmm-db --locked
 - **A new table** goes in its migration, in [docs/schema.md](docs/schema.md), and in the list it belongs to in `crates/ownrmm-db/src/tests/mod.rs`. The catalog tests fail until it is in all three, and a tenant-owned table needs a row for each fixture tenant in `seed_tenant` there, so that the isolation tests have something to try.
 - **A new query** is a method on `TenantTx` that names `tenant_id` in its `WHERE` clause. Row-level security is the second barrier, not the first.
 
+### The server
+
+`ownrmm-server` has two commands, `serve` and `migrate`, and reads every setting from its environment: two of them are secrets, and a command line is readable by every local account. [docs/security.md](docs/security.md) states what it enforces and every number it holds.
+
+| Variable | What it is |
+| --- | --- |
+| `OWNRMM_DATABASE_URL` | The web role's connection string. A secret. |
+| `OWNRMM_MIGRATION_DATABASE_URL` | The migration role's connection string, for `migrate` alone. A secret. |
+| `OWNRMM_DATABASE_POOL` | Optional. The most connections the pool holds, 1 to 10. Default 10. |
+| `OWNRMM_AGENT_LISTEN`, `OWNRMM_OPERATOR_LISTEN` | Where each API listens: a loopback address and a port, such as `127.0.0.1:4431`. Anything but loopback is refused. |
+| `OWNRMM_AGENT_PROXY_SECRET`, `OWNRMM_OPERATOR_PROXY_SECRET` | The mark the reverse proxy adds to each listener's requests: 32 to 128 visible ASCII characters, and two different values. Secrets. |
+| `OWNRMM_OPERATOR_ORIGIN` | The console's origin, exactly as a browser writes it in `Origin`: `https://rmm.example.com`. `http` is accepted for `localhost` and `127.0.0.1` alone. |
+
+To run it on your own machine, against a throwaway database that is provisioned and migrated as the host's would be:
+
+```sh
+eval "$(./scripts/sqlx-prepare.sh --keep | head -1)"     # needs OWNRMM_TEST_DATABASE_URL; its output says how to drop the database
+export OWNRMM_MIGRATION_DATABASE_URL="$DATABASE_URL"
+export OWNRMM_DATABASE_URL="$(printf '%s' "$DATABASE_URL" | sed -e 's/_migration:/_web:/' -e 's/?.*//')"
+unset DATABASE_URL                                       # or the next build checks every query against that database
+export OWNRMM_AGENT_LISTEN=127.0.0.1:4431 OWNRMM_OPERATOR_LISTEN=127.0.0.1:4432
+export OWNRMM_AGENT_PROXY_SECRET="$(openssl rand -hex 24)" OWNRMM_OPERATOR_PROXY_SECRET="$(openssl rand -hex 24)"
+export OWNRMM_OPERATOR_ORIGIN=http://localhost:4197
+
+cargo run -p ownrmm-server --locked -- migrate           # applies pending migrations, as the migration role
+cargo run -p ownrmm-server --locked -- serve             # stops on Ctrl-C or SIGTERM
+
+# In another terminal with the same variables: ask as the reverse proxy would.
+curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' http://127.0.0.1:4432/healthz
+```
+
+- **Nothing answers without the proxy's mark.** A plain `curl http://127.0.0.1:4432/healthz` is a `403`, by design: on a shared host any local account can reach a loopback port ([docs/security.md](docs/security.md#2-the-proxys-mark-and-the-client-address)). There is no switch that turns the mark off.
+- **Do not name the server's database in `DATABASE_URL`.** sqlx's macros read that variable when the workspace is compiled. The server reads `OWNRMM_DATABASE_URL`.
+- **`revision` in `/healthz` is `unknown`** unless the build was given the commit: `OWNRMM_REVISION=$(git rev-parse HEAD) cargo build -p ownrmm-server --locked`. A deploy does that.
+- **The server's tests** (`cargo test -p ownrmm-server --locked`) start it on real sockets and need no database, except three that use `OWNRMM_TEST_DATABASE_URL` and print `SKIPPED` without it. `crates/ownrmm-server/tests/program.rs` runs the built program and stops it with a signal.
+- **A new route** is a row in `agent_routes` or `operator_routes` in `crates/ownrmm-server/src/routes.rs`, and nowhere else. The tests read those tables, so the route is at once among those that must be a `404` on the other listener. Its handler reads a body with `guard::read_body` and parses it with `ownrmm-proto`; its request and response types go in `crates/ownrmm-proto/src/api.rs`.
+- **A new number** (a limit, a timeout, a size) is a field of `Bounds` in `state.rs` and a row in [docs/security.md](docs/security.md), in the same commit.
+
 ## Web
 
 From `web/`.
