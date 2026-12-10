@@ -3,7 +3,7 @@
 # OwnRMM
 
 **Remote monitoring and management you host yourself: one Rust server, one small
-Rust agent and one PostgreSQL database, for Windows 7, 10 and 11 first, then
+Rust agent and one PostgreSQL database, for Windows 10 and 11 first, then
 macOS and Linux. MIT licensed, with no paid tier.**
 
 [What it is being built to do](#what-it-is-being-built-to-do) &middot;
@@ -24,7 +24,7 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 
 An RMM is the tool an IT team uses to see, patch, secure and fix every computer
 it looks after. OwnRMM is one being built in the open, for a real fleet first: a
-mix of Windows 7, Windows 10 and Windows 11 workstations that Datto RMM and
+mix of Windows 10 and Windows 11 workstations that Datto RMM and
 Kaseya manage today. Its first job is to replace them there. Its second is to
 be an RMM that anyone can run on their own server, read from end to end, and
 trust.
@@ -89,22 +89,20 @@ Every operating system runs the same agent code behind the same interfaces. A
 capability a machine does not have is reported as not applicable, never as an
 error.
 
-| | Windows 10, 11 and Server | Windows 7 SP1 | macOS | Linux |
-| --- | --- | --- | --- | --- |
-| **Runs as** | Windows service | Windows service | `launchd` daemon | `systemd` service |
-| **Connection** | TLS 1.3, outbound only | The same: TLS 1.3 from the agent's own TLS stack, whatever the OS supports | The same | The same |
-| **Endpoint security** | Microsoft Defender as policy, with drift repair | Reports the installed antivirus, firewall and UAC | FileVault, Gatekeeper, SIP, XProtect, firewall | Firewall, SSH posture, automatic updates |
-| **Updates** | Windows Update Agent, rings, windows, reboot control | Windows Update Agent | `softwareupdate`, Homebrew | `apt`, `dnf`, `pacman`, `zypper` |
-| **Scripts** | PowerShell, CMD | PowerShell 2.0 and later, CMD | `zsh`, `bash`, `osascript` | `bash`, `sh`, `python3` |
-| **Shell** | ConPTY | Piped `cmd.exe` or PowerShell | POSIX PTY | POSIX PTY |
-| **Order of work** | First | First | After Windows | After Windows |
+| | Windows 10, 11 and Server | macOS | Linux |
+| --- | --- | --- | --- |
+| **Runs as** | Windows service | `launchd` daemon | `systemd` service |
+| **Connection** | TLS 1.3 from the agent's own TLS stack, outbound only | The same | The same |
+| **Endpoint security** | Microsoft Defender as policy, with drift repair; another antivirus is reported | FileVault, Gatekeeper, SIP, XProtect, firewall | Firewall, SSH posture, automatic updates |
+| **Updates** | Windows Update Agent, rings, windows, reboot control | `softwareupdate`, Homebrew | `apt`, `dnf`, `pacman`, `zypper` |
+| **Scripts** | PowerShell, CMD | `zsh`, `bash`, `osascript` | `bash`, `sh`, `python3` |
+| **Shell** | ConPTY | POSIX PTY | POSIX PTY |
+| **Order of work** | First | After Windows | After Windows |
 
-**About Windows 7.** Plenty of clinical, industrial and small-office machines
-still run it, so OwnRMM treats it as a first-class target rather than pretending
-it is gone. That means managing it honestly: Microsoft stopped patching Windows
-7 in January 2020 and ended paid extended updates in January 2023, so OwnRMM
-shows a Windows 7 machine as end-of-life, never as fully patched. It can watch
-such a machine closely. It cannot make it safe.
+**Supported Windows.** Windows 10 version 1809 and later, Windows 11, and
+Windows Server 2019 and later, on x64. ARM64 builds are made and are
+unsupported until they have been tested on real hardware. Windows 7 and
+32-bit Windows are not supported.
 
 ## Security model
 
@@ -141,8 +139,8 @@ that proves it.
 ```text
  Managed endpoints                    Caddy: TLS, rate limits
  ─────────────────                    ───────────────────────
- Windows 10 / 11 / Server ─┐
- Windows 7 SP1            ─┤          agent.<your-domain>
+ Windows 10 / 11          ─┐
+ Windows Server           ─┤          agent.<your-domain>
  macOS                    ─┼────────▶ /v1/agent/* and nothing else ──┐
  Linux                    ─┘          public                         │
    outbound TLS 1.3 on 443                                           ├──▶ ownrmm-server ──▶ PostgreSQL 18
@@ -177,8 +175,8 @@ settled decisions and the questions still open.
 
 | Phase | What | Status |
 | --- | --- | --- |
-| 0 | Foundations: the workspace, CI, proof that the agent runs on Windows 7, the threat model and protocol specs, the wire types and the tenant schema | Not started |
-| 1 | The core slice: server, Windows agent (Windows 7 included), console, inventory, scripts with live output, audit log | Not started |
+| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Not started |
+| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Not started |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |

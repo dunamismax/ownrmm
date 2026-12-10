@@ -28,7 +28,7 @@ Contents:
 
 ## 1. What OwnRMM is
 
-A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 7, 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
+A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
 **Status: nothing is built.** The repository holds three documents. `BUILD.md`'s **Now** says what to build next.
 
@@ -41,7 +41,7 @@ These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decision
 - **Multi-tenant from the first migration** (D-5). Composite tenant-keyed foreign keys everywhere, and a `TenantScope` before any query.
 - **Policy cascades with provenance** (D-6), under **four roles** (D-7).
 - **A static console** (D-8) under a strict Content-Security-Policy, with no third-party request of any kind.
-- **One agent codebase, the operating system behind traits** (D-9). Windows 10 and 11 and Windows 7 SP1 first, macOS and Linux after. A machine reports what it can do, and what does not apply is never an error.
+- **One agent codebase, the operating system behind traits** (D-9). Windows 10, 11 and Server first, macOS and Linux after, with no Windows 7 and no 32-bit Windows (D-26). A machine reports what it can do, and what does not apply is never an error.
 - **The agent brings its own TLS** (D-10): rustls, TLS 1.3, compiled-in roots, outbound only. It never listens.
 - **Every device has its own Ed25519 identity, and agents share no secret** (D-11).
 - **Updates are signed by a key that is kept offline** (D-12). The server cannot change what the agent is.
@@ -75,7 +75,7 @@ Build on the settled decisions (`D-n`) and use the defaults in **Open questions*
 
 **Owner gates.** Get the owner's explicit approval, in the current conversation, for each separate action of:
 
-- any change on `ubuntu-vm` or any other host, any deploy, and any DNS change (until Q-7 is answered otherwise);
+- any DNS change; any change to a shared service on `ubuntu-vm` (Caddy's build or modules, PostgreSQL's configuration, the backup system) or to another site; and any change on any other host. OwnRMM's own resources on `ubuntu-vm` (its release tree, unit, Caddy fragment through the host's own tool, database, configuration directory and backup entry), deploys of OwnRMM, and reading the host have standing approval (Q-7);
 - enrolling a machine that is not a lab machine, or sending any command, policy or update to one;
 - anything that costs money or uses a real identity: a code-signing account, an Apple Developer ID, a domain, an account with any outside service;
 - tagging a release (`v1.0.0`, etc.) or publishing release notes;
@@ -94,7 +94,7 @@ Approval for one owner-gated action does not carry over to the next.
 
 - **`main` only.** Never create branches, worktrees or pull requests, and never force-push.
 - **Dual push on `origin`.** `origin` fetches from GitHub (`https://github.com/dunamismax/ownrmm.git`) and pushes to both GitHub and Codeberg (`ssh://git@codeberg.org/dunamismax/ownrmm.git`), so one `git push origin main` updates both. Never remove or change the push URLs.
-- **Commit** verified work to `main` when a step or a coherent part of one is done, or when the owner asks. Never make a separate commit just to claim a step: commit code, the `BUILD.md` record and any history move together. **Push** at the end of each session's work, once the gate passes, with `git pull --rebase origin main` and then `git push origin main`.
+- **Commit** verified work to `main` when a step or a coherent part of one is done, or when the owner asks. Never make a separate commit just to claim a step: commit code, the `BUILD.md` record and any history move together. **Push** at the end of each session's work, once the gate passes: run `git fetch origin` first; if `git merge-base --is-ancestor origin/main HEAD` succeeds (the normal single-checkout case), push directly (`git push origin main`) without rebasing. If `origin/main` has diverged, wait for a clean tracked working tree before running `git pull --rebase origin main` and then `git push origin main`. Never run `git stash` or `git pull --rebase --autostash` while another session is active.
 - **Testing in two tiers, scoped to changed areas:**
   - **While working on a step:** run only what the change touches: the affected crate's tests (`cargo test -p <crate> --locked`), `pnpm check`, the affected Vitest files, or the affected Chromium Playwright specs.
   - **Once per session, before pushing:** run the local gate for every area changed in this session:
@@ -105,7 +105,7 @@ Approval for one owner-gated action does not carry over to the next.
     - **Docs and prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/` prose, `licenses/`):** no test suite required.
 
     Fix a failure forward with a new commit before pushing.
-  - **Windows code is judged on Windows.** A Mac cannot run the Windows agent. For a change to operating-system code, the proof is CI's Windows job and, for anything CI's Windows Server image cannot show (Windows 10 and 11 behaviour, and all of Windows 7), a lab machine. Read that result before you record the step as done, and say in `Evidence:` where it ran. For everything else, nobody waits for CI after a push: the next session reads it on arrival and fixes real failures first.
+  - **Windows code is judged on Windows.** A Mac cannot run the Windows agent. For a change to operating-system code, the proof is CI's Windows job and, for anything CI's Windows Server image cannot show (Windows 10 and 11 behaviour), a lab machine. Read that result before you record the step as done, and say in `Evidence:` where it ran. For everything else, nobody waits for CI after a push: the next session reads it on arrival and fixes real failures first.
 - **Before committing:** run `git status` to confirm that no stray file, build output or secret is staged, and that nothing under `artifacts/` is. Stage explicit paths (`git commit -- <paths>`); never `git add -A` in a shared checkout. After adding fixtures, check `git status --short --ignored <dir>`: an ignore pattern can swallow a file silently.
 - **Messages:** a short imperative summary line, then a brief body saying what changed and why, naming the `BUILD.md` step (`P1.3`) where there is one.
 - **No AI attribution** (see the top of this file).
@@ -114,14 +114,14 @@ Approval for one owner-gated action does not carry over to the next.
 
 At most **three** sessions work on OwnRMM at once (Q-14), in this one checkout, and other projects build and test on the same Mac.
 
-- **Stay in your track.** [BUILD.md](BUILD.md#parallel-execution-tracks) assigns paths to tracks. While other sessions run, write only inside your track's paths, and make small edits to shared files (`BUILD.md`, this file, manifests and lockfiles) right before committing.
+- **Stay in your track.** [BUILD.md](BUILD.md#parallel-execution-tracks) assigns paths to tracks. While other sessions run, write only inside your track's paths, and make small edits to shared files (`BUILD.md`, this file, manifests and lockfiles) right before committing. When parallel tracks are active, serialize commits to shared files and pushes through one session at a time (or the coordinating session), and land any new workspace dependencies in one small pre-wave commit so parallel Rust tracks do not contend on `Cargo.toml` and `Cargo.lock`.
 - **Contracts land first.** A change to the wire types or the schema is made by Track P or Track D alone and merged before the server, agent and web work that depends on it starts. Never edit a generated file to get unblocked.
 - **Expect half-finished work.** Another session may leave uncommitted changes. If its edits break the build, verify yours in a scratch copy of `main` plus your changes, outside this repository. Never revert or stash another session's work.
 - **One heavy run at a time.** Check `pgrep -fl 'playwright|cargo|rustc'` and the load average before starting Playwright, a release build of the whole workspace, or a load test. Don't rebuild `web/build` while Playwright is running, yours or anyone else's. Unit tests in separate crates run safely beside each other.
 - **One lab machine, one session.** Say which lab machine you are using under **In progress**, and reset it to its snapshot when you finish. Never leave a lab machine enrolled against the live server with a build nobody recorded.
 - **Heavy local compute** (load tests, fuzzing) runs at `nice -n 19`. Record the load average beside any timing, and never record a measurement taken under contention as a baseline.
 - **Writing specs is always safe.** A session writing under `docs/spec/` collides with nobody (one writer per spec file), but it still counts as one of the three.
-- **One deploy at a time,** by the coordinating session, inside the host's deploy lock, and only with the owner's approval (Q-7).
+- **One deploy at a time,** by the coordinating session, inside the host's deploy lock. Deploys of OwnRMM have standing approval; DNS and shared services do not (Q-7).
 
 ## 6. Stack and layout
 
@@ -290,7 +290,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 
 ### The agent
 
-- **One codebase.** No fork for Windows 7 and no `cfg` for it: the agent finds out what the machine can do at run time and reports it (D-9).
+- **One codebase.** No fork per Windows version and no `cfg` for one: the agent finds out what the machine can do at run time and reports it (D-9).
 - **Capabilities, not errors.** A feature the machine lacks is reported as not applicable with the reason. An error means something that should have worked did not.
 - **Fail safe.** When the agent cannot reach the server, cannot verify something or does not understand a message, it keeps its last verified policy and does nothing new. It never weakens a protection because it is unsure.
 - **TLS or nothing.** The agent has no plaintext mode and no switch that skips certificate checks, in any build. Tests use a development certificate.
@@ -301,9 +301,9 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 
 ### Windows
 
-- **The C runtime is linked statically,** so the agent needs no redistributable installed, on Windows 7 least of all.
+- **The C runtime is linked statically,** so the agent needs no redistributable installed, and CI checks the import table for runtime DLLs (R-2).
 - **Prefer the operating system's own interface to starting PowerShell.** Where Windows offers COM or WMI for a task, use it: it is typed, faster, and does not depend on the PowerShell version. Starting a PowerShell process for the agent's own work is the fallback, and the spec says why.
-- **Anything the agent itself runs through PowerShell on Windows 7 must work on PowerShell 2.0.**
+- **Anything the agent itself runs through PowerShell must work on Windows PowerShell 5.1,** which every supported Windows ships with. PowerShell 7 may be absent from an endpoint.
 - **COM runs on its own thread** with an explicit apartment, timeouts and cancellation.
 - **The service's files are a security boundary.** The program, its configuration and its key are writable only by `SYSTEM` and Administrators. The service path is quoted. Nothing is loaded from a directory a standard user can write.
 - **Time is stored in UTC with the device's zone beside it.** Maintenance windows are computed in the device's local time by a pure function with the clock passed in.
@@ -311,7 +311,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 ### Database and tenancy
 
 - **Every tenant-owned table carries `tenant_id` and references its parents through `(tenant_id, id)`.** A new table that skips this is a bug, whatever it stores.
-- **A tenant-scoped query is written through a `TenantScope`.** Queries that cross tenants live in one clearly named module, are few, and are reachable only by a super-admin route.
+- **A tenant-scoped query is written through a `TenantScope`,** setting tenant context with transaction-scoped `SET LOCAL` / `set_config(..., true)` inside an explicit transaction (never session-level `SET`, which leaks across pooled `sqlx` connections). Pre-tenant lookups (sign-in, enrollment, agent handshake) and cross-tenant paths (background workers, `super_admin` views) live in one clearly named module using the mechanism specified in `docs/spec/multi-tenancy.md`, keeping direct table access as the web role strictly tenant-locked.
 - **Queries are literal SQL in `ownrmm-db`,** checked at compile time. Commit `.sqlx/` whenever a query or migration changes.
 - **Expand and contract.** Never edit an applied migration. A change the running release cannot tolerate is split across two deploys.
 - **`audit_events` only grows.** No migration, query or maintenance job updates or deletes a row in it.
@@ -338,11 +338,10 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 Specific to an RMM:
 
 - **CI's Windows runners are Windows Server, run as an administrator, and have Defender and Windows Update set up by the image.** A Defender or update test that passes there proves the code path, not the behaviour of a Windows 10 or 11 workstation. Lab machines prove that.
-- **Windows 7 never runs in CI.** A step that claims Windows 7 names the lab run that showed it.
 - **A test never changes the security posture of the machine it runs on** unless that machine is a lab machine and the test says so by an environment variable. A test that turns off real-time protection on a developer's laptop is a bug in the test.
 - **Never use the real clock** in a test of backoff, token expiry, step-up age or a maintenance window. Pass the time in.
 - **Daylight-saving changes and time zones break window arithmetic.** Test a window that spans the change in both directions.
-- **PowerShell 2.0 lacks most of what newer scripts assume.** A script that has only run on PowerShell 5.1 has not been tested for Windows 7.
+- **Windows PowerShell 5.1 is not PowerShell 7.** A script the agent runs that has only been tried under `pwsh` has not been tested.
 - **Line endings, path separators and command-line length differ on Windows.** Trim input with `trim()`, build paths with `Path::join`, and remember the 32,767-character command-line limit.
 
 Carried over from the owner's other projects, where each cost a session to learn:
@@ -363,20 +362,20 @@ Add a pitfall here when one costs you time; put a temporary workaround in `BUILD
 
 ## 10. The live server
 
-**Not deployed.** Nothing of OwnRMM runs anywhere, and `ownrmm.com` has no DNS records (2026-12-10). Every change on a host, every deploy and every DNS change is an owner gate until the owner says otherwise (Q-7).
+**Not deployed.** Nothing of OwnRMM runs anywhere, and `ownrmm.com` has no DNS records (2026-12-10). Deploys and changes to OwnRMM's own resources on `ubuntu-vm` have standing approval; DNS, shared services, other sites and other hosts are owner gates (Q-7).
 
 The owner's instance will run on `ubuntu-vm` under that host's web platform contract, `docs/web-platform.md` in the owner's `ubuntu-vm-backup` repository on the host, **which wins over this file where they differ**. Read it before any host work. What follows comes from the owner's plan and from what the owner's other repositories record about the host. **None of it has been checked for OwnRMM;** `P1.9` checks it and corrects this section.
 
 - **The host is shared.** It serves a dozen public sites. Touch only OwnRMM's own release tree, unit, Caddy fragment, database and configuration directory. Never restart Caddy, PostgreSQL or another site's unit. Take the host's deploy lock around the whole of any operation that changes shared state.
 - **Services.** `ownrmm-server` is one Rust binary under its own sandboxed systemd unit with hard memory and CPU limits (Q-15), listening on loopback only, on two ports: one for the agent API and one for the operator API (`P1.1`). The console's static files are served by Caddy, as FeltPrep's are.
 - **Ports are not assigned.** The plan guessed `4330` and `4331`, and `4330` was already in use on 2026-12-09. Choose from what `ss -ltn` and `/etc/caddy/sites` show free, and record the choice in `BUILD.md`.
-- **Hostnames are not chosen** (Q-2, Q-19). The agent hostname is public and forwards `/v1/agent/*` and nothing else. The operator hostname answers only on the tailnet (`100.64.0.0/10` and the tailnet's IPv6 range). The agent hostname is written into every installed agent and passkeys are bound to the operator hostname, so each is chosen once.
+- **Hostnames are not named yet** (Q-2, Q-19). Both are subdomains of the owner's business domain, which is never written in this repository; its DNS is on Cloudflare, and the operator hostname gets its certificate by ACME DNS-01. The agent hostname is public and forwards `/v1/agent/*` and nothing else. The operator hostname answers only on the tailnet (`100.64.0.0/10` and the tailnet's IPv6 range). The agent hostname is written into every installed agent and passkeys are bound to the operator hostname, so each is chosen once.
 - **Releases are immutable and fix-forward; there is no rollback.** A release is built from `git archive` of `origin/main` outside the deploy lock, staged in its own directory named for the commit, run as a candidate, and switched in by a `current` symlink. A release that misbehaves is fixed in a new commit. Migrations are additive so the release still serving keeps working.
 - **A restart is normal for agents.** They reconnect by themselves with jittered backoff, and a deploy must not need anything else of them.
 - **Caddy changes go through the host's own tool,** never by copying a fragment into place or reloading Caddy directly.
 - **Secrets live in root-only files on the host.** Never print an env file or a database URL, pass a secret on a command line, or copy one anywhere; refer to keys by name.
 - **Backups.** The host's daily backup dumps every database, and a new site must be entered in the backup's configuration, with its restore check passing, before the next run.
-- **Only lab machines enroll** against this instance until the owner approves otherwise, and where the control plane lives is settled before any production machine does (Q-4).
+- **Only lab machines enroll** against this instance until the owner approves the shadow run (`P6.4`). The instance stays on `ubuntu-vm` through 1.0 (Q-4), and the threat model states what sharing the host with public sites risks.
 
 ## 11. Security baseline
 
@@ -421,7 +420,6 @@ Only this file, [BUILD.md](BUILD.md) and [README.md](README.md) exist today. Eac
 | `docs/spec/multi-tenancy.md` | The tenant model, the policy cascade and the permission table (`P0.4`) |
 | `docs/spec/defender-baseline.md`, `docs/spec/patching.md` | Every managed Defender setting with its source; rings, windows and reboots (`P0.4`, `P3.2`) |
 | `docs/schema.md` | Each table and index, and the size arithmetic for metrics (`P0.6`) |
-| `docs/windows7.md` | How the Windows 7 builds are made, and every recorded run on a real machine (`P0.3`, `P1.7`) |
 | `docs/design.md` | The console's visual identity and tokens (`P1.8`) |
 | `docs/security.md`, `docs/security-review.md` | Security parameters and decisions; the audit (`P1.2`, `P6.2`) |
 | `docs/release-signing.md` | How the owner creates, keeps and uses the release key (`P4.5`) |
@@ -433,7 +431,7 @@ Write plainly, in short sentences, for a reader who has not seen the conversatio
 
 ## 14. Toolchain
 
-Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.node-version`, `packageManager`, `pnpm-lock.yaml` with `--frozen-lockfile`). **A web package in the host's baseline uses the baseline version**, whatever the registry offers: the authoritative list is `config/web-platform.json` in the owner's `ubuntu-vm-backup` repository, and a shared package is bumped for every site together, never for OwnRMM alone.
+Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.node-version`, `packageManager`, `pnpm-lock.yaml` with `--frozen-lockfile`). **A web package in the host's baseline uses the baseline version**, whatever the registry offers: the authoritative list is `config/web-platform.json` in the owner's `ubuntu-vm-backup` repository (read it on the host over SSH, Q-7), and a shared package is bumped for every site together, never for OwnRMM alone.
 
 **Nothing is pinned in this repository yet.** The first three rows were checked on the owner's Mac on 2026-12-10; `P0.1` pins everything and replaces this table with what it pinned.
 
@@ -442,10 +440,9 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024 | `rust-toolchain.toml`, `Cargo.lock` (`P0.1`) |
 | Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version`, `site/.node-version` (`P0.1`) |
 | pnpm | `12.18.0` | `packageManager` in each `package.json` (`P0.1`) |
-| Windows targets | `x86_64-pc-windows-msvc` and `i686-pc-windows-msvc` (Tier 1, Windows 10 and later), `aarch64-pc-windows-msvc` | CI (`P0.2`) |
-| Windows 7 builds | Not decided. The `*-win7-windows-msvc` targets are Tier 3 with no prebuilt standard library (rustc book, read 2026-12-10); the alternative links Windows 7 API thunks into a stable build | `P0.3` decides and records it in `docs/windows7.md` |
+| Windows targets | `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`; no 32-bit build (D-26) | CI (`P0.2`) |
 | axum, tokio, sqlx, rustls and the Ed25519, Argon2 and WebAuthn crates | Chosen and pinned from crates.io at first use | `Cargo.toml`, `Cargo.lock` |
-| TLS crypto provider | Not decided. rustls defaults to `aws-lc-rs`, which needs cmake to build; `ring` is the alternative (rustls documentation, read 2026-12-10) | `P0.3` for the agent |
+| TLS crypto provider | Not decided. rustls defaults to `aws-lc-rs`, which needs cmake to build; `ring` is the alternative (rustls documentation, read 2026-12-10) | `P1.5` for the agent |
 | SvelteKit, Svelte, TypeScript, Tailwind CSS, Vite, Vitest, Playwright, ESLint, Prettier | The host baseline, read from `config/web-platform.json` | `web/package.json`, `site/package.json` (`P0.1`) |
 | PostgreSQL | `18` | The host cluster; `postgres:18` in CI and the Docker Compose kit |
 | Caddy | The host's own build, with its rate-limiting plugin | The host; the Docker Compose kit pins its own |
