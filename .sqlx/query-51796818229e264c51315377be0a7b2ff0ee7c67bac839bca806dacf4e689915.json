@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seq, head_hash FROM app.audit_chain_heads WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "audit_chain_heads",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "head_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "audit_chain_heads",
+            "name": "head_hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "51796818229e264c51315377be0a7b2ff0ee7c67bac839bca806dacf4e689915"
+}

@@ -1,0 +1,209 @@
+# The database schema
+
+Every table, index and function in OwnRMM's PostgreSQL 18 database, and why each is there. The rules they follow are in [spec/multi-tenancy.md](spec/multi-tenancy.md) (`MT-n`); this file says what was built from them. The SQL itself is in `crates/ownrmm-db/migrations/`, and `ownrmm-db` is the only crate that holds SQL.
+
+**Status:** written 2026-12-10 for `P0.6`, with migrations 1 to 3. Nothing is deployed. A step that adds a table, an index or a function adds it here in the same commit, and to the lists in `crates/ownrmm-db/src/tests/mod.rs`, which the tests compare with the catalog.
+
+Contents: [1. Roles](#1-roles) · [2. Conventions](#2-conventions) · [3. Platform tables](#3-platform-tables) · [4. Tenant-owned tables](#4-tenant-owned-tables) · [5. Functions](#5-functions) · [6. The audit chains](#6-the-audit-chains) · [7. The job queue](#7-the-job-queue) · [8. Metrics and their size](#8-metrics-and-their-size) · [9. Query plans at 1.0's size](#9-query-plans-at-10s-size) · [10. Migrations](#10-migrations) · [11. Tests and development databases](#11-tests-and-development-databases)
+
+---
+
+## 1. Roles
+
+Three roles for a database named `<db>`, as the owner's host provisions them (its platform contract, section 7, read 2026-12-10) and as MT-18 to MT-23 require. No role name is written in a migration: each is built from `current_database()`.
+
+| Role | Logs in | What it does here |
+| --- | --- | --- |
+| `<db>_owner` | no | Owns schema `app` and everything in it. Row-level security does not bind it (MT-32) |
+| `<db>_web` | yes | The running server (`ownrmm_db::Db`). Reads and writes rows; no DDL, no `TRUNCATE`, no `BYPASSRLS`, a member of nothing |
+| `<db>_migration` | yes | `ownrmm_db::migrate` and the maintenance commands of `ownrmm-cli`. A member of the owner with `SET` and without `INHERIT`, so it does nothing until it says `SET ROLE` |
+
+The web role's rights come from the owner's default privileges: `SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table the owner creates in `app`. The migrations take back what a rule forbids:
+
+| Table | Taken from the web role | Why |
+| --- | --- | --- |
+| `_sqlx_migrations` | everything | The migration tool's own bookkeeping (MT-19) |
+| `audit_events`, `platform_audit_events` | `UPDATE`, `DELETE` | The audit log only grows (MT-20, MT-45) |
+| `tenants`, `tenant_settings`, `audit_chain_heads` | `DELETE` | A tenant is archived, never deleted through the server (MT-7) |
+| `device_keys` | `DELETE` | A key stays taken for good, revoked or not (PR-36, PR-111) |
+| `tenant_script_versions`, `global_script_versions` | `DELETE` | A version that ran must stay readable (MT-70) |
+| `job_output` | `UPDATE` | Stored output is never rewritten; retention deletes it |
+| `platform_state`, `platform_audit_chain_head` | `INSERT`, `DELETE` | A one-row table keeps its one row |
+| `sa_view_uses` | `UPDATE`, `DELETE` | A record of a cross-tenant read is not withdrawn |
+| every partition of a metric table | everything | Rows are reached only through the parent (MT-84) |
+
+The owner's default privileges on the host also withhold `EXECUTE` on functions from `PUBLIC`. The migrations grant it to the web role, function by function, and revoke it from `PUBLIC` themselves, so they do not depend on that.
+
+**What the host allows for temporary tables (MT-21):** nothing. The host revokes every privilege on the database from `PUBLIC` and grants the web role `CONNECT` alone, so it cannot create a temporary table. OwnRMM uses none; a test proves the refusal.
+
+**The server reaches PostgreSQL without TLS.** `sqlx` is built with no TLS backend: on the owner's host the cluster is on `127.0.0.1` with SCRAM authentication, and in the Docker Compose kit it is on the kit's private network. A database on another machine is not supported in 1.0 (Q-40 in `BUILD.md`, a default).
+
+## 2. Conventions
+
+- **Schema `app`.** Every object is in it, and every statement in `ownrmm-db` names it.
+- **Identifiers.** Every `id` is a UUID that the caller of `ownrmm-db` supplies (MT-12). No column has a default that generates one, so tests are deterministic. `ownrmm-db` reads no clock either: every function takes the time in milliseconds (PR-15) and stores a `timestamptz`, converting with `'epoch'::timestamptz + $n * interval '1 millisecond'`. The sweeps are the exception: they read the database's clock, because a lease is a promise between workers that share one database.
+- **Tenant-owned tables** have `tenant_id uuid NOT NULL REFERENCES app.tenants (id)`, `id` as the primary key, and `UNIQUE (tenant_id, id)`, which is what other tables' composite foreign keys point at (MT-13). Constraints are named `<table>_<what>`.
+- **No foreign key cascades or sets null** (MT-16). Every one is `NO ACTION`.
+- **Row-level security** is enabled on every tenant-owned table, not forced on the owner, with one policy named `tenant_isolation`: for the web role, for every command, `USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant())` (for `tenants`, `id`).
+- **JSON.** A document OwnRMM only stores and queries is `jsonb`. An audit entry's `detail` is `json`, which keeps the text byte for byte (section 6). JSON crosses to Rust as text and is parsed by `ownrmm_proto::json`, the one parser.
+- **Secrets.** A value that is only compared is stored as its hash, in a `bytea` column of exactly 32 bytes: `sessions.token_sha256`, `enrollment_tokens.token_sha256`. A password is an Argon2id hash in PHC form. A value that must be read back is stored *sealed*: the bytes an authenticated cipher wrote (nonce, ciphertext and tag), with the version of the key that sealed it beside it, under a key that is never in the database: `operator_totp.seed_sealed`, `jobs.secret_env_sealed`, `alert_routes.secret_sealed`. No column holds a secret in plain text. `P1.2` chooses the cipher and holds the key.
+- **Text from an endpoint** (`devices.hostname` and the rest) has a length limit and no other meaning (PR-66).
+
+## 3. Platform tables
+
+These belong to no tenant (MT-10): no `tenant_id`, no row-level security. Section 10 of the spec says who may touch them; the server enforces that, not the database.
+
+| Table | Holds | Keys and indexes |
+| --- | --- | --- |
+| `operators` | A person who signs in (MT-5): e-mail in lower case, display name, whether a `super_admin`, when disabled | `UNIQUE (email)` |
+| `operator_passkeys` | A WebAuthn credential: its id, public key, signature counter and label | `UNIQUE (credential_id)`; `operator_passkeys_operator (operator_id)` lists an operator's |
+| `operator_passwords` | An Argon2id hash, one row for an operator who has a password | primary key `operator_id` |
+| `operator_totp` | A sealed TOTP seed, when it was confirmed, and the last time step accepted (a code is used once) | primary key `operator_id` |
+| `sessions` | A session: the SHA-256 of its token, its expiry, when it last stepped up, when it was revoked | `UNIQUE (token_sha256)` finds a session; `sessions_operator (operator_id)` ends an operator's; `sessions_expiry (expires_at)` removes old ones |
+| `global_scripts`, `global_script_versions` | The global script library. A version is never changed: an edit makes a new one, which is not approved for technicians until someone approves it (MT-70) | `UNIQUE (name)`; `UNIQUE (script_id, version)` |
+| `global_policies` | The `global` level of the cascade: one document for each family (MT-50, MT-51) | `UNIQUE (family)` |
+| `server_settings` | Settings of the instance, by key | primary key `key` |
+| `platform_state` | One row: `presence_epoch` (MT-40), and the current versions of the global policy and of the built-in defaults (MT-86) | one row, by a `CHECK` |
+| `platform_audit_events` | The platform's audit chain (section 6) | `UNIQUE (seq)`, `UNIQUE (prev_hash)` |
+| `platform_audit_chain_head` | One row: the chain's length and newest hash, which a writer locks to append | one row, by a `CHECK` |
+| `sa_view_uses` | One row for each session, view and hour in which a `super_admin` read across tenants. The primary key is what makes MT-45's "once for each session, view and hour" a fact | primary key `(session_id, view, hour)` |
+| `_sqlx_migrations` | sqlx's record of applied migrations and their checksums | the web role has no access |
+
+## 4. Tenant-owned tables
+
+Each has the keys and the policy of section 2. Only what is particular to a table is listed.
+
+| Table | Holds | Keys and indexes beyond `UNIQUE (tenant_id, id)` |
+| --- | --- | --- |
+| `tenants` | A tenant: name, when created, when archived (MT-1, MT-7). Its `id` is its tenant | |
+| `tenant_settings` | One row for each tenant (`id = tenant_id`): signed-script mode (D-13), whether technicians may open a terminal (MT-68), how many days job output is kept (Q-11) | |
+| `sites` | A site of a tenant (MT-2) | `UNIQUE (tenant_id, name)`: names are unique in a tenant, and it orders the list |
+| `tags` | A label with a priority that orders it in the cascade (MT-4, MT-52) | `UNIQUE (tenant_id, name)`, `UNIQUE (tenant_id, priority)` |
+| `operator_tenant_roles` | An operator's one role in a tenant (MT-5). The operator is a platform row | `UNIQUE (tenant_id, operator_id)`; `operator_tenant_roles_operator (operator_id)` is what `x_operator_tenants` reads on every request |
+| `enrollment_tokens` | A token's hash, its site, its uses and limit, its expiry and revocation (D-11), and when a refusal was last audited (PR-125) | `UNIQUE (token_sha256)` across the whole instance (MT-17); `enrollment_tokens_tenant_site` for the site's foreign key |
+| `devices` | A device: site, ring (MT-3), the token that enrolled it (PR-35), revocation, what its agent reports about itself, its journal (PR-137), and presence (MT-40) | `devices_tenant_site` and `devices_tenant_token` for foreign keys and lists; `devices_tenant_hostname` pages the fleet table by name |
+| `device_keys` | A device's Ed25519 public key, 32 bytes | `UNIQUE (public_key)` across the whole instance: one key, one device, for good (MT-17, PR-36); `UNIQUE (tenant_id, device_id)`: one key for a device |
+| `device_tags` | Which tags a device carries | `UNIQUE (tenant_id, device_id, tag_id)`; `device_tags_tenant_tag` finds a tag's devices |
+| `tenant_scripts`, `tenant_script_versions` | A tenant's script library, shaped as the global one | `UNIQUE (tenant_id, name)`; `UNIQUE (tenant_id, script_id, version)` |
+| `jobs` | A job: one script on one device, at most once, with its own copy of the script, its state and its result (section 7) | section 7 |
+| `job_output` | A job's kept output in the pieces the agent sent (PR-86, PR-87) | `UNIQUE (tenant_id, job_id, offset_bytes)` reads it in order and refuses a piece twice |
+| `policies` | A named, versioned document for one family (MT-49) | `UNIQUE (tenant_id, family, name)`; `UNIQUE (tenant_id, id, family)` is what an assignment references, so its family is its policy's |
+| `policy_assignments` | A policy given to one target at one level (MT-50). A `CHECK` holds the target to its level | Five partial unique indexes, one for each level, make "a target has at most one assignment for each family" (MT-51) a constraint; `policy_assignments_tenant_policy` finds a policy's assignments |
+| `compiled_policies` | A device's current effective policy: the exact bytes sent and their hash, and the global and built-in versions it was compiled from (MT-60 to MT-62, MT-86) | `UNIQUE (tenant_id, device_id)` |
+| `compliance` | What a device last reported for one setting (`P2.2` to `P2.5` fill it) | `UNIQUE (tenant_id, device_id, family, setting)`; `compliance_tenant_family_state` for the matrix |
+| `patch_status` | What a device last reported for one update, and what was decided (`P3.1` to `P3.3` fill it) | `UNIQUE (tenant_id, device_id, update_id)`; `patch_status_tenant_update` and `patch_status_tenant_state` for the fleet views |
+| `metric_samples`, `metric_rollups` | Heartbeat figures and their hourly rollups, partitioned by time (section 8) | section 8 |
+| `alerts` | An alert, deduplicated by `dedup_key` (D-20) | `alerts_one_open_per_key`, unique among alerts that are not resolved; `alerts_tenant_state_opened` for the list; `alerts_tenant_device` for a device's; `alerts_notify_due` for the delivery sweep, which reads across tenants |
+| `alert_routes` | Where a tenant's alerts go, with any secret sealed | `UNIQUE (tenant_id, name)` |
+| `audit_events` | A tenant's audit chain (section 6) | `UNIQUE (tenant_id, seq)`, `UNIQUE (tenant_id, prev_hash)`; `audit_events_tenant_action_seq` and `audit_events_tenant_target_seq` filter the log by action and by target |
+| `audit_chain_heads` | One row for each tenant (`id = tenant_id`): the chain's length and newest hash | |
+
+`compliance`, `patch_status`, the metric tables, `alerts` and `alert_routes` are the smallest shapes that their keys and isolation can be proven on. The phases that build on them add columns by new migrations.
+
+`jobs.rule_id` names the schedule or trigger a job came from. It has no foreign key yet: the table of rules arrives with `P2.7`, which adds the key.
+
+## 5. Functions
+
+`app.current_tenant()` returns the transaction's tenant: `nullif(current_setting('app.tenant_id', true), '')::uuid`. It is `STABLE`, never `IMMUTABLE`, and not `SECURITY DEFINER` (MT-30). A value that is not a UUID raises an error.
+
+The functions below are **the complete list of ways the web role reaches across tenants** (MT-35). Each is `SECURITY DEFINER`, has `SET search_path = app, pg_temp`, names every object with its schema, takes only typed parameters, and is called from one Rust module, `ownrmm_db::cross_tenant`. A test reads all of that from the catalog, and fails if schema `app` holds a `SECURITY DEFINER` function that is not on this list.
+
+| Function | Rule | Returns |
+| --- | --- | --- |
+| `x_operator_tenants(operator_id)` | MT-37 | `(tenant_id, tenant_name, role)` for the operator's roles. Nothing for a disabled operator; an archived tenant is left out |
+| `x_enrollment_token_tenant(token_sha256)` | MT-38 | The token's tenant, or null. Skips an archived tenant |
+| `x_device_tenant(device_id)` | MT-39 | The device's tenant, or null. Skips an archived tenant |
+| `x_presence_flush(epoch, tenant_ids, device_ids, seen_at, connected)` | MT-40 | How many devices it updated. Four arrays of one length, at most 5,000; it sets three columns of the devices whose `(tenant_id, id)` it was given and creates no row. For a device named twice, the last entry wins |
+| `x_due_job_expiry(limit)` | MT-41, PR-84 | `(tenant_id, id)` of jobs nobody acknowledged by their expiry |
+| `x_due_alert_delivery(limit)` | MT-41 | `(tenant_id, id)` of alerts whose `notify_due_at` has passed |
+| `x_due_recompile(limit)` | MT-41, MT-86 | `(tenant_id, id)` of devices with no compiled policy, or one older than the global policy or the built-in defaults. Not a revoked device |
+| `x_sa_tenants(operator_id, after_name, after_id, limit)` | MT-44 | Every tenant with its counts of sites and devices, 200 at most. Raises `42501` unless the operator is an active `super_admin` |
+| `x_sa_devices(operator_id, after_id, limit)` | MT-44 | One fleet table over the tenants that are not archived, 200 at most. Raises `42501` likewise |
+| `x_roll_partitions()` | MT-84 | How many partitions it made or dropped (section 8). The one function that runs DDL |
+
+Each sweep claims up to `limit` rows (500 at most) with `FOR UPDATE SKIP LOCKED`, gives each a lease of five minutes, and returns, in one statement that commits before any pair is handled. Every sweep skips an archived tenant. The sweep for due schedules arrives with their table (`P2.7`).
+
+The two `x_sa_` functions only read. `ownrmm_db::cross_tenant` calls each in a transaction that also inserts into `sa_view_uses` and, when that row is new, appends `super_admin.view` to the platform's chain.
+
+## 6. The audit chains
+
+`audit_events` holds one hash chain for each tenant, and `platform_audit_events` one for events that belong to no tenant (MT-45). An entry's members, canonical bytes and hash are fixed by MT-91 and computed by `ownrmm_proto::audit`, nowhere else.
+
+- **Columns.** The members of an entry (`v`, `seq`, `time_ms`, `actor_kind`, `actor_id`, `action`, `target_kind`, `target_id`, `detail`), with the row's tenant as the entry's `chain`; `prev_hash` and `entry_hash`; and `id`, which is the first 16 bytes of `entry_hash`, held to that by a `CHECK`. `CHECK` constraints refuse a row that no entry could be.
+- **`detail` is `json`, not `jsonb`.** It holds the canonical text of that member. `json` stores text as it was given, so an escaped U+0000 from an endpoint's hostname survives; `jsonb` and `text` both refuse that character, and a refused entry would refuse the action it records.
+- **A chain cannot fork.** `UNIQUE (tenant_id, seq)` and `UNIQUE (tenant_id, prev_hash)` refuse a second entry in one position and a second entry after the same one, whatever a writer does (MT-47).
+- **Appending.** `TenantTx::audit` queues a record; `TenantTx::commit` locks the chain's head row, gives each record its position, inserts it, moves the head, and commits. The action and its entry are one transaction: an entry that cannot be written (no canonical form, a refused row) means the action does not happen (MT-46). A tenant's head is locked before the platform's.
+- **Verifying.** `ownrmm-cli audit verify` connects as the migration role, becomes the owner, and in one `READ ONLY` snapshot reads every chain in pages of 1,000, from its first entry. It reports, for each chain, how many entries verified and the hash of the last, and the first problem: an edited, removed, added or reordered entry, an entry that cannot be read, or a head row that disagrees with the entries. It exits 0 only if every chain verifies.
+- **What this does not prove (R-10).** Someone who holds the owner role can rewrite a whole chain consistently, and it will verify. Anchoring each chain's head where the server's credentials cannot write is `P6.3` (Q-17). The command prints each head's hash for that comparison.
+
+## 7. The job queue
+
+A job's states are those of PR-77 and PR-139: `queued`, `sent`, `acknowledged`, `running`, then one final state. The table is also the queue (D-4, MT-42).
+
+- **Claiming.** `TenantTx::claim_queued_jobs` selects one device's queued, unexpired jobs, oldest first, `FOR UPDATE SKIP LOCKED`, and marks them `sent`, in one statement, four at most (PR-76). Two connections of one device never both take a job: a row one is taking is skipped by the other, not waited for. If the first transaction rolls back, its jobs are queued again.
+- **The claim is a materialized CTE.** Written as a subquery in `FROM`, the same `SELECT ... LIMIT ... FOR UPDATE SKIP LOCKED` can be run again for each row of the join; each run skips the rows the statement has already taken, and the `LIMIT` bounds nothing. A test found exactly that: a claim of two took six.
+- **Indexes.** `jobs_queue (tenant_id, device_id, created_at, id) WHERE state = 'queued'` is the queue, and stays small however many jobs have finished. `jobs_tenant_device_created` and `jobs_tenant_created` list a device's and a tenant's jobs, newest first. `jobs_unacknowledged_expiry (expires_at) WHERE state IN ('queued', 'sent')` is what the expiry sweep reads across tenants, so it does not lead with the tenant. `jobs_tenant_script_version` serves the foreign key to a library version.
+- **A job's script source** is a tenant's version, a global one, or neither for an ad-hoc script; a `CHECK` refuses both (MT-15).
+- **Secret parameters (PR-144).** `env` never holds a secret value. `secret_env` lists the names, and `secret_env_sealed` holds their sealed values until the rule says they are erased; `TenantTx::expire_job` already sets it to null in the statement that ends a job. `P1.4` builds the sealing and the other erasures.
+
+## 8. Metrics and their size
+
+`metric_samples` holds one row for each device and minute and is kept 14 days; `metric_rollups` holds one row for each device and hour and is kept 13 months (Q-12). Both are partitioned by time: samples by UTC day, rollups by UTC month. A partitioned table's unique constraints must include the partition key, so their keys are `(tenant_id, sampled_at, id)` and `(tenant_id, hour, id)`, and no table references them (MT-84). `metric_samples_tenant_device_time (tenant_id, device_id, sampled_at DESC)` reads a device's recent samples; `UNIQUE (tenant_id, device_id, hour)` makes a rollup written twice a conflict, not a duplicate.
+
+`app.x_roll_partitions()` makes partitions ahead of time (samples: yesterday to three days ahead; rollups: last month to next month) and drops the ones past retention (a day of samples that ended more than 14 days ago, a month of rollups that ended more than 13 months ago). Dropping a partition is how old data leaves: no `DELETE`, no bloat. The migration calls it once; the server calls it when it starts and once a day (`P2.6`). Each partition is a table of its own, so the function gives each row-level security and the policy, and takes every privilege on it from the web role. It takes no parameter and builds every name from the clock. It looks back 400 days and 60 months for partitions to drop, so a server that was off for longer leaves older ones for its administrator.
+
+**Size, measured.** On PostgreSQL 18.7 (the owner's Mac, 2026-12-10), with 2,500 devices of one tenant and identifiers as random as the server's will be: 360,000 samples took 43 MB of table and 50 MB of indexes, 273 bytes a row; 180,000 rollups took 24 MB and 28 MB, 304 bytes a row. From those:
+
+| | Rows | Size |
+| --- | --- | --- |
+| Samples, one day, 2,500 devices | 3.6 million | about 0.94 GB |
+| Samples, kept (up to 16 daily partitions) | 57.6 million | about 15 GB |
+| Rollups, one month | 1.8 million | about 0.52 GB |
+| Rollups, kept (up to 15 monthly partitions) | 27 million | about 7.6 GB |
+| **Metrics at 1.0's size** | | **about 22 GB** |
+
+That is far more than everything else in the database, and it is on a host that other sites share (R-9). More than half of each row is keys and index entries. `P2.6`, which builds metrics, should decide before it writes a row whether the key can be the natural one, `(tenant_id, device_id, sampled_at)`, with no `id` column and no second index: that roughly halves the size, and needs MT-84 reworded first. Whether Q-12's retention stands at this size is Q-41 in `BUILD.md`.
+
+## 9. Query plans at 1.0's size
+
+MT-34 asks that the policy not hide the tenant-leading indexes. `tests::queue::mt_34_the_policy_does_not_hide_the_tenant_leading_indexes` seeds four tenants of 2,500 devices with 20 jobs each (10,000 devices, 200,000 jobs), connects as the web role, and reads the plan of each kind of tenant-scoped statement `ownrmm-db` runs. It fails on a sequential scan, on a plan with no index, and on one that reads and discards more than a page of rows.
+
+Every statement passes with the policy written as MT-31 writes it; the scalar-subquery form was not needed. PostgreSQL inlines `app.current_tenant()`, and because each statement names its tenant in its own `WHERE` clause (MT-27), the planner reduces the policy to a filter that is evaluated once for the statement, above an index scan on the tenant-leading index:
+
+```text
+Result
+  One-Time Filter: ((NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::uuid = '...'::uuid)
+  ->  Index Scan using devices_tenant_id_id_key on devices
+        Index Cond: ((tenant_id = '...'::uuid) AND (id = '...'::uuid))
+```
+
+| Statement | Index used | Buffers read |
+| --- | --- | --- |
+| One device by id | `devices_tenant_id_id_key` | 3 |
+| One job by id | `jobs_tenant_id_id_key` | 4 |
+| A device's queued jobs, oldest first, `FOR UPDATE SKIP LOCKED` | `jobs_queue` | 6 |
+| A device's newest jobs | `jobs_tenant_device_created` | 5 |
+| A tenant's newest 50 jobs | `jobs_tenant_created` | 52 |
+| A page of a tenant's devices by hostname | `devices_tenant_hostname` | 14 |
+
+Run it with `cargo test -p ownrmm-db --locked mt_34 -- --nocapture` to read the plans. The buffer counts are from one run on the owner's Mac; the load average was 7.4, and the test does not time anything.
+
+## 10. Migrations
+
+Forward-only, in `crates/ownrmm-db/migrations/`, embedded in the build and applied by `ownrmm_db::migrate`, which connects as the migration role and becomes the owner for the session. **An applied migration is never edited:** sqlx stores each file's checksum and refuses to run when one has changed. A change the running release could not tolerate is split across two deploys (expand, then contract).
+
+| File | What it creates |
+| --- | --- |
+| `0001_platform.sql` | `app.current_tenant()`, the platform tables, the platform's audit chain |
+| `0002_tenants.sql` | The tenant-owned tables, their keys, and row-level security on each |
+| `0003_cross_tenant.sql` | The ten `x_` functions, and the first partitions |
+
+The query macros in `ownrmm-db` are checked against this schema at build time. The answers are kept in `.sqlx/`, so a build needs no database; `scripts/sqlx-prepare.sh` rewrites them after a query or a migration changes, and CI runs it with `--check`.
+
+## 11. Tests and development databases
+
+`OWNRMM_TEST_DATABASE_URL` names a database whose name contains `test`, on PostgreSQL 18, as a role that may create databases and roles. The tests never write to it. Each test gets a database of its own beside it (`ownrmm_db::testing::TestDatabase`), provisioned from `crates/ownrmm-db/provision/` the way the host's tool does it, with the three roles derived from its name, and migrated by the migration role. A test's tables are therefore in schema `app` with the production grants, and no two tests share a row.
+
+The acceptance criterion for `P0.6` said "each in its own throwaway schema". That cannot be done here: the spec fixes the schema's name (`app` appears in every policy and function), and the roles are derived from the database's name. A throwaway database is the same isolation, and stronger.
+
+A test that passes drops its database and roles. One that panics leaves them, and the next run drops any that are more than an hour old.

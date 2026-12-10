@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT is_super_admin, disabled_at IS NOT NULL AS \"disabled!\" FROM app.operators WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_super_admin",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "operators",
+            "name": "is_super_admin"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "disabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "133244fd16f29fb97ae2aa312d68f070d5dbabce9f11160e9c34b53279a32577"
+}

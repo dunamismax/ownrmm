@@ -8,8 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The throwaway-database harness (`ownrmm_db::testing`), for this crate's tests
+# and for the tests of the server and the operator tool. Never on in a release.
+test-support = []
+
 [dependencies]
 ownrmm-proto.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

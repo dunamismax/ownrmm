@@ -6,9 +6,9 @@ A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in t
 
 ## Built with
 
-Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`). axum, tokio, sqlx, rustls and the Argon2 and WebAuthn crates are chosen and pinned at first use.
+Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, and `P0.6` for the database layer). axum, rustls and the Argon2 and WebAuthn crates are chosen and pinned at first use.
 
-Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
+Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice, except where a section names another permissive license; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
 
 ### Linked into what ships
 
@@ -50,6 +50,111 @@ Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of t
 | `zmij` | `1.0.23` | MIT | `ownrmm-proto`, and so every binary | Brought in by `serde_json` |
 
 `proc-macro2`, `quote`, `syn` (two versions), `serde_derive`, `curve25519-dalek-derive`, `unicode-ident`, `rustc_version` and `semver` run only while the workspace is compiled (derive macros and a build script); no byte of them is in a binary. `libc` and `cpufeatures` are taken on some targets only.
+
+### The database layer
+
+Added on 2026-12-10 (`P0.6`), read from `cargo metadata --locked` and `cargo tree -p ownrmm-db -e no-dev --target all`. `sqlx` and `tokio` are direct dependencies of `ownrmm-db` alone (`scripts/check-workspace.sh` refuses `sqlx` anywhere else), so these are in the server and the operator tool and never in the agent. `sqlx` is taken with no TLS backend and no `json`, `chrono` or `time` feature; its macros and the crates they need run only at compile time. A crate that an earlier table already lists is not repeated.
+
+The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or Apache-2.0, or permissive by itself), and Unicode-3.0 for the ICU data that `idna` uses to read a host name; all are permissive.
+
+`Cargo.lock` also names crates that no OwnRMM build compiles, because Cargo resolves every optional dependency of every crate: sqlx's MySQL and SQLite drivers and what only they need. They have no row here. `cargo tree` is what says a crate is built.
+
+| Crate | Version | License | Purpose |
+| --- | --- | --- | --- |
+| `allocator-api2` | `0.2.22` | MIT OR Apache-2.0 | Brought in by `hashbrown` |
+| `atoi` | `2.0.0` | MIT | Brought in by `sqlx-postgres` |
+| `base64` | `0.22.1` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres` |
+| `byteorder` | `1.5.1` | Unlicense OR MIT | Brought in by `sqlx-postgres` |
+| `bytes` | `1.12.2` | MIT | Brought in by `sqlx-core`, `tokio` |
+| `cmov` | `0.5.4` | Apache-2.0 OR MIT | Brought in by `ctutils` |
+| `crc` | `3.4.0` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres` |
+| `crc-catalog` | `2.5.0` | MIT OR Apache-2.0 | Brought in by `crc` |
+| `crossbeam-queue` | `0.3.14` | MIT OR Apache-2.0 | Brought in by `sqlx-core` |
+| `crossbeam-utils` | `0.8.23` | MIT OR Apache-2.0 | Brought in by `crossbeam-queue` |
+| `ctutils` | `0.4.9` | Apache-2.0 OR MIT | Brought in by `digest` |
+| `displaydoc` | `0.2.7` | MIT OR Apache-2.0 | Brought in by `icu_collections`, `icu_locale_core`, `icu_properties`, `icu_provider`, `tinystr`, `zerotrie` |
+| `dotenvy` | `0.15.7` | MIT | Brought in by `sqlx-macros-core`, `sqlx-postgres` |
+| `either` | `1.19.0` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-macros-core` |
+| `equivalent` | `1.0.3` | Apache-2.0 OR MIT | Brought in by `hashbrown`, `indexmap` |
+| `etcetera` | `0.11.0` | MIT OR Apache-2.0 | Brought in by `sqlx-postgres` |
+| `event-listener` | `5.4.2` | Apache-2.0 OR MIT | Brought in by `sqlx-core` |
+| `foldhash` | `0.2.0` | Zlib | Brought in by `hashbrown` |
+| `form_urlencoded` | `1.2.3` | MIT OR Apache-2.0 | Brought in by `url` |
+| `futures-channel` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `sqlx-postgres` |
+| `futures-core` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `futures-channel`, `futures-intrusive`, `futures-util`, `sqlx-core`, `sqlx-postgres`, `tokio-stream` |
+| `futures-intrusive` | `0.5.0` | MIT OR Apache-2.0 | Brought in by `sqlx-core` |
+| `futures-io` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `futures-util`, `sqlx-core` |
+| `futures-sink` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `futures-channel`, `futures-util` |
+| `futures-task` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `futures-util` |
+| `futures-util` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres` |
+| `hashbrown` | `0.16.1` | MIT OR Apache-2.0 | Brought in by `hashlink`, `sqlx-core` |
+| `hashbrown` | `0.17.2` | MIT OR Apache-2.0 | Brought in by `indexmap` |
+| `hashlink` | `0.11.1` | MIT OR Apache-2.0 | Brought in by `sqlx-core` |
+| `heck` | `0.5.0` | MIT OR Apache-2.0 | Brought in by `sqlx-macros-core` |
+| `hex` | `0.4.3` | MIT OR Apache-2.0 | Brought in by `sqlx-macros-core`, `sqlx-postgres` |
+| `hkdf` | `0.13.0` | MIT OR Apache-2.0 | Brought in by `sqlx-postgres` |
+| `hmac` | `0.13.0` | MIT OR Apache-2.0 | Brought in by `hkdf`, `sqlx-postgres` |
+| `icu_collections` | `2.4.0` | Unicode-3.0 | Brought in by `icu_normalizer`, `icu_properties` |
+| `icu_locale_core` | `2.4.0` | Unicode-3.0 | Brought in by `icu_properties`, `icu_provider` |
+| `icu_normalizer` | `2.4.0` | Unicode-3.0 | Brought in by `idna_adapter` |
+| `icu_normalizer_data` | `2.4.0` | Unicode-3.0 | Brought in by `icu_normalizer` |
+| `icu_properties` | `2.4.0` | Unicode-3.0 | Brought in by `icu_normalizer`, `idna_adapter` |
+| `icu_properties_data` | `2.4.0` | Unicode-3.0 | Brought in by `icu_properties` |
+| `icu_provider` | `2.4.0` | Unicode-3.0 | Brought in by `icu_normalizer`, `icu_properties` |
+| `idna` | `1.1.0` | MIT OR Apache-2.0 | Brought in by `url` |
+| `idna_adapter` | `1.2.2` | Apache-2.0 OR MIT | Brought in by `idna` |
+| `indexmap` | `2.14.2` | Apache-2.0 OR MIT | Brought in by `sqlx-core` |
+| `libredox` | `0.1.25` | MIT | Brought in by `whoami` |
+| `litemap` | `0.8.3` | Unicode-3.0 | Brought in by `icu_locale_core` |
+| `lock_api` | `0.4.14` | MIT OR Apache-2.0 | Brought in by `futures-intrusive`, `parking_lot` |
+| `log` | `0.4.35` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-postgres`, `tracing` |
+| `md-5` | `0.11.0` | MIT OR Apache-2.0 | Brought in by `sqlx-postgres` |
+| `mio` | `1.2.5` | MIT | Brought in by `tokio` |
+| `objc2-core-foundation` | `0.3.2` | Zlib OR Apache-2.0 OR MIT | Brought in by `objc2-system-configuration` |
+| `objc2-system-configuration` | `0.3.2` | Zlib OR Apache-2.0 OR MIT | Brought in by `whoami` |
+| `parking` | `2.2.1` | Apache-2.0 OR MIT | Brought in by `event-listener` |
+| `parking_lot` | `0.12.5` | MIT OR Apache-2.0 | Brought in by `futures-intrusive` |
+| `parking_lot_core` | `0.9.12` | MIT OR Apache-2.0 | Brought in by `parking_lot` |
+| `percent-encoding` | `2.3.2` | MIT OR Apache-2.0 | Brought in by `form_urlencoded`, `sqlx-core`, `url` |
+| `pin-project-lite` | `0.2.19` | Apache-2.0 OR MIT | Brought in by `event-listener`, `futures-util`, `tokio`, `tokio-stream`, `tracing` |
+| `potential_utf` | `0.1.6` | Unicode-3.0 | Brought in by `icu_collections` |
+| `redox_syscall` | `0.5.18` | MIT | Brought in by `parking_lot_core` |
+| `scopeguard` | `1.2.0` | MIT OR Apache-2.0 | Brought in by `lock_api` |
+| `slab` | `0.4.12` | MIT | Brought in by `futures-util` |
+| `smallvec` | `1.16.6` | MIT OR Apache-2.0 | Brought in by `icu_normalizer`, `idna`, `parking_lot_core`, `sqlx-core`, `sqlx-postgres` |
+| `socket2` | `0.6.5` | MIT OR Apache-2.0 | Brought in by `tokio` |
+| `sqlx` | `0.9.1` | MIT OR Apache-2.0 | PostgreSQL access: compile-time-checked queries, the connection pool and the migrator (D-4) |
+| `sqlx-core` | `0.9.1` | MIT OR Apache-2.0 | Brought in by `sqlx`, `sqlx-macros`, `sqlx-macros-core`, `sqlx-postgres` |
+| `sqlx-macros` | `0.9.1` | MIT OR Apache-2.0 | Brought in by `sqlx` |
+| `sqlx-macros-core` | `0.9.1` | MIT OR Apache-2.0 | Brought in by `sqlx-macros` |
+| `sqlx-postgres` | `0.9.1` | MIT OR Apache-2.0 | Brought in by `sqlx`, `sqlx-macros-core` |
+| `stable_deref_trait` | `1.2.1` | MIT OR Apache-2.0 | Brought in by `yoke` |
+| `stringprep` | `0.1.5` | MIT/Apache-2.0 | Brought in by `sqlx-postgres` |
+| `synstructure` | `0.14.0` | MIT | Brought in by `yoke-derive`, `zerofrom-derive` |
+| `tinystr` | `0.8.5` | Unicode-3.0 | Brought in by `icu_locale_core` |
+| `tinyvec` | `1.13.3` | Zlib OR Apache-2.0 OR MIT | Brought in by `unicode-normalization` |
+| `tokio` | `1.54.1` | MIT | The async runtime that sqlx runs on, and the one the server will use (D-3) |
+| `tokio-stream` | `0.1.19` | MIT | Brought in by `sqlx-core` |
+| `tracing` | `0.1.44` | MIT | Brought in by `sqlx-core`, `sqlx-postgres` |
+| `tracing-attributes` | `0.1.31` | MIT | Brought in by `tracing` |
+| `tracing-core` | `0.1.36` | MIT | Brought in by `tracing` |
+| `unicode-bidi` | `0.3.18` | MIT OR Apache-2.0 | Brought in by `stringprep` |
+| `unicode-normalization` | `0.1.26` | (MIT OR Apache-2.0) AND Unicode-3.0 | Brought in by `stringprep` |
+| `unicode-properties` | `0.1.5` | (MIT OR Apache-2.0) AND Unicode-3.0 | Brought in by `stringprep` |
+| `url` | `2.5.9` | MIT OR Apache-2.0 | Brought in by `sqlx-core`, `sqlx-macros-core` |
+| `utf8_iter` | `1.1.0` | Apache-2.0 OR MIT | Brought in by `icu_collections`, `idna` |
+| `utf_types` | `1.0.0` | Apache-2.0 OR MIT | Brought in by `utf8_iter` |
+| `uuid` | `1.29.3` | Apache-2.0 OR MIT | Brought in by `sqlx-core`, `sqlx-postgres` |
+| `wasi` | `0.11.1+wasi-snapshot-preview1` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Brought in by `mio` |
+| `whoami` | `2.1.3` | Apache-2.0 OR BSL-1.0 OR MIT | Brought in by `sqlx-postgres` |
+| `writeable` | `0.6.4` | Unicode-3.0 | Brought in by `icu_locale_core`, `icu_provider` |
+| `yoke` | `0.8.4` | Unicode-3.0 | Brought in by `icu_collections`, `icu_provider`, `zerotrie`, `zerovec` |
+| `yoke-derive` | `0.8.4` | Unicode-3.0 | Brought in by `yoke` |
+| `zerofrom` | `0.1.8` | Unicode-3.0 | Brought in by `icu_collections`, `icu_provider`, `yoke`, `zerotrie`, `zerovec` |
+| `zerofrom-derive` | `0.1.8` | Unicode-3.0 | Brought in by `zerofrom` |
+| `zerotrie` | `0.2.5` | Unicode-3.0 | Brought in by `icu_properties`, `icu_provider` |
+| `zerovec` | `0.11.9` | Unicode-3.0 | Brought in by `icu_collections`, `icu_locale_core`, `icu_normalizer`, `icu_properties`, `icu_provider`, `potential_utf`, `tinystr` |
+| `zerovec-derive` | `0.11.7` | Unicode-3.0 | Brought in by `zerovec` |
 
 ### Tests and code generation only
 

@@ -43,6 +43,14 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.11.3"
 
+# ownrmm-db (P0.6). Server side only: scripts/check-workspace.sh refuses sqlx or
+# tokio anywhere in an agent crate's or a pure crate's tree. sqlx is taken with
+# no TLS backend, because the server reaches PostgreSQL on loopback or a private
+# network (docs/schema.md), and with no `json` or time feature: JSON crosses as
+# text that ownrmm-proto parses, and a time crosses as milliseconds.
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync"] }
+
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"
 ts-rs = "=12.0.1"

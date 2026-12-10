@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.audit_chain_heads (id, tenant_id) VALUES ($1, $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c5b3a3474002f501b7f7c4514494af62b5bed617557dc7788a68f125e8969324"
+}

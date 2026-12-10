@@ -48,6 +48,7 @@ classify() {
     crates/* | .sqlx/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rustfmt.toml | clippy.toml) echo rust ;;
     # Scripts the Rust gate runs.
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
+    scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh) echo "rust ops" ;;
     web/* | site/*) echo web ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.

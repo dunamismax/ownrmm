@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT app.x_enrollment_token_tenant($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "x_enrollment_token_tenant",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b0a7f1c97d3651fa38e8ace306db6ed56bc01f57f2339347528e03c83bb8c988"
+}

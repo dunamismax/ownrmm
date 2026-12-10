@@ -72,6 +72,11 @@ expect_jobs "an installer file" "false false true" installer/windows/install.ps1
 expect_jobs "the wire types reach both sides" "true true false" crates/ownrmm-proto/src/lib.rs
 expect_jobs "the workspace check is run by the Rust gate" "true false true" scripts/check-workspace.sh
 expect_jobs "the workspace check's own test" "true false true" scripts/test-check-workspace.sh
+expect_jobs "the sqlx metadata check is run by the Rust gate" "true false true" scripts/sqlx-prepare.sh
+expect_jobs "the installer of the tool it needs" "true false true" scripts/ci-install-sqlx-cli.sh
+expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-0000.json
+expect_jobs "a migration" "true false false" crates/ownrmm-db/migrations/0001_platform.sql
+expect_jobs "the provisioning templates" "true false false" crates/ownrmm-db/provision/cluster.sql
 expect_jobs "areas add up across paths" "true true false" crates/ownrmm-cli/src/main.rs web/src/app.css README.md
 expect_jobs "prose beside code does not hide the code" "false false true" BUILD.md scripts/ci-filter.sh docs/schema.md
 

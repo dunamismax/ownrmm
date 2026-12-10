@@ -1,4 +1,41 @@
 //! The database layer for OwnRMM: the schema and its migrations, tenant-scoped queries and the append-only audit
 //! log.
 //!
-//! This is the only crate that holds SQL, and it is never linked into the agent.
+//! This is the only crate that holds SQL, and it is never linked into the agent. It is built from
+//! `docs/spec/multi-tenancy.md`, sections 1 to 8; `docs/schema.md` explains every table, index and function.
+//!
+//! The connection pool is private to this crate (MT-25). A tenant-owned table is reached only through a
+//! [`TenantTx`], which a [`TenantScope`] opens and which sets the tenant before anything else; the few lookups
+//! that must run before the tenant is known, or across tenants, are in [`cross_tenant`]. No function here reads
+//! the clock or makes an identifier: the caller passes both in, so every test is deterministic.
+
+mod audit;
+mod convert;
+pub mod cross_tenant;
+mod db;
+mod devices;
+mod error;
+mod jobs;
+pub mod maintenance;
+mod migrate;
+mod scope;
+mod tenants;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
+
+#[cfg(test)]
+mod tests;
+
+pub use audit::{AuditRecord, ChainHead};
+pub use db::Db;
+pub use devices::{Device, NewDevice};
+pub use error::{Error, ErrorKind};
+pub use jobs::{Job, JobState, NewJob};
+pub use migrate::migrate;
+pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
+pub use tenants::{Site, Tenant};
+
+/// The most connections the server's pool may hold: the host gives the web role 12, and the server keeps one
+/// more outside the pool to `LISTEN` (MT-23, Q-15).
+pub const MAX_POOL_CONNECTIONS: u32 = 10;

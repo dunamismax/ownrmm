@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); the other six crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); `ownrmm-db` holds the schema and its migrations, `TenantScope`, the audit chains and the job queue, and `ownrmm-cli` has its first command, `audit verify` (`P0.6`); the other four crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -98,7 +98,7 @@ Approval for one owner-gated action does not carry over to the next.
 - **Testing in two tiers, scoped to changed areas:**
   - **While working on a step:** run only what the change touches: the affected crate's tests (`cargo test -p <crate> --locked`), `pnpm check`, the affected Vitest files, or the affected Chromium Playwright specs.
   - **Once per session, before pushing:** run the local gate for every area changed in this session:
-    - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run (from `P0.6`); `./scripts/check-workspace.sh`; and `cargo sqlx prepare --workspace --check` when a query or migration changed.
+    - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run; `./scripts/check-workspace.sh`; and `./scripts/sqlx-prepare.sh --check` when a query or a migration changed. End a pipeline that judges a command with the command itself, or set `pipefail`: `cargo clippy ... | tail` exits 0 whatever clippy said.
     - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings && cargo test -p ownrmm-proto --all-features --locked`; regenerate `web/src/lib/api/types.ts` ([section 7](#7-commands)) when an operator API type changed; and run the web gate as well: a wire change touches both sides. After changing a decoder, run the fuzz target for a few minutes.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`.
     - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it.
@@ -127,7 +127,7 @@ At most **three** sessions work on OwnRMM at once (Q-14), in this one checkout, 
 
 OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `ownrmm-agent`, over small library crates), **PostgreSQL 18**, a static **SvelteKit 3 · Svelte 5 · strict TypeScript 6 · Tailwind CSS 4** console (`@sveltejs/adapter-static`), and **Caddy**. There is no Node process, no Redis and no message broker in production.
 
-**Every crate and `web/` exist as an empty skeleton** (`P0.1`). Each row names the step where its code lands.
+**Every crate and `web/` exist** (`P0.1`); `ownrmm-proto` and `ownrmm-db` hold code, and the rest are skeletons. Each row names the step where its code lands.
 
 | Layer | Location | Lands at |
 | --- | --- | --- |
@@ -192,7 +192,7 @@ ownrmm/
 ├── crates/
 │   ├── ownrmm-proto/               wire frames, Ed25519 envelopes, manifests, API types; the TypeScript generator
 │   ├── ownrmm-policy/              the cascade and the diff engine
-│   ├── ownrmm-db/                  sqlx queries; migrations/ (never edit an applied migration)
+│   ├── ownrmm-db/                  sqlx queries; migrations/ (never edit an applied migration); provision/ (test databases)
 │   ├── ownrmm-server/              the binary: API, agent channel, sign-in, scheduler, alert dispatch
 │   ├── ownrmm-agent-core/          the loop, rustls transport, identity, offline cache, OS traits, simulated driver
 │   ├── ownrmm-agent/               the binary; src/os/windows, src/os/macos, src/os/linux
@@ -205,7 +205,7 @@ ownrmm/
 ├── deploy/                         the systemd unit, Caddy fragments, update.sh, smoke.sh, load-test.sh
 │   └── docker/                     the Docker Compose kit and doctor.sh
 ├── docs/                           spec/, schema, design, windows7, security, self-hosting, load-test, build-history
-├── scripts/                        check-workspace.sh, check-workflows.sh, ci-filter.sh (CI's path filter), their tests, and CI's helpers
+├── scripts/                        check-workspace.sh, check-workflows.sh, ci-filter.sh (CI's path filter), sqlx-prepare.sh, their tests, and CI's helpers
 ├── .github/                        workflows/ci.yml
 └── artifacts/                      Ignored by Git: scratch output, captures, measurements, lab builds
 ```
@@ -244,13 +244,28 @@ cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=
 cargo test -p ownrmm-proto --locked --test protocol print_the_fuzz_seed_corpus -- --ignored --nocapture
 ```
 
-**Not yet applicable, and never run:** once `ownrmm-db` and `ownrmm-server` have code (`P0.6`, `P1.1`):
+The database layer (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P0.6`):
 
 ```sh
-createdb ownrmm_test
-OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test cargo test --workspace --locked
-cargo sqlx prepare --workspace                  # after changing a query or a migration; commit .sqlx/
-cargo sqlx prepare --workspace --check          # what CI runs
+createdb ownrmm_test                            # once: the tests work beside it and never write to it
+export OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test
+cargo test -p ownrmm-db --locked                # 26 tests, about 10 s; each makes and drops a database of its own
+cargo test -p ownrmm-db --locked mt_34 -- --nocapture   # prints the query plans at 10,000 devices
+./scripts/sqlx-prepare.sh                       # after changing a query or a migration; commit .sqlx/
+./scripts/sqlx-prepare.sh --check               # what CI runs
+eval "$(./scripts/sqlx-prepare.sh --keep | head -1)"    # a migrated database to write queries against; it prints how to drop it
+
+# Verify every audit chain, as the migration role. Exits 1 if any chain is broken.
+OWNRMM_MIGRATION_DATABASE_URL=... cargo run -p ownrmm-cli --locked -- audit verify
+```
+
+- The role in `OWNRMM_TEST_DATABASE_URL` must be allowed to create databases and roles, and the database's name must contain `test`. Unset, the database tests print `SKIPPED` and pass; `OWNRMM_TEST_DATABASE_REQUIRED=1` makes that a failure, and CI's Linux job sets it.
+- `scripts/sqlx-prepare.sh` needs `psql` and sqlx-cli at the version of sqlx in `Cargo.lock`: `./scripts/ci-install-sqlx-cli.sh` installs it. With `DATABASE_URL` unset, a build reads `.sqlx/` and needs no database.
+- A test that panics leaves its database behind; the next run drops any that are more than an hour old.
+
+**Not yet applicable, and never run:** once `ownrmm-server` has code (`P1.1`):
+
+```sh
 DATABASE_URL=postgres://localhost/ownrmm cargo run -p ownrmm-server --locked -- migrate
 DATABASE_URL=postgres://localhost/ownrmm cargo run -p ownrmm-server --locked -- serve --static-dir web/build
 ```
@@ -285,7 +300,7 @@ shellcheck scripts/*.sh           # and deploy/*.sh once P1.9 creates it
 actionlint                        # the workflows
 ./scripts/check-workflows.sh      # pinned actions, a read-only token, no secret, no repeated toolchain version
 ./scripts/test-check-workflows.sh # proves that check fails when it should (30 cases)
-./scripts/test-ci-filter.sh       # the path filter's rules, and that every tracked file has one (50 cases)
+./scripts/test-ci-filter.sh       # the path filter's rules, and that every tracked file has one (55 cases)
 ./scripts/test-pe-machine.sh      # the PE header reader CI checks the Windows agent builds with (9 cases)
 git diff --name-only origin/main | ./scripts/ci-filter.sh    # which jobs a change would start
 gh run list --limit 3             # what CI made of the last pushes
@@ -298,7 +313,7 @@ gh run view <run-id> --log-failed # why a run failed
 | --- | --- | --- |
 | Path filter | Always | `scripts/test-ci-filter.sh`, then `scripts/ci-filter.sh` against the commit of the last run that passed |
 | Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `scripts/check-workflows.sh`, and the tests of the checks |
-| Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a `postgres:18` service; clippy and the tests of `ownrmm-proto` again with every feature on; `scripts/check-workspace.sh` and its test |
+| Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a `postgres:18` service and the database tests required to run; clippy and the tests of `ownrmm-proto` again with every feature on; `scripts/sqlx-prepare.sh --check`; `scripts/check-workspace.sh` and its test |
 | Rust gate (Windows), (macOS) | `rust` | Clippy and the tests |
 | Agent build (`x86_64-pc-windows-msvc`), (`aarch64-pc-windows-msvc`) | `rust` | A release build of `ownrmm-agent`, and a check of the processor in the executable's own header |
 | Web gate | `web` | `pnpm check`, `lint`, `test`, `build`, and `pnpm e2e` in all five browser projects, for `web/` and then for `site/`; and a check that `site/` pins the Node, pnpm and packages that `web/` pins |
@@ -375,7 +390,12 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 
 - **Every tenant-owned table carries `tenant_id` and references its parents through `(tenant_id, id)`.** A new table that skips this is a bug, whatever it stores.
 - **A tenant-scoped query is written through a `TenantScope`,** setting tenant context with transaction-scoped `SET LOCAL` / `set_config(..., true)` inside an explicit transaction (never session-level `SET`, which leaks across pooled `sqlx` connections). Pre-tenant lookups (sign-in, enrollment, agent handshake) and cross-tenant paths (background workers, `super_admin` views) live in one clearly named module using the mechanism specified in `docs/spec/multi-tenancy.md`, keeping direct table access as the web role strictly tenant-locked.
-- **Queries are literal SQL in `ownrmm-db`,** checked at compile time. Commit `.sqlx/` whenever a query or migration changes.
+- **Queries are literal SQL in `ownrmm-db`,** checked at compile time. Commit `.sqlx/` whenever a query or migration changes. A test's attempts at what the server must never do are unchecked SQL, and live in `ownrmm-db` too.
+- **`ownrmm-db` is given its identifiers and its time.** No column generates an `id` and no function reads the clock: the caller passes both (a time as milliseconds, PR-15), so every test is deterministic. The sweeps alone read the database's clock (MT-93).
+- **The pool is private, and reads and writes go through a `TenantTx`.** A new query is a method on `TenantTx` that names `tenant_id` in its `WHERE` clause; a lookup before the tenant is known is a function in `ownrmm_db::cross_tenant` over an `x_` function that the spec's section 7 lists first. The caller records an action with `TenantTx::audit`, and the entry is written by `commit`, last.
+- **A new table goes in three places in one commit:** its migration, `docs/schema.md`, and the list it belongs to in `crates/ownrmm-db/src/tests/mod.rs`, with a row for each fixture tenant in `seed_tenant` if a tenant owns it. The catalog tests fail until it has all three.
+- **Rows are claimed in a materialized CTE, never in a subquery of `FROM`** (`WITH claimed AS MATERIALIZED (SELECT ... FOR UPDATE SKIP LOCKED) UPDATE ... FROM claimed`). A locking subquery in `FROM` can run again for each row, and its `LIMIT` then bounds nothing (MT-93).
+- **An audit entry's `detail` is `json`, never `jsonb`,** so that its bytes come back as they went in (MT-92). Other documents are `jsonb`, cross to Rust as text, and are parsed by `ownrmm_proto::json`.
 - **Expand and contract.** Never edit an applied migration. A change the running release cannot tolerate is split across two deploys.
 - **`audit_events` only grows.** No migration, query or maintenance job updates or deletes a row in it.
 - **Every list is paginated and every filter is indexed.** A query's plan is checked at realistic sizes (2,500 devices and the retention of Q-12) before it ships.
@@ -417,7 +437,7 @@ Specific to an RMM:
 
 Carried over from the owner's other projects, where each cost a session to learn:
 
-- **Test database isolation.** `OWNRMM_TEST_DATABASE_URL` must name a disposable database whose name contains `test`; the code refuses any other. Each test uses its own throwaway schema. Database tests that skip silently when the variable is unset are a trap: always set it locally.
+- **Test database isolation.** `OWNRMM_TEST_DATABASE_URL` must name a disposable database whose name contains `test`; the code refuses any other. Each test uses its own throwaway database beside it (`ownrmm_db::testing::TestDatabase`), not a schema: the schema's name and the roles' names are fixed by the spec. Database tests that skip when the variable is unset are a trap: always set it locally, and set `OWNRMM_TEST_DATABASE_REQUIRED=1` where a skip must be a failure.
 - **sqlx accepts only literal SQL in its checked macros.** Build shared column lists with `concat!`, not `format!`.
 - **Bound every wait by wall-clock time, not event-loop turns.**
 - **Close sockets and streams in tests.** A WebSocket or event stream left open hangs Chromium and WebKit at teardown.
@@ -431,6 +451,13 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **Clippy's exemption for `expect` and `unwrap` in tests reaches only `#[test]` functions and `#[cfg(test)]` modules.** A helper function in a file under `tests/` is neither: give the file a crate-level `#![expect(clippy::expect_used, reason = "...")]`.
 - **A test of a limit must be over the limit.** A frame that was meant to be "too large" and was not hid a real bug for one run (`P0.5`): assert the size of the fixture, or choose a limit far below it.
 - **macOS `sed` is not GNU `sed`.** A script that runs on the Mac and on CI's Linux cannot use `0,/re/` addresses, `\n` in a replacement or a one-line `c\`. Use `awk`, or `perl -0pe` for an edit that spans lines.
+
+- **A row-level-security refusal and a missing privilege are the same SQLSTATE, `42501`.** A test that expects one must rule out the other: check the privilege from the catalog, or assert which tables lack it.
+- **PostgreSQL checks a row against its policy before its constraints.** An `INSERT` or `UPDATE` that breaks both gets `42501`, not the constraint's error, so a constraint is tested as a role the policy does not bind.
+- **A query that searches `pg_prepared_statements` or `pg_stat_activity` for a piece of text finds itself.** Compare the whole statement.
+- **`pg_inherits` lists a partitioned table's indexes as well as its partitions.** Filter on `relkind = 'r'` to count partitions.
+- **A statement cancelled from Rust is still running in PostgreSQL.** Dropping the future does not stop it, and its connection is not reusable until it ends. A test that cancels a query should cancel a short one.
+- **A crate that becomes a real dependency breaks the stand-in the workspace test made for it.** `scripts/test-check-workspace.sh` uses the real crate when the workspace already pins one of that name.
 
 Add a pitfall here when one costs you time; put a temporary workaround in `BUILD.md` instead.
 
@@ -481,7 +508,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/schema.md](docs/schema.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
@@ -492,11 +519,11 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | [licenses/](licenses/) | `rust-crates.md` and `web-packages.md`: every third-party crate and package with its exact version and license. `agent-dependencies.md`: why the agent needs each of its direct dependencies |
 | [docs/spec/threat-model.md](docs/spec/threat-model.md) | Assets, attackers, trust boundaries, and what each compromise is worth. Every control (`TM-n`) names the step that builds it and the test that proves it |
 | [docs/spec/protocol.md](docs/spec/protocol.md) | Agent protocol v1 and the release manifest (`PR-n`). Rules added after its second pass are listed in its last section |
-| [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) | The tenant model, the database's roles and row-level security, the cross-tenant functions, the policy cascade and the permission table (`MT-n`) |
+| [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) | The tenant model, the database's roles and row-level security, the cross-tenant functions, the policy cascade and the permission table (`MT-n`). What building it settled is in its last section |
 | [docs/spec/defender-baseline.md](docs/spec/defender-baseline.md) | Every managed Defender setting, its values and built-in default, and what the agent does when something else owns it (`DF-n`) |
 | [docs/spec/defender-baseline-sources.md](docs/spec/defender-baseline-sources.md) | What each page of Microsoft's documentation said on the day the baseline was written. Replaced as a whole, with its date, when the baseline is revised |
 | `docs/spec/patching.md` | Rings, windows and reboots (`P3.2`) |
-| `docs/schema.md` | Each table and index, and the size arithmetic for metrics (`P0.6`) |
+| [docs/schema.md](docs/schema.md) | Every table, index and function, the roles and what each may do, the audit chains, the job queue, measured sizes for metrics and measured query plans. A step that adds a table or a function adds it here |
 | `docs/design.md` | The console's visual identity and tokens (`P1.8`) |
 | `docs/security.md`, `docs/security-review.md` | Security parameters and decisions; the audit (`P1.2`, `P6.2`) |
 | `docs/release-signing.md` | How the owner creates, keeps and uses the release key (`P4.5`) |
@@ -515,7 +542,8 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | Tool | Version | Where pinned |
 | --- | --- | --- |
 | Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024, resolver 3 | `rust-toolchain.toml`; `rust-version` in the root `Cargo.toml` |
-| Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1` | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
+| Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1`. From `P0.6`, in `ownrmm-db` alone: `sqlx` `0.9.1` (PostgreSQL, the macros and the migrator; no TLS backend) and `tokio` `1.54.1` | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
+| sqlx-cli | The version of `sqlx` in `Cargo.lock` (`0.9.1`), built with the PostgreSQL driver alone. A developer's and CI's tool for `scripts/sqlx-prepare.sh`; nothing ships with it | `scripts/ci-install-sqlx-cli.sh` reads the version from `Cargo.lock` |
 | cargo-fuzz | `0.13.2` with a nightly toolchain (`nightly-2026-12-06` on the owner's Mac) and `libfuzzer-sys` `0.4.13`. A developer's tool: CI does not run it | `crates/ownrmm-proto/fuzz/Cargo.toml` and its own `Cargo.lock` |
 | Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version` and `site/.node-version`, and `engines.node` in each `package.json` |
 | pnpm | `12.18.0` | `packageManager` in `web/package.json` and `site/package.json`; `saveExact` and `engineStrict` in each `pnpm-workspace.yaml` |
@@ -528,7 +556,7 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | GitHub Actions | `actions/checkout` `v7.0.1`, `actions/cache` `v6.1.0`, `actions/setup-node` `v7.2.0`, `pnpm/action-setup` `v6.1.1`, each by commit id (read 2026-12-10) | `.github/workflows/ci.yml` |
 | actionlint | `1.7.12` in CI, with its SHA-256 | `scripts/ci-install-actionlint.sh` |
 | TLS crypto provider | Not decided. rustls defaults to `aws-lc-rs`, which needs cmake to build; `ring` is the alternative (rustls documentation, read 2026-12-10) | `P1.5` for the agent |
-| PostgreSQL | `18` | The host cluster; `postgres:18` in CI and the Docker Compose kit |
+| PostgreSQL | `18` (`18.7` on the owner's Mac, where `P0.6`'s tests ran) | The host cluster; `postgres:18` in CI and the Docker Compose kit |
 | Caddy | The host's own build, with its rate-limiting plugin | The host; the Docker Compose kit pins its own |
 | WiX | Pinned when the installer is built | `installer/` (`P4.4`) |
 | `jq`, `shellcheck`, `perl` | Any recent version (`jq` `1.8.2` and `shellcheck` `0.11.0` on the owner's Mac; CI uses its runner's) | Not pinned: `scripts/check-workspace.sh` uses only basic `jq`, and `scripts/test-check-workflows.sh` only basic `perl` |

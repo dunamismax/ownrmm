@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT set_config('transaction_read_only', 'on', true) AS read_only",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "read_only",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d89a5f52b6991a9324cb2cff0f3b6598bb4a7c6f9e07b73571c1ca821240cabe"
+}

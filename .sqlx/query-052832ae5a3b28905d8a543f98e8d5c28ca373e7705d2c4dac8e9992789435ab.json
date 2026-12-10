@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT app.x_presence_flush(\n               $1,\n               $2,\n               $3,\n               ARRAY(\n                   SELECT 'epoch'::timestamptz + t.ms * interval '1 millisecond'\n                   FROM unnest($4::bigint[]) WITH ORDINALITY AS t (ms, position)\n                   ORDER BY t.position\n               ),\n               $5\n           ) AS \"updated!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "updated!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "UuidArray",
+        "UuidArray",
+        "Int8Array",
+        "BoolArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "052832ae5a3b28905d8a543f98e8d5c28ca373e7705d2c4dac8e9992789435ab"
+}

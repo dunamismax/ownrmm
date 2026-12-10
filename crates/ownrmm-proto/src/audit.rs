@@ -197,8 +197,59 @@ pub enum ChainError {
     },
 }
 
+/// Verifies a chain one entry at a time, from its first entry, in order (MT-91), so that a verifier can read a
+/// long chain in pages and hold only its head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainVerifier {
+    chain: AuditChain,
+    count: u64,
+    head: [u8; 32],
+}
+
+impl ChainVerifier {
+    /// A verifier that has seen nothing of `chain` yet.
+    #[must_use]
+    pub fn new(chain: AuditChain) -> Self {
+        Self { chain, count: 0, head: GENESIS_HASH }
+    }
+
+    /// Checks the next entry against everything before it.
+    ///
+    /// # Errors
+    ///
+    /// A [`ChainError`]: any edited, removed, added or reordered entry gives one. The verifier is unchanged,
+    /// so [`Self::finish`] still says how far the chain held.
+    pub fn push(&mut self, stored: &StoredEntry) -> Result<(), ChainError> {
+        let expected = self.count + 1;
+        let seq = stored.entry.seq;
+        if seq != expected {
+            return Err(ChainError::Sequence { expected, found: seq });
+        }
+        if stored.entry.chain != self.chain {
+            return Err(ChainError::Entry { seq });
+        }
+        if stored.prev_hash != self.head {
+            return Err(ChainError::Link { seq });
+        }
+        match stored.entry.hash(&self.head) {
+            Ok(hash) if hash == stored.entry_hash => self.head = hash,
+            Ok(_) => return Err(ChainError::Hash { seq }),
+            Err(_) => return Err(ChainError::Entry { seq }),
+        }
+        self.count = expected;
+        Ok(())
+    }
+
+    /// The number of entries verified and the hash of the last, which is what an anchor is compared with
+    /// (Q-17). A chain with no entry gives 0 and [`GENESIS_HASH`].
+    #[must_use]
+    pub fn finish(&self) -> (u64, [u8; 32]) {
+        (self.count, self.head)
+    }
+}
+
 /// Verifies a whole chain, from its first entry, in order (MT-91). It returns the number of entries and the
-/// hash of the last, which is what an anchor is compared with (Q-17).
+/// hash of the last.
 ///
 /// # Errors
 ///
@@ -207,28 +258,11 @@ pub fn verify_chain<'a>(
     chain: &AuditChain,
     entries: impl IntoIterator<Item = &'a StoredEntry>,
 ) -> Result<(u64, [u8; 32]), ChainError> {
-    let mut count = 0u64;
-    let mut head = GENESIS_HASH;
+    let mut verifier = ChainVerifier::new(chain.clone());
     for stored in entries {
-        let expected = count + 1;
-        let seq = stored.entry.seq;
-        if seq != expected {
-            return Err(ChainError::Sequence { expected, found: seq });
-        }
-        if stored.entry.chain != *chain {
-            return Err(ChainError::Entry { seq });
-        }
-        if stored.prev_hash != head {
-            return Err(ChainError::Link { seq });
-        }
-        match stored.entry.hash(&head) {
-            Ok(hash) if hash == stored.entry_hash => head = hash,
-            Ok(_) => return Err(ChainError::Hash { seq }),
-            Err(_) => return Err(ChainError::Entry { seq }),
-        }
-        count = expected;
+        verifier.push(stored)?;
     }
-    Ok((count, head))
+    Ok(verifier.finish())
 }
 
 #[cfg(test)]
@@ -342,6 +376,30 @@ mod tests {
         let last = stored.last().expect("five entries").entry_hash;
         assert_eq!(verify_chain(&AuditChain::Tenant(id(1)), &stored), Ok((5, last)));
         assert_eq!(verify_chain(&AuditChain::Tenant(id(1)), &[]), Ok((0, GENESIS_HASH)));
+    }
+
+    #[test]
+    fn mt_91_a_chain_read_in_pages_verifies_as_it_does_whole() {
+        let tenant = AuditChain::Tenant(id(1));
+        let stored = chain(7);
+        let mut verifier = ChainVerifier::new(tenant.clone());
+        for page in stored.chunks(3) {
+            for entry in page {
+                assert_eq!(verifier.push(entry), Ok(()));
+            }
+        }
+        assert_eq!(Ok(verifier.finish()), verify_chain(&tenant, &stored));
+
+        // A refused entry changes nothing: the verifier still says how far the chain held.
+        let mut verifier = ChainVerifier::new(tenant);
+        for entry in stored.iter().take(2) {
+            assert_eq!(verifier.push(entry), Ok(()));
+        }
+        let held = verifier.finish();
+        let skipped = stored.get(3).expect("a fourth entry");
+        assert_eq!(verifier.push(skipped), Err(ChainError::Sequence { expected: 3, found: 4 }));
+        assert_eq!(verifier.finish(), held);
+        assert_eq!(held.0, 2);
     }
 
     #[test]

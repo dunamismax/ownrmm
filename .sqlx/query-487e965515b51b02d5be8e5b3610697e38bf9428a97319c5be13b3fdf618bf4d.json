@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH key AS (\n                 INSERT INTO app.device_keys (id, tenant_id, device_id, public_key, created_at)\n                 VALUES ($1, $2, $1, $3, 'epoch'::timestamptz + $6::bigint * interval '1 millisecond')\n                 ON CONFLICT (public_key) DO NOTHING\n                 RETURNING device_id\n             )\n             INSERT INTO app.devices (id, tenant_id, site_id, enrollment_token_id, enrolled_at)\n             SELECT key.device_id, $2, $4, $5, 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'\n             FROM key",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "487e965515b51b02d5be8e5b3610697e38bf9428a97319c5be13b3fdf618bf4d"
+}

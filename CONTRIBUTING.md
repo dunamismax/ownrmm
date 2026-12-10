@@ -18,7 +18,8 @@ Every version is pinned exactly, and a check fails on any other.
 | `jq` | any recent | `scripts/check-workspace.sh` reads `cargo metadata` with it |
 | `shellcheck`, `actionlint` | any recent | lint the shell scripts and the GitHub Actions workflows |
 | `perl` | any recent | ships with macOS and Linux; one script test edits files with it |
-| PostgreSQL | `18` | needed from `P0.6`, when the first migrations land |
+| PostgreSQL | `18` | any local server; the database tests make and drop their own databases beside the one `OWNRMM_TEST_DATABASE_URL` names |
+| sqlx-cli | the version of `sqlx` in `Cargo.lock` | `./scripts/ci-install-sqlx-cli.sh`; needed only to change a query or a migration |
 | Git | any recent | |
 
 On macOS with Homebrew:
@@ -81,7 +82,22 @@ The workspace is seven crates under [crates/](crates/), and the compiler and `sc
 2. Add its row, and a row for every crate it brings in, to [licenses/rust-crates.md](licenses/rust-crates.md), with versions and licenses read from `cargo metadata --locked`. Confirm each license is compatible with MIT.
 3. For a direct dependency of `ownrmm-agent-core` or `ownrmm-agent`, add a row to [licenses/agent-dependencies.md](licenses/agent-dependencies.md) saying why the agent needs it. Every crate there runs as `SYSTEM` on every endpoint, so the bar is high.
 
-From `P0.6` the database tests will need a disposable database whose name contains `test`; this section gains the commands when that step lands.
+### The database
+
+`ownrmm-db` is the only crate that holds SQL. [docs/schema.md](docs/schema.md) explains every table, index and function, and [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) is what they are built from.
+
+```sh
+createdb ownrmm_test                                         # once
+export OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test
+cargo test -p ownrmm-db --locked
+```
+
+- The tests never write to the database that variable names. Each test makes a database of its own beside it, with the three roles the host would make (`crates/ownrmm-db/provision/`), applies every migration as the migration role, and drops it all when it passes. The role in the URL must therefore be allowed to create databases and roles, and the database's name must contain `test`: any other name is refused.
+- With the variable unset, each database test prints `SKIPPED` and passes without having run. Set it. CI's Linux job sets `OWNRMM_TEST_DATABASE_REQUIRED=1` as well, which makes an unset variable a failure.
+- A build needs no database: the query macros read `.sqlx/`. After changing a query or a migration, run `./scripts/sqlx-prepare.sh` and commit `.sqlx/`; CI runs it with `--check`. `./scripts/sqlx-prepare.sh --keep` leaves a migrated database in place and prints a `DATABASE_URL` for it, to write queries against.
+- **Never edit a migration that has been applied anywhere.** Add a new file. sqlx stores each file's checksum and refuses to run when one has changed.
+- **A new table** goes in its migration, in [docs/schema.md](docs/schema.md), and in the list it belongs to in `crates/ownrmm-db/src/tests/mod.rs`. The catalog tests fail until it is in all three, and a tenant-owned table needs a row for each fixture tenant in `seed_tenant` there, so that the isolation tests have something to try.
+- **A new query** is a method on `TenantTx` that names `tenant_id` in its `WHERE` clause. Row-level security is the second barrier, not the first.
 
 ## Web
 

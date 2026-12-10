@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.audit_events\n                 (id, tenant_id, seq, time_ms, actor_kind, actor_id, action, target_kind, target_id, detail,\n                  prev_hash, entry_hash)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::json, $11, $12)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1d7a407f1496990ffde08d6ac3eff01e8deb9db762b55ac2c8179f3fbb443d57"
+}

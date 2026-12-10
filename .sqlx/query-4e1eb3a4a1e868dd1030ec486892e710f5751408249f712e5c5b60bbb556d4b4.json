@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.sa_view_uses (session_id, view, hour)\n         VALUES ($1, $2, date_trunc('hour', 'epoch'::timestamptz + $3::bigint * interval '1 millisecond', 'UTC'))\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4e1eb3a4a1e868dd1030ec486892e710f5751408249f712e5c5b60bbb556d4b4"
+}

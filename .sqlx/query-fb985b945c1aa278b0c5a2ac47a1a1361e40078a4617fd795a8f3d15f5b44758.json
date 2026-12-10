@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT true AS \"found!\"\n               FROM app.operators AS o\n               JOIN app.sessions AS s ON s.operator_id = o.id\n               WHERE o.id = $1 AND s.id = $2 AND o.is_super_admin AND o.disabled_at IS NULL\n                 AND s.revoked_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "found!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fb985b945c1aa278b0c5a2ac47a1a1361e40078a4617fd795a8f3d15f5b44758"
+}

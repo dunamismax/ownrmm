@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.platform_state SET presence_epoch = presence_epoch + 1 WHERE singleton RETURNING presence_epoch",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "presence_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "presence_epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8a21827b87a11a9993cd220eb23f02b66343df64889624ccfb2e12e31ee2035c"
+}

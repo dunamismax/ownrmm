@@ -46,8 +46,14 @@ add_workspace_dep() {
 }
 
 # Creates an empty local crate standing in for a third-party crate of that name.
+# A crate the workspace already pins (sqlx and tokio, from P0.6) is used as it
+# is: a second declaration would be a duplicate key, and the real crate proves
+# more than a stand-in.
 fake_crate() {
   local name="$1"
+  if grep -Eq "^$name = " "$WORK/Cargo.toml"; then
+    return 0
+  fi
   mkdir -p "$WORK/fake/$name/src"
   printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n' "$name" > "$WORK/fake/$name/Cargo.toml"
   printf '//! A stand-in.\n' > "$WORK/fake/$name/src/lib.rs"
@@ -178,9 +184,10 @@ add_dep ownrmm-server '[dependencies]' 'sqlx.workspace = true'
 relock
 expect_fail "the server depending on sqlx directly" "only ownrmm-db depends on sqlx directly"
 
+# The workspace as it is: ownrmm-db depends on sqlx, and the server and the
+# operator tool reach it through ownrmm-db. Before P0.6 this case added sqlx.
 new_case
-fake_crate sqlx
-add_dep ownrmm-db '[dependencies]' 'sqlx.workspace = true'
+grep -Fxq 'sqlx.workspace = true' "$WORK/crates/ownrmm-db/Cargo.toml" || add_dep ownrmm-db '[dependencies]' 'sqlx.workspace = true'
 relock
 expect_pass "ownrmm-db depending on sqlx, and the server reaching it through ownrmm-db"
 

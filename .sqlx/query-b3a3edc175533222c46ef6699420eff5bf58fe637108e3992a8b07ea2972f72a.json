@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n             SET state = 'expired',\n                 finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 secret_env_sealed = NULL,\n                 secret_key_version = NULL,\n                 lease_until = NULL\n             WHERE tenant_id = $1 AND id = $2 AND state IN ('queued', 'sent')\n               AND expires_at <= 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3a3edc175533222c46ef6699420eff5bf58fe637108e3992a8b07ea2972f72a"
+}

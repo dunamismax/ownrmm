@@ -125,6 +125,9 @@ jobs:
           --health-retries 12
     env:
       OWNRMM_TEST_DATABASE_URL: postgres://postgres@localhost:5432/ownrmm_test
+      # Without the URL the database tests skip. Here that would be a pass that
+      # proved nothing, so a missing URL is a failure in this job.
+      OWNRMM_TEST_DATABASE_REQUIRED: "1"
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,6 +145,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
+            ~/.cargo/bin/sqlx
+            ~/.cargo/bin/cargo-sqlx
           key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
       - name: cargo fmt
@@ -165,6 +170,14 @@ jobs:
         run: |
           cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings
           cargo test -p ownrmm-proto --all-features --locked
+
+      # The query macros build from .sqlx/ and never from a database. This applies
+      # the migrations to a throwaway database, as the owner role, and fails if
+      # .sqlx/ is not exactly what the queries and the schema give today.
+      - name: Check sqlx's offline metadata against the migrations
+        run: |
+          ./scripts/ci-install-sqlx-cli.sh
+          ./scripts/sqlx-prepare.sh --check
 
       - name: The dependency walls and workspace rules
         run: ./scripts/check-workspace.sh

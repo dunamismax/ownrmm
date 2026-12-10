@@ -1,0 +1,289 @@
+//! A throwaway PostgreSQL database for each test, provisioned and migrated the way the owner's host does it.
+//!
+//! Compiled for this crate's own tests and, behind the `test-support` feature, for the tests of the server and
+//! the operator tool. It is never part of a release build.
+//!
+//! `OWNRMM_TEST_DATABASE_URL` names a database whose name contains `test`, on a PostgreSQL 18 server, as a role
+//! that may create databases and roles. That database itself is never written to: each test gets a database
+//! of its own beside it, named `<base>_t<time><random>`, with the three roles of MT-18 derived from that name,
+//! schema `app` and the owner's default privileges (`provision/`), and every migration applied by the migration
+//! role. A test's tables therefore live in schema `app`, as production's do, and no two tests share a row.
+//!
+//! A test that finishes drops its database and roles ([`TestDatabase::destroy`]). One that panics leaves them
+//! behind, and the next run removes any that are more than an hour old.
+
+use std::future::Future;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::{AssertSqlSafe, Connection};
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
+
+use crate::db::Db;
+
+/// The variable that names the database tests may work beside.
+pub const URL_VARIABLE: &str = "OWNRMM_TEST_DATABASE_URL";
+
+/// Set to anything, this makes a missing [`URL_VARIABLE`] a failure and not a skip. CI's Linux job sets it, so
+/// the database tests can never pass there by not running.
+pub const REQUIRED_VARIABLE: &str = "OWNRMM_TEST_DATABASE_REQUIRED";
+
+const CLUSTER_SQL: &str = include_str!("../provision/cluster.sql");
+const DATABASE_SQL: &str = include_str!("../provision/database.sql");
+
+/// At most this many test databases exist at once in one test process: each holds a few connections, and a
+/// development machine's PostgreSQL allows about a hundred.
+static GATE: Semaphore = Semaphore::const_new(4);
+static SWEPT: OnceCell<()> = OnceCell::const_new();
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Whether tests may use a database of this name: only one that says `test` in its name, so that a mistyped
+/// variable can never point the tests at real data.
+#[must_use]
+pub fn is_test_database_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.contains("test")
+        && name.len() <= 24
+        && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// Runs a test's future to its end on a runtime with several threads, so that concurrent tasks really compete.
+///
+/// # Panics
+///
+/// If no runtime can be started.
+pub fn run<F: Future>(future: F) -> F::Output {
+    match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
+        Ok(runtime) => runtime.block_on(future),
+        Err(error) => panic!("no runtime for a database test: {error}"),
+    }
+}
+
+/// One throwaway database, provisioned and migrated.
+pub struct TestDatabase {
+    name: String,
+    password: String,
+    /// The superuser's settings, pointed at the base database: used to create and drop.
+    base: PgConnectOptions,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl std::fmt::Debug for TestDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestDatabase").field("name", &self.name).finish_non_exhaustive()
+    }
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+/// Sixty-four bits that differ between runs and between threads, with no random-number crate: the standard
+/// library seeds each `RandomState` from the operating system.
+fn random_bits() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u32(std::process::id());
+    hasher.finish()
+}
+
+fn statements(file: &str, name: &str, password: &str) -> Vec<String> {
+    let rendered =
+        file.replace("{db}", name).replace("{web_password}", password).replace("{migration_password}", password);
+    let without_comments: String =
+        rendered.lines().filter(|line| !line.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+    without_comments.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect()
+}
+
+async fn execute_each(connection: &mut PgConnection, statements: Vec<String>) {
+    for statement in statements {
+        if let Err(error) = sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await {
+            // Never the statement: two of them carry a password.
+            panic!("provisioning a test database failed: {}", crate::Error::from(error));
+        }
+    }
+}
+
+async fn drop_database(connection: &mut PgConnection, name: &str) {
+    let mut drops = vec![format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")];
+    for role in ["web", "migration", "bypass", "owner"] {
+        drops.push(format!("DROP ROLE IF EXISTS {name}_{role}"));
+    }
+    for statement in drops {
+        // Best effort: another process may be dropping the same leftover.
+        let _ = sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await;
+    }
+}
+
+/// Removes what earlier runs left behind when a test panicked: databases of this harness's naming that are more
+/// than an hour old.
+async fn sweep(base: &PgConnectOptions, base_name: &str) {
+    let Ok(mut connection) = PgConnection::connect_with(base).await else {
+        return;
+    };
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE datname LIKE $1 || '\\_t%'")
+            .bind(base_name)
+            .fetch_all(&mut connection)
+            .await
+            .unwrap_or_default();
+    let now = unix_seconds();
+    for name in names {
+        let Some(suffix) = name.strip_prefix(base_name).and_then(|rest| rest.strip_prefix("_t")) else {
+            continue;
+        };
+        let made = suffix.get(..8).and_then(|hex| u64::from_str_radix(hex, 16).ok());
+        if suffix.len() == 16 && made.is_some_and(|made| made + 3600 < now) {
+            drop_database(&mut connection, &name).await;
+        }
+    }
+    let _ = connection.close().await;
+}
+
+impl TestDatabase {
+    /// Makes a database for one test. `None` means the test must return at once without asserting anything:
+    /// [`URL_VARIABLE`] is not set, and a line on standard error says so.
+    ///
+    /// # Panics
+    ///
+    /// If the variable is not set and [`REQUIRED_VARIABLE`] is; if it names a database whose name does not
+    /// contain `test`; or if the database cannot be provisioned or migrated.
+    pub async fn create() -> Option<Self> {
+        let Ok(url) = std::env::var(URL_VARIABLE) else {
+            assert!(
+                std::env::var_os(REQUIRED_VARIABLE).is_none(),
+                "{URL_VARIABLE} is not set, and {REQUIRED_VARIABLE} says the database tests must run"
+            );
+            eprintln!("SKIPPED: {URL_VARIABLE} is not set, so this database test did not run");
+            return None;
+        };
+        let Ok(base) = PgConnectOptions::from_str(&url) else {
+            panic!("{URL_VARIABLE} is not a PostgreSQL connection string");
+        };
+        let base_name = base.get_database().unwrap_or_default().to_owned();
+        assert!(
+            is_test_database_name(&base_name),
+            "{URL_VARIABLE} must name a database whose name contains 'test' (lower-case letters, digits and \
+             underscores, at most 24 characters); refusing any other"
+        );
+        let permit = match GATE.acquire().await {
+            Ok(permit) => permit,
+            Err(error) => panic!("the test gate is closed: {error}"),
+        };
+        SWEPT.get_or_init(|| sweep(&base, &base_name)).await;
+
+        let bits = random_bits();
+        let name = format!("{base_name}_t{:08x}{:08x}", unix_seconds() & 0xffff_ffff, bits & 0xffff_ffff);
+        let password = format!("{:016x}{:016x}", random_bits(), bits);
+        let database = Self { name, password, base, _permit: permit };
+
+        let mut connection = database.connect_as_superuser(false).await;
+        execute_each(&mut connection, statements(CLUSTER_SQL, &database.name, &database.password)).await;
+        let _ = connection.close().await;
+        let mut connection = database.connect_as_superuser(true).await;
+        execute_each(&mut connection, statements(DATABASE_SQL, &database.name, &database.password)).await;
+        let _ = connection.close().await;
+
+        if let Err(error) = crate::migrate::migrate_with(database.migration_options()).await {
+            panic!("migrating a test database failed: {error}");
+        }
+        Some(database)
+    }
+
+    /// The database's name. The three roles are this name with `_owner`, `_web` and `_migration` (MT-18).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn url(&self, role: &str) -> String {
+        let host = self.base.get_host();
+        let port = self.base.get_port();
+        let (name, password) = (&self.name, &self.password);
+        if host.starts_with('/') {
+            format!("postgres://{name}_{role}:{password}@localhost:{port}/{name}?host={host}")
+        } else {
+            format!("postgres://{name}_{role}:{password}@{host}:{port}/{name}")
+        }
+    }
+
+    /// The web role's connection string: what `ownrmm-server serve` is given.
+    #[must_use]
+    pub fn web_url(&self) -> String {
+        self.url("web")
+    }
+
+    /// The migration role's connection string: what `ownrmm-server migrate` and the maintenance commands of
+    /// `ownrmm-cli` are given.
+    #[must_use]
+    pub fn migration_url(&self) -> String {
+        self.url("migration")
+    }
+
+    /// A pool as the web role.
+    ///
+    /// # Panics
+    ///
+    /// If the database cannot be reached.
+    pub async fn connect(&self, max_connections: u32) -> Db {
+        match Db::connect_with(self.web_options(), max_connections).await {
+            Ok(db) => db,
+            Err(error) => panic!("connecting to a test database as the web role failed: {error}"),
+        }
+    }
+
+    /// Drops the database and its roles. Call it as a test's last step.
+    pub async fn destroy(self) {
+        let mut connection = self.connect_as_superuser(false).await;
+        drop_database(&mut connection, &self.name).await;
+        let _ = connection.close().await;
+    }
+
+    pub(crate) fn web_options(&self) -> PgConnectOptions {
+        self.base.clone().database(&self.name).username(&format!("{}_web", self.name)).password(&self.password)
+    }
+
+    pub(crate) fn migration_options(&self) -> PgConnectOptions {
+        self.base.clone().database(&self.name).username(&format!("{}_migration", self.name)).password(&self.password)
+    }
+
+    /// A connection as the role [`URL_VARIABLE`] names, which bypasses every privilege and policy: for a test
+    /// to arrange what the server's role cannot, and to look at what it did.
+    pub(crate) async fn connect_as_superuser(&self, to_test_database: bool) -> PgConnection {
+        let options = if to_test_database { self.base.clone().database(&self.name) } else { self.base.clone() };
+        match PgConnection::connect_with(&options).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                panic!("connecting to PostgreSQL as the test's superuser failed: {}", crate::Error::from(error))
+            }
+        }
+    }
+
+    /// A pool as a role that has the web role's grants and `BYPASSRLS`, so that only a statement's own tenant
+    /// condition holds it (MT-27, MT-75). The role exists in tests alone.
+    #[cfg(test)]
+    pub(crate) async fn connect_bypassing_row_security(&self, max_connections: u32) -> Db {
+        let name = &self.name;
+        let password = &self.password;
+        let mut connection = self.connect_as_superuser(true).await;
+        let statements = vec![
+            format!("CREATE ROLE {name}_bypass LOGIN NOINHERIT BYPASSRLS PASSWORD '{password}'"),
+            format!("GRANT CONNECT ON DATABASE {name} TO {name}_bypass"),
+            format!("ALTER ROLE {name}_bypass IN DATABASE {name} SET search_path = app, pg_catalog"),
+            format!("GRANT USAGE ON SCHEMA app TO {name}_bypass"),
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA app TO {name}_bypass"),
+            format!("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA app TO {name}_bypass"),
+        ];
+        execute_each(&mut connection, statements).await;
+        let _ = connection.close().await;
+        let options = self.base.clone().database(name).username(&format!("{name}_bypass")).password(password);
+        match Db::connect_with(options, max_connections).await {
+            Ok(db) => db,
+            Err(error) => panic!("connecting to a test database as the bypass role failed: {error}"),
+        }
+    }
+}
