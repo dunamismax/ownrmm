@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-10 (after the owner's answers to Q-25 to Q-38)
+
+**2026-12-10 · `P0.1` finished: the workspace skeleton and pinned toolchains (pushed; nothing to deploy).**
+
+- **Built:** `LICENSE` (MIT), `.gitignore`, `.gitattributes`; a Cargo workspace of seven crates on Rust `1.99.1` that compile with a doc comment and nothing else; `scripts/check-workspace.sh` and its own test; `web/` as a static SvelteKit `3.4.0` placeholder on the host baseline; `CONTRIBUTING.md`; and `licenses/`. `AGENTS.md` sections 4, 6, 7, 8, 13 and 14 now say what was actually run and pinned. The step is in `docs/build-history.md`.
+- **Chosen here, within the plan** (each is in `AGENTS.md`): no third-party crate is pinned until first use; `unwrap` and `expect` are clippy errors outside tests; `ownrmm-agent` carries its own lint tables because `forbid` cannot be relaxed; the wall script also refuses an eighth crate, a direct `sqlx` dependency outside `ownrmm-db`, and any operating-system TLS crate in the agent (D-10).
+- **The console under the strict policy:** SvelteKit writes an inline start-up script and an inline style on its route announcer. The build moves the first into a file and strips the second, then `scripts/check-csp.js` fails on anything inline or third-party. The security headers are listed once, in `web/scripts/lib/security-headers.js`.
+- **Not done, on purpose:** no CI (`P0.2`), no `site/` (`P0.7`), no `docs/spec/` (`P0.4`). The Rust skeleton was built and tested on macOS only; Windows and Linux first build it in `P0.2`'s CI.
+- **Next:** `P0.2` and `P0.4`, in either order or side by side. A single session takes `P0.2` first, so that every later push is checked on Linux and Windows.
+
 ## 2026-12-10 · `P0.4` finished (Phase 0 · Foundations)
 
 - [x] **P0.4 · The four specs** · Track P · Depends on: none

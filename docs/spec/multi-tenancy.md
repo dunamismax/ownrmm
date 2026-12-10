@@ -203,7 +203,7 @@ Each setting's family spec declares which kind it is.
 | Add or remove their own passkey, change their password or TOTP | yes | yes | yes | yes | yes (MT-71) |
 
 - **MT-68.** A technician may open an interactive terminal only in a tenant whose settings allow it, which they do not by default (D-7: "where allowed").
-- **MT-69.** D-7 does not name reboots or the RustDesk installer. This spec treats both as built-in actions of the same kind as an approved library script, so a technician may use them. That reading is recorded as Q-25 in `BUILD.md` and stands until the owner says otherwise.
+- **MT-69.** D-7 does not name reboots or the RustDesk installer. This spec treats both as built-in actions of the same kind as an approved library script, so a technician may use them. The owner confirmed that reading on 2026-12-10 (Q-25 in `BUILD.md`).
 - **MT-70.** A version of a library script is **approved for technicians** or not, by whoever may edit that library. An edit makes a new version, which is not approved until it is approved. A technician can run only an approved version, and only with parameters of the types the script declares (`P1.4`).
 - **MT-71.** D-14 lists five high-risk actions. The table asks for step-up on these as well, because D-14's reason applies to each: without it, a stolen session reaches the same end by a side door ([threat-model.md](threat-model.md#6-what-remains), items 4 and 5).
   - Creating, editing or approving a library script, a tenant's or the global one, and creating, editing or deleting a schedule or a triggered remediation. A script written into a library and then run, or set to run later, is an ad-hoc script by another name.
@@ -213,9 +213,9 @@ Each setting's family spec declares which kind it is.
   - Revoking a device, and archiving a tenant. A revoked machine returns only when someone enrolls it again by hand, so a stolen session could otherwise cut a whole tenant off.
   - Changing one's own passkeys, password or TOTP.
 
-  These add checks and remove none. They are recorded as Q-26 in `BUILD.md` as a proposed default, and stand until the owner decides.
+  These add checks and remove none. The owner confirmed them on 2026-12-10 (Q-26 in `BUILD.md`).
 - **MT-72.** Every action in the table that changes anything writes an audit event (MT-45, MT-46) in the transaction that makes the change. An action that only reads writes one where D-15 names it (a terminal session, a RustDesk launch) or where it crosses tenants (MT-44).
-- **MT-88.** D-7 gives an `auditor` compliance, patch state, inventory and the audit log, and does not give them what a script printed. Job output can hold personal or clinical data (Q-11), so the table keeps it from auditors and gives a technician only the output of jobs a technician could have started. The audit log still shows an auditor that a job ran and the hash of its output.
+- **MT-88.** D-7 gives an `auditor` compliance, patch state, inventory and the audit log, and does not give them what a script printed. Job output can hold personal or clinical data (Q-11), so the table keeps it from auditors and gives a technician only the output of jobs a technician could have started. The audit log still shows an auditor that a job ran and the hash of its output. The owner confirmed this on 2026-12-10 (Q-32 in `BUILD.md`).
 - **MT-89.** A schedule or a triggered remediation names one version of one library script. It runs with its author's authority: it stops, and the server raises an alert, when its author no longer holds a role that could start that script, or when that version loses its approval.
 
 ## 11. What the tests prove
@@ -260,6 +260,7 @@ Done on 2026-12-10, by the author and by one independent reading that checked ev
 - PostgreSQL details: no `ON DELETE SET NULL` (MT-16); the migration tool's own table (MT-19); temporary tables (MT-21); the `LISTEN` connection counts against the role's limit (MT-23); `EXECUTE` revoked where a function is created (MT-35); sweeps commit before work begins (MT-41); foreign keys and unique indexes are checked without regard to row-level security, and why the composite keys make that harmless (MT-82, MT-17).
 - Section 11 gained the proofs that were missing: step-up for every marked row, one audit event for each change, the isolation tests run again with row-level security bypassed, and the constraints themselves (MT-75 to MT-81, MT-90).
 
-**Proposed, for the owner**
+**Proposed, and confirmed by the owner on 2026-12-10**
 
-- Step-up now also covers revoking a device, archiving a tenant and schedules (MT-71). Like the rest of MT-71 this is Q-26 in `BUILD.md`.
+- Step-up now also covers revoking a device, archiving a tenant and schedules (MT-71). Like the rest of MT-71 this was Q-26 in `BUILD.md`.
+- A technician may reboot a machine and run RustDesk's verified installer (MT-69, Q-25), and an auditor does not read script output (MT-88, Q-32).

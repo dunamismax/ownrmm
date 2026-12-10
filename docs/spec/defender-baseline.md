@@ -120,7 +120,7 @@ The "Applies to" column is taken from the table Microsoft prints for management 
 - **DF-26.** *A rule this document does not list.* When the machine reports a rule GUID that is not in the table, the agent reports it with its state and leaves it alone. The list is Microsoft's to extend; this document is revised from the current page when it does.
 - **DF-27.** *Dependencies.* Three rules need cloud-delivered protection to work at all (the table's "Cloud" column), and every rule needs Defender active with real-time protection on (sources, section 1.6). DF-18 applies: the agent writes the rule and reports the unmet dependency.
 - **DF-28.** *Exclusions for rules.* `asr_exclusions` is the global list that every rule honours, written through `AttackSurfaceReductionOnlyExclusions`. Seven rules do not honour ordinary Defender file and folder exclusions (the table's column), so an entry in `exclusion_paths` does not exempt anything from them. Every rule honours Defender's *process* exclusions (sources, section 1.6), so one entry in `exclusion_processes` weakens all 19 rules at once; the console says so where one is added.
-- **DF-29.** *Per-rule exclusions.* D-17 asks for exclusions for each rule. Microsoft documents per-rule exclusions as available only through Group Policy (and its registry settings), Intune, and the Defender portal, and not through `Set-MpPreference` or WMI (sources, section 1.7). The policy schema carries `asr_rule_exclusions`, a map from rule GUID to a set of paths (larger is weaker). Until the owner decides Q-28 and `P2.2` has verified a way to apply it on a lab machine, every entry of it is not applicable, with the reason `no_local_interface`, to the server and to the agent alike, and the console says so where it is edited. The global list of DF-28 is the working alternative.
+- **DF-29.** *Per-rule exclusions.* D-17 asks for exclusions for each rule. Microsoft documents per-rule exclusions as available only through Group Policy (and its registry settings), Intune, and the Defender portal, and not through `Set-MpPreference` or WMI (sources, section 1.7). The policy schema carries `asr_rule_exclusions`, a map from rule GUID to a set of paths (larger is weaker). The owner decided on 2026-12-10 that 1.0 applies the global list of DF-28 and that the agent does not write the Group Policy registry value itself (Q-28). Unless `P2.2` verifies a supported way to apply it on a lab machine, every entry of it is not applicable, with the reason `no_local_interface`, to the server and to the agent alike, and the console says so where it is edited. The global list of DF-28 is the working alternative.
 
 ## 6. Exclusions
 
@@ -255,3 +255,9 @@ Done on 2026-12-10, by the author and by one independent reading that checked ev
 **Made precise**
 
 - One state for each setting, in a fixed order, with an unmet dependency reported beside it (DF-56); the cycle's order, deadline and behaviour when Defender stops half-way (DF-50, DF-51); flapping caught over seven days, not three cycles running (DF-53); what the cache must hold (DF-55); the agent reports and the server alerts, with bounds (DF-62); effective limits and validation for exclusions (DF-30); values read that this document does not offer (DF-16).
+
+## The owner's answers, 2026-12-10
+
+- **Per-rule exclusions (Q-28).** 1.0 applies the global list; per-rule entries are stored and not applied unless `P2.2` verifies a supported local way (DF-29).
+- **Built-in values (Q-30).** The owner confirmed that network protection and PUA protection start in `audit` (DF-17).
+- **Windows Server (Q-31).** The owner confirmed that a server is left alone until an operator declares its primary antivirus (DF-60).
