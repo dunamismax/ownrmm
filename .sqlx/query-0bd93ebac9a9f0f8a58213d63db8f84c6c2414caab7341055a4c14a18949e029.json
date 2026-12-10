@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.operator_tenant_roles (id, tenant_id, operator_id, role, granted_by, granted_at)\n             VALUES ($1, $2, $3, $4, $5, 'epoch'::timestamptz + $6::bigint * interval '1 millisecond')\n             ON CONFLICT (tenant_id, operator_id) DO UPDATE\n             SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, granted_at = EXCLUDED.granted_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0bd93ebac9a9f0f8a58213d63db8f84c6c2414caab7341055a4c14a18949e029"
+}

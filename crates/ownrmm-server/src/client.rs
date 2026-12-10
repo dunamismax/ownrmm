@@ -37,6 +37,16 @@ impl fmt::Debug for Salt {
     }
 }
 
+/// What a [`ClientKey`] made by [`ClientKey::of_name`] is the key of. The numbers differ from the `4` and `6`
+/// that begin an address's hash input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameKind {
+    /// An e-mail address a sign-in attempt named, whether or not an operator has it.
+    Account = 0xa1,
+    /// An operator's identifier.
+    Operator = 0xa2,
+}
+
 /// A client address as a rate limit knows it: the first 16 bytes of SHA-256 over the salt and the address.
 ///
 /// An IPv4 address is hashed whole, and an IPv6 address by its `/64` (AGENTS.md section 11), since one
@@ -67,6 +77,21 @@ impl ClientKey {
             // An IPv4 address always has `v4` set.
             (None, IpAddr::V4(_)) => {}
         }
+        let digest = sha256(&input);
+        let mut key = [0_u8; 16];
+        key.copy_from_slice(digest.get(..16).unwrap_or(&[0; 16]));
+        Self(key)
+    }
+
+    /// The key of something that is not an address but is limited the same way: an account that a sign-in
+    /// names, or an operator who is proving a second factor. `kind` keeps the two apart, and apart from every
+    /// address, whose hash input never starts with it.
+    #[must_use]
+    pub fn of_name(salt: &Salt, kind: NameKind, name: &[u8]) -> Self {
+        let mut input = Vec::with_capacity(32 + 1 + name.len());
+        input.extend_from_slice(&salt.0);
+        input.push(kind as u8);
+        input.extend_from_slice(name);
         let digest = sha256(&input);
         let mut key = [0_u8; 16];
         key.copy_from_slice(digest.get(..16).unwrap_or(&[0; 16]));

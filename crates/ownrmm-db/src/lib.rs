@@ -6,11 +6,14 @@
 //!
 //! The connection pool is private to this crate (MT-25). A tenant-owned table is reached only through a
 //! [`TenantTx`], which a [`TenantScope`] opens and which sets the tenant before anything else; the few lookups
-//! that must run before the tenant is known, or across tenants, are in [`cross_tenant`]. No function here reads
-//! the clock or makes an identifier: the caller passes both in, so every test is deterministic.
+//! that must run before the tenant is known, or across tenants, are in [`cross_tenant`]. The platform's own rows
+//! (operators, their credentials and their sessions) are reached through [`platform`], and [`credentials`] says
+//! how each secret is made, kept and checked. No function here reads the clock or makes an identifier: the
+//! caller passes both in, so every test is deterministic.
 
 mod audit;
 mod convert;
+pub mod credentials;
 pub mod cross_tenant;
 mod db;
 mod devices;
@@ -18,6 +21,8 @@ mod error;
 mod jobs;
 pub mod maintenance;
 mod migrate;
+pub mod platform;
+mod roles;
 mod scope;
 mod tenants;
 
@@ -33,6 +38,7 @@ pub use devices::{Device, NewDevice};
 pub use error::{Error, ErrorKind};
 pub use jobs::{Job, JobState, NewJob};
 pub use migrate::migrate;
+pub use platform::PlatformTx;
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use tenants::{Site, Tenant};
 

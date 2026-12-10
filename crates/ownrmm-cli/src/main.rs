@@ -1,18 +1,37 @@
 //! The OwnRMM operator tool: bootstrap, enrollment tokens, the offline release signer and the audit verifier.
 //!
-//! Today it has one command, `audit verify`. The others arrive with the steps that need them (`P1.2`, `P4.5`).
+//! Today it has two commands, `bootstrap` and `audit verify`. The others arrive with the steps that need them
+//! (`P1.3`, `P4.5`).
 
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use ownrmm_db::credentials::{PASSWORD_PARAMS, PasswordHash, SealedPlace, SealingKeys, TotpSeed};
 use ownrmm_db::maintenance::{ChainProblem, ChainReport, verify_audit_chains_blocking};
+use ownrmm_db::platform::{FirstOperator, NewOperator, bootstrap_blocking, normalize_email};
 use ownrmm_proto::audit::{AuditChain, ChainError};
-use ownrmm_proto::encoding::hex_encode;
+use ownrmm_proto::encoding::{Id, hex_encode};
 
 /// The variable that holds the migration role's connection string. It is a secret, so it is read from the
 /// environment and never from the command line, where every local account could read it.
 const URL_VARIABLE: &str = "OWNRMM_MIGRATION_DATABASE_URL";
 
-const USAGE: &str = "usage: ownrmm-cli audit verify
+/// The variable that holds the web role's connection string: the server's own setting. A secret.
+const WEB_URL_VARIABLE: &str = "OWNRMM_DATABASE_URL";
+/// The variable that holds the keys of the sealed columns: the server's own setting. A secret.
+const SEALING_KEYS_VARIABLE: &str = "OWNRMM_SEALING_KEYS";
+
+const USAGE: &str = "usage: ownrmm-cli <command>
+
+  bootstrap <email> <name>
+                 Create the first operator of an instance, a super_admin, and print the password and
+                 the TOTP secret they sign in with. Both are random, made here, and shown once.
+                 It does nothing if the instance already has an operator: there is no other way to
+                 make the first one, and this way makes no second.
+                 Reads the web role's connection string from OWNRMM_DATABASE_URL and the sealing keys
+                 from OWNRMM_SEALING_KEYS, as the server does. Run it on the server, as the server's
+                 account or as root, with the server's environment file.
+                 Exits 0 if it created the operator, 1 if one exists already, 2 if it could not run.
 
   audit verify   Verify every audit chain end to end: the platform's and each tenant's.
                  Reads the migration role's connection string from OWNRMM_MIGRATION_DATABASE_URL
@@ -23,8 +42,122 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["audit", "verify"] => audit_verify(),
+        ["bootstrap", email, name] => bootstrap(email, name),
         _ => {
             eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Random bytes from the operating system, or `None`: the tool does not carry on with anything weaker.
+fn random<const N: usize>() -> Option<[u8; N]> {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// A password for the first operator: 120 random bits as 24 letters and digits, in groups of four. It is
+/// meant for a password manager, and to be changed from the console.
+fn generated_password(bytes: [u8; 15]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let mut out = String::with_capacity(29);
+    for (group, chunk) in bytes.chunks(5).enumerate() {
+        let mut word = 0_u64;
+        for byte in chunk {
+            word = (word << 8) | u64::from(*byte);
+        }
+        for position in 0..8 {
+            if position == 4 || (position == 0 && group > 0) {
+                out.push('-');
+            }
+            let index = usize::try_from((word >> (35 - 5 * position)) & 0x1f).unwrap_or(0);
+            out.push(char::from(ALPHABET.get(index).copied().unwrap_or(b'a')));
+        }
+    }
+    out
+}
+
+/// What `bootstrap` makes before it touches the database: the operator's row and both secrets, with the
+/// secrets in the form the operator is shown.
+struct Bootstrap {
+    first: FirstOperator,
+    password: String,
+    seed: TotpSeed,
+}
+
+/// Why `bootstrap` could not run. Each names what is wrong and shows no value.
+fn prepare(email: &str, name: &str, keys: &str, now_ms: u64) -> Result<Bootstrap, &'static str> {
+    let email =
+        normalize_email(email).ok_or("the e-mail address is not one: 3 to 254 visible ASCII characters with one @")?;
+    if !(1..=128).contains(&name.len()) || name.chars().any(char::is_control) {
+        return Err("the name must be 1 to 128 bytes with no control character");
+    }
+    let keys = SealingKeys::parse(keys).map_err(|_| "OWNRMM_SEALING_KEYS is not version:key entries")?;
+    let entropy = "the operating system gave no random bytes";
+    let mut id_bytes: [u8; 16] = random().ok_or(entropy)?;
+    // RFC 9562, section 5.4: a version 4 UUID.
+    id_bytes[6] = (id_bytes[6] & 0x0f) | 0x40;
+    id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
+    let id = Id::from_bytes(id_bytes);
+    let password = generated_password(random().ok_or(entropy)?);
+    let hash = PasswordHash::create(password.as_bytes(), random().ok_or(entropy)?, PASSWORD_PARAMS)
+        .map_err(|_| "the password could not be hashed")?;
+    let seed = TotpSeed::new(random().ok_or(entropy)?);
+    let totp = keys
+        .seal(SealedPlace::OperatorTotpSeed, &id, random().ok_or(entropy)?, seed.bytes())
+        .map_err(|_| "the TOTP seed could not be sealed")?;
+    let operator = NewOperator { id, email, display_name: name.to_owned(), is_super_admin: true, created_ms: now_ms };
+    Ok(Bootstrap { first: FirstOperator { operator, password: hash, totp }, password, seed })
+}
+
+/// What the operator is shown, once.
+fn credentials(made: &Bootstrap) -> String {
+    let email = &made.first.operator.email;
+    format!(
+        "Created the first operator, a super_admin: {email}\n\
+         \n\
+         Password (shown once):     {}\n\
+         TOTP secret (shown once):  {}\n\
+         For an authenticator app:  {}\n\
+         \n\
+         Add the TOTP secret to an authenticator app now, and keep the password in a password manager.\n\
+         Neither can be shown again. Signing in needs both.\n",
+        made.password,
+        made.seed.base32(),
+        made.seed.otpauth_uri("OwnRMM", email),
+    )
+}
+
+fn bootstrap(email: &str, name: &str) -> ExitCode {
+    let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let (Some(url), Some(keys)) = (variable(WEB_URL_VARIABLE), variable(SEALING_KEYS_VARIABLE)) else {
+        eprintln!("ownrmm-cli: {WEB_URL_VARIABLE} and {SEALING_KEYS_VARIABLE} must both be set");
+        return ExitCode::from(2);
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    let made = match prepare(email, name, &keys, now_ms) {
+        Ok(made) => made,
+        Err(problem) => {
+            eprintln!("ownrmm-cli: {problem}");
+            return ExitCode::from(2);
+        }
+    };
+    match bootstrap_blocking(&url, &made.first) {
+        Ok(true) => {
+            // Standard output, and nowhere else: not a log, not a file.
+            print!("{}", credentials(&made));
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("ownrmm-cli: this instance already has an operator; nothing was changed");
+            ExitCode::from(1)
+        }
+        Err(error) => {
+            // The error never carries the connection string or the database's own message.
+            eprintln!("ownrmm-cli: the first operator could not be created: {error}");
             ExitCode::from(2)
         }
     }
@@ -139,6 +272,60 @@ mod tests {
         ] {
             assert!(describe(problem).contains(words), "{problem:?}");
         }
+    }
+
+    #[test]
+    fn a_generated_password_is_24_unambiguous_characters_in_groups_of_four() {
+        let password = generated_password([0; 15]);
+        assert_eq!(password, "aaaa-aaaa-aaaa-aaaa-aaaa-aaaa");
+        let password = generated_password([0xff; 15]);
+        assert_eq!(password, "9999-9999-9999-9999-9999-9999");
+        // Every bit of the 15 bytes is in the text: two inputs that differ in one bit differ in one character.
+        let mut bytes = [0x5a; 15];
+        let first = generated_password(bytes);
+        bytes[14] ^= 1;
+        let second = generated_password(bytes);
+        assert_eq!(first.chars().zip(second.chars()).filter(|(a, b)| a != b).count(), 1);
+        // No character that is easily mistaken for another, and inside the server's own bounds.
+        assert!(!first.contains(['l', 'o', '0', '1']), "{first}");
+        assert!(ownrmm_db::credentials::PASSWORD_BYTES.contains(&first.len()));
+    }
+
+    #[test]
+    fn bootstrap_refuses_what_it_cannot_use_and_names_no_value() {
+        let keys = format!("1:{}", "5a".repeat(32));
+        for (email, name, keys, words) in [
+            ("not an address", "Ada", keys.as_str(), "e-mail address"),
+            ("ada@example.test", "", keys.as_str(), "name"),
+            ("ada@example.test", "A\nda", keys.as_str(), "name"),
+            ("ada@example.test", "Ada", "5a5a", "OWNRMM_SEALING_KEYS"),
+        ] {
+            let problem = prepare(email, name, keys, 1).err().expect("refused");
+            assert!(problem.contains(words), "{problem}");
+            assert!(!problem.contains("5a5a"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_makes_a_super_admin_whose_secrets_are_shown_once_and_stored_only_hashed_and_sealed() {
+        let keys = format!("1:{}", "5a".repeat(32));
+        let made = prepare("Ada@Example.Test", "Ada Lovelace", &keys, 1_800_000_000_000).expect("made");
+        let operator = &made.first.operator;
+        assert_eq!((operator.email.as_str(), operator.is_super_admin), ("ada@example.test", true));
+        assert!(made.first.password.verify(made.password.as_bytes()));
+        let opened = SealingKeys::parse(&keys)
+            .expect("keys")
+            .open(SealedPlace::OperatorTotpSeed, &operator.id, &made.first.totp)
+            .expect("opens for its own row");
+        assert_eq!(opened, made.seed.bytes());
+        let shown = credentials(&made);
+        assert!(shown.contains(&made.password) && shown.contains(&made.seed.base32()), "{shown}");
+        assert!(shown.contains("otpauth://totp/OwnRMM:ada%40example.test?secret="), "{shown}");
+        // Two runs never make the same operator, password or seed.
+        let again = prepare("ada@example.test", "Ada Lovelace", &keys, 1_800_000_000_000).expect("made");
+        assert_ne!(again.first.operator.id, operator.id);
+        assert_ne!(again.password, made.password);
+        assert_ne!(again.seed, made.seed);
     }
 
     #[test]

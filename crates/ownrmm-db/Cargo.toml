@@ -15,7 +15,12 @@ test-support = []
 
 [dependencies]
 ownrmm-proto.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+hmac.workspace = true
+sha1.workspace = true
 sqlx.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 
 [lints]

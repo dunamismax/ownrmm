@@ -5,7 +5,11 @@
 //! as an argument, so its tests are deterministic.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use ownrmm_proto::encoding::Id;
 
 /// The operating system's random source failed. The server does not carry on with a weaker one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,43 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], EntropyError> {
     let mut bytes = [0_u8; N];
     getrandom::fill(&mut bytes).map_err(|_| EntropyError)?;
     Ok(bytes)
+}
+
+/// A new identifier: a version 4 UUID from the operating system's random source (MT-12, PR-16).
+///
+/// # Errors
+///
+/// [`EntropyError`] when the operating system gives no random bytes.
+pub fn new_id() -> Result<Id, EntropyError> {
+    let mut bytes: [u8; 16] = random_bytes()?;
+    // RFC 9562, section 5.4: the version and the variant.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(Id::from_bytes(bytes))
+}
+
+/// The wall clock as everything that stores or compares a time reads it: a session's expiry, the age of a
+/// step-up, a TOTP code's time step, an audit entry's time.
+///
+/// In the running server it is the system's clock and nothing else. A test moves it forward, so that an
+/// expiry or a five-minute window is reached without waiting for it.
+#[derive(Debug, Clone, Default)]
+pub struct Wall {
+    ahead_ms: Arc<AtomicU64>,
+}
+
+impl Wall {
+    /// Milliseconds since the Unix epoch (PR-15).
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        Clock::unix_ms().saturating_add(self.ahead_ms.load(Ordering::Relaxed))
+    }
+
+    /// Moves this clock forward, for a test.
+    #[cfg(test)]
+    pub(crate) fn advance_ms(&self, by_ms: u64) {
+        self.ahead_ms.fetch_add(by_ms, Ordering::Relaxed);
+    }
 }
 
 /// Time as the server reads it.
@@ -72,6 +113,28 @@ mod tests {
         let second: [u8; 32] = random_bytes().expect("random bytes");
         assert_ne!(first, second);
         assert_ne!(first, [0_u8; 32]);
+    }
+
+    #[test]
+    fn a_new_id_is_a_version_4_uuid_and_differs_each_time() {
+        let first = new_id().expect("an identifier");
+        let second = new_id().expect("an identifier");
+        assert_ne!(first, second);
+        let text = first.as_str();
+        assert_eq!(text.as_bytes()[14], b'4', "{text}");
+        assert!(matches!(text.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "{text}");
+        assert_eq!(Id::parse(text).expect("an identifier"), first);
+    }
+
+    #[test]
+    fn the_wall_clock_is_the_systems_until_a_test_moves_it() {
+        let wall = Wall::default();
+        let before = wall.now_ms();
+        assert!(before.abs_diff(Clock::unix_ms()) < 5_000);
+        wall.advance_ms(600_000);
+        assert!(wall.now_ms() >= before + 600_000);
+        // A copy of the clock is the same clock.
+        assert!(wall.clone().now_ms() >= before + 600_000);
     }
 
     #[test]

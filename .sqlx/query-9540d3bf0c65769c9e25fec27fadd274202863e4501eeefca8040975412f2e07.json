@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seed_sealed, seed_key_version, confirmed_at IS NOT NULL AS \"confirmed!\", last_step\n               FROM app.operator_totp\n               WHERE operator_id = $1\n               FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seed_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "operator_totp",
+            "name": "seed_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "seed_key_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "operator_totp",
+            "name": "seed_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "last_step",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "operator_totp",
+            "name": "last_step"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      true
+    ]
+  },
+  "hash": "9540d3bf0c65769c9e25fec27fadd274202863e4501eeefca8040975412f2e07"
+}

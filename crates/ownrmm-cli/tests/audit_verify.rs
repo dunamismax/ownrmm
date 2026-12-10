@@ -10,6 +10,8 @@ use ownrmm_db::testing::{TestDatabase, run};
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ownrmm-cli"));
     command.env_remove("OWNRMM_MIGRATION_DATABASE_URL");
+    command.env_remove("OWNRMM_DATABASE_URL");
+    command.env_remove("OWNRMM_SEALING_KEYS");
     command
 }
 
@@ -49,7 +51,7 @@ fn it_verifies_a_fresh_database_and_exits_zero() {
 fn it_stops_with_usage_or_a_reason_when_it_cannot_run() {
     let output = cli().output().expect("the program runs");
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("usage: ownrmm-cli audit verify"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("usage: ownrmm-cli <command>"));
 
     let output = cli().args(["audit", "verify", "--now"]).output().expect("the program runs");
     assert_eq!(output.status.code(), Some(2));

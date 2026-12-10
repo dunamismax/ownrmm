@@ -8,6 +8,7 @@ mod audit_chain;
 mod catalog;
 mod isolation;
 mod paths;
+mod platform;
 mod queue;
 
 use ownrmm_proto::encoding::Id;

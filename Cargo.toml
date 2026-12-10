@@ -62,9 +62,24 @@ getrandom = "=0.4.4"
 hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", default-features = false, features = ["service", "tokio"] }
 
+# Operators' credentials (P1.2), in ownrmm-db alone, so that the server and the
+# operator tool keep them the same way. Server side only, as above. Each is taken
+# without its random-source feature: a salt, a nonce and a seed are bytes the
+# caller draws and passes in. argon2 hashes a password (Argon2id, RFC 9106);
+# chacha20poly1305 seals what must be read back (XChaCha20-Poly1305); hmac and
+# sha1 compute a TOTP code (RFC 6238), and are in the tree already through sqlx;
+# subtle compares a code or a hash in constant time.
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+hmac = "=0.13.0"
+sha1 = { version = "=0.11.0", default-features = false }
+subtle = { version = "=2.6.1", default-features = false }
+
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"
-ts-rs = "=12.0.1"
+# ts-rs reads serde's attributes to name members as serde does, and warns about one it has no use for
+# (`deserialize_with`). `no-serde-warnings` silences that warning and nothing else.
+ts-rs = { version = "=12.0.1", features = ["no-serde-warnings"] }
 
 # `unsafe` is forbidden in every crate but one. ownrmm-agent cannot inherit
 # this table, because `forbid` cannot be relaxed: it repeats the table in its own
@@ -83,6 +98,15 @@ todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
+
+# Argon2 is slow by design, and many times slower unoptimised: without this a
+# debug build spends seconds on every password hash, in every test that starts a
+# server. These two crates are optimised in every profile; nothing else is.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

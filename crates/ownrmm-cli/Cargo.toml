@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 ownrmm-proto.workspace = true
 ownrmm-db.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 ownrmm-db = { workspace = true, features = ["test-support"] }

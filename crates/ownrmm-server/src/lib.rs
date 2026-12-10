@@ -1,20 +1,32 @@
 //! The OwnRMM server: the agent API and the operator API, each on its own listener (D-16).
 //!
-//! This step (`P1.1`) is the skeleton every later route stands on, and its security baseline:
+//! `P1.1` built the skeleton every route stands on, and its security baseline:
 //!
 //! - [`config`]: settings from the environment, with no secret in an error or in `Debug` output.
 //! - [`listener`]: HTTP/1.1 on a loopback port, with a cap on connections and a timeout on headers.
 //! - [`guard`]: what every request passes before a handler sees it (the proxy's mark, the client address,
 //!   the rate limit, `Origin`, the body's size) and the headers every response leaves with.
-//! - [`routes`]: every route, in one table for each listener.
+//! - [`routes`]: every route, in one table for each listener, each with what it asks of its caller.
 //! - [`ratelimit`] and [`client`]: limits keyed by a salted hash of the client address.
 //! - [`health`]: `GET /healthz`.
 //! - [`serve`]: start-up and a graceful shutdown.
 //! - [`log`]: one JSON object on a line for each event.
+//! - [`entropy`]: the clocks and the random source, and nothing else reads either.
+//!
+//! `P1.2a` built operators on it:
+//!
+//! - [`authz`]: the permission table of the spec, as data, and the one function that decides.
+//! - [`access`]: the gate between a route and its handler: the session, the tenant, the table.
+//! - [`session`] and [`password`]: the session token and its cookie, and password hashing off the runtime.
+//! - [`signin`], [`account`], [`tenants`] and [`audit_log`]: the handlers.
 //!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
 
+pub mod access;
+pub mod account;
+pub mod audit_log;
+pub mod authz;
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -24,11 +36,15 @@ pub mod headers;
 pub mod health;
 pub mod listener;
 pub mod log;
+pub mod password;
 pub mod ratelimit;
 pub mod respond;
 pub mod routes;
 pub mod serve;
+pub mod session;
+pub mod signin;
 pub mod state;
+pub mod tenants;
 
 #[cfg(test)]
 mod tests;

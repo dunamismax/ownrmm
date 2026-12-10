@@ -2,7 +2,7 @@
 
 How OwnRMM keeps one tenant's machines, policies, scripts and records apart from every other tenant's; how the server reaches the few things it must find before it knows the tenant; how policy flows down to a device; and what each of the four roles may do. `ownrmm-db` (`P0.6`) is built from sections 1 to 8, `ownrmm-policy` (`P2.1`) from section 9, and the server's authorisation (`P1.2`) from section 10.
 
-**Status:** written 2026-12-10 for `P0.4`. Sections 1 to 8 are built: `ownrmm-db` (`P0.6`, 2026-12-10), with every table and function listed in [../schema.md](../schema.md). The second pass is done; its corrections are listed [after section 11](#second-pass), and what building it made precise is in the [last section](#built).
+**Status:** written 2026-12-10 for `P0.4`. Sections 1 to 8 are built: `ownrmm-db` (`P0.6`, 2026-12-10), with every table and function listed in [../schema.md](../schema.md). Section 10 is built as far as routes exist: the server holds its table as data and enforces it on every route (`P1.2a`, 2026-12-10; [../security.md](../security.md#14-roles-and-the-permission-table)). The second pass is done; its corrections are listed [after section 11](#second-pass), and what building it made precise is in the [last section](#built).
 
 **How to read it.** Every rule has an identifier (`MT-1`, `MT-2`, ...) that never changes and is never reused. A test that proves a rule names it.
 
@@ -284,3 +284,12 @@ Done on 2026-12-10, by the author and by one independent reading that checked ev
 - **More is taken from the web role than MT-20 names:** `DELETE` on tenants, their settings and chain heads, on device keys and on script versions; `UPDATE` on stored output; `INSERT` and `DELETE` on the one-row tables. Each is a row that a rule already says is never removed or rewritten. The table is in [../schema.md](../schema.md#1-roles).
 - **A cancelled request keeps its connection until its statement ends.** Dropping a transaction rolls it back, but a statement that is running on the server runs on, and the connection is not handed out again until it has finished. The web role's 30-second statement timeout (MT-23) is what bounds that; the test of MT-76 covers it.
 - **Measured, and larger than expected:** metrics at 2,500 devices under Q-12's retention are about 23 GB ([../schema.md](../schema.md#8-metrics-and-their-size)). MT-84's key, which carries an `id` beside the natural key, is more than half of it. `P2.6` decides whether to reword MT-84 before it stores a sample.
+
+`P1.2a` built section 10 on 2026-12-10, for the routes that exist. What building it settled:
+
+- **The table in section 10 is read by a test.** `crates/ownrmm-server/src/authz.rs` holds the same rows as data, and `mt_80_the_servers_table_and_the_documents_table_are_the_same_data` reads this file and compares them cell for cell (MT-80). A change to a row is made in both, in one commit. A cell that is neither yes nor no is a condition the server knows by its exact words, so a reworded condition fails the test until the server's copy is reworded too.
+- **A refusal for a role is `403 permission_denied`, and for a missing proof `403 step_up_required`.** Only a tenant the operator holds no role in is `404` (MT-65): an operator who holds a role there already knows the tenant exists.
+- **Outside a tenant, an operator who is not a `super_admin` is judged by any one of the other three columns.** In every row of the platform's part and of the operator's own account those three cells agree, and a test holds the table to that.
+- **A cell that depends on the request fails safe (MT-64).** The handler states what it has established. Until it does, a permission under a condition is refused and a step-up under a condition is demanded.
+- **Signing in is a proof (MT-67).** The code that signs a session in is a proof of a second factor made then, by that session, so the five minutes run from sign-in. The owner has not been asked whether a sign-in should count: it is Q-44 in `BUILD.md`, with this as its default.
+- **MT-87 as built:** `PUT /api/v1/tenants/{tenant_id}/roles` answers `204` for an address nobody signs in with, byte for byte as for one somebody does, and writes no audit entry for a request that changes nothing (MT-72). A request must say `"role": null` to take a role away; leaving the member out is refused.

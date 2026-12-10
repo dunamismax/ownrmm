@@ -6,7 +6,7 @@ A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in t
 
 ## Built with
 
-Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, and `P1.1` for the server). rustls and the Argon2 and WebAuthn crates are chosen and pinned at first use.
+Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials). rustls and the WebAuthn crates are chosen and pinned at first use.
 
 Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice, except where a section names another permissive license; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
 
@@ -203,9 +203,35 @@ Every license here is MIT or Apache-2.0, or offers one of them. `matchit` is MIT
 
 `tokio-macros` runs only while the workspace is compiled.
 
+### Operators' credentials
+
+Added on 2026-12-10 (`P1.2a`), read from `cargo metadata --locked` and `cargo tree -e no-dev --target all` for `ownrmm-db`, `ownrmm-server` and `ownrmm-cli`. `argon2`, `chacha20poly1305`, `hmac`, `sha1` and `subtle` are direct dependencies of `ownrmm-db` alone, in its module `credentials`, so these are in the server and the operator tool and never in the agent: `scripts/check-workspace.sh` refuses `ownrmm-db` anywhere in an agent crate's tree. All are RustCrypto crates in pure Rust, with no C code and no build script that compiles any.
+
+- `argon2` is taken with `alloc` and `zeroize` and without `password-hash`, `getrandom` or `rand_core`: OwnRMM writes and reads the PHC string itself, strictly, and a salt is bytes the caller draws. `chacha20poly1305` is taken with `alloc` and `zeroize` and without `getrandom`: a nonce is bytes the caller draws.
+- `hmac`, `subtle`, `chacha20` and `zeroize` were linked already, through `sqlx` and `ed25519-dalek`, and have rows above; `hmac` and `subtle` are now direct dependencies of `ownrmm-db` as well. `sha1` was named in `Cargo.lock` before and built by nothing.
+- `getrandom` (in the first table) is now a direct dependency of `ownrmm-cli` too: `bootstrap` draws the first operator's password, seed, salt, nonce and identifier from the operating system.
+- `Cargo.lock` also names `password-hash` and `phc`, optional dependencies of `argon2` that no OwnRMM build compiles. They have no row.
+
+Every license here is MIT or Apache-2.0 at the taker's choice.
+
+| Crate | Version | License | Purpose |
+| --- | --- | --- | --- |
+| `aead` | `0.6.1` | MIT OR Apache-2.0 | Brought in by `chacha20poly1305` |
+| `argon2` | `0.6.0` | MIT OR Apache-2.0 | Hashes an operator's password: Argon2id (RFC 9106), at the parameters in `docs/security.md`, section 15 |
+| `base64ct` | `1.8.3` | Apache-2.0 OR MIT | Brought in by `argon2` |
+| `blake2` | `0.11.0` | MIT OR Apache-2.0 | Brought in by `argon2` |
+| `chacha20poly1305` | `0.11.0` | Apache-2.0 OR MIT | Seals a value the server must read back, such as a TOTP seed: XChaCha20-Poly1305 |
+| `cipher` | `0.5.2` | MIT OR Apache-2.0 | Brought in by `chacha20`, `chacha20poly1305` |
+| `inout` | `0.2.6` | MIT OR Apache-2.0 | Brought in by `aead`, `cipher` |
+| `poly1305` | `0.9.1` | Apache-2.0 OR MIT | Brought in by `chacha20poly1305` |
+| `sha1` | `0.11.0` | MIT OR Apache-2.0 | HMAC-SHA-1 for a TOTP code (RFC 6238), which is what authenticator apps implement. Used for nothing else |
+| `universal-hash` | `0.6.1` | MIT OR Apache-2.0 | Brought in by `poly1305` |
+
+`argon2` and `blake2` are compiled optimised in every profile (`[profile.dev.package.*]` in the root `Cargo.toml`), because an unoptimised Argon2 takes seconds for one hash.
+
 ### Tests and code generation only
 
-Never in a release build of any binary: `proptest` is a dev-dependency, and `ts-rs` is a dev-dependency and an optional dependency behind the `typescript` feature, which only the TypeScript generator enables.
+Never in a release build of any binary: `proptest` is a dev-dependency, and `ts-rs` is a dev-dependency and an optional dependency behind the `typescript` feature, which only the TypeScript generator enables. `ts-rs` is taken with `no-serde-warnings` (`P1.2a`), which adds no crate: it silences the warning ts-rs prints for a serde attribute it has no use for.
 
 | Crate | Version | License | Used by | Purpose |
 | --- | --- | --- | --- | --- |

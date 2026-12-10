@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.operator_totp (operator_id, seed_sealed, seed_key_version, confirmed_at, last_step, created_at)\n             VALUES ($1, $2, $3,\n                     CASE WHEN $4 THEN 'epoch'::timestamptz + $5::bigint * interval '1 millisecond' END,\n                     NULL,\n                     'epoch'::timestamptz + $5::bigint * interval '1 millisecond')\n             ON CONFLICT (operator_id) DO UPDATE\n             SET seed_sealed = EXCLUDED.seed_sealed, seed_key_version = EXCLUDED.seed_key_version,\n                 confirmed_at = EXCLUDED.confirmed_at, last_step = NULL, created_at = EXCLUDED.created_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Int4",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a459edf61227e599fcbd4f21564a1f4b8652f75ee3b1c0b36b40c8f27de24a84"
+}

@@ -23,7 +23,10 @@ async fn stuck() -> Response {
 }
 
 fn test_routes() -> Vec<routes::Route> {
-    vec![route(Verb::Get, "/api/v1/test/slow", slow), route(Verb::Get, "/api/v1/test/stuck", stuck)]
+    vec![
+        route(Verb::Get, "/api/v1/test/slow", crate::access::Access::Open, slow),
+        route(Verb::Get, "/api/v1/test/stuck", crate::access::Access::Open, stuck),
+    ]
 }
 
 fn proxied(path: &str) -> Vec<u8> {

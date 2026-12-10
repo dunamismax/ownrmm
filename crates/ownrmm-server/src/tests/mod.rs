@@ -9,6 +9,9 @@ mod baseline;
 pub(crate) mod client;
 mod health;
 mod lifecycle;
+mod permissions;
+mod signin;
+pub(crate) mod world;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,6 +28,8 @@ use client::{Reply, Request, request};
 pub(crate) const AGENT_MARK: &str = "test-agent-mark-0123456789abcdef0123456789";
 pub(crate) const OPERATOR_MARK: &str = "test-operator-mark-0123456789abcdef01234567";
 pub(crate) const ORIGIN: &str = "https://rmm.example.test";
+/// One sealing key, version 1: 32 bytes of 0x5a.
+pub(crate) const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 /// A client address from a range reserved for documentation.
 pub(crate) const CLIENT: &str = "203.0.113.7";
 /// A connection string nothing answers: port 1 on loopback refuses every connection.
@@ -43,12 +48,27 @@ pub(crate) fn config(database_url: &str) -> Config {
         agent_proxy_secret: Secret::new(AGENT_MARK.to_owned()),
         operator_proxy_secret: Secret::new(OPERATOR_MARK.to_owned()),
         operator_origin: ORIGIN.to_owned(),
+        sealing_keys: ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("sealing keys"),
     }
 }
 
 /// Production's bounds, with the two waits a test would otherwise sit through made short.
 pub(crate) fn quick_bounds() -> Bounds {
-    Bounds { health_timeout: Duration::from_millis(300), drain_timeout: Duration::from_secs(5), ..Bounds::default() }
+    Bounds {
+        health_timeout: Duration::from_millis(300),
+        drain_timeout: Duration::from_secs(5),
+        // Production's parameters take 64 MiB and, unoptimised, seconds: a test of the server is not a test of
+        // Argon2, which `ownrmm-db` tests at its real cost.
+        password_params: ownrmm_db::credentials::PasswordParams { memory_kib: 64, passes: 1, lanes: 1 },
+        ..Bounds::default()
+    }
+}
+
+/// [`quick_bounds`], with room for a test that signs many operators in from one address: the limits on
+/// sign-in and step-up have a test of their own.
+pub(crate) fn roomy_bounds() -> Bounds {
+    let roomy = crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 };
+    Bounds { sign_in_client: roomy, sign_in_account: roomy, step_up_attempts: roomy, ..quick_bounds() }
 }
 
 /// A server a test started, and everything it logged.

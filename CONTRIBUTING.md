@@ -101,7 +101,7 @@ cargo test -p ownrmm-db --locked
 
 ### The server
 
-`ownrmm-server` has two commands, `serve` and `migrate`, and reads every setting from its environment: two of them are secrets, and a command line is readable by every local account. [docs/security.md](docs/security.md) states what it enforces and every number it holds.
+`ownrmm-server` has two commands, `serve` and `migrate`, and reads every setting from its environment: several of them are secrets, and a command line is readable by every local account. [docs/security.md](docs/security.md) states what it enforces and every number it holds.
 
 | Variable | What it is |
 | --- | --- |
@@ -111,6 +111,7 @@ cargo test -p ownrmm-db --locked
 | `OWNRMM_AGENT_LISTEN`, `OWNRMM_OPERATOR_LISTEN` | Where each API listens: a loopback address and a port, such as `127.0.0.1:4431`. Anything but loopback is refused. |
 | `OWNRMM_AGENT_PROXY_SECRET`, `OWNRMM_OPERATOR_PROXY_SECRET` | The mark the reverse proxy adds to each listener's requests: 32 to 128 visible ASCII characters, and two different values. Secrets. |
 | `OWNRMM_OPERATOR_ORIGIN` | The console's origin, exactly as a browser writes it in `Origin`: `https://rmm.example.com`. `http` is accepted for `localhost` and `127.0.0.1` alone. |
+| `OWNRMM_SEALING_KEYS` | The keys that seal what the database must give back, such as a TOTP seed: `version:key` entries separated by commas, each key 32 bytes as 64 lower-case hexadecimal characters. A secret. `ownrmm-cli bootstrap` reads it too. Losing it loses every sealed value ([docs/security.md](docs/security.md#15-secrets-at-rest)). |
 
 To run it on your own machine, against a throwaway database that is provisioned and migrated as the host's would be:
 
@@ -122,19 +123,30 @@ unset DATABASE_URL                                       # or the next build che
 export OWNRMM_AGENT_LISTEN=127.0.0.1:4431 OWNRMM_OPERATOR_LISTEN=127.0.0.1:4432
 export OWNRMM_AGENT_PROXY_SECRET="$(openssl rand -hex 24)" OWNRMM_OPERATOR_PROXY_SECRET="$(openssl rand -hex 24)"
 export OWNRMM_OPERATOR_ORIGIN=http://localhost:4197
+export OWNRMM_SEALING_KEYS="1:$(openssl rand -hex 32)"
 
 cargo run -p ownrmm-server --locked -- migrate           # applies pending migrations, as the migration role
+cargo run -p ownrmm-cli --locked -- bootstrap you@example.test 'Your Name'   # the first operator; prints a password and a TOTP secret, once
 cargo run -p ownrmm-server --locked -- serve             # stops on Ctrl-C or SIGTERM
 
 # In another terminal with the same variables: ask as the reverse proxy would.
 curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' http://127.0.0.1:4432/healthz
+
+# Sign in as the console would. A request that changes something carries the operator origin.
+# The code is what an authenticator app shows for the TOTP secret that bootstrap printed.
+curl -i -c cookies.txt -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' \
+  -H "origin: $OWNRMM_OPERATOR_ORIGIN" \
+  -d '{"email":"you@example.test","password":"<the password>","totp":"<the six digits>"}' http://127.0.0.1:4432/api/v1/session
 ```
 
+- **There is no default operator and no sign-up.** `ownrmm-cli bootstrap` creates the first operator of an instance and refuses to make a second. It reads `OWNRMM_DATABASE_URL` and `OWNRMM_SEALING_KEYS`, as the server does, and prints the generated password and TOTP secret to standard output once. Signing in needs both.
+- **The session cookie is always `Secure`.** `curl` sends it back over `http://127.0.0.1` only if you pass it yourself (`-H "cookie: __Host-ownrmm_session=<value>"`); a browser's rule for a `Secure` cookie on `http://localhost` differs between browsers, which is `P1.8`'s to settle for local development.
 - **Nothing answers without the proxy's mark.** A plain `curl http://127.0.0.1:4432/healthz` is a `403`, by design: on a shared host any local account can reach a loopback port ([docs/security.md](docs/security.md#2-the-proxys-mark-and-the-client-address)). There is no switch that turns the mark off.
 - **Do not name the server's database in `DATABASE_URL`.** sqlx's macros read that variable when the workspace is compiled. The server reads `OWNRMM_DATABASE_URL`.
 - **`revision` in `/healthz` is `unknown`** unless the build was given the commit: `OWNRMM_REVISION=$(git rev-parse HEAD) cargo build -p ownrmm-server --locked`. A deploy does that.
-- **The server's tests** (`cargo test -p ownrmm-server --locked`) start it on real sockets and need no database, except three that use `OWNRMM_TEST_DATABASE_URL` and print `SKIPPED` without it. `crates/ownrmm-server/tests/program.rs` runs the built program and stops it with a signal.
-- **A new route** is a row in `agent_routes` or `operator_routes` in `crates/ownrmm-server/src/routes.rs`, and nowhere else. The tests read those tables, so the route is at once among those that must be a `404` on the other listener. Its handler reads a body with `guard::read_body` and parses it with `ownrmm-proto`; its request and response types go in `crates/ownrmm-proto/src/api.rs`.
+- **The server's tests** (`cargo test -p ownrmm-server --locked`) start it on real sockets. The tests of the HTTP baseline need no database; the tests of sign-in, sessions and permissions each use a throwaway database from `OWNRMM_TEST_DATABASE_URL` and print `SKIPPED` without it. `crates/ownrmm-server/tests/program.rs` runs the built program and stops it with a signal.
+- **A new route** is a row in `agent_routes` or `operator_routes` in `crates/ownrmm-server/src/routes.rs`, and nowhere else. The tests read those tables, so the route is at once among those that must be a `404` on the other listener, and among those walked as each role. Its row says what it asks of its caller: `Open`, `Session`, or an `Action`, which is one row of the permission table in `authz.rs`. A handler behind an `Action` takes `Extension<Granted>` and calls `granted.confirm(facts)` before it does anything: that is where it gets the operator and the tenant. It reads a body with `respond::read_json`; its request and response types go in `crates/ownrmm-proto/src/api.rs`, and a change that it makes is one audit entry, written in the same transaction.
+- **A change to the permission table** is made in `docs/spec/multi-tenancy.md`, section 10, and in `authz.rs` together. A test compares the two, cell for cell.
 - **A new number** (a limit, a timeout, a size) is a field of `Bounds` in `state.rs` and a row in [docs/security.md](docs/security.md), in the same commit.
 
 ## Web
@@ -205,6 +217,8 @@ Rules the checks enforce:
 3. Write a short imperative summary line and a brief body saying what changed and why, naming the `BUILD.md` step.
 
 Work happens on `main`. The source is mirrored on [GitHub](https://github.com/dunamismax/ownrmm) and [Codeberg](https://codeberg.org/dunamismax/ownrmm); bug reports are welcome on either.
+
+**A vulnerability is not a bug report.** Report one in private, through GitHub's private vulnerability reporting for the repository (**Security**, then **Report a vulnerability**), and not in a public issue. [docs/security.md](docs/security.md#16-reporting-a-vulnerability) says what to include.
 
 ## Feedback from operators
 

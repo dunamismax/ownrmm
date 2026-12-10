@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use ownrmm_db::Db;
+use ownrmm_db::credentials::PasswordHash;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -37,6 +38,8 @@ pub enum StartError {
     },
     /// The signal handlers could not be installed.
     Signals,
+    /// The password parameters cannot make a hash.
+    Password,
 }
 
 impl fmt::Display for StartError {
@@ -48,6 +51,7 @@ impl fmt::Display for StartError {
                 write!(f, "the {} listener's address could not be bound: {kind}", listener.name())
             }
             Self::Signals => f.write_str("the signal handlers could not be installed"),
+            Self::Password => f.write_str("the password parameters cannot make a hash"),
         }
     }
 }
@@ -65,6 +69,8 @@ pub struct Running {
     db: Db,
     log: Log,
     drain_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) state: AppState,
 }
 
 impl fmt::Debug for Running {
@@ -102,7 +108,17 @@ pub(crate) async fn start_with_routes(
 ) -> Result<Running, StartError> {
     let salt = Salt::new(random_bytes().map_err(StartError::Entropy)?);
     let db = Db::connect_lazy(config.database_url.expose(), config.pool_size).map_err(StartError::Database)?;
-    let state = AppState::new(config, bounds, db.clone(), log.clone(), salt);
+    // A sign-in that names no account is checked against the hash of a password nobody knows: 32 random
+    // bytes that are dropped here. Hashing is slow by design, so it runs off the async runtime.
+    let decoy_password: [u8; 32] = random_bytes().map_err(StartError::Entropy)?;
+    let decoy_salt = random_bytes().map_err(StartError::Entropy)?;
+    let params = bounds.password_params;
+    let decoy_hash = tokio::task::spawn_blocking(move || PasswordHash::create(&decoy_password, decoy_salt, params))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(StartError::Password)?;
+    let state = AppState::new(config, bounds, db.clone(), log.clone(), salt, decoy_hash);
 
     // Both addresses are bound before either is served, so a port that is taken stops the start whole.
     let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
@@ -142,7 +158,17 @@ pub(crate) async fn start_with_routes(
     }
     log.info("started", &[("revision", Value::Text(build_revision()))]);
 
-    Ok(Running { agent, operator, closing, listeners, db, log, drain_timeout: bounds.drain_timeout })
+    Ok(Running {
+        agent,
+        operator,
+        closing,
+        listeners,
+        db,
+        log,
+        drain_timeout: bounds.drain_timeout,
+        #[cfg(test)]
+        state,
+    })
 }
 
 impl Running {

@@ -8,6 +8,8 @@
 use std::fmt;
 use std::net::SocketAddr;
 
+use ownrmm_db::credentials::SealingKeys;
+
 /// The web role's connection string. A secret.
 pub const DATABASE_URL: &str = "OWNRMM_DATABASE_URL";
 /// The migration role's connection string, for `ownrmm-server migrate`. A secret.
@@ -24,6 +26,10 @@ pub const AGENT_PROXY_SECRET: &str = "OWNRMM_AGENT_PROXY_SECRET";
 pub const OPERATOR_PROXY_SECRET: &str = "OWNRMM_OPERATOR_PROXY_SECRET";
 /// The operator origin, as a browser writes it in `Origin`: `https://host` or `https://host:port` (TM-27).
 pub const OPERATOR_ORIGIN: &str = "OWNRMM_OPERATOR_ORIGIN";
+
+/// The keys that seal what the database must give back (a TOTP seed): `version:key` entries separated by
+/// commas, each key 32 bytes as 64 lower-case hexadecimal characters. A secret.
+pub const SEALING_KEYS: &str = "OWNRMM_SEALING_KEYS";
 
 /// The fewest and the most bytes a proxy mark may have.
 pub const PROXY_SECRET_BYTES: std::ops::RangeInclusive<usize> = 32..=128;
@@ -86,6 +92,8 @@ pub struct Config {
     pub operator_proxy_secret: Secret,
     /// The one `Origin` an unsafe request to the operator API may carry.
     pub operator_origin: String,
+    /// The keys of the sealed columns. Their `Debug` shows versions and no key.
+    pub sealing_keys: SealingKeys,
 }
 
 fn required(lookup: &impl Fn(&str) -> Option<String>, variable: &'static str) -> Result<String, ConfigError> {
@@ -184,6 +192,11 @@ impl Config {
                 problem: "must be an origin in lower case, such as https://rmm.example.com, with no path",
             });
         }
+        let sealing_keys = SealingKeys::parse(&required(&lookup, SEALING_KEYS)?).map_err(|_| ConfigError {
+            variable: SEALING_KEYS,
+            problem: "must be version:key entries separated by commas: a number from 1, a colon, and 32 bytes \
+                      as 64 lower-case hexadecimal characters",
+        })?;
         Ok(Self {
             database_url,
             pool_size,
@@ -192,6 +205,7 @@ impl Config {
             agent_proxy_secret,
             operator_proxy_secret,
             operator_origin,
+            sealing_keys,
         })
     }
 }
@@ -214,6 +228,7 @@ mod tests {
             (AGENT_PROXY_SECRET, AGENT_MARK.to_owned()),
             (OPERATOR_PROXY_SECRET, OPERATOR_MARK.to_owned()),
             (OPERATOR_ORIGIN, "https://rmm.example.com".to_owned()),
+            (SEALING_KEYS, format!("1:{}", "5a".repeat(32))),
         ])
     }
 
@@ -239,13 +254,34 @@ mod tests {
 
     #[test]
     fn every_required_variable_is_required_and_named() {
-        for variable in
-            [DATABASE_URL, AGENT_LISTEN, OPERATOR_LISTEN, AGENT_PROXY_SECRET, OPERATOR_PROXY_SECRET, OPERATOR_ORIGIN]
-        {
+        for variable in [
+            DATABASE_URL,
+            AGENT_LISTEN,
+            OPERATOR_LISTEN,
+            AGENT_PROXY_SECRET,
+            OPERATOR_PROXY_SECRET,
+            OPERATOR_ORIGIN,
+            SEALING_KEYS,
+        ] {
             let mut settings = complete();
             settings.remove(variable);
             assert_eq!(read(&settings), Err(ConfigError { variable, problem: "is not set" }));
             assert_eq!(with(variable, "").map(|_| ()), Err(ConfigError { variable, problem: "is not set" }));
+        }
+    }
+
+    #[test]
+    fn tm_34_the_sealing_keys_are_read_strictly_and_never_shown() {
+        let key = "5a".repeat(32);
+        let config = with(SEALING_KEYS, &format!("2:{},1:{key}", "6b".repeat(32))).expect("a config");
+        assert_eq!(config.sealing_keys.current_version(), 2);
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("5a5a") && !shown.contains("6b6b"), "{shown}");
+        for bad in [key.as_str(), "1:", "0:5a", &format!("1:{}", "5A".repeat(32)), &format!("1:{key},1:{key}")] {
+            let error = with(SEALING_KEYS, bad).expect_err("refused");
+            assert_eq!(error.variable, SEALING_KEYS);
+            // The error says what is wrong and holds nothing of the value.
+            assert!(!error.to_string().contains("5a5a") && !error.to_string().contains("5A5A"), "{error}");
         }
     }
 

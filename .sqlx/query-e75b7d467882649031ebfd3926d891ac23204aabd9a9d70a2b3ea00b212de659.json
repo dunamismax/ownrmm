@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.sessions\n             SET step_up_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'\n             WHERE id = $1 AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e75b7d467882649031ebfd3926d891ac23204aabd9a9d70a2b3ea00b212de659"
+}

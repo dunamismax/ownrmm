@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); `ownrmm-db` holds the schema and its migrations, `TenantScope`, the audit chains and the job queue, and `ownrmm-cli` has its first command, `audit verify` (`P0.6`); `ownrmm-server` has its skeleton and security baseline, two listeners that share no route and one route, `GET /healthz` (`P1.1`); the policy crate and the two agent crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); `ownrmm-db` holds the schema and its migrations, `TenantScope`, the audit chains and the job queue, and `ownrmm-cli` has `audit verify` (`P0.6`); `ownrmm-server` has its security baseline, two listeners that share no route (`P1.1`), and its first operator routes: sign-in with a password and a TOTP code, sessions, step-up, tenants, tenant roles and the audit logs, each behind a row of the permission table, with `ownrmm-cli bootstrap` creating the first operator (`P1.2a`); passkeys and the routes that manage operators are not built (`P1.2b`); the policy crate and the two agent crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature of an RMM exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -137,7 +137,7 @@ OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `o
 | HTTP API, the agent channel, sign-in, the scheduler, alerts | `crates/ownrmm-server/` (binary `ownrmm-server`) | `P1.1` |
 | The agent's loop, transport, identity and offline cache; the operating-system traits | `crates/ownrmm-agent-core/` | `P1.5` |
 | The agent binary and its Windows, macOS and Linux backends | `crates/ownrmm-agent/` (binary `ownrmm-agent`) | `P1.6`, `P5.1`, `P5.2` |
-| Operator tool: bootstrap, tokens, the offline signer, the audit verifier | `crates/ownrmm-cli/` (binary `ownrmm-cli`) | `P1.2`, `P4.5` |
+| Operator tool: bootstrap, tokens, the offline signer, the audit verifier | `crates/ownrmm-cli/` (binary `ownrmm-cli`) | `P0.6`, `P1.2a`, `P4.5` |
 | The console | `web/` | `P0.1`, `P1.8` |
 | The public site | `site/` | `P0.7` |
 | Installers | `installer/`: WiX MSI, macOS package, Linux packages | `P4.4`, Phase 5 |
@@ -249,7 +249,7 @@ The database layer (run and passed on the owner's Mac against PostgreSQL 18.7, 2
 ```sh
 createdb ownrmm_test                            # once: the tests work beside it and never write to it
 export OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test
-cargo test -p ownrmm-db --locked                # 26 tests, about 10 s; each makes and drops a database of its own
+cargo test -p ownrmm-db --locked                # 44 tests, about 6 s; each database test makes and drops a database of its own
 cargo test -p ownrmm-db --locked mt_34 -- --nocapture   # prints the query plans at 10,000 devices
 ./scripts/sqlx-prepare.sh                       # after changing a query or a migration; commit .sqlx/
 ./scripts/sqlx-prepare.sh --check               # what CI runs
@@ -263,10 +263,11 @@ OWNRMM_MIGRATION_DATABASE_URL=... cargo run -p ownrmm-cli --locked -- audit veri
 - `scripts/sqlx-prepare.sh` needs `psql` and sqlx-cli at the version of sqlx in `Cargo.lock`: `./scripts/ci-install-sqlx-cli.sh` installs it. With `DATABASE_URL` unset, a build reads `.sqlx/` and needs no database.
 - A test that panics leaves its database behind; the next run drops any that are more than an hour old.
 
-The server (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P1.1`). It reads every setting from its environment; [CONTRIBUTING.md](CONTRIBUTING.md#the-server) lists them and [docs/security.md](docs/security.md) says what each enforces.
+The server and the operator tool (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P1.1` and `P1.2a`). It reads every setting from its environment; [CONTRIBUTING.md](CONTRIBUTING.md#the-server) lists them and [docs/security.md](docs/security.md) says what each enforces.
 
 ```sh
-cargo test -p ownrmm-server --locked            # 56 tests, about 7 s; 3 use OWNRMM_TEST_DATABASE_URL and print SKIPPED without it
+cargo test -p ownrmm-server --locked            # 80 tests, about 7 s; 10 use OWNRMM_TEST_DATABASE_URL and print SKIPPED without it
+cargo test -p ownrmm-cli --locked               # 10 tests, about 11 s: one waits 10 s for a database that never answers
 
 # A throwaway database, provisioned and migrated as the host's is, and the server on it.
 eval "$(./scripts/sqlx-prepare.sh --keep | head -1)"     # its output says how to drop the database
@@ -276,17 +277,28 @@ unset DATABASE_URL                                       # or the next build che
 export OWNRMM_AGENT_LISTEN=127.0.0.1:4431 OWNRMM_OPERATOR_LISTEN=127.0.0.1:4432
 export OWNRMM_AGENT_PROXY_SECRET="$(openssl rand -hex 24)" OWNRMM_OPERATOR_PROXY_SECRET="$(openssl rand -hex 24)"
 export OWNRMM_OPERATOR_ORIGIN=http://localhost:4197
+export OWNRMM_SEALING_KEYS="1:$(openssl rand -hex 32)"   # the key of the sealed columns; lose it and every TOTP seed is lost
 cargo run -p ownrmm-server --locked -- migrate
+cargo run -p ownrmm-cli --locked -- bootstrap you@example.test 'Your Name'   # the first operator, once; prints a password and a TOTP secret
 cargo run -p ownrmm-server --locked -- serve             # stops on SIGTERM or SIGINT
 
 # Ask as the reverse proxy would. Without the two headers the answer is 403 or 400, by design.
 curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' http://127.0.0.1:4432/healthz
+
+# Sign in as the console would: a request that changes something carries the operator origin. The code is
+# what an authenticator shows for the secret bootstrap printed. Then send the cookie back by hand: it is `Secure`.
+curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' \
+  -H "origin: $OWNRMM_OPERATOR_ORIGIN" -d '{"email":"you@example.test","password":"<password>","totp":"<six digits>"}' \
+  http://127.0.0.1:4432/api/v1/session
+curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' \
+  -H 'cookie: __Host-ownrmm_session=<value>' http://127.0.0.1:4432/api/v1/session
 
 # The commit in /healthz comes from the build's environment. Without it, `revision` is "unknown".
 OWNRMM_REVISION=$(git rev-parse HEAD) cargo build -p ownrmm-server --locked
 ```
 
 - **The server's variable is `OWNRMM_DATABASE_URL`, never `DATABASE_URL`:** sqlx's macros read `DATABASE_URL` when the workspace is compiled, and would check every query against whatever it names.
+- **`ownrmm-cli bootstrap` reads the server's own two settings,** `OWNRMM_DATABASE_URL` and `OWNRMM_SEALING_KEYS`, and prints the first operator's generated password and TOTP secret to standard output, once. Never paste what it prints into a commit, a log or a chat.
 - **The server does not serve the console's files.** Caddy does, in production ([section 10](#10-the-live-server)). How a developer's browser reaches both from one origin is `P1.8`'s to add.
 
 The agent on a developer's machine runs without privilege, against a local server, with the simulated driver, and never enforces anything on the machine you are sitting at. `P1.5` adds its command here. The agent has no plaintext mode in any build, so a local run needs a development certificate.
@@ -412,6 +424,8 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **Queries are literal SQL in `ownrmm-db`,** checked at compile time. Commit `.sqlx/` whenever a query or migration changes. A test's attempts at what the server must never do are unchecked SQL, and live in `ownrmm-db` too.
 - **`ownrmm-db` is given its identifiers and its time.** No column generates an `id` and no function reads the clock: the caller passes both (a time as milliseconds, PR-15), so every test is deterministic. The sweeps alone read the database's clock (MT-93).
 - **The pool is private, and reads and writes go through a `TenantTx`.** A new query is a method on `TenantTx` that names `tenant_id` in its `WHERE` clause; a lookup before the tenant is known is a function in `ownrmm_db::cross_tenant` over an `x_` function that the spec's section 7 lists first. The caller records an action with `TenantTx::audit`, and the entry is written by `commit`, last.
+- **The platform's rows go through `ownrmm_db::platform`.** Operators, their credentials and their sessions belong to no tenant: a change is made in a `PlatformTx`, which appends to the platform's audit chain as it commits, and the caller records the action with `PlatformTx::audit`. A single-statement lookup that every request makes is a function there that takes the `Db`.
+- **A secret reaches the database layer already hashed or sealed.** `ownrmm_db::credentials` is the one module that hashes a password (`PasswordHash`), seals a value (`SealingKeys`, bound to its column and row) or computes a TOTP code, for the server and `ownrmm-cli` alike. It reads no clock and no random source: a salt, a nonce and a seed are passed in. No other crate calls Argon2, the cipher or HMAC-SHA-1.
 - **A new table goes in three places in one commit:** its migration, `docs/schema.md`, and the list it belongs to in `crates/ownrmm-db/src/tests/mod.rs`, with a row for each fixture tenant in `seed_tenant` if a tenant owns it. The catalog tests fail until it has all three.
 - **Rows are claimed in a materialized CTE, never in a subquery of `FROM`** (`WITH claimed AS MATERIALIZED (SELECT ... FOR UPDATE SKIP LOCKED) UPDATE ... FROM claimed`). A locking subquery in `FROM` can run again for each row, and its `LIMIT` then bounds nothing (MT-93).
 - **An audit entry's `detail` is `json`, never `jsonb`,** so that its bytes come back as they went in (MT-92). Other documents are `jsonb`, cross to Rust as text, and are parsed by `ownrmm_proto::json`.
@@ -438,11 +452,17 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **Nothing answers without the proxy's mark, and no switch turns that off** (TM-48). A test, a developer and a deploy's smoke check all send the two headers the proxy would. The client address is believed only after the mark, and is used only as a salted hash.
 - **The guard's order is fixed:** mark, client address, rate limit, `Origin`, declared size, then the router. A new check takes its place in `guard.rs` and in the table in `docs/security.md`, not in a handler.
 - **A request to upgrade on the operator API is an unsafe request.** A WebSocket opens with a `GET`, so the guard asks it for the operator origin as it does a `POST` (TM-27).
-- **A handler reads a body with `guard::read_body`** and parses it with `ownrmm-proto`. axum is built without its JSON, form and query extractors so that nothing else can.
+- **A handler reads a body with `respond::read_json`,** which is `guard::read_body` and `ownrmm-proto`'s parser. axum is built without its JSON, form and query extractors so that nothing else can. A member that may be `null` and may not be left out is declared with `deserialize_with = "present"` in `api.rs`: serde reads a missing optional member as `null`.
 - **A refusal is a `Refusal`,** which writes the body in the listener's own shape. A handler never builds an error body by hand.
+- **A route says what it asks of its caller,** in its row: `Open`, `Session`, or an `Action`, which is one row of the permission table (`authz.rs`). The gate is part of the route (`access.rs`). A handler behind an `Action` takes `Extension<Granted>` and calls `granted.confirm(facts)` first: that is the only way it gets the operator and the tenant, and where the cells that depend on the request are settled. `Facts::none()` is the safe side: a conditional permission is refused and a conditional step-up demanded until the handler says otherwise.
+- **The permission table is the document's.** A row changes in `docs/spec/multi-tenancy.md`, section 10, and in `authz.rs` in one commit; a test compares them cell for cell. A route acts in the tenant its path names (`{tenant_id}`) if and only if its action is a row of the tenant's part.
+- **Another tenant is `404`.** No role there, no such tenant and an identifier that is not one are the same answer (MT-65). `403` is for a role that may not, and for a missing step-up.
+- **A change is one audit entry, in the transaction that makes it,** in the tenant's chain or the platform's, and a request that is refused or changes nothing writes none (MT-72). An entry holds identifiers and fixed words, never what a request typed.
+- **Every sign-in failure is the same answer after the same work** (TM-25): one password hash is computed for each attempt the limits let through, against a decoy when the address names nobody. A new way to fail joins the one `401`.
+- **A password is hashed through `password.rs`,** off the async runtime and behind its semaphore. Nothing else calls `PasswordHash::create` or `verify` in the server.
 - **Every number is a field of `Bounds`** (`state.rs`) and a row in `docs/security.md`, added in the same commit. Nothing but a test changes a default.
 - **A log value is never something a request sent.** It is a number, a flag, or text from a fixed set: a route's template, an error's kind, a salted hash. No path, header, body or address reaches a line, and a secret's `Debug` shows nothing.
-- **The clock and the random source are in `entropy.rs`, and nowhere else.** Everything else is passed a time or bytes, so its tests are exact. A limit's window is measured on the monotonic clock.
+- **The clock and the random source are in `entropy.rs`, and nowhere else.** Everything else is passed a time or bytes, so its tests are exact. A limit's window is measured on the monotonic clock. A time that is stored or compared (an expiry, a proof's age, a TOTP step, an audit entry) is read from the state's `Wall`, which a test moves forward and the running server never does.
 - **The server starts whether or not the database is up,** and says which on `GET /healthz`. A setting that is missing or wrong stops it, naming the variable and never its value.
 
 ### Web
@@ -501,6 +521,14 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **A server that answers before it has read a whole body may reset the connection, and the client can lose the answer.** A test of "too large" declares the size without sending it, or sends only a little more than the limit.
 - **A crate that the ledger lists under tests can start to ship.** Comparing a new tree with "what is already in `licenses/rust-crates.md`" hides it. Compare each binary's `cargo tree -e no-dev --target all` with the sections that say what ships (`P1.1` found thirteen such rows).
 
+- **serde reads a missing `Option` member as `None`.** A request whose `null` means "remove" then removes when the member is merely left out. A test of the role route found it (`P1.2a`); the fix is `deserialize_with`, which makes the member required.
+- **A test that signs in many times meets the sign-in limits,** which count on the monotonic clock that a test's `Wall` does not move. Use `roomy_bounds()`; only the test of the limits keeps them small.
+- **A TOTP code is accepted once.** A test that signs in or steps up twice as one operator moves the wall clock one step first (`World::next_code`), as a person would wait for the next code.
+- **A pool of one connection and an open transaction is a ten-second wait** for the next statement on the pool, then `Unavailable`. A test that holds a `PlatformTx` or a `TenantTx` and also calls a pool lookup needs a pool of two.
+- **A changed query does not compile offline.** `SQLX_OFFLINE=true`, or no `DATABASE_URL`, compiles only the queries in `.sqlx/`. After editing SQL, run `./scripts/sqlx-prepare.sh`, or compile against `--keep`'s database.
+- **Unoptimised Argon2 takes seconds for one hash.** The root `Cargo.toml` optimises `argon2` and `blake2` in every profile, and the server's tests use small parameters through `Bounds`; `ownrmm-db` tests the real ones.
+- **A layer on one route runs after the router has matched it,** so it can read the path's parameters (`RawPathParams`) but is given no state: the request guard puts the `AppState` in the request's extensions for it.
+
 Add a pitfall here when one costs you time; put a temporary workaround in `BUILD.md` instead.
 
 ## 10. The live server
@@ -511,7 +539,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 - **The host is shared.** It serves a dozen public sites. Touch only OwnRMM's own release tree, unit, Caddy fragment, database and configuration directory. Never restart Caddy, PostgreSQL or another site's unit. Take the host's deploy lock around the whole of any operation that changes shared state.
 - **Services.** `ownrmm-server` is one Rust binary under its own sandboxed systemd unit with hard memory and CPU limits (Q-15), listening on loopback only, on two ports: one for the agent API and one for the operator API. The console's static files are served directly by Caddy.
-- **What the server asks of the host** (built and tested, `P1.1`; `docs/security.md`, section 9). Its unit's root-only environment file holds `OWNRMM_DATABASE_URL`, the two listen addresses, the operator origin, and two proxy secrets. Caddy must add `x-ownrmm-proxy` (that listener's secret) and `x-ownrmm-client-address` (the peer's address) to every request it forwards, replacing anything a client sent, and must keep its idle connections to the server under 60 seconds. The server refuses a request without the mark, so a smoke check that goes around Caddy sends the headers itself. Migrations run with `ownrmm-server migrate` and `OWNRMM_MIGRATION_DATABASE_URL`. The build is given the commit in `OWNRMM_REVISION`, which `/healthz` reports.
+- **What the server asks of the host** (built and tested, `P1.1`; `docs/security.md`, section 9). Its unit's root-only environment file holds `OWNRMM_DATABASE_URL`, the two listen addresses, the operator origin, two proxy secrets, and `OWNRMM_SEALING_KEYS` (`P1.2a`), which is made once on the host, never leaves it except to a copy kept apart from the database's backup, and without which no stored TOTP seed can be read. The first operator is created on the host by `ownrmm-cli bootstrap`, run with that same file. Caddy must add `x-ownrmm-proxy` (that listener's secret) and `x-ownrmm-client-address` (the peer's address) to every request it forwards, replacing anything a client sent, and must keep its idle connections to the server under 60 seconds. The server refuses a request without the mark, so a smoke check that goes around Caddy sends the headers itself. Migrations run with `ownrmm-server migrate` and `OWNRMM_MIGRATION_DATABASE_URL`. The build is given the commit in `OWNRMM_REVISION`, which `/healthz` reports.
 - **Ports are not assigned.** The plan guessed `4330` and `4331`, and `4330` was already in use on 2026-12-09. Choose from what `ss -ltn` and `/etc/caddy/sites` show free, and record the choice in `BUILD.md`.
 - **The hostnames are `rmm-agent.<business domain>` for agents and `rmm.<business domain>` for operators** (Q-2, Q-19, Q-34). The business domain itself is not named yet and is never written in this repository; its DNS is on Cloudflare, and the operator hostname gets its certificate by ACME DNS-01. The agent hostname is public and forwards `/v1/agent/*` and nothing else. The operator hostname answers only on the tailnet (`100.64.0.0/10` and the tailnet's IPv6 range). The agent hostname is written into every installed agent and passkeys are bound to the operator hostname, so each is chosen once.
 - **Releases are immutable and fix-forward; there is no rollback.** A release is built from `git archive` of `origin/main` outside the deploy lock, staged in its own directory named for the commit, run as a candidate, and switched in by a `current` symlink. A release that misbehaves is fixed in a new commit. Migrations are additive so the release still serving keeps working.
@@ -526,7 +554,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 - **Everything from the network is untrusted,** from an agent as much as from a browser. The server validates type, size, rate and authority for every request and frame, and an enrolled device is trusted only to speak for itself.
 - **An operator sees only their tenants,** and the answer for another tenant's resource is `404`, not `403`.
 - **Device keys** are generated on the device and never leave it. **Enrollment tokens** are random, short-lived, bound to one tenant and site, limited in uses, stored only as hashes and shown once. **Revocation** takes effect at once.
-- **Passwords** are hashed with Argon2id at recorded parameters, and a password alone never signs anyone in. **Session tokens** are random, expiring and stored only as SHA-256 hashes. The session cookie is `HttpOnly`, `SameSite=Lax` and `Secure`.
+- **Passwords** are hashed with Argon2id at recorded parameters (`docs/security.md`, section 15), and a password alone never signs anyone in. **Session tokens** are random, expiring and stored only as SHA-256 hashes. The session cookie is `HttpOnly`, `SameSite=Lax` and `Secure`.
 - **Step-up** is required on the server for every high-risk action (D-14), from a proof no older than five minutes and bound to the session.
 - **No default credential and no open sign-up,** in any build or kit. The first administrator is created on the server by `ownrmm-cli`.
 - **The agent's update path accepts only the release key** (D-12), and refuses a downgrade.
@@ -568,7 +596,7 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | `docs/spec/patching.md` | Rings, windows and reboots (`P3.2`) |
 | [docs/schema.md](docs/schema.md) | Every table, index and function, the roles and what each may do, the audit chains, the job queue, measured sizes for metrics and measured query plans. A step that adds a table or a function adds it here |
 | `docs/design.md` | The console's visual identity and tokens (`P1.8`) |
-| [docs/security.md](docs/security.md) | Every rule and number the server enforces, with the place that enforces it and the test that proves it: the two listeners, the proxy's mark, `Origin`, rate limits, bounds, response headers, logs, and what the reverse proxy must do. A step that adds a security parameter adds it here; `P1.2` adds sign-in, sessions and how to report a vulnerability |
+| [docs/security.md](docs/security.md) | Every rule and number the server enforces, with the place that enforces it and the test that proves it: the two listeners, the proxy's mark, `Origin`, rate limits, bounds, response headers, logs, and what the reverse proxy must do. Sections 11 to 16: sign-in, sessions, step-up, the routes and the row of the permission table each asks for, how a password is hashed and a value sealed, and how to report a vulnerability (`P1.2a`). A step that adds a security parameter or a route adds it here |
 | `docs/security-review.md` | The audit (`P6.2`) |
 | `docs/release-signing.md` | How the owner creates, keeps and uses the release key (`P4.5`) |
 | `docs/self-hosting.md` | Docker and bare-metal installation, upgrades, backups and restores (`P5.3`) |
@@ -586,7 +614,7 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | Tool | Version | Where pinned |
 | --- | --- | --- |
 | Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024, resolver 3 | `rust-toolchain.toml`; `rust-version` in the root `Cargo.toml` |
-| Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1`. From `P0.6`, in `ownrmm-db` alone: `sqlx` `0.9.1` (PostgreSQL, the macros and the migrator; no TLS backend) and `tokio` `1.54.1`. From `P1.1`, in `ownrmm-server` alone: `axum` `0.8.9` (its router and middleware; no JSON, form or query extractor), `hyper` `1.13.1` (HTTP/1.1 server only), `hyper-util` `0.1.22` and `getrandom` `0.4.4` | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
+| Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1`. From `P0.6`, in `ownrmm-db` alone: `sqlx` `0.9.1` (PostgreSQL, the macros and the migrator; no TLS backend) and `tokio` `1.54.1`. From `P1.1`, in `ownrmm-server` alone: `axum` `0.8.9` (its router and middleware; no JSON, form or query extractor), `hyper` `1.13.1` (HTTP/1.1 server only), `hyper-util` `0.1.22` and `getrandom` `0.4.4`. From `P1.2a`, in `ownrmm-db` alone: `argon2` `0.6.0`, `chacha20poly1305` `0.11.0`, `hmac` `0.13.0`, `sha1` `0.11.0` and `subtle` `2.6.1`, each without its random-source feature; `getrandom` is also `ownrmm-cli`'s | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
 | sqlx-cli | The version of `sqlx` in `Cargo.lock` (`0.9.1`), built with the PostgreSQL driver alone. A developer's and CI's tool for `scripts/sqlx-prepare.sh`; nothing ships with it | `scripts/ci-install-sqlx-cli.sh` reads the version from `Cargo.lock` |
 | cargo-fuzz | `0.13.2` with a nightly toolchain (`nightly-2026-12-06` on the owner's Mac) and `libfuzzer-sys` `0.4.13`. A developer's tool: CI does not run it | `crates/ownrmm-proto/fuzz/Cargo.toml` and its own `Cargo.lock` |
 | Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version` and `site/.node-version`, and `engines.node` in each `package.json` |

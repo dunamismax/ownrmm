@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.sessions\n             SET revoked_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n             WHERE operator_id = $1 AND id <> $2 AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e69d9ca4f0f11a7c227ee31d4e41b2447f927c2bd51418ae2014fc35f5a3cbc2"
+}

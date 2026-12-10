@@ -30,10 +30,26 @@ pub enum Refusal {
     OriginRefused,
     /// The body is larger than the listener or the route allows.
     TooLarge,
-    /// No such route on this listener.
+    /// No such route on this listener, or nothing there that this operator may know of (MT-65).
     NotFound,
     /// The route exists and does not take this method.
     MethodNotAllowed,
+    /// No session, or one that has ended: the operator must sign in.
+    Unauthenticated,
+    /// A sign-in that did not succeed. One answer for every reason (TM-25).
+    SignInFailed,
+    /// The operator's role may not do this (MT-64).
+    PermissionDenied,
+    /// The action needs a proof of a second factor made in the last five minutes by this session (MT-67).
+    StepUpRequired,
+    /// A proof of a second factor that was not accepted.
+    StepUpFailed,
+    /// The request is well formed and cannot be carried out as things stand.
+    Conflict,
+    /// Something the server depends on did not answer.
+    Unavailable,
+    /// The server failed. The log says how; the answer does not.
+    Internal,
 }
 
 impl Refusal {
@@ -41,7 +57,15 @@ impl Refusal {
     #[must_use]
     pub fn status(self) -> StatusCode {
         match self {
-            Self::Forbidden | Self::OriginRefused => StatusCode::FORBIDDEN,
+            Self::Forbidden
+            | Self::OriginRefused
+            | Self::PermissionDenied
+            | Self::StepUpRequired
+            | Self::StepUpFailed => StatusCode::FORBIDDEN,
+            Self::Unauthenticated | Self::SignInFailed => StatusCode::UNAUTHORIZED,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -61,6 +85,14 @@ impl Refusal {
             Self::TooLarge => "too_large",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
+            Self::Unauthenticated => "unauthenticated",
+            Self::SignInFailed => "sign_in_failed",
+            Self::PermissionDenied => "permission_denied",
+            Self::StepUpRequired => "step_up_required",
+            Self::StepUpFailed => "step_up_failed",
+            Self::Conflict => "conflict",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
         }
     }
 
@@ -73,6 +105,14 @@ impl Refusal {
             Self::TooLarge => "This request is too large.",
             Self::NotFound => "There is nothing here.",
             Self::MethodNotAllowed => "This cannot be done here.",
+            Self::Unauthenticated => "Sign in to continue.",
+            Self::SignInFailed => "The e-mail address, password or code is not right.",
+            Self::PermissionDenied => "Your role does not allow this.",
+            Self::StepUpRequired => "Confirm it is you to continue.",
+            Self::StepUpFailed => "That code was not accepted.",
+            Self::Conflict => "This cannot be done as things stand.",
+            Self::Unavailable => "The server cannot do this right now. Try again shortly.",
+            Self::Internal => "The server failed to do this.",
         }
     }
 
@@ -93,6 +133,29 @@ impl Refusal {
     }
 }
 
+/// A handler's answer with a body: `status` and the value as JSON.
+pub(crate) fn body<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
+    json(status, serde_json::to_vec(value).ok())
+}
+
+/// A handler's answer with nothing to say: `204`.
+pub(crate) fn no_content() -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    response
+}
+
+/// Reads a request's body, up to `limit` bytes, as one message of type `T`. The bytes go through
+/// `ownrmm-proto`'s parser and through no other (AGENTS.md section 8).
+///
+/// # Errors
+///
+/// [`Refusal::TooLarge`] for a body over the limit, and [`Refusal::BadRequest`] for one that is not a `T`.
+pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(request_body: Body, limit: usize) -> Result<T, Refusal> {
+    let bytes = crate::guard::read_body(request_body, limit).await?;
+    ownrmm_proto::json::decode(&bytes, limit).map_err(|_| Refusal::BadRequest)
+}
+
 /// A JSON response. `None` is a body that could not be written, which no value this server builds produces:
 /// the status still goes out, with an empty object.
 #[must_use]
@@ -107,7 +170,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 7] = [
+    const ALL: [Refusal; 15] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
@@ -115,7 +178,26 @@ mod tests {
         Refusal::TooLarge,
         Refusal::NotFound,
         Refusal::MethodNotAllowed,
+        Refusal::Unauthenticated,
+        Refusal::SignInFailed,
+        Refusal::PermissionDenied,
+        Refusal::StepUpRequired,
+        Refusal::StepUpFailed,
+        Refusal::Conflict,
+        Refusal::Unavailable,
+        Refusal::Internal,
     ];
+
+    #[test]
+    fn every_refusal_has_its_own_code() {
+        let codes: std::collections::BTreeSet<_> = ALL.iter().map(|refusal| refusal.code()).collect();
+        assert_eq!(codes.len(), ALL.len());
+        // A missing session is 401 and a missing permission is 403: the console sends an operator to sign in
+        // for the first and never for the second.
+        assert_eq!(Refusal::Unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(Refusal::StepUpRequired.status(), StatusCode::FORBIDDEN);
+        assert_eq!(Refusal::PermissionDenied.status(), StatusCode::FORBIDDEN);
+    }
 
     async fn body_of(response: Response) -> Vec<u8> {
         axum::body::to_bytes(response.into_body(), 4096).await.expect("a body").to_vec()

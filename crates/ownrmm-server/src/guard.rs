@@ -125,6 +125,8 @@ fn admit(gate: &Gate, request: &mut Request) -> Result<ClientKey, (Refusal, Opti
     }
 
     request.extensions_mut().insert(client);
+    // A route's own gate (`crate::access`) runs inside the router, where it is given no state: it finds it here.
+    request.extensions_mut().insert(gate.state.clone());
     Ok(client)
 }
 

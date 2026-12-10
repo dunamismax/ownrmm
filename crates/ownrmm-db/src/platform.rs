@@ -1,0 +1,622 @@
+//! The platform's own rows: operators, their credentials and their sessions (MT-10, MT-37).
+//!
+//! These tables belong to no tenant, so they are reached without a `TenantScope`. A change goes through a
+//! [`PlatformTx`], which appends to the platform's audit chain when it commits, exactly as
+//! [`crate::TenantTx::commit`] does for a tenant's: the action and its record happen together or not at all
+//! (MT-45, MT-46). The two lookups every request makes, and the one a sign-in starts with, are single
+//! statements on the pool.
+//!
+//! Who may do any of this is the server's to decide, from section 10 of the spec; the database does not
+//! know. No function here reads the clock, makes an identifier or sees a secret in the clear: a password
+//! arrives as a [`PasswordHash`], a seed as a [`Sealed`] value and a session token as its SHA-256.
+
+use ownrmm_proto::audit::{AuditChain, StoredEntry};
+use ownrmm_proto::encoding::Id;
+use sqlx::types::Uuid;
+use sqlx::{Postgres, Transaction};
+
+use crate::audit::{self, AuditRecord, Row};
+use crate::convert;
+use crate::credentials::{PasswordHash, Sealed};
+use crate::db::Db;
+use crate::error::{Error, ErrorKind};
+
+/// A person who signs in (MT-5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operator {
+    /// The operator's identifier.
+    pub id: Id,
+    /// The e-mail address they sign in with, in lower case.
+    pub email: String,
+    /// The name shown beside what they did.
+    pub display_name: String,
+    /// Whether they are a `super_admin`.
+    pub is_super_admin: bool,
+    /// Whether they are disabled. A disabled operator signs in nowhere and holds no session.
+    pub disabled: bool,
+}
+
+/// An operator to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOperator {
+    /// An identifier the caller made.
+    pub id: Id,
+    /// An address [`normalize_email`] returned.
+    pub email: String,
+    /// 1 to 128 bytes.
+    pub display_name: String,
+    /// Whether to make a `super_admin`.
+    pub is_super_admin: bool,
+    /// When.
+    pub created_ms: u64,
+}
+
+/// An e-mail address as an operator's row holds it, or `None` for text that cannot be one.
+///
+/// The rule is deliberately narrow, because the address is a key that is typed at every sign-in: 3 to 254
+/// bytes of visible ASCII with exactly one `@` that is neither first nor last, with ASCII letters made lower
+/// case. An address outside ASCII is not supported in 1.0.
+#[must_use]
+pub fn normalize_email(text: &str) -> Option<String> {
+    let visible = text.bytes().all(|byte| byte.is_ascii_graphic());
+    let (local, domain) = text.split_once('@')?;
+    let one_at = !local.is_empty() && !domain.is_empty() && !domain.contains('@');
+    ((3..=254).contains(&text.len()) && visible && one_at).then(|| text.to_ascii_lowercase())
+}
+
+/// An operator's TOTP row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTotp {
+    /// The sealed seed.
+    pub seed: Sealed,
+    /// Whether the operator has proved, once, that their authenticator holds the seed.
+    pub confirmed: bool,
+    /// The newest time step a code was accepted for: no code for that step or an earlier one is accepted
+    /// again.
+    pub last_step: Option<u64>,
+}
+
+/// A session to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    /// An identifier the caller made.
+    pub id: Id,
+    /// Whose it is.
+    pub operator: Id,
+    /// The SHA-256 of the token. The token itself is never stored.
+    pub token_sha256: [u8; 32],
+    /// When it was made.
+    pub created_ms: u64,
+    /// When it ends, whatever happens: after `created_ms`.
+    pub expires_ms: u64,
+    /// When this session last proved a second factor, if signing in did so (MT-67).
+    pub step_up_ms: Option<u64>,
+}
+
+/// A session that is not revoked, of an operator who is not disabled. Whether it has expired or sat idle too
+/// long is the caller's to judge, with its own clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The session's identifier. It is not the token and is safe to log.
+    pub id: Id,
+    /// Whose it is, as their row reads now.
+    pub operator: Operator,
+    /// When it was made.
+    pub created_ms: u64,
+    /// When it ends.
+    pub expires_ms: u64,
+    /// When a request last used it.
+    pub last_seen_ms: Option<u64>,
+    /// When it last proved a second factor.
+    pub step_up_ms: Option<u64>,
+}
+
+/// What a password sign-in starts from: the operator of an address and the password hash they have, if any.
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] for a stored hash that is not one, or another database error.
+pub async fn operator_for_sign_in(db: &Db, email: &str) -> Result<Option<(Operator, Option<PasswordHash>)>, Error> {
+    let row = sqlx::query!(
+        r#"SELECT o.id, o.email, o.display_name, o.is_super_admin, o.disabled_at IS NOT NULL AS "disabled!",
+                  p.password_hash AS "password_hash?"
+           FROM app.operators AS o
+           LEFT JOIN app.operator_passwords AS p ON p.operator_id = o.id
+           WHERE o.email = $1"#,
+        email
+    )
+    .fetch_optional(&db.pool)
+    .await?;
+    row.map(|row| {
+        let hash = row
+            .password_hash
+            .map(PasswordHash::from_stored)
+            .transpose()
+            .map_err(|_| Error::new(ErrorKind::Invalid, "a stored password hash cannot be read"))?;
+        let operator = Operator {
+            id: convert::id(row.id),
+            email: row.email,
+            display_name: row.display_name,
+            is_super_admin: row.is_super_admin,
+            disabled: row.disabled,
+        };
+        Ok((operator, hash))
+    })
+    .transpose()
+}
+
+/// The session a token's SHA-256 names, unless it is revoked or its operator is disabled (MT-37). The server
+/// asks on every request, so disabling an operator or revoking a session takes effect on the next one.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn session_by_token(db: &Db, token_sha256: &[u8; 32]) -> Result<Option<Session>, Error> {
+    let row = sqlx::query!(
+        r#"SELECT s.id, s.operator_id,
+                  (extract(epoch FROM s.created_at) * 1000)::bigint AS "created_ms!",
+                  (extract(epoch FROM s.expires_at) * 1000)::bigint AS "expires_ms!",
+                  (extract(epoch FROM s.last_seen_at) * 1000)::bigint AS "last_seen_ms?",
+                  (extract(epoch FROM s.step_up_at) * 1000)::bigint AS "step_up_ms?",
+                  o.email, o.display_name, o.is_super_admin
+           FROM app.sessions AS s
+           JOIN app.operators AS o ON o.id = s.operator_id
+           WHERE s.token_sha256 = $1 AND s.revoked_at IS NULL AND o.disabled_at IS NULL"#,
+        &token_sha256[..]
+    )
+    .fetch_optional(&db.pool)
+    .await?;
+    row.map(|row| {
+        Ok(Session {
+            id: convert::id(row.id),
+            operator: Operator {
+                id: convert::id(row.operator_id),
+                email: row.email,
+                display_name: row.display_name,
+                is_super_admin: row.is_super_admin,
+                disabled: false,
+            },
+            created_ms: convert::unsigned(row.created_ms)?,
+            expires_ms: convert::unsigned(row.expires_ms)?,
+            last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
+            step_up_ms: row.step_up_ms.map(convert::unsigned).transpose()?,
+        })
+    })
+    .transpose()
+}
+
+/// Notes that a request used a session. The server calls it at most once a minute for one session, so a
+/// request is not a write.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn touch_session(db: &Db, session: &Id, now_ms: u64) -> Result<(), Error> {
+    sqlx::query!(
+        "UPDATE app.sessions
+         SET last_seen_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+         WHERE id = $1 AND revoked_at IS NULL",
+        convert::uuid(session)?,
+        convert::ms(now_ms)?,
+    )
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+/// The first operator of an instance, with the credentials they sign in with. `ownrmm-cli bootstrap` makes
+/// one; no route of the server does (TM-22).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstOperator {
+    /// The operator, who is a `super_admin`.
+    pub operator: NewOperator,
+    /// The hash of their password.
+    pub password: PasswordHash,
+    /// Their TOTP seed, sealed for their row.
+    pub totp: Sealed,
+}
+
+/// Creates the first operator with their password and TOTP seed, and records it in the platform's audit
+/// chain, in one transaction. `false`, with nothing written, when the instance already has an operator.
+///
+/// # Errors
+///
+/// [`ErrorKind::Check`] for an address or a name the table refuses, or another database error.
+pub async fn bootstrap(db: &Db, first: &FirstOperator) -> Result<bool, Error> {
+    let mut tx = PlatformTx::begin(db).await?;
+    if !tx.create_first_operator(&first.operator).await? {
+        return Ok(false);
+    }
+    let (id, now_ms) = (&first.operator.id, first.operator.created_ms);
+    tx.set_password(id, &first.password, now_ms).await?;
+    tx.set_totp(id, &first.totp, false, now_ms).await?;
+    tx.audit(AuditRecord {
+        time_ms: now_ms,
+        // Nobody is signed in when an instance gets its first operator: whoever runs the tool on the server
+        // is the author, and the entry says it was the tool.
+        actor: ownrmm_proto::audit::AuditActor::System,
+        action: "operator.bootstrap".to_owned(),
+        target: Some(("operator".to_owned(), Some(id.clone()))),
+        detail: std::collections::BTreeMap::from([(
+            "by".to_owned(),
+            ownrmm_proto::json::Value::Str("ownrmm-cli bootstrap".to_owned()),
+        )]),
+    });
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// [`bootstrap`] for a caller with no async runtime of its own: `ownrmm-cli`. `url` is the web role's
+/// connection string (MT-22).
+///
+/// # Errors
+///
+/// What [`bootstrap`] returns, and [`ErrorKind::Unavailable`] when the database cannot be reached or no
+/// runtime could be started.
+pub fn bootstrap_blocking(url: &str, first: &FirstOperator) -> Result<bool, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(async {
+            let db = Db::connect(url, 1).await?;
+            let created = bootstrap(&db, first).await;
+            db.close().await;
+            created
+        })
+}
+
+/// A transaction on the platform's rows. Dropping it without [`PlatformTx::commit`] rolls everything back,
+/// the audit entries included.
+pub struct PlatformTx {
+    tx: Transaction<'static, Postgres>,
+    audit: Vec<AuditRecord>,
+}
+
+impl std::fmt::Debug for PlatformTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformTx").field("audit_entries", &self.audit.len()).finish_non_exhaustive()
+    }
+}
+
+fn operator_from(id: Uuid, email: String, display_name: String, is_super_admin: bool, disabled: bool) -> Operator {
+    Operator { id: convert::id(id), email, display_name, is_super_admin, disabled }
+}
+
+impl PlatformTx {
+    /// Begins a transaction that sets no tenant: it sees no row of any tenant-owned table (MT-28).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn begin(db: &Db) -> Result<Self, Error> {
+        Ok(Self { tx: db.pool.begin().await?, audit: Vec::new() })
+    }
+
+    /// Records an event in the platform's audit chain. The entry is written when the transaction commits.
+    pub fn audit(&mut self, record: AuditRecord) {
+        self.audit.push(record);
+    }
+
+    /// Writes the audit entries and commits. Appending is the last step before the commit (MT-47).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Audit`] when an entry has no canonical form, or a database error. In every case nothing
+    /// of the transaction is kept.
+    pub async fn commit(mut self) -> Result<(), Error> {
+        audit::append_platform(&mut self.tx, &self.audit).await?;
+        self.tx.commit().await?;
+        Ok(())
+    }
+
+    /// Creates the first operator, and only the first: `false`, with nothing written, when any operator
+    /// exists. Two callers at once cannot both succeed, because each first locks the platform's one row.
+    /// This is what `ownrmm-cli bootstrap` does, and nothing else calls it.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn create_first_operator(&mut self, operator: &NewOperator) -> Result<bool, Error> {
+        sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *self.tx)
+            .await?;
+        let existing =
+            sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.operators"#).fetch_one(&mut *self.tx).await?;
+        if existing != 0 {
+            return Ok(false);
+        }
+        self.create_operator(operator).await?;
+        Ok(true)
+    }
+
+    /// Creates an operator. The caller records the action with [`PlatformTx::audit`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unique`] when the address is taken, [`ErrorKind::Check`] for an address or a name the
+    /// table refuses, or another database error.
+    pub async fn create_operator(&mut self, operator: &NewOperator) -> Result<(), Error> {
+        sqlx::query!(
+            "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
+             VALUES ($1, $2, $3, $4, 'epoch'::timestamptz + $5::bigint * interval '1 millisecond')",
+            convert::uuid(&operator.id)?,
+            operator.email,
+            operator.display_name,
+            operator.is_super_admin,
+            convert::ms(operator.created_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// One operator, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn operator(&mut self, id: &Id) -> Result<Option<Operator>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT id, email, display_name, is_super_admin, disabled_at IS NOT NULL AS "disabled!"
+               FROM app.operators
+               WHERE id = $1"#,
+            convert::uuid(id)?
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(row.map(|row| operator_from(row.id, row.email, row.display_name, row.is_super_admin, row.disabled)))
+    }
+
+    /// Disables an operator: they sign in nowhere, and every session of theirs stops at its next request
+    /// (MT-37). `false` when there is no such operator or they are disabled already.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn disable_operator(&mut self, id: &Id, now_ms: u64) -> Result<bool, Error> {
+        let done = sqlx::query!(
+            "UPDATE app.operators
+             SET disabled_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             WHERE id = $1 AND disabled_at IS NULL",
+            convert::uuid(id)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Sets or replaces an operator's password hash.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ForeignKey`] when there is no such operator, or another database error.
+    pub async fn set_password(&mut self, operator: &Id, hash: &PasswordHash, now_ms: u64) -> Result<(), Error> {
+        sqlx::query!(
+            "INSERT INTO app.operator_passwords (operator_id, password_hash, changed_at)
+             VALUES ($1, $2, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+             ON CONFLICT (operator_id) DO UPDATE
+             SET password_hash = EXCLUDED.password_hash, changed_at = EXCLUDED.changed_at",
+            convert::uuid(operator)?,
+            hash.as_str(),
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Sets or replaces an operator's TOTP seed, sealed for that operator's row. A replaced seed's
+    /// `last_step` is forgotten with it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ForeignKey`] when there is no such operator, or another database error.
+    pub async fn set_totp(&mut self, operator: &Id, seed: &Sealed, confirmed: bool, now_ms: u64) -> Result<(), Error> {
+        let key_version = i32::try_from(seed.key_version)
+            .map_err(|_| Error::new(ErrorKind::Invalid, "a sealing key's version is out of range"))?;
+        sqlx::query!(
+            "INSERT INTO app.operator_totp (operator_id, seed_sealed, seed_key_version, confirmed_at, last_step, created_at)
+             VALUES ($1, $2, $3,
+                     CASE WHEN $4 THEN 'epoch'::timestamptz + $5::bigint * interval '1 millisecond' END,
+                     NULL,
+                     'epoch'::timestamptz + $5::bigint * interval '1 millisecond')
+             ON CONFLICT (operator_id) DO UPDATE
+             SET seed_sealed = EXCLUDED.seed_sealed, seed_key_version = EXCLUDED.seed_key_version,
+                 confirmed_at = EXCLUDED.confirmed_at, last_step = NULL, created_at = EXCLUDED.created_at",
+            convert::uuid(operator)?,
+            &seed.bytes[..],
+            key_version,
+            confirmed,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Reads an operator's TOTP row and locks it until this transaction ends, so that two requests cannot
+    /// both have one code accepted: the second waits, and then reads the step the first recorded.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn lock_totp(&mut self, operator: &Id) -> Result<Option<StoredTotp>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT seed_sealed, seed_key_version, confirmed_at IS NOT NULL AS "confirmed!", last_step
+               FROM app.operator_totp
+               WHERE operator_id = $1
+               FOR UPDATE"#,
+            convert::uuid(operator)?
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|row| {
+            let key_version = u32::try_from(row.seed_key_version)
+                .map_err(|_| Error::new(ErrorKind::Invalid, "a stored key version is negative"))?;
+            Ok(StoredTotp {
+                seed: Sealed { key_version, bytes: row.seed_sealed },
+                confirmed: row.confirmed,
+                last_step: row.last_step.map(convert::unsigned).transpose()?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Records the time step a code was accepted for, and that the seed is confirmed: an accepted code is
+    /// the proof.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn record_totp_step(&mut self, operator: &Id, step: u64, now_ms: u64) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE app.operator_totp
+             SET last_step = $2,
+                 confirmed_at = coalesce(confirmed_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+             WHERE operator_id = $1",
+            convert::uuid(operator)?,
+            convert::ms(step)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Creates a session.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unique`] when the token's hash is taken, which random tokens never are, or another
+    /// database error.
+    pub async fn create_session(&mut self, session: &NewSession) -> Result<(), Error> {
+        sqlx::query!(
+            "INSERT INTO app.sessions (id, operator_id, token_sha256, created_at, expires_at, last_seen_at, step_up_at)
+             VALUES ($1, $2, $3,
+                     'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                     'epoch'::timestamptz + $5::bigint * interval '1 millisecond',
+                     'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond')",
+            convert::uuid(&session.id)?,
+            convert::uuid(&session.operator)?,
+            &session.token_sha256[..],
+            convert::ms(session.created_ms)?,
+            convert::ms(session.expires_ms)?,
+            session.step_up_ms.map(convert::ms).transpose()?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Records that a session proved a second factor now (MT-67). The proof belongs to this session's row
+    /// and to no other. `false` when the session is revoked or does not exist.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn mark_step_up(&mut self, session: &Id, now_ms: u64) -> Result<bool, Error> {
+        let done = sqlx::query!(
+            "UPDATE app.sessions
+             SET step_up_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             WHERE id = $1 AND revoked_at IS NULL",
+            convert::uuid(session)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Revokes a session, at once and for good. `false` when it was revoked already or does not exist.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn revoke_session(&mut self, session: &Id, now_ms: u64) -> Result<bool, Error> {
+        let done = sqlx::query!(
+            "UPDATE app.sessions
+             SET revoked_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             WHERE id = $1 AND revoked_at IS NULL",
+            convert::uuid(session)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Revokes every session of an operator but one: what a change of password does, so that whoever else
+    /// held a session loses it. Returns how many were revoked.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn revoke_other_sessions(&mut self, operator: &Id, keep: &Id, now_ms: u64) -> Result<u64, Error> {
+        let done = sqlx::query!(
+            "UPDATE app.sessions
+             SET revoked_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+             WHERE operator_id = $1 AND id <> $2 AND revoked_at IS NULL",
+            convert::uuid(operator)?,
+            convert::uuid(keep)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Reads up to `limit` (at most 500) entries of the platform's chain, in order, after position
+    /// `after_seq`. A `super_admin` alone reads it (MT-48); the server checks that.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Invalid`] when a stored entry cannot be read back.
+    pub async fn audit_entries(&mut self, after_seq: u64, limit: u32) -> Result<Vec<StoredEntry>, Error> {
+        let rows = sqlx::query_as!(
+            Row,
+            r#"SELECT seq, time_ms, actor_kind, actor_id, action, target_kind, target_id,
+                      detail::text AS "detail!", prev_hash, entry_hash
+               FROM app.platform_audit_events
+               WHERE seq > $1
+               ORDER BY seq
+               LIMIT $2"#,
+            convert::ms(after_seq)?,
+            i64::from(limit.min(500)),
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter().map(|row| audit::stored(&AuditChain::Platform, row)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_email;
+
+    #[test]
+    fn an_email_address_is_narrow_ascii_in_lower_case() {
+        assert_eq!(normalize_email("Ada.Lovelace+ops@Example.Test").as_deref(), Some("ada.lovelace+ops@example.test"));
+        assert_eq!(normalize_email("a@b").as_deref(), Some("a@b"));
+        let longest = format!("{}@example.test", "a".repeat(254 - 13));
+        assert_eq!(normalize_email(&longest).map(|email| email.len()), Some(254));
+        for bad in [
+            "",
+            "ab",
+            "@b.test",
+            "a@",
+            "a@@b.test",
+            "a@b@c.test",
+            "no-at.example.test",
+            "a b@example.test",
+            " a@example.test",
+            "a@example.test\n",
+            "ä@example.test",
+            &format!("{}@example.test", "a".repeat(254 - 12)),
+        ] {
+            assert_eq!(normalize_email(bad), None, "{bad:?}");
+        }
+    }
+}

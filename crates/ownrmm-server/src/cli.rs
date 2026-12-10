@@ -14,7 +14,7 @@ pub const USAGE: &str = "usage: ownrmm-server <serve|migrate>
             Settings are read from the environment (CONTRIBUTING.md lists them):
             OWNRMM_DATABASE_URL, OWNRMM_AGENT_LISTEN, OWNRMM_OPERATOR_LISTEN,
             OWNRMM_AGENT_PROXY_SECRET, OWNRMM_OPERATOR_PROXY_SECRET, OWNRMM_OPERATOR_ORIGIN,
-            and optionally OWNRMM_DATABASE_POOL.
+            OWNRMM_SEALING_KEYS, and optionally OWNRMM_DATABASE_POOL.
             Stops on SIGTERM or SIGINT, after answering the requests in flight.
 
   migrate   Apply every pending database migration, then exit.

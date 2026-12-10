@@ -276,7 +276,7 @@ async fn echo(State(state): State<AppState>, request: AxumRequest) -> Response {
 fn a_body_over_the_limit_is_413_whether_or_not_it_declared_its_length() {
     ownrmm_db::testing::run(async {
         let bounds = Bounds { operator_body_bytes: 4096, route_body_bytes: 1024, ..quick_bounds() };
-        let extra = vec![route(Verb::Post, "/api/v1/test/echo", echo)];
+        let extra = vec![route(Verb::Post, "/api/v1/test/echo", crate::access::Access::Open, echo)];
         let server = TestServer::start_with(bounds, NO_DATABASE, extra).await;
         let post = |payload| request("POST", "/api/v1/test/echo").origin(ORIGIN).payload(payload);
         let operator = |payload| server.via_proxy(Listener::Operator, post(payload));

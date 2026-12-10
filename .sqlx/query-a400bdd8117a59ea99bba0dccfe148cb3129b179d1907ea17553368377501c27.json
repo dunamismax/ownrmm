@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.operator_passwords (operator_id, password_hash, changed_at)\n             VALUES ($1, $2, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')\n             ON CONFLICT (operator_id) DO UPDATE\n             SET password_hash = EXCLUDED.password_hash, changed_at = EXCLUDED.changed_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a400bdd8117a59ea99bba0dccfe148cb3129b179d1907ea17553368377501c27"
+}

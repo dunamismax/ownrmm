@@ -2,7 +2,7 @@
 
 Every table, index and function in OwnRMM's PostgreSQL 18 database, and why each is there. The rules they follow are in [spec/multi-tenancy.md](spec/multi-tenancy.md) (`MT-n`); this file says what was built from them. The SQL itself is in `crates/ownrmm-db/migrations/`, and `ownrmm-db` is the only crate that holds SQL.
 
-**Status:** written 2026-12-10 for `P0.6`, with migrations 1 to 3. Nothing is deployed. A step that adds a table, an index or a function adds it here in the same commit, and to the lists in `crates/ownrmm-db/src/tests/mod.rs`, which the tests compare with the catalog.
+**Status:** written 2026-12-10 for `P0.6`, with migrations 1 to 3. `P1.2a` added no table: it added the functions that read and write operators, credentials, sessions and tenant roles, and chose how a sealed value is sealed. Nothing is deployed. A step that adds a table, an index or a function adds it here in the same commit, and to the lists in `crates/ownrmm-db/src/tests/mod.rs`, which the tests compare with the catalog.
 
 Contents: [1. Roles](#1-roles) · [2. Conventions](#2-conventions) · [3. Platform tables](#3-platform-tables) · [4. Tenant-owned tables](#4-tenant-owned-tables) · [5. Functions](#5-functions) · [6. The audit chains](#6-the-audit-chains) · [7. The job queue](#7-the-job-queue) · [8. Metrics and their size](#8-metrics-and-their-size) · [9. Query plans at 1.0's size](#9-query-plans-at-10s-size) · [10. Migrations](#10-migrations) · [11. Tests and development databases](#11-tests-and-development-databases)
 
@@ -46,7 +46,7 @@ The owner's default privileges on the host also withhold `EXECUTE` on functions 
 - **No foreign key cascades or sets null** (MT-16). Every one is `NO ACTION`.
 - **Row-level security** is enabled on every tenant-owned table, not forced on the owner, with one policy named `tenant_isolation`: for the web role, for every command, `USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant())` (for `tenants`, `id`).
 - **JSON.** A document OwnRMM only stores and queries is `jsonb`. An audit entry's `detail` is `json`, which keeps the text byte for byte (section 6). JSON crosses to Rust as text and is parsed by `ownrmm_proto::json`, the one parser.
-- **Secrets.** A value that is only compared is stored as its hash, in a `bytea` column of exactly 32 bytes: `sessions.token_sha256`, `enrollment_tokens.token_sha256`. A password is an Argon2id hash in PHC form. A value that must be read back is stored *sealed*: the bytes an authenticated cipher wrote (nonce, ciphertext and tag), with the version of the key that sealed it beside it, under a key that is never in the database: `operator_totp.seed_sealed`, `jobs.secret_env_sealed`, `alert_routes.secret_sealed`. No column holds a secret in plain text. `P1.2` chooses the cipher and holds the key.
+- **Secrets.** A value that is only compared is stored as its hash, in a `bytea` column of exactly 32 bytes: `sessions.token_sha256`, `enrollment_tokens.token_sha256`. A password is an Argon2id hash in PHC form. A value that must be read back is stored *sealed*: the bytes an authenticated cipher wrote (nonce, ciphertext and tag), with the version of the key that sealed it beside it, under a key that is never in the database: `operator_totp.seed_sealed`, `jobs.secret_env_sealed`, `alert_routes.secret_sealed`. No column holds a secret in plain text. The cipher is XChaCha20-Poly1305, with each value bound to its column, its row and its key's version, under keys the server reads from `OWNRMM_SEALING_KEYS`; `ownrmm_db::credentials` is the one module that hashes a password or seals a value, and [security.md, section 15](security.md#15-secrets-at-rest) states every parameter.
 - **Text from an endpoint** (`devices.hostname` and the rest) has a length limit and no other meaning (PR-66).
 
 ## 3. Platform tables
@@ -68,6 +68,16 @@ These belong to no tenant (MT-10): no `tenant_id`, no row-level security. Sectio
 | `platform_audit_chain_head` | One row: the chain's length and newest hash, which a writer locks to append | one row, by a `CHECK` |
 | `sa_view_uses` | One row for each session, view and hour in which a `super_admin` read across tenants. The primary key is what makes MT-45's "once for each session, view and hour" a fact | primary key `(session_id, view, hour)` |
 | `_sqlx_migrations` | sqlx's record of applied migrations and their checksums | the web role has no access |
+
+**How the platform's rows are reached** (`P1.2a`). `ownrmm_db::platform` is the one module that reads or writes operators, their credentials and their sessions.
+
+- A change goes through a `PlatformTx`: a transaction that sets no tenant, so it sees no tenant-owned row (MT-28), and that appends to the platform's audit chain as its last step before it commits, as a `TenantTx` does for a tenant's (MT-45, MT-47). Dropped, it keeps nothing.
+- Three lookups are single statements on the pool: the operator and password hash a sign-in starts from, the session a token's SHA-256 names (not revoked, its operator not disabled), and noting a session's last use.
+- The first operator is created by `platform::bootstrap`, which locks `platform_state`'s one row, counts the operators, and writes nothing unless there are none. Two callers at once cannot both succeed.
+- A password arrives as a `PasswordHash`, a seed as a `Sealed` value and a token as its SHA-256: the module never sees one in the clear.
+- `operator_totp.last_step` is read under `FOR UPDATE` while a code is checked, so one code is never accepted for two requests.
+- A tenant role (`operator_tenant_roles`, a tenant-owned table) is given, replaced and removed through `TenantTx`, with the row locked. The operator is found by address in the same transaction (MT-87).
+- An ended session's row is not deleted yet (`P6.3`).
 
 ## 4. Tenant-owned tables
 

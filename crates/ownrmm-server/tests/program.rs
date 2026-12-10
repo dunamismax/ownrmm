@@ -18,7 +18,8 @@ mod client;
 const AGENT_MARK: &str = "program-agent-mark-0123456789abcdef0123456";
 const OPERATOR_MARK: &str = "program-operator-mark-0123456789abcdef012";
 const NO_DATABASE: &str = "postgres://nobody:not-a-real-password@127.0.0.1:1/ownrmm";
-const VARIABLES: [&str; 8] = [
+const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+const VARIABLES: [&str; 9] = [
     "OWNRMM_DATABASE_URL",
     "OWNRMM_MIGRATION_DATABASE_URL",
     "OWNRMM_DATABASE_POOL",
@@ -27,6 +28,7 @@ const VARIABLES: [&str; 8] = [
     "OWNRMM_AGENT_PROXY_SECRET",
     "OWNRMM_OPERATOR_PROXY_SECRET",
     "OWNRMM_OPERATOR_ORIGIN",
+    "OWNRMM_SEALING_KEYS",
 ];
 
 /// The program, with none of its settings inherited from whoever runs the tests.
@@ -47,7 +49,8 @@ fn serve_command(database_url: &str) -> Command {
         .env("OWNRMM_OPERATOR_LISTEN", "127.0.0.1:0")
         .env("OWNRMM_AGENT_PROXY_SECRET", AGENT_MARK)
         .env("OWNRMM_OPERATOR_PROXY_SECRET", OPERATOR_MARK)
-        .env("OWNRMM_OPERATOR_ORIGIN", "https://rmm.example.test");
+        .env("OWNRMM_OPERATOR_ORIGIN", "https://rmm.example.test")
+        .env("OWNRMM_SEALING_KEYS", SEALING_KEYS);
     command
 }
 

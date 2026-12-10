@@ -2,7 +2,7 @@
 
 The numbers and rules the server enforces, each with the place that enforces it and the test that proves it. The specs under [spec/](spec/) say what must hold and why ([threat-model.md](spec/threat-model.md), [protocol.md](spec/protocol.md), [multi-tenancy.md](spec/multi-tenancy.md)); this file says what the code does about it, so that a number is written once and a reader can check it.
 
-A step that adds a security parameter adds it here in the same commit. So far the file covers the server's HTTP baseline (`P1.1`). Sign-in, sessions, password hashing, step-up, and how to report a vulnerability are added by `P1.2`.
+A step that adds a security parameter adds it here in the same commit. Sections 1 to 10 are the server's HTTP baseline (`P1.1`). Sections 11 to 16 are operators: sign-in with a password and a TOTP code, sessions, step-up, the permission table, how secrets are kept, and how to report a vulnerability (`P1.2a`). Passkeys are not built yet (`P1.2b`).
 
 Contents:
 
@@ -16,6 +16,12 @@ Contents:
 8. [Logs](#8-logs)
 9. [What the reverse proxy must do](#9-what-the-reverse-proxy-must-do)
 10. [What remains](#10-what-remains)
+11. [Sign-in](#11-sign-in)
+12. [Sessions](#12-sessions)
+13. [Step-up](#13-step-up)
+14. [Roles and the permission table](#14-roles-and-the-permission-table)
+15. [Secrets at rest](#15-secrets-at-rest)
+16. [Reporting a vulnerability](#16-reporting-a-vulnerability)
 
 ## 1. Two listeners
 
@@ -24,7 +30,7 @@ Contents:
 | Listener | Paths | Error body |
 | --- | --- | --- |
 | Agent | `/v1/agent/*` and nothing else (PR-7). No route yet: enrollment and the channel arrive with `P1.3`. | `{"error": "<code>"}` (PR-39) |
-| Operator | `GET /healthz`, and `/api/*` from `P1.2` | `{"error": "<code>", "message": "<text>"}` (`ApiError`) |
+| Operator | `GET /healthz`, and `/api/v1/*` ([section 14](#14-roles-and-the-permission-table) lists the routes) | `{"error": "<code>", "message": "<text>"}` (`ApiError`) |
 
 - A path that is not in a listener's table is `404 not_found` there, under every method. The agent listener therefore answers `404` to every operator route, whatever the proxy in front of it is told to forward (TM-12).
 - `GET /healthz` is on the operator listener only. Nothing under the agent origin reports the server's health or its revision.
@@ -83,8 +89,11 @@ Every limit is keyed by the client's salted hash ([section 2](#2-the-proxys-mark
 | Refused enrollments from one client address | 10 in 10 minutes, then `429` until the window closes | The same route | As above |
 | Channel upgrades from one client address | 600 a minute | `GET /v1/agent/channel` | As above |
 | Failed handshakes from one client address | 30 a minute, after which that address's handshakes are slowed, not refused | The channel's handshake | As above |
+| Sign-in attempts from one client address, whatever accounts they name | 10 in 5 minutes | `POST /api/v1/session`, before the body is read | Enforced (`P1.2a`) |
+| Sign-in attempts that name one account, whatever addresses they come from | 10 in 15 minutes | The same route, once the body names the account | Enforced (`P1.2a`) |
+| Step-up attempts by one operator, across their sessions | 10 in 5 minutes | `POST /api/v1/session/step-up` | Enforced (`P1.2a`) |
 
-The four agent limits are the address-keyed rows of [protocol.md, section 16](spec/protocol.md#16-limits). Sign-in gets tighter limits of its own, per client and per account, in `P1.2`.
+The four agent limits are the address-keyed rows of [protocol.md, section 16](spec/protocol.md#16-limits). The two limits that are not keyed by an address are keyed in the same way, by a salted hash: of the address a sign-in names, in lower case, whether or not an operator has it, and of an operator's identifier. [Section 11](#11-sign-in) says what they are for.
 
 **How a limit counts** (`crates/ownrmm-server/src/ratelimit.rs`). A client's window opens at its first counted request and closes one window-length later. While it is open the client may make the limit's number of requests; the next is refused, with the seconds until the window closes in `retry-after` (at least 1). A refused request is not counted, so asking again does not push the window away. The next request after the window closes opens a new one.
 
@@ -113,6 +122,10 @@ Every bound is a field of `Bounds` in `crates/ownrmm-server/src/state.rs`. The d
 | Shutdown waiting for requests in flight | 10 seconds | Every connection still open is cut off, and the log says `"drained": false` |
 | Database pool | At most 10 connections (`OWNRMM_DATABASE_POOL`, 1 to 10), inside the 12 the host gives the web role (Q-15) | A request waits up to 10 seconds for a connection |
 | One text value in a log line | 256 bytes | Cut on a character boundary |
+| Body of a request that signs in, proves a second factor or changes a credential | 4 KiB | `413 too_large` |
+| Body of any other request of sections 11 to 14 | 16 KiB | `413 too_large` |
+| Password hashes computed at once | 2, each taking 64 MiB ([section 15](#15-secrets-at-rest)) | A sign-in waits its turn |
+| Entries in one page of an audit log | 100 | The page's `next_cursor` leads to the next |
 
 - HTTP is HTTP/1.1 only (PR-7). The server drives each connection itself, which is what lets it bound headers and connections.
 - **Shutdown.** On `SIGTERM` or `SIGINT` the server stops accepting on both listeners, lets each connection finish the request it is answering, closes idle connections at once, closes the pool, and exits with code 0.
@@ -165,4 +178,134 @@ Stated plainly, so that nobody assumes more than is there.
 - **A request the HTTP layer cannot parse** (a malformed request line, headers over the buffer, a header timeout) is answered by the HTTP layer itself with a bare `400`, `408` or `431` and no body, or by closing the connection. Those responses do not carry the headers of section 7. They reveal nothing, and the proxy in front adds its own.
 - **`405` responses carry no `Allow` header.**
 - **The agent listener's rate limits are not attached to anything yet,** because it has no route yet (`P1.3`).
+- **Passkeys are not built.** D-14 names passkeys first. Until `P1.2b`, an operator signs in with a password and a TOTP code and proves a second factor with a TOTP code, and nothing else.
+- **No route creates, changes or disables an operator.** The first is made by `ownrmm-cli bootstrap`; the routes for the rest, with the way a new operator first sets their credentials, are `P1.2b`'s. The database layer can disable one, and a disabled operator's sessions end at their next request.
+- **An account can be locked out of password sign-in by anyone who knows its address:** ten wrong attempts in fifteen minutes close it for the rest of that window, from every address. That is the price of a limit that an attacker with many addresses cannot walk around. On the owner's instance the operator hostname answers only on the tailnet (D-16), so "anyone" is an operator's own device.
+- **A flood of sign-ins that each name a new address** can fill the account limit's table (65,536 names). The accounts it does not know then share one window ([section 5](#5-rate-limits)), so real operators can be refused for that window. Each client address is held to 10 attempts in 5 minutes, so the flood needs thousands of addresses.
+- **A failed sign-in is one audit entry.** The platform's chain therefore grows by up to 10 entries in 5 minutes for each client address that tries, and no faster (MT-45).
+- **An ended session's row stays** in `sessions`. Nothing deletes old rows yet; `P6.3` adds the sweep. A row is one sign-in, which the limits bound.
+- **A password is not checked against any list of known passwords.** The rule is its length, 12 to 128 bytes, and it is never the only factor.
+- **A stored password hash keeps the parameters it was made with.** If the parameters of [section 15](#15-secrets-at-rest) are raised, a hash is not made again until its operator next changes their password.
 - **The loopback rule does not fit a container.** The Docker Compose kit (`P5.3`) puts the proxy and the server in two containers, where the server cannot listen on loopback. That step must add an explicit setting for it; until then the server only runs behind a proxy on the same host.
+
+## 11. Sign-in
+
+An operator signs in at `POST /api/v1/session` with their e-mail address, their password and the six digits their authenticator shows, all in one request (D-14, TM-22). There is no request that carries a password without the code, so a password alone never signs anyone in, and nothing tells a caller that a password was right before the code is checked.
+
+- **No default credential and no sign-up.** A migrated database holds no operator. The first is created on the server by `ownrmm-cli bootstrap <email> <name>`, which makes a random password (120 bits, as 24 letters and digits) and a random TOTP seed, prints both once, and does nothing at all if any operator exists. Two bootstraps at once cannot both succeed: each first locks the platform's one row. No route of the server creates the first operator.
+- **The address** is 3 to 254 bytes of visible ASCII with one `@`, and its letter case does not matter.
+- **One answer for every failure** (TM-25): `401 sign_in_failed`, with the same body and headers, for an address nobody has, a wrong password, a wrong, old or repeated code, an operator with no password or no second factor, and a disabled operator.
+- **The same work for every failure.** Exactly one password hash is computed for every attempt the limits let through. When the address names no operator, or one with no password, the server checks the password against a decoy hash it made when it started, from 32 random bytes it then dropped, at the cost of a new hash. A password longer than 128 bytes is cut to 128 and never matches.
+- **Limits** ([section 5](#5-rate-limits)). The client's is spent before the body is read. The account's counts attempts that name an address whether or not an operator has it, so being limited says nothing about the account either. A limited attempt gets `429` with `retry-after`, computes no hash and writes no audit entry.
+- **Origin.** Signing in is a `POST`, so the request guard asks it for the operator origin like any other ([section 4](#4-origin)).
+- **The audit entry** (MT-45). A sign-in is `operator.sign_in` in the platform's chain, by the operator, with the session's identifier, in the transaction that creates the session. A failure is `operator.sign_in_failed`, by `system`, naming the operator when the address has one, with which check failed (`unknown_account`, `password`, `totp`, `disabled`) and eight hex characters of the client's salted hash. Which check failed is for whoever reads the platform's chain, a `super_admin`, and is never in a response. The address that was typed is in neither: it is where a password ends up by mistake.
+
+Proved by `tm_22_a_password_and_a_code_together_sign_in_and_neither_does_alone`, `tm_25_sign_in_answers_the_same_for_a_known_and_an_unknown_account_after_the_same_work` (which compares the answers byte for byte and counts the password hashes computed), `tm_25_sign_in_is_limited_by_client_address_and_by_account`, and, for the program, `tm_22_bootstrap_creates_the_first_super_admin_once_and_shows_their_secrets_once` and `tm_22_the_first_operator_is_created_once_and_a_fresh_database_has_none`.
+
+## 12. Sessions
+
+- **The token** is 32 bytes from the operating system's random source, written as 43 characters of base64url. The database holds its SHA-256 and nothing else, so a copy of the database signs nobody in (TM-22, TM-34). The session's identifier, which the audit log shows, is another value and is not a credential.
+- **The cookie** is `__Host-ownrmm_session=<token>; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Lax`. `HttpOnly` keeps it from every script. `Secure` keeps it to TLS. `SameSite=Lax` keeps another site's page from sending it with anything but a top-level navigation, which is a `GET`, and [section 4](#4-origin) refuses every other method without the operator origin. The `__Host-` prefix makes a browser refuse the cookie unless it is `Secure`, has `Path=/` and has no `Domain`, so no other host under the same domain can set or read it.
+- **A request carries a session** when it has exactly one cookie of that name whose value is a token. Two such cookies are none.
+- **Looked up on every request.** The session is found by the token's hash each time, with its operator's row as it reads then. Nothing about the operator or their roles is kept between requests (MT-37), so revoking a session, disabling an operator and taking a role away all take effect on the next request.
+- **It ends** 12 hours after sign-in whatever happens; after 60 minutes without a request; when the operator signs out (`DELETE /api/v1/session`, which also clears the cookie); when the operator is disabled; and, for every other session of an operator, when that operator changes their password. An ended session is `401 unauthenticated`, the same answer as no session at all.
+- **Its last use** is written to the database at most once a minute for one session, so a request is not a write.
+- **Time** here is the wall clock, read in one place (`entropy::Wall`). A test moves it forward; the running server never does.
+
+| Number | Value | Bound |
+| --- | --- | --- |
+| A session's life from sign-in | 12 hours | `Bounds::session_lifetime` |
+| Time a session may go unused | 60 minutes | `Bounds::session_idle` |
+| How often a session's last use is written | At most once in 60 seconds | `Bounds::session_touch` |
+
+Proved by `tm_22_the_cookie_is_host_only_secure_http_only_and_same_site_lax`, `a_request_carries_a_token_only_in_exactly_one_well_formed_session_cookie`, `tm_22_a_session_ends_when_it_expires_sits_idle_or_its_operator_is_disabled`, `mt_37_a_session_is_found_by_its_tokens_hash_until_it_is_revoked_or_its_operator_disabled` and the sign-in tests of section 11.
+
+## 13. Step-up
+
+A high-risk action is refused unless the session that asks made a proof of a second factor in the last five minutes (D-14, MT-67, TM-23). Which actions are high-risk is the last column of the permission table ([section 14](#14-roles-and-the-permission-table)).
+
+- **A proof** is a TOTP code accepted at `POST /api/v1/session/step-up`, or the code that signed the session in: a sign-in is a proof made then, by that session.
+- **Bound to the session.** The time of the proof is a column of the session's own row. A proof made by another session of the same operator does nothing for this one.
+- **Five minutes.** A proof holds while it is under 300,000 milliseconds old. At exactly five minutes it is stale. A proof dated after the server's clock is stale too.
+- **Refused on the server**, as `403 step_up_required`, before the handler runs for a row that always asks, and by the handler for a row that asks under a condition. The console's opinion is not asked.
+- **A code is accepted once.** The time step of the last accepted code is kept with the seed, and a code for that step or an earlier one is refused, at sign-in and at step-up alike. Two requests with one code cannot both succeed: the seed's row is locked while a code is checked. An operator who has just signed in therefore waits for their authenticator's next code before a step-up, which is at most 30 seconds.
+- **Limited** to 10 attempts in 5 minutes for one operator, across their sessions, so a stolen session cannot try a million codes.
+- **Audited.** `operator.step_up` and `operator.step_up_failed`, in the platform's chain, by the operator, naming the session.
+
+Proved by `mt_67_a_proof_holds_for_five_minutes_from_when_it_was_made`, `mt_80_every_row_is_enforced_for_every_role_and_an_outsider_is_told_nothing` (no proof, a stale proof and another session's proof, for every row that asks), `mt_72_each_change_leaves_exactly_one_audit_entry_in_the_right_chain_and_a_refusal_leaves_none`, and `a_code_is_accepted_one_step_either_side_and_never_twice`.
+
+## 14. Roles and the permission table
+
+The server decides every permission, on every route, from section 10 of [multi-tenancy.md](spec/multi-tenancy.md#10-roles-and-permissions) (MT-64, TM-24).
+
+- **The table is data.** `crates/ownrmm-server/src/authz.rs` holds one row for each row of the document, and a test reads the document and fails unless the two say the same thing, cell for cell. `decide` is the one function that answers.
+- **A route names its row.** Each route in `routes.rs` says what it asks of its caller: nothing (`Open`), a session (`Session`), or one row of the table (`Action`). The gate that enforces it is part of the route, so a route cannot name one permission and be reached under another, and a handler's arguments are the values the gate made.
+- **The order of the checks** for a row: the session (`401 unauthenticated`); for a row that acts in a tenant, the tenant the path names (`404 not_found`); the role's cell (`403 permission_denied`); step-up (`403 step_up_required`).
+- **`404`, never `403`, for another tenant** (MT-65). A tenant the operator holds no role in, a tenant that does not exist and an identifier that is not one are the same answer.
+- **Conditions fail safe.** A few cells depend on the request: whether a change weakens Defender, whether a script version is approved for technicians. The handler states them. Until it does, a permission that depends on a condition is refused and a step-up that depends on one is demanded.
+- **Each change is one audit entry** in the chain it belongs to, written in the transaction that makes the change, and a refused request writes none (MT-72).
+
+The routes of `P1.2a`:
+
+| Route | Asks for | Notes |
+| --- | --- | --- |
+| `GET /healthz` | Nothing | [Section 1](#1-two-listeners) |
+| `POST /api/v1/session` | Nothing | Sign-in ([section 11](#11-sign-in)) |
+| `GET /api/v1/session` | A session | Who is signed in, the tenants they hold a role in, and until when their proof holds |
+| `DELETE /api/v1/session` | A session | Sign-out |
+| `POST /api/v1/session/step-up` | A session | [Section 13](#13-step-up) |
+| `PUT /api/v1/account/password` | "Add or remove their own passkey, change their password or TOTP" | Always step-up. Ends the operator's other sessions |
+| `POST /api/v1/tenants` | "Create a tenant" | A `super_admin`. One entry in the platform's chain and the first entry of the tenant's own |
+| `GET /api/v1/tenants/{tenant_id}` | "See devices, inventory, ..." | Any role in the tenant |
+| `PUT /api/v1/tenants/{tenant_id}/roles` | "Give or remove a tenant role in this tenant" | Always step-up. Names the operator by exact address and answers `204` whether or not anyone has it (MT-87). `super_admin` is not a role a tenant gives. A request that changes nothing writes no entry |
+| `GET /api/v1/tenants/{tenant_id}/audit` | "Read the tenant's audit log" | Not a technician (MT-48). `?after=<seq>` |
+| `GET /api/v1/audit` | "Read the platform audit log, and views across tenants" | A `super_admin` alone. `?after=<seq>` |
+
+Proved by `mt_80_the_servers_table_and_the_documents_table_are_the_same_data`, `mt_80_every_row_is_decided_as_its_cells_say_for_every_role_and_every_fact`, `mt_80_every_row_is_enforced_for_every_role_and_an_outsider_is_told_nothing`, `mt_80_every_route_is_behind_the_row_it_names` (which reads the route table, so a route added later is walked without a change to the test), `mt_64_every_route_names_what_it_asks_and_a_tenants_action_names_its_tenant` and `mt_72_each_change_leaves_exactly_one_audit_entry_in_the_right_chain_and_a_refusal_leaves_none`.
+
+## 15. Secrets at rest
+
+The rules are in one module, `ownrmm_db::credentials`, which the server and `ownrmm-cli` both use, so the two keep a credential the same way (TM-34).
+
+**Passwords.** A password is only ever compared, so only its hash is kept.
+
+| Parameter | Value |
+| --- | --- |
+| Function | Argon2id, version 1.3 (RFC 9106) |
+| Memory, passes, lanes | 64 MiB, 3, 4: the RFC's second recommended option, for where memory is constrained (section 4) |
+| Salt, tag | 16 random bytes, 32 bytes |
+| Stored as | A PHC string, `$argon2id$v=19$m=65536,t=3,p=4$<salt>$<tag>`, in `operator_passwords.password_hash` |
+| Length of a password | 12 to 128 bytes, with no rule about its characters |
+| Measured | About 70 ms for one hash on the owner's Mac (Apple M5, release build, 2026-12-10, load average 7.5, so not a baseline). The host is measured at `P1.9` |
+
+- A stored hash is read strictly: any text this module would not have written is an error and never a match. A hash that asks for more than 1 GiB, 16 passes or 16 lanes is refused before it is computed, so a row that was tampered with cannot make a sign-in allocate without bound.
+- Tags are compared in constant time.
+- Hashing runs off the async runtime, two at a time at most, so a burst of sign-ins waits and the server's memory does not multiply.
+
+**Sealed values.** A value the server must read back is kept *sealed* ([schema.md, section 2](schema.md#2-conventions)). The first is `operator_totp.seed_sealed`.
+
+| Parameter | Value |
+| --- | --- |
+| Cipher | XChaCha20-Poly1305 |
+| Nonce | 24 random bytes for each value, stored in front of the ciphertext. At that size random nonces need no counter |
+| Bound to | The text `ownrmm.v1.seal`, the column's name, the row's identifier and the key's version, as associated data. A sealed value does not open as another row's or another column's |
+| Keys | `OWNRMM_SEALING_KEYS`: one or more `version:key` entries separated by commas, each key 32 bytes as 64 lower-case hexadecimal characters. Never in the database |
+| Which key seals | The highest version. Every version the setting holds opens what it sealed, and the version is stored beside each value |
+
+- **Replacing a key:** add a higher version beside the old one and restart. New values are sealed with the new key; old ones still open. An old key is removed only when no row names its version. Nothing re-seals old rows yet.
+- **Losing the keys** loses every sealed value: each operator's TOTP seed must then be set again. Keep a copy of the setting where the database's backup is not.
+- The server refuses to start without the setting, or with one it cannot read, and names the variable without showing it. A seed that does not open is logged as `sealed_value_does_not_open` and is a failed sign-in.
+
+**TOTP.** RFC 6238 with HMAC-SHA-1, six digits and a 30-second step: what authenticator apps implement. The seed is 20 random bytes. A code is accepted for the server's own step and one step either side, once ([section 13](#13-step-up)). Candidate codes are compared in constant time.
+
+Proved by the tests in `crates/ownrmm-db/src/credentials.rs` (RFC 9106's Argon2id test vector, RFC 6238's test vectors, and every way a hash, a key setting or a sealed value can be wrong), `tm_34_a_password_and_a_seed_are_stored_only_as_a_hash_and_a_sealed_value`, `tm_34_the_sealing_keys_are_read_strictly_and_never_shown`, and the check at the end of `tm_22_a_password_and_a_code_together_sign_in_and_neither_does_alone` that neither the log nor the audit chain holds a password, a session token, a seed or an address that was typed.
+
+## 16. Reporting a vulnerability
+
+Report a vulnerability in private, through GitHub's private vulnerability reporting for this repository: on [github.com/dunamismax/ownrmm](https://github.com/dunamismax/ownrmm), open **Security**, then **Report a vulnerability** (Q-36). Please do not open a public issue for one.
+
+- Say what you found, how to reproduce it on a lab instance, and what it lets someone do. A report needs no exploit.
+- Do not test against an instance or a machine that is not yours. OwnRMM's agent runs as `SYSTEM` and `root`.
+- There is no bug bounty. Reports are read by the project's owner, and a fix is credited to the reporter in its advisory unless they ask otherwise.
+- OwnRMM is before 1.0 and has had no security audit (`P6.2`). [threat-model.md](spec/threat-model.md) says what it is built to resist and what remains.
+

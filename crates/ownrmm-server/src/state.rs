@@ -6,11 +6,13 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use ownrmm_db::Db;
+use ownrmm_db::credentials::{PASSWORD_PARAMS, PasswordHash, PasswordParams, SealingKeys};
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, KIB};
+use tokio::sync::Semaphore;
 
 use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
-use crate::entropy::Clock;
+use crate::entropy::{Clock, Wall};
 use crate::log::Log;
 use crate::ratelimit::{Limiter, Rule};
 
@@ -58,6 +60,24 @@ pub struct Bounds {
     pub health_timeout: Duration,
     /// How long a shutdown waits for requests in flight.
     pub drain_timeout: Duration,
+    /// Sign-in attempts from one client address (TM-25).
+    pub sign_in_client: Rule,
+    /// Sign-in attempts that name one account (TM-25).
+    pub sign_in_account: Rule,
+    /// Step-up attempts by one operator.
+    pub step_up_attempts: Rule,
+    /// How long a session lasts from sign-in, whatever happens.
+    pub session_lifetime: Duration,
+    /// How long a session may go unused before it ends.
+    pub session_idle: Duration,
+    /// How often, at most, a session's last use is written to the database.
+    pub session_touch: Duration,
+    /// How long a proof of a second factor lets a session take high-risk actions (D-14, MT-67).
+    pub step_up_window: Duration,
+    /// The cost a new password hash is made with, and the cost of a sign-in that names no account.
+    pub password_params: PasswordParams,
+    /// How many password hashes are computed at once. Each takes `password_params.memory_kib` of memory.
+    pub password_checks_at_once: usize,
 }
 
 impl Default for Bounds {
@@ -74,6 +94,15 @@ impl Default for Bounds {
             header_timeout: Duration::from_secs(60),
             health_timeout: Duration::from_secs(2),
             drain_timeout: Duration::from_secs(10),
+            sign_in_client: Rule::SIGN_IN_CLIENT,
+            sign_in_account: Rule::SIGN_IN_ACCOUNT,
+            step_up_attempts: Rule::STEP_UP_ATTEMPTS,
+            session_lifetime: Duration::from_secs(12 * 60 * 60),
+            session_idle: Duration::from_secs(60 * 60),
+            session_touch: Duration::from_secs(60),
+            step_up_window: Duration::from_secs(5 * 60),
+            password_params: PASSWORD_PARAMS,
+            password_checks_at_once: 2,
         }
     }
 }
@@ -109,6 +138,19 @@ pub(crate) struct Shared {
     pub(crate) agent_mark: ProxyMark,
     pub(crate) operator_mark: ProxyMark,
     pub(crate) operator_requests: Limiter,
+    /// The wall clock: what an expiry, a step-up's age and a TOTP code's step are read against.
+    pub(crate) wall: Wall,
+    pub(crate) sealing_keys: SealingKeys,
+    pub(crate) sign_in_client: Limiter,
+    pub(crate) sign_in_account: Limiter,
+    pub(crate) step_up_attempts: Limiter,
+    /// Bounds the password hashes computed at once, and so the memory they take together.
+    pub(crate) password_gate: Semaphore,
+    /// A hash of a password nobody knows, checked when a sign-in names no account that has one, so that
+    /// such a sign-in costs what a real one costs (TM-25).
+    pub(crate) decoy_hash: PasswordHash,
+    /// How many password hashes have been checked. Read by tests; a sign-in that names no account counts.
+    pub(crate) password_checks: AtomicU64,
     /// Requests without the proxy's mark since the last log line about them, for each listener.
     pub(crate) unmarked: [AtomicU64; 2],
     /// When the last log line about unmarked requests was written, on the monotonic clock.
@@ -126,9 +168,10 @@ impl fmt::Debug for AppState {
 }
 
 impl AppState {
-    /// The state for one running server. `salt` is 32 random bytes made for this process.
+    /// The state for one running server. `salt` is 32 random bytes made for this process, and `decoy_hash`
+    /// is the hash of random bytes that were then thrown away.
     #[must_use]
-    pub fn new(config: &Config, bounds: Bounds, db: Db, log: Log, salt: Salt) -> Self {
+    pub fn new(config: &Config, bounds: Bounds, db: Db, log: Log, salt: Salt, decoy_hash: PasswordHash) -> Self {
         Self(Arc::new(Shared {
             db,
             log,
@@ -139,6 +182,14 @@ impl AppState {
             agent_mark: ProxyMark::new(&salt, config.agent_proxy_secret.expose()),
             operator_mark: ProxyMark::new(&salt, config.operator_proxy_secret.expose()),
             operator_requests: Limiter::new(bounds.operator_requests, bounds.limiter_keys),
+            wall: Wall::default(),
+            sealing_keys: config.sealing_keys.clone(),
+            sign_in_client: Limiter::new(bounds.sign_in_client, bounds.limiter_keys),
+            sign_in_account: Limiter::new(bounds.sign_in_account, bounds.limiter_keys),
+            step_up_attempts: Limiter::new(bounds.step_up_attempts, bounds.limiter_keys),
+            password_gate: Semaphore::new(bounds.password_checks_at_once.max(1)),
+            decoy_hash,
+            password_checks: AtomicU64::new(0),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
             salt,
@@ -186,5 +237,14 @@ mod tests {
         assert_eq!(bounds.operator_body_bytes, 512 * 1024);
         assert_eq!(bounds.route_body_bytes, 64 * 1024);
         assert!(bounds.route_body_bytes <= bounds.operator_body_bytes);
+        // `docs/security.md`, sections 11 to 13.
+        assert_eq!(bounds.sign_in_client, Rule { limit: 10, window_ms: 300_000 });
+        assert_eq!(bounds.sign_in_account, Rule { limit: 10, window_ms: 900_000 });
+        assert_eq!(bounds.step_up_attempts, Rule { limit: 10, window_ms: 300_000 });
+        assert_eq!(bounds.session_lifetime, Duration::from_secs(43_200));
+        assert_eq!(bounds.session_idle, Duration::from_secs(3_600));
+        assert_eq!(bounds.step_up_window, Duration::from_secs(300));
+        assert_eq!(bounds.password_params, PasswordParams { memory_kib: 65_536, passes: 3, lanes: 4 });
+        assert_eq!(bounds.password_checks_at_once, 2);
     }
 }
