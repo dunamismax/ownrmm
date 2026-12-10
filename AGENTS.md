@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: only the skeleton is built** (`P0.1`): the seven crates compile with a doc comment and nothing else, and the console is one placeholder page. No feature exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: only the skeleton is built** (`P0.1`): the seven crates compile with a doc comment and nothing else, and the console is one placeholder page. CI checks every push to `main` on Linux, Windows and macOS (`P0.2`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -56,7 +56,7 @@ When choosing between two ways of doing something, prefer the one that is measur
 
 [BUILD.md](BUILD.md#how-to-keep-this-file)'s **How to keep this file** is the full procedure. The essentials:
 
-1. **Orient.** Read **Now** in `BUILD.md`, plus the scoped `AGENTS.md` of any directory you will edit, once those exist. Run `git status --short --branch` and `git log -5 --oneline --decorate`. Preserve unrelated work in the tree. Check whether another session or a heavy run is using the machine or a lab machine ([section 5](#5-parallel-sessions-and-background-runs)). Once CI exists, check `gh run list --limit 3`: a real CI failure is the session's first job before any new step.
+1. **Orient.** Read **Now** in `BUILD.md`, plus the scoped `AGENTS.md` of any directory you will edit, once those exist. Run `git status --short --branch` and `git log -5 --oneline --decorate`. Preserve unrelated work in the tree. Check whether another session or a heavy run is using the machine or a lab machine ([section 5](#5-parallel-sessions-and-background-runs)). Check `gh run list --limit 3`: a real CI failure is the session's first job before any new step.
 2. **Choose.** The owner's current request comes first. Otherwise take the step the coordinating session assigned, or **Next step**, or the first unchecked step in the current phase whose dependencies are ticked and whose track is free. Note your active step under **In progress** locally; never make a separate commit just to claim a step.
 3. **Read the spec.** Protocol, tenancy, Defender and patching behaviour are built from the step's `Spec:` document under `docs/spec/`. If the spec is missing or wrong, fix the spec first ([section 8](#8-conventions-and-invariants)).
 4. **Build and verify.** Write tests with the code. When fixing a bug, write the failing test first. Verify every indented criterion through its real entry point: the server's API, the browser, and for agent work the operating system it is for. A Windows step is not verified by a macOS run ([section 4](#4-git)). While working, run targeted fast checks; before pushing, run the scoped local gate for the directories you changed.
@@ -101,7 +101,7 @@ Approval for one owner-gated action does not carry over to the next.
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run (from `P0.6`); `./scripts/check-workspace.sh`; and `cargo sqlx prepare --workspace --check` when a query or migration changed.
     - **Contracts (`crates/ownrmm-proto/`):** regenerate `web/src/lib/api/` and run both the Rust and the web gate: a wire change touches both sides.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`.
-    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck` on changed shell scripts, `actionlint`, and the path filter's own tests. After changing `scripts/check-workspace.sh`, run `./scripts/test-check-workspace.sh`, which proves each of its checks still fails when it should. A new directory or a file a check reads needs a rule in the path filter, or CI will leave its job out.
+    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it.
     - **Docs and prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/` prose, `licenses/`):** no test suite required.
 
     Fix a failure forward with a new commit before pushing.
@@ -143,7 +143,7 @@ OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `o
 | Installers | `installer/`: WiX MSI, macOS package, Linux packages | `P4.4`, Phase 5 |
 | Hosting | `deploy/`: the systemd unit, Caddy configuration, deploy and smoke scripts, the Docker Compose kit | `P1.9`, `P5.3` |
 
-**The dependency walls.** `scripts/check-workspace.sh` checks them in the local gate (and in CI from `P0.2`), across normal, build and dev dependencies on every target, with every feature on.
+**The dependency walls.** `scripts/check-workspace.sh` checks them in the local gate and in CI, across normal, build and dev dependencies on every target, with every feature on.
 
 ```text
 ownrmm-proto          no I/O, no async, no clock: wire types, signatures, manifests
@@ -204,14 +204,14 @@ ownrmm/
 ├── deploy/                         the systemd unit, Caddy fragments, update.sh, smoke.sh, load-test.sh
 │   └── docker/                     the Docker Compose kit and doctor.sh
 ├── docs/                           spec/, schema, design, windows7, security, self-hosting, load-test, build-history
-├── scripts/                        check-workspace.sh, its own test, and other repository tools
-├── .github/                        workflows and the path filter
+├── scripts/                        check-workspace.sh, check-workflows.sh, ci-filter.sh (CI's path filter), their tests, and CI's helpers
+├── .github/                        workflows/ci.yml
 └── artifacts/                      Ignored by Git: scratch output, captures, measurements, lab builds
 ```
 
 ## 7. Commands
 
-**Every command in this section has been run and passed on the owner's Mac (2026-12-10, `P0.1`), except those in a block marked as not yet applicable.** A command is changed here in the same commit that changes it.
+**Every command in this section has been run and passed on the owner's Mac (2026-12-10, `P0.1` and `P0.2`), except those in a block marked as not yet applicable.** A command is changed here in the same commit that changes it.
 
 ### Rust
 
@@ -262,16 +262,35 @@ pnpm preview                      # serves build/ with the security headers on 1
 
 ### CI
 
+From the repository root. Each needs only `bash`, `git`, `perl` and the tool it names, and runs offline in a few seconds.
+
 ```sh
 shellcheck scripts/*.sh           # and deploy/*.sh once P1.9 creates it
-```
-
-**Not yet applicable, and never run:** there are no workflows until `P0.2`.
-
-```sh
 actionlint                        # the workflows
+./scripts/check-workflows.sh      # pinned actions, a read-only token, no secret, no repeated toolchain version
+./scripts/test-check-workflows.sh # proves that check fails when it should (30 cases)
+./scripts/test-ci-filter.sh       # the path filter's rules, and that every tracked file has one (50 cases)
+./scripts/test-pe-machine.sh      # the PE header reader CI checks the Windows agent builds with (9 cases)
+git diff --name-only origin/main | ./scripts/ci-filter.sh    # which jobs a change would start
 gh run list --limit 3             # what CI made of the last pushes
+gh run view <run-id> --log-failed # why a run failed
 ```
+
+`.github/workflows/ci.yml` runs on every push to `main`, and by hand (`gh workflow run ci.yml`), which runs every job. Its jobs:
+
+| Job | Runs when the filter says | What it runs |
+| --- | --- | --- |
+| Path filter | Always | `scripts/test-ci-filter.sh`, then `scripts/ci-filter.sh` against the commit of the last run that passed |
+| Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `scripts/check-workflows.sh`, and the tests of the checks |
+| Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a `postgres:18` service; `scripts/check-workspace.sh` and its test |
+| Rust gate (Windows), (macOS) | `rust` | Clippy and the tests |
+| Agent build (`x86_64-pc-windows-msvc`), (`aarch64-pc-windows-msvc`) | `rust` | A release build of `ownrmm-agent`, and a check of the processor in the executable's own header |
+| Web gate | `web` | `pnpm check`, `lint`, `test`, `build`, and `pnpm e2e` in all five browser projects |
+
+- **The filter compares a push with the last run that passed,** not with the push before it. A failure is therefore not forgotten by a prose-only push after it: the jobs keep running, and failing, until a push fixes them. A push of prose alone, after a passing run, starts the filter and nothing else.
+- **The filter fails safe.** A path with no rule, a change under `.github/`, and a base commit it cannot trust all start every job.
+- **A workflow names no toolchain version.** `scripts/ci-rust-toolchain.sh` installs what `rust-toolchain.toml` pins; Node comes from `web/.node-version` and pnpm from `packageManager`. Each job checks that the version it got is the pinned one.
+- **Adding a job:** pin each action to a commit with its release in a comment (`gh api repos/<owner>/<name>/commits/<tag> --jq .sha`), give `scripts/ci-filter.sh` a rule for the paths that should start it, and add a row above. A job that needs a secret is refused by `scripts/check-workflows.sh` until the owner approves it and the check names the exception (`P4.4`).
 
 ## 8. Conventions and invariants
 
@@ -383,6 +402,7 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **`curl | grep -q` under `pipefail`** fails when `grep` exits early. Fetch the page in full, then match.
 - **A port that is free on the Mac is not free on the server.** Check the host before choosing one.
 - **Timing tests under load.** Record the load average on any timing failure, but look for a real race before calling it a flake.
+- **macOS `sed` is not GNU `sed`.** A script that runs on the Mac and on CI's Linux cannot use `0,/re/` addresses, `\n` in a replacement or a one-line `c\`. Use `awk`, or `perl -0pe` for an edit that spans lines.
 
 Add a pitfall here when one costs you time; put a temporary workaround in `BUILD.md` instead.
 
@@ -419,7 +439,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 - **Headers:** a strict Content-Security-Policy (`default-src 'self'`, `script-src 'self'`, `style-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, a restrictive `Permissions-Policy`, and `Strict-Transport-Security`.
 - **Every operator action that changes anything is written to the audit log,** and the log cannot be edited through the server.
 - **Secrets never enter Git.** Database credentials, the session secret, SMTP and webhook secrets and signing credentials live in root-only files on the host, CI's secret store, or an untracked local `.env`.
-- **CI is part of the attack surface.** Third-party actions are pinned to a commit, the workflow's token is read-only by default, and only a job that signs can reach signing credentials, and only from `main`.
+- **CI is part of the attack surface.** Third-party actions are pinned to a commit, the workflow's token is read-only by default, and only a job that signs can reach signing credentials, and only from `main`. `scripts/check-workflows.sh` holds the first two in CI, and refuses any secret until the signing job exists.
 - **OwnRMM sends nothing to this project or to anyone else.** No telemetry, no update check against a third party, no analytics.
 
 ## 12. Repository boundaries
@@ -473,12 +493,14 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | TypeScript, Vite, Tailwind CSS | `typescript` `6.0.3`, `vite` `8.3.8`, `tailwindcss` and `@tailwindcss/vite` `4.3.5` | `web/package.json` |
 | Vitest, Playwright, axe | `vitest` `5.1.1`, `@playwright/test` `1.65.1`, `@axe-core/playwright` `4.14.0` | `web/package.json` |
 | ESLint, Prettier | `eslint` `10.15.0`, `typescript-eslint` `8.73.0`, `eslint-plugin-svelte` `3.24.1`, `prettier` `3.10.1` and its Svelte and Tailwind plugins | `web/package.json` |
-| Windows targets | `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`; no 32-bit build (D-26) | CI (`P0.2`) |
+| Windows targets | `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`; no 32-bit build (D-26) | The `agent-windows` job in `.github/workflows/ci.yml` |
+| GitHub Actions | `actions/checkout` `v7.0.1`, `actions/cache` `v6.1.0`, `actions/setup-node` `v7.2.0`, `pnpm/action-setup` `v6.1.1`, each by commit id (read 2026-12-10) | `.github/workflows/ci.yml` |
+| actionlint | `1.7.12` in CI, with its SHA-256 | `scripts/ci-install-actionlint.sh` |
 | TLS crypto provider | Not decided. rustls defaults to `aws-lc-rs`, which needs cmake to build; `ring` is the alternative (rustls documentation, read 2026-12-10) | `P1.5` for the agent |
 | PostgreSQL | `18` | The host cluster; `postgres:18` in CI and the Docker Compose kit |
 | Caddy | The host's own build, with its rate-limiting plugin | The host; the Docker Compose kit pins its own |
 | WiX | Pinned when the installer is built | `installer/` (`P4.4`) |
-| `jq`, `shellcheck` | Any recent version (`jq` `1.8.2` on the owner's Mac) | Not pinned: `scripts/check-workspace.sh` uses only basic `jq` |
+| `jq`, `shellcheck`, `perl` | Any recent version (`jq` `1.8.2` and `shellcheck` `0.11.0` on the owner's Mac; CI uses its runner's) | Not pinned: `scripts/check-workspace.sh` uses only basic `jq`, and `scripts/test-check-workflows.sh` only basic `perl` |
 
 Look up current documentation rather than relying on memory ([section 15](#15-context7-documentation-lookup)).
 

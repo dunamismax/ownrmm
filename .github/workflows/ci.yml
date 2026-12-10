@@ -1,0 +1,306 @@
+# The checks every push to main gets. AGENTS.md section 4 lists the same gates
+# for a developer's machine; this file runs them on Linux, Windows and macOS.
+#
+# The first job is the path filter (scripts/ci-filter.sh). It compares the push
+# with the commit of the last run that passed, so a failure is not forgotten by
+# a prose-only push after it, and starts only the jobs the changed files need.
+# A push that changes only prose runs the filter and nothing else.
+#
+# Rules this file keeps, checked by scripts/check-workflows.sh:
+#   - Every action is pinned to a commit, with its release in a comment.
+#   - No toolchain version is written here. Rust comes from rust-toolchain.toml,
+#     Node from web/.node-version, pnpm from packageManager in web/package.json.
+#   - The token is read-only, and the workflow uses no secret.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs are never cancelled: each one answers for the commits since the last run
+# that passed, and a cancelled run would leave that answer missing.
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  filter:
+    name: Path filter
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      rust: ${{ steps.decide.outputs.rust }}
+      web: ${{ steps.decide.outputs.web }}
+      ops: ${{ steps.decide.outputs.ops }}
+    steps:
+      - name: Check out the whole history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test the path filter
+        run: ./scripts/test-ci-filter.sh
+
+      - name: Decide which jobs this push needs
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" != push ]]; then
+            ./scripts/ci-filter.sh --all | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The commit of the last run of this workflow that passed on main.
+          # If it cannot be found, the filter selects every job.
+          base="$(gh run list --workflow ci.yml --branch main --status success --limit 1 \
+            --json headSha --jq '.[0].headSha // empty' || true)"
+          ./scripts/ci-filter.sh --base "$base" | tee -a "$GITHUB_OUTPUT"
+
+  ops:
+    name: Scripts and workflows
+    needs: filter
+    if: needs.filter.outputs.ops == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck scripts/*.sh
+
+      - name: actionlint
+        run: |
+          ./scripts/ci-install-actionlint.sh "$RUNNER_TEMP/actionlint"
+          "$RUNNER_TEMP/actionlint/actionlint" -color
+
+      - name: Check the workflows' own rules
+        run: ./scripts/check-workflows.sh
+
+      - name: Prove that check fails when it should
+        run: ./scripts/test-check-workflows.sh
+
+      - name: Test the PE header reader
+        run: ./scripts/test-pe-machine.sh
+
+  rust-linux:
+    name: Rust gate (Linux)
+    needs: filter
+    if: needs.filter.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          # A database that exists only for this job, on a runner that is
+          # thrown away after it: no password to keep.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: ownrmm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ownrmm_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      OWNRMM_TEST_DATABASE_URL: postgres://postgres@localhost:5432/ownrmm_test
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain that rust-toolchain.toml pins
+        run: ./scripts/ci-rust-toolchain.sh
+
+      - name: Cache crates and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check the test database is PostgreSQL 18
+        run: |
+          version="$(psql "$OWNRMM_TEST_DATABASE_URL" -At -c 'show server_version')"
+          echo "PostgreSQL $version"
+          [[ "$version" == 18.* ]]
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+      - name: The dependency walls and workspace rules
+        run: ./scripts/check-workspace.sh
+
+      - name: Prove that check fails when it should
+        run: ./scripts/test-check-workspace.sh
+
+  rust-desktop:
+    name: Rust gate (${{ matrix.name }})
+    needs: filter
+    if: needs.filter.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain that rust-toolchain.toml pins
+        run: ./scripts/ci-rust-toolchain.sh
+
+      - name: Cache crates and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  agent-windows:
+    name: Agent build (${{ matrix.target }})
+    needs: filter
+    if: needs.filter.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            machine: x86_64
+          - target: aarch64-pc-windows-msvc
+            machine: aarch64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain that rust-toolchain.toml pins
+        run: ./scripts/ci-rust-toolchain.sh "$TARGET"
+
+      - name: Cache crates and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ github.job }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Build ownrmm-agent
+        run: cargo build --release --locked -p ownrmm-agent --target "$TARGET"
+
+      - name: Check the executable is built for the target's processor
+        run: |
+          built="$(./scripts/pe-machine.sh "target/$TARGET/release/ownrmm-agent.exe")"
+          echo "ownrmm-agent.exe is built for $built"
+          [[ "$built" == "$MACHINE" ]]
+
+  web:
+    name: Web gate
+    needs: filter
+    if: needs.filter.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: web
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pnpm that packageManager pins
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+
+      - name: Install the Node.js that .node-version pins
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.node-version
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Check the installed versions are the pinned ones
+        run: |
+          node_want="v$(tr -d '[:space:]' < .node-version)"
+          pnpm_want="$(sed -n 's/.*"packageManager": *"pnpm@\([^"+]*\).*/\1/p' package.json)"
+          echo "node $(node --version) (pinned $node_want), pnpm $(pnpm --version) (pinned $pnpm_want)"
+          [[ -n "$pnpm_want" && "$(node --version)" == "$node_want" && "$(pnpm --version)" == "$pnpm_want" ]]
+
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm check
+        run: pnpm check
+
+      - name: pnpm lint
+        run: pnpm lint
+
+      - name: pnpm test
+        run: pnpm test
+
+      - name: pnpm build
+        run: pnpm build
+
+      - name: Install the browsers
+        run: pnpm exec playwright install --with-deps
+
+      - name: pnpm e2e
+        run: pnpm e2e
