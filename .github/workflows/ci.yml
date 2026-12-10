@@ -159,6 +159,13 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
 
+      # The wire types again with every feature on: the development release key is
+      # accepted only with its feature (PR-98), and the TypeScript generator builds.
+      - name: cargo test (ownrmm-proto, every feature)
+        run: |
+          cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings
+          cargo test -p ownrmm-proto --all-features --locked
+
       - name: The dependency walls and workspace rules
         run: ./scripts/check-workspace.sh
 

@@ -27,12 +27,25 @@ publish = false
 # saying why the agent needs it (AGENTS.md section 3).
 # scripts/check-workspace.sh refuses a version requirement that is not exact.
 #
-# No third-party crate is pinned yet: each is chosen at first use.
+# Each third-party crate is chosen at first use.
 [workspace.dependencies]
 ownrmm-proto = { path = "crates/ownrmm-proto" }
 ownrmm-policy = { path = "crates/ownrmm-policy" }
 ownrmm-db = { path = "crates/ownrmm-db" }
 ownrmm-agent-core = { path = "crates/ownrmm-agent-core" }
+
+# ownrmm-proto (P0.5). These reach the agent, so each has a row in
+# licenses/agent-dependencies.md. ed25519-dalek is taken without its `rand_core`
+# feature: a key is made from 32 bytes the caller supplies, so the pure crates
+# never reach an operating system's random source.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.11.3"
+
+# Build-time and test-only: never in a release build of the agent.
+proptest = "=1.12.0"
+ts-rs = "=12.0.1"
 
 # `unsafe` is forbidden in every crate but one. ownrmm-agent cannot inherit
 # this table, because `forbid` cannot be relaxed: it repeats the table in its own

@@ -45,3 +45,9 @@ node_modules/
 /site/.svelte-kit/
 /site/test-results*/
 /site/playwright-report*/
+
+# The fuzz harness of ownrmm-proto: its own build output, and what a run finds
+/crates/ownrmm-proto/fuzz/target/
+/crates/ownrmm-proto/fuzz/corpus/
+/crates/ownrmm-proto/fuzz/artifacts/
+/crates/ownrmm-proto/fuzz/coverage/

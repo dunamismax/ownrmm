@@ -58,6 +58,19 @@ cargo build --release --workspace --locked
 The workspace is seven crates under [crates/](crates/), and the compiler and `scripts/check-workspace.sh` hold the walls between them ([AGENTS.md](AGENTS.md#6-stack-and-layout)):
 
 - **`unsafe` is forbidden** in every crate except under `crates/ownrmm-agent/src/os/`, where the operating system demands it. `ownrmm-agent` repeats the workspace lint tables in its own manifest with `unsafe_code = "deny"`; change both together.
+- **The wire types have three more checks.** `cargo test -p ownrmm-proto --all-features --locked` runs them with the development release key trusted. A test that proves a rule of a spec carries the rule's identifier in its name, so `grep -ri "pr_24" crates/` finds the proof of PR-24. And the decoders have a fuzz target, which needs a nightly toolchain and `cargo install cargo-fuzz`; from `crates/ownrmm-proto/`:
+
+  ```sh
+  cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=180 -max_len=8192
+  ```
+
+  `fuzz/seeds/` holds one valid example of every message, so the fuzzer starts from real frames. After adding a message type, add it to `print_the_fuzz_seed_corpus` in `crates/ownrmm-proto/tests/protocol.rs` and write the files again, from the repository root:
+
+  ```sh
+  cargo test -q -p ownrmm-proto --locked --test protocol print_the_fuzz_seed_corpus -- --ignored --nocapture | grep '^SEED ' | cut -c6- | awk '{ file = sprintf("crates/ownrmm-proto/fuzz/seeds/%02d.json", NR); printf "%s", $0 > file; close(file) }'
+  ```
+
+  A crash the fuzzer finds is a bug: add the input as a test before fixing it.
 - **`ownrmm-proto` and `ownrmm-policy` are pure:** no I/O, no async runtime, no clock. Each carries a `clippy.toml` that bans the clock, the file system, the network, processes and threads. Pass time and randomness in.
 - **The agent crates never reach `sqlx`, `ownrmm-db` or `ownrmm-server`,** and never an operating system's TLS stack or trust store. Nothing on the server side depends on an agent crate. Only `ownrmm-db` depends on `sqlx`.
 - **`unwrap` and `expect` are refused outside tests.** Return an error instead; where a value truly cannot be absent, say why with `#[expect(clippy::expect_used, reason = "...")]`.
@@ -92,7 +105,7 @@ Rules the build and the tests enforce:
 - **No request leaves the console's own origin:** no CDN, no third-party font, no analytics. The browser tests fail on any such request and on any console error.
 - **WCAG 2.2 AA in both colour schemes,** checked with `@axe-core/playwright`.
 - **Exact pins, and the host's baseline versions.** A package the owner's host baseline names uses the baseline version ([AGENTS.md](AGENTS.md#14-toolchain)). Record a new package in [licenses/web-packages.md](licenses/web-packages.md).
-- **`web/src/lib/api/` is generated** from `ownrmm-proto` (from `P0.5`). Never edit it by hand.
+- **`web/src/lib/api/` is generated** from `ownrmm-proto`. Never edit it by hand: change the type in `crates/ownrmm-proto/src/api.rs` and run, from the repository root, `cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts`. `cargo test` fails while the file is stale.
 
 SvelteKit 3 keeps its options in [web/vite.config.ts](web/vite.config.ts), not `svelte.config.js`. Components use runes.
 

@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: only the skeleton is built** (`P0.1`): the seven crates compile with a doc comment and nothing else, and the console is one placeholder page. CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the four specs the first code is built from are written (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); the other six crates compile with a doc comment and nothing else, and the console is one placeholder page (`P0.1`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -99,7 +99,7 @@ Approval for one owner-gated action does not carry over to the next.
   - **While working on a step:** run only what the change touches: the affected crate's tests (`cargo test -p <crate> --locked`), `pnpm check`, the affected Vitest files, or the affected Chromium Playwright specs.
   - **Once per session, before pushing:** run the local gate for every area changed in this session:
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run (from `P0.6`); `./scripts/check-workspace.sh`; and `cargo sqlx prepare --workspace --check` when a query or migration changed.
-    - **Contracts (`crates/ownrmm-proto/`):** regenerate `web/src/lib/api/` and run both the Rust and the web gate: a wire change touches both sides.
+    - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings && cargo test -p ownrmm-proto --all-features --locked`; regenerate `web/src/lib/api/types.ts` ([section 7](#7-commands)) when an operator API type changed; and run the web gate as well: a wire change touches both sides. After changing a decoder, run the fuzz target for a few minutes.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`.
     - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it.
     - **Docs and prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/` prose, `licenses/`):** no test suite required.
@@ -171,6 +171,7 @@ The same script holds the workspace's other mechanical rules, so that a broken o
 - **The pure crates** have no async runtime and no network, database or TLS crate anywhere in their tree, tests included; outside their tests they have no `getrandom`, `tempfile` or `iana-time-zone` either. Their `clippy.toml` files are identical and ban the clock, the file system, the network, processes and threads.
 - **The lint tables.** Six crates inherit `[workspace.lints]`. `ownrmm-agent` cannot, because a `forbid` cannot be relaxed: its manifest repeats the tables with `unsafe_code = "deny"` as the only difference, and the script fails if they drift. Change both together.
 - **`unsafe`, `unsafe_code` and `unsafe_op_in_unsafe_fn` appear in no `.rs` file outside `crates/ownrmm-agent/src/os/`,** and the two agent crates name an operating system in `cfg` (`windows`, `unix`, `target_os`, `target_family`) only there.
+- **`crates/ownrmm-proto/fuzz/` is a test harness, not an eighth crate.** cargo-fuzz needs a package of its own: it sits outside the workspace with its own `Cargo.lock`, nothing depends on it, and no gate builds it. What it runs, `ownrmm_proto::fuzz::decode_everything`, also runs under proptest in `cargo test`.
 
 **Where new code goes:**
 
@@ -222,12 +223,26 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test -p ownrmm-policy --locked            # one crate, the inner loop
+cargo test -p ownrmm-proto --all-features --locked   # the wire types with the development release key trusted
 cargo build --release --workspace --locked
 ./scripts/check-workspace.sh                    # the dependency walls and workspace rules of section 6
 ./scripts/test-check-workspace.sh               # proves that check fails when it should (26 cases, offline, about 30 s)
 ```
 
 `scripts/check-workspace.sh` needs `jq`.
+
+The wire types (run and passed on the owner's Mac, 2026-12-10, `P0.5`):
+
+```sh
+# After changing a type in crates/ownrmm-proto/src/api.rs. A test in `cargo test` fails while the file is stale.
+cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts
+
+# The fuzz target, from crates/ownrmm-proto/. It needs a nightly toolchain and `cargo install cargo-fuzz`.
+cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=180 -max_len=8192
+
+# After adding a message type: print one valid example of each, and write them under fuzz/seeds/ (CONTRIBUTING.md).
+cargo test -p ownrmm-proto --locked --test protocol print_the_fuzz_seed_corpus -- --ignored --nocapture
+```
 
 **Not yet applicable, and never run:** once `ownrmm-db` and `ownrmm-server` have code (`P0.6`, `P1.1`):
 
@@ -282,7 +297,7 @@ gh run view <run-id> --log-failed # why a run failed
 | --- | --- | --- |
 | Path filter | Always | `scripts/test-ci-filter.sh`, then `scripts/ci-filter.sh` against the commit of the last run that passed |
 | Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `scripts/check-workflows.sh`, and the tests of the checks |
-| Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a `postgres:18` service; `scripts/check-workspace.sh` and its test |
+| Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a `postgres:18` service; clippy and the tests of `ownrmm-proto` again with every feature on; `scripts/check-workspace.sh` and its test |
 | Rust gate (Windows), (macOS) | `rust` | Clippy and the tests |
 | Agent build (`x86_64-pc-windows-msvc`), (`aarch64-pc-windows-msvc`) | `rust` | A release build of `ownrmm-agent`, and a check of the processor in the executable's own header |
 | Web gate | `web` | `pnpm check`, `lint`, `test`, `build`, and `pnpm e2e` in all five browser projects |
@@ -370,6 +385,10 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **An old agent must keep working against a new server, for a long time.** Agents update on their own schedule, and a laptop can be off for months. The server speaks every protocol version still in the fleet. Dropping one is the owner's decision.
 - **Change the Rust types, regenerate, land both sides together.** `web/src/lib/api/` is generated, and CI fails if it is stale.
 - **Every frame is bounded** in size and rate, on both sides. An unknown message gets a typed error, not a dropped connection.
+- **One parser reads every message from a peer: `ownrmm_proto::json`.** It enforces the encoding rules of `docs/spec/protocol.md`, section 3 (size before parsing, no duplicate member, integers only, 16 levels), and typed values are built from the tree it produced. Never hand bytes from an agent, a server or a browser to `serde_json::from_slice` or `from_str`: a second parser is a second opinion about what a message says.
+- **A decoder's error carries none of its input, and `Debug` never shows a value that may be secret.** A refused message can hold a token or a script parameter, and errors and `Debug` output end up in logs. A type that holds a key, a token, or a script's arguments, environment, input or output writes its own `Debug` that shows names and sizes only (PR-144).
+- **Encoding checks what decoding checks.** A message is written through its type's `encode`, which refuses a value its own decoder would refuse, so nothing OwnRMM sends is rejected by a peer that follows the spec.
+- **A signature is made and checked through `ownrmm_proto::sign`,** which puts the purpose in front of the payload, verifies strictly, and refuses a key of the wrong family (PR-20 to PR-26). No other crate calls an Ed25519 library directly.
 
 ### Web
 
@@ -405,6 +424,8 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **`curl | grep -q` under `pipefail`** fails when `grep` exits early. Fetch the page in full, then match.
 - **A port that is free on the Mac is not free on the server.** Check the host before choosing one.
 - **Timing tests under load.** Record the load average on any timing failure, but look for a real race before calling it a flake.
+- **Clippy's exemption for `expect` and `unwrap` in tests reaches only `#[test]` functions and `#[cfg(test)]` modules.** A helper function in a file under `tests/` is neither: give the file a crate-level `#![expect(clippy::expect_used, reason = "...")]`.
+- **A test of a limit must be over the limit.** A frame that was meant to be "too large" and was not hid a real bug for one run (`P0.5`): assert the size of the fixture, or choose a limit far below it.
 - **macOS `sed` is not GNU `sed`.** A script that runs on the Mac and on CI's Linux cannot use `0,/re/` addresses, `\n` in a replacement or a one-line `c\`. Use `awk`, or `perl -0pe` for an edit that spans lines.
 
 Add a pitfall here when one costs you time; put a temporary workaround in `BUILD.md` instead.
@@ -466,7 +487,7 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setting up a development machine and running and testing each part; deploying is added at `P1.9` |
 | [licenses/](licenses/) | `rust-crates.md` and `web-packages.md`: every third-party crate and package with its exact version and license. `agent-dependencies.md`: why the agent needs each of its direct dependencies |
 | [docs/spec/threat-model.md](docs/spec/threat-model.md) | Assets, attackers, trust boundaries, and what each compromise is worth. Every control (`TM-n`) names the step that builds it and the test that proves it |
-| [docs/spec/protocol.md](docs/spec/protocol.md) | Agent protocol v1 and the release manifest (`PR-n`) |
+| [docs/spec/protocol.md](docs/spec/protocol.md) | Agent protocol v1 and the release manifest (`PR-n`). Rules added after its second pass are listed in its last section |
 | [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) | The tenant model, the database's roles and row-level security, the cross-tenant functions, the policy cascade and the permission table (`MT-n`) |
 | [docs/spec/defender-baseline.md](docs/spec/defender-baseline.md) | Every managed Defender setting, its values and built-in default, and what the agent does when something else owns it (`DF-n`) |
 | [docs/spec/defender-baseline-sources.md](docs/spec/defender-baseline-sources.md) | What each page of Microsoft's documentation said on the day the baseline was written. Replaced as a whole, with its date, when the baseline is revised |
@@ -490,7 +511,8 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | Tool | Version | Where pinned |
 | --- | --- | --- |
 | Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024, resolver 3 | `rust-toolchain.toml`; `rust-version` in the root `Cargo.toml` |
-| Third-party Rust crates | None yet. Each is chosen at first use and pinned exactly (`"=1.2.3"`) | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
+| Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1` | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
+| cargo-fuzz | `0.13.2` with a nightly toolchain (`nightly-2026-12-06` on the owner's Mac) and `libfuzzer-sys` `0.4.13`. A developer's tool: CI does not run it | `crates/ownrmm-proto/fuzz/Cargo.toml` and its own `Cargo.lock` |
 | Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version`, `engines.node`; `site/` at `P0.7` |
 | pnpm | `12.18.0` | `packageManager` in `web/package.json`; `saveExact` and `engineStrict` in `web/pnpm-workspace.yaml` |
 | SvelteKit, Svelte | `@sveltejs/kit` `3.4.0`, `svelte` `5.58.1`, `@sveltejs/vite-plugin-svelte` `7.3.1` | `web/package.json`, `web/pnpm-lock.yaml` |

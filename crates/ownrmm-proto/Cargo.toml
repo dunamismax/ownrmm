@@ -8,5 +8,30 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Derives the TypeScript declarations of the operator API's types (src/api.rs).
+# Only the generator (examples/generate-typescript.rs) turns it on; the crate's
+# own tests get ts-rs as a dev-dependency. Nothing that ships enables it, so
+# ts-rs is never in the agent's or the server's release build.
+typescript = ["dep:ts-rs"]
+# Makes `manifest::trusted_release_keys` trust the development release key, for
+# tests and lab builds (PR-98). No release build enables it.
+dev-release-key = []
+
+[dependencies]
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+ts-rs.workspace = true
+
+[[example]]
+name = "generate-typescript"
+required-features = ["typescript"]
+
 [lints]
 workspace = true

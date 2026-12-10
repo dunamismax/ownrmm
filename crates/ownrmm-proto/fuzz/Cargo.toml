@@ -1,0 +1,28 @@
+# The fuzz harness for ownrmm-proto's decoders (P0.5). It is a test harness, not
+# an eighth crate of the product (D-3): it is outside the workspace, nothing
+# depends on it, and it is never built by `cargo build` or shipped. cargo-fuzz
+# needs a nightly toolchain, so CI does not run it; the same entry point
+# (`ownrmm_proto::fuzz::decode_everything`) runs under proptest on every
+# `cargo test`. CONTRIBUTING.md says how to run it.
+[package]
+name = "ownrmm-proto-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+ownrmm-proto = { path = ".." }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false

@@ -96,12 +96,17 @@ sed 's/^name = "ownrmm-db"$/name = "ownrmm-extra"/' "$WORK/crates/ownrmm-db/Carg
 expect_fail "an eighth crate" "A new crate needs the owner's approval"
 
 new_case
-add_workspace_dep 'serde = "1"'
-add_dep ownrmm-proto '[dependencies]' 'serde.workspace = true'
+# Loosens a pin the workspace really has, so the case needs nothing the lockfile lacks.
+sed 's/^serde_json = "=[0-9.]*"$/serde_json = "1"/' "$WORK/Cargo.toml" > "$WORK/Cargo.toml.new"
+mv "$WORK/Cargo.toml.new" "$WORK/Cargo.toml"
+grep -Fxq 'serde_json = "1"' "$WORK/Cargo.toml" || {
+  echo "ERROR: the root Cargo.toml no longer pins serde_json on a line of its own; give this case another crate" >&2
+  exit 1
+}
 expect_fail "a third-party crate that is not pinned exactly" "at an exact version"
 
 new_case
-add_dep ownrmm-proto '[dependencies]' 'serde = "=1.0.0"'
+add_dep ownrmm-policy '[dependencies]' 'serde = "=1.0.0"'
 expect_fail "a dependency declared outside [workspace.dependencies]" "is taken with 'name.workspace = true'"
 
 new_case

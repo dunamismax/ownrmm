@@ -1,0 +1,1 @@
+{"cpu_permille":37,"disks":[{"free_kib":120000000,"mount":"C:\\","total_kib":500000000}],"jobs_running":1,"mem_total_kib":16777216,"mem_used_kib":9000000,"pending_reboot":false,"policy_sha256":"823412d1eacb67956220e532959f0104603057c88704863ca38e7cd188fda812","seq":2,"t":"heartbeat","time_ms":1800000060000,"uptime_s":86400}

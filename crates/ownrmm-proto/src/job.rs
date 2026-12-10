@@ -1,0 +1,523 @@
+//! Jobs and their output: `docs/spec/protocol.md`, sections 10 and 11.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::encoding::{Bytes, Id, OsFamily, Sha256Hex, is_name, require};
+use crate::error::DecodeError;
+use crate::json::{self, Value};
+use crate::limits::{JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
+
+/// The interpreters of v1 (PR-71). Which program each one is on a machine is PR-138.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Interpreter {
+    /// Windows PowerShell 5.1.
+    Powershell,
+    /// `cmd.exe`.
+    Cmd,
+    /// `bash`.
+    Bash,
+    /// `sh`.
+    Sh,
+    /// `zsh`.
+    Zsh,
+    /// `python3`.
+    Python3,
+    /// `osascript`.
+    Osascript,
+}
+
+/// The `script` object of a job offer (PR-71, PR-144).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Script {
+    /// Which interpreter runs it.
+    pub interpreter: Interpreter,
+    /// The script's text: at most 262,144 bytes, with no NUL character.
+    pub body: String,
+    /// SHA-256 of the UTF-8 bytes of `body`.
+    pub body_sha256: Sha256Hex,
+    /// At most 64 arguments of at most 4,096 bytes each, at most 16,384 bytes together.
+    pub args: Vec<String>,
+    /// At most 64 environment variables.
+    pub env: BTreeMap<String, String>,
+    /// Optional bytes for the script's standard input: at most 65,536.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<Bytes>,
+    /// The names of the members of `env` whose values are secret, in ascending order (PR-144).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
+}
+
+impl fmt::Debug for Script {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // PR-144, item 4: no value of `args`, `env` or `stdin` is ever written to a log, so `Debug` shows
+        // names and sizes and never a value.
+        f.debug_struct("Script")
+            .field("interpreter", &self.interpreter)
+            .field("body_sha256", &self.body_sha256)
+            .field("body_bytes", &self.body.len())
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("stdin_bytes", &self.stdin.as_ref().map(|stdin| stdin.0.len()))
+            .field("secret_env", &self.secret_env)
+            .finish()
+    }
+}
+
+impl Script {
+    /// A script with its hash worked out, no arguments, no environment and no input.
+    #[must_use]
+    pub fn new(interpreter: Interpreter, body: String) -> Self {
+        let body_sha256 = Sha256Hex::of(body.as_bytes());
+        Self {
+            interpreter,
+            body,
+            body_sha256,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            secret_env: Vec::new(),
+        }
+    }
+
+    /// Checks every limit of PR-71 and PR-144 that does not depend on the machine.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`], which an agent answers with `job.ack` and the reason `invalid`.
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        require(self.body.len() <= SCRIPT_BODY_BYTES && !self.body.contains('\0'))?;
+        require(self.body_sha256 == Sha256Hex::of(self.body.as_bytes()))?;
+        require(self.args.len() <= 64)?;
+        require(self.args.iter().all(|arg| arg.len() <= 4096 && !arg.contains('\0')))?;
+        require(self.args.iter().map(String::len).sum::<usize>() <= 16_384)?;
+        require(self.env.len() <= 64)?;
+        for (name, value) in &self.env {
+            require(is_name(name, 128, |byte| byte.is_ascii_alphanumeric() || byte == b'_'))?;
+            require(!name.starts_with(|first: char| first.is_ascii_digit()))?;
+            require(value.len() <= 4096 && !value.contains('\0'))?;
+        }
+        require(self.stdin.as_ref().is_none_or(|stdin| stdin.0.len() <= SCRIPT_STDIN_BYTES))?;
+        // PR-144, item 2: ascending order gives "no name twice" for free.
+        require(self.secret_env.len() <= 64)?;
+        require(self.secret_env.windows(2).all(|pair| matches!(pair, [first, second] if first < second)))?;
+        require(self.secret_env.iter().all(|name| self.env.contains_key(name)))
+    }
+
+    /// The rules that hold on Windows alone (PR-135): `powershell` and `cmd` take no arguments, and no two
+    /// environment names differ only in case.
+    ///
+    /// # Errors
+    ///
+    /// [`AckReason::Invalid`].
+    pub fn check_for(&self, os: OsFamily) -> Result<(), AckReason> {
+        if os != OsFamily::Windows {
+            return Ok(());
+        }
+        if matches!(self.interpreter, Interpreter::Powershell | Interpreter::Cmd) && !self.args.is_empty() {
+            return Err(AckReason::Invalid);
+        }
+        let mut folded: Vec<String> = self.env.keys().map(|name| name.to_ascii_lowercase()).collect();
+        folded.sort_unstable();
+        if folded.windows(2).any(|pair| matches!(pair, [first, second] if first == second)) {
+            return Err(AckReason::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// A job to run (PR-70).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullOffer {
+    /// The job.
+    pub job_id: Id,
+    /// When the server created it.
+    pub created_ms: u64,
+    /// When it expires. A job lives at most 30 days.
+    pub expires_ms: u64,
+    /// 1 to 86,400 seconds.
+    pub timeout_s: u32,
+    /// 0 to 262,144 bytes of output are kept.
+    pub output_cap_bytes: u64,
+    /// What to run.
+    pub script: Script,
+}
+
+/// A reminder of a job the agent has acknowledged (PR-136). It carries no script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reminder {
+    /// The job.
+    pub job_id: Id,
+    /// When it expires.
+    pub expires_ms: u64,
+    /// How many output bytes the server has stored for it.
+    pub received: u64,
+}
+
+/// `job.offer`: a job to run, or a reminder of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobOffer {
+    /// The whole job. Sent only until the job is acknowledged (PR-75).
+    Full(Box<FullOffer>),
+    /// A reminder. The agent never starts a job from one.
+    Reminder(Reminder),
+}
+
+/// Why an offer cannot be used, and the job it was for when that could be read (PR-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferProblem {
+    /// The offer's `job_id`, when it is a well-formed identifier. With it, the answer is a `job.ack`; without
+    /// it, an `error` frame.
+    pub job_id: Option<Id>,
+    /// `unsupported` for a kind or an interpreter this version does not know, `invalid` for everything else.
+    pub reason: AckReason,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FullOfferWire {
+    job_id: Id,
+    kind: String,
+    created_ms: u64,
+    expires_ms: u64,
+    timeout_s: u32,
+    #[serde(default = "default_output_cap")]
+    output_cap_bytes: u64,
+    script: Script,
+}
+
+const fn default_output_cap() -> u64 {
+    OUTPUT_CAP_BYTES
+}
+
+#[derive(Serialize)]
+struct ReminderWire<'a> {
+    #[serde(flatten)]
+    reminder: &'a Reminder,
+    #[serde(rename = "reminder")]
+    flag: bool,
+}
+
+const KIND_SCRIPT: &str = "script";
+
+impl FullOffer {
+    /// Checks the limits of PR-70, PR-71 and PR-144 that need no clock and no machine.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`].
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        require((1..=86_400).contains(&self.timeout_s))?;
+        require(self.output_cap_bytes <= OUTPUT_CAP_BYTES)?;
+        require(self.expires_ms > self.created_ms)?;
+        self.script.validate()
+    }
+
+    /// The checks of PR-74, rule 3, that need the server's time, which the caller passes in (PR-53).
+    ///
+    /// # Errors
+    ///
+    /// [`AckReason::Expired`] when the server's time is past `expires_ms`, and [`AckReason::Invalid`] when
+    /// `expires_ms` is more than 30 days after it.
+    pub fn check_times(&self, server_now_ms: u64) -> Result<(), AckReason> {
+        if server_now_ms > self.expires_ms {
+            return Err(AckReason::Expired);
+        }
+        if self.expires_ms - server_now_ms > JOB_LIFE_MS {
+            return Err(AckReason::Invalid);
+        }
+        Ok(())
+    }
+}
+
+impl JobOffer {
+    /// The job the offer is for.
+    #[must_use]
+    pub fn job_id(&self) -> &Id {
+        match self {
+            Self::Full(offer) => &offer.job_id,
+            Self::Reminder(reminder) => &reminder.job_id,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), DecodeError> {
+        match self {
+            Self::Full(offer) => offer.validate(),
+            Self::Reminder(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Result<serde_json::Value, DecodeError> {
+        match self {
+            Self::Full(offer) => serde_json::to_value(FullOfferWire {
+                job_id: offer.job_id.clone(),
+                kind: KIND_SCRIPT.to_owned(),
+                created_ms: offer.created_ms,
+                expires_ms: offer.expires_ms,
+                timeout_s: offer.timeout_s,
+                output_cap_bytes: offer.output_cap_bytes,
+                script: offer.script.clone(),
+            }),
+            Self::Reminder(reminder) => serde_json::to_value(ReminderWire { reminder, flag: true }),
+        }
+        .map_err(|_| DecodeError::Invalid)
+    }
+
+    /// Reads an offer from a frame's members.
+    ///
+    /// An offer the agent cannot use is still an offer for a job: where its `job_id` can be read the problem
+    /// carries it, so the answer is a `job.ack` that tells the server which job was refused (PR-12).
+    pub(crate) fn from_value(value: Value) -> Result<Self, OfferProblem> {
+        let Value::Object(members) = &value else {
+            return Err(OfferProblem { job_id: None, reason: AckReason::Invalid });
+        };
+        let job_id = match members.get("job_id") {
+            Some(Value::Str(text)) => Id::parse(text).ok(),
+            _ => None,
+        };
+        let problem = |reason| OfferProblem { job_id: job_id.clone(), reason };
+        if job_id.is_none() {
+            return Err(problem(AckReason::Invalid));
+        }
+        match members.get("reminder") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                // A reminder carries no script (PR-136).
+                if members.contains_key("script") {
+                    return Err(problem(AckReason::Invalid));
+                }
+                return json::from_value(value).map(Self::Reminder).map_err(|_| problem(AckReason::Invalid));
+            }
+            Some(_) => return Err(problem(AckReason::Invalid)),
+        }
+        match members.get("kind") {
+            Some(Value::Str(kind)) if kind == KIND_SCRIPT => {}
+            Some(Value::Str(_)) => return Err(problem(AckReason::Unsupported)),
+            _ => return Err(problem(AckReason::Invalid)),
+        }
+        if let Some(Value::Object(script)) = members.get("script")
+            && let Some(Value::Str(interpreter)) = script.get("interpreter")
+            && json::from_value::<Interpreter>(Value::Str(interpreter.clone())).is_err()
+        {
+            return Err(problem(AckReason::Unsupported));
+        }
+        let wire: FullOfferWire = json::from_value(value).map_err(|_| problem(AckReason::Invalid))?;
+        let offer = FullOffer {
+            job_id: wire.job_id,
+            created_ms: wire.created_ms,
+            expires_ms: wire.expires_ms,
+            timeout_s: wire.timeout_s,
+            output_cap_bytes: wire.output_cap_bytes,
+            script: wire.script,
+        };
+        offer.validate().map_err(|_| problem(AckReason::Invalid))?;
+        Ok(Self::Full(Box::new(offer)))
+    }
+}
+
+/// Why an agent refused an offer (PR-74).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckReason {
+    /// A reminder for a job that is not in the journal.
+    Unknown,
+    /// The server's time is past `expires_ms`.
+    Expired,
+    /// The kind or the interpreter is not available on this machine.
+    Unsupported,
+    /// A limit is broken.
+    Invalid,
+    /// The agent already holds four jobs (PR-76).
+    Busy,
+    /// The journal holds 4,096 entries (PR-81).
+    JournalFull,
+}
+
+/// A job's state on the agent (PR-77).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentJobState {
+    /// In the journal, not started.
+    Accepted,
+    /// The process exists.
+    Running,
+    /// The process exited.
+    Finished,
+    /// It ran past `timeout_s`.
+    TimedOut,
+    /// The server sent `job.cancel`.
+    Cancelled,
+    /// The interpreter could not be started.
+    FailedToStart,
+    /// The agent or the machine stopped while it ran.
+    Interrupted,
+    /// It was accepted, and `expires_ms` passed before it could start.
+    Expired,
+}
+
+impl AgentJobState {
+    /// Whether the job has ended.
+    #[must_use]
+    pub const fn is_final(self) -> bool {
+        !matches!(self, Self::Accepted | Self::Running)
+    }
+}
+
+/// `job.ack`: the agent's one answer to an offer (PR-74).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "JobAckWire", into = "JobAckWire")]
+pub enum JobAck {
+    /// Rule 4: written to the journal; the agent may start it.
+    Accepted {
+        /// The job.
+        job_id: Id,
+    },
+    /// Rule 1: already in the journal, in this state. It is not started again.
+    Duplicate {
+        /// The job.
+        job_id: Id,
+        /// Its state in the journal.
+        state: AgentJobState,
+    },
+    /// Rules 2 and 3: not taken.
+    Refused {
+        /// The job.
+        job_id: Id,
+        /// Why.
+        reason: AckReason,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct JobAckWire {
+    job_id: Id,
+    accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duplicate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<AgentJobState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<AckReason>,
+}
+
+impl TryFrom<JobAckWire> for JobAck {
+    type Error = &'static str;
+
+    fn try_from(wire: JobAckWire) -> Result<Self, Self::Error> {
+        match (wire.accepted, wire.duplicate.unwrap_or(false), wire.state, wire.reason) {
+            (true, false, None, None) => Ok(Self::Accepted { job_id: wire.job_id }),
+            (true, true, Some(state), None) => Ok(Self::Duplicate { job_id: wire.job_id, state }),
+            (false, false, None, Some(reason)) => Ok(Self::Refused { job_id: wire.job_id, reason }),
+            _ => Err("not a job.ack of PR-74"),
+        }
+    }
+}
+
+impl From<JobAck> for JobAckWire {
+    fn from(ack: JobAck) -> Self {
+        match ack {
+            JobAck::Accepted { job_id } => Self { job_id, accepted: true, duplicate: None, state: None, reason: None },
+            JobAck::Duplicate { job_id, state } => {
+                Self { job_id, accepted: true, duplicate: Some(true), state: Some(state), reason: None }
+            }
+            JobAck::Refused { job_id, reason } => {
+                Self { job_id, accepted: false, duplicate: None, state: None, reason: Some(reason) }
+            }
+        }
+    }
+}
+
+/// `job.status`: a job started (PR-79).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStatus {
+    /// The job.
+    pub job_id: Id,
+    /// Always `running`.
+    pub state: AgentJobState,
+    /// When the process started, by the agent's clock.
+    pub started_ms: u64,
+}
+
+impl JobStatus {
+    pub(crate) fn validate(&self) -> Result<(), DecodeError> {
+        require(self.state == AgentJobState::Running)
+    }
+}
+
+/// Which of the child's two streams a piece of output came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// `job.output`: a piece of output (PR-86).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutput {
+    /// The job.
+    pub job_id: Id,
+    /// Which stream.
+    pub stream: Stream,
+    /// The number of kept bytes before this piece.
+    pub offset: u64,
+    /// 1 to 16,384 bytes.
+    pub data: Bytes,
+}
+
+impl JobOutput {
+    pub(crate) fn validate(&self) -> Result<(), DecodeError> {
+        require((1..=OUTPUT_PIECE_BYTES).contains(&self.data.0.len()))?;
+        let end = self.offset.checked_add(self.data.0.len() as u64).ok_or(DecodeError::Invalid)?;
+        require(end <= OUTPUT_CAP_BYTES)
+    }
+}
+
+/// `job.output_ack`: how much output is stored (PR-87).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutputAck {
+    /// The job.
+    pub job_id: Id,
+    /// The bytes stored so far.
+    pub received: u64,
+}
+
+/// `job.result`: how a job ended (PR-79).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobResult {
+    /// The job.
+    pub job_id: Id,
+    /// A final state.
+    pub state: AgentJobState,
+    /// −2,147,483,648 to 4,294,967,295, or `None` when there is none.
+    pub exit_code: Option<i64>,
+    /// When it started, or `None` if it never did.
+    pub started_ms: Option<u64>,
+    /// When it ended.
+    pub finished_ms: u64,
+    /// How many bytes of output the job produced in all.
+    pub output_bytes: u64,
+    /// How many of them the agent kept, up to the cap.
+    pub output_kept_bytes: u64,
+    /// SHA-256 of the kept bytes.
+    pub output_sha256: Sha256Hex,
+}
+
+impl JobResult {
+    pub(crate) fn validate(&self) -> Result<(), DecodeError> {
+        require(self.state.is_final())?;
+        require(self.exit_code.is_none_or(|code| (-2_147_483_648..=4_294_967_295).contains(&code)))?;
+        require(self.output_kept_bytes <= self.output_bytes && self.output_kept_bytes <= OUTPUT_CAP_BYTES)
+    }
+}
+
+/// `job.result_ack` and `job.cancel`: a frame that names a job and nothing else (PR-80, PR-82).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRef {
+    /// The job.
+    pub job_id: Id,
+}
