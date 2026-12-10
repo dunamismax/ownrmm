@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-10 (after the walkthrough became `P1.10`)
+
+**2026-12-10 · `P0.6` finished: `ownrmm-db`, the tenant schema and the audit chains (pushed; nothing to deploy: there is no server yet, and the site still waits on DNS).**
+
+- **Built:** three migrations (37 tables, row-level security on the 24 a tenant owns, ten `x_` functions that are the only way across tenants), and in Rust a pool no other crate can reach, `TenantScope` and `TenantTx`, the audit chains with a verifier that reads in pages (`ownrmm-cli audit verify`), and the jobs table as a queue. `docs/schema.md` explains every table, index and function. The step is in `docs/build-history.md`.
+- **Proven on PostgreSQL 18 by tests that walk the catalog,** so a table or function added later is covered or fails them: MT-73 to MT-79 and MT-90, each in a database of its own that is provisioned as the host's tool does it. Two deliberate breaks each failed a test. One test found a real mistake before it shipped: a claim written as a subquery in `FROM` ignored its `LIMIT` and took a device's whole queue (now MT-93, and a pitfall in `AGENTS.md`).
+- **Different from the plan's words, on purpose:** each test has its own throwaway *database*, not schema, because the spec fixes the schema's name and derives the roles from the database's. `ownrmm-db` is given its identifiers and its time and makes neither. The spec gained MT-92 to MT-94 (how an entry is stored, how a sweep claims, how a view's audit entry is bounded) and a last section on what building it settled. `sqlx` is built with no TLS backend.
+- **For the owner, none blocking:** Q-40 (may the database be on another machine? default: no, in 1.0) and Q-41 (metrics measure about 23 GB at 2,500 devices under Q-12's retention; default: keep Q-12 and let `P2.6` halve it by changing the tables' key first). Still open from before: the DNS for `ownrmm.com` (`P0.7`), and Q-39.
+- **Next:** `P1.1` (the server skeleton, Track S), with `P1.5` (the agent core, Track A) ready beside it. Each of `P1.1` to `P1.4`, `P2.6`, `P2.7`, `P5.3` and `P6.3` has a note "from `P0.6`" saying what `ownrmm-db` already holds and what it still needs.
+
 ## 2026-12-10 · `P1.1` finished (Phase 1 · The core slice)
 
 - [x] **P1.1 · Server skeleton and the security baseline** · Track S · Depends on: P0.5, P0.6
