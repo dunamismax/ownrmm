@@ -1,6 +1,11 @@
 <div align="center">
 
-# OwnRMM
+<h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/banner-dark.svg">
+  <img src="docs/brand/banner-light.svg" alt="OwnRMM" width="100%">
+</picture>
+</h1>
 
 **Remote monitoring and management you host yourself: one Rust server, one small
 Rust agent and one PostgreSQL database, for Windows 10 and 11 first, then

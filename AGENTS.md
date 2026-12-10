@@ -579,7 +579,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md), [docs/brand/](docs/brand/README.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
@@ -587,13 +587,14 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | `docs/build-history.md` | Finished steps, closed phases and older handoffs moved verbatim from `BUILD.md`. **Do not read** during normal work; paste newest first at its marker line |
 | [README.md](README.md) | What OwnRMM is, for someone deciding whether to use it. Kept true to what is built: update it when a phase lands |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setting up a development machine and running and testing each part; deploying is added at `P1.9` |
-| [licenses/](licenses/) | `rust-crates.md` and `web-packages.md`: every third-party crate and package with its exact version and license. `agent-dependencies.md`: why the agent needs each of its direct dependencies |
+| [licenses/](licenses/) | `rust-crates.md` and `web-packages.md`: every third-party crate and package with its exact version and license. `agent-dependencies.md`: why the agent needs each of its direct dependencies. `brand.md`: what the artwork is made of |
 | [docs/spec/threat-model.md](docs/spec/threat-model.md) | Assets, attackers, trust boundaries, and what each compromise is worth. Every control (`TM-n`) names the step that builds it and the test that proves it |
 | [docs/spec/protocol.md](docs/spec/protocol.md) | Agent protocol v1 and the release manifest (`PR-n`). Rules added after its second pass are listed in its last section |
 | [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) | The tenant model, the database's roles and row-level security, the cross-tenant functions, the policy cascade and the permission table (`MT-n`). What building it settled is in its last section |
 | [docs/spec/defender-baseline.md](docs/spec/defender-baseline.md) | Every managed Defender setting, its values and built-in default, and what the agent does when something else owns it (`DF-n`) |
 | [docs/spec/defender-baseline-sources.md](docs/spec/defender-baseline-sources.md) | What each page of Microsoft's documentation said on the day the baseline was written. Replaced as a whole, with its date, when the baseline is revised |
 | `docs/spec/patching.md` | Rings, windows and reboots (`P3.2`) |
+| [docs/brand/](docs/brand/README.md) | The mark, wordmark, icons and artwork, the script that draws them (`node docs/brand/draw.mjs`), the palette, and where each file is used. Change the script, never a file it writes |
 | [docs/schema.md](docs/schema.md) | Every table, index and function, the roles and what each may do, the audit chains, the job queue, measured sizes for metrics and measured query plans. A step that adds a table or a function adds it here |
 | `docs/design.md` | The console's visual identity and tokens (`P1.8`) |
 | [docs/security.md](docs/security.md) | Every rule and number the server enforces, with the place that enforces it and the test that proves it: the two listeners, the proxy's mark, `Origin`, rate limits, bounds, response headers, logs, and what the reverse proxy must do. Sections 11 to 16: sign-in, sessions, step-up, the routes and the row of the permission table each asks for, how a password is hashed and a value sealed, and how to report a vulnerability (`P1.2a`). A step that adds a security parameter or a route adds it here |

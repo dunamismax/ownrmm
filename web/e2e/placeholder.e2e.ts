@@ -60,7 +60,14 @@ for (const colorScheme of ['light', 'dark'] as const) {
 }
 
 test('every response carries the security headers', async ({ request }) => {
-	for (const path of ['/', '/favicon.svg', '/robots.txt', '/a-route-only-the-browser-knows']) {
+	for (const path of [
+		'/',
+		'/favicon.svg',
+		'/favicon.ico',
+		'/apple-touch-icon.png',
+		'/robots.txt',
+		'/a-route-only-the-browser-knows'
+	]) {
 		const response = await request.get(path);
 		expect(response.status(), path).toBe(200);
 		for (const [name, value] of Object.entries(SECURITY_HEADERS)) {

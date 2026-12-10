@@ -528,6 +528,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-10 · The brand: a mark, a wordmark, icons and artwork, in the site, the console and the README (approved by the owner; nothing to deploy: the site still waits on DNS).**
+
+- **Made:** a ring with an agent's dot in its gap (the server you own, and an agent online), a wordmark whose letters are drawn as paths, favicons and a touch icon, a hero that draws the architecture, a README banner and a 1200 × 630 social card, each light and dark where it shows on a page. `node docs/brand/draw.mjs` draws them all; `docs/brand/README.md` says what each is and where it goes.
+- **Within the site's rules:** every SVG is plain shapes, with no font, no `<style>` and no script, and the light or dark file is chosen by `<picture>` and `prefers-color-scheme`. The browser tests now fetch each new file under the security headers and check that the wordmark and hero decode in the reader's scheme. Site and console gates passed in all five browser projects.
+- **For the owner, none blocking:** upload `docs/brand/social-card.png` as GitHub's social preview (repository settings; there is no API for it), and add the site's `og:image` when `ownrmm.com` has an address. `P1.8` sets the console's tokens; the brand palette moves to match them.
+- **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` ready beside either.
+
 **2026-12-10 · `P1.2` split, and `P1.2a` finished: operators sign in with a password and a TOTP code (pushed as `9f556f7`, CI green; nothing to deploy: the server has no host yet, `P1.9`, and the site still waits on DNS).**
 
 - **Built:** `ownrmm-cli bootstrap` creates the first operator and no second. The server signs an operator in with a password and a TOTP code in one request, keeps the session as a hash behind a `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax` cookie, asks for a proof made in the last five minutes by the same session before a high-risk action, and decides every permission from the spec's table, which it holds as data that a test compares with the document. Eleven operator routes; the step is in `docs/build-history.md`.
@@ -543,11 +550,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Q-43, decided:** inviting anyone outside the owner's own team before 1.0 is an owner gate, because until `P4.4` and `P6.2` the agent is unsigned, unaudited and runs as `SYSTEM`. An evaluator uses an instance of their own.
 - **Marked unverified:** `docs/community-priorities.md` now says its figures and links have not been checked a second time against their sources.
 - **Next:** unchanged. `P1.2`, with `P1.5` ready beside it.
-
-**2026-12-10 · `P1.1` finished: the server skeleton and its security baseline (pushed; nothing to deploy: the server has no host yet, `P1.9`, and the site still waits on DNS).**
-
-- **Built:** `ownrmm-server serve` and `migrate`. Two loopback listeners, each with a router built from its own table of routes, so the agent listener answers `404` to every operator route. One guard before every handler: the proxy's mark, the client address the proxy wrote, a rate limit keyed by its salted hash, `Origin` on unsafe methods and upgrades, and the body's size. `GET /healthz` from a real query, `503` when the database does not answer. Bounded connections and headers, a graceful shutdown, JSON logs that hold nothing a request sent. The step is in `docs/build-history.md`.
-- **Proven on real sockets,** as the proxy and as everything that is not the proxy, and against the built program with signals: 56 tests. Each of nine controls was broken on purpose and a test failed every time. One test found a real fault first: connections outlived a shutdown whose drain time had run out.
-- **Chosen here, within the plan** (`docs/security.md` states each; `AGENTS.md`, section 8, "The server"): the proxy proves itself with a secret header, one for each listener; settings come from the environment under `OWNRMM_` names, never `DATABASE_URL`; the server starts whether or not the database is up; `/healthz` is the operator listener's alone; the server drives hyper itself and takes axum without its JSON extractor; no static files are served by the server. The license ledger had thirteen crates filed under tests that sqlx links into the server; they are moved.
-- **For the owner, none blocking:** Q-42 (the proxy's proof: the secret header as built, or a Unix socket that also stops a neighbour on the host from holding connections; default: as built, and `P1.9` proposes a socket if the host's contract allows one). Still open: the DNS for `ownrmm.com` (`P0.7`), and Q-39 to Q-41.
-- **Next:** `P1.2` (operators, sessions, roles and step-up, Track S), with `P1.5` (the agent core, Track A) ready beside it. `P1.2`, `P1.3`, `P1.4`, `P1.8`, `P1.9` and `P5.3` each have a note "from `P1.1`".

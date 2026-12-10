@@ -57,6 +57,19 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			const surface = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
 			expect(surface).not.toBe('rgba(0, 0, 0, 0)');
 
+			// The wordmark and the hero arrived, decoded, in the reader's own colour scheme.
+			const images = await page.locator('img').evaluateAll((all) =>
+				all.map((image) => {
+					const img = image as HTMLImageElement;
+					return { src: new URL(img.currentSrc).pathname, width: img.naturalWidth };
+				})
+			);
+			expect(images.map((image) => image.src)).toEqual([
+				`/wordmark-${colorScheme}.svg`,
+				`/hero-${colorScheme}.svg`
+			]);
+			for (const image of images) expect(image.width, image.src).toBeGreaterThan(0);
+
 			const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
 			expect(
 				results.violations,
@@ -88,7 +101,17 @@ for (const colorScheme of ['light', 'dark'] as const) {
 test('every response carries the security headers, and a path with no file is a 404', async ({
 	request
 }) => {
-	for (const path of ['/', '/favicon.svg', '/robots.txt']) {
+	for (const path of [
+		'/',
+		'/favicon.svg',
+		'/favicon.ico',
+		'/apple-touch-icon.png',
+		'/wordmark-light.svg',
+		'/wordmark-dark.svg',
+		'/hero-light.svg',
+		'/hero-dark.svg',
+		'/robots.txt'
+	]) {
 		const response = await request.get(path);
 		expect(response.status(), path).toBe(200);
 		for (const [name, value] of Object.entries(SECURITY_HEADERS)) {

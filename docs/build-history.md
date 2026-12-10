@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-10 · Handoff: `P1.1` finished
+
+**2026-12-10 · `P1.1` finished: the server skeleton and its security baseline (pushed; nothing to deploy: the server has no host yet, `P1.9`, and the site still waits on DNS).**
+
+- **Built:** `ownrmm-server serve` and `migrate`. Two loopback listeners, each with a router built from its own table of routes, so the agent listener answers `404` to every operator route. One guard before every handler: the proxy's mark, the client address the proxy wrote, a rate limit keyed by its salted hash, `Origin` on unsafe methods and upgrades, and the body's size. `GET /healthz` from a real query, `503` when the database does not answer. Bounded connections and headers, a graceful shutdown, JSON logs that hold nothing a request sent. The step is in `docs/build-history.md`.
+- **Proven on real sockets,** as the proxy and as everything that is not the proxy, and against the built program with signals: 56 tests. Each of nine controls was broken on purpose and a test failed every time. One test found a real fault first: connections outlived a shutdown whose drain time had run out.
+- **Chosen here, within the plan** (`docs/security.md` states each; `AGENTS.md`, section 8, "The server"): the proxy proves itself with a secret header, one for each listener; settings come from the environment under `OWNRMM_` names, never `DATABASE_URL`; the server starts whether or not the database is up; `/healthz` is the operator listener's alone; the server drives hyper itself and takes axum without its JSON extractor; no static files are served by the server. The license ledger had thirteen crates filed under tests that sqlx links into the server; they are moved.
+- **For the owner, none blocking:** Q-42 (the proxy's proof: the secret header as built, or a Unix socket that also stops a neighbour on the host from holding connections; default: as built, and `P1.9` proposes a socket if the host's contract allows one). Still open: the DNS for `ownrmm.com` (`P0.7`), and Q-39 to Q-41.
+- **Next:** `P1.2` (operators, sessions, roles and step-up, Track S), with `P1.5` (the agent core, Track A) ready beside it. `P1.2`, `P1.3`, `P1.4`, `P1.8`, `P1.9` and `P5.3` each have a note "from `P1.1`".
+
 ## 2026-12-10 · `P1.2a` finished, split from `P1.2` (Phase 1 · The core slice)
 
 `P1.2` was split on 2026-12-10 into `P1.2a`, below, and `P1.2b`, which is open in `BUILD.md` and holds every criterion that is not ticked here. The step as it stood before the split follows the finished half, word for word.

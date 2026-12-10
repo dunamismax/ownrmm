@@ -48,7 +48,18 @@
 <div class="mx-auto flex min-h-dvh max-w-3xl flex-col gap-14 px-6 py-16">
 	<header class="flex flex-col gap-5">
 		<p class="font-mono text-sm tracking-widest text-muted uppercase">Self-hosted · MIT licensed</p>
-		<h1 class="text-4xl font-semibold tracking-tight sm:text-5xl">OwnRMM</h1>
+		<h1>
+			<picture>
+				<source srcset="/wordmark-dark.svg" media="(prefers-color-scheme: dark)" />
+				<img
+					src="/wordmark-light.svg"
+					alt="OwnRMM"
+					width="266"
+					height="56"
+					class="h-11 w-auto sm:h-14"
+				/>
+			</picture>
+		</h1>
 		<p class="text-xl">
 			A remote monitoring and management platform that a small IT team hosts itself: one server, one
 			small agent on every managed computer, a static web console, and PostgreSQL.
@@ -57,6 +68,16 @@
 			It is written from scratch, with no code from any other RMM, and there is one edition:
 			multi-tenancy, roles and the audit log are not behind a paid tier.
 		</p>
+		<picture>
+			<source srcset="/hero-dark.svg" media="(prefers-color-scheme: dark)" />
+			<img
+				src="/hero-light.svg"
+				alt="Managed computers around one OwnRMM server, each connecting out to it, with the web console above the server and PostgreSQL below."
+				width="960"
+				height="440"
+				class="mt-4 h-auto w-full"
+			/>
+		</picture>
 	</header>
 
 	<main class="flex flex-col gap-14">
