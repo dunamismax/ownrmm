@@ -10,14 +10,14 @@ What is left to build for OwnRMM 1.0, and where it stands. Start with **Now**, t
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 0 · Foundations**, in progress: `P0.1` is done, five steps remain. |
-| **Next step** | **`P0.2`** (CI, Track O) and **`P0.4`** (the four specs, Track P): both are ready and touch different files, so they can run side by side. A single session takes `P0.2` first, so that every later push is checked on Linux and Windows. After both: `P0.5`, `P0.6` and `P0.7` (Wave 3), with one small commit pinning their crates first. |
-| **In progress** | None. |
+| **Current phase** | **Phase 0 · Foundations**, in progress: `P0.1` and `P0.2` are done, four steps remain. |
+| **Next step** | **`P0.4`** (the four specs, Track P). After it: `P0.5`, `P0.6` and `P0.7` (Wave 3), with one small commit pinning their crates first. `P0.7`'s site can be built before then; only serving it waits on DNS. |
+| **In progress** | `P0.4`, by the session that finished `P0.2`: drafts under `docs/spec/`, not yet committed. |
 | **Background run** | None. |
 | **Waiting on the owner** | Nothing blocks Phase 0: the owner answered Q-1 to Q-20 on 2026-12-10 and added Q-21 to Q-24. Before `P1.6`: the Hyper-V lab with Windows 10, Windows 11 and Windows Server 2019 or later VMs, reachable over the tailnet (Q-5, Q-21). At `P1.9`: the business domain's name and a Cloudflare token scoped to that zone (Q-2, Q-19). |
 | **Live site** | Not deployed. `ownrmm.com` has no DNS records (checked with `dig`, 2026-12-10). |
-| **`main`** | The workspace skeleton: seven empty crates on Rust `1.99.1`, `scripts/check-workspace.sh`, a placeholder console in `web/` on the host's baseline versions, `LICENSE`, `CONTRIBUTING.md` and `licenses/`. No feature, no third-party crate, no CI and no spec yet. |
-| **Last updated** | 2026-12-10 (`P0.1` finished and moved to `docs/build-history.md`). |
+| **`main`** | The workspace skeleton: seven empty crates on Rust `1.99.1`, `scripts/check-workspace.sh`, a placeholder console in `web/` on the host's baseline versions, `LICENSE`, `CONTRIBUTING.md` and `licenses/`. CI (`.github/workflows/ci.yml`) checks every push on Linux, Windows and macOS behind a path filter, and last passed on `d1b4b1f`. No feature, no third-party crate and no spec yet. |
+| **Last updated** | 2026-12-10 (`P0.2` finished and moved to `docs/build-history.md`). |
 
 ## The 1.0 product
 
@@ -127,7 +127,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-12 | **How long are metrics and history kept?** | **Confirmed.** 60-second samples for 14 days and hourly rollups for 13 months, in partitions that are dropped on schedule. Inventory keeps its current state and a change history. Audit events are kept for good. | P2.6 |
 | Q-13 | **Is the browser terminal written here, or is it xterm.js?** | **Confirmed.** Test xterm.js under the strict Content-Security-Policy first. Write a terminal only if it cannot pass, since a correct terminal emulator is a large piece of work. | P4.3 |
 | Q-14 | **How many sessions work in the checkout at once?** | **Confirmed.** At most three, in the tracks under [Parallel tracks](#parallel-execution-tracks), as in the owner's other repositories. | Every phase |
-| Q-15 | **Resource limits for the server's unit.** | **Decided:** start at `MemoryHigh=1G`, `MemoryMax=2G` and a database pool of at most 20, and re-size from `P6.1`'s measurements. `P1.9` confirms the host has the room. A limit is raised only with the measurement recorded. | P1.9, P6.1 |
+| Q-15 | **Resource limits for the server's unit.** | **Decided:** start at `MemoryHigh=1G`, `MemoryMax=2G` and a database pool of at most 20, and re-size from `P6.1`'s measurements. `P1.9` confirms the host has the room. A limit is raised only with the measurement recorded. Read on the host, 2026-12-10: its provisioning tool gives the web role a connection limit of 12, so the pool starts at 10 or fewer until the owner has that role's limit raised. | P1.9, P6.1 |
 | Q-16 | **How do agent updates roll out?** | **Confirmed.** By the device's patch ring: canary machines first, then standard, then critical, each after the one before has checked in healthy (R-5). | P4.5 |
 | Q-17 | **Where is the audit chain anchored?** | **Confirmed.** The newest `entry_hash` of each tenant's chain is written daily to a place the server's own credentials cannot change, starting with the host's off-site backup. | P6.3 |
 | Q-18 | **Which versions are supported at 1.0?** | **Decided:** Windows 10 version 1809 and later, Windows 11, and Windows Server 2019 and later (D-26). Windows on ARM is built in CI and unsupported until it has been tested on a real machine. macOS and Linux versions are settled when Phase 5 opens. | P1.6, Phase 5 |
@@ -140,7 +140,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 
 ## Phase overview
 
-- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`, done), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
+- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`, done), CI on Linux, Windows and macOS (`P0.2`, done), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
 - [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`), operators, roles and step-up (`P1.2`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`) and the first deploy (`P1.9`). **Meets the first usable milestone.**
 - [ ] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
@@ -168,7 +168,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 | Wave | Session 1 | Session 2 | Session 3 |
 | --- | --- | --- | --- |
 | **Wave 1** (done) | `P0.1` (alone: it creates the workspace every other step builds in) | | |
-| **Wave 2** | `P0.2` (Track O) | `P0.4` (Track P, specs) | |
+| **Wave 2** | `P0.2` (Track O, done) | `P0.4` (Track P, specs) | |
 | **Wave 3** | `P0.5` (Track P) | `P0.6` (Track D) | `P0.7` (Track W) |
 | **Wave 4** | `P1.1`, then `P1.2` (Track S) | `P1.5`, then `P1.6` (Track A) | `P1.8` (Track W) |
 | **Wave 5** | `P1.3`, then `P1.4` (Track S) | `P1.6`, continued on the lab (Track A) | `P1.9` (Track O) |
@@ -210,14 +210,7 @@ Later phases publish their waves here when they open. The pattern repeats: **Tra
 
 ## Phase 0 · Foundations
 
-Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton) is finished and in `docs/build-history.md`.
-
-- [ ] **P0.2 · Continuous integration** · Track O · Depends on: P0.1
-  - [ ] GitHub Actions runs on every push to `main`, behind a path filter: the Rust gate on Linux (against `postgres:18`), on `windows-latest` and on `macos-latest`; the web gate; and a build of `ownrmm-agent` for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` (D-26).
-  - [ ] Toolchain versions are read from `rust-toolchain.toml`, `web/.node-version` and `packageManager`, and repeated nowhere in a workflow. Every third-party action is pinned to a commit.
-  - [ ] `actionlint`, `shellcheck` and the path filter's own tests run in CI. A push that changes only prose runs the filter alone.
-  - [ ] The workflow's token is read-only and no secret is available to it yet.
-  - Note (from `P0.1`): the Rust gate includes `./scripts/check-workspace.sh` (it needs `jq`) and `./scripts/test-check-workspace.sh`; the web gate includes `pnpm e2e`, which needs `pnpm exec playwright install --with-deps` on a Linux runner. The path filter needs rules for the root `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml` and each crate's `clippy.toml`. The repository is public (`gh repo view`, 2026-12-10), so standard runners cost nothing.
+Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton) and `P0.2` (continuous integration) are finished and in `docs/build-history.md`.
 
 - [ ] **P0.4 · The four specs** · Track P · Depends on: none
   - [ ] `docs/spec/threat-model.md`: what is protected, who attacks, where the trust boundaries are, and one table that says exactly what an attacker can do after taking each of: an enrollment token, one endpoint, an operator's session in each role, the public agent endpoint, the server process, the database, the host, the CI pipeline, and the release signing key. Every control names the test or check that will prove it, and every remaining risk is stated plainly, including the owner's instance sharing `ubuntu-vm` with public sites through 1.0 (R-6, Q-4).
@@ -234,6 +227,7 @@ Everything later phases stand on: a workspace that builds, checks that run on ev
   - [ ] The operator API's request and response types generate TypeScript into `web/src/lib/api/` (for example via `ts-rs`, pinned ahead of Wave 3 and gated behind an optional Cargo feature or codegen-only path so it never enters `ownrmm-agent`'s release dependency tree), and a test fails when the generated files are stale.
   - [ ] Property tests round-trip every message, and a fuzz target runs against every decoder.
   - [ ] The crate has no I/O, no async runtime and no system clock.
+  - Note (from `P0.2`): a change under `crates/ownrmm-proto/` already starts both the Rust gate and the web gate in CI, so the stale-types test needs no new job if `cargo test` runs it.
 
 - [ ] **P0.6 · `ownrmm-db`: the tenant schema and the audit log** · Track D · Depends on: P0.1, P0.4
   - Spec: `docs/spec/multi-tenancy.md`.
@@ -244,10 +238,12 @@ Everything later phases stand on: a workspace that builds, checks that run on ev
   - [ ] Owner, web and migration roles in schema `app`, as the host provisions them; the server's role cannot run DDL. A secret is stored hashed when it is only ever compared (tokens) and encrypted when it must be read back (TOTP seeds), never in plain text.
   - [ ] The jobs table works as a queue with `FOR UPDATE SKIP LOCKED`, and a test with competing workers shows no job taken twice or lost.
   - [ ] Tests run against PostgreSQL 18, each in its own throwaway schema, and refuse a database whose name lacks `test`. `.sqlx/` is committed and checked in CI.
+  - Note (from `P0.2`): CI's Linux Rust gate already sets `OWNRMM_TEST_DATABASE_URL` to a `postgres:18` service (database `ownrmm_test`, superuser `postgres`, trust authentication); add `cargo sqlx prepare --workspace --check` to that job. The host's provisioning grants the web role `SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table the owner creates, by default privilege (platform contract, section 7, read 2026-12-10), so the migration that creates `audit_events` must revoke `UPDATE` and `DELETE` on it.
 
 - [ ] **P0.7 · The project site placeholder** · Track W and O · Depends on: P0.1 · **Owner gate:** DNS (Q-7)
   - [ ] `site/` is a prerendered SvelteKit site that ships no JavaScript: what OwnRMM is, its status, the architecture, and links to the source on GitHub and Codeberg. It passes the accessibility check and the strict policy.
   - [ ] Once the owner has pointed `ownrmm.com` at the host, the site is served under the host's platform contract, `www` redirects to the apex, the host's conformance check passes, and every host change is recorded here.
+  - Note (from `P0.2`): a change under `site/` already starts CI's web gate, but that job builds and tests `web/` only. Add `site/` to it in the commit that creates `site/`.
 
 ## Phase 1 · The core slice
 
@@ -296,6 +292,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A scripted install takes the server address and an enrollment token and enrolls. (The MSI comes at `P4.4`.)
   - [ ] The release build links the C runtime statically (`+crt-static`), and a CI check of the PE import table fails on any C runtime DLL (`vcruntime*.dll`, `ucrtbase.dll`, `msvcr*.dll`) (R-2).
   - [ ] Verified on Windows 10, Windows 11 and Windows Server 2019 or later lab machines as well as CI's Windows runners, with what Defender said about the unsigned build recorded (R-3).
+  - Note (from `P0.2`): CI already builds both Windows targets and reads each executable's processor with `scripts/pe-machine.sh`. That script reads the header only; the import-table check needs a real PE reader, for example `llvm-readobj` from the pinned toolchain's `llvm-tools` component. `windows-latest` is Windows Server 2025 (2026-12-10).
 
 - [ ] **P1.8 · The operator console** · Track W · Depends on: P1.2 (and the generated types from P0.5)
   - [ ] Sign-in with a passkey, or a password and TOTP; a tenant and site switcher; a live fleet table; a device page; the script library with a run and its live output; and the audit log.
@@ -395,6 +392,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] A WiX MSI that installs silently with the server address and enrollment token as properties, upgrades in place and uninstalls cleanly. The token is not left in the MSI's log or in the registry.
   - [ ] The agent and the MSI are Authenticode-signed and timestamped in CI through the owner's signing account. The workflow can sign only from `main`, and its credentials can do nothing but sign.
   - [ ] A fresh Windows 10 and a fresh Windows 11 machine install it with Defender and SmartScreen on, and what each says is recorded (R-3).
+  - Note (from `P0.2`): `scripts/check-workflows.sh` refuses every secret in a workflow. The signing job is the one exception: name it in that check (that job only, and only on `main`) in the commit that adds it, with a test.
 
 - [ ] **P4.5 · Signed self-update** · Track A, S and O · Depends on: P4.4 · **Owner gate:** the release key (Q-9)
   - [ ] `ownrmm-cli` signs a release manifest with no database and no network, because it runs on the offline machine. The agent accepts an update only if the manifest verifies against its compiled-in key, names its target, is newer than what is installed, and the download matches the manifest's SHA-256.
@@ -477,6 +475,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-10 · `P0.2` finished: continuous integration (pushed; nothing to deploy).**
+
+- **Built:** `.github/workflows/ci.yml` runs on every push to `main`: a path filter, then the Rust gate on Linux (with a `postgres:18` service), Windows and macOS, a release build of `ownrmm-agent` for x64 and ARM64 Windows, the web gate with all five browser projects, and shellcheck, actionlint and the workflow checks. All eight jobs passed on the first run (`48620078673`); a prose-only push ran the filter alone (`48621405465`). The step is in `docs/build-history.md`.
+- **Chosen here, within the plan** (each is in `AGENTS.md`, section 7): the filter compares a push with the last run that *passed*, so a failure is not forgotten by a prose-only push after it; a path with no rule starts every job, and `scripts/test-ci-filter.sh` fails while a tracked file has none; `scripts/check-workflows.sh` holds the pinned actions, the read-only token, the absence of secrets and the no-repeated-version rule, with a test that proves each check fails when it should.
+- **Read on the host (Q-7 covers reading):** the platform contract's PostgreSQL section. Two facts matter later and are noted where they apply: the web role gets `UPDATE` and `DELETE` on every table by default (`P0.6` must revoke them on `audit_events`), and its connection limit is 12 (Q-15's pool of 20 does not fit as provisioned).
+- **Notes left on later steps:** `P0.5`, `P0.6`, `P0.7`, `P1.6` and `P4.4` each have a `Note (from P0.2)` saying what CI already does for them and what they must add.
+- **Next:** `P0.4`, the four specs.
+
 **2026-12-10 · `P0.1` finished: the workspace skeleton and pinned toolchains (pushed; nothing to deploy).**
 
 - **Built:** `LICENSE` (MIT), `.gitignore`, `.gitattributes`; a Cargo workspace of seven crates on Rust `1.99.1` that compile with a doc comment and nothing else; `scripts/check-workspace.sh` and its own test; `web/` as a static SvelteKit `3.4.0` placeholder on the host baseline; `CONTRIBUTING.md`; and `licenses/`. `AGENTS.md` sections 4, 6, 7, 8, 13 and 14 now say what was actually run and pinned. The step is in `docs/build-history.md`.
@@ -492,10 +498,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **The fleet (Q-22 to Q-24):** several tenants from the start, Active Directory with Group Policy, and Datto's antivirus, which leaves at cutover, so Defender must take over cleanly (`P2.3`, `P6.5`). RustDesk, Duplicati and B2 are in use. There is no deadline.
 - **Confirmed as proposed:** Q-2, Q-3, Q-8 to Q-14, Q-16, Q-17 and Q-20. `LICENSE` will name Stephen Sawyer.
 - **Next:** `P0.1`.
-
-**2026-12-10 · Pre-build review tightened five traps before `P0.1` (docs only; no code yet).**
-
-- **RLS and cross-tenant paths (`Q-8`, `P0.4`, `P0.6`):** required transaction-scoped `SET LOCAL` / `set_config(..., true)` (never session-level `SET` across pooled connections) and made `docs/spec/multi-tenancy.md` specify the mechanism—within the host's three-role contract—for sign-in, enrollment, agent handshake, batched presence, job/alert workers, `super_admin` views and platform-level audit events before migration 1 is written.
-- **Decoupled script backpressure (`P0.4`, `P1.4`, `P1.6`):** reworded `P1.4`'s streaming criterion so backpressure from a slow or backgrounded browser tab never reaches the endpoint's child-process pipe (which would stall `powershell.exe`/`cmd.exe` until timeout), and required `P1.6` to keep draining stdout/stderr past the Q-11 cap.
-- **Portable admin origin (`Q-19`) and Windows 7 CRT/import checks (`P0.3`, `R-2`):** shifted `Q-19`'s default from a machine-specific `ubuntu-vm.<tailnet>.ts.net` name (which would break passkeys if `Q-4` moves the control plane) to a host-independent business subdomain over tailnet IP with ACME DNS-01; sharpened `P0.3` to verify `/MT` static CRT consistency and check PE imports for Win8+ symbols such as `ProcessPrng` (`bcryptprimitives.dll`).
-- **Shared-checkout git sync and Wave 3 deps (`BUILD.md`, `AGENTS.md`, `P0.5`):** replaced unconditional `git pull --rebase` (which aborts on another active track's dirty files) with fetch-then-push when `origin/main` is an ancestor and clean-tree rebase when diverged, forbade `--autostash`/`git stash` with active peers, added pre-wave dependency-pinning commits before Wave 3, and gated the TypeScript generator behind an optional feature so it stays out of `ownrmm-agent`.
