@@ -132,9 +132,10 @@ Around that:
 
 **What it does not claim.** A compromised server can run scripts on every
 machine it manages unless signed-script mode is on. That is true of every RMM,
-and OwnRMM says so rather than implying otherwise. The threat model will be
-published in `docs/spec/threat-model.md` with each control tied to the test
-that proves it.
+and OwnRMM says so rather than implying otherwise. The
+[threat model](docs/spec/threat-model.md) says what an attacker holds after each
+kind of compromise, ties each control to the test that will prove it, and lists
+what remains.
 
 ## How it fits together
 
@@ -177,7 +178,7 @@ settled decisions and the questions still open.
 
 | Phase | What | Status |
 | --- | --- | --- |
-| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | In progress: the workspace skeleton and CI are in |
+| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | In progress: the workspace skeleton, CI and the four specs are in |
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Not started |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |

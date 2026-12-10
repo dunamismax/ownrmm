@@ -10,14 +10,14 @@ What is left to build for OwnRMM 1.0, and where it stands. Start with **Now**, t
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 0 · Foundations**, in progress: `P0.1` and `P0.2` are done, four steps remain. |
-| **Next step** | **`P0.4`** (the four specs, Track P). After it: `P0.5`, `P0.6` and `P0.7` (Wave 3), with one small commit pinning their crates first. `P0.7`'s site can be built before then; only serving it waits on DNS. |
-| **In progress** | `P0.4`, by the session that finished `P0.2`: drafts under `docs/spec/`, not yet committed. |
+| **Current phase** | **Phase 0 · Foundations**, in progress: `P0.1`, `P0.2` and `P0.4` are done, three steps remain. |
+| **Next step** | **Wave 3:** `P0.5` (`ownrmm-proto`, Track P), `P0.6` (`ownrmm-db`, Track D) and `P0.7` (the site, Track W), which touch different files. First, one small commit that pins the crates `P0.5` and `P0.6` need, in `Cargo.toml`, `Cargo.lock` and `licenses/`. A single session takes `P0.5` first: the server, the agent and the generated types all wait on it. |
+| **In progress** | None. |
 | **Background run** | None. |
-| **Waiting on the owner** | Nothing blocks Phase 0: the owner answered Q-1 to Q-20 on 2026-12-10 and added Q-21 to Q-24. Before `P1.6`: the Hyper-V lab with Windows 10, Windows 11 and Windows Server 2019 or later VMs, reachable over the tailnet (Q-5, Q-21). At `P1.9`: the business domain's name and a Cloudflare token scoped to that zone (Q-2, Q-19). |
+| **Waiting on the owner** | Nothing blocks Phase 0. Five questions from the specs have proposed defaults that the specs use until the owner decides (Q-25 to Q-29); Q-26, on which actions need step-up, is the one to answer before `P1.2`. Before `P1.6`: the Hyper-V lab with Windows 10, Windows 11 and Windows Server 2019 or later VMs, reachable over the tailnet (Q-5, Q-21). At `P1.9`: the business domain's name and a Cloudflare token scoped to that zone (Q-2, Q-19). |
 | **Live site** | Not deployed. `ownrmm.com` has no DNS records (checked with `dig`, 2026-12-10). |
-| **`main`** | The workspace skeleton: seven empty crates on Rust `1.99.1`, `scripts/check-workspace.sh`, a placeholder console in `web/` on the host's baseline versions, `LICENSE`, `CONTRIBUTING.md` and `licenses/`. CI (`.github/workflows/ci.yml`) checks every push on Linux, Windows and macOS behind a path filter, and last passed on `d1b4b1f`. No feature, no third-party crate and no spec yet. |
-| **Last updated** | 2026-12-10 (`P0.2` finished and moved to `docs/build-history.md`). |
+| **`main`** | The workspace skeleton: seven empty crates on Rust `1.99.1`, `scripts/check-workspace.sh`, a placeholder console in `web/` on the host's baseline versions, `LICENSE`, `CONTRIBUTING.md` and `licenses/`. CI (`.github/workflows/ci.yml`) checks every push on Linux, Windows and macOS behind a path filter, and last passed on `d1b4b1f`. The four specs the first code is built from are under `docs/spec/`. No feature and no third-party crate yet. |
+| **Last updated** | 2026-12-10 (`P0.4` finished and moved to `docs/build-history.md`). |
 
 ## The 1.0 product
 
@@ -109,7 +109,9 @@ Each risk has a step that checks it and a fallback if the check fails.
 
 When a new design or operational question comes up, add a row with a sensible default, marked as a default, and keep moving unless it is an **Owner gate**. Use each default until the owner decides otherwise.
 
-Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan review. **The owner answered all of them on 2026-12-10,** and Q-21 to Q-24 record what the owner said about the fleet the same day. Each answer below is now a decision: change one only with the owner's approval.
+Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan review. **The owner answered all of them on 2026-12-10,** and Q-21 to Q-24 record what the owner said about the fleet the same day. Each of those answers is now a decision: change one only with the owner's approval.
+
+**Q-25 to Q-29 came out of the specs (`P0.4`) and are not answered yet.** Each has a proposed default, marked as such, which the specs use until the owner decides. None blocks Phase 0.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -137,10 +139,15 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-22 | **What does the fleet run today besides Datto RMM and Kaseya?** | The owner's own machines and a few clients' machines, so several tenants from the start. Some machines are joined to Active Directory, and Group Policy can own Defender and Windows Update settings there (R-4). Their antivirus is Datto's, which leaves with Datto RMM at cutover, so on those machines Defender becomes the active antivirus that day (`P2.3`, `P6.5`). | P0.4, P2.2 |
 | Q-23 | **Which tools does OwnRMM work beside on the owner's fleet?** | A self-hosted RustDesk server, Duplicati backups, and Backblaze B2 as their destination (D-19). No alert channel is needed before the others. | P4.1, P4.2, P2.6 |
 | Q-24 | **Is there a date 1.0 must meet?** | No. 1.0 comes when its proofs pass (D-23), and the shadow run is scheduled for coverage, not for a renewal date. | P6.4 |
+| Q-25 | **May a technician reboot a machine and run RustDesk's verified installer?** D-7 names neither. | **Proposed default:** yes to both, as built-in actions of the same kind as an approved library script (`docs/spec/multi-tenancy.md`, MT-69). The alternative is `tenant_admin` only. | P1.2, P4.1 |
+| Q-26 | **Does step-up cover more than D-14's five actions?** The threat model found that D-14 leaves side doors: an operator who can write a library script and run it has run an ad-hoc script without the proof. | **Proposed default:** step-up is also required to create, edit or approve a library script (a tenant's or the global one); to give a tenant role, create or change an operator, or make a `super_admin`; to change how operators sign in; to create, edit or delete a schedule or a triggered remediation; to turn signed-script mode off or technician terminals on; to revoke a device or archive a tenant; and to change one's own passkeys, password or TOTP (MT-71; threat model, section 6, items 4 and 5). It adds checks and removes none. The alternative is D-14's list exactly, with the side doors stated as accepted risks. | P1.2 |
+| Q-27 | **Does the owner keep a second release key, apart from the first?** With one key, losing it ends updates for good, and its theft cannot be answered by an update. The protocol lets an agent trust up to three (`docs/spec/protocol.md`, PR-98). | **Proposed default:** yes, two keys from the first signed release, kept in different places, so either can retire the other. Decided for good at `P4.5`. | P4.5 |
+| Q-28 | **How are per-rule exclusions for attack surface reduction rules applied?** D-17 asks for them. Microsoft documents them only through Group Policy (and its registry settings), Intune and the Defender portal, not through Defender's local management interface (`docs/spec/defender-baseline.md`, DF-29). | **Proposed default:** 1.0 applies the global exclusion list that every rule honours, which the local interface does support; per-rule entries are kept in policy and marked not applicable until `P2.2` has verified a supported way on lab machines. The alternative is for the agent to write the Group Policy registry value itself, which makes it a second policy source on domain machines. | P2.2 |
+| Q-29 | **Are script parameters that hold a secret kept in the audit log?** D-15 puts a run's parameters in the audit entry, and the audit log is kept for good and read by auditors. | **Proposed default:** a parameter that a script declares as secret is recorded in the audit entry as its SHA-256 only, and is kept nowhere after the job is delivered; every other parameter is recorded as D-15 says. Until the owner decides, `P1.4` builds exactly D-15 and the console warns where a script is written (threat model, section 6, item 7). | P1.4 |
 
 ## Phase overview
 
-- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`, done), CI on Linux, Windows and macOS (`P0.2`, done), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
+- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`, done), CI on Linux, Windows and macOS (`P0.2`, done), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`, done), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
 - [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`), operators, roles and step-up (`P1.2`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`) and the first deploy (`P1.9`). **Meets the first usable milestone.**
 - [ ] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
@@ -168,7 +175,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 | Wave | Session 1 | Session 2 | Session 3 |
 | --- | --- | --- | --- |
 | **Wave 1** (done) | `P0.1` (alone: it creates the workspace every other step builds in) | | |
-| **Wave 2** | `P0.2` (Track O, done) | `P0.4` (Track P, specs) | |
+| **Wave 2** (done) | `P0.2` (Track O) | `P0.4` (Track P, specs) | |
 | **Wave 3** | `P0.5` (Track P) | `P0.6` (Track D) | `P0.7` (Track W) |
 | **Wave 4** | `P1.1`, then `P1.2` (Track S) | `P1.5`, then `P1.6` (Track A) | `P1.8` (Track W) |
 | **Wave 5** | `P1.3`, then `P1.4` (Track S) | `P1.6`, continued on the lab (Track A) | `P1.9` (Track O) |
@@ -210,14 +217,7 @@ Later phases publish their waves here when they open. The pattern repeats: **Tra
 
 ## Phase 0 · Foundations
 
-Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton) and `P0.2` (continuous integration) are finished and in `docs/build-history.md`.
-
-- [ ] **P0.4 · The four specs** · Track P · Depends on: none
-  - [ ] `docs/spec/threat-model.md`: what is protected, who attacks, where the trust boundaries are, and one table that says exactly what an attacker can do after taking each of: an enrollment token, one endpoint, an operator's session in each role, the public agent endpoint, the server process, the database, the host, the CI pipeline, and the release signing key. Every control names the test or check that will prove it, and every remaining risk is stated plainly, including the owner's instance sharing `ubuntu-vm` with public sites through 1.0 (R-6, Q-4).
-  - [ ] `docs/spec/protocol.md`: agent protocol v1. Enrollment; the challenge-response handshake and exactly what it signs; the frame envelope and its version; heartbeats; capability reporting; jobs and their acknowledgement; output streaming with decoupled backpressure (bounded agent-to-server flow control independent of slow browser viewers); policy delivery; reconnection with jittered backoff; revocation; size and rate limits; error and close codes; and the release manifest. It states the encoding, and that a signature always covers the exact bytes sent and names its purpose.
-  - [ ] `docs/spec/multi-tenancy.md`: tenants, sites, rings, tags and devices; which tables are tenant-owned and how composite keys bind them; `TenantScope` and the super-admin view; row-level security (Q-8) with transaction-scoped `SET LOCAL` / `set_config(..., true)` (never session-level `SET` across pooled connections) and the exact mechanism—within the host's three-role contract (owner, web, migration), such as tightly scoped `SECURITY DEFINER` functions with fixed `search_path`—for every pre-tenant and cross-tenant server path (operator sign-in/session lookup, `POST /v1/agent/enroll` token-hash lookup, agent handshake device-key lookup and batched presence writes, `FOR UPDATE SKIP LOCKED` job queue and alert workers, `super_admin` cross-tenant views, and platform-level audit events without a tenant); the policy cascade, its merge rule for each kind of setting, and provenance; and the four roles as a permission table.
-  - [ ] `docs/spec/defender-baseline.md`: every Defender setting OwnRMM manages, with its source in Microsoft's documentation, its allowed values, the hardened default, the Windows versions it applies to, how it is read and written, and what Tamper Protection, Group Policy, Intune or a third-party antivirus changes about what the agent may do (R-4), including Defender's passive mode beside another antivirus and what the agent does when that antivirus is removed and Defender becomes active (Q-22). The list of attack surface reduction rules and their GUIDs is taken from Microsoft's current documentation, never from memory.
-  - [ ] Each spec is read again in a second pass that looks for a missing case, and its corrections are recorded.
+Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton), `P0.2` (continuous integration) and `P0.4` (the four specs) are finished and in `docs/build-history.md`.
 
 - [ ] **P0.5 · `ownrmm-proto`: wire types and signatures** · Track P · Depends on: P0.1, P0.4
   - Spec: `docs/spec/protocol.md`.
@@ -228,6 +228,7 @@ Everything later phases stand on: a workspace that builds, checks that run on ev
   - [ ] Property tests round-trip every message, and a fuzz target runs against every decoder.
   - [ ] The crate has no I/O, no async runtime and no system clock.
   - Note (from `P0.2`): a change under `crates/ownrmm-proto/` already starts both the Rust gate and the web gate in CI, so the stale-types test needs no new job if `cargo test` runs it.
+  - Note (from `P0.4`): the encoding, the envelope and its purposes, and every limit are PR-9 to PR-26 and section 16 of the spec. Two more pure functions belong here because the server, the verifier and the tests must agree on their bytes: the audit entry's canonical form and hash (`docs/spec/multi-tenancy.md`, MT-47) and the handshake and enrollment payloads (PR-31, PR-45).
 
 - [ ] **P0.6 · `ownrmm-db`: the tenant schema and the audit log** · Track D · Depends on: P0.1, P0.4
   - Spec: `docs/spec/multi-tenancy.md`.
@@ -239,6 +240,7 @@ Everything later phases stand on: a workspace that builds, checks that run on ev
   - [ ] The jobs table works as a queue with `FOR UPDATE SKIP LOCKED`, and a test with competing workers shows no job taken twice or lost.
   - [ ] Tests run against PostgreSQL 18, each in its own throwaway schema, and refuse a database whose name lacks `test`. `.sqlx/` is committed and checked in CI.
   - Note (from `P0.2`): CI's Linux Rust gate already sets `OWNRMM_TEST_DATABASE_URL` to a `postgres:18` service (database `ownrmm_test`, superuser `postgres`, trust authentication); add `cargo sqlx prepare --workspace --check` to that job. The host's provisioning grants the web role `SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table the owner creates, by default privilege (platform contract, section 7, read 2026-12-10), so the migration that creates `audit_events` must revoke `UPDATE` and `DELETE` on it.
+  - Note (from `P0.4`): the spec's section 11 (MT-73 to MT-81 and MT-90) lists what the tests must prove, and its section 7 is the complete list of functions that cross tenants (MT-35 to MT-44). Role names are derived from the database's name (MT-18), so the tests and CI must create `<db>_owner`, `<db>_web` and `<db>_migration` the way the host does.
 
 - [ ] **P0.7 · The project site placeholder** · Track W and O · Depends on: P0.1 · **Owner gate:** DNS (Q-7)
   - [ ] `site/` is a prerendered SvelteKit site that ships no JavaScript: what OwnRMM is, its status, the architecture, and links to the source on GitHub and Codeberg. It passes the accessibility check and the strict policy.
@@ -254,6 +256,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] The agent API and the operator API listen on separate loopback ports and share no route, so the public hostname cannot reach an operator route even if the proxy in front is misconfigured. A test requests every operator route on the agent listener and gets `404`.
   - [ ] `GET /healthz` reports status, revision and database from a real query, with `cache-control: no-store`, and `503` when the database is unreachable.
   - [ ] From the first route: `Origin` checks on unsafe methods, request-body caps, rate limits keyed by a salted hash of the client address, and the response headers in [AGENTS.md](AGENTS.md#11-security-baseline).
+  - Note (from `P0.4`): on a host that other sites share, a loopback port is open to every local account. The threat model's TM-48 requires that only the reverse proxy can reach either listener and that the client address is believed only from it (`docs/spec/protocol.md`, PR-114): a Unix socket, or a mark the proxy adds and the server requires. The rate limits and their defaults are the spec's section 16.
 
 - [ ] **P1.2 · Operators, sessions, roles and step-up** · Track S · Depends on: P1.1
   - [ ] Passkey registration and sign-in; password sign-in with Argon2id at recorded parameters and a mandatory TOTP code; opaque session tokens stored only as hashes; a cookie that is `HttpOnly`, `SameSite=Lax` and `Secure`.
@@ -261,6 +264,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] The four roles are enforced on the server for every route, proven by a test that walks the spec's permission table as each role, including an operator of a second tenant, who must see nothing.
   - [ ] Each high-risk action (D-14) is refused without a WebAuthn or TOTP proof made in the last five minutes and bound to the session.
   - [ ] Sign-in is rate-limited per client and per account and does not reveal whether an account exists. Every sign-in, failure and step-up is in the audit log.
+  - Note (from `P0.4`): the permission table is section 10 of `docs/spec/multi-tenancy.md`, and the test that walks it is MT-80. It applies two proposed defaults the owner has not yet confirmed: Q-25 (what a technician may do beyond D-7's words) and Q-26 (step-up on more than D-14's five actions). Build to the table as written and change it only when the owner answers.
 
 - [ ] **P1.3 · Enrollment and the agent channel** · Track S · Depends on: P1.1
   - Spec: `docs/spec/protocol.md`.
@@ -275,6 +279,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A job for an offline device waits and is delivered on reconnect until it expires. No job runs twice, proven by a test that drops the connection at every stage.
   - [ ] Output streams to the operator as it arrives and is stored up to the cap (Q-11). Flow control is decoupled between the two legs: the agent drains child output smoothly into the server's bounded buffer (up to the cap), and backpressure or drop-to-catchup applies only on the server-to-browser leg so a slow, backgrounded or disconnected browser tab can never stall an endpoint script.
   - [ ] An ad-hoc script needs step-up. The audit entry holds the script's SHA-256, its parameters, the target, the exit code and the hash of the stored output.
+  - Note (from `P0.4`): on Windows a script's parameters reach PowerShell and `cmd` through the environment only, never the command line (PR-135), so the library's typed parameters are named as environment variables. The job states the server keeps are PR-139, and the hash in the audit entry is the server's own (PR-129). Secret parameters wait on Q-29.
 
 - [ ] **P1.5 · The agent core** · Track A · Depends on: P0.5
   - [ ] `ownrmm-agent-core` holds the agent's loop with every operating-system call behind a trait, and a simulated driver, so the whole loop is tested on any machine without privilege.
@@ -284,6 +289,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] Reconnection uses jittered exponential backoff with a cap and survives the server's address changing. A test with a thousand simulated agents shows a server restart does not bring them all back in the same second.
   - [ ] An offline cache, written atomically, holds the last policy and any unsent results. A power cut in the middle of a write leaves the previous file intact.
   - [ ] The agent's memory and CPU at idle are measured and recorded, and a budget is set from the measurement.
+  - Note (from `P0.4`): the journal and its rules are what make a job run at most once (PR-73 to PR-81, PR-136, PR-137, PR-141); the threat model's TM-15 says what the tests must kill and lose to prove it. The agent's own time limits are PR-127 and PR-131.
 
 - [ ] **P1.6 · The Windows agent** · Track A · Depends on: P1.5
   - [ ] A Windows service under `LocalSystem` with install, start, stop, uninstall and restart-on-failure. Its program, configuration and key are writable only by `SYSTEM` and Administrators; the key is readable by `SYSTEM` alone and protected with DPAPI; the service path is quoted; nothing is loaded from a directory a standard user can write.
@@ -310,6 +316,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] `deploy/update.sh` follows the contract's flow, fix-forward with no rollback: build outside the deploy lock, then stage, dump the database, migrate, run a candidate, switch, verify that `/healthz` reports the commit, and record. Connected agents reconnect by themselves after the restart.
   - [ ] The instance is entered in the host's backup and its restore check passes, and every other site on the host is confirmed healthy afterwards.
   - [ ] A lab Windows 11 machine and a lab Windows 10 machine enroll against the live endpoint over the public internet. No production machine enrolls before `P6.4`.
+  - Note (from `P0.4`): TM-48 (above, under `P1.1`) is proved here, from another unprivileged account on the host. A pinned server key is safe only if the proxy keeps its key across renewals and agents carry two pins (threat model, section 6, item 13); check what the host's Caddy does before any agent is given a pin.
 
 ## Phase 2 · Defender and alerting
 
@@ -321,6 +328,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] The compiled document is versioned and reproducible byte for byte, so its hash identifies it.
   - [ ] Unit and property tests cover every merge rule in the spec, including lists that add up across levels (exclusions) and values a lower level may not weaken.
   - [ ] A setting that a device's capabilities rule out compiles to not applicable, with the reason, and never to an error.
+  - Note (from `P0.4`): the merge is defined as a fold in MT-85, and its tests are MT-81. The compiled document always carries every setting's value; "not applicable" is judged by the server for display and by the agent for enforcement, and never changes the document (MT-59). The Defender family's settings, kinds and built-in values are section 4 of the baseline.
 
 - [ ] **P2.2 · Defender on Windows 10, 11 and Server** · Track A · Depends on: P2.1, P1.6
   - Spec: `docs/spec/defender-baseline.md`.
@@ -328,10 +336,12 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] Reads Tamper Protection and never tries to change it. Reports signature age and alerts past 48 hours. Reports the exclusions present and flags any that policy does not allow.
   - [ ] After every write it reads the value back. A value that will not hold because Tamper Protection, Group Policy, an MDM or another antivirus owns it is reported once as managed elsewhere, with what owns it, and is not retried in a loop (R-4).
   - [ ] Verified on Windows 10, Windows 11 and Windows Server lab machines, including one with Tamper Protection on and one with a conflicting Group Policy.
+  - Note (from `P0.4`): Microsoft's documentation leaves thirteen things open, listed in section 11 of the spec. Establish each on the lab machines and record it in the spec before writing the code that depends on it, starting with which settings the WMI `Set` method accepts (DF-7). Per-rule exclusions wait on Q-28.
 
 - [ ] **P2.3 · Third-party antivirus and the Defender handover** · Track A · Depends on: P2.2
   - [ ] The agent reports every antivirus registered with Windows Security Center and its state, and whether Defender is active, passive or off. While another antivirus owns protection, Defender policy is reported as `docs/spec/defender-baseline.md` says, never as drift.
   - [ ] When that antivirus is removed and Defender becomes active, the agent applies the cached Defender policy within one drift interval and reports the change. Tested on a lab machine by installing and then removing a third-party antivirus (Q-22).
+  - Note (from `P0.4`): the spec leaves a Windows Server alone until an operator declares which antivirus is primary there (`server_primary_antivirus`, DF-60), because the agent cannot see another product on a server. The handover is DF-45 to DF-49.
 
 - [ ] **P2.4 · Offline enforcement** · Track A · Depends on: P2.2
   - [ ] The agent stores the compiled policy, checks for drift on the schedule the policy sets (15 to 60 minutes), and repairs it with no connection to the server. Results queue and upload on reconnect.
@@ -387,6 +397,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] ConPTY on every supported Windows (D-26), and a POSIX PTY in Phase 5, behind one trait.
   - [ ] Opening a session needs the role and a fresh step-up. A session has an idle timeout and a hard maximum, ends when the operator's session ends, and is recorded in the audit log as Q-11 decides.
   - [ ] The browser terminal works under the strict policy (Q-13), and by keyboard and screen reader as far as a terminal can.
+  - Note (from `P0.4`): in a tenant with signed-script mode, a terminal the server opens is code the server runs. The threat model's TM-18 requires that it be refused there unless it carries an operator's signature, or signed-script mode protects nothing. Design the terminal's opening frame with `P4.6` in mind.
 
 - [ ] **P4.4 · The installer and code signing** · Track A and O · Depends on: P1.6 · **Owner gate:** the signing account and its cost (Q-3)
   - [ ] A WiX MSI that installs silently with the server address and enrollment token as properties, upgrades in place and uninstalls cleanly. The token is not left in the MSI's log or in the registry.
@@ -399,6 +410,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] A server that offers a manifest signed by any other key, or a genuine old one, is refused, and the refusal is reported. This is tested against a test server made deliberately malicious.
   - [ ] Updates roll out by ring (Q-16). The new version must check in healthy before the old one is removed; if it does not, the agent goes back to the old version by itself. A test ships a build that cannot connect, and every test agent recovers (R-5).
   - [ ] The key's creation, storage, backup and use are written in `docs/release-signing.md` and carried out by the owner.
+  - Note (from `P0.4`): the manifest and the agent's checks are PR-97 to PR-103, PR-130 and PR-142. Two things are this step's to settle: how the owner knows that the file whose hash he signs was built from the source he reviewed (threat model, TM-46), and whether a second release key is kept apart from the first (Q-27).
 
 - [ ] **P4.6 · Signed-script mode** · Track P, A and S · Depends on: P1.4, P4.5
   - [ ] A tenant can require that every script carry an operator's Ed25519 signature. The agent verifies it against keys it trusts independently of the server (Q-10) and refuses anything else, an ad-hoc script included.
@@ -475,6 +487,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-10 · `P0.4` finished: the four specs, read twice (pushed; nothing to deploy).**
+
+- **Written:** `docs/spec/protocol.md`, `multi-tenancy.md`, `threat-model.md` and `defender-baseline.md`, with `defender-baseline-sources.md` recording what Microsoft's documentation said that day. Every rule has a permanent identifier (`PR-n`, `MT-n`, `TM-n`, `DF-n`) that its test will carry. The step is in `docs/build-history.md`.
+- **Chosen here, within the plan:** JSON over WebSocket text frames, with signed envelopes whose signature covers the exact payload bytes and a purpose; a journal on the agent that makes a job run at most once; cross-tenant access only through `SECURITY DEFINER` functions named `x_`; the policy merge defined as a fold; a compiled policy that always carries every value. The second pass (two independent readings, 69 findings) changed a good deal: read each spec's last section before building from it.
+- **Different from what the plan's words suggest, on purpose:** on Windows, script parameters travel in the environment, never the command line (PR-135). Network protection and PUA protection start in `audit`, not `block`, and a built-in value never loosens a machine (DF-17, DF-61). A Windows Server is not enforced until an operator says which antivirus is primary there (DF-60). Output is capped at 256 KiB, as Q-11 says.
+- **For the owner, none blocking:** Q-25 to Q-29, each with a proposed default the specs use meanwhile. Q-26 (step-up on more than D-14's five actions) should be answered before `P1.2`; Q-28 (per-rule exclusions have no documented local interface) before `P2.2`.
+- **Next:** pin the crates for `P0.5` and `P0.6` in one small commit, then `P0.5`. `P2.2` must settle the thirteen things Microsoft's documentation leaves open (baseline, section 11) on lab machines before it writes code.
+
 **2026-12-10 · `P0.2` finished: continuous integration (pushed; nothing to deploy).**
 
 - **Built:** `.github/workflows/ci.yml` runs on every push to `main`: a path filter, then the Rust gate on Linux (with a `postgres:18` service), Windows and macOS, a release build of `ownrmm-agent` for x64 and ARM64 Windows, the web gate with all five browser projects, and shellcheck, actionlint and the workflow checks. All eight jobs passed on the first run (`48620078673`); a prose-only push ran the filter alone (`48621405465`). The step is in `docs/build-history.md`.
@@ -490,11 +510,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **The console under the strict policy:** SvelteKit writes an inline start-up script and an inline style on its route announcer. The build moves the first into a file and strips the second, then `scripts/check-csp.js` fails on anything inline or third-party. The security headers are listed once, in `web/scripts/lib/security-headers.js`.
 - **Not done, on purpose:** no CI (`P0.2`), no `site/` (`P0.7`), no `docs/spec/` (`P0.4`). The Rust skeleton was built and tested on macOS only; Windows and Linux first build it in `P0.2`'s CI.
 - **Next:** `P0.2` and `P0.4`, in either order or side by side. A single session takes `P0.2` first, so that every later push is checked on Linux and Windows.
-
-**2026-12-10 · The owner answered every open question and dropped Windows 7 (docs only; no code yet).**
-
-- **Windows 7 is out (D-26):** no Windows 7 machine moves over from Datto. With the owner's approval `P0.3` (the Windows 7 proof) and `P1.7` (the Windows 7 agent) are deleted, `P2.3` became third-party antivirus and the Defender handover, and R-1 is retired. The floor is Windows 10 1809, Windows 11 and Server 2019, on x64 and ARM64 only. D-1, D-9, D-10 and D-18 were reworded to match; rustls with compiled-in roots stays. The crypto-provider and static-CRT checks moved to `P1.5` and `P1.6`.
-- **Answers that change the plan:** standing approval for OwnRMM's own resources on `ubuntu-vm`, with DNS and shared services still gated (Q-7); the control plane stays on `ubuntu-vm` through 1.0 (Q-4); the unit starts at 1G/2G with a pool of 20 (Q-15); Cloudflare DNS-01 for the admin hostname (Q-19); the lab is Hyper-V on the tailnet (Q-5, Q-21).
-- **The fleet (Q-22 to Q-24):** several tenants from the start, Active Directory with Group Policy, and Datto's antivirus, which leaves at cutover, so Defender must take over cleanly (`P2.3`, `P6.5`). RustDesk, Duplicati and B2 are in use. There is no deadline.
-- **Confirmed as proposed:** Q-2, Q-3, Q-8 to Q-14, Q-16, Q-17 and Q-20. `LICENSE` will name Stephen Sawyer.
-- **Next:** `P0.1`.

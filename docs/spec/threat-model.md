@@ -1,0 +1,239 @@
+# Threat model
+
+What OwnRMM protects, who attacks it, where the trust boundaries are, what an attacker holds after each kind of compromise, which control answers each threat and how that control will be proved. It also says, plainly, what OwnRMM does not protect against.
+
+**Status:** written 2026-12-10 for `P0.4`, before any feature exists. Every control here is a requirement on a later step; none is built yet. The second pass is done; its corrections are listed [at the end](#second-pass). The security audit (`P6.2`) checks this document line by line against what was built.
+
+**How to read it.** A control has an identifier (`TM-1`, `TM-2`, ...) that never changes and is never reused. Each names the step that builds it and the test or check that proves it. When that test is written it carries the control's identifier in its name or its first comment, so `grep TM-17` finds the proof; a control with no passing proof is an open finding at `P6.2`. Rules in the other specs are cited as `PR-n` ([protocol.md](protocol.md)) and `MT-n` ([multi-tenancy.md](multi-tenancy.md)).
+
+**What it rests on.** The settled decisions D-5 and D-10 to D-17, the risks R-3 to R-7 and R-10, and the answers Q-4, Q-7, Q-9 to Q-11, Q-17 and Q-19 in [BUILD.md](../../BUILD.md#settled-decisions), and the security baseline in [AGENTS.md](../../AGENTS.md#11-security-baseline).
+
+Contents: [1. What is protected](#1-what-is-protected) · [2. Who attacks](#2-who-attacks) · [3. Trust boundaries](#3-trust-boundaries) · [4. Controls](#4-controls) · [5. What each compromise is worth](#5-what-each-compromise-is-worth) · [6. What remains](#6-what-remains) · [7. Assumptions](#7-assumptions) · [Second pass](#second-pass)
+
+---
+
+## 1. What is protected
+
+In order of what their loss would cost:
+
+1. **The managed machines.** The agent runs as `SYSTEM` or `root` on every one. Whoever can make agents run code owns the fleet: every clinic workstation, every file on it, every credential typed into it. This is the asset every other one is measured against.
+2. **What the agent is.** The program installed on each machine. An attacker who can replace it keeps the fleet through every clean-up short of reinstalling each machine.
+3. **Each machine's protection.** Defender's settings, its exclusions, and Windows updates. Weakening them quietly is how an attacker prepares a machine for something else.
+4. **Each tenant's data.** Inventory (software, local administrators, addresses), compliance gaps, script bodies and their output (which can hold personal or clinical data, Q-11), alerts, and the audit log. To an attacker the inventory and the compliance gaps are a map of where to go next.
+5. **The record.** The audit log, as evidence of who did what.
+6. **Operators' credentials.** Passkeys, password hashes, TOTP seeds, sessions.
+7. **Availability.** An RMM that is down patches nothing and alerts on nothing; an RMM that reboots a workstation mid-appointment has done harm by working.
+
+The keys, and where each lives:
+
+| Key | Lives | Never |
+| --- | --- | --- |
+| Release signing key (D-12) | offline, with the owner (Q-9) | on any server, in CI, in a repository, in a conversation |
+| A device's private key (D-11) | on that machine, readable by `SYSTEM` or `root` alone | leaves the machine |
+| A tenant root key and operators' script-signing keys (D-13, Q-10) | offline with the tenant; on each operator's own machine | on the server |
+| The server's secrets: database credentials, the key that encrypts TOTP seeds and outbound secrets | root-only files on the host | in the database, a log, a URL or the repository |
+| The TLS keys of the two hostnames | the reverse proxy | |
+
+## 2. Who attacks
+
+| Attacker | Starts with | Wants |
+| --- | --- | --- |
+| **Internet attacker** | the public agent hostname | the fleet, or to knock the service over |
+| **Holder of a leaked enrollment token** | a token from an install script, a ticket or a chat | a foothold in one tenant |
+| **Controller of one endpoint** | administrator on a managed machine: its user, malware on it, or a thief | another machine, the server, an operator's browser |
+| **Unprivileged user of an endpoint** | a standard account on a managed machine | `SYSTEM`, through the agent |
+| **Holder of an operator's session or workstation** | a stolen cookie, or malware beside the operator | whatever that role can do, and more |
+| **A tenant's own operator** | a legitimate role in one tenant | another tenant, or to hide their own actions |
+| **Network attacker** | a position between agents and the server, or a TLS-inspecting middlebox | to read, change or impersonate |
+| **Attacker on the shared host** | a flaw in one of the other sites on `ubuntu-vm`, or in a shared service | the control plane |
+| **Supply-chain attacker** | a dependency, a GitHub Action, the CI service, or one of the owner's code-hosting accounts | code in the agent or the server |
+
+Not modelled: an attacker with physical access to a machine and unlimited time (they have that machine, as row 3 says, and nothing else); a flaw in Windows, in Ed25519, in TLS 1.3 or in the CPU.
+
+## 3. Trust boundaries
+
+```text
+   managed machine                    the internet              the host (ubuntu-vm, shared)                offline
+ ┌──────────────────┐                                     ┌───────────────────────────────────────┐   ┌──────────────┐
+ │ standard user    │                                     │ reverse proxy (TLS ends here)         │   │ release key  │
+ │ ───────(B1)───── │                                     │   agent hostname: /v1/agent/* only    │   │ tenant root  │
+ │ ownrmm-agent     │ ──(B2)── TLS 1.3, outbound ───────▶ │   operator hostname: tailnet only     │   │ keys         │
+ │ (SYSTEM / root)  │                                     │ ───────────────(B4)────────────────── │   └──────┬───────┘
+ └──────────────────┘                                     │ ownrmm-server: agent listener         │          │ (B7)
+                                                          │                operator listener      │   signed manifests,
+ operator's browser ──(B3)── TLS, session, step-up ─────▶ │ ───────────────(B5)────────────────── │   signed key lists
+                                                          │ PostgreSQL: web role, owner role      │
+ CI and code hosting ──(B6)── source, builds ───────────▶ │ other sites, shared services          │
+                                                          └───────────────────────────────────────┘
+```
+
+| Boundary | What crosses it | What is trusted across it |
+| --- | --- | --- |
+| **B1** user ↔ agent | nothing by design: the agent has no local interface in Phase 1 | nothing. The agent's files are writable by `SYSTEM` and Administrators alone |
+| **B2** agent ↔ server | the protocol | the server, for *what to do*, once TLS has proved the hostname; the agent, only to speak for its own device, once the handshake has proved the key. Content is data in both directions |
+| **B3** browser ↔ server | the operator API | the operator, within their role, while the session lives; for high-risk actions only with a fresh proof |
+| **B4** proxy ↔ server | plain HTTP on loopback | the proxy, for the client's address and for having ended TLS. The server still serves agent routes and operator routes on separate listeners |
+| **B5** server ↔ database | SQL as the web role | the database, for what it returns. The web role is locked to one tenant per transaction as a guard against the server's own mistakes (MT-33) |
+| **B6** source ↔ build | commits, dependencies, build output | pinned inputs. What comes out is trusted only after a signature made on the far side of B7 |
+| **B7** offline ↔ everything | signatures only | the release key for what an agent becomes; a tenant's root key for whose scripts it runs |
+
+## 4. Controls
+
+"Proof" is what a test or check must do. The step in brackets builds the control and writes the proof.
+
+### Identity and enrollment
+
+| ID | Control | Proof |
+| --- | --- | --- |
+| TM-1 | A device's key is generated on the device and never leaves it; agents share no secret, and nothing secret is compiled into the agent (D-11, PR-29) | [`P1.5`] A test enrolls two agents and shows their keys differ and that no request carries a private key. [`P1.6`] CI searches the release binary for the development keys and any token-shaped string and finds none |
+| TM-2 | An enrollment token is random, shown once, stored as a hash, bound to one tenant and site, expiring and use-limited; creating one needs step-up (PR-27, PR-28) | [`P1.3`] Tests: the stored value is not the token; a spent, an expired and a revoked token are each refused; a token never creates a device outside its own tenant and site; creation without step-up is refused |
+| TM-3 | Every enrollment refusal looks the same, so a token cannot be probed (PR-39) | [`P1.3`] A test compares status, body and headers across every refusal cause |
+| TM-4 | A token cannot impersonate an enrolled device: the channel needs a signature by the device's own key over a fresh nonce, the audience and the device (PR-44 to PR-48) | [`P1.3`] Tests: a handshake signed by another key, with a replayed nonce, with another audience or for another device is closed `4401`, the same way as an unknown device |
+| TM-5 | A signature is valid for one purpose only and covers the exact bytes sent (PR-21 to PR-26) | [`P0.5`] Tests: each verifier refuses an envelope of every other purpose, a changed byte, a non-canonical encoding and a non-strict signature; RFC 8032's vectors pass |
+| TM-6 | Revocation takes effect at once and is permanent for that key; it cannot slip between the steps of a handshake (PR-110, PR-111, PR-134) | [`P1.3`] A test revokes a connected device: the connection closes in the same step, a reconnect ends `4403`, and the key cannot enroll again. A second test commits the revocation at each point of a handshake in progress and finds no connection left open |
+| TM-7 | Two machines using one key are noticed (PR-51) | [`P1.3`] A test connects a second holder of a key while the first is live and finds the `duplicate_identity` audit event and alert at once; another replaces a dead connection three times and finds them too |
+
+### The channel
+
+| ID | Control | Proof |
+| --- | --- | --- |
+| TM-8 | The agent speaks only TLS 1.3, verifies against compiled-in roots and optional pins, and has no switch that skips verification (PR-2 to PR-4, D-10) | [`P1.5`] Tests against servers with a TLS 1.2-only configuration, a certificate from an unknown issuer, the wrong name, and the wrong pin: each fails with its own cause in the log. `scripts/check-workspace.sh` already refuses any operating-system TLS or trust-store crate in the agent's tree |
+| TM-9 | The agent never listens (PR-1) | [`P1.6`] A lab test lists the agent's sockets while it runs and finds none listening |
+| TM-10 | Everything read from the network is bounded in size, depth and rate before it is parsed, and no decoder panics (PR-18, section 16) | [`P0.5`] A fuzz target on every decoder, and tests at each limit and one past it. [`P1.3`] Tests that an oversized or too-frequent frame closes that connection with its code and leaves every other connection untouched |
+| TM-11 | Before the handshake the server holds no per-device state and reads one small frame (PR-43) | [`P1.3`] A test opens many unauthenticated connections and measures the server's memory for each against the 16 KiB of the protocol's limits |
+| TM-12 | The agent endpoint serves no operator route, on its own listener (D-16) | [`P1.1`] A test asks the agent listener for every operator route and gets `404` |
+| TM-13 | Rate limits exist in the proxy and in the server, keyed by a salted hash of the client address, tighter for enrollment and for failed handshakes (PR-114, section 16) | [`P1.1`, `P1.9`] Tests for each limit in the server; `deploy/smoke.sh` shows the proxy's limit answering `429` |
+
+### What the server may make an agent do
+
+| ID | Control | Proof |
+| --- | --- | --- |
+| TM-14 | The agent accepts an update only from a manifest signed by a compiled-in release key, for its own target, newer than what is installed; the server cannot change the agent's program or its trusted keys by any path (PR-97 to PR-103, D-12) | [`P0.5`] Tests refuse a wrong key, a changed byte, another target, an equal or older version and a development key in a release build. [`P4.5`] A test server that has been made hostile offers every kind of bad update and none installs |
+| TM-15 | A job runs at most once, whatever fails: the connection, the agent, the machine, the journal, or the server's own memory of it. Its parameters reach the script as data (PR-72 to PR-81, PR-135 to PR-141) | [`P1.4`] A test drops the connection at every stage of a job and counts one execution. [`P1.5`] A test kills the simulated agent between every pair of journal writes and process events, and another gives it an empty or a restored journal, and each counts at most one execution. [`P1.6`] Tests pass `env` values, and on other systems arguments, holding quotes, `;`, `&`, a pipe character, `%`, `^`, `$()` and newlines, and find them delivered unchanged and unexecuted; an offer with arguments for `cmd` or `powershell` on Windows is refused |
+| TM-16 | A child process is contained: its whole tree ends at the timeout and when the agent stops, its output is capped while still being drained, and it inherits no handle (PR-77, PR-85, PR-141; AGENTS.md, section 8) | [`P1.6`] Lab tests with a script that spawns grandchildren, one that floods output, one that sleeps past its timeout, and one that is running when the agent's process is killed |
+| TM-17 | In signed-script mode the agent runs a script only with an operator's signature that chains to the tenant's root key. The agent is in that mode because the root key was installed on it locally; nothing the server sends turns the mode off, changes the root or changes how a signed script is run (D-13, Q-10, PR-143) | [`P4.6`] A test server that has been made hostile sends, to an agent in that mode, unsigned jobs, wrongly signed jobs, a correctly signed job with its arguments, environment, interpreter or target changed, a replay of an old signed job, and every setting that claims the mode is off; none runs |
+| TM-18 | In signed-script mode an interactive terminal, and every other way the server could make the agent run code, is refused unless it carries the same kind of signature. Without this, TM-17 is a locked door beside an open one | [`P4.3`, `P4.6`] The hostile-server test of TM-17 also tries a terminal and every other frame type that starts a process |
+| TM-19 | When the agent cannot reach, verify or understand the server it keeps its last verified policy and starts nothing new; it never weakens a protection because it is unsure (PR-93, PR-108) | [`P1.5`, `P2.4`] Tests feed the simulated agent a bad hash, an unknown schema and a dead network, and compare the enforced policy before and after |
+| TM-20 | Defender policy can be weakened only with step-up, decided by the server from the compiled result, whichever input changed: a policy, an assignment, or a device's site, ring or tags (MT-63) | [`P2.1`, `P2.5`] Tests of each weakening kind with and without a fresh proof, including a weak policy assigned to an empty tag and the tag then given to devices |
+| TM-21 | A locally added Defender exclusion that policy does not allow raises a high-severity alert, and Tamper Protection is read and reported (D-17) | [`P2.2`] Lab tests on Windows 10 and 11 |
+
+### Operators
+
+| ID | Control | Proof |
+| --- | --- | --- |
+| TM-22 | A password alone never signs anyone in; sessions are random, expiring, stored as hashes, in an `HttpOnly`, `SameSite=Lax`, `Secure` cookie; there is no default credential and no open sign-up (D-14) | [`P1.2`] Tests of each sign-in path and of the cookie's attributes; a test that a fresh database has no operator and no route creates the first one |
+| TM-23 | Every high-risk action is refused by the server without a proof made in the last five minutes and bound to the session (D-14, MT-67) | [`P1.2`] For each action marked in the permission table, a test with no proof, a stale proof and another session's proof |
+| TM-24 | The server enforces the permission table on every route; another tenant's resource is `404` (MT-64, MT-65) | [`P1.2`] The table-walking test of MT-80 |
+| TM-25 | Sign-in is rate-limited by client and by account and does not reveal whether an account exists | [`P1.2`] Tests compare responses and timing classes for a known and an unknown account |
+| TM-26 | The console runs under a strict Content-Security-Policy, loads nothing from another origin, and renders everything that came from an endpoint as text (D-8) | [`P0.1`, done] The build fails on inline script or style and on `{@html}`. [`P1.8`] Browser tests show a hostname, a software name and script output containing markup rendered as text, with no console error |
+| TM-27 | Unsafe methods are refused unless `Origin` is the operator hostname | [`P1.1`] A test sends each unsafe method with a foreign and a missing `Origin` |
+| TM-28 | On the owner's instance the operator hostname answers only on the tailnet (D-16, Q-19) | [`P1.9`] `deploy/smoke.sh` requests it from an address outside the tailnet and is refused |
+
+### Data and the record
+
+| ID | Control | Proof |
+| --- | --- | --- |
+| TM-29 | The database refuses a link between two tenants' rows (MT-13) | [`P0.6`] The catalog-walking test of MT-73 |
+| TM-30 | A statement with no tenant, or the wrong one, sees and changes nothing; tenant context cannot leak through the pool (MT-24 to MT-31) | [`P0.6`] The tests of MT-75 and MT-76 |
+| TM-31 | The web role reaches across tenants only through the listed functions (MT-35 to MT-44) | [`P0.6`] The test of MT-77 |
+| TM-32 | The audit log is append-only for the server, hash-chained, written in the transaction of the action it records, and cannot fork (D-15, MT-45 to MT-47) | [`P0.6`] The tests of MT-78 and MT-79, and a test that an action whose audit write fails does not happen |
+| TM-33 | Each chain's head is anchored daily where the server's credentials cannot change it (Q-17, R-10) | [`P6.3`] The restore drill verifies every chain against its anchor; a test rewrites a whole chain consistently and the anchor check catches it |
+| TM-34 | A secret that is only compared is stored as a hash; one that must be read back is encrypted with a key that is not in the database; none is logged, returned by an API or placed in a URL (PR-8) | [`P0.6`, `P1.2`] Tests read the stored forms; a test greps the server's log after a full sign-in, enrollment and job for every secret it used |
+| TM-35 | Script output is kept to a cap and for a limited time; the audit log keeps only its hash; a terminal session keeps no transcript (Q-11) | [`P1.4`, `P4.3`] Tests of the cap, the retention job and the stored audit entry |
+| TM-36 | An export escapes a cell that begins with `=`, `+`, `-` or `@`, so text from an endpoint cannot become a spreadsheet formula | [`P3.3`] A test exports a device whose hostname is a formula |
+| TM-37 | A message sent to an alert channel carries endpoint text escaped for that channel, and cannot mention or ping | [`P2.6`] A test per channel with a hostname holding that channel's markup |
+| TM-38 | An outbound request made for an operator (a webhook, a storage check, an identity provider's metadata) cannot reach the server's own network; its destination is checked after name resolution | [`P2.6`] Tests with loopback, link-local, private and tailnet addresses, and a name that resolves to one |
+
+### The endpoint itself
+
+| ID | Control | Proof |
+| --- | --- | --- |
+| TM-39 | The agent's program, configuration, key, cache and working directories are writable only by `SYSTEM` and Administrators (or `root`); the service path is quoted; nothing is loaded from a directory a standard user can write (AGENTS.md, section 8) | [`P1.6`] A lab test, as a standard user, tries to write each path and reads each access-control list; CI checks the service's registered path |
+| TM-40 | A file the agent will act on is written atomically inside its own directory, and a script is run from there, so no other account can swap it between check and use | [`P1.5`, `P1.6`] Tests of the write under an injected failure; the lab test of TM-39 covers the directory |
+| TM-49 | The agent runs an interpreter only from a fixed absolute path that no ordinary account can write, never one found by searching `PATH`, and gives the child an environment it built itself (PR-138) | [`P1.6`] A lab test puts a fake `powershell.exe` in a directory a standard user can write, first on the service's `PATH`, and runs a job: the real one runs |
+| TM-41 | The agent stays inside a measured memory and CPU budget and backs off with jitter (PR-104) | [`P1.5`] The measurement, and the thousand-agent reconnect test |
+| TM-42 | A released Windows build is Authenticode-signed, and only a job on `main` can reach the signing credentials (D-22) | [`P4.4`] `scripts/check-workflows.sh` names the one job that may use a secret |
+
+### Building and shipping
+
+| ID | Control | Proof |
+| --- | --- | --- |
+| TM-43 | Every toolchain, crate, package and action is pinned exactly; the workflow's token is read-only and it uses no secret (D-24) | [`P0.2`, done] `scripts/check-workflows.sh` and its test; `--locked` and `--frozen-lockfile` in every job |
+| TM-44 | The agent's dependency tree is kept small, each direct dependency is justified in writing, every version is pinned so a change shows as a reviewed diff of the lockfile, and the walls between crates are checked mechanically | [`P0.1`, done] `scripts/check-workspace.sh` and its test; `licenses/agent-dependencies.md` |
+| TM-45 | `unsafe` exists only in the agent's operating-system backends; no input reaches `unwrap`, `expect` or unchecked arithmetic | [`P0.1`, done] The workspace lint tables and the wall script |
+| TM-46 | The release key signs only a binary the owner has reason to trust: `P4.5` must say how the owner knows that the file whose hash he signs was built from the source he reviewed | [`P4.5`] Written in `docs/release-signing.md`, with the check the owner runs before signing |
+| TM-47 | The server runs as its own user in a sandboxed unit with hard memory and CPU limits, on loopback, and can write only its own state (D-21, Q-15) | [`P1.9`] `systemd-analyze security` output recorded; a test in the smoke script |
+| TM-48 | Only the reverse proxy can reach the server's two listeners, and the server believes the client address only from it. On a host that other sites share, loopback alone does not say this: any local account can connect to a loopback port (PR-114) | [`P1.1`, `P1.9`] A test sends each listener a request without the proxy's mark and is refused. `deploy/smoke.sh`, run as another unprivileged user on the host, cannot use either listener, and a forged address header from outside does not reach the rate limiter |
+
+## 5. What each compromise is worth
+
+What an attacker holds after taking each thing, with nothing else. "Default mode" means a tenant that has not turned on signed-script mode.
+
+| An attacker who takes | Can | Cannot | Because |
+| --- | --- | --- | --- |
+| **An enrollment token** | Enroll machines of their own into that one site, until the token expires or is used up. A machine enrolled that way then receives what the site's devices receive: the compiled policy, and any script an operator runs against the whole site or tenant, with its parameters. It can report false inventory | Impersonate, read or command any enrolled device; reach another site's tokens, another tenant, or the operator API | TM-2, TM-3, TM-4. Every enrollment is audited and a new device is visible in the console |
+| **One endpoint** (administrator on a managed machine, or the machine itself) | Use that device's identity from anywhere; read its policy and every script and parameter sent to it; send any inventory, compliance state, heartbeat and output it likes; try to attack the server's parsers and the operators' browsers with what it sends | Speak for another device; reach another tenant; change a policy; install an update on anyone; reach the operator API. It is cut off the moment it is revoked | TM-1, TM-4, TM-6, TM-10, TM-26, TM-36, TM-37 |
+| **An `auditor`'s session** | Read everything in that operator's tenants: inventory, compliance gaps, job output, alerts and the audit log, and export it | Change anything | TM-23, TM-24. The session expires; on the owner's instance it is usable only from the tailnet (TM-28) |
+| **A `technician`'s session** | The above, except the audit log, plus: run any technician-approved library script with typed parameters on any device of the tenant, reboot machines, approve or decline updates, start RustDesk sessions, acknowledge alerts | Run an ad-hoc script or change a library script; open a terminal unless the tenant allows it, and then only with a fresh proof; change a policy; create a token | TM-15, TM-23, TM-24. What a technician's session is worth is set by what the tenant approved for technicians |
+| **A `tenant_admin`'s session** | Everything in the tenant that needs no fresh proof: read all of it, run library scripts, manage sites, tags and alert routes, strengthen policy. **With a fresh proof** (the cookie was stolen within five minutes of one, or the attacker sits beside the operator): run anything as `SYSTEM` on every machine of the tenant, weaken Defender, create tokens, uninstall agents | Reach another tenant or the platform; erase what they did from the audit log; in a tenant with signed-script mode, run a script without an operator's signing key | TM-17, TM-20, TM-23, TM-24, TM-32 |
+| **A `super_admin`'s session** | The same in every tenant, plus the platform: create operators, edit the global library and the global policy, change server settings | Install an agent update; run a script in a tenant with signed-script mode; rewrite the audit log | TM-14, TM-17, TM-32 |
+| **The public agent endpoint** (the ability to end TLS for the agent hostname: its certificate key, a mis-issued certificate with control of the name, or the proxy itself) | Stand in for the server towards every agent that connects: relay or answer handshakes, read every frame, and send jobs. In default mode that is code as `SYSTEM` on every machine that connects. It can also push a policy that weakens Defender, and tell any agent it is revoked, which ends that agent's running jobs and keeps it away for about an hour (PR-112) | Install an agent update; run a script on a tenant with signed-script mode; pass an agent configured with a pin, unless it took the pinned key itself | TM-8, TM-14, TM-17, TM-18. An anonymous internet attacker who holds none of those things can only knock: TM-10 to TM-13 |
+| **The server process** | Everything the server can do: read and write every tenant's data, mint itself any operator's session with any proof, send any job and any policy to every agent. In default mode that is code as `SYSTEM` on the whole fleet. It can also append false audit entries, show operators a false picture, and choose which of the releases the owner has signed each agent is offered, including an old one known to be bad, as long as it is newer than what the agent runs (PR-142) | Make an agent run a program the owner did not sign, move it to an older version, or change which keys it trusts; read any device's private key; run scripts or open terminals on a tenant with signed-script mode; edit or remove audit entries already written | TM-14, TM-17, TM-18, TM-32. Row-level security does not hold it (MT-33) |
+| **The database** (a stolen backup) | Read every tenant's inventory, scripts, job output and audit log, and operators' password hashes | Sign in with a hash, a session hash or a token hash; read a TOTP seed or an outbound secret without the server's key; find any private key | TM-34. No device key, release key or script-signing key is ever in the database |
+| **The database** (write access as the web role) | The same as the server process: the job queue is a table, so a row written there is delivered and run | Edit or remove audit entries; anything the server process cannot | TM-32. Write access as the owner or the cluster's superuser can also rewrite a whole audit chain consistently, which only the anchor shows (TM-33) |
+| **An unprivileged account on the host** (a flaw in one of the other sites) | Connect to any loopback port on the host. Without TM-48 that would be the operator API from outside the tailnet, with no proxy rate limit and with any client address it cares to claim | Reach either listener, once TM-48 is in place; read the server's files, secrets or database, which the host's separation of users and database roles guards | TM-47, TM-48 |
+| **The host** (`root` on `ubuntu-vm`) | Everything of the server process, the database's owner and the proxy together, permanently: read the server's secrets, end TLS for both hostnames, replace the server and the console, and rewrite the audit log on the host | Install an agent update; run scripts on a tenant with signed-script mode; change earlier audit anchors that are already off the host | TM-14, TM-17, TM-33 |
+| **The CI pipeline** (the CI service, a pinned action, or a dependency fetched at build time) | Today: read the public source and fail or falsify a check. From `P4.4`: sign a Windows build with the owner's publisher identity, so Windows and SmartScreen trust a file the owner never saw | Push to `main`; make an agent accept an update, since agents trust the release manifest and not the publisher's certificate | TM-14, TM-42, TM-43. What the owner signs offline is the last line: TM-46 |
+| **A dependency** (a crate or package that OwnRMM is built with, turned hostile in a later version) | Run inside whatever links it: the server, or the agent as `SYSTEM` on every machine, in a release the owner signs in good faith | Arrive unseen: versions are pinned, so it enters only through a lockfile change that is in a commit | TM-43, TM-44, TM-46. The agent's tree is kept small for exactly this reason |
+| **A code-hosting account of the owner's** (push access to `main`) | Change the source that the next deploy builds and that the owner next signs: a compromised server at the next deploy, and a compromised agent at the next release if the change is not noticed | Sign anything | TM-46. `origin` pushes to two hosts, so a push to one alone shows as the two diverging |
+| **The release signing key** | Sign a manifest for any file. With a way to deliver it (the server process or the public agent endpoint), replace the agent on every machine with a program of the attacker's, which then ignores signed-script mode and everything else in this document. Even without a program of its own, it can sign the highest version number there is, after which an agent that takes it refuses every genuine release | Deliver it alone: a manifest reaches an agent only through the server or a path that stands in for it | The key is offline and the owner's alone (Q-9). This is the one compromise OwnRMM does not survive; section 6 says what the recovery is |
+
+## 6. What remains
+
+These are true after every control above is built. None is hidden behind a control.
+
+1. **Whoever controls the server controls the fleet, in default mode.** Running commands on machines is what an RMM server is for. D-12 stops the server replacing the agent, and signed-script mode stops it running code for a tenant that turns the mode on; for every other tenant, the server process, the database's write side, the public agent endpoint and the host are each worth `SYSTEM` on every machine (R-6).
+2. **The owner's instance shares its host with a dozen public sites, through 1.0** (Q-4). A flaw in any of those sites, in the shared proxy, in the shared PostgreSQL cluster or in the kernel is a path towards `root` on `ubuntu-vm`, and from there to item 1. What stands in the way is the host's own separation (a user and a sandboxed unit for each site, a database role for each application that cannot connect to another's database) and the operator hostname not being on the internet. That is separation between neighbours, not isolation. Tenants whose machines must not depend on it should turn on signed-script mode once `P4.6` exists, and `P6.2` reviews this item again with the real deployment in front of it.
+3. **Signed-script mode does not cover policy.** A server that has been taken over can still send a tenant in that mode a policy that turns Defender's protections off or adds exclusions, approve or decline its updates, and reboot its machines, because a policy is *what to do* and is not signed by an operator. It cannot run its own code there. Signing policy is not in the plan for 1.0.
+4. **A stolen step-up.** A high-risk action needs a proof from the last five minutes. An attacker who takes a `tenant_admin`'s session inside that window, or who controls the operator's own workstation and waits, has the proof. Passkeys stop phishing; they do not stop malware beside the operator.
+5. **A library script is code.** An operator who may write a script into a library and run it has run an ad-hoc script by another name. D-14 asks for step-up on ad-hoc scripts and not on editing a library. This spec proposes step-up on creating, editing and approving a library script (Q-26), and until the owner decides, the permission table in [multi-tenancy.md](multi-tenancy.md#10-roles-and-permissions) applies that default.
+6. **An endpoint can lie.** The server knows what an agent reports. A machine whose administrator is hostile can report a compliant Defender, a patched system and a clean inventory. OwnRMM manages machines for their owners; it does not attest them against their owners.
+7. **A rogue device hears what its site hears.** A machine enrolled with a leaked token receives the site's policy, including Defender exclusions, and any script run against the whole site or tenant, with its parameters. Scripts and parameters should therefore never carry a secret, and the console should say so where a script is written. Parameters are also written to the audit log (D-15), which is kept for good; Q-29 proposes that a parameter marked secret be recorded there as a hash. New devices are visible and audited; holding them for approval before they receive anything is not in the plan for 1.0.
+8. **A whole audit chain can be rewritten by the database's owner or the host's `root`,** consistently, back to the last anchor that is out of their reach (R-10). How far out of reach the anchor is depends on the off-site backup's own protection, which `P6.3` records.
+9. **The release key is a single point.** If it is lost, no agent can be updated again by OwnRMM. If it is taken, together with any way to deliver a manifest, the fleet is the attacker's until every machine is reinstalled by other means. The protocol lets an agent carry up to three release keys (PR-98). A second key, kept apart from the first, answers *loss*: the owner goes on signing with it. It answers *theft* only in part: a release signed with the second key can drop the stolen one, but only on agents that take that release before the thief reaches them, and the thief needs a way to deliver. Whether the owner keeps a second key is his decision at `P4.5` (Q-27).
+10. **Availability is best effort.** Rate limits and bounds keep one client from starving the rest; they do not keep a determined flood from the public agent hostname. Agents ride out an outage on their cached policy (TM-19), which is the property that matters: protection does not depend on the server being up.
+11. **A network that inspects TLS breaks the agent,** on purpose (R-7). The agent says why in its local log and waits. It never trusts the machine's own certificate store.
+12. **A restore turns the clock back.** Restoring the database from a backup undoes every revocation of a device or a token, and every removal of a role, made since that backup, and forgets devices enrolled since. A device revoked last week can connect again after a restore to the week before. The restore procedure (`P6.3`) must therefore apply the revocations made since the backup, from the audit anchor or the operator's own record, before the agent listener is opened again.
+13. **An agent that is off for a long time can be stranded.** Its compiled-in roots and any pin are as old as its last update, and it has no other channel to learn new ones. A machine that sleeps through the expiry of the root its server's certificate chains to, or through a change of a pinned key, cannot connect and must be reinstalled or updated by hand. Two pins, the key in use and the next one, and a proxy that keeps its key across renewals, make a pin safe to use (`P1.9`); without both, a pin is a way to lock oneself out.
+14. **A cloned machine is a second holder of one identity.** An image taken from an enrolled machine carries its key. The server notices two live holders (TM-7) and cannot tell which is the original; the operator revokes and both enroll again. Images are made before enrollment, and the install guide says so.
+15. **Privacy.** Inventory names software, accounts and addresses, and script output can hold anything on the machine, including personal or clinical data (Q-11). Both are kept for the stated times and are visible to every operator of the tenant with a reading role. OwnRMM sends nothing to this project or to anyone else.
+
+## 7. Assumptions
+
+The model holds only while these do. Each is the owner's or the instance administrator's to keep.
+
+- The owner's code-hosting accounts, the DNS account for the business domain and the Tailscale account are protected by a second factor.
+- The release key and each tenant root key are created and kept as `docs/release-signing.md` (`P4.5`) and the signed-script guide (`P4.6`) will say, and are never pasted into a conversation with an agent or a person.
+- The host is patched, and its other sites are kept under the platform contract.
+- Operators use passkeys where they can, and their workstations are themselves managed.
+- A managed machine's local administrators are people its tenant trusts with that machine.
+- The host's clock is right. Token expiry, session and step-up age, and job expiry are all read from it; an attacker who can set it can stretch every one of them.
+- No machine image is captured from an enrolled machine.
+
+---
+
+## Second pass
+
+Done on 2026-12-10, with [protocol.md](protocol.md#second-pass)'s, by the author and by one independent reading. Controls TM-1 to TM-47 are the first writing; TM-48 and TM-49 were added by this pass.
+
+- **A neighbour on the host could reach the server's listeners.** Loopback is no boundary on a machine that other sites share: any local account can connect to a loopback port, bypassing the tailnet rule and the proxy's rate limits and claiming any client address. Added TM-48, a row in section 5 for an unprivileged account on the host, and the rule for the client address (PR-114).
+- **Interpreters found by `PATH`** would have given a standard user `SYSTEM`. Added TM-49.
+- **Signed-script mode** did not say that the server cannot switch it off or alter a signed job (TM-17, PR-143).
+- **Defender could be weakened without step-up** by moving devices under a weaker tag, site or ring (TM-20, MT-63).
+- **"A job runs at most once"** was proved only against a dropped connection; the proof now kills the agent and loses the journal too (TM-15).
+- Section 5 understated three things: the public agent endpoint can tell agents they are revoked; the server chooses which genuine release an agent is offered; a stolen release key can also lock agents out of every genuine release. It also had no row for a hostile dependency.
+- Section 6 gained three items (a restore undoes revocations; a long-absent agent can be stranded by its own roots and pins; a cloned machine), and item 9 no longer says a second key can simply retire a stolen first one.
+- Section 7 gained the host's clock and the rule about machine images.
+- Proofs corrected: TM-2 (a token names no site in the request), TM-6 (the handshake race), TM-7, TM-11 (the bound is now a number), TM-16.
+
+Not adopted: a control for secrets in script parameters. The audit log keeps parameters (D-15) and is kept for good; changing what it keeps is the owner's decision, so it is Q-29 in `BUILD.md` and item 7 of section 6.

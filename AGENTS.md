@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: only the skeleton is built** (`P0.1`): the seven crates compile with a doc comment and nothing else, and the console is one placeholder page. CI checks every push to `main` on Linux, Windows and macOS (`P0.2`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: only the skeleton is built** (`P0.1`): the seven crates compile with a doc comment and nothing else, and the console is one placeholder page. CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the four specs the first code is built from are written (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -305,7 +305,9 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 ### Spec first
 
 - Protocol, tenancy, Defender and patching behaviour is written under `docs/spec/` before it is built: numbered rules, edge cases, limits, and the source of each. Code is built from the spec, and a test that proves a rule names it.
-- A list that Microsoft maintains (attack surface reduction rule GUIDs, update categories, Defender setting names and values) is taken from current documentation and recorded in the spec with the date. Never type one from memory.
+- A list that Microsoft maintains (attack surface reduction rule GUIDs, update categories, Defender setting names and values) is taken from current documentation and recorded in the spec with the date. Never type one from memory, and never retype one by hand: copy it by script from the fetched page and compare the result with the page.
+- **A rule's identifier is permanent.** Each spec numbers its rules (`PR-n` protocol, `MT-n` multi-tenancy, `TM-n` threat model, `DF-n` Defender). A new rule takes the next free number wherever it is placed, and a withdrawn rule keeps its number with the word *withdrawn*. The test that proves a rule carries its identifier in its name or its first comment, so `grep -r "PR-74"` finds the proof.
+- **A spec is read twice before code is built from it.** The second reading is by someone who did not write it, looking for a missing case, and its corrections are listed at the end of the spec.
 
 ### Trust and commands
 
@@ -347,6 +349,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 
 - **The C runtime is linked statically,** so the agent needs no redistributable installed, and CI checks the import table for runtime DLLs (R-2).
 - **Prefer the operating system's own interface to starting PowerShell.** Where Windows offers COM or WMI for a task, use it: it is typed, faster, and does not depend on the PowerShell version. Starting a PowerShell process for the agent's own work is the fallback, and the spec says why.
+- **A script's parameters reach PowerShell and `cmd` through the environment, never the command line.** Windows hands a child one command-line string, and no quoting is safe for every interpreter (`docs/spec/protocol.md`, PR-135). The agent starts an interpreter from a fixed absolute path and never searches `PATH` for one (PR-138).
 - **Anything the agent itself runs through PowerShell must work on Windows PowerShell 5.1,** which every supported Windows ships with. PowerShell 7 may be absent from an endpoint.
 - **COM runs on its own thread** with an explicit apartment, timeouts and cancellation.
 - **The service's files are a security boundary.** The program, its configuration and its key are writable only by `SYSTEM` and Administrators. The service path is quoted. Nothing is loaded from a directory a standard user can write.
@@ -360,7 +363,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **Expand and contract.** Never edit an applied migration. A change the running release cannot tolerate is split across two deploys.
 - **`audit_events` only grows.** No migration, query or maintenance job updates or deletes a row in it.
 - **Every list is paginated and every filter is indexed.** A query's plan is checked at realistic sizes (2,500 devices and the retention of Q-12) before it ships.
-- **The host's role model:** tables in schema `app`, created through the owner role; the running server connects as the web role, which cannot run DDL. Keep the connection pool small ([section 10](#10-the-live-server)).
+- **The host's role model:** tables in schema `app`, created through the owner role; the running server connects as the web role, which cannot run DDL. The host limits the web role to 12 connections and 30 seconds a statement (platform contract, section 7, read 2026-12-10), so keep the connection pool small ([section 10](#10-the-live-server)).
 
 ### Protocol and API
 
@@ -453,7 +456,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md` and [licenses/](licenses/) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
@@ -462,10 +465,12 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | [README.md](README.md) | What OwnRMM is, for someone deciding whether to use it. Kept true to what is built: update it when a phase lands |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setting up a development machine and running and testing each part; deploying is added at `P1.9` |
 | [licenses/](licenses/) | `rust-crates.md` and `web-packages.md`: every third-party crate and package with its exact version and license. `agent-dependencies.md`: why the agent needs each of its direct dependencies |
-| `docs/spec/threat-model.md` | Assets, attackers, trust boundaries, and what each compromise is worth. Every control names its test (`P0.4`) |
-| `docs/spec/protocol.md` | Agent protocol v1 and the release manifest (`P0.4`) |
-| `docs/spec/multi-tenancy.md` | The tenant model, the policy cascade and the permission table (`P0.4`) |
-| `docs/spec/defender-baseline.md`, `docs/spec/patching.md` | Every managed Defender setting with its source; rings, windows and reboots (`P0.4`, `P3.2`) |
+| [docs/spec/threat-model.md](docs/spec/threat-model.md) | Assets, attackers, trust boundaries, and what each compromise is worth. Every control (`TM-n`) names the step that builds it and the test that proves it |
+| [docs/spec/protocol.md](docs/spec/protocol.md) | Agent protocol v1 and the release manifest (`PR-n`) |
+| [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) | The tenant model, the database's roles and row-level security, the cross-tenant functions, the policy cascade and the permission table (`MT-n`) |
+| [docs/spec/defender-baseline.md](docs/spec/defender-baseline.md) | Every managed Defender setting, its values and built-in default, and what the agent does when something else owns it (`DF-n`) |
+| [docs/spec/defender-baseline-sources.md](docs/spec/defender-baseline-sources.md) | What each page of Microsoft's documentation said on the day the baseline was written. Replaced as a whole, with its date, when the baseline is revised |
+| `docs/spec/patching.md` | Rings, windows and reboots (`P3.2`) |
 | `docs/schema.md` | Each table and index, and the size arithmetic for metrics (`P0.6`) |
 | `docs/design.md` | The console's visual identity and tokens (`P1.8`) |
 | `docs/security.md`, `docs/security-review.md` | Security parameters and decisions; the audit (`P1.2`, `P6.2`) |

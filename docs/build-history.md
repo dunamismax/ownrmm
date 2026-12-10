@@ -14,6 +14,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-10 · `P0.4` finished (Phase 0 · Foundations)
+
+- [x] **P0.4 · The four specs** · Track P · Depends on: none
+  - [x] `docs/spec/threat-model.md`: what is protected, who attacks, where the trust boundaries are, and one table that says exactly what an attacker can do after taking each of: an enrollment token, one endpoint, an operator's session in each role, the public agent endpoint, the server process, the database, the host, the CI pipeline, and the release signing key. Every control names the test or check that will prove it, and every remaining risk is stated plainly, including the owner's instance sharing `ubuntu-vm` with public sites through 1.0 (R-6, Q-4).
+  - [x] `docs/spec/protocol.md`: agent protocol v1. Enrollment; the challenge-response handshake and exactly what it signs; the frame envelope and its version; heartbeats; capability reporting; jobs and their acknowledgement; output streaming with decoupled backpressure (bounded agent-to-server flow control independent of slow browser viewers); policy delivery; reconnection with jittered backoff; revocation; size and rate limits; error and close codes; and the release manifest. It states the encoding, and that a signature always covers the exact bytes sent and names its purpose.
+  - [x] `docs/spec/multi-tenancy.md`: tenants, sites, rings, tags and devices; which tables are tenant-owned and how composite keys bind them; `TenantScope` and the super-admin view; row-level security (Q-8) with transaction-scoped `SET LOCAL` / `set_config(..., true)` (never session-level `SET` across pooled connections) and the exact mechanism—within the host's three-role contract (owner, web, migration), such as tightly scoped `SECURITY DEFINER` functions with fixed `search_path`—for every pre-tenant and cross-tenant server path (operator sign-in/session lookup, `POST /v1/agent/enroll` token-hash lookup, agent handshake device-key lookup and batched presence writes, `FOR UPDATE SKIP LOCKED` job queue and alert workers, `super_admin` cross-tenant views, and platform-level audit events without a tenant); the policy cascade, its merge rule for each kind of setting, and provenance; and the four roles as a permission table.
+  - [x] `docs/spec/defender-baseline.md`: every Defender setting OwnRMM manages, with its source in Microsoft's documentation, its allowed values, the hardened default, the Windows versions it applies to, how it is read and written, and what Tamper Protection, Group Policy, Intune or a third-party antivirus changes about what the agent may do (R-4), including Defender's passive mode beside another antivirus and what the agent does when that antivirus is removed and Defender becomes active (Q-22). The list of attack surface reduction rules and their GUIDs is taken from Microsoft's current documentation, never from memory.
+  - [x] Each spec is read again in a second pass that looks for a missing case, and its corrections are recorded.
+  - Built as: `docs/spec/protocol.md` (143 rules, `PR-n`), `docs/spec/multi-tenancy.md` (90 rules, `MT-n`), `docs/spec/threat-model.md` (49 controls, `TM-n`, each naming the step that builds it and the test that proves it), `docs/spec/defender-baseline.md` (63 rules, `DF-n`) and `docs/spec/defender-baseline-sources.md`, the record of what each page of Microsoft's documentation said on 2026-12-10.
+  - Evidence: the `P0.4` commit (2026-12-10). The Defender facts were read that day from the 65 pages of learn.microsoft.com that the sources file lists; the 19 attack surface reduction rule GUIDs were copied by script and compared with the fetched page (19 of 19 equal). The multi-tenancy spec was written against the host's platform contract, section 7, read on `ubuntu-vm` at `ubuntu-vm-backup` commit `926d79b`. The second pass was two independent readings that returned 69 findings between them; each spec's last section lists what was closed (among them four ways a job could have run twice, a Windows Server with another antivirus being enforced as if Defender were primary, and a view bypassing row-level security) and what was not adopted. Every link, anchor and rule reference in the four specs resolves.
+  - CI: not applicable beyond the path filter: the step is prose.
+  - Deployed: not applicable. Nothing in this step is served anywhere.
+
+## Handoff moved from `BUILD.md` on 2026-12-10 (after `P0.4`)
+
+**2026-12-10 · The owner answered every open question and dropped Windows 7 (docs only; no code yet).**
+
+- **Windows 7 is out (D-26):** no Windows 7 machine moves over from Datto. With the owner's approval `P0.3` (the Windows 7 proof) and `P1.7` (the Windows 7 agent) are deleted, `P2.3` became third-party antivirus and the Defender handover, and R-1 is retired. The floor is Windows 10 1809, Windows 11 and Server 2019, on x64 and ARM64 only. D-1, D-9, D-10 and D-18 were reworded to match; rustls with compiled-in roots stays. The crypto-provider and static-CRT checks moved to `P1.5` and `P1.6`.
+- **Answers that change the plan:** standing approval for OwnRMM's own resources on `ubuntu-vm`, with DNS and shared services still gated (Q-7); the control plane stays on `ubuntu-vm` through 1.0 (Q-4); the unit starts at 1G/2G with a pool of 20 (Q-15); Cloudflare DNS-01 for the admin hostname (Q-19); the lab is Hyper-V on the tailnet (Q-5, Q-21).
+- **The fleet (Q-22 to Q-24):** several tenants from the start, Active Directory with Group Policy, and Datto's antivirus, which leaves at cutover, so Defender must take over cleanly (`P2.3`, `P6.5`). RustDesk, Duplicati and B2 are in use. There is no deadline.
+- **Confirmed as proposed:** Q-2, Q-3, Q-8 to Q-14, Q-16, Q-17 and Q-20. `LICENSE` will name Stephen Sawyer.
+- **Next:** `P0.1`.
+
 ## 2026-12-10 · `P0.2` finished (Phase 0 · Foundations)
 
 - [x] **P0.2 · Continuous integration** · Track O · Depends on: P0.1
