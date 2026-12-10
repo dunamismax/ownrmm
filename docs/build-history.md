@@ -14,6 +14,32 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-10 · `P0.5` finished (Phase 0 · Foundations)
+
+- [x] **P0.5 · `ownrmm-proto`: wire types and signatures** · Track P · Depends on: P0.1, P0.4
+  - Spec: `docs/spec/protocol.md`.
+  - [x] Every message in the spec is a Rust type with a version. Decoding untrusted bytes returns a typed error and never panics, allocates from an unchecked length, or reads past a stated limit.
+  - [x] Device identity: Ed25519 key generation, the signed challenge-response, and its verification, checked against the RFC 8032 test vectors. A signature made for one purpose (a handshake, a job, a manifest) is refused for any other.
+  - [x] Release manifests: parsing, and verification against a compiled-in public key, refusing a wrong key, a changed byte, a version older than the installed one, and a manifest for another target. Tests use a development key that no release build trusts.
+  - [x] The operator API's request and response types generate TypeScript into `web/src/lib/api/` (for example via `ts-rs`, pinned ahead of Wave 3 and gated behind an optional Cargo feature or codegen-only path so it never enters `ownrmm-agent`'s release dependency tree), and a test fails when the generated files are stale.
+  - [x] Property tests round-trip every message, and a fuzz target runs against every decoder.
+  - [x] The crate has no I/O, no async runtime and no system clock.
+  - Note (from `P0.2`): a change under `crates/ownrmm-proto/` already starts both the Rust gate and the web gate in CI, so the stale-types test needs no new job if `cargo test` runs it.
+  - Note (from `P0.4`): the encoding, the envelope and its purposes, and every limit are PR-9 to PR-26 and section 16 of the spec. Two more pure functions belong here because the server, the verifier and the tests must agree on their bytes: the audit entry's canonical form and hash (`docs/spec/multi-tenancy.md`, MT-47) and the handshake and enrollment payloads (PR-31, PR-45).
+  - Evidence: `6ed7479` (code) and `1e2aa18` (the spec rules it needed: PR-144, MT-91). On the owner's Mac, 38 unit tests and 25 integration tests pass with and without every feature: the five RFC 8032 vectors, copied from the RFC by script; a signature refused for every other purpose and key family; 7 property tests of 300 cases each that round-trip every message and hand arbitrary and damaged bytes to every decoder. The stale-types test was seen to fail on a changed `web/src/lib/api/types.ts`, `cargo tree` shows no `ts-rs` or `proptest` in `ownrmm-agent`'s release tree, and the fuzz target ran 5,361,790 inputs in 181 s with no crash (load average 5).
+  - CI: run `48642237953` on `6ed7479`: the path filter, the scripts and workflow checks, the Rust gate on Linux (with `test-check-workspace.sh`, which resolves offline) and on Windows Server 2025, the agent's release build for x64 and ARM64 Windows, and the web gate all passed. The macOS Rust gate was still waiting for a runner when this was written; the same gate passed on the owner's Mac, which is macOS on ARM64. The next session reads that job on arrival.
+  - Note: a build trusts no release key yet (`RELEASE_PUBLIC_KEYS` in `crates/ownrmm-proto/src/manifest.rs` is empty), so it accepts no update: `P4.5` adds the owner's public keys. The operator API's types are the few every route shares; each route adds its own from `P1.1`.
+
+## Handoff moved from `BUILD.md` on 2026-12-10 (after `P0.5`)
+
+**2026-12-10 · `P0.2` finished: continuous integration (pushed; nothing to deploy).**
+
+- **Built:** `.github/workflows/ci.yml` runs on every push to `main`: a path filter, then the Rust gate on Linux (with a `postgres:18` service), Windows and macOS, a release build of `ownrmm-agent` for x64 and ARM64 Windows, the web gate with all five browser projects, and shellcheck, actionlint and the workflow checks. All eight jobs passed on the first run (`48620078673`); a prose-only push ran the filter alone (`48621405465`). The step is in `docs/build-history.md`.
+- **Chosen here, within the plan** (each is in `AGENTS.md`, section 7): the filter compares a push with the last run that *passed*, so a failure is not forgotten by a prose-only push after it; a path with no rule starts every job, and `scripts/test-ci-filter.sh` fails while a tracked file has none; `scripts/check-workflows.sh` holds the pinned actions, the read-only token, the absence of secrets and the no-repeated-version rule, with a test that proves each check fails when it should.
+- **Read on the host (Q-7 covers reading):** the platform contract's PostgreSQL section. Two facts matter later and are noted where they apply: the web role gets `UPDATE` and `DELETE` on every table by default (`P0.6` must revoke them on `audit_events`), and its connection limit is 12 (Q-15's pool of 20 does not fit as provisioned).
+- **Notes left on later steps:** `P0.5`, `P0.6`, `P0.7`, `P1.6` and `P4.4` each have a `Note (from P0.2)` saying what CI already does for them and what they must add.
+- **Next:** `P0.4`, the four specs.
+
 ## Handoff moved from `BUILD.md` on 2026-12-10 (after the owner's answers to Q-25 to Q-38)
 
 **2026-12-10 · `P0.1` finished: the workspace skeleton and pinned toolchains (pushed; nothing to deploy).**

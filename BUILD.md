@@ -10,14 +10,14 @@ What is left to build for OwnRMM 1.0, and where it stands. Start with **Now**, t
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 0 · Foundations**, in progress: `P0.1`, `P0.2` and `P0.4` are done, three steps remain. |
-| **Next step** | **Wave 3:** `P0.5` (`ownrmm-proto`, Track P), `P0.6` (`ownrmm-db`, Track D) and `P0.7` (the site, Track W), which touch different files. First, one small commit that pins the crates `P0.5` and `P0.6` need, in `Cargo.toml`, `Cargo.lock` and `licenses/`. A single session takes `P0.5` first: the server, the agent and the generated types all wait on it. |
+| **Current phase** | **Phase 0 · Foundations**, in progress: `P0.1`, `P0.2`, `P0.4` and `P0.5` are done, two steps remain. |
+| **Next step** | **`P0.6`** (`ownrmm-db`, Track D): `P1.1` waits on it. Start by pinning `sqlx` and what it needs in `Cargo.toml`, `Cargo.lock` and `licenses/`; the audit table's columns are the members of `ownrmm_proto::audit::AuditEntry` (MT-91). `P1.5` (the agent core, Track A) depends only on `P0.5` and can start beside it in another session. `P0.7`'s site is built; its deploy waits on the owner's DNS. |
 | **In progress** | None. |
 | **Background run** | None. |
-| **Waiting on the owner** | Nothing blocks Phase 0 or the start of Phase 1: the owner answered Q-25 to Q-29 on 2026-12-10 and settled Q-30 to Q-38 the same day. At `P0.7`: the DNS records for `ownrmm.com`, which the owner adds once the session that builds the site reports them (Q-33). Before `P1.6`: the Hyper-V lab with Windows 10, Windows 11 and Windows Server 2019 or later VMs, reachable over the tailnet, which the owner has not built yet (Q-5, Q-21). At `P1.9`: the business domain's name, and a Cloudflare token scoped to that zone that the owner places in a root-only file on the host (Q-2, Q-19, Q-34). |
-| **Live site** | Not deployed. `ownrmm.com` has no DNS records (checked with `dig`, 2026-12-10). |
-| **`main`** | The workspace skeleton: seven empty crates on Rust `1.99.1`, `scripts/check-workspace.sh`, a placeholder console in `web/` on the host's baseline versions, `LICENSE`, `CONTRIBUTING.md` and `licenses/`. CI (`.github/workflows/ci.yml`) checks every push on Linux, Windows and macOS behind a path filter, and last passed on `d1b4b1f`. The four specs the first code is built from are under `docs/spec/`. No feature and no third-party crate yet. |
-| **Last updated** | 2026-12-10 (the owner answered Q-25 to Q-29 and settled Q-30 to Q-38; docs only). |
+| **Waiting on the owner** | Nothing blocks Phase 0 or the start of Phase 1: the owner answered Q-25 to Q-29 on 2026-12-10 and settled Q-30 to Q-38 the same day. At `P0.7`: the four DNS steps for `ownrmm.com` that the step now lists (a Cloudflare zone, two DNS-only `A` records, no `AAAA`, and both names in the host's DDNS list); the site is built and waits only on them (Q-33). Q-39, which has a default. Before `P1.6`: the Hyper-V lab with Windows 10, Windows 11 and Windows Server 2019 or later VMs, reachable over the tailnet, which the owner has not built yet (Q-5, Q-21). At `P1.9`: the business domain's name, and a Cloudflare token scoped to that zone that the owner places in a root-only file on the host (Q-2, Q-19, Q-34). |
+| **Live site** | Not deployed. `ownrmm.com` has no DNS records and is not delegated to any nameserver (checked with `dig`, 2026-12-10). The site in `site/` is ready to deploy once it is. |
+| **`main`** | `ownrmm-proto` is built: the strict JSON parser, signatures and envelopes, enrollment, the handshake, every frame of protocol v1, release manifests, the audit entry's hash, and the first operator API types with their generated TypeScript. The other six crates are empty skeletons and `web/` is a placeholder console, and `site/` is the public site, built and tested and not deployed. CI (`.github/workflows/ci.yml`) checks every push on Linux, Windows and macOS behind a path filter. The specs are under `docs/spec/`. No feature yet. |
+| **Last updated** | 2026-12-10 (`P0.5` finished; `P0.7`'s site built, its deploy waiting on DNS). |
 
 ## The 1.0 product
 
@@ -113,6 +113,8 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 
 **Q-25 to Q-29 came out of the specs (`P0.4`), and the owner answered them on 2026-12-10.** Q-30 to Q-38 record what else the owner decided that day, when asked about everything still open. Each answer is now a decision: change one only with the owner's approval.
 
+**Q-39 came out of `P0.5` and is not answered yet.** It has a default, which the work uses until the owner decides.
+
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
 | Q-1 | **Is any Windows machine in the fleet 32-bit?** | **Decided:** no 32-bit Windows build. The only 32-bit machines ran Windows 7, which is out of the project (D-26). The agent is built for x64 and ARM64. | P0.2 |
@@ -153,10 +155,11 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-36 | **How does someone report a vulnerability in private?** | **Decided:** through GitHub's private vulnerability reporting on `dunamismax/ownrmm`, so that no email address is in the repository. The owner approved turning that repository setting on (2026-12-10). `docs/security.md` and `CONTRIBUTING.md` point to it. | P1.2 |
 | Q-37 | **Is there an Apple Developer ID for the macOS package?** | **Answered:** the owner already has one and makes signing available when `P5.1` is reached. No credential is pasted into a conversation or stored in this repository. Until then the macOS agent is built and tested unsigned, and `P5.1` remains an owner gate. | P5.1 |
 | Q-38 | **What does a session do with a new owner question in the middle of its work?** | **Decided:** what this section's first paragraph says. It records the question here with a safe default, marked as a default, and keeps working, and the coordinating session brings each new one to the owner at the next check-in. A session stops only at an owner gate or where no default is safe. | Every phase |
+| Q-39 | **May a schedule or a triggered remediation run a script that has a secret parameter?** The server must erase a secret parameter's value once the job is delivered (Q-29), and a schedule would have to keep it between runs. | **Default, not yet decided:** no. In 1.0 only a job that an operator starts directly may carry a secret parameter; the server refuses a schedule or trigger whose script declares one (`docs/spec/protocol.md`, PR-144, item 6). The alternative is to keep the value, encrypted, for as long as the schedule lives, which Q-29's answer rules out as written. | P2.7 |
 
 ## Phase overview
 
-- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`, done), CI on Linux, Windows and macOS (`P0.2`, done), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`, done), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
+- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`, done), CI on Linux, Windows and macOS (`P0.2`, done), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`, done), the wire types and signatures (`P0.5`, done), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
 - [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`), operators, roles and step-up (`P1.2`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`) and the first deploy (`P1.9`). **Meets the first usable milestone.**
 - [ ] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
@@ -185,7 +188,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 | --- | --- | --- | --- |
 | **Wave 1** (done) | `P0.1` (alone: it creates the workspace every other step builds in) | | |
 | **Wave 2** (done) | `P0.2` (Track O) | `P0.4` (Track P, specs) | |
-| **Wave 3** | `P0.5` (Track P) | `P0.6` (Track D) | `P0.7` (Track W) |
+| **Wave 3** | `P0.5` (Track P, done) | `P0.6` (Track D) | `P0.7` (Track W; built, deploy waits on DNS) |
 | **Wave 4** | `P1.1`, then `P1.2` (Track S) | `P1.5`, then `P1.6` (Track A) | `P1.8` (Track W) |
 | **Wave 5** | `P1.3`, then `P1.4` (Track S) | `P1.6`, continued on the lab (Track A) | `P1.9` (Track O) |
 
@@ -226,18 +229,7 @@ Later phases publish their waves here when they open. The pattern repeats: **Tra
 
 ## Phase 0 · Foundations
 
-Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton), `P0.2` (continuous integration) and `P0.4` (the four specs) are finished and in `docs/build-history.md`.
-
-- [ ] **P0.5 · `ownrmm-proto`: wire types and signatures** · Track P · Depends on: P0.1, P0.4
-  - Spec: `docs/spec/protocol.md`.
-  - [ ] Every message in the spec is a Rust type with a version. Decoding untrusted bytes returns a typed error and never panics, allocates from an unchecked length, or reads past a stated limit.
-  - [ ] Device identity: Ed25519 key generation, the signed challenge-response, and its verification, checked against the RFC 8032 test vectors. A signature made for one purpose (a handshake, a job, a manifest) is refused for any other.
-  - [ ] Release manifests: parsing, and verification against a compiled-in public key, refusing a wrong key, a changed byte, a version older than the installed one, and a manifest for another target. Tests use a development key that no release build trusts.
-  - [ ] The operator API's request and response types generate TypeScript into `web/src/lib/api/` (for example via `ts-rs`, pinned ahead of Wave 3 and gated behind an optional Cargo feature or codegen-only path so it never enters `ownrmm-agent`'s release dependency tree), and a test fails when the generated files are stale.
-  - [ ] Property tests round-trip every message, and a fuzz target runs against every decoder.
-  - [ ] The crate has no I/O, no async runtime and no system clock.
-  - Note (from `P0.2`): a change under `crates/ownrmm-proto/` already starts both the Rust gate and the web gate in CI, so the stale-types test needs no new job if `cargo test` runs it.
-  - Note (from `P0.4`): the encoding, the envelope and its purposes, and every limit are PR-9 to PR-26 and section 16 of the spec. Two more pure functions belong here because the server, the verifier and the tests must agree on their bytes: the audit entry's canonical form and hash (`docs/spec/multi-tenancy.md`, MT-47) and the handshake and enrollment payloads (PR-31, PR-45).
+Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton), `P0.2` (continuous integration), `P0.4` (the four specs) and `P0.5` (the wire types and signatures) are finished and in `docs/build-history.md`.
 
 - [ ] **P0.6 · `ownrmm-db`: the tenant schema and the audit log** · Track D · Depends on: P0.1, P0.4
   - Spec: `docs/spec/multi-tenancy.md`.
@@ -249,13 +241,21 @@ Everything later phases stand on: a workspace that builds, checks that run on ev
   - [ ] The jobs table works as a queue with `FOR UPDATE SKIP LOCKED`, and a test with competing workers shows no job taken twice or lost.
   - [ ] Tests run against PostgreSQL 18, each in its own throwaway schema, and refuse a database whose name lacks `test`. `.sqlx/` is committed and checked in CI.
   - Note (from `P0.2`): CI's Linux Rust gate already sets `OWNRMM_TEST_DATABASE_URL` to a `postgres:18` service (database `ownrmm_test`, superuser `postgres`, trust authentication); add `cargo sqlx prepare --workspace --check` to that job. The host's provisioning grants the web role `SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table the owner creates, by default privilege (platform contract, section 7, read 2026-12-10), so the migration that creates `audit_events` must revoke `UPDATE` and `DELETE` on it.
+  - Note (from `P0.5`): an audit entry's members, canonical bytes and hash are fixed by MT-91 and computed by `ownrmm_proto::audit`. The `audit_events` columns are exactly those members (`chain` is the row's tenant, or the platform table), with `prev_hash` and `entry_hash`; the verifier command reads rows into `StoredEntry` and calls `verify_chain`. A device's key is stored as the 32 bytes `ownrmm_proto::sign::PublicKey` accepts. This step pins `sqlx`: the dependency commit that was planned before Wave 3 pinned only what `P0.5` needed, because one session took the steps in turn.
   - Note (from `P0.4`): the spec's section 11 (MT-73 to MT-81 and MT-90) lists what the tests must prove, and its section 7 is the complete list of functions that cross tenants (MT-35 to MT-44). Role names are derived from the database's name (MT-18), so the tests and CI must create `<db>_owner`, `<db>_web` and `<db>_migration` the way the host does.
 
 - [ ] **P0.7 · The project site placeholder** · Track W and O · Depends on: P0.1 · **Owner gate:** DNS (Q-7)
-  - [ ] `site/` is a prerendered SvelteKit site that ships no JavaScript: what OwnRMM is, its status, the architecture, and links to the source on GitHub and Codeberg. It passes the accessibility check and the strict policy.
+  - [x] `site/` is a prerendered SvelteKit site that ships no JavaScript: what OwnRMM is, its status, the architecture, and links to the source on GitHub and Codeberg. It passes the accessibility check and the strict policy.
+    - Evidence: `0dd3260`. `site/build/` is four files (one page, one stylesheet, the icon, `robots.txt`) and no script; `pnpm build` fails if one appears. On the owner's Mac: 21 Vitest tests, and 30 Playwright tests across the five browser projects (WCAG 2.2 AA with axe in both colour schemes, every link reached by keyboard, a policy of `default-src 'none'` that was seen to refuse an inline script, a same-origin script and an inline style).
   - [ ] Once the owner has pointed `ownrmm.com` at the host, the site is served under the host's platform contract, `www` redirects to the apex, the host's conformance check passes, and every host change is recorded here.
   - Note (from `P0.2`): a change under `site/` already starts CI's web gate, but that job builds and tests `web/` only. Add `site/` to it in the commit that creates `site/`.
   - Note (owner, 2026-12-10): the session that builds the site changes no DNS. It reports the exact records for `ownrmm.com` and `www`, the owner adds them, and a later session deploys (Q-33).
+  - Remaining: the second criterion, which waits on the owner's DNS (below). Then a session reads the platform contract's section on a static site and deploys under the host's deploy lock: a release tree under `/srv/www/ownrmm.com`, a Caddy fragment through the host's own tool that serves `site/build/`, redirects `www` to the apex and sends the headers of `site/scripts/lib/security-headers.js` on `200`, `304` and `404` alike, an entry in the host's site list and backup configuration if the contract asks for one for a site with no database, and the host's conformance check. The site has no unit, no port and no database. Decide there whether the host wants a `404.html`; the build has none.
+  - The DNS records the owner adds (read on the host and with `dig`, 2026-12-10; nothing was changed):
+    1. `ownrmm.com` must be a zone in the owner's Cloudflare account, with the registrar's nameservers set to the two that Cloudflare assigns it. `dig NS ownrmm.com` returns nothing today, so the domain is not delegated anywhere yet.
+    2. An `A` record for `ownrmm.com` (the apex, `@`) and an `A` record for `www`, both holding the host's public IPv4 address, which is the address `dunamismax.com` resolves to. Both **DNS only** (grey cloud, not proxied), TTL automatic, as the host's other sites are (`docs/SERVER.md` on the host: DNS-only `A` records, no proxy).
+    3. No `AAAA` record: the host has no public IPv6 address.
+    4. Both names added to the list the host's `cloudflare-ddns` job keeps (it rewrites 26 fixed records in eleven zones to the current address every five minutes). The address is not static, so a record outside that list goes stale when it changes. That job is a shared service, and its list is the owner's to change (Q-7).
 
 ## Phase 1 · The core slice
 
@@ -266,6 +266,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] The agent API and the operator API listen on separate loopback ports and share no route, so the public hostname cannot reach an operator route even if the proxy in front is misconfigured. A test requests every operator route on the agent listener and gets `404`.
   - [ ] `GET /healthz` reports status, revision and database from a real query, with `cache-control: no-store`, and `503` when the database is unreachable.
   - [ ] From the first route: `Origin` checks on unsafe methods, request-body caps, rate limits keyed by a salted hash of the client address, and the response headers in [AGENTS.md](AGENTS.md#11-security-baseline).
+  - Note (from `P0.5`): every body and frame from an agent is read with `ownrmm_proto` (`enroll::verify_enroll_request`, `channel::decode_agent_frame`), never with axum's JSON extractor or `serde_json` directly: one parser decides what a message says (AGENTS.md, section 8). `api::Health` is `GET /healthz`'s body; add each route's types to `crates/ownrmm-proto/src/api.rs` and regenerate `web/src/lib/api/types.ts`.
   - Note (from `P0.4`): on a host that other sites share, a loopback port is open to every local account. The threat model's TM-48 requires that only the reverse proxy can reach either listener and that the client address is believed only from it (`docs/spec/protocol.md`, PR-114): a Unix socket, or a mark the proxy adds and the server requires. The rate limits and their defaults are the spec's section 16.
 
 - [ ] **P1.2 · Operators, sessions, roles and step-up** · Track S · Depends on: P1.1
@@ -289,7 +290,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A job for an offline device waits and is delivered on reconnect until it expires. No job runs twice, proven by a test that drops the connection at every stage.
   - [ ] Output streams to the operator as it arrives and is stored up to the cap (Q-11). Flow control is decoupled between the two legs: the agent drains child output smoothly into the server's bounded buffer (up to the cap), and backpressure or drop-to-catchup applies only on the server-to-browser leg so a slow, backgrounded or disconnected browser tab can never stall an endpoint script.
   - [ ] An ad-hoc script needs step-up. The audit entry holds the script's SHA-256, its parameters, the target, the exit code and the hash of the stored output.
-  - Note (from `P0.4`): on Windows a script's parameters reach PowerShell and `cmd` through the environment only, never the command line (PR-135), so the library's typed parameters are named as environment variables. The job states the server keeps are PR-139, and the hash in the audit entry is the server's own (PR-129). A parameter that a script declares as secret is recorded in the audit entry by name only, with no value and no hash (Q-29, TM-50). `docs/spec/protocol.md` does not yet say how a job marks a parameter as secret: add that to the spec before building it.
+  - Note (from `P0.4`): on Windows a script's parameters reach PowerShell and `cmd` through the environment only, never the command line (PR-135), so the library's typed parameters are named as environment variables. The job states the server keeps are PR-139, and the hash in the audit entry is the server's own (PR-129). A parameter that a script declares as secret is recorded in the audit entry by name only, with no value and no hash (Q-29, TM-50). How a job marks one is PR-144 (`secret_env`), which also says when the server erases the value: when the job is acknowledged, when any frame about it is accepted, or when it reaches a final state, with expiry recorded within 5 minutes. PR-139 gained a server-side `cancelled` state for a job cancelled before it was acknowledged, and PR-75 now defines *acknowledged*.
 
 - [ ] **P1.5 · The agent core** · Track A · Depends on: P0.5
   - [ ] `ownrmm-agent-core` holds the agent's loop with every operating-system call behind a trait, and a simulated driver, so the whole loop is tested on any machine without privilege.
@@ -299,6 +300,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] Reconnection uses jittered exponential backoff with a cap and survives the server's address changing. A test with a thousand simulated agents shows a server restart does not bring them all back in the same second.
   - [ ] An offline cache, written atomically, holds the last policy and any unsent results. A power cut in the middle of a write leaves the previous file intact.
   - [ ] The agent's memory and CPU at idle are measured and recorded, and a budget is set from the measurement.
+  - Note (from `P0.5`): the frames, the handshake and the limits are in `ownrmm-proto`; `SigningKey::from_seed` takes 32 bytes that this crate draws from the operating system's random source, since the pure crates reach none. PR-144, item 4, says where an accepted job's parameters are kept until it starts (one file in the job's directory, durable before the journal write, deleted when the process is created) and that a job without that file ends `failed_to_start`.
   - Note (from `P0.4`): the journal and its rules are what make a job run at most once (PR-73 to PR-81, PR-136, PR-137, PR-141); the threat model's TM-15 says what the tests must kill and lose to prove it. The agent's own time limits are PR-127 and PR-131.
 
 - [ ] **P1.6 · The Windows agent** · Track A · Depends on: P1.5
@@ -369,6 +371,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] Alerts route per tenant to SMTP, JSON webhooks, Discord, Slack, ntfy and Pushover. Each channel has a test button, its secrets are stored encrypted, and a webhook cannot be pointed at the server's own network.
 
 - [ ] **P2.7 · Schedules and triggered remediations** · Track S and W · Depends on: P1.4, P2.6
+  - Note (from `P0.5`): a schedule or trigger cannot carry a secret parameter in 1.0 unless the owner decides otherwise (Q-39; PR-144, item 6).
   - [ ] A library script runs on a schedule, on enrollment (an onboarding bundle), or when a monitor fails, with a limit on how often a trigger may fire so that a remediation cannot loop.
   - [ ] Every automatic run is attributed in the audit log to its rule and to the operator who created the rule.
 
@@ -421,6 +424,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] A server that offers a manifest signed by any other key, or a genuine old one, is refused, and the refusal is reported. This is tested against a test server made deliberately malicious.
   - [ ] Updates roll out by ring (Q-16). The new version must check in healthy before the old one is removed; if it does not, the agent goes back to the old version by itself. A test ships a build that cannot connect, and every test agent recovers (R-5).
   - [ ] The key's creation, storage, backup and use are written in `docs/release-signing.md` and carried out by the owner.
+  - Note (from `P0.5`): `ownrmm_proto::manifest` signs and verifies a manifest already, with the checks of PR-100 in order. `RELEASE_PUBLIC_KEYS` there is empty, so a build accepts no update until this step adds the owner's public keys (one to three, Q-27); the development key is trusted only with the `dev-release-key` feature, and CI must check that a release build of the agent does not enable it (PR-98).
   - Note (from `P0.4`): the manifest and the agent's checks are PR-97 to PR-103, PR-130 and PR-142. Two things are this step's to settle: how the owner knows that the file whose hash he signs was built from the source he reviewed (threat model, TM-46), and how the two release keys the owner decided on are made and kept apart (Q-27).
 
 - [ ] **P4.6 · Signed-script mode** · Track P, A and S · Depends on: P1.4, P4.5
@@ -499,6 +503,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-10 · `P0.5` finished, and the site of `P0.7` built (pushed; nothing deployed: the site waits on DNS).**
+
+- **Built:** every message of protocol v1 as a Rust type, in a pure crate: one strict JSON parser that every decoder goes through, Ed25519 envelopes with a purpose and a key family, enrollment, the handshake, the frames, jobs, release manifests, the audit entry's canonical bytes and chain verifier, and the first operator API types with `web/src/lib/api/types.ts` generated from them. A test caught one real bug before it shipped: a `hello` was held to its own size limit when written, but not to a lower limit the server had stated for every frame. The step is in `docs/build-history.md`.
+- **The specs changed first, as the rules require.** PR-144 says how a job marks a secret parameter (`secret_env`), and its independent second reading found thirteen things, among them a job that could be asked for after its secret was erased; PR-75, PR-139 and PR-143 changed with it. MT-91 fixes an audit entry's bytes, which no rule did. Each addition is listed at the end of its spec.
+- **Chosen here, within the plan** (each is in `AGENTS.md`, sections 6 to 8): no decode error carries its input and no `Debug` shows a parameter or a key; encoding refuses what decoding would; a build trusts no release key until `P4.5` adds one; the fuzz harness is a package outside the workspace, not an eighth crate; the crates for `P0.5` were pinned in the step's own commit, not a separate one, because one session took the steps in turn.
+- **`P0.7`, first half:** `site/` is a prerendered page with no JavaScript under a policy of `default-src 'none'`, with the console's pinned versions and gate, and CI runs it. No DNS was changed and nothing is deployed; the step lists the records for the owner.
+- **For the owner, not blocking:** the DNS for `ownrmm.com` (`P0.7`), and Q-39 (may a schedule run a script with a secret parameter? default: no). **Next:** `P0.6`, which pins `sqlx` first; `P1.5` is also ready.
+
 **2026-12-10 · The owner answered Q-25 to Q-29 and settled nine more decisions (docs only; nothing to deploy).**
 
 - **Answered as the specs proposed:** Q-25 (a technician may reboot a machine and run RustDesk's verified installer), Q-26 (step-up on the further actions of MT-71), Q-27 (two release keys) and Q-28 (the global exclusion list for 1.0, with per-rule entries stored and not applied).
@@ -514,11 +526,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Different from what the plan's words suggest, on purpose:** on Windows, script parameters travel in the environment, never the command line (PR-135). Network protection and PUA protection start in `audit`, not `block`, and a built-in value never loosens a machine (DF-17, DF-61). A Windows Server is not enforced until an operator says which antivirus is primary there (DF-60). Output is capped at 256 KiB, as Q-11 says.
 - **For the owner, none blocking:** Q-25 to Q-29, each with a proposed default the specs use meanwhile. Q-26 (step-up on more than D-14's five actions) should be answered before `P1.2`; Q-28 (per-rule exclusions have no documented local interface) before `P2.2`.
 - **Next:** pin the crates for `P0.5` and `P0.6` in one small commit, then `P0.5`. `P2.2` must settle the thirteen things Microsoft's documentation leaves open (baseline, section 11) on lab machines before it writes code.
-
-**2026-12-10 · `P0.2` finished: continuous integration (pushed; nothing to deploy).**
-
-- **Built:** `.github/workflows/ci.yml` runs on every push to `main`: a path filter, then the Rust gate on Linux (with a `postgres:18` service), Windows and macOS, a release build of `ownrmm-agent` for x64 and ARM64 Windows, the web gate with all five browser projects, and shellcheck, actionlint and the workflow checks. All eight jobs passed on the first run (`48620078673`); a prose-only push ran the filter alone (`48621405465`). The step is in `docs/build-history.md`.
-- **Chosen here, within the plan** (each is in `AGENTS.md`, section 7): the filter compares a push with the last run that *passed*, so a failure is not forgotten by a prose-only push after it; a path with no rule starts every job, and `scripts/test-ci-filter.sh` fails while a tracked file has none; `scripts/check-workflows.sh` holds the pinned actions, the read-only token, the absence of secrets and the no-repeated-version rule, with a test that proves each check fails when it should.
-- **Read on the host (Q-7 covers reading):** the platform contract's PostgreSQL section. Two facts matter later and are noted where they apply: the web role gets `UPDATE` and `DELETE` on every table by default (`P0.6` must revoke them on `audit_events`), and its connection limit is 12 (Q-15's pool of 20 does not fit as provisioned).
-- **Notes left on later steps:** `P0.5`, `P0.6`, `P0.7`, `P1.6` and `P4.4` each have a `Note (from P0.2)` saying what CI already does for them and what they must add.
-- **Next:** `P0.4`, the four specs.
