@@ -158,9 +158,9 @@ A job's states are those of PR-77 and PR-139: `queued`, `sent`, `acknowledged`, 
 | --- | --- | --- |
 | Samples, one day, 2,500 devices | 3.6 million | about 0.94 GB |
 | Samples, kept (up to 16 daily partitions) | 57.6 million | about 15 GB |
-| Rollups, one month | 1.8 million | about 0.52 GB |
-| Rollups, kept (up to 15 monthly partitions) | 27 million | about 7.6 GB |
-| **Metrics at 1.0's size** | | **about 22 GB** |
+| Rollups, one month | 1.8 million | about 0.55 GB |
+| Rollups, kept (up to 15 monthly partitions) | 27 million | about 8.3 GB |
+| **Metrics at 1.0's size** | | **about 23 GB** |
 
 That is far more than everything else in the database, and it is on a host that other sites share (R-9). More than half of each row is keys and index entries. `P2.6`, which builds metrics, should decide before it writes a row whether the key can be the natural one, `(tenant_id, device_id, sampled_at)`, with no `id` column and no second index: that roughly halves the size, and needs MT-84 reworded first. Whether Q-12's retention stands at this size is Q-41 in `BUILD.md`.
 

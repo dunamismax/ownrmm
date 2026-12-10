@@ -14,6 +14,31 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-10 · `P0.6` finished (Phase 0 · Foundations)
+
+- [x] **P0.6 · `ownrmm-db`: the tenant schema and the audit log** · Track D · Depends on: P0.1, P0.4
+  - Spec: `docs/spec/multi-tenancy.md`.
+  - [x] Forward-only sqlx migrations create tenants, sites, operators and their tenant roles, enrollment tokens, devices and device keys, scripts, jobs and their output, policies and their assignments, compliance, patch status, metrics, alerts and audit events. `docs/schema.md` explains each table and index.
+  - [x] Every tenant-owned table carries `tenant_id` and references its parents through composite `(tenant_id, id)` keys. A test tries every cross-tenant link the schema could allow, and the database itself refuses each one.
+  - [x] A tenant-scoped query can only be written through a `TenantScope` that sets tenant context with transaction-scoped `SET LOCAL` / `set_config(..., true)` inside an explicit transaction. With row-level security on (Q-8), tests connecting as the server's role prove that: the wrong or unset tenant reads nothing and writes nothing; tenant context never leaks across reused `sqlx` pool connections; and every pre-tenant or cross-tenant path specified in `docs/spec/multi-tenancy.md` works without giving the `web` role unrestricted direct table access.
+  - [x] `audit_events` is append-only and hash-chained per tenant. The server's role has no `UPDATE`, `DELETE` or `TRUNCATE` on it, concurrent writers cannot fork the chain, and a verifier command detects any edited, removed or reordered row (R-10).
+  - [x] Owner, web and migration roles in schema `app`, as the host provisions them; the server's role cannot run DDL. A secret is stored hashed when it is only ever compared (tokens) and encrypted when it must be read back (TOTP seeds), never in plain text.
+  - [x] The jobs table works as a queue with `FOR UPDATE SKIP LOCKED`, and a test with competing workers shows no job taken twice or lost.
+  - [x] Tests run against PostgreSQL 18, each in its own throwaway database, and refuse a database whose name lacks `test`. `.sqlx/` is committed and checked in CI.
+  - Evidence: `1930569`. Three migrations (37 tables, 10 cross-tenant functions) and 26 database tests that pass on PostgreSQL 18.7 on the owner's Mac (load average 7 to 9), each in a database of its own that is provisioned as the host's tool does it; two deliberate breaks (a session-level tenant setting, a query without its tenant condition) each failed a test. `docs/schema.md` holds the measurements: every tenant-scoped statement uses a tenant-leading index at 10,000 devices and 200,000 jobs, and metrics at 2,500 devices are about 23 GB (Q-41).
+  - Reworded, with the reason (the handoff log has more): "users" is *operators* and "jobs and executions" is *jobs and their output*, as MT-5 and MT-9 name them; "throwaway schema" is *throwaway database*, because the spec fixes the schema's name and derives the roles from the database's. For the fifth criterion the schema holds only hashes and sealed values, by `CHECK`; the cipher that seals is `P1.2`'s.
+  - CI: run `48655332961` on `1930569` passed all eight jobs. The Linux job ran the 26 database tests on PostgreSQL 18.7, with an unset database URL made a failure, and then `scripts/sqlx-prepare.sh --check` with sqlx-cli 0.9.1; the Windows and macOS jobs build the crate and skip the database tests, having no database.
+
+## Handoff moved from `BUILD.md` on 2026-12-10 (after `P0.6`)
+
+**2026-12-10 · `P0.4` finished: the four specs, read twice (pushed; nothing to deploy).**
+
+- **Written:** `docs/spec/protocol.md`, `multi-tenancy.md`, `threat-model.md` and `defender-baseline.md`, with `defender-baseline-sources.md` recording what Microsoft's documentation said that day. Every rule has a permanent identifier (`PR-n`, `MT-n`, `TM-n`, `DF-n`) that its test will carry. The step is in `docs/build-history.md`.
+- **Chosen here, within the plan:** JSON over WebSocket text frames, with signed envelopes whose signature covers the exact payload bytes and a purpose; a journal on the agent that makes a job run at most once; cross-tenant access only through `SECURITY DEFINER` functions named `x_`; the policy merge defined as a fold; a compiled policy that always carries every value. The second pass (two independent readings, 69 findings) changed a good deal: read each spec's last section before building from it.
+- **Different from what the plan's words suggest, on purpose:** on Windows, script parameters travel in the environment, never the command line (PR-135). Network protection and PUA protection start in `audit`, not `block`, and a built-in value never loosens a machine (DF-17, DF-61). A Windows Server is not enforced until an operator says which antivirus is primary there (DF-60). Output is capped at 256 KiB, as Q-11 says.
+- **For the owner, none blocking:** Q-25 to Q-29, each with a proposed default the specs use meanwhile. Q-26 (step-up on more than D-14's five actions) should be answered before `P1.2`; Q-28 (per-rule exclusions have no documented local interface) before `P2.2`.
+- **Next:** pin the crates for `P0.5` and `P0.6` in one small commit, then `P0.5`. `P2.2` must settle the thirteen things Microsoft's documentation leaves open (baseline, section 11) on lab machines before it writes code.
+
 ## 2026-12-10 · `P0.5` finished (Phase 0 · Foundations)
 
 - [x] **P0.5 · `ownrmm-proto`: wire types and signatures** · Track P · Depends on: P0.1, P0.4
