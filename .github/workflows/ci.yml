@@ -282,7 +282,9 @@ jobs:
         with:
           node-version-file: web/.node-version
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            site/pnpm-lock.yaml
 
       - name: Check the installed versions are the pinned ones
         run: |
@@ -310,4 +312,40 @@ jobs:
         run: pnpm exec playwright install --with-deps
 
       - name: pnpm e2e
+        run: pnpm e2e
+
+      # The public site (site/) pins the same Node, pnpm and packages as the console, in files of
+      # its own, and passes the same gate.
+      - name: The site pins what the console pins
+        working-directory: site
+        run: |
+          cmp .node-version ../web/.node-version
+          cmp pnpm-workspace.yaml ../web/pnpm-workspace.yaml
+          pin() { sed -n 's/.*"packageManager": *"\([^"]*\)".*/\1/p' "$1"; }
+          [[ -n "$(pin package.json)" && "$(pin package.json)" == "$(pin ../web/package.json)" ]]
+          deps() { awk '/"devDependencies"/ { inside = 1; next } inside && /}/ { exit } inside' "$1"; }
+          diff <(deps package.json) <(deps ../web/package.json)
+
+      - name: pnpm install (site)
+        working-directory: site
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm check (site)
+        working-directory: site
+        run: pnpm check
+
+      - name: pnpm lint (site)
+        working-directory: site
+        run: pnpm lint
+
+      - name: pnpm test (site)
+        working-directory: site
+        run: pnpm test
+
+      - name: pnpm build (site)
+        working-directory: site
+        run: pnpm build
+
+      - name: pnpm e2e (site)
+        working-directory: site
         run: pnpm e2e

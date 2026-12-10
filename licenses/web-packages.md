@@ -4,6 +4,8 @@ Every npm package the console in [web/](../web/) is built and tested with, at it
 
 OwnRMM is MIT licensed ([LICENSE](../LICENSE)); every package here must be compatible with that.
 
+**The public site in [site/](../site/) is built and tested with exactly these packages, at these versions** (`P0.7`): its `devDependencies` and `pnpm-lock.yaml` are the console's, in files of its own, and CI fails if the two lists differ. Nothing in this ledger reaches a visitor's browser from the site as script, because the site ships none; Tailwind CSS generates its stylesheet at build time.
+
 ## Named in `web/package.json` (`devDependencies`)
 
 There are no `dependencies`: nothing runs on Node in production, and what reaches the browser is compiled into static files at build time. Of these 22 packages, 21 are in the host's baseline at the baseline version (read from the host at `ubuntu-vm-backup` commit `926d79b` on 2026-12-10). `@sveltejs/adapter-static` is not in the baseline, which lists `adapter-node` for the host's Node sites; `4.0.1` is the current release, it requires `@sveltejs/kit` `^3.0.0-next.0`, and it is the version the owner's other static site (FeltPrep) uses. Licenses read with `pnpm licenses list` on 2026-12-10.

@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); the other six crates compile with a doc comment and nothing else, and the console is one placeholder page (`P0.1`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); the other six crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -259,7 +259,7 @@ The agent on a developer's machine runs without privilege, against a local serve
 
 ### Web
 
-From `web/` (and the same in `site/`, once `P0.7` creates it), with the Node version in `.node-version` and the pnpm version in `packageManager`:
+From `web/`, and the same from `site/`, with the Node version in `.node-version` and the pnpm version in `packageManager`:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -274,6 +274,7 @@ pnpm preview                      # serves build/ with the security headers on 1
 - `pnpm build` is `vite build`, then `scripts/externalize-boot.js` (moves SvelteKit's one inline script into a file), then `scripts/check-csp.js` (fails on any inline script or style, or anything loaded from another origin).
 - `pnpm test` is Vitest over `src/**/*.spec.ts` and `scripts/**/*.spec.ts`.
 - `pnpm e2e` runs five projects (`chromium`, `chromium-phone`, `firefox`, `webkit`, `webkit-phone`) against the production build, served by `scripts/serve-build.js` on `127.0.0.1:4197`. `E2E_PORT` changes the port. Until `ownrmm-server` can serve `web/build` (`P1.1`), that script is what sends the security headers.
+- **In `site/` three things differ** (run and passed on the owner's Mac, 2026-12-10, `P0.7`). `pnpm build` is `vite build`, then `scripts/strip-scripts.js` (removes any script file from `build/`), `scripts/check-csp.js`, and `scripts/check-static.js` (fails on a script file, or a page that holds, loads or could run one). The browser tests use port `4198`, so both suites can run at once. And there is no `200.html`: a path with no file is a `404`.
 
 ### CI
 
@@ -300,7 +301,7 @@ gh run view <run-id> --log-failed # why a run failed
 | Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a `postgres:18` service; clippy and the tests of `ownrmm-proto` again with every feature on; `scripts/check-workspace.sh` and its test |
 | Rust gate (Windows), (macOS) | `rust` | Clippy and the tests |
 | Agent build (`x86_64-pc-windows-msvc`), (`aarch64-pc-windows-msvc`) | `rust` | A release build of `ownrmm-agent`, and a check of the processor in the executable's own header |
-| Web gate | `web` | `pnpm check`, `lint`, `test`, `build`, and `pnpm e2e` in all five browser projects |
+| Web gate | `web` | `pnpm check`, `lint`, `test`, `build`, and `pnpm e2e` in all five browser projects, for `web/` and then for `site/`; and a check that `site/` pins the Node, pnpm and packages that `web/` pins |
 
 - **The filter compares a push with the last run that passed,** not with the push before it. A failure is therefore not forgotten by a prose-only push after it: the jobs keep running, and failing, until a push fixes them. A push of prose alone, after a passing run, starts the filter and nothing else.
 - **The filter fails safe.** A path with no rule, a change under `.github/`, and a base commit it cannot trust all start every job.
@@ -395,6 +396,9 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **Strict Content-Security-Policy: no inline script or style.** The build fails on any (`web/scripts/check-csp.js`), and on a `style:` directive or an `{@html}` tag in a component. Dynamic sizes and colours are SVG attributes or generated classes, never `style="..."`. The headers themselves are listed once, in `web/scripts/lib/security-headers.js`; the server's and Caddy's must match it.
 - **SvelteKit writes two things the policy refuses, and the build removes both:** its inline start-up script (moved to a file by `web/scripts/externalize-boot.js`, which needs `paths.relative: false`) and the `style` attribute on its route announcer (removed by `web/scripts/announcer-style.ts`, with the same rules in `web/src/app.css`). Each fails the build if a SvelteKit upgrade changes what it expects.
 - **No request leaves the console's own origin.** No CDN, no third-party font, no analytics.
+- **The public site ships no JavaScript** (D-8). `site/src/routes/+layout.ts` turns the client off, the build removes any script file and fails if one is left or a page refers to one, and the site's own policy (`site/scripts/lib/security-headers.js`) is `default-src 'none'` with only its own styles, images and fonts let back in. A page there never gets a `<script>`, a form, or anything that needs one: what it says is in the HTML. Its theme follows the reader's colour-scheme setting, because a switch would need a script.
+- **`site/` pins exactly what `web/` pins:** the same `.node-version`, `packageManager`, `pnpm-workspace.yaml` and `devDependencies`, in files of its own. CI compares them. Change a version in both directories in one commit, and regenerate both lockfiles.
+- **The site says only what is true today.** Its status paragraph is updated in the commit that changes what is built, as the README is.
 - **SvelteKit 3 and Svelte 5 as the owner's other repositories use them:** SvelteKit's options live in `vite.config.ts`, components use runes only, and Tailwind CSS 4 is configured in CSS with theme tokens. Look the current API up before writing against it ([section 15](#15-context7-documentation-lookup)).
 - **pnpm only, exact pins, and the host's baseline versions** for packages the baseline names ([section 14](#14-toolchain)). No `npm`, `npx`, `yarn` or `bun` anywhere.
 - **Accessible by construction.** Every control is reachable and operable by keyboard, contrast is verified in tests in both themes, and motion respects `prefers-reduced-motion`. Counts, times and versions use tabular numerals so columns do not jitter.
@@ -513,8 +517,8 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024, resolver 3 | `rust-toolchain.toml`; `rust-version` in the root `Cargo.toml` |
 | Third-party Rust crates | Each is chosen at first use and pinned exactly (`"=1.2.3"`). From `P0.5`: `ed25519-dalek` `3.0.0`, `serde` `1.0.230`, `serde_json` `1.0.157`, `sha2` `0.11.3`; for tests and code generation only, `proptest` `1.12.0` and `ts-rs` `12.0.1` | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
 | cargo-fuzz | `0.13.2` with a nightly toolchain (`nightly-2026-12-06` on the owner's Mac) and `libfuzzer-sys` `0.4.13`. A developer's tool: CI does not run it | `crates/ownrmm-proto/fuzz/Cargo.toml` and its own `Cargo.lock` |
-| Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version`, `engines.node`; `site/` at `P0.7` |
-| pnpm | `12.18.0` | `packageManager` in `web/package.json`; `saveExact` and `engineStrict` in `web/pnpm-workspace.yaml` |
+| Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version` and `site/.node-version`, and `engines.node` in each `package.json` |
+| pnpm | `12.18.0` | `packageManager` in `web/package.json` and `site/package.json`; `saveExact` and `engineStrict` in each `pnpm-workspace.yaml` |
 | SvelteKit, Svelte | `@sveltejs/kit` `3.4.0`, `svelte` `5.58.1`, `@sveltejs/vite-plugin-svelte` `7.3.1` | `web/package.json`, `web/pnpm-lock.yaml` |
 | `@sveltejs/adapter-static` | `4.0.1`. Not in the host baseline, which lists `adapter-node`; this is the release the owner's other static site uses | `web/package.json` |
 | TypeScript, Vite, Tailwind CSS | `typescript` `6.0.3`, `vite` `8.3.8`, `tailwindcss` and `@tailwindcss/vite` `4.3.5` | `web/package.json` |

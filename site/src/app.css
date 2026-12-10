@@ -1,0 +1,55 @@
+@import 'tailwindcss';
+
+/*
+ * The site's colours, light and dark, from one set of variables, chosen by the reader's own
+ * colour-scheme setting: the site has no script and so no theme switch. They are the console
+ * skeleton's values, and move to its real tokens when docs/design.md exists (P1.8).
+ * e2e/site.e2e.ts checks them at WCAG 2.2 AA in both schemes.
+ */
+:root {
+	color-scheme: light dark;
+	--surface: oklch(0.985 0.002 250);
+	--ink: oklch(0.21 0.02 255);
+	--muted: oklch(0.42 0.02 255);
+	--line: oklch(0.86 0.01 255);
+	--link: oklch(0.42 0.14 255);
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--surface: oklch(0.17 0.015 255);
+		--ink: oklch(0.95 0.005 250);
+		--muted: oklch(0.76 0.015 255);
+		--line: oklch(0.34 0.02 255);
+		--link: oklch(0.8 0.11 250);
+	}
+}
+
+@theme inline {
+	--color-surface: var(--surface);
+	--color-ink: var(--ink);
+	--color-muted: var(--muted);
+	--color-line: var(--line);
+	--color-link: var(--link);
+	--font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+}
+
+@layer base {
+	body {
+		background-color: var(--surface);
+		color: var(--ink);
+		font-family: var(--font-sans);
+	}
+
+	a {
+		color: var(--link);
+		text-decoration: underline;
+		text-underline-offset: 0.15em;
+	}
+
+	a:focus-visible {
+		outline: 2px solid var(--link);
+		outline-offset: 2px;
+	}
+}

@@ -1,0 +1,158 @@
+<script lang="ts">
+	const github = 'https://github.com/dunamismax/ownrmm';
+	const codeberg = 'https://codeberg.org/dunamismax/ownrmm';
+
+	const parts = [
+		{
+			name: 'ownrmm-server',
+			text: 'One Rust program. It serves the operator console and the agents on two separate origins, schedules work, and keeps an append-only, hash-chained audit log.'
+		},
+		{
+			name: 'ownrmm-agent',
+			text: 'One small Rust program on every managed computer. It connects outward over TLS 1.3 with its own root certificates, never listens, and holds the machine to its policy whether or not it can reach the server.'
+		},
+		{
+			name: 'The console',
+			text: 'Static files under a strict Content-Security-Policy. No CDN, no third-party font, no analytics: it talks to its own origin and nothing else.'
+		},
+		{
+			name: 'PostgreSQL 18',
+			text: 'The only thing that holds state. Every tenant-owned row carries its tenant, and the database itself refuses to link one tenant’s device to another’s policy.'
+		}
+	];
+
+	const contained = [
+		{
+			name: 'A stolen enrollment token',
+			text: 'cannot impersonate a machine that is already enrolled. Every device has its own Ed25519 key, made on the device, and agents share no secret.'
+		},
+		{
+			name: 'A stolen machine',
+			text: 'is only itself. It can be revoked at once, and it never learns anything about another device.'
+		},
+		{
+			name: 'A server that has been taken over',
+			text: 'still cannot change what the agent is. Updates are signed by a key that is kept offline and never touches a server.'
+		}
+	];
+</script>
+
+<svelte:head>
+	<title>OwnRMM: a self-hosted RMM you can audit</title>
+	<meta
+		name="description"
+		content="OwnRMM is a self-hosted remote monitoring and management platform, MIT licensed and written from scratch in Rust. It is being built in the open and is not ready to install yet."
+	/>
+</svelte:head>
+
+<div class="mx-auto flex min-h-dvh max-w-3xl flex-col gap-14 px-6 py-16">
+	<header class="flex flex-col gap-5">
+		<p class="font-mono text-sm tracking-widest text-muted uppercase">Self-hosted · MIT licensed</p>
+		<h1 class="text-4xl font-semibold tracking-tight sm:text-5xl">OwnRMM</h1>
+		<p class="text-xl">
+			A remote monitoring and management platform that a small IT team hosts itself: one server, one
+			small agent on every managed computer, a static web console, and PostgreSQL.
+		</p>
+		<p class="text-muted">
+			It is written from scratch, with no code from any other RMM, and there is one edition:
+			multi-tenancy, roles and the audit log are not behind a paid tier.
+		</p>
+	</header>
+
+	<main class="flex flex-col gap-14">
+		<section aria-labelledby="status" class="flex flex-col gap-3 border-l-4 border-line pl-5">
+			<h2 id="status" class="text-2xl font-semibold tracking-tight">Status</h2>
+			<p>
+				<strong>There is nothing to install yet.</strong> OwnRMM is being built in the open, and no feature
+				works today. The repository holds the plan, the specifications the code is built from, and the
+				first shared code.
+			</p>
+			<p>
+				<a href="{github}/blob/main/BUILD.md">The build tracker</a> records what has actually been built
+				and what comes next. Version 1.0 will be declared by proof, not by a feature count: a load test,
+				a written security audit, and a run of at least 30 days beside the tools it replaces.
+			</p>
+		</section>
+
+		<section aria-labelledby="does" class="flex flex-col gap-3">
+			<h2 id="does" class="text-2xl font-semibold tracking-tight">What it is being built to do</h2>
+			<ul class="flex list-disc flex-col gap-2 pl-5">
+				<li>
+					Manage Windows 10, 11 and Server first, then macOS and Linux, for many tenants at once.
+				</li>
+				<li>
+					Show every device with what matters about it: inventory, disks, pending reboots, patches
+					and antivirus.
+				</li>
+				<li>
+					Hold Microsoft Defender to a policy, repair drift, and raise an alert on an exclusion
+					nobody allowed.
+				</li>
+				<li>
+					Install Windows updates in staged rings, inside maintenance windows, with reboots that
+					surprise nobody.
+				</li>
+				<li>
+					Run a script or open a shell only after a second proof of identity, and record every such
+					action.
+				</li>
+				<li>Work with RustDesk and existing backups, and rebuild neither.</li>
+			</ul>
+		</section>
+
+		<section aria-labelledby="architecture" class="flex flex-col gap-4">
+			<h2 id="architecture" class="text-2xl font-semibold tracking-tight">Architecture</h2>
+			<p>
+				Two programs and one database. No message broker, no cache server, and nothing running on
+				Node in production.
+			</p>
+			<dl class="flex flex-col gap-4">
+				{#each parts as part (part.name)}
+					<div class="border-t border-line pt-4">
+						<dt class="font-mono text-sm font-semibold">{part.name}</dt>
+						<dd class="mt-1 text-muted">{part.text}</dd>
+					</div>
+				{/each}
+			</dl>
+		</section>
+
+		<section aria-labelledby="contained" class="flex flex-col gap-4">
+			<h2 id="contained" class="text-2xl font-semibold tracking-tight">
+				Built so that a compromise is contained
+			</h2>
+			<p>
+				An RMM runs commands as the system account on other people’s computers, so the design starts
+				from what each kind of break-in is worth.
+			</p>
+			<dl class="flex flex-col gap-4">
+				{#each contained as item (item.name)}
+					<div class="border-t border-line pt-4">
+						<dt class="font-semibold">{item.name}</dt>
+						<dd class="mt-1 text-muted">{item.text}</dd>
+					</div>
+				{/each}
+			</dl>
+			<p>
+				<a href="{github}/blob/main/docs/spec/threat-model.md">The threat model</a> says what remains,
+				plainly.
+			</p>
+		</section>
+
+		<section aria-labelledby="source" class="flex flex-col gap-3">
+			<h2 id="source" class="text-2xl font-semibold tracking-tight">Source</h2>
+			<p>The same repository is published in two places:</p>
+			<ul class="flex list-disc flex-col gap-2 pl-5">
+				<li><a href={github}>github.com/dunamismax/ownrmm</a></li>
+				<li><a href={codeberg}>codeberg.org/dunamismax/ownrmm</a></li>
+			</ul>
+		</section>
+	</main>
+
+	<footer class="border-t border-line pt-6 text-sm text-muted">
+		<p>
+			OwnRMM is released under the <a href="{github}/blob/main/LICENSE">MIT License</a>. This site
+			is static files with no JavaScript, no cookies and no analytics, and it loads nothing from any
+			other origin.
+		</p>
+	</footer>
+</div>
