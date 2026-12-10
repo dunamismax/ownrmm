@@ -14,6 +14,7 @@ What is left to build for OwnRMM 1.0, and where it stands. Start with **Now**, t
 | **Next step** | **`P1.1`** (the server skeleton and its security baseline, Track S): `P0.5` and `P0.6` are done, and the step has a note saying what `ownrmm-db` gives it. `P1.5` (the agent core, Track A) depends only on `P0.5` and can run beside it in another session. `P0.7`'s deploy is taken by whichever session first finds `ownrmm.com` resolving. |
 | **In progress** | None. |
 | **Background run** | None. |
+| **Community priorities** | The [operator research and ranked decisions](docs/community-priorities.md) inform the open steps below. The first feedback opportunity is the Windows lab walkthrough at `P1.9`. |
 | **Waiting on the owner** | Nothing blocks the start of Phase 1. At `P0.7`: the four DNS steps for `ownrmm.com` that the step lists (Q-33); `dig` still showed no nameservers on 2026-12-10. Q-39, Q-40 and Q-41, each with a default. Before `P1.6`: the Hyper-V lab with Windows 10, Windows 11 and Windows Server 2019 or later VMs, reachable over the tailnet, which the owner has not built yet (Q-5, Q-21). At `P1.9`: the business domain's name, and a Cloudflare token scoped to that zone that the owner places in a root-only file on the host (Q-2, Q-19, Q-34). |
 | **Live site** | Not deployed. `ownrmm.com` has no DNS records and is not delegated to any nameserver (checked with `dig`, 2026-12-10). The site in `site/` is ready to deploy once it is. |
 | **`main`** | `ownrmm-proto` (the wire types, signatures, manifests and the audit entry's hash) and `ownrmm-db` (the schema and its migrations, `TenantScope`, the audit chains, the job queue) are built, and `ownrmm-cli` has one command, `audit verify`. The server, the agent core, the agent and the policy crate are empty skeletons, `web/` is a placeholder console, and `site/` is the public site, built and tested and not deployed. CI checks every push on Linux, Windows and macOS behind a path filter, with the database tests on PostgreSQL 18. The specs are under `docs/spec/` and the schema is explained in `docs/schema.md`. No feature yet. |
@@ -308,6 +309,8 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 - [ ] **P1.8 · The operator console** · Track W · Depends on: P1.2 (and the generated types from P0.5)
   - [ ] Sign-in with a passkey, or a password and TOTP; a tenant and site switcher; a live fleet table; a device page; the script library with a run and its live output; and the audit log.
+  - [ ] Search a tenant's reported software by name and installed version. Results show device, site and inventory time. A two-tenant fixture includes identical product names, two versions and a device awaiting its first inventory. The device view also shows last-observed services while the device is offline.
+  - [ ] An authorized operator can close the browser after starting a read-only library diagnostic and return to its version, target, status and permitted output. Exercise an offline queue, a completed run, a failed or expired run, and a lost result (PR-139). An auditor sees the audit record with the output hash where available and cannot read output (MT-88).
   - [ ] Dark and light themes from one set of tokens, documented in `docs/design.md` and shown on a `/style` page for the owner to review.
   - [ ] A strict Content-Security-Policy with no inline script or style, checked by the build, and no request to any other origin.
   - [ ] Anything that came from an endpoint (a hostname, a software name, script output) is rendered as text and can never become markup.
@@ -322,6 +325,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] `deploy/update.sh` follows the contract's flow, fix-forward with no rollback: build outside the deploy lock, then stage, dump the database, migrate, run a candidate, switch, verify that `/healthz` reports the commit, and record. Connected agents reconnect by themselves after the restart.
   - [ ] The instance is entered in the host's backup and its restore check passes, and every other site on the host is confirmed healthy afterwards.
   - [ ] A lab Windows 11 machine and a lab Windows 10 machine enroll against the live endpoint over the public internet. No production machine enrolls before `P6.4`.
+  - [ ] Provide a lab-only walkthrough using synthetic tenants and disposable VMs. Someone who did not write the guide follows it from setup to first inventory, a harmless diagnostic and its audit entry, then uninstalls the test agent. Record time to first inventory and give a specific diagnosis for one deliberately mismatched TLS hostname. Voluntary outside trials can use the same instructions.
   - Note (from `P0.4`): TM-48 (above, under `P1.1`) is proved here, from another unprivileged account on the host. A pinned server key is safe only if the proxy keeps its key across renewals and agents carry two pins (threat model, section 6, item 13); check what the host's Caddy does before any agent is given a pin.
   - Note (owner, 2026-12-10): the hostnames are `rmm-agent.<business domain>` and `rmm.<business domain>` (Q-34), and the pool is 10 or fewer (Q-15). If the host's Caddy lacks the Cloudflare DNS module, change nothing on Caddy and stop for the owner (Q-35).
 
@@ -358,12 +362,15 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 - [ ] **P2.5 · Policy editing and the compliance matrix** · Track S and W · Depends on: P2.1, P2.2
   - [ ] Operators edit policy at each level, see any device's effective policy with where each value came from, and preview what a change will alter before saving it. Weakening a Defender setting needs step-up (D-14).
   - [ ] One screen shows every tenant, site and device as compliant, drifting, failing or not applicable, with the desired and actual value of each field that differs. It stays responsive at 2,500 devices (measured).
+  - [ ] Show the time of the last Defender observation and which authority controls a setting when known. Document when a report becomes stale. A fixture that resumes heartbeats without a fresh Defender report stays visibly stale and is excluded from the current compliant count.
 
 - [ ] **P2.6 · Metrics, monitors and alerts** · Track S, A and W · Depends on: P1.6
   - Note (from `P0.6`): `metric_samples` and `metric_rollups` exist, partitioned by day and by month, and `cross_tenant::roll_partitions` makes and drops their partitions; the server must call it when it starts and once a day. Measured: about 23 GB at 2,500 devices, over half of it keys (`docs/schema.md`, section 8). Decide the tables' key before storing a sample: the default of Q-41 is the natural key with no `id`, which needs MT-84 reworded and a new migration. `alerts`, `alert_routes` and the delivery sweep (`cross_tenant::due_alert_delivery`) exist in their smallest form.
   - [ ] A 60-second heartbeat carries CPU, memory and disk figures. Storage is partitioned by time and old partitions are dropped on schedule (Q-12), with the table's size at 2,500 devices worked out in `docs/schema.md`.
   - [ ] Monitors (disk space, a service's state, event log matches, an unexpected local administrator, signature age, pending reboot) raise alerts that are deduplicated, suppressed while flapping, and acknowledged by an operator.
   - [ ] Alerts route per tenant to SMTP, JSON webhooks, Discord, Slack, ntfy and Pushover. Each channel has a test button, its secrets are stored encrypted, and a webhook cannot be pointed at the server's own network.
+  - [ ] Group simultaneous device-offline notifications within one tenant and site. A test drops ten monitored devices, checks one site notification with all ten devices still inspectable, then restores nine and verifies the remaining device stays visible. Describe the observed connectivity loss without guessing its cause.
+  - [ ] Document a versioned webhook payload with tenant scope, incident ID, event ID and state. A test receiver opens one synthetic ticket and closes it on recovery, including a retried delivery of each event. The same outage at a second tenant has its own incident.
 
 - [ ] **P2.7 · Schedules and triggered remediations** · Track S and W · Depends on: P1.4, P2.6
   - Note (from `P0.6`): the table of rules does not exist yet. This step creates it (tenant-owned: the three places `AGENTS.md` section 8 names), adds the foreign key from `jobs.rule_id`, and adds its sweep, `app.x_due_schedules`, to the spec's section 7 first (MT-36, MT-93).
@@ -384,10 +391,12 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] Maintenance windows are in the device's local time and survive a daylight-saving change (tested). Nothing installs outside a window unless an operator says so.
   - [ ] Reboot policy is one of suppress, notify with snooze, or only inside a window. A test shows a signed-in user is never rebooted without the notice the policy promises.
   - [ ] It works offline from the cached policy, as Defender does (`P2.4`).
+  - [ ] Planned patch maintenance can silence expected reboot-related availability notifications for the selected devices until the window ends. Keep their event history. A lab test verifies that an unrelated security alert is still delivered and a device still unavailable after the window alerts again.
 
 - [ ] **P3.3 · Patch compliance and exports** · Track S and W · Depends on: P3.2
   - [ ] A dashboard of patch state by tenant, site, ring and device, a fleet-wide pending-reboot view, and each device's history.
   - [ ] CSV and PDF exports for an insurer or an auditor, generated on the server with no outside service, stating the date, the scope and the policy in force.
+  - [ ] Show the last successful Windows scan, latest attempt and reason, effective ring and next eligible window where known. Test a verified installation, failed scan, pending reboot, missed window and a stale or never-scanned laptop. The dashboard and both exports reconcile to the same scoped device total for the same snapshot, with stale and unknown devices counted separately from verified compliance.
   - [ ] A device whose Windows release is past the end of Microsoft's servicing is shown as such and never as fully patched.
 
 ## Phase 4 · Remote support, backups and signed distribution
@@ -395,6 +404,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 - [ ] **P4.1 · The RustDesk bridge** · Track A, S and W · Depends on: P1.6, P2.6
   - [ ] The agent reports the RustDesk ID, service state and version, and the configured server and its public key. A monitor fails when they differ from the tenant's own relay.
   - [ ] Every device row and page has a Connect action that opens `rustdesk://<id>` and writes an audit entry. No RustDesk password or permanent credential is stored on the server.
+  - [ ] In the lab, show a technician the last reported service and relay state before connecting. Exercise a healthy device, a stopped service and a relay mismatch. The latter two explain what needs attention. The audit entry identifies a launch request and only reports a completed connection if there is independent session evidence.
   - [ ] Deploy or repair downloads the installer from the source the tenant configures and installs it only after its SHA-256, its Authenticode signature and its signer match pinned values.
   - [ ] OwnRMM contains no RustDesk code and redistributes no RustDesk binary ([AGENTS.md](AGENTS.md#12-repository-boundaries)).
 
@@ -402,6 +412,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] Duplicati: each job's last run, result, duration and last error, read on the machine. No passphrase or storage key ever reaches the server.
   - [ ] An optional Backblaze B2 freshness check, using a read-only key scoped to one bucket and stored encrypted.
   - [ ] Backup state appears beside patch and Defender state and feeds the same alerts.
+  - [ ] Show the source and time of the last Duplicati result and of the optional B2 observation separately. Test a failed job with a recent object, a successful but overdue job, and a device with no report. A backup monitor labels recovery as untested unless a restore has actually been verified.
 
 - [ ] **P4.3 · The interactive shell** · Track A, S and W · Depends on: P1.4
   - [ ] ConPTY on every supported Windows (D-26), and a POSIX PTY in Phase 5, behind one trait.
@@ -446,6 +457,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] `./doctor.sh` checks ports, DNS, certificates, the database and the clock, before and after.
   - [ ] Outside a private network the admin origin is public, so the kit's defaults are passkeys, or a password with TOTP, sign-in rate limits, and no default credential of any kind.
   - [ ] `docs/self-hosting.md` covers Docker and bare-metal systemd with Caddy, upgrades, backups and a restore.
+  - [ ] On an isolated lab host, follow the public guide to upgrade an instance and restore its backup into a fresh instance. Verify tenant visibility and compare the restored audit head with the off-host anchor for that backup. Reapply a lab revocation made since the backup before reopening the listener and verify the device stays revoked (threat model, section 6, item 12). Record elapsed time and prerequisites. Exercise core sign-in and inventory with project-operated services unreachable and without a project account.
 
 - [ ] **P5.4 · OpenID Connect sign-in** · Track S and W · Depends on: P1.2
   - [ ] The authorisation-code flow with PKCE (`S256`), signed `state`, `nonce`, and signature verification against the provider's keys, tested against a local stub and documented for Google, Microsoft Entra, Authentik and Keycloak.
@@ -454,6 +466,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 - [ ] **P5.5 · The documentation site** · Track W · Depends on: P0.7, P5.3
   - [ ] `ownrmm.com` carries the install guide for each operating system, the self-hosting guide, the architecture and the security document, generated from `docs/` so that there is one copy.
   - [ ] No tracker and no third-party request. If a demo is shown, its data is synthetic and says so.
+  - [ ] An evaluator can find the supported releases and platforms, instructions to verify a signed release, the public security advisories, private reporting channel and a way to contribute a redacted lab reproduction. Verify each path from the published guide.
 
 ## Phase 6 · Proof and 1.0
 
@@ -490,7 +503,7 @@ Nothing is scheduled after 1.0. These are ideas that came up during the plan rev
 - A second operator's approval before any action that touches a whole tenant or the whole fleet.
 - Device keys held in the TPM where a machine has one.
 - Commands signed by the operator's passkey itself, so that step-up is verified on the endpoint and not only by the server.
-- Patching of third-party Windows applications.
+- Patching of third-party Windows applications is the first expansion to investigate. Collect the packages and update channels that block adoption and the expected handling of running applications, exceptions and failed installs before committing to a catalog. Searching reported names and versions is planned for `P1.8`.
 - Monitoring of network devices.
 
 When you find work you are not doing now, add it here or as a step, never only in chat or a commit message.
@@ -500,6 +513,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 ## Handoff log
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
+
+**2026-12-10 · Community research and roadmap review.**
+
+- Ranked seven operator needs in [the research notes](docs/community-priorities.md), with the surveys, field reports and limits of the evidence.
+- Added acceptance cases to existing steps for stale compliance, job outcomes, inventory search, quiet alerts, remote support, backup evidence and independent installation and recovery.
+- Put third-party Windows application patching first for post-1.0 investigation. The Windows lab walkthrough is the first opportunity to collect evidence from prospective operators.
 
 **2026-12-10 · `P0.6` finished: `ownrmm-db`, the tenant schema and the audit chains (pushed; nothing to deploy: there is no server yet, and the site still waits on DNS).**
 
@@ -516,11 +535,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Chosen here, within the plan** (each is in `AGENTS.md`, sections 6 to 8): no decode error carries its input and no `Debug` shows a parameter or a key; encoding refuses what decoding would; a build trusts no release key until `P4.5` adds one; the fuzz harness is a package outside the workspace, not an eighth crate; the crates for `P0.5` were pinned in the step's own commit, not a separate one, because one session took the steps in turn.
 - **`P0.7`, first half:** `site/` is a prerendered page with no JavaScript under a policy of `default-src 'none'`, with the console's pinned versions and gate, and CI runs it. No DNS was changed and nothing is deployed; the step lists the records for the owner.
 - **For the owner, not blocking:** the DNS for `ownrmm.com` (`P0.7`), and Q-39 (may a schedule run a script with a secret parameter? default: no). **Next:** `P0.6`, which pins `sqlx` first; `P1.5` is also ready.
-
-**2026-12-10 · The owner answered Q-25 to Q-29 and settled nine more decisions (docs only; nothing to deploy).**
-
-- **Answered as the specs proposed:** Q-25 (a technician may reboot a machine and run RustDesk's verified installer), Q-26 (step-up on the further actions of MT-71), Q-27 (two release keys) and Q-28 (the global exclusion list for 1.0, with per-rule entries stored and not applied).
-- **Answered differently:** Q-29. A parameter declared secret is recorded in the audit entry by name only, with no value and no hash, because a hash of a short secret in a permanent log can be guessed. The threat model gained TM-50; `P1.4` adds the marking to the protocol spec and builds it.
-- **Confirmed from the specs (Q-30 to Q-32):** network protection and PUA protection start in `audit`; a Windows Server is left alone until its primary antivirus is declared; an auditor does not read script output. The threat model's row for an auditor's session said otherwise and is corrected.
-- **Operations (Q-15, Q-21, Q-33 to Q-38):** a pool of 10 or fewer; the lab is not built, and the owner builds it before `P1.6`; for `ownrmm.com` the session reports the records and the owner adds them; the hostnames are `rmm-agent` and `rmm` under the business domain; a missing Caddy module stops the session; vulnerability reports go through GitHub's private reporting; the owner already has an Apple Developer ID; a new question gets a safe default and is raised at the next check-in.
-- **Next:** unchanged. Pin the crates for `P0.5` and `P0.6` in one small commit, then `P0.5`.

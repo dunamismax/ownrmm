@@ -120,8 +120,9 @@ Each control answers one question: if an attacker gets this, what do they have?
 | An enrollment token | The chance to add machines to one site, until the token expires or runs out | Tokens are short-lived, bound to one tenant and site, and limited in uses. They cannot impersonate a machine that is already enrolled |
 | One managed machine | That machine's identity, and nothing else | Each agent makes its own Ed25519 key on the machine. There is no secret shared between agents, and a machine can be revoked at once |
 | An operator's password | Nothing yet | Sign-in needs a passkey, or a password with a one-time code, and every high-risk action needs a fresh proof within five minutes |
-| The server | The ability to run commands on the fleet, which is what an RMM server does, but not the ability to replace the agent | Agent updates are signed by a key that is kept offline and never touches a server. A tenant can also require every script to carry an operator's signature, checked on the machine itself |
-| The database | A record it cannot silently rewrite | The audit log is append-only and hash-chained, and the server's own database role cannot update or delete it |
+| The server | In default mode, the ability to run commands as `SYSTEM` or `root` on managed machines | The planned updater accepts only releases signed offline. Arbitrary privileged commands still give the server control of the endpoint. Signed-script mode adds an independent signature check on the device |
+| The server's database role | Write access to operational data within its permissions, including the job queue, and the ability to append audit entries | Existing audit entries are hash-chained and protected from edits and deletion by that role |
+| The database owner | The ability to rewrite a whole chain and make it internally consistent | The planned daily off-host anchor lets an operator detect changes to the history it covers. The current verifier checks the chain's internal consistency |
 
 Around that:
 
@@ -135,12 +136,10 @@ Around that:
   from a third party and no analytics.
 - **Windows builds are code-signed** before they are deployed widely.
 
-**What it does not claim.** A compromised server can run scripts on every
-machine it manages unless signed-script mode is on. That is true of every RMM,
-and OwnRMM says so rather than implying otherwise. The
-[threat model](docs/spec/threat-model.md) says what an attacker holds after each
-kind of compromise, ties each control to the test that will prove it, and lists
-what remains.
+Even with signed-script mode enabled, the server retains authority over
+Defender policy, patch approvals and reboots. The threat model explains these
+limits and identifies the test planned for each control.
+[Threat model](docs/spec/threat-model.md#6-what-remains)
 
 ## How it fits together
 

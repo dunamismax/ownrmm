@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-10 (community roadmap review)
+
+**2026-12-10 · The owner answered Q-25 to Q-29 and settled nine more decisions (docs only; nothing to deploy).**
+
+- **Answered as the specs proposed:** Q-25 (a technician may reboot a machine and run RustDesk's verified installer), Q-26 (step-up on the further actions of MT-71), Q-27 (two release keys) and Q-28 (the global exclusion list for 1.0, with per-rule entries stored and not applied).
+- **Answered differently:** Q-29. A parameter declared secret is recorded in the audit entry by name only, with no value and no hash, because a hash of a short secret in a permanent log can be guessed. The threat model gained TM-50; `P1.4` adds the marking to the protocol spec and builds it.
+- **Confirmed from the specs (Q-30 to Q-32):** network protection and PUA protection start in `audit`; a Windows Server is left alone until its primary antivirus is declared; an auditor does not read script output. The threat model's row for an auditor's session said otherwise and is corrected.
+- **Operations (Q-15, Q-21, Q-33 to Q-38):** a pool of 10 or fewer; the lab is not built, and the owner builds it before `P1.6`; for `ownrmm.com` the session reports the records and the owner adds them; the hostnames are `rmm-agent` and `rmm` under the business domain; a missing Caddy module stops the session; vulnerability reports go through GitHub's private reporting; the owner already has an Apple Developer ID; a new question gets a safe default and is raised at the next check-in.
+- **Next:** unchanged. Pin the crates for `P0.5` and `P0.6` in one small commit, then `P0.5`.
+
 ## 2026-12-10 · `P0.6` finished (Phase 0 · Foundations)
 
 - [x] **P0.6 · `ownrmm-db`: the tenant schema and the audit log** · Track D · Depends on: P0.1, P0.4

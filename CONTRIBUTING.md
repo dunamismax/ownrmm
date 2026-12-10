@@ -205,3 +205,7 @@ Rules the checks enforce:
 3. Write a short imperative summary line and a brief body saying what changed and why, naming the `BUILD.md` step.
 
 Work happens on `main`. The source is mirrored on [GitHub](https://github.com/dunamismax/ownrmm) and [Codeberg](https://codeberg.org/dunamismax/ownrmm); bug reports are welcome on either.
+
+## Feedback from operators
+
+For a workflow request, describe the last time you did the task, how often it comes up, what you had to check elsewhere, and what result would have let you finish. An anonymised example is enough. For a lab bug, include the OwnRMM revision, OS edition and build, what you expected, what you observed, and the smallest reproduction with synthetic data. Keep customer identifiers, credentials and raw endpoint output out of public issues. The [community priorities](docs/community-priorities.md) explain which questions the first Windows lab trials will test.
