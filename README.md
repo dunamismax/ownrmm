@@ -141,7 +141,11 @@ Around that:
 - **The console loads nothing from anywhere else.** A strict
   Content-Security-Policy with no inline script or style, no CDN, no web fonts
   from a third party and no analytics.
-- **Windows builds are code-signed** before they are deployed widely.
+- **Windows builds are code-signed** before they are deployed widely. Because
+  the server hostname and enrollment token are passed at install time rather
+  than compiled into the binary, one universal signed agent works for any
+  self-hosted instance without a per-server signing subscription, and teams that
+  want full build sovereignty can compile and sign with their own release keys.
 
 Even with signed-script mode enabled, the server retains authority over
 Defender policy, patch approvals and reboots. The threat model explains these

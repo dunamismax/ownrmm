@@ -204,7 +204,7 @@ ownrmm/
 ├── installer/                      WiX MSI, Windows install scripts, macOS .pkg, Linux .deb and .rpm
 ├── deploy/                         the systemd unit, Caddy fragments, update.sh, smoke.sh, load-test.sh
 │   └── docker/                     the Docker Compose kit and doctor.sh
-├── docs/                           spec/, schema, design, windows7, security, self-hosting, load-test, build-history
+├── docs/                           spec/, schema, design, security, self-hosting, community-priorities, load-test, build-history
 ├── scripts/                        check-workspace.sh, check-workflows.sh, ci-filter.sh (CI's path filter), sqlx-prepare.sh, their tests, and CI's helpers
 ├── .github/                        workflows/ci.yml
 └── artifacts/                      Ignored by Git: scratch output, captures, measurements, lab builds
@@ -579,7 +579,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md), [docs/brand/](docs/brand/README.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/community-priorities.md](docs/community-priorities.md), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md), [docs/brand/](docs/brand/README.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
@@ -595,6 +595,7 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | [docs/spec/defender-baseline-sources.md](docs/spec/defender-baseline-sources.md) | What each page of Microsoft's documentation said on the day the baseline was written. Replaced as a whole, with its date, when the baseline is revised |
 | `docs/spec/patching.md` | Rings, windows and reboots (`P3.2`) |
 | [docs/brand/](docs/brand/README.md) | The mark, wordmark, icons and artwork, the script that draws them (`node docs/brand/draw.mjs`), the palette, and where each file is used. Change the script, never a file it writes |
+| [docs/community-priorities.md](docs/community-priorities.md) | Verified operator research, self-hosted RMM adoption gaps, ranked roadmap decisions, and criteria that would change the ranking |
 | [docs/schema.md](docs/schema.md) | Every table, index and function, the roles and what each may do, the audit chains, the job queue, measured sizes for metrics and measured query plans. A step that adds a table or a function adds it here |
 | `docs/design.md` | The console's visual identity and tokens (`P1.8`) |
 | [docs/security.md](docs/security.md) | Every rule and number the server enforces, with the place that enforces it and the test that proves it: the two listeners, the proxy's mark, `Origin`, rate limits, bounds, response headers, logs, and what the reverse proxy must do. Sections 11 to 16: sign-in, sessions, step-up, the routes and the row of the permission table each asks for, how a password is hashed and a value sealed, and how to report a vulnerability (`P1.2a`). A step that adds a security parameter or a route adds it here |
