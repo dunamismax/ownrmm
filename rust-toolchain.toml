@@ -1,0 +1,6 @@
+# The pinned Rust toolchain: the same one the owner's other projects and the ubuntu-vm builds use.
+# CI reads the version from this file and repeats it nowhere else.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

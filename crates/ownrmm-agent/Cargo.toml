@@ -1,0 +1,30 @@
+[package]
+name = "ownrmm-agent"
+description = "The OwnRMM agent binary and its Windows, macOS and Linux backends."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ownrmm-proto.workspace = true
+ownrmm-agent-core.workspace = true
+
+# The root [workspace.lints] tables, repeated with one change: `unsafe_code` is
+# "deny" here, not "forbid", so that the operating-system backends under src/os/
+# (and nothing else) can allow it. scripts/check-workspace.sh fails if these
+# tables and the root's differ in any other way.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

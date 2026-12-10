@@ -17,7 +17,8 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 </div>
 
 > **Status: there is nothing to install yet.** This repository holds the plan and
-> no code. Everything below describes what OwnRMM is being built to do.
+> the workspace skeleton: seven empty Rust crates and a placeholder console. No
+> feature works yet. Everything below describes what OwnRMM is being built to do.
 > [BUILD.md](BUILD.md) records what has actually been built and what comes next.
 
 ## What OwnRMM is
@@ -175,7 +176,7 @@ settled decisions and the questions still open.
 
 | Phase | What | Status |
 | --- | --- | --- |
-| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Not started |
+| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | In progress: the workspace skeleton is in |
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Not started |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
@@ -190,6 +191,7 @@ The target layout. Directories appear as the steps that create them land.
 ```text
 ownrmm/
 ├── AGENTS.md, BUILD.md, README.md   How work is done, where it stands, what this is
+├── CONTRIBUTING.md, LICENSE         Setting up and running every check; the MIT License
 ├── crates/
 │   ├── ownrmm-proto/                Wire types, device signatures, release manifests
 │   ├── ownrmm-policy/               The policy cascade and the desired-against-actual diff
@@ -203,6 +205,7 @@ ownrmm/
 ├── installer/                       Windows MSI, macOS package, Linux packages
 ├── deploy/                          systemd units, Caddy configuration, the Docker Compose kit
 ├── docs/                            Specs, threat model, self-hosting guide
+├── scripts/                         Repository checks, such as the dependency walls between crates
 └── licenses/                        Every third-party crate and package, with its license
 ```
 
@@ -212,6 +215,8 @@ ownrmm/
 - [AGENTS.md](AGENTS.md) is the working manual for anyone changing the code,
   people and coding agents alike: the workflow, the invariants that must not be
   weakened, and the commands.
+- [CONTRIBUTING.md](CONTRIBUTING.md) says how to set up a machine and run every
+  check.
 
 The source is on [GitHub](https://github.com/dunamismax/ownrmm) and
 [Codeberg](https://codeberg.org/dunamismax/ownrmm).
@@ -242,5 +247,5 @@ is not affiliated with or endorsed by any of them.
 
 ## License
 
-OwnRMM is released under the MIT License. The `LICENSE` file is added with the
-workspace skeleton, the first step in [BUILD.md](BUILD.md).
+OwnRMM is released under the [MIT License](LICENSE). Every third-party crate and
+package it is built with is recorded, with its license, in [licenses/](licenses/).

@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: nothing is built.** The repository holds three documents. `BUILD.md`'s **Now** says what to build next.
+**Status: only the skeleton is built** (`P0.1`): the seven crates compile with a doc comment and nothing else, and the console is one placeholder page. No feature exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -98,10 +98,10 @@ Approval for one owner-gated action does not carry over to the next.
 - **Testing in two tiers, scoped to changed areas:**
   - **While working on a step:** run only what the change touches: the affected crate's tests (`cargo test -p <crate> --locked`), `pnpm check`, the affected Vitest files, or the affected Chromium Playwright specs.
   - **Once per session, before pushing:** run the local gate for every area changed in this session:
-    - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run; `./scripts/check-workspace.sh`; and `cargo sqlx prepare --workspace --check` when a query or migration changed.
+    - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run (from `P0.6`); `./scripts/check-workspace.sh`; and `cargo sqlx prepare --workspace --check` when a query or migration changed.
     - **Contracts (`crates/ownrmm-proto/`):** regenerate `web/src/lib/api/` and run both the Rust and the web gate: a wire change touches both sides.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`.
-    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck` on changed shell scripts, `actionlint`, and the path filter's own tests. A new directory or a file a check reads needs a rule in the path filter, or CI will leave its job out.
+    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck` on changed shell scripts, `actionlint`, and the path filter's own tests. After changing `scripts/check-workspace.sh`, run `./scripts/test-check-workspace.sh`, which proves each of its checks still fails when it should. A new directory or a file a check reads needs a rule in the path filter, or CI will leave its job out.
     - **Docs and prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/` prose, `licenses/`):** no test suite required.
 
     Fix a failure forward with a new commit before pushing.
@@ -127,7 +127,7 @@ At most **three** sessions work on OwnRMM at once (Q-14), in this one checkout, 
 
 OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `ownrmm-agent`, over small library crates), **PostgreSQL 18**, a static **SvelteKit 3 · Svelte 5 · strict TypeScript 6 · Tailwind CSS 4** console (`@sveltejs/adapter-static`), and **Caddy**. There is no Node process, no Redis and no message broker in production.
 
-**Nothing exists yet.** Each row names the step where the code lands.
+**Every crate and `web/` exist as an empty skeleton** (`P0.1`). Each row names the step where its code lands.
 
 | Layer | Location | Lands at |
 | --- | --- | --- |
@@ -143,7 +143,7 @@ OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `o
 | Installers | `installer/`: WiX MSI, macOS package, Linux packages | `P4.4`, Phase 5 |
 | Hosting | `deploy/`: the systemd unit, Caddy configuration, deploy and smoke scripts, the Docker Compose kit | `P1.9`, `P5.3` |
 
-**The dependency walls.** `scripts/check-workspace.sh` checks them in the local gate and in CI, across normal, build and dev dependencies on every target.
+**The dependency walls.** `scripts/check-workspace.sh` checks them in the local gate (and in CI from `P0.2`), across normal, build and dev dependencies on every target, with every feature on.
 
 ```text
 ownrmm-proto          no I/O, no async, no clock: wire types, signatures, manifests
@@ -162,6 +162,16 @@ ownrmm-proto          no I/O, no async, no clock: wire types, signatures, manife
 - The agent crates never depend on `ownrmm-db`, `sqlx` or `ownrmm-server`. The server never depends on an agent crate.
 - `ownrmm-cli`'s signing commands build and run with no database and no network, because they run on the offline machine.
 
+The same script holds the workspace's other mechanical rules, so that a broken one fails the gate and not a review:
+
+- **The crate list is fixed at seven** (D-3). An eighth crate needs the owner's approval and a place in the script.
+- **Every dependency is declared in the root `[workspace.dependencies]`** and taken with `name.workspace = true`. A third-party crate is pinned exactly (`"=1.2.3"`) and comes from the registry.
+- **Only `ownrmm-db` depends on `sqlx` directly.** Other crates use what `ownrmm-db` exports.
+- **The agent never links an operating system's TLS stack or trust store** (D-10): `native-tls`, `openssl`, `schannel`, `security-framework`, `rustls-native-certs` and `rustls-platform-verifier` are refused anywhere in an agent crate's tree.
+- **The pure crates** have no async runtime and no network, database or TLS crate anywhere in their tree, tests included; outside their tests they have no `getrandom`, `tempfile` or `iana-time-zone` either. Their `clippy.toml` files are identical and ban the clock, the file system, the network, processes and threads.
+- **The lint tables.** Six crates inherit `[workspace.lints]`. `ownrmm-agent` cannot, because a `forbid` cannot be relaxed: its manifest repeats the tables with `unsafe_code = "deny"` as the only difference, and the script fails if they drift. Change both together.
+- **`unsafe`, `unsafe_code` and `unsafe_op_in_unsafe_fn` appear in no `.rs` file outside `crates/ownrmm-agent/src/os/`,** and the two agent crates name an operating system in `cfg` (`windows`, `unix`, `target_os`, `target_family`) only there.
+
 **Where new code goes:**
 
 - Anything that must be exactly right and needs no I/O (a signature check, a merge rule, a diff, a maintenance-window calculation) goes in a **pure crate**, with time and randomness passed in, so it is tested deterministically and shared by the server, the agent and the tests.
@@ -176,7 +186,7 @@ ownrmm-proto          no I/O, no async, no clock: wire types, signatures, manife
 ```text
 ownrmm/
 ├── AGENTS.md, BUILD.md, CONTRIBUTING.md, README.md
-├── Cargo.toml, Cargo.lock, rust-toolchain.toml, rustfmt.toml, .sqlx/
+├── Cargo.toml, Cargo.lock, rust-toolchain.toml, rustfmt.toml, clippy.toml, .sqlx/
 ├── LICENSE, licenses/              MIT; rust-crates.md, web-packages.md, and the agent's dependency reasons
 ├── crates/
 │   ├── ownrmm-proto/               wire frames, Ed25519 envelopes, manifests, API types; the TypeScript generator
@@ -194,14 +204,14 @@ ownrmm/
 ├── deploy/                         the systemd unit, Caddy fragments, update.sh, smoke.sh, load-test.sh
 │   └── docker/                     the Docker Compose kit and doctor.sh
 ├── docs/                           spec/, schema, design, windows7, security, self-hosting, load-test, build-history
-├── scripts/                        check-workspace.sh and other repository tools
+├── scripts/                        check-workspace.sh, its own test, and other repository tools
 ├── .github/                        workflows and the path filter
 └── artifacts/                      Ignored by Git: scratch output, captures, measurements, lab builds
 ```
 
 ## 7. Commands
 
-**None of these has been run: the workspace does not exist yet.** They are what `P0.1` builds towards, in the shape the owner's other repositories use. `P0.1` runs each one, corrects this section to match, and from then on a command is changed here in the same commit that changes it.
+**Every command in this section has been run and passed on the owner's Mac (2026-12-10, `P0.1`), except those in a block marked as not yet applicable.** A command is changed here in the same commit that changes it.
 
 ### Rust
 
@@ -213,10 +223,13 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test -p ownrmm-policy --locked            # one crate, the inner loop
 cargo build --release --workspace --locked
-./scripts/check-workspace.sh                    # the dependency walls of section 6
+./scripts/check-workspace.sh                    # the dependency walls and workspace rules of section 6
+./scripts/test-check-workspace.sh               # proves that check fails when it should (26 cases, offline, about 30 s)
 ```
 
-Once `ownrmm-db` and `ownrmm-server` land (`P0.6`, `P1.1`):
+`scripts/check-workspace.sh` needs `jq`.
+
+**Not yet applicable, and never run:** once `ownrmm-db` and `ownrmm-server` have code (`P0.6`, `P1.1`):
 
 ```sh
 createdb ownrmm_test
@@ -231,7 +244,7 @@ The agent on a developer's machine runs without privilege, against a local serve
 
 ### Web
 
-From `web/` (and the same in `site/`), with the Node version in `.node-version` and the pnpm version in `packageManager`:
+From `web/` (and the same in `site/`, once `P0.7` creates it), with the Node version in `.node-version` and the pnpm version in `packageManager`:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -239,13 +252,24 @@ pnpm check && pnpm lint && pnpm test && pnpm build
 pnpm exec playwright install      # the browsers, once per machine
 pnpm e2e                          # every browser project; run pnpm build first
 pnpm e2e e2e/<file> --project chromium   # the fast inner-loop tier
+pnpm format                       # fixes what the Prettier half of pnpm lint reports
+pnpm preview                      # serves build/ with the security headers on 127.0.0.1:4197
 ```
+
+- `pnpm build` is `vite build`, then `scripts/externalize-boot.js` (moves SvelteKit's one inline script into a file), then `scripts/check-csp.js` (fails on any inline script or style, or anything loaded from another origin).
+- `pnpm test` is Vitest over `src/**/*.spec.ts` and `scripts/**/*.spec.ts`.
+- `pnpm e2e` runs five projects (`chromium`, `chromium-phone`, `firefox`, `webkit`, `webkit-phone`) against the production build, served by `scripts/serve-build.js` on `127.0.0.1:4197`. `E2E_PORT` changes the port. Until `ownrmm-server` can serve `web/build` (`P1.1`), that script is what sends the security headers.
 
 ### CI
 
 ```sh
+shellcheck scripts/*.sh           # and deploy/*.sh once P1.9 creates it
+```
+
+**Not yet applicable, and never run:** there are no workflows until `P0.2`.
+
+```sh
 actionlint                        # the workflows
-shellcheck scripts/*.sh deploy/*.sh
 gh run list --limit 3             # what CI made of the last pushes
 ```
 
@@ -284,7 +308,8 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **Bytes that are hashed or signed are deterministic.** Use `BTreeMap` and sorted lists; never let `HashMap` iteration order, a float or a locale reach a compiled policy, a manifest or an audit entry.
 - **Bounded everything.** Every channel, queue, cache and per-connection buffer has a stated capacity and a defined behaviour when full. An unbounded collection keyed by anything a client or an endpoint controls is a bug.
 - **Never block the async runtime.** COM and WMI calls, waiting on a child process and hashing a large file run on a bounded blocking pool or a dedicated thread.
-- **No panics on input.** Input from the network, the database or an endpoint never reaches `unwrap`, `expect`, indexing or arithmetic that can overflow.
+- **No panics on input.** Input from the network, the database or an endpoint never reaches `unwrap`, `expect`, indexing or arithmetic that can overflow. Clippy refuses `unwrap` and `expect` outside tests in every crate (`unwrap_used`, `expect_used`); where a value truly cannot be absent, say why with `#[expect(clippy::expect_used, reason = "...")]`.
+- **A crate's own `clippy.toml` replaces the root one; it does not add to it.** The pure crates' copies therefore repeat the root's settings, and `scripts/check-workspace.sh` keeps them in step.
 - **`unsafe` lives only under `crates/ownrmm-agent/src/os/`,** where the operating system demands it. Each block has a `// SAFETY:` comment, and each foreign call is wrapped in a safe function that the rest of the agent uses. It is forbidden everywhere else in the workspace.
 - **Errors carry context and never secrets.**
 
@@ -326,7 +351,8 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 
 ### Web
 
-- **Strict Content-Security-Policy: no inline script or style.** The build fails on any. Dynamic sizes and colours are SVG attributes or generated classes, never `style="..."`.
+- **Strict Content-Security-Policy: no inline script or style.** The build fails on any (`web/scripts/check-csp.js`), and on a `style:` directive or an `{@html}` tag in a component. Dynamic sizes and colours are SVG attributes or generated classes, never `style="..."`. The headers themselves are listed once, in `web/scripts/lib/security-headers.js`; the server's and Caddy's must match it.
+- **SvelteKit writes two things the policy refuses, and the build removes both:** its inline start-up script (moved to a file by `web/scripts/externalize-boot.js`, which needs `paths.relative: false`) and the `style` attribute on its route announcer (removed by `web/scripts/announcer-style.ts`, with the same rules in `web/src/app.css`). Each fails the build if a SvelteKit upgrade changes what it expects.
 - **No request leaves the console's own origin.** No CDN, no third-party font, no analytics.
 - **SvelteKit 3 and Svelte 5 as the owner's other repositories use them:** SvelteKit's options live in `vite.config.ts`, components use runes only, and Tailwind CSS 4 is configured in CSS with theme tokens. Look the current API up before writing against it ([section 15](#15-context7-documentation-lookup)).
 - **pnpm only, exact pins, and the host's baseline versions** for packages the baseline names ([section 14](#14-toolchain)). No `npm`, `npx`, `yarn` or `bun` anywhere.
@@ -407,14 +433,15 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-Only this file, [BUILD.md](BUILD.md) and [README.md](README.md) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md` and [licenses/](licenses/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
 | [BUILD.md](BUILD.md) | Phases, steps, acceptance criteria, evidence, settled decisions (`D-n`), risks (`R-n`), open questions (`Q-n`), parallel tracks, handoff log |
 | `docs/build-history.md` | Finished steps, closed phases and older handoffs moved verbatim from `BUILD.md`. **Do not read** during normal work; paste newest first at its marker line |
 | [README.md](README.md) | What OwnRMM is, for someone deciding whether to use it. Kept true to what is built: update it when a phase lands |
-| `CONTRIBUTING.md` | Setting up a development machine and running, testing and deploying each part (`P0.1`) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Setting up a development machine and running and testing each part; deploying is added at `P1.9` |
+| [licenses/](licenses/) | `rust-crates.md` and `web-packages.md`: every third-party crate and package with its exact version and license. `agent-dependencies.md`: why the agent needs each of its direct dependencies |
 | `docs/spec/threat-model.md` | Assets, attackers, trust boundaries, and what each compromise is worth. Every control names its test (`P0.4`) |
 | `docs/spec/protocol.md` | Agent protocol v1 and the release manifest (`P0.4`) |
 | `docs/spec/multi-tenancy.md` | The tenant model, the policy cascade and the permission table (`P0.4`) |
@@ -433,20 +460,25 @@ Write plainly, in short sentences, for a reader who has not seen the conversatio
 
 Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.node-version`, `packageManager`, `pnpm-lock.yaml` with `--frozen-lockfile`). **A web package in the host's baseline uses the baseline version**, whatever the registry offers: the authoritative list is `config/web-platform.json` in the owner's `ubuntu-vm-backup` repository (read it on the host over SSH, Q-7), and a shared package is bumped for every site together, never for OwnRMM alone.
 
-**Nothing is pinned in this repository yet.** The first three rows were checked on the owner's Mac on 2026-12-10; `P0.1` pins everything and replaces this table with what it pinned.
+**Pinned by `P0.1` on 2026-12-10.** The web versions are the host baseline as read that day (`ubuntu-vm-backup` commit `926d79b`); [licenses/web-packages.md](licenses/web-packages.md) lists every package.
 
 | Tool | Version | Where pinned |
 | --- | --- | --- |
-| Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024 | `rust-toolchain.toml`, `Cargo.lock` (`P0.1`) |
-| Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version`, `site/.node-version` (`P0.1`) |
-| pnpm | `12.18.0` | `packageManager` in each `package.json` (`P0.1`) |
+| Rust (`rustc`, `cargo`, `clippy`, `rustfmt`) | `1.99.1` (the house pin), edition 2024, resolver 3 | `rust-toolchain.toml`; `rust-version` in the root `Cargo.toml` |
+| Third-party Rust crates | None yet. Each is chosen at first use and pinned exactly (`"=1.2.3"`) | `[workspace.dependencies]` in the root `Cargo.toml`, `Cargo.lock`, `licenses/rust-crates.md` |
+| Node.js | `26.13.1` (build time only: nothing runs on Node in production) | `web/.node-version`, `engines.node`; `site/` at `P0.7` |
+| pnpm | `12.18.0` | `packageManager` in `web/package.json`; `saveExact` and `engineStrict` in `web/pnpm-workspace.yaml` |
+| SvelteKit, Svelte | `@sveltejs/kit` `3.4.0`, `svelte` `5.58.1`, `@sveltejs/vite-plugin-svelte` `7.3.1` | `web/package.json`, `web/pnpm-lock.yaml` |
+| `@sveltejs/adapter-static` | `4.0.1`. Not in the host baseline, which lists `adapter-node`; this is the release the owner's other static site uses | `web/package.json` |
+| TypeScript, Vite, Tailwind CSS | `typescript` `6.0.3`, `vite` `8.3.8`, `tailwindcss` and `@tailwindcss/vite` `4.3.5` | `web/package.json` |
+| Vitest, Playwright, axe | `vitest` `5.1.1`, `@playwright/test` `1.65.1`, `@axe-core/playwright` `4.14.0` | `web/package.json` |
+| ESLint, Prettier | `eslint` `10.15.0`, `typescript-eslint` `8.73.0`, `eslint-plugin-svelte` `3.24.1`, `prettier` `3.10.1` and its Svelte and Tailwind plugins | `web/package.json` |
 | Windows targets | `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`; no 32-bit build (D-26) | CI (`P0.2`) |
-| axum, tokio, sqlx, rustls and the Ed25519, Argon2 and WebAuthn crates | Chosen and pinned from crates.io at first use | `Cargo.toml`, `Cargo.lock` |
 | TLS crypto provider | Not decided. rustls defaults to `aws-lc-rs`, which needs cmake to build; `ring` is the alternative (rustls documentation, read 2026-12-10) | `P1.5` for the agent |
-| SvelteKit, Svelte, TypeScript, Tailwind CSS, Vite, Vitest, Playwright, ESLint, Prettier | The host baseline, read from `config/web-platform.json` | `web/package.json`, `site/package.json` (`P0.1`) |
 | PostgreSQL | `18` | The host cluster; `postgres:18` in CI and the Docker Compose kit |
 | Caddy | The host's own build, with its rate-limiting plugin | The host; the Docker Compose kit pins its own |
 | WiX | Pinned when the installer is built | `installer/` (`P4.4`) |
+| `jq`, `shellcheck` | Any recent version (`jq` `1.8.2` on the owner's Mac) | Not pinned: `scripts/check-workspace.sh` uses only basic `jq` |
 
 Look up current documentation rather than relying on memory ([section 15](#15-context7-documentation-lookup)).
 

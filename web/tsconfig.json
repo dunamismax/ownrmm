@@ -1,0 +1,24 @@
+{
+	"extends": "$app/tsconfig",
+	"include": [
+		"src",
+		"e2e",
+		"scripts",
+		"vite.config.ts",
+		"playwright.config.ts",
+		"eslint.config.js",
+		"prettier.config.js"
+	],
+	"compilerOptions": {
+		"types": ["$app/types", "node"],
+		"allowJs": true,
+		"checkJs": true,
+		"forceConsistentCasingInFileNames": true,
+		"resolveJsonModule": true,
+		"skipLibCheck": true,
+		"sourceMap": true,
+		"strict": true,
+		"noUncheckedIndexedAccess": true,
+		"moduleResolution": "bundler"
+	}
+}

@@ -1,0 +1,39 @@
+import adapter from '@sveltejs/adapter-static';
+import { sveltekit } from '@sveltejs/kit/vite';
+import tailwindcss from '@tailwindcss/vite';
+import { defineConfig } from 'vitest/config';
+import { announcerStyle } from './scripts/announcer-style.ts';
+
+// SvelteKit 3 keeps its options here, not in svelte.config.js.
+export default defineConfig({
+	plugins: [
+		announcerStyle(),
+		tailwindcss(),
+		sveltekit({
+			compilerOptions: {
+				// Runes mode for every OwnRMM component; libraries decide for themselves.
+				runes: ({ filename }) =>
+					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
+			},
+			// The console is static files (D-8): prerendered pages, and 200.html for every route
+			// that is only known in the browser. Nothing runs on Node in production.
+			adapter: adapter({
+				pages: 'build',
+				assets: 'build',
+				fallback: '200.html',
+				precompress: false,
+				strict: true
+			}),
+			// Styles are always linked, never inlined (AGENTS.md section 8, Web). The one inline
+			// script SvelteKit writes is moved to a file by scripts/externalize-boot.js, and
+			// scripts/check-csp.js fails the build if any inline script or style is left.
+			inlineStyleThreshold: 0,
+			// The console is always served from the root of its own origin, so every asset path is
+			// absolute. scripts/externalize-boot.js relies on that.
+			paths: { relative: false }
+		})
+	],
+	test: {
+		include: ['src/**/*.spec.ts', 'scripts/**/*.spec.ts']
+	}
+});

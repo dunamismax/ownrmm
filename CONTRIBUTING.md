@@ -1,0 +1,110 @@
+# Contributing to OwnRMM
+
+How to set up a development machine from nothing and run every check. Read [AGENTS.md](AGENTS.md) for the conventions and invariants, and **Now** in [BUILD.md](BUILD.md) for what is being built.
+
+OwnRMM is MIT licensed ([LICENSE](LICENSE)). By contributing you agree that your work is distributed under it. OwnRMM is written clean-room: do not read, copy or translate the source of any other RMM or remote-support product while working on it ([AGENTS.md](AGENTS.md#8-conventions-and-invariants)).
+
+> **This software will run commands as `SYSTEM` and `root` on other people's computers.** Development builds talk only to lab machines. Never put a token, a key or a real hostname in this repository, a log or a commit message.
+
+## What you need
+
+Every version is pinned exactly, and a check fails on any other.
+
+| Tool | Version | How it is pinned |
+| --- | --- | --- |
+| Rust (`cargo`, `clippy`, `rustfmt`) | `1.99.1` | [rust-toolchain.toml](rust-toolchain.toml): `rustup` installs it on the first `cargo` command |
+| Node.js | `26.13.1` | [web/.node-version](web/.node-version) and `engines.node`. Build and test only: nothing runs on Node in production |
+| pnpm | `12.18.0` | `packageManager` in [web/package.json](web/package.json) |
+| `jq` | any recent | `scripts/check-workspace.sh` reads `cargo metadata` with it |
+| `shellcheck` | any recent | lints the shell scripts |
+| PostgreSQL | `18` | needed from `P0.6`, when the first migrations land |
+| Git | any recent | |
+
+On macOS with Homebrew:
+
+```sh
+brew install rustup jq shellcheck postgresql@18
+rustup-init                       # then open a new shell
+```
+
+Install Node `26.13.1` and pnpm `12.18.0` with a version manager that reads `.node-version` (`mise`, `fnm`, `nvm`) or from nodejs.org and pnpm.io. Do not use `npm`, `npx`, `yarn` or `bun` in this repository.
+
+## First setup
+
+```sh
+git clone https://github.com/dunamismax/ownrmm.git
+cd ownrmm
+cargo build --workspace --locked
+cd web
+pnpm install --frozen-lockfile
+pnpm exec playwright install      # the browsers the tests drive, once per machine
+```
+
+## Rust
+
+From the repository root. Always pass `--locked`.
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test -p ownrmm-policy --locked     # one crate, the inner loop
+cargo build --release --workspace --locked
+./scripts/check-workspace.sh             # the dependency walls and workspace rules
+./scripts/test-check-workspace.sh        # proves that check fails when it should; run it after changing the check
+```
+
+The workspace is seven crates under [crates/](crates/), and the compiler and `scripts/check-workspace.sh` hold the walls between them ([AGENTS.md](AGENTS.md#6-stack-and-layout)):
+
+- **`unsafe` is forbidden** in every crate except under `crates/ownrmm-agent/src/os/`, where the operating system demands it. `ownrmm-agent` repeats the workspace lint tables in its own manifest with `unsafe_code = "deny"`; change both together.
+- **`ownrmm-proto` and `ownrmm-policy` are pure:** no I/O, no async runtime, no clock. Each carries a `clippy.toml` that bans the clock, the file system, the network, processes and threads. Pass time and randomness in.
+- **The agent crates never reach `sqlx`, `ownrmm-db` or `ownrmm-server`,** and never an operating system's TLS stack or trust store. Nothing on the server side depends on an agent crate. Only `ownrmm-db` depends on `sqlx`.
+- **`unwrap` and `expect` are refused outside tests.** Return an error instead; where a value truly cannot be absent, say why with `#[expect(clippy::expect_used, reason = "...")]`.
+
+### Adding a crate dependency
+
+1. Pin it exactly in `[workspace.dependencies]` in the root [Cargo.toml](Cargo.toml) (`name = "=1.2.3"`), and take it in the crate with `name.workspace = true`.
+2. Add its row, and a row for every crate it brings in, to [licenses/rust-crates.md](licenses/rust-crates.md), with versions and licenses read from `cargo metadata --locked`. Confirm each license is compatible with MIT.
+3. For a direct dependency of `ownrmm-agent-core` or `ownrmm-agent`, add a row to [licenses/agent-dependencies.md](licenses/agent-dependencies.md) saying why the agent needs it. Every crate there runs as `SYSTEM` on every endpoint, so the bar is high.
+
+From `P0.6` the database tests will need a disposable database whose name contains `test`; this section gains the commands when that step lands.
+
+## Web
+
+From `web/`.
+
+```sh
+pnpm dev                          # the development server, on http://localhost:5173
+pnpm check && pnpm lint && pnpm test && pnpm build
+pnpm format                       # fixes what the Prettier half of pnpm lint reports
+pnpm e2e                          # Chromium, Firefox and WebKit, desktop and phone
+pnpm e2e e2e/placeholder.e2e.ts --project chromium
+pnpm preview                      # serves build/ with the security headers, to look at by hand
+```
+
+The browser tests run against the production build, so run `pnpm build` first. They start `scripts/serve-build.js` on `127.0.0.1:4197` (`E2E_PORT` changes the port), which sends the console's security headers. File arguments come before `--project`.
+
+Rules the build and the tests enforce:
+
+- **A strict Content-Security-Policy, with no inline script or style.** `pnpm build` ends with `scripts/check-csp.js`, which fails on an inline `<script>` or `<style>`, a `style` attribute or `style:` directive, an inline event handler, an `{@html}` tag, or anything loaded from another origin. Use classes; dynamic sizes and colours are SVG attributes or generated classes.
+- **SvelteKit's one inline script is moved to a file** by `scripts/externalize-boot.js` after `vite build`, and its route announcer's inline style is removed by `scripts/announcer-style.ts`. If a SvelteKit upgrade changes either, the build fails there.
+- **No request leaves the console's own origin:** no CDN, no third-party font, no analytics. The browser tests fail on any such request and on any console error.
+- **WCAG 2.2 AA in both colour schemes,** checked with `@axe-core/playwright`.
+- **Exact pins, and the host's baseline versions.** A package the owner's host baseline names uses the baseline version ([AGENTS.md](AGENTS.md#14-toolchain)). Record a new package in [licenses/web-packages.md](licenses/web-packages.md).
+- **`web/src/lib/api/` is generated** from `ownrmm-proto` (from `P0.5`). Never edit it by hand.
+
+SvelteKit 3 keeps its options in [web/vite.config.ts](web/vite.config.ts), not `svelte.config.js`. Components use runes.
+
+## Shell scripts
+
+```sh
+shellcheck scripts/*.sh
+```
+
+## Before you commit
+
+1. Run the gate for every area you changed: the Rust block, the web block, or both ([AGENTS.md](AGENTS.md#4-git) has the full list).
+2. Run `git status` and stage explicit paths. Nothing under `artifacts/`, `target/` or `node_modules/` is committed, and no secret ever is. `.gitignore` also ignores key files (`*.pem`, `*.key` and similar), so a fixture with such a name is silently left out: check `git status --short --ignored <dir>` after adding fixtures.
+3. Write a short imperative summary line and a brief body saying what changed and why, naming the `BUILD.md` step.
+
+Work happens on `main`. The source is mirrored on [GitHub](https://github.com/dunamismax/ownrmm) and [Codeberg](https://codeberg.org/dunamismax/ownrmm); bug reports are welcome on either.

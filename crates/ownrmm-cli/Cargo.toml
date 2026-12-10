@@ -1,0 +1,16 @@
+[package]
+name = "ownrmm-cli"
+description = "The OwnRMM operator tool: bootstrap, tokens, the offline release signer and the audit verifier."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ownrmm-proto.workspace = true
+ownrmm-db.workspace = true
+
+[lints]
+workspace = true

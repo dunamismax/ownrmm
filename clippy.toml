@@ -1,0 +1,5 @@
+# Workspace-wide clippy configuration. The pure crates (ownrmm-proto and
+# ownrmm-policy) carry their own clippy.toml, which repeats these two lines and
+# adds the purity bans; scripts/check-workspace.sh keeps the copies in step.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

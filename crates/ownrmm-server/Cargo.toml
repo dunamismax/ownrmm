@@ -1,0 +1,17 @@
+[package]
+name = "ownrmm-server"
+description = "The OwnRMM server: the operator API, the agent channel, sign-in, the scheduler and alerts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ownrmm-proto.workspace = true
+ownrmm-policy.workspace = true
+ownrmm-db.workspace = true
+
+[lints]
+workspace = true

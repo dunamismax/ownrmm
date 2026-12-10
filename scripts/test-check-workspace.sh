@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Proves scripts/check-workspace.sh fails when it should. Each case copies the
+# workspace to a scratch directory, breaks one rule there, and expects the
+# check to fail with the message for that rule. A few cases break nothing and
+# expect a pass, so a check that refuses everything is caught too.
+#
+# Third-party crates are stood in for by empty local crates of the same name
+# (the checks go by name), so the whole test runs offline in a few seconds and
+# never touches the real workspace.
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CHECK="$ROOT/scripts/check-workspace.sh"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/ownrmm-check-workspace.XXXXXX")"
+trap 'rm -rf "$SCRATCH"' EXIT
+
+WORK=""
+cases=0
+failures=0
+
+# Starts a case: a fresh copy of the workspace, without build output.
+new_case() {
+  cases=$((cases + 1))
+  WORK="$SCRATCH/case-$cases"
+  mkdir -p "$WORK"
+  cp "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/clippy.toml" "$ROOT/rust-toolchain.toml" "$WORK/"
+  cp -R "$ROOT/crates" "$WORK/crates"
+}
+
+# Adds one line to a table of a crate's manifest, creating the table if needed.
+add_dep() {
+  local manifest="$WORK/crates/$1/Cargo.toml" header="$2" line="$3"
+  if grep -Fxq -- "$header" "$manifest"; then
+    awk -v h="$header" -v l="$line" '{ print } $0 == h { print l }' "$manifest" > "$manifest.new"
+    mv "$manifest.new" "$manifest"
+  else
+    printf '\n%s\n%s\n' "$header" "$line" >> "$manifest"
+  fi
+}
+
+# Adds one line to the root [workspace.dependencies].
+add_workspace_dep() {
+  awk -v l="$1" '{ print } $0 == "[workspace.dependencies]" { print l }' "$WORK/Cargo.toml" > "$WORK/Cargo.toml.new"
+  mv "$WORK/Cargo.toml.new" "$WORK/Cargo.toml"
+}
+
+# Creates an empty local crate standing in for a third-party crate of that name.
+fake_crate() {
+  local name="$1"
+  mkdir -p "$WORK/fake/$name/src"
+  printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n' "$name" > "$WORK/fake/$name/Cargo.toml"
+  printf '//! A stand-in.\n' > "$WORK/fake/$name/src/lib.rs"
+  add_workspace_dep "$name = { path = \"fake/$name\" }"
+}
+
+relock() {
+  (cd "$WORK" && cargo generate-lockfile --offline --quiet)
+}
+
+run_check() {
+  OWNRMM_WORKSPACE_ROOT="$WORK" "$CHECK" 2>&1
+}
+
+expect_pass() {
+  local label="$1" output
+  if output="$(run_check)"; then
+    echo "ok    passes: $label"
+  else
+    failures=$((failures + 1))
+    echo "FAIL  should pass: $label"
+    printf '      %s\n' "${output//$'\n'/$'\n'      }"
+  fi
+}
+
+expect_fail() {
+  local label="$1" fragment="$2" output
+  if output="$(run_check)"; then
+    failures=$((failures + 1))
+    echo "FAIL  should be refused: $label"
+  elif ! grep -Fq -- "$fragment" <<< "$output"; then
+    failures=$((failures + 1))
+    echo "FAIL  refused for the wrong reason: $label (wanted '$fragment')"
+    printf '      %s\n' "${output//$'\n'/$'\n'      }"
+  else
+    echo "ok    refused: $label"
+  fi
+}
+
+new_case
+expect_pass "the workspace as it is"
+
+new_case
+mkdir -p "$WORK/crates/ownrmm-extra/src"
+sed 's/^name = "ownrmm-db"$/name = "ownrmm-extra"/' "$WORK/crates/ownrmm-db/Cargo.toml" > "$WORK/crates/ownrmm-extra/Cargo.toml"
+expect_fail "an eighth crate" "A new crate needs the owner's approval"
+
+new_case
+add_workspace_dep 'serde = "1"'
+add_dep ownrmm-proto '[dependencies]' 'serde.workspace = true'
+expect_fail "a third-party crate that is not pinned exactly" "at an exact version"
+
+new_case
+add_dep ownrmm-proto '[dependencies]' 'serde = "=1.0.0"'
+expect_fail "a dependency declared outside [workspace.dependencies]" "is taken with 'name.workspace = true'"
+
+new_case
+add_dep ownrmm-agent-core '[dependencies]' 'ownrmm-db.workspace = true'
+relock
+expect_fail "the agent core depending on the database layer" "the agent never links the database layer or the server"
+
+new_case
+fake_crate sqlx
+add_dep ownrmm-agent '[dev-dependencies]' 'sqlx.workspace = true'
+relock
+expect_fail "the agent reaching sqlx through a dev dependency" "the agent never links the database layer or the server"
+
+new_case
+fake_crate native-tls
+add_dep ownrmm-agent "[target.'cfg(windows)'.dependencies]" 'native-tls.workspace = true'
+relock
+expect_fail "the agent linking an operating system's TLS stack on Windows only" "never uses the operating system's TLS stack or trust store"
+
+new_case
+add_dep ownrmm-server '[dependencies]' 'ownrmm-agent-core.workspace = true'
+relock
+expect_fail "the server depending on an agent crate" "nothing on the server side depends on an agent crate"
+
+new_case
+add_dep ownrmm-policy '[dependencies]' 'ownrmm-db.workspace = true'
+relock
+expect_fail "the policy crate depending on the database layer" "ownrmm-policy depends on ownrmm-proto only"
+
+new_case
+fake_crate tokio
+add_dep ownrmm-proto '[dev-dependencies]' 'tokio.workspace = true'
+relock
+expect_fail "a pure crate with an async runtime in its tests" "a pure crate has no async runtime"
+
+new_case
+fake_crate getrandom
+add_dep ownrmm-policy '[build-dependencies]' 'getrandom.workspace = true'
+relock
+expect_fail "a pure crate reading the system's randomness" "a pure crate is passed its time and randomness"
+
+new_case
+fake_crate getrandom
+add_dep ownrmm-policy '[dev-dependencies]' 'getrandom.workspace = true'
+relock
+expect_pass "a pure crate whose tests alone use the system's randomness"
+
+new_case
+printf 'pub fn now() -> std::time::Instant {\n    std::time::Instant::now()\n}\n' >> "$WORK/crates/ownrmm-policy/src/lib.rs"
+expect_fail "a pure crate reading the clock" "is a pure crate: no file system"
+
+new_case
+printf 'pub async fn later() {}\n' >> "$WORK/crates/ownrmm-proto/src/lib.rs"
+expect_fail "a pure crate with async code" "is a pure crate: no file system"
+
+new_case
+printf '# drift\n' >> "$WORK/crates/ownrmm-policy/clippy.toml"
+expect_fail "the two purity clippy.toml files differing" "must be identical to"
+
+new_case
+grep -v 'Instant::now' "$WORK/crates/ownrmm-proto/clippy.toml" > "$WORK/crates/ownrmm-proto/clippy.toml.new"
+mv "$WORK/crates/ownrmm-proto/clippy.toml.new" "$WORK/crates/ownrmm-proto/clippy.toml"
+cp "$WORK/crates/ownrmm-proto/clippy.toml" "$WORK/crates/ownrmm-policy/clippy.toml"
+expect_fail "a purity ban removed from both clippy.toml files" "no longer bans"
+
+new_case
+fake_crate sqlx
+add_dep ownrmm-server '[dependencies]' 'sqlx.workspace = true'
+relock
+expect_fail "the server depending on sqlx directly" "only ownrmm-db depends on sqlx directly"
+
+new_case
+fake_crate sqlx
+add_dep ownrmm-db '[dependencies]' 'sqlx.workspace = true'
+relock
+expect_pass "ownrmm-db depending on sqlx, and the server reaching it through ownrmm-db"
+
+new_case
+grep -v -e '^\[lints\]$' -e '^workspace = true$' "$WORK/crates/ownrmm-db/Cargo.toml" > "$WORK/crates/ownrmm-db/Cargo.toml.new"
+mv "$WORK/crates/ownrmm-db/Cargo.toml.new" "$WORK/crates/ownrmm-db/Cargo.toml"
+expect_fail "a crate that does not inherit the workspace lints" "must hold '[lints]' with 'workspace = true'"
+
+new_case
+grep -v '^unwrap_used' "$WORK/crates/ownrmm-agent/Cargo.toml" > "$WORK/crates/ownrmm-agent/Cargo.toml.new"
+mv "$WORK/crates/ownrmm-agent/Cargo.toml.new" "$WORK/crates/ownrmm-agent/Cargo.toml"
+expect_fail "the agent's lint tables drifting from the workspace's" "must repeat the root [workspace.lints.clippy]"
+
+new_case
+sed 's/^unsafe_code = "forbid"$/unsafe_code = "deny"/' "$WORK/Cargo.toml" > "$WORK/Cargo.toml.new"
+mv "$WORK/Cargo.toml.new" "$WORK/Cargo.toml"
+expect_fail "the workspace no longer forbidding unsafe" 'must hold unsafe_code = "forbid"'
+
+new_case
+printf 'pub fn peek(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n' >> "$WORK/crates/ownrmm-server/src/main.rs"
+expect_fail "unsafe code in the server" "unsafe code lives only under"
+
+new_case
+sed 's|^fn main() {}$|#![allow(unsafe_code)]\nfn main() {}|' "$WORK/crates/ownrmm-agent/src/main.rs" > "$WORK/crates/ownrmm-agent/src/main.rs.new"
+mv "$WORK/crates/ownrmm-agent/src/main.rs.new" "$WORK/crates/ownrmm-agent/src/main.rs"
+expect_fail "the agent allowing unsafe outside src/os/" "unsafe code lives only under"
+
+new_case
+printf '#[cfg(windows)]\npub fn only_here() {}\n' >> "$WORK/crates/ownrmm-agent-core/src/lib.rs"
+expect_fail "the agent core naming an operating system in cfg" "names an operating system in cfg outside"
+
+new_case
+printf 'pub fn family() -> bool {\n    cfg!(target_os = "macos")\n}\n' >> "$WORK/crates/ownrmm-agent/src/main.rs"
+expect_fail "the agent naming an operating system in cfg! outside src/os/" "names an operating system in cfg outside"
+
+new_case
+mkdir -p "$WORK/crates/ownrmm-agent/src/os"
+printf '#![allow(unsafe_code)]\n#[cfg(windows)]\npub fn peek(p: *const u8) -> u8 {\n    // SAFETY: a stand-in for the test.\n    unsafe { *p }\n}\n' > "$WORK/crates/ownrmm-agent/src/os/windows.rs"
+expect_pass "unsafe and operating-system cfg under the agent's src/os/"
+
+echo
+if [[ "$failures" -gt 0 ]]; then
+  echo "$failures of $cases cases FAILED."
+  exit 1
+fi
+echo "All $cases cases passed."

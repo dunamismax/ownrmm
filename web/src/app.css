@@ -1,0 +1,57 @@
+@import 'tailwindcss';
+
+/*
+ * The skeleton's colours, light and dark, from one set of variables. The console's real design
+ * tokens arrive with docs/design.md (P1.8); until then these keep the placeholder readable at
+ * WCAG 2.2 AA in both colour schemes, which e2e/placeholder.e2e.ts checks.
+ */
+:root {
+	color-scheme: light dark;
+	--surface: oklch(0.985 0.002 250);
+	--ink: oklch(0.21 0.02 255);
+	--muted: oklch(0.42 0.02 255);
+	--line: oklch(0.86 0.01 255);
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--surface: oklch(0.17 0.015 255);
+		--ink: oklch(0.95 0.005 250);
+		--muted: oklch(0.76 0.015 255);
+		--line: oklch(0.34 0.02 255);
+	}
+}
+
+@theme inline {
+	--color-surface: var(--surface);
+	--color-ink: var(--ink);
+	--color-muted: var(--muted);
+	--color-line: var(--line);
+	--font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+}
+
+@layer base {
+	body {
+		background-color: var(--surface);
+		color: var(--ink);
+		font-family: var(--font-sans);
+	}
+
+	/*
+	 * SvelteKit's route announcer, hidden from sight and kept for screen readers. SvelteKit sets
+	 * these as a style attribute, which the Content-Security-Policy refuses;
+	 * scripts/announcer-style.ts removes the attribute at build time and these rules replace it.
+	 */
+	#svelte-announcer {
+		position: absolute;
+		left: 0;
+		top: 0;
+		clip: rect(0 0 0 0);
+		clip-path: inset(50%);
+		overflow: hidden;
+		white-space: nowrap;
+		width: 1px;
+		height: 1px;
+	}
+}

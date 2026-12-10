@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ownrmm-proto",
+    "crates/ownrmm-policy",
+    "crates/ownrmm-db",
+    "crates/ownrmm-server",
+    "crates/ownrmm-agent-core",
+    "crates/ownrmm-agent",
+    "crates/ownrmm-cli",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+repository = "https://github.com/dunamismax/ownrmm"
+publish = false
+
+# Every dependency of every crate is declared here and taken with
+# `name.workspace = true`.
+#
+# A third-party crate is pinned exactly (`name = "=1.2.3"`), and recorded in
+# licenses/rust-crates.md in the same commit (AGENTS.md section 12). A direct
+# dependency of an agent crate also gets a line in licenses/agent-dependencies.md
+# saying why the agent needs it (AGENTS.md section 3).
+# scripts/check-workspace.sh refuses a version requirement that is not exact.
+#
+# No third-party crate is pinned yet: each is chosen at first use.
+[workspace.dependencies]
+ownrmm-proto = { path = "crates/ownrmm-proto" }
+ownrmm-policy = { path = "crates/ownrmm-policy" }
+ownrmm-db = { path = "crates/ownrmm-db" }
+ownrmm-agent-core = { path = "crates/ownrmm-agent-core" }
+
+# `unsafe` is forbidden in every crate but one. ownrmm-agent cannot inherit
+# this table, because `forbid` cannot be relaxed: it repeats the table in its own
+# manifest with `unsafe_code = "deny"`, and allows `unsafe` only under its
+# src/os/ (AGENTS.md section 8). scripts/check-workspace.sh keeps the two tables
+# in step, so change both together.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

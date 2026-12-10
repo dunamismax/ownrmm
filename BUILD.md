@@ -10,14 +10,14 @@ What is left to build for OwnRMM 1.0, and where it stands. Start with **Now**, t
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 0 · Foundations**, not started. |
-| **Next step** | **`P0.1`** (the workspace skeleton), alone, because every other step builds in it. After it, side by side: `P0.2` (CI, Track O) and `P0.4` (the four specs, Track P). Windows 7 is out of the project (D-26), so Phase 0 has no Windows proof: the agent's platform checks happen in `P1.5` and `P1.6`. |
+| **Current phase** | **Phase 0 · Foundations**, in progress: `P0.1` is done, five steps remain. |
+| **Next step** | **`P0.2`** (CI, Track O) and **`P0.4`** (the four specs, Track P): both are ready and touch different files, so they can run side by side. A single session takes `P0.2` first, so that every later push is checked on Linux and Windows. After both: `P0.5`, `P0.6` and `P0.7` (Wave 3), with one small commit pinning their crates first. |
 | **In progress** | None. |
 | **Background run** | None. |
 | **Waiting on the owner** | Nothing blocks Phase 0: the owner answered Q-1 to Q-20 on 2026-12-10 and added Q-21 to Q-24. Before `P1.6`: the Hyper-V lab with Windows 10, Windows 11 and Windows Server 2019 or later VMs, reachable over the tailnet (Q-5, Q-21). At `P1.9`: the business domain's name and a Cloudflare token scoped to that zone (Q-2, Q-19). |
 | **Live site** | Not deployed. `ownrmm.com` has no DNS records (checked with `dig`, 2026-12-10). |
-| **`main`** | Three documents: `README.md`, `AGENTS.md` and this file. No code, no `LICENSE` file and no CI yet. |
-| **Last updated** | 2026-12-10 (the owner answered every open question and dropped Windows 7 from the project, D-26). |
+| **`main`** | The workspace skeleton: seven empty crates on Rust `1.99.1`, `scripts/check-workspace.sh`, a placeholder console in `web/` on the host's baseline versions, `LICENSE`, `CONTRIBUTING.md` and `licenses/`. No feature, no third-party crate, no CI and no spec yet. |
+| **Last updated** | 2026-12-10 (`P0.1` finished and moved to `docs/build-history.md`). |
 
 ## The 1.0 product
 
@@ -140,7 +140,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 
 ## Phase overview
 
-- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
+- [ ] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`, done), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site placeholder (`P0.7`).
 - [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`), operators, roles and step-up (`P1.2`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`) and the first deploy (`P1.9`). **Meets the first usable milestone.**
 - [ ] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
@@ -167,7 +167,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 
 | Wave | Session 1 | Session 2 | Session 3 |
 | --- | --- | --- | --- |
-| **Wave 1** | `P0.1` (alone: it creates the workspace every other step builds in) | | |
+| **Wave 1** (done) | `P0.1` (alone: it creates the workspace every other step builds in) | | |
 | **Wave 2** | `P0.2` (Track O) | `P0.4` (Track P, specs) | |
 | **Wave 3** | `P0.5` (Track P) | `P0.6` (Track D) | `P0.7` (Track W) |
 | **Wave 4** | `P1.1`, then `P1.2` (Track S) | `P1.5`, then `P1.6` (Track A) | `P1.8` (Track W) |
@@ -210,21 +210,14 @@ Later phases publish their waves here when they open. The pattern repeats: **Tra
 
 ## Phase 0 · Foundations
 
-Everything later phases stand on: a workspace that builds, checks that run on every push, proof that the hardest platform is reachable, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase.
-
-- [ ] **P0.1 · Workspace skeleton and pinned toolchains** · Track O, alone · Depends on: none
-  - [ ] `LICENSE` holds the MIT text with the copyright line `Copyright (c) 2026 Stephen Sawyer`, worded as in the owner's other MIT repositories, and `README.md` links to it. `.gitignore` covers build output, `node_modules/`, `artifacts/`, `.env` files and key material. `.gitattributes` keeps LF line endings, with CRLF only where a Windows file type needs it.
-  - [ ] `rust-toolchain.toml` pins Rust `1.99.1` with `clippy` and `rustfmt`. The root `Cargo.toml` is a workspace of the seven crates in [AGENTS.md](AGENTS.md#6-stack-and-layout), edition 2024, each compiling with a doc comment and nothing else, with `[workspace.lints]` (`unsafe_code` forbidden everywhere except the agent's operating-system backends) and exact-pinned `[workspace.dependencies]`.
-  - [ ] `scripts/check-workspace.sh` fails when a crate breaks a dependency wall of [AGENTS.md](AGENTS.md#6-stack-and-layout): the agent crates never reach `sqlx` or `ownrmm-db`, the server never depends on an agent crate, and `ownrmm-proto` and `ownrmm-policy` have no I/O or async dependency. It checks normal, build and dev dependencies on every target.
-  - [ ] `web/` is a SvelteKit 3 project on the host's baseline versions (read from `config/web-platform.json` on the host over SSH, Q-7) with `@sveltejs/adapter-static`: one placeholder page, a strict Content-Security-Policy with a build check that fails on inline script or style, Vitest, and Playwright with `@axe-core/playwright`.
-  - [ ] `CONTRIBUTING.md` says how to set up a machine and run each gate. `licenses/` records every third-party crate and package with its exact version and license.
-  - [ ] Every command in [AGENTS.md](AGENTS.md#7-commands) that applies yet has been run, and that section and its toolchain table are corrected to match what was pinned.
+Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton) is finished and in `docs/build-history.md`.
 
 - [ ] **P0.2 · Continuous integration** · Track O · Depends on: P0.1
   - [ ] GitHub Actions runs on every push to `main`, behind a path filter: the Rust gate on Linux (against `postgres:18`), on `windows-latest` and on `macos-latest`; the web gate; and a build of `ownrmm-agent` for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` (D-26).
   - [ ] Toolchain versions are read from `rust-toolchain.toml`, `web/.node-version` and `packageManager`, and repeated nowhere in a workflow. Every third-party action is pinned to a commit.
   - [ ] `actionlint`, `shellcheck` and the path filter's own tests run in CI. A push that changes only prose runs the filter alone.
   - [ ] The workflow's token is read-only and no secret is available to it yet.
+  - Note (from `P0.1`): the Rust gate includes `./scripts/check-workspace.sh` (it needs `jq`) and `./scripts/test-check-workspace.sh`; the web gate includes `pnpm e2e`, which needs `pnpm exec playwright install --with-deps` on a Linux runner. The path filter needs rules for the root `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml` and each crate's `clippy.toml`. The repository is public (`gh repo view`, 2026-12-10), so standard runners cost nothing.
 
 - [ ] **P0.4 · The four specs** · Track P · Depends on: none
   - [ ] `docs/spec/threat-model.md`: what is protected, who attacks, where the trust boundaries are, and one table that says exactly what an attacker can do after taking each of: an enrollment token, one endpoint, an operator's session in each role, the public agent endpoint, the server process, the database, the host, the CI pipeline, and the release signing key. Every control names the test or check that will prove it, and every remaining risk is stated plainly, including the owner's instance sharing `ubuntu-vm` with public sites through 1.0 (R-6, Q-4).
@@ -484,6 +477,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-10 · `P0.1` finished: the workspace skeleton and pinned toolchains (pushed; nothing to deploy).**
+
+- **Built:** `LICENSE` (MIT), `.gitignore`, `.gitattributes`; a Cargo workspace of seven crates on Rust `1.99.1` that compile with a doc comment and nothing else; `scripts/check-workspace.sh` and its own test; `web/` as a static SvelteKit `3.4.0` placeholder on the host baseline; `CONTRIBUTING.md`; and `licenses/`. `AGENTS.md` sections 4, 6, 7, 8, 13 and 14 now say what was actually run and pinned. The step is in `docs/build-history.md`.
+- **Chosen here, within the plan** (each is in `AGENTS.md`): no third-party crate is pinned until first use; `unwrap` and `expect` are clippy errors outside tests; `ownrmm-agent` carries its own lint tables because `forbid` cannot be relaxed; the wall script also refuses an eighth crate, a direct `sqlx` dependency outside `ownrmm-db`, and any operating-system TLS crate in the agent (D-10).
+- **The console under the strict policy:** SvelteKit writes an inline start-up script and an inline style on its route announcer. The build moves the first into a file and strips the second, then `scripts/check-csp.js` fails on anything inline or third-party. The security headers are listed once, in `web/scripts/lib/security-headers.js`.
+- **Not done, on purpose:** no CI (`P0.2`), no `site/` (`P0.7`), no `docs/spec/` (`P0.4`). The Rust skeleton was built and tested on macOS only; Windows and Linux first build it in `P0.2`'s CI.
+- **Next:** `P0.2` and `P0.4`, in either order or side by side. A single session takes `P0.2` first, so that every later push is checked on Linux and Windows.
+
 **2026-12-10 · The owner answered every open question and dropped Windows 7 (docs only; no code yet).**
 
 - **Windows 7 is out (D-26):** no Windows 7 machine moves over from Datto. With the owner's approval `P0.3` (the Windows 7 proof) and `P1.7` (the Windows 7 agent) are deleted, `P2.3` became third-party antivirus and the Defender handover, and R-1 is retired. The floor is Windows 10 1809, Windows 11 and Server 2019, on x64 and ARM64 only. D-1, D-9, D-10 and D-18 were reworded to match; rustls with compiled-in roots stays. The crypto-provider and static-CRT checks moved to `P1.5` and `P1.6`.
@@ -498,11 +499,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Decoupled script backpressure (`P0.4`, `P1.4`, `P1.6`):** reworded `P1.4`'s streaming criterion so backpressure from a slow or backgrounded browser tab never reaches the endpoint's child-process pipe (which would stall `powershell.exe`/`cmd.exe` until timeout), and required `P1.6` to keep draining stdout/stderr past the Q-11 cap.
 - **Portable admin origin (`Q-19`) and Windows 7 CRT/import checks (`P0.3`, `R-2`):** shifted `Q-19`'s default from a machine-specific `ubuntu-vm.<tailnet>.ts.net` name (which would break passkeys if `Q-4` moves the control plane) to a host-independent business subdomain over tailnet IP with ACME DNS-01; sharpened `P0.3` to verify `/MT` static CRT consistency and check PE imports for Win8+ symbols such as `ProcessPrng` (`bcryptprimitives.dll`).
 - **Shared-checkout git sync and Wave 3 deps (`BUILD.md`, `AGENTS.md`, `P0.5`):** replaced unconditional `git pull --rebase` (which aborts on another active track's dirty files) with fetch-then-push when `origin/main` is an ancestor and clean-tree rebase when diverged, forbade `--autostash`/`git stash` with active peers, added pre-wave dependency-pinning commits before Wave 3, and gated the TypeScript generator behind an optional feature so it stays out of `ownrmm-agent`.
-
-**2026-12-10 · The plan reviewed and the three foundational documents written (no code; nothing deployed).**
-
-- **Written:** `README.md`, `AGENTS.md` and this file, from the owner's plan of the same day, in the form of the owner's other repositories (elchess, Spring Tide, Rust From The Ground Up, C From The Ground Up, RiverMind Poker, FeltPrep). `origin` now pushes to both GitHub and Codeberg.
-- **Changed from the plan, each for a stated reason:** the Windows 7 proof moved from Phase 1 to `P0.3` (R-1, R-2). Steps were added for things the plan's feature list had and its phases did not: metrics and monitors (`P2.6`), schedules and triggers (`P2.7`), signed-script mode (`P4.6`), OpenID Connect (`P5.4`) and operations (`P6.3`). The agent and operator APIs listen on separate loopback ports (`P1.1`). Everything else the review raised is an open question with a proposed default (Q-5 to Q-20), not a change.
-- **Checked today:** Rust `1.99.1`, Node `26.13.1` and pnpm `12.18.0` are installed on the Mac. Both remotes exist and were empty. `ownrmm.com` has no DNS records. Rust's `*-win7-windows-msvc` targets are Tier 3 with no prebuilt standard library, and the standard Windows targets need Windows 10 (rustc book). rustls uses `aws-lc-rs` by default, which needs cmake to build, with `ring` as the alternative (rustls documentation). Azure Trusted Signing is now Artifact Signing, USD 9.99 a month on the Basic plan (Microsoft's pricing page).
-- **Not checked:** the host. The plan's release path and ports are unverified against the platform contract, and `4330` is known to be taken. No library version beyond the three toolchains has been looked up; `P0.1` pins them.
-- **Next:** `P0.1`. What the owner is asked for first is under **Waiting on the owner** in **Now**.
