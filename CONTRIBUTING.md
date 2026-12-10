@@ -134,9 +134,13 @@ curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-a
 
 # Sign in as the console would. A request that changes something carries the operator origin.
 # The code is what an authenticator app shows for the TOTP secret that bootstrap printed.
-curl -i -c cookies.txt -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' \
+curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' \
   -H "origin: $OWNRMM_OPERATOR_ORIGIN" \
   -d '{"email":"you@example.test","password":"<the password>","totp":"<the six digits>"}' http://127.0.0.1:4432/api/v1/session
+
+# The answer's set-cookie header holds the session. Send it back by hand; do not save it to a file in the checkout.
+curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-address: 127.0.0.1' \
+  -H 'cookie: __Host-ownrmm_session=<value>' http://127.0.0.1:4432/api/v1/session
 ```
 
 - **There is no default operator and no sign-up.** `ownrmm-cli bootstrap` creates the first operator of an instance and refuses to make a second. It reads `OWNRMM_DATABASE_URL` and `OWNRMM_SEALING_KEYS`, as the server does, and prints the generated password and TOTP secret to standard output once. Signing in needs both.

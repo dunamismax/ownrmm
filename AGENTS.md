@@ -266,7 +266,7 @@ OWNRMM_MIGRATION_DATABASE_URL=... cargo run -p ownrmm-cli --locked -- audit veri
 The server and the operator tool (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P1.1` and `P1.2a`). It reads every setting from its environment; [CONTRIBUTING.md](CONTRIBUTING.md#the-server) lists them and [docs/security.md](docs/security.md) says what each enforces.
 
 ```sh
-cargo test -p ownrmm-server --locked            # 80 tests, about 7 s; 10 use OWNRMM_TEST_DATABASE_URL and print SKIPPED without it
+cargo test -p ownrmm-server --locked            # 80 tests, about 7 s; 11 use OWNRMM_TEST_DATABASE_URL and print SKIPPED without it
 cargo test -p ownrmm-cli --locked               # 10 tests, about 11 s: one waits 10 s for a database that never answers
 
 # A throwaway database, provisioned and migrated as the host's is, and the server on it.
