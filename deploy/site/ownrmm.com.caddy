@@ -1,0 +1,63 @@
+# ownrmm.com: the OwnRMM project site (BUILD.md, P0.7). Static files with no JavaScript, served
+# by Caddy straight from the live release; there is no unit, no port and no database.
+#
+# Installed as /etc/caddy/sites/ownrmm.com.caddy by deploy/site/cutover.sh, only through the
+# host's caddy-apply, and loaded by the host's main Caddyfile (`import /etc/caddy/sites/*.caddy`),
+# which this file never replaces. DNS for both names points straight at the host (Cloudflare
+# "DNS only"), so Caddy obtains and renews the certificates itself.
+#
+# The headers are site/scripts/lib/security-headers.js, written out here. site/scripts/smoke.js
+# compares every answer with that file, on 200, 304, 404 and 405 alike, so a header that drifts
+# fails the deploy. No access log: the site promises no analytics, and the log would hold every
+# reader's address.
+
+(ownrmm-site-headers) {
+	header {
+		Content-Security-Policy "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		-Server
+	}
+}
+
+www.ownrmm.com {
+	import ownrmm-site-headers
+	redir https://ownrmm.com{uri} permanent
+}
+
+ownrmm.com {
+	import ownrmm-site-headers
+	encode zstd gzip
+
+	# The site takes no input: a read, or nothing.
+	request_body {
+		max_size 1KB
+	}
+	@not_a_read not method GET HEAD
+	header @not_a_read Allow "GET, HEAD"
+	respond @not_a_read 405
+
+	# SvelteKit names a file under /_app/immutable/ for a hash of its content, so it never
+	# changes. Everything else is revalidated each time, cheaply, with its ETag.
+	@immutable path /_app/immutable/*
+	header @immutable Cache-Control "public, max-age=31536000, immutable"
+	@revalidate not path /_app/immutable/*
+	header @revalidate Cache-Control "no-cache"
+
+	# A page is written as name.html (trailingSlash 'never'); there is no fallback page.
+	root * /srv/www/ownrmm.com/current/build
+	try_files {path} {path}.html
+	file_server
+
+	# A path with no file is a plain 404, as scripts/serve-build.js answers in the browser tests.
+	handle_errors {
+		import ownrmm-site-headers
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		respond "{err.status_text}"
+	}
+}

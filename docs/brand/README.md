@@ -16,9 +16,9 @@ The mark is a ring with a gap at the upper right and a dot in the gap. The ring 
 | `wordmark-light.svg`, `wordmark-dark.svg` | *OwnRMM*, its letters drawn as paths | The site's heading |
 | `hero-light.svg`, `hero-dark.svg` | The fleet, the console and the database | The site's header |
 | `banner-light.svg`, `banner-dark.svg` | The wordmark beside a small fleet | The top of the README |
-| `social-card.svg`, `social-card.png` | 1200 × 630 link preview | GitHub's social preview, uploaded by hand under the repository's settings; the site's `og:image` once it has a public address |
+| `social-card.svg`, `social-card.png` | 1200 × 630 link preview | GitHub's social preview, uploaded by hand under the repository's settings; the site's `og:image`, copied into `site/static/` |
 
-`favicon.ico` (16, 32 and 48 px) and `apple-touch-icon.png` are written straight into `site/static/` and `web/static/`. Each light and dark pair is chosen by the reader's colour scheme with `<picture>` and `prefers-color-scheme`, which needs no script.
+`favicon.ico` (16, 32 and 48 px) and `apple-touch-icon.png` are written straight into `site/static/` and `web/static/`, and `social-card.png` is copied into `site/static/`. Each light and dark pair is chosen by the reader's colour scheme with `<picture>` and `prefers-color-scheme`, which needs no script.
 
 ## The palette
 

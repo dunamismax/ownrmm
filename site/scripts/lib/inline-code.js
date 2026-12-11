@@ -24,6 +24,30 @@ const LOADING_ATTRIBUTES = new Map([
 ]);
 
 /**
+ * `<link>` relations that only name another address and never make the browser fetch it. A link
+ * is exempt only when every one of its relations is here, so a relation this list does not know
+ * (a stylesheet, an icon, a preload, a manifest) is still checked.
+ */
+const NAMING_RELATIONS = new Set([
+	'canonical',
+	'author',
+	'license',
+	'me',
+	'bookmark',
+	'next',
+	'prev'
+]);
+
+/**
+ * @param {Map<string, string>} attributes a `<link>`'s attributes
+ * @returns {boolean} whether the link only names an address
+ */
+function onlyNames(attributes) {
+	const relations = (attributes.get('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+	return relations.length > 0 && relations.every((relation) => NAMING_RELATIONS.has(relation));
+}
+
+/**
  * @param {string} attributeText
  * @returns {Map<string, string>}
  */
@@ -92,6 +116,7 @@ export function findHtmlViolations(html) {
 				violations.push(`a javascript: URL in ${name} on <${tag}>`);
 			}
 		}
+		if (tag === 'link' && onlyNames(attributes)) continue;
 		for (const name of LOADING_ATTRIBUTES.get(tag) ?? []) {
 			const value = attributes.get(name);
 			if (value === undefined) continue;

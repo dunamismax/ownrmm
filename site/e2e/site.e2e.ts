@@ -1,5 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { CONTENT_SECURITY_POLICY, SECURITY_HEADERS } from '../scripts/lib/security-headers.js';
 
 const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
@@ -28,6 +30,15 @@ for (const colorScheme of ['light', 'dark'] as const) {
 				await expect(page.getByRole('heading', { level: 2, name })).toBeVisible();
 			}
 			await expect(page.getByText('There is nothing to install yet.')).toBeVisible();
+			// A link to the site names its one origin, and its preview is the site's own social card.
+			await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
+				'href',
+				'https://ownrmm.com/'
+			);
+			await expect(page.locator('meta[property="og:image"]')).toHaveAttribute(
+				'content',
+				'https://ownrmm.com/social-card.png'
+			);
 			await expect(
 				page.getByRole('link', { name: 'github.com/dunamismax/ownrmm' })
 			).toHaveAttribute('href', 'https://github.com/dunamismax/ownrmm');
@@ -110,6 +121,7 @@ test('every response carries the security headers, and a path with no file is a 
 		'/wordmark-dark.svg',
 		'/hero-light.svg',
 		'/hero-dark.svg',
+		'/social-card.png',
 		'/robots.txt'
 	]) {
 		const response = await request.get(path);
@@ -157,4 +169,17 @@ test('the policy refuses any script, even one from the site itself', async ({ pa
 		};
 	});
 	expect(outcome).toEqual({ inlineRan: false, external: 'refused', position: 'static' });
+});
+
+test('the smoke check that every deploy runs passes against the build', async ({
+	baseURL
+}, testInfo) => {
+	// It uses no browser, so one project is enough.
+	test.skip(testInfo.project.name !== 'chromium', 'runs in the chromium project only');
+	// The same script checks the live site through Caddy on every deploy (deploy/site/cutover.sh).
+	const { stdout } = await promisify(execFile)(process.execPath, [
+		'scripts/smoke.js',
+		baseURL ?? ''
+	]);
+	expect(stdout).toContain('passed');
 });

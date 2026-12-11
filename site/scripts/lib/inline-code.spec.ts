@@ -63,6 +63,29 @@ describe('findHtmlViolations', () => {
 		}
 	});
 
+	it('lets a link that only names an address name another origin', () => {
+		expect(
+			findHtmlViolations(
+				page(
+					'',
+					'<link rel="canonical" href="https://ownrmm.com/"><link rel="license author" href="https://example.com/">'
+				)
+			)
+		).toEqual([]);
+	});
+
+	it('still refuses a link that fetches, whatever else it names', () => {
+		for (const head of [
+			'<link rel="canonical stylesheet" href="https://cdn.example/a.css">',
+			'<link rel="icon" href="https://cdn.example/i.ico">',
+			'<link rel="preload" href="https://cdn.example/f.woff2">',
+			'<link rel="manifest" href="https://cdn.example/m.json">',
+			'<link href="https://cdn.example/a.css">'
+		]) {
+			expect(findHtmlViolations(page('', head)), head).toHaveLength(1);
+		}
+	});
+
 	it('refuses a policy set in the page and a base element', () => {
 		expect(
 			findHtmlViolations(

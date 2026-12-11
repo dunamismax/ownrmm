@@ -358,6 +358,8 @@ try {
 	for (const name of ['wordmark-light.svg', 'wordmark-dark.svg', 'hero-light.svg', 'hero-dark.svg']) {
 		writeFileSync(join(SITE, name), svgs[name]);
 	}
+	// The site's og:image: the same file, served from its own origin.
+	execFileSync('cp', [join(BRAND, 'social-card.png'), SITE]);
 } finally {
 	rmSync(scratch, { recursive: true, force: true });
 }

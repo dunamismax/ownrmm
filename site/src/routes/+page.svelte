@@ -2,6 +2,13 @@
 	const github = 'https://github.com/dunamismax/ownrmm';
 	const codeberg = 'https://codeberg.org/dunamismax/ownrmm';
 
+	// The site's one origin. A link preview needs absolute addresses, so the canonical address and
+	// the social card name it. The page itself loads only paths, from whichever origin serves it.
+	const origin = 'https://ownrmm.com';
+	const title = 'OwnRMM: a self-hosted RMM you can audit';
+	const description =
+		'OwnRMM is a self-hosted remote monitoring and management platform, MIT licensed and written from scratch in Rust. It is being built in the open and is not ready to install yet.';
+
 	const parts = [
 		{
 			name: 'ownrmm-server',
@@ -38,11 +45,23 @@
 </script>
 
 <svelte:head>
-	<title>OwnRMM: a self-hosted RMM you can audit</title>
+	<title>{title}</title>
+	<meta name="description" content={description} />
+	<link rel="canonical" href="{origin}/" />
+	<meta property="og:type" content="website" />
+	<meta property="og:site_name" content="OwnRMM" />
+	<meta property="og:title" content={title} />
+	<meta property="og:description" content={description} />
+	<meta property="og:url" content="{origin}/" />
+	<meta property="og:image" content="{origin}/social-card.png" />
+	<meta property="og:image:type" content="image/png" />
+	<meta property="og:image:width" content="1200" />
+	<meta property="og:image:height" content="630" />
 	<meta
-		name="description"
-		content="OwnRMM is a self-hosted remote monitoring and management platform, MIT licensed and written from scratch in Rust. It is being built in the open and is not ready to install yet."
+		property="og:image:alt"
+		content="OwnRMM: remote monitoring and management you host yourself. Managed computers connect out to one server."
 	/>
+	<meta name="twitter:card" content="summary_large_image" />
 </svelte:head>
 
 <div class="mx-auto flex min-h-dvh max-w-3xl flex-col gap-14 px-6 py-16">
@@ -84,9 +103,10 @@
 		<section aria-labelledby="status" class="flex flex-col gap-3 border-l-4 border-line pl-5">
 			<h2 id="status" class="text-2xl font-semibold tracking-tight">Status</h2>
 			<p>
-				<strong>There is nothing to install yet.</strong> OwnRMM is being built in the open, and no feature
-				works today. The repository holds the plan, the specifications the code is built from, and the
-				first shared code.
+				<strong>There is nothing to install yet.</strong> OwnRMM is being built in the open. The repository
+				holds the plan, the specifications the code is built from, and the first parts of the server:
+				tenant isolation enforced by the database, a hash-chained audit log, and operator sign-in with
+				a password and a one-time code. The agent and the console are not built yet.
 			</p>
 			<p>
 				<a href="{github}/blob/main/BUILD.md">The build tracker</a> records what has actually been built

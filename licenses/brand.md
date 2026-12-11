@@ -6,4 +6,4 @@ The mark, the wordmark, the icons and the illustrations are original to OwnRMM, 
 
 | Work | Version | License | Where it appears | Shipped |
 | --- | --- | --- | --- | --- |
-| JetBrains Mono (as JetBrainsMono Nerd Font) | `2.304`, Nerd Fonts `3.4.0` (read from the font file, 2026-12-10) | SIL Open Font License 1.1 | The text of `docs/brand/social-card.png`, rendered as pixels | No font file is committed or served. The OFL places no condition on images made with the font |
+| JetBrains Mono (as JetBrainsMono Nerd Font) | `2.304`, Nerd Fonts `3.4.0` (read from the font file, 2026-12-10) | SIL Open Font License 1.1 | The text of `docs/brand/social-card.png`, rendered as pixels, and of its copy `site/static/social-card.png`, which ownrmm.com serves as its link preview | No font file is committed or served. The OFL places no condition on images made with the font |

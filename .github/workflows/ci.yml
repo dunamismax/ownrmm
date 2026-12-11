@@ -86,7 +86,7 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck scripts/*.sh
+          shellcheck scripts/*.sh deploy/site/*.sh
 
       - name: actionlint
         run: |
