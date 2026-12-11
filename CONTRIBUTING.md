@@ -175,7 +175,7 @@ Rules the build and the tests enforce:
 - **No request leaves the console's own origin:** no CDN, no third-party font, no analytics. The browser tests fail on any such request and on any console error.
 - **WCAG 2.2 AA in both colour schemes,** checked with `@axe-core/playwright`.
 - **Exact pins, and the host's baseline versions.** A package the owner's host baseline names uses the baseline version ([AGENTS.md](AGENTS.md#14-toolchain)). Record a new package in [licenses/web-packages.md](licenses/web-packages.md).
-- **The public site is `site/`,** a second SvelteKit project with the same commands and the same pinned versions as `web/` (CI compares them). It is prerendered and ships no JavaScript: `pnpm build` fails if a script file or a page that refers to one is left in `site/build/`. Its browser tests use port `4198`. Keep what it says true to what is built.
+- **The public site is `site/`,** a second SvelteKit project with the same commands and the same pinned versions as `web/` (CI compares them). It is prerendered and ships no JavaScript: `pnpm build` fails if a script file or a page that refers to one is left in `site/build/`. Its browser tests use port `4198`. Keep what it says true to what is built. It is deployed to https://ownrmm.com by `deploy/site/` ([its runbook](deploy/site/README.md)), and `node scripts/smoke.js https://ownrmm.com --public` checks the live site against the same header list the tests use.
 - **`web/src/lib/api/` is generated** from `ownrmm-proto`. Never edit it by hand: change the type in `crates/ownrmm-proto/src/api.rs` and run, from the repository root, `cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts`. `cargo test` fails while the file is stale.
 
 SvelteKit 3 keeps its options in [web/vite.config.ts](web/vite.config.ts), not `svelte.config.js`. Components use runes.
@@ -185,7 +185,7 @@ SvelteKit 3 keeps its options in [web/vite.config.ts](web/vite.config.ts), not `
 From the repository root. Each runs offline in a few seconds.
 
 ```sh
-shellcheck scripts/*.sh
+shellcheck scripts/*.sh deploy/site/*.sh
 actionlint                          # the workflows under .github/workflows/
 ./scripts/check-workflows.sh        # the workflows' own rules
 ./scripts/test-check-workflows.sh   # proves that check fails when it should

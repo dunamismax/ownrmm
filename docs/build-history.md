@@ -14,6 +14,37 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-11 (after `P0.7`)
+
+**2026-12-10 · The brand: a mark, a wordmark, icons and artwork, in the site, the console and the README (approved by the owner; nothing to deploy: the site still waits on DNS).**
+
+- **Made:** a ring with an agent's dot in its gap (the server you own, and an agent online), a wordmark whose letters are drawn as paths, favicons and a touch icon, a hero that draws the architecture, a README banner and a 1200 × 630 social card, each light and dark where it shows on a page. `node docs/brand/draw.mjs` draws them all; `docs/brand/README.md` says what each is and where it goes.
+- **Within the site's rules:** every SVG is plain shapes, with no font, no `<style>` and no script, and the light or dark file is chosen by `<picture>` and `prefers-color-scheme`. The browser tests now fetch each new file under the security headers and check that the wordmark and hero decode in the reader's scheme. Site and console gates passed in all five browser projects.
+- **For the owner, none blocking:** upload `docs/brand/social-card.png` as GitHub's social preview (repository settings; there is no API for it), and add the site's `og:image` when `ownrmm.com` has an address. `P1.8` sets the console's tokens; the brand palette moves to match them.
+- **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` ready beside either.
+
+## 2026-12-11 · `P0.7` finished, and Phase 0 closed (Phase 0 · Foundations)
+
+Everything later phases stand on: a workspace that builds, checks that run on every push, and the contracts that let server, agent and web work proceed side by side. No feature ships in this phase. `P0.1` (the workspace skeleton), `P0.2` (continuous integration), `P0.4` (the four specs), `P0.5` (the wire types and signatures) and `P0.6` (the tenant schema and the audit log) are finished and in `docs/build-history.md`.
+
+- [x] **P0.7 · The project site placeholder** · Track W and O · Depends on: P0.1 · **Owner gate:** DNS (Q-7)
+  - [x] `site/` is a prerendered SvelteKit site that ships no JavaScript: what OwnRMM is, its status, the architecture, and links to the source on GitHub and Codeberg. It passes the accessibility check and the strict policy.
+    - Evidence: `0dd3260`. `site/build/` is four files (one page, one stylesheet, the icon, `robots.txt`) and no script; `pnpm build` fails if one appears. On the owner's Mac: 21 Vitest tests, and 30 Playwright tests across the five browser projects (WCAG 2.2 AA with axe in both colour schemes, every link reached by keyboard, a policy of `default-src 'none'` that was seen to refuse an inline script, a same-origin script and an inline style).
+    - CI: run `48643485795` on `3af8a87` passed all eight jobs; its web gate ran the site's check, lint, unit tests, build and all five browser projects on Linux, after comparing the site's pins with the console's.
+  - [x] Once the owner has pointed `ownrmm.com` at the host, the site is served under the host's platform contract, `www` redirects to the apex, the host's conformance check passes, and every host change is recorded here.
+    - Evidence: `8c9ab31`, deployed by `deploy/site/` under the host's lock: `site/scripts/smoke.js --public` passed through the host's Caddy and again from the owner's Mac (every file with the headers of `security-headers.js` on `200`, `304`, `404` and `405`, `www` and `http://` redirecting to the apex with the path kept, Let's Encrypt certificates for both names), and `bin/web-conformance` conforms. On the host the build passed check, lint, 32 unit tests and the 7 Chromium browser tests; the Mac ran all five browser projects.
+    - CI: run `48808634133` on `8c9ab31` passed all eight jobs.
+    - Deployed: 2026-12-11, `8c9ab31` at https://ownrmm.com. Host changes, all OwnRMM's own (Q-7): the release tree under `/srv/www/ownrmm.com`, `/etc/caddy/sites/ownrmm.com.caddy` through `caddy-apply`, the checkout `~sawyer/github/ownrmm`, and the `ownrmm.com` row of `ubuntu-vm-backup`'s `config/applications.json` (`3c41203`, proved with its own collect and restore code). No DNS, unit, port, database or shared service changed. Decided: no `404.html` (a path with no file is a plain-text `404`, as in the browser tests) and no access log (the site promises no analytics).
+  - Note (from `P0.2`): a change under `site/` already starts CI's web gate, but that job builds and tests `web/` only. Add `site/` to it in the commit that creates `site/`.
+  - Note (owner, 2026-12-10): the session that builds the site changes no DNS. It reports the exact records for `ownrmm.com` and `www`, the owner adds them, and a later session deploys (Q-33).
+  - Note (2026-12-11): both names are missing from the host's `cloudflare-ddns` list (read on the host). The list is the owner's (Q-7): until both are added, the records go stale when the host's address changes.
+  - The DNS records the owner adds (read on the host and with `dig`, 2026-12-10; nothing was changed):
+    1. `ownrmm.com` must be a zone in the owner's Cloudflare account, with the registrar's nameservers set to the two that Cloudflare assigns it. `dig NS ownrmm.com` returns nothing today, so the domain is not delegated anywhere yet.
+    2. An `A` record for `ownrmm.com` (the apex, `@`) and an `A` record for `www`, both holding the host's public IPv4 address, which is the address `dunamismax.com` resolves to. Both **DNS only** (grey cloud, not proxied), TTL automatic, as the host's other sites are (`docs/SERVER.md` on the host: DNS-only `A` records, no proxy).
+    3. No `AAAA` record: the host has no public IPv6 address.
+    4. Both names added to the list the host's `cloudflare-ddns` job keeps (it rewrites 26 fixed records in eleven zones to the current address every five minutes). The address is not static, so a record outside that list goes stale when it changes. That job is a shared service, and its list is the owner's to change (Q-7).
+  - Note (owner, 2026-12-11): the owner registered `ownrmm.com` and set up its DNS in Cloudflare, and asked that the site's deploy be the next thing done. Checked with `dig` the same day, from outside the host: the zone is delegated to two Cloudflare nameservers; the apex and `www` each have an `A` record holding the address that `dunamismax.com` resolves to, which is the host's own and so is not proxied; neither name has an `AAAA` record. Steps 1 to 3 above are done. Step 4 cannot be seen from outside: the deploying session reads the `cloudflare-ddns` list on the host, and if either name is missing it changes nothing there and says so in its report, because the list is the owner's (Q-7).
+
 ## Handoff moved from `BUILD.md` on 2026-12-11 (after the owner registered `ownrmm.com`)
 
 **2026-12-10 · `P1.2` split, and `P1.2a` finished: operators sign in with a password and a TOTP code (pushed as `9f556f7`, CI green; nothing to deploy: the server has no host yet, `P1.9`, and the site still waits on DNS).**

@@ -30,7 +30,7 @@ Contents:
 
 A self-hosted remote monitoring and management platform, MIT licensed, written from scratch: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. Its first job is to replace Datto RMM and Kaseya on the owner's own fleet of Windows 10 and 11 machines. Its second is to be an RMM anyone can host and audit. [BUILD.md](BUILD.md#the-10-product) defines the 1.0 product.
 
-**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); `ownrmm-db` holds the schema and its migrations, `TenantScope`, the audit chains and the job queue, and `ownrmm-cli` has `audit verify` (`P0.6`); `ownrmm-server` has its security baseline, two listeners that share no route (`P1.1`), and its first operator routes: sign-in with a password and a TOTP code, sessions, step-up, tenants, tenant roles and the audit logs, each behind a row of the permission table, with `ownrmm-cli bootstrap` creating the first operator (`P1.2a`); passkeys and the routes that manage operators are not built (`P1.2b`); the policy crate and the two agent crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is built and tested but not deployed (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature of an RMM exists yet. `BUILD.md`'s **Now** says what to build next.
+**Status: the foundations are being laid.** `ownrmm-proto` holds the wire types, signatures, release manifests and the audit entry's hash (`P0.5`); `ownrmm-db` holds the schema and its migrations, `TenantScope`, the audit chains and the job queue, and `ownrmm-cli` has `audit verify` (`P0.6`); `ownrmm-server` has its security baseline, two listeners that share no route (`P1.1`), and its first operator routes: sign-in with a password and a TOTP code, sessions, step-up, tenants, tenant roles and the audit logs, each behind a row of the permission table, with `ownrmm-cli bootstrap` creating the first operator (`P1.2a`); passkeys and the routes that manage operators are not built (`P1.2b`); the policy crate and the two agent crates compile with a doc comment and nothing else, the console is one placeholder page (`P0.1`), and the public site in `site/` is live at https://ownrmm.com, deployed by `deploy/site/` (`P0.7`). CI checks every push to `main` on Linux, Windows and macOS (`P0.2`), and the specs the code is built from are under `docs/spec/` (`P0.4`). No feature of an RMM exists yet. `BUILD.md`'s **Now** says what to build next.
 
 These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decisions)) settle most design questions. Change one only with the owner's explicit approval.
 
@@ -102,7 +102,7 @@ Approval for one owner-gated action does not carry over to the next.
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run; `./scripts/check-workspace.sh`; and `./scripts/sqlx-prepare.sh --check` when a query or a migration changed. End a pipeline that judges a command with the command itself, or set `pipefail`: `cargo clippy ... | tail` exits 0 whatever clippy said.
     - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings && cargo test -p ownrmm-proto --all-features --locked`; regenerate `web/src/lib/api/types.ts` ([section 7](#7-commands)) when an operator API type changed; and run the web gate as well: a wire change touches both sides. After changing a decoder, run the fuzz target for a few minutes.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`.
-    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it.
+    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it. After changing the site's Caddy fragment, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs and prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/` prose, `licenses/`):** no test suite required.
 
     Fix a failure forward with a new commit before pushing.
@@ -142,7 +142,7 @@ OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `o
 | The console | `web/` | `P0.1`, `P1.8` |
 | The public site | `site/` | `P0.7` |
 | Installers | `installer/`: WiX MSI, macOS package, Linux packages | `P4.4`, Phase 5 |
-| Hosting | `deploy/`: the systemd unit, Caddy configuration, deploy and smoke scripts, the Docker Compose kit | `P1.9`, `P5.3` |
+| Hosting | `deploy/`: the systemd unit, Caddy configuration, deploy and smoke scripts, the Docker Compose kit; the public site's fragment and deploy in `deploy/site/` | `P0.7`, `P1.9`, `P5.3` |
 
 **The dependency walls.** `scripts/check-workspace.sh` checks them in the local gate and in CI, across normal, build and dev dependencies on every target, with every feature on.
 
@@ -204,6 +204,7 @@ ownrmm/
 ├── site/                           the public site: prerendered, no JavaScript
 ├── installer/                      WiX MSI, Windows install scripts, macOS .pkg, Linux .deb and .rpm
 ├── deploy/                         the systemd unit, Caddy fragments, update.sh, smoke.sh, load-test.sh
+│   ├── site/                       ownrmm.com: its Caddy fragment, prepare.sh, cutover.sh, try-fragment.sh
 │   └── docker/                     the Docker Compose kit and doctor.sh
 ├── docs/                           spec/, schema, design, security, self-hosting, community-priorities, load-test, build-history
 ├── scripts/                        check-workspace.sh, check-workflows.sh, ci-filter.sh (CI's path filter), sqlx-prepare.sh, their tests, and CI's helpers
@@ -322,13 +323,14 @@ pnpm preview                      # serves build/ with the security headers on 1
 - `pnpm test` is Vitest over `src/**/*.spec.ts` and `scripts/**/*.spec.ts`.
 - `pnpm e2e` runs five projects (`chromium`, `chromium-phone`, `firefox`, `webkit`, `webkit-phone`) against the production build, served by `scripts/serve-build.js` on `127.0.0.1:4197`. `E2E_PORT` changes the port. Until `ownrmm-server` can serve `web/build` (`P1.1`), that script is what sends the security headers.
 - **In `site/` three things differ** (run and passed on the owner's Mac, 2026-12-10, `P0.7`). `pnpm build` is `vite build`, then `scripts/strip-scripts.js` (removes any script file from `build/`), `scripts/check-csp.js`, and `scripts/check-static.js` (fails on a script file, or a page that holds, loads or could run one). The browser tests use port `4198`, so both suites can run at once. And there is no `200.html`: a path with no file is a `404`.
+- **`site/scripts/smoke.js`** checks a running copy of the site against `scripts/lib/security-headers.js` (run and passed 2026-12-11, `P0.7`): `node scripts/smoke.js https://ownrmm.com --public` from anywhere, `--revision <commit>` to check `/version.txt`, and `--connect 127.0.0.1` on the host. The browser tests run it against `scripts/serve-build.js`.
 
 ### CI
 
 From the repository root. Each needs only `bash`, `git`, `perl` and the tool it names, and runs offline in a few seconds.
 
 ```sh
-shellcheck scripts/*.sh           # and deploy/*.sh once P1.9 creates it
+shellcheck scripts/*.sh deploy/site/*.sh
 actionlint                        # the workflows
 ./scripts/check-workflows.sh      # pinned actions, a read-only token, no secret, no repeated toolchain version
 ./scripts/test-check-workflows.sh # proves that check fails when it should (30 cases)
@@ -354,6 +356,21 @@ gh run view <run-id> --log-failed # why a run failed
 - **The filter fails safe.** A path with no rule, a change under `.github/`, and a base commit it cannot trust all start every job.
 - **A workflow names no toolchain version.** `scripts/ci-rust-toolchain.sh` installs what `rust-toolchain.toml` pins; Node comes from `web/.node-version` and pnpm from `packageManager`. Each job checks that the version it got is the pinned one.
 - **Adding a job:** pin each action to a commit with its release in a comment (`gh api repos/<owner>/<name>/commits/<tag> --jq .sha`), give `scripts/ci-filter.sh` a rule for the paths that should start it, and add a row above. A job that needs a secret is refused by `scripts/check-workflows.sh` until the owner approves it and the check names the exception (`P4.4`).
+
+### The public site's deploy
+
+Run and passed on 2026-12-11 (`P0.7`). [deploy/site/README.md](deploy/site/README.md) is the runbook and says what each step checks.
+
+```sh
+(cd site && pnpm build) && deploy/site/try-fragment.sh   # on the Mac, after changing ownrmm.com.caddy: needs caddy
+
+# On ubuntu-vm, after the commit is on origin/main. First, as sawyer; nothing live changes:
+cd ~/github/ownrmm && git pull --ff-only && deploy/site/prepare.sh
+# Then as root, the command prepare.sh printed:
+/usr/local/sbin/with-deploy-lock /home/sawyer/web-work/ownrmm.com-<commit>/src/deploy/site/cutover.sh /home/sawyer/web-work/ownrmm.com-<commit>
+
+node site/scripts/smoke.js https://ownrmm.com --public --revision <commit>   # from anywhere, afterwards
+```
 
 ## 8. Conventions and invariants
 
@@ -534,14 +551,16 @@ Add a pitfall here when one costs you time; put a temporary workaround in `BUILD
 
 ## 10. The live server
 
-**Not deployed.** Nothing of OwnRMM runs anywhere yet. `ownrmm.com` is registered and resolves to the host (2026-12-11), and the site's deploy is the next step (`P0.7`). Deploys and changes to OwnRMM's own resources on `ubuntu-vm` have standing approval; DNS, shared services, other sites and other hosts are owner gates (Q-7).
+**The public site is live; the server is not deployed.** https://ownrmm.com has been served since 2026-12-11 (`P0.7`): static files that Caddy reads from `/srv/www/ownrmm.com/current/build`, with no unit, port or database, deployed by `deploy/site/` and listed in the host's backup inventory. Deploys and changes to OwnRMM's own resources on `ubuntu-vm` have standing approval; DNS, shared services, other sites and other hosts are owner gates (Q-7).
 
-The owner's instance will run on `ubuntu-vm` under that host's web platform contract, `docs/web-platform.md` in the owner's `ubuntu-vm-backup` repository on the host, **which wins over this file where they differ**. Read it before any host work. What follows comes from the owner's plan and from what the owner's other repositories record about the host. **None of it has been checked for OwnRMM;** `P1.9` checks it and corrects this section.
+The owner's instance will run on `ubuntu-vm` under that host's web platform contract, `docs/web-platform.md` in the owner's `ubuntu-vm-backup` repository on the host, **which wins over this file where they differ**. Read it before any host work. What follows comes from the owner's plan and from what the owner's other repositories record about the host. **Apart from what the site's deploy proved (the deploy lock, `caddy-apply`, the release layout, the backup inventory), none of it has been checked for OwnRMM;** `P1.9` checks it and corrects this section.
 
 - **The host is shared.** It serves a dozen public sites. Touch only OwnRMM's own release tree, unit, Caddy fragment, database and configuration directory. Never restart Caddy, PostgreSQL or another site's unit. Take the host's deploy lock around the whole of any operation that changes shared state.
 - **Services.** `ownrmm-server` is one Rust binary under its own sandboxed systemd unit with hard memory and CPU limits (Q-15), listening on loopback only, on two ports: one for the agent API and one for the operator API. The console's static files are served directly by Caddy.
 - **What the server asks of the host** (built and tested, `P1.1`; `docs/security.md`, section 9). Its unit's root-only environment file holds `OWNRMM_DATABASE_URL`, the two listen addresses, the operator origin, two proxy secrets, and `OWNRMM_SEALING_KEYS` (`P1.2a`), which is made once on the host, never leaves it except to a copy kept apart from the database's backup, and without which no stored TOTP seed can be read. The first operator is created on the host by `ownrmm-cli bootstrap`, run with that same file. Caddy must add `x-ownrmm-proxy` (that listener's secret) and `x-ownrmm-client-address` (the peer's address) to every request it forwards, replacing anything a client sent, and must keep its idle connections to the server under 60 seconds. The server refuses a request without the mark, so a smoke check that goes around Caddy sends the headers itself. Migrations run with `ownrmm-server migrate` and `OWNRMM_MIGRATION_DATABASE_URL`. The build is given the commit in `OWNRMM_REVISION`, which `/healthz` reports.
-- **Ports are not assigned.** The plan guessed `4330` and `4331`, and `4330` was already in use on 2026-12-09. Choose from what `ss -ltn` and `/etc/caddy/sites` show free, and record the choice in `BUILD.md`.
+- **Ports are not assigned.** The plan guessed `4330` and `4331`: `4330` was already in use on 2026-12-09, and `4331` has been `rustfromthegroundup.com`'s since 2026-12-11, which the contract's port table did not yet say. Choose from what `ss -ltn` and `/etc/caddy/sites` show free, and record the choice in `BUILD.md`.
+- **A Caddy snippet's name is shared by every fragment on the host,** because they are all imported into one Caddyfile. The site's fragment defines `ownrmm-site-headers`; the server's (`P1.9`) chooses another name, and `caddy-apply --check` refuses a clash.
+- **The host's backup fails on anything live it does not cover.** A new directory under `/srv`, unit or site needs its row in `ubuntu-vm-backup`'s `config/applications.json` or `config/paths.txt` before the next 07:30 UTC run (`sudo bin/coverage` shows the gaps). The site's row is kind `site` with no entry point, so the restore drill checks its files and starts nothing; the server's will need its unit and entry point.
 - **The hostnames are `rmm-agent.<business domain>` for agents and `rmm.<business domain>` for operators** (Q-2, Q-19, Q-34). The business domain itself is not named yet and is never written in this repository; its DNS is on Cloudflare, and the operator hostname gets its certificate by ACME DNS-01. The agent hostname is public and forwards `/v1/agent/*` and nothing else. The operator hostname answers only on the tailnet (`100.64.0.0/10` and the tailnet's IPv6 range). The agent hostname is written into every installed agent and passkeys are bound to the operator hostname, so each is chosen once.
 - **Releases are immutable and fix-forward; there is no rollback.** A release is built from `git archive` of `origin/main` outside the deploy lock, staged in its own directory named for the commit, run as a candidate, and switched in by a `current` symlink. A release that misbehaves is fixed in a new commit. Migrations are additive so the release still serving keeps working.
 - **A restart is normal for agents.** They reconnect by themselves with jittered backoff, and a deploy must not need anything else of them.
@@ -580,7 +599,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/community-priorities.md](docs/community-priorities.md), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md), [docs/brand/](docs/brand/README.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/community-priorities.md](docs/community-priorities.md), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md), [docs/brand/](docs/brand/README.md), [deploy/site/README.md](deploy/site/README.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
@@ -602,6 +621,7 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | [docs/security.md](docs/security.md) | Every rule and number the server enforces, with the place that enforces it and the test that proves it: the two listeners, the proxy's mark, `Origin`, rate limits, bounds, response headers, logs, and what the reverse proxy must do. Sections 11 to 16: sign-in, sessions, step-up, the routes and the row of the permission table each asks for, how a password is hashed and a value sealed, and how to report a vulnerability (`P1.2a`). A step that adds a security parameter or a route adds it here |
 | `docs/security-review.md` | The audit (`P6.2`) |
 | `docs/release-signing.md` | How the owner creates, keeps and uses the release key (`P4.5`) |
+| [deploy/site/README.md](deploy/site/README.md) | How ownrmm.com is deployed on the host, what each step checks, and what to do when one fails (`P0.7`) |
 | `docs/self-hosting.md` | Docker and bare-metal installation, upgrades, backups and restores (`P5.3`) |
 | `docs/load-test.md`, `docs/shadow-run.md` | Load-test commands, conditions and results; the weekly comparison with the old tools (`P6.1`, `P6.4`) |
 | This file (`AGENTS.md`) | Durable conventions, verified commands, invariants and recurring pitfalls |

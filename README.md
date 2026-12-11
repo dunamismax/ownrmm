@@ -170,7 +170,7 @@ limits and identifies the test planned for each control.
 | --- | --- | --- |
 | `agent.<your-domain>` | Managed machines | Enrollment and the authenticated agent channel under `/v1/agent/`, rate limited. Nothing an operator would use |
 | `app.<your-domain>` | Technicians and administrators | The web console and its API. Kept on a private network where there is one; otherwise protected by passkeys, or a password with a one-time code, and optional single sign-on |
-| `ownrmm.com` | Everyone | This project's site and documentation (not live yet) |
+| `ownrmm.com` | Everyone | This project's site, [live](https://ownrmm.com); the documentation joins it in Phase 5 |
 
 ## Stack
 
@@ -192,7 +192,7 @@ why Windows patch evidence, reliable job results and recovery come first.
 
 | Phase | What | Status |
 | --- | --- | --- |
-| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | In progress: the workspace skeleton, CI, the four specs, the wire types and the tenant schema are in; the project site is built and not yet deployed |
+| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | In progress: the server's security baseline, operator sign-in with a password and TOTP, sessions, step-up and the permission table are in; passkeys are next |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
