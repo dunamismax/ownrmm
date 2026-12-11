@@ -26,7 +26,14 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			await expect(page.getByRole('heading', { level: 1, name: 'OwnRMM' })).toBeVisible();
 			await expect(page).toHaveTitle(/^OwnRMM/);
 			// What the step asks the page to say: what it is, its status, the architecture, the source.
-			for (const name of ['Status', 'After version 1.0', 'Architecture', 'Source']) {
+			for (const name of [
+				'Status',
+				'Planned for 1.0',
+				'After version 1.0',
+				'Architecture',
+				'What if someone gets in?',
+				'Source'
+			]) {
 				await expect(page.getByRole('heading', { level: 2, name })).toBeVisible();
 			}
 			await expect(page.getByText('There is nothing to install yet.')).toBeVisible();
@@ -90,21 +97,44 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			expect(errors).toEqual([]);
 		});
 
-		test('every link is reachable by keyboard, in order', async ({ page, browserName }) => {
+		test('keyboard users can follow every link and expand the roadmap in order', async ({
+			page,
+			browserName
+		}) => {
 			// Safari skips links on Tab unless a system setting is changed; Option+Tab reaches them.
 			const key = browserName === 'webkit' ? 'Alt+Tab' : 'Tab';
 			await page.goto('/');
-			const links = await page.getByRole('link').count();
-			expect(links).toBeGreaterThanOrEqual(5);
-			const reached: string[] = [];
-			for (let step = 0; step < links; step += 1) {
+			const links = page.getByRole('link');
+			expect(await links.count()).toBeGreaterThanOrEqual(5);
+			const controls = page.locator('a[href], summary');
+			const milestones = page.locator('#after details ul');
+			await expect(milestones).toBeHidden();
+			await expect(page.locator('summary')).toHaveText('Explore the road to 2.0');
+			for (const control of await controls.all()) {
 				await page.keyboard.press(key);
-				reached.push(await page.evaluate(() => document.activeElement?.getAttribute('href') ?? ''));
+				await expect(control).toBeFocused();
+				if (await control.evaluate((element) => element.matches('summary'))) {
+					await page.keyboard.press('Enter');
+					await expect(milestones).toBeVisible();
+					await page.keyboard.press('Space');
+					await expect(milestones).toBeHidden();
+				}
 			}
-			const inPage = await page
-				.getByRole('link')
-				.evaluateAll((all) => all.map((link) => link.getAttribute('href') ?? ''));
-			expect(reached).toEqual(inPage);
+		});
+
+		test('section links have destinations and the page fits a narrow phone', async ({ page }) => {
+			await page.setViewportSize({ width: 320, height: 640 });
+			await page.goto('/');
+			for (const link of await page.locator('a[href^="#"]').all()) {
+				const hash = await link.getAttribute('href');
+				await expect(page.locator(hash ?? '')).toHaveCount(1);
+			}
+			await page.getByRole('link', { name: 'See roadmap' }).click();
+			await expect(page.locator('#roadmap-heading')).toBeInViewport();
+			await page.locator('summary').click();
+			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+				320
+			);
 		});
 	});
 }

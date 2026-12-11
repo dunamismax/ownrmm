@@ -1,48 +1,70 @@
 <script lang="ts">
 	const github = 'https://github.com/dunamismax/ownrmm';
 	const codeberg = 'https://codeberg.org/dunamismax/ownrmm';
-
-	// The site's one origin. A link preview needs absolute addresses, so the canonical address and
-	// the social card name it. The page itself loads only paths, from whichever origin serves it.
+	// A literal, so the linter can see that every link built from it leaves the site.
+	const tracker = 'https://github.com/dunamismax/ownrmm/blob/main/BUILD.md';
 	const origin = 'https://ownrmm.com';
-	const title = 'OwnRMM: a self-hosted RMM you can audit';
+	const title = 'OwnRMM: self-hosted RMM for Windows';
 	const description =
-		'OwnRMM is a self-hosted remote monitoring and management platform, MIT licensed and written from scratch in Rust. It is being built in the open and is not ready to install yet.';
+		'Open-source remote monitoring and management for small IT teams. See how OwnRMM works, what’s built and what’s planned for Windows.';
 
+	const icons = {
+		external: 'M5 19 19 5M6 5h13v13',
+		down: 'M12 3v18m-7-7 7 7 7-7',
+		branch:
+			'M6 3v12m12-6c0 6-8 3-10 7M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM21 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
+		code: 'm7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18',
+		cube: 'm12 2 9 5v10l-9 5-9-5V7Zm0 10 9-5m-9 5L3 7m9 5v10',
+		people:
+			'M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2m-3-14a4 4 0 1 1-8 0 4 4 0 1 1 8 0Zm4-3a4 4 0 0 1 0 7m1 4q4 1 4 6',
+		shield: 'M12 2Q7 5 3 5v6q0 7 9 11 9-4 9-11V5q-4 0-9-3Zm-4 10 3 3 5-6',
+		server: 'M3 3h18v7H3zM3 14h18v7H3zM6 6.5h2m-2 11h2',
+		agent: 'M2 4h20v13H2zM12 17v4m-5 0h10M5 11h4l2-4 3 7 2-3h3',
+		console: 'M2 4h20v16H2zM6 9l3 3-3 3m6 0h5',
+		database: 'M21 6a9 4 0 1 1-18 0 9 4 0 1 1 18 0Zm0 0v12a9 4 0 0 1-18 0V6m0 6a9 4 0 0 0 18 0'
+	};
+	const principles = [
+		{ icon: 'code', name: 'Open source', text: 'MIT licensed' },
+		{ icon: 'cube', name: 'Built in Rust', text: 'Server and agent' },
+		{ icon: 'people', name: 'Multi-tenant', text: 'Isolated by design' },
+		{ icon: 'shield', name: 'No telemetry', text: 'Your data stays yours' }
+	] as const;
 	const parts = [
 		{
-			name: 'ownrmm-server',
-			text: 'One Rust program. It serves the operator console and the agents on two separate origins, schedules work, and keeps an append-only, hash-chained audit log.'
+			icon: 'server',
+			name: 'Rust server',
+			text: 'Separate listeners handle agent and operator traffic. The server records changes in a hash-chained audit log.'
 		},
 		{
-			name: 'ownrmm-agent',
-			text: 'One small Rust program on every managed computer. It connects outward over TLS 1.3 with its own root certificates, never listens, and holds the machine to its policy whether or not it can reach the server.'
+			icon: 'agent',
+			name: 'Device agent',
+			text: 'Each agent will connect out over TLS 1.3 and keep applying its last verified policy when the server is unreachable.'
 		},
 		{
-			name: 'The console',
-			text: 'Static files under a strict Content-Security-Policy. No CDN, no third-party font, no analytics: it talks to its own origin and nothing else.'
+			icon: 'console',
+			name: 'Web console',
+			text: 'A static console will give operators a view of their fleet. All requests stay on your own domain.'
 		},
 		{
+			icon: 'database',
 			name: 'PostgreSQL 18',
-			text: 'The only thing that holds state. Every tenant-owned row carries its tenant, and the database itself refuses to link one tenant’s device to another’s policy.'
+			text: 'One database holds the job queue and audit trail. It enforces tenant boundaries on every tenant-owned row.'
 		}
-	];
-
-	const contained = [
+	] as const;
+	const protections = [
 		{
-			name: 'A stolen enrollment token',
-			text: 'cannot impersonate a machine that is already enrolled. Every device has its own Ed25519 key, made on the device, and agents share no secret.'
+			name: 'A key for each device',
+			text: 'Every machine will generate its own Ed25519 key. A stolen enrollment token cannot impersonate an enrolled device.'
 		},
 		{
-			name: 'A stolen machine',
-			text: 'is only itself. It can be revoked at once, and it never learns anything about another device.'
+			name: 'A second check for sensitive actions',
+			text: 'Operators will need a recent identity check to run a script or open a shell. The audit trail records who acted.'
 		},
 		{
-			name: 'A server that has been taken over',
-			text: 'still cannot change what the agent is. Updates are signed by a key that is kept offline and never touches a server.'
+			name: 'An offline signing key',
+			text: 'Agents will accept only signed updates. Even someone who takes over the server cannot sign a new agent binary.'
 		}
 	];
-
 	const after = [
 		'Deploy, update and remove applications in the same staged rings as Windows updates, and match installed software to published vulnerabilities.',
 		'Agents for macOS and Linux.',
@@ -50,7 +72,7 @@
 		'Network discovery and SNMP, Windows Server roles, and more backup tools.',
 		'A public API, ticket connectors, and an MCP server for the AI tool you choose. OwnRMM hosts no model of its own.',
 		'Client reports, compliance evidence, an end-user tray app, and iOS and Android apps.',
-		'Several server instances, and 25,000 agents by measurement.'
+		'Multiple server instances, with a target of 25,000 agents in load tests.'
 	];
 </script>
 
@@ -69,159 +91,202 @@
 	<meta property="og:image:height" content="630" />
 	<meta
 		property="og:image:alt"
-		content="OwnRMM: remote monitoring and management you host yourself. Managed computers connect out to one server."
+		content="OwnRMM. Self-hosted RMM for Windows. Four managed computers connect to one server."
 	/>
 	<meta name="twitter:card" content="summary_large_image" />
 </svelte:head>
 
-<div class="mx-auto flex min-h-dvh max-w-3xl flex-col gap-14 px-6 py-16">
-	<header class="flex flex-col gap-5">
-		<p class="font-mono text-sm tracking-widest text-muted uppercase">Self-hosted · MIT licensed</p>
-		<h1>
+{#snippet icon(name: keyof typeof icons)}
+	<svg
+		viewBox="0 0 24 24"
+		width="24"
+		height="24"
+		fill="none"
+		stroke="currentColor"
+		stroke-width="1.7"
+		stroke-linecap="round"
+		stroke-linejoin="round"
+		aria-hidden="true"
+	>
+		<path d={icons[name]} />
+	</svg>
+{/snippet}
+
+<a class="skip" href="#overview">Skip to content</a>
+<header id="top">
+	<div class="wrap bar">
+		<a class="brand" href="#top">
 			<picture>
 				<source srcset="/wordmark-dark.svg" media="(prefers-color-scheme: dark)" />
-				<img
-					src="/wordmark-light.svg"
-					alt="OwnRMM"
-					width="266"
-					height="56"
-					class="h-11 w-auto sm:h-14"
-				/>
+				<img src="/wordmark-light.svg" alt="OwnRMM" width="264" height="48" />
 			</picture>
-		</h1>
-		<p class="text-xl">
-			A remote monitoring and management platform that a small IT team hosts itself: one server, one
-			small agent on every managed computer, a static web console, and PostgreSQL.
-		</p>
-		<p class="text-muted">
-			It is written from scratch, with no code from any other RMM, and there is one edition:
-			multi-tenancy, roles and the audit log are not behind a paid tier.
-		</p>
+		</a>
+		<nav aria-label="Main">
+			<a href="#architecture">Architecture</a>
+			<a href="#security">Security</a>
+			<a href="#roadmap">Roadmap</a>
+			<a href="#source">Source</a>
+		</nav>
+		<a class="button small" href={tracker}>Build tracker {@render icon('external')}</a>
+	</div>
+</header>
+
+<main id="overview">
+	<div class="wrap hero">
+		<div>
+			<a class="eyebrow stage" href="#status">In development</a>
+			<h1>
+				<span class="sr-only">OwnRMM — </span>Self-hosted RMM<br />for
+				<span class="accent">Windows.</span>
+			</h1>
+			<p>
+				Open-source remote monitoring and management for small IT teams that want to host their own
+				server and pay no per-device fees.
+			</p>
+			<div class="actions">
+				<a class="button primary" href={github}>{@render icon('branch')} View on GitHub</a>
+				<a class="button" href="#roadmap">See roadmap {@render icon('down')}</a>
+			</div>
+		</div>
 		<picture>
 			<source srcset="/hero-dark.svg" media="(prefers-color-scheme: dark)" />
 			<img
 				src="/hero-light.svg"
-				alt="Managed computers around one OwnRMM server, each connecting out to it, with the web console above the server and PostgreSQL below."
-				width="960"
-				height="440"
-				class="mt-4 h-auto w-full"
+				width="720"
+				height="550"
+				alt="Planned network: two small machines, a laptop and a workstation, each connected to one OwnRMM server."
 			/>
 		</picture>
-	</header>
-
-	<main class="flex flex-col gap-14">
-		<section aria-labelledby="status" class="flex flex-col gap-3 border-l-4 border-line pl-5">
-			<h2 id="status" class="text-2xl font-semibold tracking-tight">Status</h2>
-			<p>
-				<strong>There is nothing to install yet.</strong> OwnRMM is being built in the open. The repository
-				holds the plan, the specifications the code is built from, and the first parts of the server:
-				tenant isolation enforced by the database, a hash-chained audit log, and operator sign-in with
-				a password and a one-time code. The agent and the console are not built yet.
-			</p>
-			<p>
-				<a href="{github}/blob/main/BUILD.md">The build tracker</a> records what has actually been built
-				and what comes next. Version 1.0 will be declared by proof, not by a feature count: a load test,
-				a written security audit, and a run of at least 30 days beside the tools it replaces.
-			</p>
-		</section>
-
-		<section aria-labelledby="does" class="flex flex-col gap-3">
-			<h2 id="does" class="text-2xl font-semibold tracking-tight">What it is being built to do</h2>
-			<ul class="flex list-disc flex-col gap-2 pl-5">
+	</div>
+	<div class="band">
+		<ul class="wrap principles">
+			{#each principles as item (item.name)}
 				<li>
-					Manage Windows 10, 11 and Server for many tenants at once, and show which Windows 10
-					machines can take Windows 11.
+					{@render icon(item.icon)}
+					<div><strong>{item.name}</strong>{item.text}</div>
 				</li>
-				<li>
-					Show every device with what matters about it: inventory, disks, pending reboots, patches
-					and antivirus.
-				</li>
-				<li>
-					Hold Microsoft Defender to a policy, repair drift, and raise an alert on an exclusion
-					nobody allowed.
-				</li>
-				<li>
-					Install Windows updates in staged rings, inside maintenance windows, with reboots that
-					surprise nobody, and report how many days each update took.
-				</li>
-				<li>
-					Run a script or open a shell only after a second proof of identity, and record every such
-					action.
-				</li>
-				<li>Work with RustDesk and existing backups, and rebuild neither.</li>
-			</ul>
-		</section>
+			{/each}
+		</ul>
+	</div>
 
-		<section aria-labelledby="after" class="flex flex-col gap-3">
-			<h2 id="after" class="text-2xl font-semibold tracking-tight">After version 1.0</h2>
-			<p>
-				Version 1.0 is for Windows. After it, each of these ships as a 1.x release on the way to
-				2.0:
-			</p>
-			<ul class="flex list-disc flex-col gap-2 pl-5">
-				{#each after as item (item)}
-					<li>{item}</li>
-				{/each}
-			</ul>
-			<p>
-				<a href="{github}/blob/main/BUILD.md#road-to-20">The road to 2.0</a> lists every step and what
-				it must prove.
-			</p>
-		</section>
-
-		<section aria-labelledby="architecture" class="flex flex-col gap-4">
-			<h2 id="architecture" class="text-2xl font-semibold tracking-tight">Architecture</h2>
-			<p>
-				Two programs and one database. No message broker, no cache server, and nothing running on
-				Node in production.
-			</p>
-			<dl class="flex flex-col gap-4">
-				{#each parts as part (part.name)}
-					<div class="border-t border-line pt-4">
-						<dt class="font-mono text-sm font-semibold">{part.name}</dt>
-						<dd class="mt-1 text-muted">{part.text}</dd>
-					</div>
-				{/each}
-			</dl>
-		</section>
-
-		<section aria-labelledby="contained" class="flex flex-col gap-4">
-			<h2 id="contained" class="text-2xl font-semibold tracking-tight">
-				Built so that a compromise is contained
-			</h2>
-			<p>
-				An RMM runs commands as the system account on other people’s computers, so the design starts
-				from what each kind of break-in is worth.
-			</p>
-			<dl class="flex flex-col gap-4">
-				{#each contained as item (item.name)}
-					<div class="border-t border-line pt-4">
-						<dt class="font-semibold">{item.name}</dt>
-						<dd class="mt-1 text-muted">{item.text}</dd>
-					</div>
-				{/each}
-			</dl>
-			<p>
-				<a href="{github}/blob/main/docs/spec/threat-model.md">The threat model</a> says what remains,
-				plainly.
-			</p>
-		</section>
-
-		<section aria-labelledby="source" class="flex flex-col gap-3">
-			<h2 id="source" class="text-2xl font-semibold tracking-tight">Source</h2>
-			<p>The same repository is published in two places:</p>
-			<ul class="flex list-disc flex-col gap-2 pl-5">
-				<li><a href={github}>github.com/dunamismax/ownrmm</a></li>
-				<li><a href={codeberg}>codeberg.org/dunamismax/ownrmm</a></li>
-			</ul>
-		</section>
-	</main>
-
-	<footer class="border-t border-line pt-6 text-sm text-muted">
-		<p>
-			OwnRMM is released under the <a href="{github}/blob/main/LICENSE">MIT License</a>. This site
-			is static files with no JavaScript, no cookies and no analytics, and it loads nothing from any
-			other origin.
+	<section class="wrap block" id="architecture" aria-labelledby="arch-heading">
+		<p class="eyebrow">Architecture</p>
+		<h2 id="arch-heading">
+			<span class="sr-only">Architecture — </span>Two programs. One database.
+		</h2>
+		<p class="lead">
+			The plan calls for one Rust server, a small agent on each device and PostgreSQL for storage
+			and job scheduling.
 		</p>
-	</footer>
-</div>
+		<dl class="parts">
+			{#each parts as part (part.name)}
+				<div>
+					<dt>{@render icon(part.icon)}{part.name}</dt>
+					<dd>{part.text}</dd>
+				</div>
+			{/each}
+		</dl>
+	</section>
+
+	<section class="security" id="security" aria-labelledby="security-heading">
+		<div class="wrap split block">
+			<div>
+				<p class="eyebrow">Security model</p>
+				<h2 id="security-heading"><span id="contained">What if someone gets in?</span></h2>
+				<p class="lead">
+					An RMM runs commands with system privileges. The design limits what a stolen credential,
+					device or server can do.
+				</p>
+				<a class="text-link" href="{github}/blob/main/docs/spec/threat-model.md">
+					Read the threat model {@render icon('external')}
+				</a>
+			</div>
+			<dl class="rows">
+				{#each protections as item (item.name)}
+					<div>
+						<dt>{item.name}</dt>
+						<dd>{item.text}</dd>
+					</div>
+				{/each}
+			</dl>
+		</div>
+	</section>
+
+	<section class="wrap split block" id="roadmap" aria-labelledby="roadmap-heading">
+		<div>
+			<p class="eyebrow">Roadmap</p>
+			<h2 id="roadmap-heading">Windows first.</h2>
+			<p class="lead">
+				Version 1.0 needs a load test with 2,500 simulated agents, a security audit and at least 30
+				days alongside the tools it will replace.
+			</p>
+			<a class="text-link" href={tracker}>Follow the build {@render icon('external')}</a>
+		</div>
+		<div class="timeline">
+			<section id="status">
+				<h2>Project status</h2>
+				<p>
+					<strong>There is nothing to install yet.</strong> Operators can sign in with a password and
+					a one-time code. The server enforces roles and tenant boundaries and records changes in audit
+					logs. The agent and console are still placeholders.
+				</p>
+			</section>
+			<section id="does">
+				<h2>Planned for 1.0</h2>
+				<ul>
+					<li>
+						Inventory for Windows 10, 11 and Server, including disk space, pending reboots and
+						Windows 11 readiness.
+					</li>
+					<li>Defender policy enforcement and alerts for unauthorized exclusions.</li>
+					<li>Staged updates with maintenance windows, reboot notices and patch timing reports.</li>
+					<li>
+						Audited scripts and shell access, plus integrations with RustDesk and existing backup
+						tools.
+					</li>
+				</ul>
+			</section>
+			<section id="after">
+				<h2>After version 1.0</h2>
+				<p>
+					Software deployment and vulnerability reporting come next, followed by macOS and Linux
+					agents.
+				</p>
+				<details>
+					<summary>Explore the road to 2.0</summary>
+					<ul>
+						{#each after as item (item)}
+							<li>{item}</li>
+						{/each}
+					</ul>
+				</details>
+				<a class="text-link" href="{tracker}#road-to-20">
+					Full release plan {@render icon('external')}
+				</a>
+			</section>
+		</div>
+	</section>
+
+	<section class="band" id="source" aria-labelledby="source-heading">
+		<div class="wrap split block">
+			<div>
+				<h2 id="source-heading">Source code</h2>
+				<p class="lead">
+					One edition, written from scratch and released under the <a
+						href="{github}/blob/main/LICENSE"
+					>
+						MIT License
+					</a>. Both repositories carry the same code.
+				</p>
+			</div>
+			<div class="repositories">
+				<a href={github}>github.com/dunamismax/ownrmm {@render icon('external')}</a>
+				<a href={codeberg}>codeberg.org/dunamismax/ownrmm {@render icon('external')}</a>
+			</div>
+		</div>
+	</section>
+</main>
+<footer class="wrap">
+	<a href="#top">OwnRMM ↑</a>
+	<p>This site uses no JavaScript, cookies or analytics. All assets load from this origin.</p>
+</footer>

@@ -29,6 +29,16 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
 			await expect(page.getByRole('heading', { level: 1, name: 'OwnRMM' })).toBeVisible();
 			await expect(page).toHaveTitle('OwnRMM');
+			await expect(page.getByText('Operator console', { exact: true })).toBeVisible();
+			await expect(page.getByText('In development', { exact: true })).toBeVisible();
+			const wordmark = page.getByRole('img', { name: 'OwnRMM' });
+			await expect(wordmark).toBeVisible();
+			expect(
+				await wordmark.evaluate((element: HTMLImageElement) => ({
+					src: new URL(element.currentSrc).pathname,
+					width: element.naturalWidth
+				}))
+			).toEqual({ src: `/wordmark-${colorScheme}.svg`, width: 264 });
 			// The page's own script ran: the policy did not refuse it.
 			await expect(page.getByRole('main')).toHaveAttribute('data-ready', 'true');
 
@@ -63,6 +73,8 @@ test('every response carries the security headers', async ({ request }) => {
 	for (const path of [
 		'/',
 		'/favicon.svg',
+		'/wordmark-light.svg',
+		'/wordmark-dark.svg',
 		'/favicon.ico',
 		'/apple-touch-icon.png',
 		'/robots.txt',

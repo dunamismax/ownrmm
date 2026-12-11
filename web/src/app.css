@@ -1,30 +1,29 @@
 @import 'tailwindcss';
 
-/*
- * The skeleton's colours, light and dark, from one set of variables. The console's real design
- * tokens arrive with docs/design.md (P1.8); until then these keep the placeholder readable at
- * WCAG 2.2 AA in both colour schemes, which e2e/placeholder.e2e.ts checks.
- */
+/* Match the public site's palette until P1.8 sets the console's design tokens. */
 :root {
 	color-scheme: light dark;
-	--surface: oklch(0.985 0.002 250);
-	--ink: oklch(0.21 0.02 255);
-	--muted: oklch(0.42 0.02 255);
-	--line: oklch(0.86 0.01 255);
+	--surface: #fff;
+	--ink: #101a34;
+	--muted: #495973;
+	--accent: #2056ed;
+	--line: #dbe3f1;
 }
 
 @media (prefers-color-scheme: dark) {
 	:root {
-		--surface: oklch(0.17 0.015 255);
-		--ink: oklch(0.95 0.005 250);
-		--muted: oklch(0.76 0.015 255);
-		--line: oklch(0.34 0.02 255);
+		--surface: #0c1529;
+		--ink: #f1f5ff;
+		--muted: #b7c6e1;
+		--accent: #81a6ff;
+		--line: #2a3c5b;
 	}
 }
 
 @theme inline {
 	--color-surface: var(--surface);
 	--color-ink: var(--ink);
+	--color-accent: var(--accent);
 	--color-muted: var(--muted);
 	--color-line: var(--line);
 	--font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
@@ -54,4 +53,56 @@
 		width: 1px;
 		height: 1px;
 	}
+}
+
+main {
+	display: grid;
+	min-height: 100dvh;
+	place-items: center;
+	padding: 3rem 1.5rem;
+}
+
+.intro {
+	width: min(100%, 29rem);
+	text-align: center;
+}
+
+.stage {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.75rem;
+	color: var(--accent);
+	font: 600 0.78rem/1.5 var(--font-mono);
+	letter-spacing: 0.105em;
+	text-transform: uppercase;
+}
+
+.stage::before {
+	content: '';
+	width: 0.52rem;
+	aspect-ratio: 1;
+	border-radius: 50%;
+	background: currentColor;
+	box-shadow: 0 0 0 5px color-mix(in srgb, currentColor 11%, transparent);
+}
+
+h1 {
+	margin-block: 2rem 1.25rem;
+	font-size: clamp(1.5rem, 6vw, 2rem);
+	font-weight: 650;
+	letter-spacing: -0.04em;
+}
+
+h1 img {
+	width: min(100%, 15rem);
+	margin: 0 auto 0.75rem;
+}
+
+.intro > p:last-child {
+	border-top: 1px solid var(--line);
+	padding-top: 1.25rem;
+	color: var(--muted);
+	line-height: 1.7;
+	text-wrap: pretty;
 }

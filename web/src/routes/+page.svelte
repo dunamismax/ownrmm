@@ -14,17 +14,16 @@
 	<title>OwnRMM</title>
 </svelte:head>
 
-<main
-	class="mx-auto flex min-h-dvh max-w-2xl flex-col justify-center gap-6 px-6 py-16"
-	data-ready={ready}
->
-	<p class="font-mono text-sm tracking-widest text-muted uppercase">Operator console</p>
-	<h1 class="text-4xl font-semibold tracking-tight">OwnRMM</h1>
-	<p class="text-lg">
-		The console is not built yet. This page is the skeleton it will grow from: a static build under
-		a strict Content-Security-Policy that loads nothing from any other origin.
-	</p>
-	<p class="border-t border-line pt-6 text-sm text-muted">
-		Nothing here is connected to a server, and no device is managed from this page.
-	</p>
+<main data-ready={ready}>
+	<div class="intro">
+		<p class="stage">In development</p>
+		<h1>
+			<picture>
+				<source srcset="/wordmark-dark.svg" media="(prefers-color-scheme: dark)" />
+				<img src="/wordmark-light.svg" alt="OwnRMM" width="264" height="48" />
+			</picture>
+			<span>Operator console</span>
+		</h1>
+		<p>This preview has no connection to a server. You can’t sign in or manage devices here yet.</p>
+	</div>
 </main>

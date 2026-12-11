@@ -18,7 +18,7 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | **Waiting on the owner** | Nothing blocks Phase 1. For the live site, approved by the owner on 2026-12-11 and half done: the DDNS updater's allowlist names `ownrmm.com` and `www` (xrayservice `bea58d3`, pushed, not switched), but xrayservice refuses to deploy while the host's last backup run failed, and it fails until `rustfromthegroundup.com` and `0xvane.dev` (other projects) have their backup rows. Then run xrayservice's `deploy/prepare.sh` and its DDNS switch with a staged credential holding the two zone and record ID pairs; until then the records go stale if the host's address changes. Q-39 to Q-42, Q-44 and Q-45, each with a default. Before `P1.6`: the SSH host aliases of the five lab VMs, which the owner is building now and expects to be up by the time the site is live (Q-5, Q-21). At `P1.9`: the business domain's name, and a Cloudflare token scoped to that zone that the owner places in a root-only file on the host (Q-2, Q-19, Q-34). |
 | **Live site** | https://ownrmm.com serves `bf2e5bc` (deployed 2026-12-11, adding the road to 2.0; first deployed at `8c9ab31` the same day): static files that Caddy serves from `/srv/www/ownrmm.com/current/build`, with `www` and `http://` redirecting to the apex and certificates from Let's Encrypt that Caddy renews. [deploy/site/README.md](deploy/site/README.md) is how to deploy and check it, and the host's backup inventory has its row. The server is not deployed (`P1.9`). |
 | **`main`** | The protocol and manifest checks, PostgreSQL tenant isolation, job queue and audit chains are built. The server has two guarded loopback listeners, with health and ten operator API routes covering sign-in, sessions, step-up, password changes, tenants, roles and audit logs. The CLI can bootstrap the first operator and verify the audit chains. The agent, policy engine and operator console are placeholders, and the static public site is live. |
-| **Last updated** | 2026-12-11. A design review added criteria to `P1.3`, `P1.4`, `P1.6`, `P3.2`, `P4.5` and `P4.6` (handoff log). The owner decided the road to 2.0 (D-27, Phases 7 to 17). 1.0 is now Windows 10, 11 and Server, and gained a few owner-approved criteria in `P1.6`, `P2.6`, `P3.2`, `P3.3` and `P4.4`. Earlier the same day `P0.7` put the site live and closed Phase 0. |
+| **Last updated** | 2026-12-11. The public site, the console placeholder and the brand artwork were redesigned (handoff log). The last design review added criteria to `P1.3`, `P1.4`, `P1.6`, `P3.2`, `P4.5` and `P4.6`. The owner settled the road to 2.0 (D-27) and kept 1.0 focused on Windows 10, 11 and Server. |
 
 ## The 1.0 product
 
@@ -817,6 +817,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-11 · The public site, the console placeholder and the brand artwork redesigned (owner request).**
+
+- The homepage separates what is built from the Windows roadmap, and the road to 2.0 opens in a `<details>` element with no JavaScript. The old section links still land, and the console placeholder shows the new wordmark and stays disconnected.
+- `docs/brand/draw.mjs` draws the new three-facet mark, the wordmarks and the server illustration in both schemes. Run again in a scratch copy, it reproduced every file except the social card's font-rendered text. No dependency changed.
+- Review fixes before commit: the tracker link is a literal (the site's lint refused a computed external `href`), headings are tracked less tightly, the security band is darker and edged in the dark scheme, and the illustration's alt text names all four managed computers.
+- **Evidence** (owner's Mac): both web gates passed, with Vitest at 32 site and 22 console tests. Playwright passed in all five projects, with 41 site tests passed, 4 skipped by design, and 20 console tests passed; the axe WCAG 2.2 AA checks ran in both schemes.
+- **Next:** unchanged, `P1.2b` or `P1.3`, with `P1.5` beside either.
+
 **2026-12-11 · A design review's five points checked against the specs (docs only).**
 
 - **Already covered:** the server cannot switch signed-script mode off (PR-143, TM-17); one `LISTEN` connection, not one per agent (MT-23); presence in memory with batched flushes (MT-40); metrics partitioned and dropped (Q-12); Authenticode signing (D-22, Q-3); and the name (Q-20).
@@ -831,11 +839,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Road to 2.0:** Phases 7 to 16, each a `1.x` release: software and vulnerabilities first, then macOS and Linux, desired state beyond Defender, technician tools, network and server monitoring, the API and connectors (Zammad first, an MCP server), reports and MSP features, Tauri mobile apps and languages, hardening, and 25,000 agents with HA. 2.0 is feature-complete when Phase 17 is ticked.
 - **Research:** three surveys (operator demand, nineteen competing products, compliance and insurance) are summarised with sources in [community priorities](docs/community-priorities.md#beyond-10-the-road-to-20).
 - **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` beside either.
-
-**2026-12-11 · `P0.7` done: the site is live at https://ownrmm.com, and Phase 0 is closed (`8c9ab31`, CI green).**
-
-- **Deployed** by `deploy/site/` in the host's flow (prepare as `sawyer`, one cutover under the lock): Caddy serves the release's `build/` from disk, with no unit, port or database. `site/scripts/smoke.js` checks every answer against `security-headers.js`, through the host's Caddy on each deploy and from anywhere with `--public`.
-- **Added to the site:** a canonical address and a link preview (the social card, now in `site/static/`), and a status paragraph that matches what is built. The build's policy check now lets a `<link>` that only names an address (`rel=canonical`) name another origin.
-- **Host changes** (all OwnRMM's own, Q-7): the release tree, the Caddy fragment through `caddy-apply`, the checkout, and the backup inventory's row (`ubuntu-vm-backup` `3c41203`). For the owner: both names are missing from the `cloudflare-ddns` list. Not ours, seen in passing: the host's backup coverage reports `rustfromthegroundup.com` and `0xvane.dev` as uncovered, and port `4331` is now `rustfromthegroundup.com`'s.
-- **The host's backup, repaired with the owner's approval:** a cleanup by another session on 2026-12-10 deleted its frozen legacy archives and dropped two databases it still expected, so no snapshot had been published since. The 7 archives were restored from the last off-site snapshot (checked against its manifest), the two rows removed (`ubuntu-vm-backup` `14027d0`), and the next run published and restore-verified snapshot `82de3f0`, `ownrmm.com` included; it ends failed only on the two uncovered sites above.
-- **Next:** `P1.2b` or `P1.3`, with `P1.5` beside either.

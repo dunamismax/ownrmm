@@ -14,6 +14,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-11 · `P0.7` done: the site is live at https://ownrmm.com, and Phase 0 is closed (`8c9ab31`, CI green).**
+
+- **Deployed** by `deploy/site/` in the host's flow (prepare as `sawyer`, one cutover under the lock): Caddy serves the release's `build/` from disk, with no unit, port or database. `site/scripts/smoke.js` checks every answer against `security-headers.js`, through the host's Caddy on each deploy and from anywhere with `--public`.
+- **Added to the site:** a canonical address and a link preview (the social card, now in `site/static/`), and a status paragraph that matches what is built. The build's policy check now lets a `<link>` that only names an address (`rel=canonical`) name another origin.
+- **Host changes** (all OwnRMM's own, Q-7): the release tree, the Caddy fragment through `caddy-apply`, the checkout, and the backup inventory's row (`ubuntu-vm-backup` `3c41203`). For the owner: both names are missing from the `cloudflare-ddns` list. Not ours, seen in passing: the host's backup coverage reports `rustfromthegroundup.com` and `0xvane.dev` as uncovered, and port `4331` is now `rustfromthegroundup.com`'s.
+- **The host's backup, repaired with the owner's approval:** a cleanup by another session on 2026-12-10 deleted its frozen legacy archives and dropped two databases it still expected, so no snapshot had been published since. The 7 archives were restored from the last off-site snapshot (checked against its manifest), the two rows removed (`ubuntu-vm-backup` `14027d0`), and the next run published and restore-verified snapshot `82de3f0`, `ownrmm.com` included; it ends failed only on the two uncovered sites above.
+- **Next:** `P1.2b` or `P1.3`, with `P1.5` beside either.
+
 ## Handoff moved from `BUILD.md` on 2026-12-11 (after the design review)
 
 **2026-12-11 · The owner registered `ownrmm.com`, its DNS resolves, and the lab is being built (docs only; nothing deployed yet).**
