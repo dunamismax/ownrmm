@@ -534,7 +534,7 @@ Add a pitfall here when one costs you time; put a temporary workaround in `BUILD
 
 ## 10. The live server
 
-**Not deployed.** Nothing of OwnRMM runs anywhere, and `ownrmm.com` has no DNS records (2026-12-10). Deploys and changes to OwnRMM's own resources on `ubuntu-vm` have standing approval; DNS, shared services, other sites and other hosts are owner gates (Q-7).
+**Not deployed.** Nothing of OwnRMM runs anywhere yet. `ownrmm.com` is registered and resolves to the host (2026-12-11), and the site's deploy is the next step (`P0.7`). Deploys and changes to OwnRMM's own resources on `ubuntu-vm` have standing approval; DNS, shared services, other sites and other hosts are owner gates (Q-7).
 
 The owner's instance will run on `ubuntu-vm` under that host's web platform contract, `docs/web-platform.md` in the owner's `ubuntu-vm-backup` repository on the host, **which wins over this file where they differ**. Read it before any host work. What follows comes from the owner's plan and from what the owner's other repositories record about the host. **None of it has been checked for OwnRMM;** `P1.9` checks it and corrects this section.
 

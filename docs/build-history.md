@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-11 (after the owner registered `ownrmm.com`)
+
+**2026-12-10 · `P1.2` split, and `P1.2a` finished: operators sign in with a password and a TOTP code (pushed as `9f556f7`, CI green; nothing to deploy: the server has no host yet, `P1.9`, and the site still waits on DNS).**
+
+- **Built:** `ownrmm-cli bootstrap` creates the first operator and no second. The server signs an operator in with a password and a TOTP code in one request, keeps the session as a hash behind a `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax` cookie, asks for a proof made in the last five minutes by the same session before a high-risk action, and decides every permission from the spec's table, which it holds as data that a test compares with the document. Eleven operator routes; the step is in `docs/build-history.md`.
+- **Proven:** 200 tests in the workspace, 49 of them new. The table is walked row by row as each role and as another tenant's operator, and again route by route on real sockets, reading the route table so that later routes are walked too. Twenty-eight controls were broken on purpose and a test failed for each; one break first got past the server's own tests (a proof spreading to an operator's other sessions) and the test was extended. One test found a real fault before it shipped: a role request that left `role` out was read as "remove". The real programs were run end to end with a code computed by another implementation.
+- **Split, and why:** `P1.2` asked for passkeys in the same step. WebAuthn needs a crate the license rule allows or a verifier written here from its specification, which is a session's work by itself, and nothing else in Phase 1 waits on it but the console's passkey button. `P1.2b` holds every criterion that was left, and one that was missing: `P1.2` created the first operator and no way to add another.
+- **Chosen here, within the plan** (`docs/security.md`, sections 11 to 16): Argon2id at RFC 9106's second recommendation; XChaCha20-Poly1305 for sealed columns, bound to column and row, under `OWNRMM_SEALING_KEYS`; one module in `ownrmm-db` for every credential rule, shared by the server and the tool; the first operator's password and seed are generated and printed once; another tenant is `404` and a role that may not is `403`. GitHub's private vulnerability reporting is on (Q-36).
+- **For the owner, none blocking:** Q-44 (a sign-in counts as the proof for its first five minutes; default yes) and Q-45 (a session lasts 12 hours, 60 minutes idle; default as built). **Next:** `P1.2b` or `P1.3`, with `P1.5` ready beside either.
+
 ## 2026-12-10 · Handoff for the lab walkthrough
 
 **2026-12-10 · The lab walkthrough became `P1.10`, and outside trials became an owner gate (docs only; nothing to deploy).**
