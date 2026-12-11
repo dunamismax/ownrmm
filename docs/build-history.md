@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-11 (after the design review)
+
+**2026-12-11 · The owner registered `ownrmm.com`, its DNS resolves, and the lab is being built (docs only; nothing deployed yet).**
+
+- **DNS, checked with `dig`:** the zone is delegated to Cloudflare, the apex and `www` each have an `A` record at the host's address, and there is no `AAAA` record. Not confirmed: both names in the host's `cloudflare-ddns` list, which the deploying session checks on the host and reports if missing.
+- **Next, at the owner's request:** deploy the site and finish `P0.7` before any other step. Its `Remaining:` line says how.
+- **The lab (Q-21):** five VMs on the Hyper-V host that also runs `ubuntu-vm`: Windows 10 22H2, Windows 10 IoT Enterprise LTSC 2021, Windows 11 26H2, Windows 11 IoT Enterprise LTSC 2024 and Windows Server 2019. The owner expects them up by the time the site is live; their SSH host aliases are still to come, and no lab address is committed.
+- **After the deploy:** `P1.2b` or `P1.3`, as before, with `P1.5` beside either.
+
 ## Handoff moved from `BUILD.md` on 2026-12-11 (after the road to 2.0)
 
 **2026-12-10 · Operator research and Windows acceptance criteria**
