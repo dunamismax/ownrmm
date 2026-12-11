@@ -26,7 +26,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			await expect(page.getByRole('heading', { level: 1, name: 'OwnRMM' })).toBeVisible();
 			await expect(page).toHaveTitle(/^OwnRMM/);
 			// What the step asks the page to say: what it is, its status, the architecture, the source.
-			for (const name of ['Status', 'Architecture', 'Source']) {
+			for (const name of ['Status', 'After version 1.0', 'Architecture', 'Source']) {
 				await expect(page.getByRole('heading', { level: 2, name })).toBeVisible();
 			}
 			await expect(page.getByText('There is nothing to install yet.')).toBeVisible();

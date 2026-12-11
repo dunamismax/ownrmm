@@ -58,10 +58,15 @@ Four choices shape it:
 
 ## What it is being built to do
 
-- **See the fleet.** Hardware, operating system, disks and their health, disk
-  encryption, installed software, services, network addresses, uptime, pending
-  reboots and local administrators, with an alert when a new administrator
-  appears that nobody expected.
+Version 1.0 is for Windows 10, 11 and Server. What comes after it is under
+[After 1.0](#after-10-the-road-to-20).
+
+- **See the fleet.** Hardware and serial numbers, operating system, disks and
+  their health, disk encryption, installed software, services, network
+  addresses, signed-in users, uptime, pending reboots and local administrators,
+  with an alert when a new administrator appears that nobody expected. Each
+  Windows 10 machine shows whether it can take Windows 11, which requirements
+  it fails, and whether Extended Security Updates still cover it.
 - **Harden Microsoft Defender and keep it hardened.** Real-time, behaviour and
   script scanning, network protection, cloud protection and every attack
   surface reduction rule, set as policy. The agent checks for drift on a
@@ -72,7 +77,9 @@ Four choices shape it:
   stages: canary machines at once, standard workstations a week later, critical
   machines two weeks later or by hand. Individual updates can be approved,
   declined or held. Installs keep to maintenance windows in the device's own
-  time, and a reboot never surprises the person at the desk.
+  time, and a reboot never surprises the person at the desk, who is warned
+  first and can snooze it. Reports show how many days each update took to
+  install against the target a tenant sets, the evidence insurers now ask for.
 - **Run scripts and open a shell.** A versioned script library with typed
   parameters, timeouts and live output; schedules; scripts that run when a
   machine enrolls or when a check fails; and an interactive terminal. Running
@@ -87,7 +94,9 @@ Four choices shape it:
   check on a Backblaze B2 bucket.
 - **Alert without noise.** Alerts are deduplicated, suppressed while a check is
   flapping, acknowledged by a person, and sent per tenant by email, webhook,
-  Discord, Slack, ntfy or Pushover.
+  Discord, Slack, ntfy or Pushover. An agent that is removed is told apart
+  from one that is merely offline, and a remote-access tool that nobody
+  approved raises an alert the moment it appears.
 - **Keep a record nobody can quietly edit.** Every sign-in, enrollment, policy
   change, script run, terminal session, reboot and remote-support launch goes
   into an append-only, hash-chained audit log.
@@ -199,7 +208,28 @@ why Windows patch evidence, reliable job results and recovery come first.
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |
 | 5 | The public kit: the Docker Compose kit, single sign-on and the documentation site | Not started |
 | 6 | Proof: 2,500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | Not started |
-| 7 to 17 | The road to 2.0, each phase a `1.x` release: third-party patching and vulnerabilities; macOS and Linux agents; BitLocker, local administrator passwords and hardening as policy; background tools and incident response; network, server and backup monitoring; a public API, an MCP server and ticket connectors; reports, evidence packs and MSP features; mobile apps and translations; further hardening; and 25,000 agents with high availability | After `v1.0.0` |
+| 7 to 17 | [The road to 2.0](#after-10-the-road-to-20), each phase a `1.x` release | After `v1.0.0` |
+
+### After 1.0: the road to 2.0
+
+1.0 replaces the owner's own RMMs on a Windows fleet. 2.0 makes OwnRMM a
+complete RMM for other businesses, MSPs and sysadmins. Each phase below ships as
+a `1.x` release, in this order, and 2.0 is declared when all of them are done.
+[The road to 2.0](BUILD.md#road-to-20) has every step and what it must prove.
+
+| Phase | What |
+| --- | --- |
+| 7 | Deploy, update and remove applications (WinGet or your own packages) in the same rings as Windows updates; match installed software to published vulnerabilities; feature updates, drivers and firmware |
+| 8 | macOS and Linux agents |
+| 9 | BitLocker with recovery keys kept behind a second proof of identity, rotated local administrator passwords, firewall, screen lock and USB storage as policy, and a baseline aligned to CIS |
+| 10 | Files, processes, services, event logs and the registry without disturbing the user; custom fields and saved filters; deeper RustDesk support; isolating a compromised machine; battery and warranty |
+| 11 | Network discovery and SNMP, Windows Server roles, and more backup tools with a record of restore tests |
+| 12 | A public API with scoped tokens, policy as code, an MCP server for the AI tool you choose, ticket connectors (Zammad first), Microsoft Teams alerts, a SIEM stream, importers from other RMMs, and a community script library |
+| 13 | Scheduled client reports, compliance evidence packs (HIPAA, CIS, Cyber Essentials, Essential Eight, insurers), custom roles, SCIM, a client portal, branding, an end-user tray app, and read-only Microsoft 365 |
+| 14 | iOS and Android apps, and translations |
+| 15 | Two-person approval, device keys in the TPM, commands signed by the operator's own passkey, an uninstall that needs a code, and a second security review |
+| 16 | Several server instances, a database that survives a machine, and 25,000 agents by measurement |
+| 17 | `v2.0.0` |
 
 ## Repository layout
 
@@ -250,6 +280,8 @@ The source is on [GitHub](https://github.com/dunamismax/ownrmm) and
 - **Not an antivirus.** It configures Microsoft Defender and proves the
   configuration held. It detects no malware itself.
 - **Not a backup tool.** It reports whether your backups ran.
+- **Not a ticketing system or a phone manager.** It opens and closes tickets
+  in the system you already use, and leaves phones and tablets to an MDM.
 - **No telemetry.** OwnRMM sends nothing to this project or to anyone else.
 
 ## Names

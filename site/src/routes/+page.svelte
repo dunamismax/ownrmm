@@ -42,6 +42,16 @@
 			text: 'still cannot change what the agent is. Updates are signed by a key that is kept offline and never touches a server.'
 		}
 	];
+
+	const after = [
+		'Deploy, update and remove applications in the same staged rings as Windows updates, and match installed software to published vulnerabilities.',
+		'Agents for macOS and Linux.',
+		'BitLocker and local administrator passwords managed as policy, with every key and password kept behind a second proof of identity.',
+		'Network discovery and SNMP, Windows Server roles, and more backup tools.',
+		'A public API, ticket connectors, and an MCP server for the AI tool you choose. OwnRMM hosts no model of its own.',
+		'Client reports, compliance evidence, an end-user tray app, and iOS and Android apps.',
+		'Several server instances, and 25,000 agents by measurement.'
+	];
 </script>
 
 <svelte:head>
@@ -119,7 +129,8 @@
 			<h2 id="does" class="text-2xl font-semibold tracking-tight">What it is being built to do</h2>
 			<ul class="flex list-disc flex-col gap-2 pl-5">
 				<li>
-					Manage Windows 10, 11 and Server first, then macOS and Linux, for many tenants at once.
+					Manage Windows 10, 11 and Server for many tenants at once, and show which Windows 10
+					machines can take Windows 11.
 				</li>
 				<li>
 					Show every device with what matters about it: inventory, disks, pending reboots, patches
@@ -131,7 +142,7 @@
 				</li>
 				<li>
 					Install Windows updates in staged rings, inside maintenance windows, with reboots that
-					surprise nobody.
+					surprise nobody, and report how many days each update took.
 				</li>
 				<li>
 					Run a script or open a shell only after a second proof of identity, and record every such
@@ -139,6 +150,23 @@
 				</li>
 				<li>Work with RustDesk and existing backups, and rebuild neither.</li>
 			</ul>
+		</section>
+
+		<section aria-labelledby="after" class="flex flex-col gap-3">
+			<h2 id="after" class="text-2xl font-semibold tracking-tight">After version 1.0</h2>
+			<p>
+				Version 1.0 is for Windows. After it, each of these ships as a 1.x release on the way to
+				2.0:
+			</p>
+			<ul class="flex list-disc flex-col gap-2 pl-5">
+				{#each after as item (item)}
+					<li>{item}</li>
+				{/each}
+			</ul>
+			<p>
+				<a href="{github}/blob/main/BUILD.md#road-to-20">The road to 2.0</a> lists every step and what
+				it must prove.
+			</p>
 		</section>
 
 		<section aria-labelledby="architecture" class="flex flex-col gap-4">
