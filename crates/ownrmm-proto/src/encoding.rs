@@ -351,9 +351,9 @@ impl<'de> Deserialize<'de> for Version {
 pub enum OsFamily {
     /// Windows 10, 11 and Server (D-26).
     Windows,
-    /// macOS (Phase 5).
+    /// macOS (Phase 8, after 1.0).
     Macos,
-    /// Linux (Phase 5).
+    /// Linux (Phase 8, after 1.0).
     Linux,
 }
 

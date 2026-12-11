@@ -1,10 +1,10 @@
 # OwnRMM build tracker
 
-What is left to build for OwnRMM 1.0, and where it stands. Start with **Now**, then read [AGENTS.md](AGENTS.md) for how to work. The [phase overview](#phase-overview) gives the order, and every open step has acceptance criteria that can be checked.
+What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands. Start with **Now**, then read [AGENTS.md](AGENTS.md) for how to work. The [phase overview](#phase-overview) gives the order, and every open step has acceptance criteria that can be checked.
 
 **Finished work is not kept here.** Once a step or phase is done and its record is complete, move it word for word to `docs/build-history.md`, along with older handoffs. Agents do not read that file during normal work: what still applies lives here, in [AGENTS.md](AGENTS.md) and in `docs/` (see [How to keep this file](#how-to-keep-this-file)).
 
-**Jump to:** [Now](#now) · [The 1.0 product](#the-10-product) · [How to keep this file](#how-to-keep-this-file) · [Settled decisions](#settled-decisions) · [Known risks and fallbacks](#known-risks-and-fallbacks) · [Open questions](#open-questions) · [Phase overview](#phase-overview) · [Parallel tracks](#parallel-execution-tracks) · [Release checklist](#10-release-checklist) · [Phase 1](#phase-1--the-core-slice) · [Phase 2](#phase-2--defender-and-alerting) · [Phase 3](#phase-3--windows-update) · [Phase 4](#phase-4--remote-support-backups-and-signed-distribution) · [Phase 5](#phase-5--macos-linux-and-the-public-kit) · [Phase 6](#phase-6--proof-and-10) · [After 1.0](#after-10) · [Handoff log](#handoff-log)
+**Jump to:** [Now](#now) · [The 1.0 product](#the-10-product) · [How to keep this file](#how-to-keep-this-file) · [Settled decisions](#settled-decisions) · [Known risks and fallbacks](#known-risks-and-fallbacks) · [Open questions](#open-questions) · [Phase overview](#phase-overview) · [Parallel tracks](#parallel-execution-tracks) · [Release checklist](#10-release-checklist) · [Phase 1](#phase-1--the-core-slice) · [Phase 2](#phase-2--defender-and-alerting) · [Phase 3](#phase-3--windows-update) · [Phase 4](#phase-4--remote-support-backups-and-signed-distribution) · [Phase 5](#phase-5--the-public-kit) · [Phase 6](#phase-6--proof-and-10) · [Road to 2.0](#road-to-20) · [2.0 checklist](#20-release-checklist) · [Handoff log](#handoff-log)
 
 ## Now
 
@@ -18,11 +18,11 @@ What is left to build for OwnRMM 1.0, and where it stands. Start with **Now**, t
 | **Waiting on the owner** | Nothing blocks Phase 1. For the live site, approved by the owner on 2026-12-11 and half done: the DDNS updater's allowlist names `ownrmm.com` and `www` (xrayservice `bea58d3`, pushed, not switched), but xrayservice refuses to deploy while the host's last backup run failed, and it fails until `rustfromthegroundup.com` and `0xvane.dev` (other projects) have their backup rows. Then run xrayservice's `deploy/prepare.sh` and its DDNS switch with a staged credential holding the two zone and record ID pairs; until then the records go stale if the host's address changes. Q-39 to Q-42, Q-44 and Q-45, each with a default. Before `P1.6`: the SSH host aliases of the five lab VMs, which the owner is building now and expects to be up by the time the site is live (Q-5, Q-21). At `P1.9`: the business domain's name, and a Cloudflare token scoped to that zone that the owner places in a root-only file on the host (Q-2, Q-19, Q-34). |
 | **Live site** | https://ownrmm.com serves `8c9ab31` (deployed 2026-12-11): static files that Caddy serves from `/srv/www/ownrmm.com/current/build`, with `www` and `http://` redirecting to the apex and certificates from Let's Encrypt that Caddy renews. [deploy/site/README.md](deploy/site/README.md) is how to deploy and check it, and the host's backup inventory has its row. The server is not deployed (`P1.9`). |
 | **`main`** | The protocol and manifest checks, PostgreSQL tenant isolation, job queue and audit chains are built. The server has two guarded loopback listeners, with health and ten operator API routes covering sign-in, sessions, step-up, password changes, tenants, roles and audit logs. The CLI can bootstrap the first operator and verify the audit chains. The agent, policy engine and operator console are placeholders, and the static public site is live. |
-| **Last updated** | 2026-12-11 (`P0.7` done: the site is live at https://ownrmm.com, and Phase 0 is closed). |
+| **Last updated** | 2026-12-11. The owner decided the road to 2.0 (D-27, Phases 7 to 17). 1.0 is now Windows 10, 11 and Server, and gained a few owner-approved criteria in `P1.6`, `P2.6`, `P3.2`, `P3.3` and `P4.4`. Earlier the same day `P0.7` put the site live and closed Phase 0. |
 
 ## The 1.0 product
 
-OwnRMM 1.0 is a remote monitoring and management platform that a small IT team hosts itself: one **Rust** server (`ownrmm-server`), one small native **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. It manages Windows 10, 11 and Server, macOS and Linux for many tenants at once, each with its own sites, devices, policies, operators and audit trail.
+OwnRMM 1.0 is a remote monitoring and management platform that a small IT team hosts itself: one **Rust** server (`ownrmm-server`), one small native **Rust** agent (`ownrmm-agent`) on every managed computer, a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the only thing that holds state. It manages Windows 10, 11 and Server for many tenants at once, each with its own sites, devices, policies, operators and audit trail.
 
 An operator signs in with a passkey and sees every device of the tenants they may see, with what matters about each: inventory, disk and memory, pending reboots, patch state, Defender state, RustDesk and backups. They set policy once, at the level it belongs to (everyone, one tenant, one site, one ring, one device), and the agent holds each machine to it whether or not it can reach the server. Defender's protections and attack surface reduction rules are enforced, and an exclusion that policy did not allow raises an alert. Windows updates arrive in staged rings, inside maintenance windows, with reboots that never surprise the person at the desk. The operator runs a library script or opens a shell after a second proof of identity, and every such action is in an append-only log.
 
@@ -30,7 +30,7 @@ It is built so that each kind of compromise is contained. A stolen enrollment to
 
 1.0 is declared by proof, not by a feature count (D-23): 2,500 simulated agents held for at least 30 minutes on the host, a written security audit with every finding closed, and a 30 to 60 day run beside Datto RMM on the owner's real fleet through one Patch Tuesday, after which Datto RMM and Kaseya are cancelled.
 
-**Not in the plan, and so not in 1.0 unless the owner adds it:** a remote desktop of its own (RustDesk does that, D-19), ticketing or billing, mobile device management, monitoring of network devices, patching of third-party Windows applications, and a hosted service for other people's fleets.
+**Not in 1.0:** the macOS and Linux agents, patching of third-party applications, monitoring of network devices, and everything else on the [road to 2.0](#road-to-20) (D-27). **Not in the plan at all, even for 2.0:** a remote desktop of its own (RustDesk does that, D-19), a ticketing or billing system of its own, mobile device management, a hosted service for other people's fleets, and an AI model hosted by OwnRMM.
 
 **First usable milestone (end of Phase 1):** on a lab Windows 11 PC and a lab Windows 10 PC, run one install command, see both machines appear in the console with their inventory, run a script on each and watch its output arrive live, and read the audit entry it left.
 
@@ -57,7 +57,7 @@ The [1.0 release checklist](#10-release-checklist) defines "done" precisely.
 
 ## Settled decisions
 
-Build on these; change one only with the owner's explicit approval, and record any change here. Every row comes from the owner's plan of 2026-12-10, except that the owner dropped Windows 7 the same day: D-1, D-9, D-10 and D-18 were reworded and D-26 added. Where the plan review suggested a refinement, it is an [open question](#open-questions) with a proposed default, not a change to a row here.
+Build on these; change one only with the owner's explicit approval, and record any change here. Every row comes from the owner's plan of 2026-12-10, except that the owner dropped Windows 7 the same day: D-1, D-9, D-10 and D-18 were reworded and D-26 added. On 2026-12-11 the owner moved the macOS and Linux agents out of 1.0 and decided the road to 2.0 (D-27): D-9 was reworded, and D-7, D-19 and D-23 each gained a sentence about 2.0. Where the plan review suggested a refinement, it is an [open question](#open-questions) with a proposed default, not a change to a row here.
 
 | ID | Decision |
 | --- | --- |
@@ -67,9 +67,9 @@ Build on these; change one only with the owner's explicit approval, and record a
 | D-4 | **PostgreSQL 18 alone, through sqlx.** Queries are checked against the schema at compile time, with the offline metadata committed. Migrations are forward-only and expand-and-contract. The database has separate owner, web and migration roles, with tables in schema `app`. Jobs are a queue in the database (`FOR UPDATE SKIP LOCKED`), woken by `LISTEN`/`NOTIFY`. |
 | D-5 | **Multi-tenant from the first migration.** Tenant, then site, then device. Every tenant-owned table carries `tenant_id` and references its parents through composite `(tenant_id, id)` foreign keys, so the database itself refuses to link one tenant's device to another tenant's policy or script. Every operator request resolves to a `TenantScope`, or to an explicit super-admin view, before any query runs. |
 | D-6 | **Policy cascades, with provenance.** Global default, then tenant, then site, then ring or tag, then one device. The server compiles the effective policy for each device as a versioned, deterministic document that records which level set each value, and sends that document to the agent. |
-| D-7 | **Four roles.** `super_admin` (every tenant, the global library, server settings), `tenant_admin` (everything inside assigned tenants), `technician` (see devices, run approved scripts, approve patches, start RustDesk, and open a shell where allowed), and `auditor` (read-only: compliance, patch state, inventory and the audit log). A technician may also reboot a machine and run RustDesk's verified installer (Q-25), and an auditor does not read script output (Q-32). |
+| D-7 | **Four roles.** `super_admin` (every tenant, the global library, server settings), `tenant_admin` (everything inside assigned tenants), `technician` (see devices, run approved scripts, approve patches, start RustDesk, and open a shell where allowed), and `auditor` (read-only: compliance, patch state, inventory and the audit log). A technician may also reboot a machine and run RustDesk's verified installer (Q-25), and an auditor does not read script output (Q-32). From 2.0 (`P13.3`), custom roles made from rows of the permission table join the four built-in roles, which stay (D-27). |
 | D-8 | **The console is static.** SvelteKit 3, Svelte 5, strict TypeScript 6 and Tailwind CSS 4, built with `@sveltejs/adapter-static`. Dark and light themes. A strict Content-Security-Policy (`script-src 'self'`, no inline script or style), no CDN, no third-party font and no analytics. WCAG 2.2 AA, checked by Playwright with axe-core. The public site in `site/` is prerendered and ships no JavaScript. |
-| D-9 | **One agent codebase, with the operating system behind traits.** Windows 10, 11 and Server (D-26) are first-class from the start; macOS and Linux follow over the same protocol and the same traits (Phase 5). The agent reports what a machine can do (`conpty`, `defender_modern`, `security_center2`, `wua_com`, `ps_version`, `bitlocker`, `tpm`), and a policy that does not apply to a machine is marked not applicable, never an error. |
+| D-9 | **One agent codebase, with the operating system behind traits.** Windows 10, 11 and Server (D-26) are first-class from the start; macOS and Linux follow over the same protocol and the same traits after 1.0 (Phase 8). The agent reports what a machine can do (`conpty`, `defender_modern`, `security_center2`, `wua_com`, `ps_version`, `bitlocker`, `tpm`), and a policy that does not apply to a machine is marked not applicable, never an error. |
 | D-10 | **The agent's transport is its own.** rustls with TLS 1.3 and root certificates compiled in, never the operating system's TLS stack or trust store, so the agent speaks the same TLS on every operating system and does not depend on what each machine's store holds. The server's key can be pinned. The channel is a WebSocket on port 443, outbound only: the agent never listens. It keeps a local cache so it can work offline. |
 | D-11 | **Every device has its own identity, and agents share no secret.** An administrator creates a short-lived enrollment token bound to one tenant and site, single-use or with a quota. The agent generates an Ed25519 key pair on the machine, keeps the private key readable by `SYSTEM` alone and protected with DPAPI on Windows (`0600 root:root` elsewhere), and enrolls with its public key and the token. Every later connection is an Ed25519 challenge-response over TLS. A stolen token cannot impersonate an enrolled machine, and a machine can be revoked at once. |
 | D-12 | **Agent updates are signed offline.** An Ed25519 release key that is kept off every server signs each release manifest (`version`, `target_triple`, `sha256`, `min_version`). The agent has the public key compiled in. A server that has been fully compromised cannot make an agent install anything. |
@@ -79,14 +79,15 @@ Build on these; change one only with the owner's explicit approval, and record a
 | D-16 | **Split origins.** Agents reach a public hostname that forwards only `/v1/agent/*`, with strict rate limits and no sign-in page or admin route. Operators use a separate hostname. On the owner's host that hostname answers only on the tailnet; in the public release it is protected by D-14. The project's own site, `ownrmm.com`, is separate again. |
 | D-17 | **Defender is desired state, not a script.** A typed, versioned policy covers real-time, behaviour, IOAV and script scanning, network protection, PUA protection, cloud-delivered protection with its block level and timeout, and every attack surface reduction rule (disabled, audit, block or warn, with per-rule exclusions). The agent audits Tamper Protection, alerts when signatures are more than 48 hours old, compares local exclusions with the policy's allowlist and raises a high-severity alert on any other, and re-checks and repairs drift every 15 to 60 minutes from its cached policy, connected or not. Network protection and PUA protection start in `audit` (Q-30), per-rule exclusions are stored and not applied until a supported local way is verified (Q-28), and a Windows Server is left alone until its primary antivirus is declared (Q-31). |
 | D-18 | **Windows Update through the Windows Update Agent's COM interface.** Rings: `Canary` (+0 days), `Standard` (+7) and `Critical` (+14, or manual approval). Controls by category, per-KB approve, decline and hold, maintenance windows in the device's local time, and reboot policy (suppress, notify with snooze, or only inside a window), with a fleet-wide pending-reboot view. |
-| D-19 | **RustDesk and backups are integrated, not rebuilt.** OwnRMM discovers each machine's RustDesk ID, service state and relay, checks the relay against the tenant's own, offers a one-click `rustdesk://<id>` connect, and can install or repair RustDesk from an installer whose SHA-256 and Authenticode signature it has verified. It monitors Duplicati jobs locally, with no backup passphrase stored on the server, and can check a Backblaze B2 bucket for freshness. It builds no remote desktop of its own. |
+| D-19 | **RustDesk and backups are integrated, not rebuilt.** OwnRMM discovers each machine's RustDesk ID, service state and relay, checks the relay against the tenant's own, offers a one-click `rustdesk://<id>` connect, and can install or repair RustDesk from an installer whose SHA-256 and Authenticode signature it has verified. It monitors Duplicati jobs locally, with no backup passphrase stored on the server, and can check a Backblaze B2 bucket for freshness. It builds no remote desktop of its own. 2.0 deepens the integration (`P10.3`) and still builds none (D-27). |
 | D-20 | **Inventory, metrics and alerts.** Hardware and OS inventory including SMART health, BitLocker, installed software, services, network adapters, uptime, pending reboot and local administrators (with an alert on an unexpected new one). A 60-second heartbeat with CPU, memory and disk figures, kept for a bounded time. Alerts are deduplicated, suppressed while flapping, acknowledged, and routed per tenant by SMTP, JSON webhook, Discord, Slack, ntfy or Pushover. |
 | D-21 | **Hosting.** The owner's instance runs on `ubuntu-vm` under that host's web platform contract, which wins where this file differs: Caddy in front, a sandboxed systemd unit with hard memory and CPU limits, the host's PostgreSQL 18 cluster, immutable releases switched by a `current` symlink under the deploy lock, and a place in the host's nightly backup and restore drill. Everyone else gets a Docker Compose kit (`ownrmm-server`, `postgres:18`, Caddy) with a `doctor.sh` preflight. |
 | D-22 | **Windows builds are code-signed before broad deployment.** The agent executable and its MSI are Authenticode-signed in CI. Unsigned or test-signed builds are for lab machines only (Q-3). |
-| D-23 | **1.0 is proven.** A load test of 2,500 concurrent agents for at least 30 minutes on the host, inside the unit's limits, with no dropped job and a survived reconnect storm; an adversarial security audit; and a 30 to 60 day shadow run beside Datto RMM across the owner's fleet through a full Patch Tuesday cycle. Then Datto RMM and Kaseya are cancelled and `v1.0.0` is tagged. |
+| D-23 | **1.0 is proven.** A load test of 2,500 concurrent agents for at least 30 minutes on the host, inside the unit's limits, with no dropped job and a survived reconnect storm; an adversarial security audit; and a 30 to 60 day shadow run beside Datto RMM across the owner's fleet through a full Patch Tuesday cycle. Then Datto RMM and Kaseya are cancelled and `v1.0.0` is tagged. 2.0 is declared differently, when every 2.0 phase is ticked (D-27). |
 | D-24 | **House engineering process.** `main` only: no branches, worktrees, pull requests or force-pushes. `origin` pushes to GitHub and Codeberg. No AI attribution anywhere, ever. Exact pinned toolchains and lockfiles. A two-tier local test gate. Contracts and specs land before the code built on them. Finished work moves out of this file. Third-party licenses are recorded in `licenses/`. |
 | D-25 | **Measured, not assumed.** A claim that OwnRMM works on a version of Windows, holds 2,500 agents, or resists an attack rests on a test or a recorded measurement, with its command, machine and conditions written down. |
 | D-26 | **No Windows 7, and a floor for Windows.** Decided by the owner on 2026-12-10: Windows 7 is out of the project entirely, because no Windows 7 machine moves over from Datto and the wider community does not need it. The supported versions are Windows 10 version 1809 and later, Windows 11, and Windows Server 2019 and later, all of which have ConPTY. The agent is built for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, with no 32-bit Windows build; ARM64 is unsupported until it has been tested on a real machine. |
+| D-27 | **The road to 2.0.** Decided by the owner on 2026-12-11, one question at a time, from the research in `docs/community-priorities.md`. 1.0 is what the owner's own fleet needs: Windows 10, 11 and Server; the macOS and Linux agents move to Phase 8. After `v1.0.0`, Phases 7 to 16 follow in their numbered order, each shipping as a `1.x` release: software and vulnerabilities, macOS and Linux, desired state beyond Defender, technician tools, network and server monitoring, the API and connectors, reports and MSP features, mobile apps and languages, hardening OwnRMM itself, and scale to 25,000 agents with high availability. 2.0 is declared when every one of those phases is ticked: feature-complete, unlike D-23, with each claim within it still measured (D-25). Remote support stays RustDesk (D-19). AI is an MCP server over the public API, used with a model the operator brings; OwnRMM hosts none and calls none on its own. The mobile apps are built with Tauri 2 and use no push service of the project's own. Out of scope even for 2.0: MDM for phones and tablets, a ticketing or billing system of OwnRMM's own, a remote desktop of its own, a hosted service and a hosted model. |
 
 ## Known risks and fallbacks
 
@@ -135,7 +136,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-15 | **Resource limits for the server's unit.** | **Decided:** start at `MemoryHigh=1G`, `MemoryMax=2G` and a database pool of at most 20, and re-size from `P6.1`'s measurements. `P1.9` confirms the host has the room. A limit is raised only with the measurement recorded. Read on the host, 2026-12-10: its provisioning tool gives the web role a connection limit of 12, The owner decided the same day: the pool is 10 or fewer, inside that limit, with no change to the shared cluster, and is re-sized only from `P6.1`'s measurements. | P1.9, P6.1 |
 | Q-16 | **How do agent updates roll out?** | **Confirmed.** By the device's patch ring: canary machines first, then standard, then critical, each after the one before has checked in healthy (R-5). | P4.5 |
 | Q-17 | **Where is the audit chain anchored?** | **Confirmed.** The newest `entry_hash` of each tenant's chain is written daily to a place the server's own credentials cannot change, starting with the host's off-site backup. | P6.3 |
-| Q-18 | **Which versions are supported at 1.0?** | **Decided:** Windows 10 version 1809 and later, Windows 11, and Windows Server 2019 and later (D-26). Windows on ARM is built in CI and unsupported until it has been tested on a real machine. macOS and Linux versions are settled when Phase 5 opens. | P1.6, Phase 5 |
+| Q-18 | **Which versions are supported at 1.0?** | **Decided:** Windows 10 version 1809 and later, Windows 11, and Windows Server 2019 and later (D-26). Windows on ARM is built in CI and unsupported until it has been tested on a real machine. macOS and Linux versions are settled when Phase 8 opens. | P1.6, Phase 8 |
 | Q-19 | **How does the tailnet-only admin origin get its name and certificate?** A hostname that answers only on the tailnet cannot pass the usual public certificate challenge, and passkeys are bound to the hostname they were made on. | **Decided:** a host-independent subdomain of the owner's business domain (for example, `app.<your-domain>`) resolving only to the host's tailnet IP, with Caddy obtaining its certificate via ACME DNS-01 (no public port 443 required). Avoid a machine-specific `ubuntu-vm.<tailnet>.ts.net` hostname: `ts.net` is on the Public Suffix List, so moving the control plane off `ubuntu-vm` later (Q-4) would invalidate every operator passkey. The business domain's DNS is on Cloudflare, so Caddy uses its Cloudflare DNS module with an API token scoped to that one zone, kept in a root-only file on the host. If the host's Caddy build lacks the module, adding it changes a shared service and needs the owner's approval (Q-7). | P1.9 |
 | Q-20 | **Is "OwnRMM" free to use as a name?** | **Confirmed.** No trademark search has been done. The name is used as it is; the search is the owner's to make before 1.0 is announced. | Phase 6 |
 | Q-21 | **What is the Windows lab?** | Hyper-V on a machine of the owner's that is on the tailnet. Sessions reach the VMs by SSH and reset them with Hyper-V checkpoints. A session names the VM it is using under **In progress**; lab addresses are never committed. On 2026-12-11 the owner is building it: five VMs on the Hyper-V host that also runs `ubuntu-vm`, each with 8 GB of memory, an 80 GB disk and Tailscale. They are Windows 10 22H2, Windows 10 IoT Enterprise LTSC 2021 (21H2), Windows 11 26H2, Windows 11 IoT Enterprise LTSC 2024 (24H2) and Windows Server 2019, which is the only one on the 1809 build that Q-18 names as the floor. The owner expects all five to be up by the time the site is live, and gives their SSH host aliases to the session that reaches `P1.6`. The lab shares its host with `ubuntu-vm`, so its VMs are shut down while `P6.1` measures, and a timing taken with them running is not a baseline (`AGENTS.md`, section 5). | P1.6 |
@@ -154,10 +155,10 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-34 | **What are the two hostnames called?** (Q-2, Q-19) | **Decided:** `rmm-agent.<business domain>` for agents and `rmm.<business domain>` for operators. The domain itself stays out of this repository; the owner names it at `P1.9`. | P1.9 |
 | Q-35 | **What if the host's Caddy build lacks the Cloudflare DNS module?** (Q-19) | **Decided:** the session checks the build first. If the module is missing it changes nothing on Caddy, records what it found and stops for the owner. | P1.9 |
 | Q-36 | **How does someone report a vulnerability in private?** | **Decided:** through GitHub's private vulnerability reporting on `dunamismax/ownrmm`, so that no email address is in the repository. The owner approved turning that repository setting on (2026-12-10). `docs/security.md` and `CONTRIBUTING.md` point to it. | P1.2 |
-| Q-37 | **Is there an Apple Developer ID for the macOS package?** | **Answered:** the owner already has one and makes signing available when `P5.1` is reached. No credential is pasted into a conversation or stored in this repository. Until then the macOS agent is built and tested unsigned, and `P5.1` remains an owner gate. | P5.1 |
+| Q-37 | **Is there an Apple Developer ID for the macOS package?** | **Answered:** the owner already has one and makes signing available when `P8.1` (once `P5.1`) is reached. No credential is pasted into a conversation or stored in this repository. Until then the macOS agent is built and tested unsigned, and `P8.1` remains an owner gate. | P8.1 |
 | Q-38 | **What does a session do with a new owner question in the middle of its work?** | **Decided:** what this section's first paragraph says. It records the question here with a safe default, marked as a default, and keeps working, and the coordinating session brings each new one to the owner at the next check-in. A session stops only at an owner gate or where no default is safe. | Every phase |
 | Q-39 | **May a schedule or a triggered remediation run a script that has a secret parameter?** The server must erase a secret parameter's value once the job is delivered (Q-29), and a schedule would have to keep it between runs. | **Default, not yet decided:** no. In 1.0 only a job that an operator starts directly may carry a secret parameter; the server refuses a schedule or trigger whose script declares one (`docs/spec/protocol.md`, PR-144, item 6). The alternative is to keep the value, encrypted, for as long as the schedule lives, which Q-29's answer rules out as written. | P2.7 |
-| Q-40 | **Does the server ever reach PostgreSQL on another machine?** `ownrmm-db` is built with no TLS backend for its database connection. | **Default, not yet decided:** no. On the owner's host the cluster is on loopback with SCRAM, and in the Docker Compose kit it is on the kit's private network, so nothing crosses a network that others share. A database on another machine is not supported in 1.0; supporting one means adding a TLS backend to `sqlx`, pinned and recorded like any crate. | P5.3 |
+| Q-40 | **Does the server ever reach PostgreSQL on another machine?** `ownrmm-db` is built with no TLS backend for its database connection. | **Default, not yet decided:** no. On the owner's host the cluster is on loopback with SCRAM, and in the Docker Compose kit it is on the kit's private network, so nothing crosses a network that others share. A database on another machine is not supported in 1.0; supporting one means adding a TLS backend to `sqlx`, pinned and recorded like any crate. `P16.2` adds that support for 2.0 (D-27). | P5.3, P16.2 |
 | Q-41 | **Does Q-12's retention for metrics stand at 2,500 devices?** Measured at `P0.6`: 60-second samples for 14 days and hourly rollups for 13 months are about 23 GB on disk at that size (`docs/schema.md`, section 8), on a host that other sites share (R-9). | **Default, not yet decided:** Q-12 stands, and `P2.6` first halves the size by keying the two tables on `(tenant_id, device_id, time)` with no separate `id` and no second index, which needs MT-84 reworded. If about 12 GB is still too much, the choices are a shorter retention for samples or a longer interval between them, and they are the owner's. | P2.6 |
 | Q-42 | **How does the reverse proxy prove itself to the server: a secret header on loopback ports, or a Unix socket?** TM-48 allows either. `P1.1` built the first, as the step's words ask: two loopback ports, and a secret mark for each that Caddy adds. A local account that is not the proxy then cannot get a request served, but it can still hold connections open and delay real ones (`docs/security.md`, section 10). A Unix socket that only Caddy's account may open closes that too, and needs the host's contract to allow a site that listens on no port. | **Default, not yet decided:** the marks on two loopback ports, as built. `P1.9` reads the host's contract first; if a socket fits it with no change to a shared service, that session proposes the change before the first deploy, and the owner decides. | P1.9 |
 | Q-43 | **May people outside the owner's own team be invited to try OwnRMM before 1.0?** The lab walkthrough and the research note look to voluntary outside evaluations. Until `P4.4` and `P6.2` the agent is unsigned and unaudited, and it runs as `SYSTEM`. | **Decided (2026-12-10):** each invitation is an owner gate. Until the owner approves one, the walkthrough is followed by a fresh session and by the owner. An evaluator runs an instance of their own on disposable machines with synthetic data, never the owner's instance (`AGENTS.md`, section 10), and is told plainly that the build is unsigned and has had no security audit. | P1.10 |
@@ -171,10 +172,24 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 - [ ] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
 - [ ] **Phase 4 · Remote support, backups and signed distribution.** The RustDesk bridge (`P4.1`), backup monitors (`P4.2`), the interactive shell (`P4.3`), the installer and code signing (`P4.4`), signed self-update (`P4.5`) and signed-script mode (`P4.6`).
-- [ ] **Phase 5 · macOS, Linux and the public kit.** The macOS agent (`P5.1`), the Linux agent (`P5.2`), the Docker Compose kit (`P5.3`), OpenID Connect sign-in (`P5.4`) and the documentation site (`P5.5`).
+- [ ] **Phase 5 · The public kit.** The Docker Compose kit (`P5.3`), OpenID Connect sign-in (`P5.4`) and the documentation site (`P5.5`). The macOS and Linux agents, once `P5.1` and `P5.2`, are `P8.1` and `P8.2` on the road to 2.0.
 - [ ] **Phase 6 · Proof and 1.0.** The load and resilience proof (`P6.1`), the security audit (`P6.2`), backups, a restore drill and observability (`P6.3`), the shadow run (`P6.4`), and decommissioning the old tools and `v1.0.0` (`P6.5`).
 
-Phases 2, 3 and 4 depend on Phase 1. Across them, `P3.2` needs `P2.1`, and `P4.1` and `P4.2` need `P2.6`. Phase 5's agents can start once `P1.5` is done.
+Phases 2, 3 and 4 depend on Phase 1. Across them, `P3.2` needs `P2.1`, and `P4.1` and `P4.2` need `P2.6`.
+
+**The [road to 2.0](#road-to-20)** (D-27). None of these phases starts before `v1.0.0`, and each ships as a `1.x` release.
+
+- [ ] **Phase 7 · Software and vulnerabilities.** Packages and deployment (`P7.1`), third-party patching (`P7.2`), vulnerabilities (`P7.3`), and feature updates, drivers and firmware (`P7.4`).
+- [ ] **Phase 8 · macOS and Linux.** The macOS agent (`P8.1`), the Linux agent (`P8.2`), and applications and vulnerabilities on both (`P8.3`).
+- [ ] **Phase 9 · Desired state beyond Defender.** BitLocker and recovery keys (`P9.1`), local administrator passwords (`P9.2`), hardening families (`P9.3`), and baselines mapped to frameworks (`P9.4`).
+- [ ] **Phase 10 · Technician tools, remote support and incident response.** Background tools (`P10.1`), custom fields, saved filters and Wake-on-LAN (`P10.2`), deeper remote support (`P10.3`), incident response (`P10.4`), and asset lifecycle (`P10.5`).
+- [ ] **Phase 11 · Network, servers and backups.** Probes and discovery (`P11.1`), SNMP and network checks (`P11.2`), Windows Server roles (`P11.3`), and more backup monitors (`P11.4`).
+- [ ] **Phase 12 · API, automation and connectors.** Service accounts and the public API (`P12.1`), policy as code and data export (`P12.2`), an MCP server (`P12.3`), ticket and documentation connectors (`P12.4`), alert channels and the event stream (`P12.5`), importers from other RMMs (`P12.6`), and the community script library (`P12.7`).
+- [ ] **Phase 13 · Reports, evidence and MSP features.** Reports (`P13.1`), evidence packs (`P13.2`), custom roles and SCIM (`P13.3`), the client portal and branding (`P13.4`), the tray app (`P13.5`), and Microsoft 365, read-only (`P13.6`).
+- [ ] **Phase 14 · Mobile apps and languages.** iOS and Android apps (`P14.1`) and translations (`P14.2`).
+- [ ] **Phase 15 · Hardening OwnRMM itself.** Two-person approval (`P15.1`), device keys in the TPM (`P15.2`), commands signed by the operator's passkey (`P15.3`), the second security review (`P15.4`), and an uninstall that needs a code (`P15.5`).
+- [ ] **Phase 16 · Scale and availability.** Several server instances (`P16.1`), a database that survives a machine (`P16.2`), and the 25,000-agent proof (`P16.3`).
+- [ ] **Phase 17 · 2.0.** `v2.0.0` (`P17.1`).
 
 ## Parallel execution tracks
 
@@ -186,7 +201,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 | **Track D · Data** | `crates/ownrmm-db/` (with its `migrations/`), `.sqlx/`, `docs/schema.md` | The schema, tenant-scoped queries and the audit log. **Single writer.** |
 | **Track S · Server** | `crates/ownrmm-server/`, `crates/ownrmm-cli/` | The HTTP API, the agent channel, sign-in, the scheduler, alerts, and the operator tool. |
 | **Track A · Agent** | `crates/ownrmm-agent-core/`, `crates/ownrmm-agent/`, `installer/` | The agent's loop, transport and cache, each operating system's backend, and the installers. |
-| **Track W · Web** | `web/` except `web/src/lib/api/`, and `site/` | The console, its design kit and browser tests, and the public site. |
+| **Track W · Web** | `web/` except `web/src/lib/api/`, and `site/`, and `mobile/` once `P14.1` creates it | The console, its design kit and browser tests, the public site, and the mobile apps. |
 | **Track O · Ops** | `deploy/`, `.github/`, `scripts/`, `licenses/`, the root manifests and lockfiles | CI, deploy scripts, units, Caddy, the Docker kit, load tests and the license ledger. |
 
 **Safe concurrent waves for Phases 0 and 1** (three sessions; no two cells in a row write the same files):
@@ -226,7 +241,6 @@ Later phases publish their waves here when they open. The pattern repeats: **Tra
 - [ ] Signed-script mode stops a server that the tests have deliberately made malicious (`P4.6`, D-13).
 - [ ] The audit log is append-only, its chain verifies end to end after a restore, and its head is anchored off the host (`P0.6`, `P6.3`, D-15).
 - [ ] The console passes WCAG 2.2 AA in both themes, enforces a strict Content-Security-Policy and makes no third-party request; the agent endpoint serves no operator route (`P1.1`, `P1.8`, D-8, D-16).
-- [ ] macOS and Linux agents enroll, report, patch and run scripts over the same protocol (Phase 5).
 - [ ] The Docker Compose kit brings up a working instance on a clean machine, and the self-hosting guide matches it (`P5.3`).
 - [ ] 2,500 agents are held for 30 minutes inside the unit's limits with no lost job, and a reconnect storm is survived, by measurement (`P6.1`, D-23, D-25).
 - [ ] A security audit is on record with every finding fixed or accepted by the owner; backups are verified by a restore drill; `licenses/` matches what is shipped (`P6.2`, `P6.3`).
@@ -283,7 +297,9 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 - [ ] **P1.6 · The Windows agent** · Track A · Depends on: P1.5
   - [ ] A Windows service under `LocalSystem` with install, start, stop, uninstall and restart-on-failure. Its program, configuration and key are writable only by `SYSTEM` and Administrators; the key is readable by `SYSTEM` alone and protected with DPAPI; the service path is quoted; nothing is loaded from a directory a standard user can write.
-  - [ ] Inventory: hostname, OS edition and build, CPU, memory, disks with SMART health, BitLocker state, network adapters and addresses, installed software, services, local administrators, uptime and pending reboot, with the capability flags of D-9.
+  - [ ] Inventory: hostname, manufacturer, model and serial number, BIOS version and date, OS edition, build and activation, CPU, memory, disks with SMART health, BitLocker state, TPM version, Secure Boot, domain, Entra or workgroup join, the signed-in and last signed-in user, network adapters and addresses, installed software, services, local administrators, uptime and pending reboot, with the capability flags of D-9.
+  - [ ] A Windows 10 device reports whether it meets Windows 11's hardware requirements (TPM 2.0, UEFI with Secure Boot, a supported processor, memory and storage), and which ones it fails. On Windows 10 the agent reports which Extended Security Updates licence year is activated, if any, read from Windows' own licence record; on every machine it reports whether the 2023 Secure Boot certificates are present. Sources are recorded in the spec with their date. [Windows 11 requirements](https://learn.microsoft.com/en-us/windows/whats-new/windows-11-requirements) · [ESU activation](https://learn.microsoft.com/en-us/windows/whats-new/enable-extended-security-updates) · [Secure Boot certificate expiry](https://support.microsoft.com/help/5062710)
+  - Note (owner, 2026-12-11): the second criterion and the longer inventory list were added at the owner's request when the road to 2.0 was planned. Every item is read-only and adds no new risk. Windows 10's commercial ESU Year 1 ended on 2026-10-13, so the licence year decides whether a Windows 10 device is patched at all (`P3.3`).
   - [ ] Scripts: PowerShell and CMD, with a timeout that ends the whole process tree, an output cap (continuing to drain stdout/stderr past the cap while discarding excess bytes so a chatty child process never deadlocks on a full Windows pipe), the exit code and live streaming. Parameters are passed as data and never spliced into a command line.
   - [ ] A scripted install takes the server address and an enrollment token and enrolls. (The MSI comes at `P4.4`.)
   - [ ] The release build links the C runtime statically (`+crt-static`), and a CI check of the PE import table fails on any C runtime DLL (`vcruntime*.dll`, `ucrtbase.dll`, `msvcr*.dll`) (R-2).
@@ -359,8 +375,11 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 - [ ] **P2.6 · Metrics, monitors and alerts** · Track S, A and W · Depends on: P1.6
   - Note (from `P0.6`): `metric_samples` and `metric_rollups` exist, partitioned by day and by month, and `cross_tenant::roll_partitions` makes and drops their partitions; the server must call it when it starts and once a day. Measured: about 23 GB at 2,500 devices, over half of it keys (`docs/schema.md`, section 8). Decide the tables' key before storing a sample: the default of Q-41 is the natural key with no `id`, which needs MT-84 reworded and a new migration. `alerts`, `alert_routes` and the delivery sweep (`cross_tenant::due_alert_delivery`) exist in their smallest form.
   - [ ] A 60-second heartbeat carries CPU, memory and disk figures. Storage is partitioned by time and old partitions are dropped on schedule (Q-12), with the table's size at 2,500 devices worked out in `docs/schema.md`.
-  - [ ] Monitors (disk space, a service's state, event log matches, an unexpected local administrator, signature age, pending reboot) raise alerts that are deduplicated, suppressed while flapping, and acknowledged by an operator.
+  - [ ] Monitors (disk space, a service's state, event log matches, an unexpected local administrator, signature age, pending reboot, missing 2023 Secure Boot certificates) raise alerts that are deduplicated, suppressed while flapping, and acknowledged by an operator.
   - [ ] Alerts route per tenant to SMTP, JSON webhooks, Discord, Slack, ntfy and Pushover. Each channel has a test button, its secrets are stored encrypted, and a webhook cannot be pointed at the server's own network.
+  - [ ] An agent that is uninstalled sends a final frame first, and the device shows "agent removed" (with who removed it, where Windows records that) apart from "offline", with an alert of its own. A device that falls silent without that frame stays "offline".
+  - [ ] A monitor raises a high-severity alert when a remote-access product that is not on the tenant's allowlist appears in a device's installed software, services or running processes. The list of products is kept in the repository with its sources and date, and RustDesk pointed at the tenant's own relay is allowed by default (D-19).
+  - Note (owner, 2026-12-11): the two criteria above were added from the research of that day. An alert on agent removal is among the most requested features on Atera's public board (1,505 votes), and Huntress reports a 277% rise in 2025 in attackers' abuse of legitimate remote-access tools ([Huntress 2026 threat report](https://www.huntress.com/resources/2026-cyber-threat-report)). An uninstall that needs a code from the console is `P15.5`.
   - [ ] Group simultaneous device-offline notifications within one tenant and site. A test drops ten monitored devices, checks one site notification with all ten devices still inspectable, then restores nine and verifies the remaining device stays visible. Describe the observed connectivity loss without guessing its cause.
   - [ ] Document a versioned webhook payload with tenant scope, incident ID, event ID and state. A test receiver opens one synthetic ticket and closes it on recovery, including a retried delivery of each event. The same outage at a second tenant has its own incident.
 
@@ -382,6 +401,8 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] Rings `Canary` (+0 days), `Standard` (+7) and `Critical` (+14, or manual approval) defer an update from its release date. Categories can be included or excluded, and a KB can be approved, declined or held at any level of the cascade.
   - [ ] Maintenance windows are in the device's local time and survive a daylight-saving change (tested). Nothing installs outside a window unless an operator says so.
   - [ ] Reboot policy is one of suppress, notify with snooze, or only inside a window. A test shows a signed-in user is never rebooted without the notice the policy promises.
+  - [ ] The notice reaches each signed-in user. The service starts `ownrmm-agent` in notice mode in that user's session, handing it one pipe handle and nothing else, and it shows the policy's message with Snooze (up to the policy's limit) and Restart now. No port, no named pipe and no second executable (D-2); the notice process runs as the user, holds no key, and can do nothing but report the user's choice. Tested with two users signed in, a locked session and none.
+  - Note (owner, 2026-12-11): the last criterion was added because the agent runs as `SYSTEM` with no window, and no step built anything the person at the desk can see. Write how the notice mode is started and what the pipe carries into `docs/spec/patching.md` first; it is also the base for 2.0's end-user tray app.
   - [ ] It works offline from the cached policy, as Defender does (`P2.4`).
   - [ ] Planned patch maintenance can silence expected reboot-related availability notifications for the selected devices until the window ends. Keep their event history. A lab test verifies that an unrelated security alert is still delivered and a device still unavailable after the window alerts again.
 
@@ -389,7 +410,9 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] A dashboard of patch state by tenant, site, ring and device, a fleet-wide pending-reboot view, and each device's history.
   - [ ] CSV and PDF exports for an insurer or an auditor, generated on the server with no outside service, stating the date, the scope and the policy in force.
   - [ ] Show the last successful Windows scan, latest attempt and reason, effective ring and next eligible window where known. Test a verified installation, failed scan, pending reboot, missed window and a stale or never-scanned laptop. The dashboard and both exports reconcile to the same scoped device total for the same snapshot, with stale and unknown devices counted separately from verified compliance.
-  - [ ] A device past the end of applicable Microsoft servicing is labelled out of servicing and never shown as fully patched. Test Windows 10 cases for an out-of-service edition, a still-serviced LTSC edition, and a release with confirmed or unknown ESU coverage. A successful scan with zero offered updates cannot establish coverage. The dashboard and both exports preserve the distinction. [Microsoft servicing tables](https://learn.microsoft.com/en-us/windows/release-health/supported-versions-windows-client) · [Windows 10 ESU](https://learn.microsoft.com/en-us/windows/whats-new/extended-security-updates)
+  - [ ] A device past the end of applicable Microsoft servicing is labelled out of servicing and never shown as fully patched. Test Windows 10 cases for an out-of-service edition, a still-serviced LTSC edition, and a release with confirmed or unknown ESU coverage. A Windows 10 device is labelled ESU-covered only when the licence year it reports (`P1.6`) covers the current ESU year. A successful scan with zero offered updates cannot establish coverage. The dashboard and both exports preserve the distinction.
+  - [ ] Patch latency. Each tenant sets a target in days for each severity (default 14 for critical, 30 for important). The dashboard and both exports show, per device and severity, the days from an update's release to its verified install, the share of updates that met the target over the last 12 months, and each exception with who recorded it and why. Tested with a fixture that misses one target and records one exception. [Cyber Essentials v3.3](https://www.ncsc.gov.uk/files/cyber-essentials-requirements-for-it-infrastructure-v3-3.pdf) · [HIPAA Security Rule proposal, 2025](https://www.govinfo.gov/content/pkg/FR-2025-01-06/html/2024-30983.htm)
+  - Note (owner, 2026-12-11): the latency criterion was added because cyber-insurance applications now ask for days to patch against a target over twelve months, not only for the state today. The 2025 HIPAA proposal (critical within 15 days, high within 30) was not final when this was written. [Microsoft servicing tables](https://learn.microsoft.com/en-us/windows/release-health/supported-versions-windows-client) · [Windows 10 ESU](https://learn.microsoft.com/en-us/windows/whats-new/extended-security-updates)
 
 ## Phase 4 · Remote support, backups and signed distribution
 
@@ -407,7 +430,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] Show the source and time of the last Duplicati result and of the optional B2 observation separately. Test a failed job with a recent object, a successful but overdue job, and a device with no report. A backup monitor labels recovery as untested unless a restore has actually been verified.
 
 - [ ] **P4.3 · The interactive shell** · Track A, S and W · Depends on: P1.4
-  - [ ] ConPTY on every supported Windows (D-26), and a POSIX PTY in Phase 5, behind one trait.
+  - [ ] ConPTY on every supported Windows (D-26), behind a trait that a POSIX PTY implements in Phase 8.
   - [ ] Opening a session needs the role and a fresh step-up. A session has an idle timeout and a hard maximum, ends when the operator's session ends, and is recorded in the audit log as Q-11 decides.
   - [ ] The browser terminal works under the strict policy (Q-13), and by keyboard and screen reader as far as a terminal can.
   - Note (from `P0.4`): in a tenant with signed-script mode, a terminal the server opens is code the server runs. The threat model's TM-18 requires that it be refused there unless it carries an operator's signature, or signed-script mode protects nothing. Design the terminal's opening frame with `P4.6` in mind.
@@ -416,6 +439,8 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] A WiX MSI that installs silently with the server address and enrollment token as properties, upgrades in place and uninstalls cleanly. The token is not left in the MSI's log or in the registry.
   - [ ] The agent and the MSI are Authenticode-signed and timestamped in CI through the owner's signing account. The workflow can sign only from `main`, and its credentials can do nothing but sign.
   - [ ] A fresh Windows 10 and a fresh Windows 11 machine install it with Defender and SmartScreen on, and what each says is recorded (R-3).
+  - [ ] Mass deployment, documented and tried on lab machines: the signed MSI run by the outgoing RMM's own job (Datto RMM, for the owner's fleet), a Group Policy software installation, and a one-line PowerShell install for a single machine. Each takes a site's enrollment token, and none leaves the token in a log, a PowerShell transcript or the registry.
+  - Note (owner, 2026-12-11): the mass-deployment criterion was added because `P6.4` enrolls the owner's fleet and no step said how the agent reaches it.
   - Note (from `P0.2`): `scripts/check-workflows.sh` refuses every secret in a workflow. The signing job is the one exception: name it in that check (that job only, and only on `main`) in the commit that adds it, with a test.
   - Note (self-hosting distribution): because the server address and enrollment token are passed at install time as MSI properties rather than compiled into the binary, each Windows target's signed agent and MSI work for every self-hosted instance with no per-server rebuild or signing subscription. `P4.5`'s `docs/release-signing.md` also documents how an operator who wants full build sovereignty compiles and signs with their own release keys.
 
@@ -431,18 +456,9 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] A tenant can require that every script carry an operator's Ed25519 signature. The agent verifies it against keys it trusts independently of the server (Q-10) and refuses anything else, an ad-hoc script included.
   - [ ] With the mode on, a test server that tries to run an unsigned or altered script on an endpoint fails.
 
-## Phase 5 · macOS, Linux and the public kit
+## Phase 5 · The public kit
 
-- [ ] **P5.1 · The macOS agent** · Track A · Depends on: P1.5 · **Owner gate:** an Apple Developer ID for signing and notarisation
-  - [ ] A `launchd` daemon for arm64 and x64, with inventory, `zsh`, `bash` and `osascript` scripts, and a POSIX PTY shell.
-  - [ ] Compliance for FileVault, Gatekeeper, SIP, XProtect and the firewall; `softwareupdate` and Homebrew inventory and updates under the same ring model.
-  - [ ] RustDesk, Duplicati and Time Machine monitors, and a signed, notarised `.pkg`.
-  - Note (owner, 2026-12-10): the owner already has an Apple Developer ID and makes signing available when this step is reached (Q-37). Build and test unsigned until then.
-
-- [ ] **P5.2 · The Linux agent** · Track A · Depends on: P1.5
-  - [ ] A systemd service for x64 and arm64, with inventory, `bash`, `sh` and `python3` scripts, and a POSIX PTY shell.
-  - [ ] Package updates through `apt`, `dnf`, `pacman` and `zypper`, and posture for the firewall (UFW, nftables), SSH and automatic updates.
-  - [ ] RustDesk, Duplicati, restic and systemd-unit monitors; a `.deb`, an `.rpm` and a tarball built in CI, with the distributions tested listed in `docs/` (Q-18).
+What makes v1.0.0 something anyone can install, sign in to and read about. The macOS and Linux agents were `P5.1` and `P5.2` until 2026-12-11, when the owner moved them to the road to 2.0 (`P8.1`, `P8.2`): 1.0 is Windows 10, 11 and Server. The remaining steps keep their numbers, since other documents name them.
 
 - [ ] **P5.3 · The self-hosting kit** · Track O · Depends on: P1.9
   - Note (from `P1.2a`): the kit must make `OWNRMM_SEALING_KEYS` on first start, keep it out of the database's volume, and tell the operator to back it up; `doctor.sh` checks that it is set and well formed. The first operator is `ownrmm-cli bootstrap`, run inside the server's container.
@@ -494,15 +510,295 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] Every machine that ran Datto's antivirus shows Defender active and compliant with its policy within one drift interval of that antivirus being removed (Q-22).
   - [ ] `README.md`, `CONTRIBUTING.md` and `docs/` describe what shipped, the [release checklist](#10-release-checklist) is fully ticked, and `v1.0.0` is tagged and its notes published with the owner's approval.
 
-## After 1.0
+## Road to 2.0
 
-Nothing is scheduled after 1.0. These are ideas that came up during the plan review, kept here so that they are not lost. None is a decision, and each becomes a phase with steps and criteria only if the owner opens it.
+1.0 replaces Datto RMM and Kaseya on the owner's Windows fleet. 2.0 makes OwnRMM a complete RMM for the businesses, MSPs and sysadmins that 1.0 does not yet serve. The owner chose every phase below, one decision at a time, on 2026-12-11 (D-27), from the research recorded in [docs/community-priorities.md](docs/community-priorities.md#beyond-10-the-road-to-20).
 
-- A second operator's approval before any action that touches a whole tenant or the whole fleet.
-- Device keys held in the TPM where a machine has one.
-- Commands signed by the operator's passkey itself, so that step-up is verified on the endpoint and not only by the server.
-- Patching of third-party Windows applications is the first expansion to investigate. Collect the packages and update channels that block adoption and the expected handling of running applications, exceptions and failed installs before committing to a catalog. Searching reported names and versions is planned for `P1.8`.
-- Monitoring of network devices.
+**How it works.** No step here starts before `v1.0.0`, unless the owner says otherwise. After that, each phase ships as a `1.x` release when its steps are done. 2.0 is declared when every phase is ticked (D-27); within each phase, every claim is still measured (D-25). The criteria below are the least each step must prove. When a phase opens, it gets its spec, its waves under [Parallel tracks](#parallel-execution-tracks) and fuller criteria, like any phase. The rules of [How to keep this file](#how-to-keep-this-file) and every invariant of `AGENTS.md` apply unchanged. In particular, a new family of settings is specified under `docs/spec/` before it is built, and a high-risk action asks for step-up on the server.
+
+**Out of scope, even for 2.0:** mobile device management for phones and tablets, a ticketing or billing system of OwnRMM's own (it connects to one instead, `P12.4`), a remote desktop of its own (D-19), a hosted service for other people's fleets, and any AI model hosted by OwnRMM.
+
+### Phase 7 · Software and vulnerabilities
+
+Third-party patching is the gap operators name first (Kaseya's 2024 benchmark: 22%, up from 16%), and every commercial RMM has it. This phase comes first after 1.0.
+
+- [ ] **P7.1 · Packages and deployment** · Track P, S, A and W · Depends on: v1.0.0
+  - Spec: `docs/spec/software.md`, written first. It records how the agent finds and runs WinGet as `SYSTEM`, from Microsoft's documentation, with the date.
+  - [ ] A package is a WinGet identifier or a file in the tenant's own package store, pinned by SHA-256 and, where it is signed, by its signer. An operator installs, updates or removes it on a device, a site or a saved filter's devices.
+  - [ ] Install, update and removal run as `SYSTEM`, and success is read back from the machine as the installed version, never from an exit code alone. A failed or partial install says why.
+  - [ ] Required and forbidden software is desired state. The agent installs what is missing and removes what is forbidden from its cached policy, connected or not (`P2.4`), and reports what it changed.
+  - [ ] Verified on Windows 10, 11 and Server lab machines, including a package whose hash no longer matches, which is refused.
+
+- [ ] **P7.2 · Third-party patching** · Track P, S, A and W · Depends on: P7.1, P3.2
+  - [ ] Application updates follow `P3.2`'s rings, approvals, holds and maintenance windows. A policy says what happens to an application that is running: wait, close it after the user's notice (`P3.2`'s notice mode), or skip until the next window.
+  - [ ] Application patch state and latency join `P3.3`'s dashboard and exports, and reconcile to the same device totals.
+  - [ ] The applications OwnRMM can patch are listed plainly, with how each one's updates are found. An application it cannot patch is shown as such, never as up to date.
+  - Note: before choosing the catalog, ask which packages, release channels and exceptions block a switch ([community priorities](docs/community-priorities.md#ranked-decisions), rank 6).
+
+- [ ] **P7.3 · Vulnerabilities** · Track P, S and W · Depends on: P7.1
+  - [ ] OS builds and installed software are matched to published CVEs, with CISA's Known Exploited Vulnerabilities catalog ranked first. The server fetches its feeds on a schedule, as an outbound request checked as `AGENTS.md` section 11 says. An instance with no internet imports them as a file.
+  - [ ] A finding names the update or package that fixes it, and closes when the device reports the fixed version.
+  - [ ] Tested against a fixed snapshot of the feeds. An unknown or ambiguous match is shown as unknown, never as clean.
+
+- [ ] **P7.4 · Feature updates, drivers and firmware** · Track P, A, S and W · Depends on: P3.2, P1.6
+  - [ ] Windows feature updates and the Windows 10 to 11 upgrade run as a campaign: readiness from `P1.6`, a ring, a window, `P3.2`'s notice, a result for each device, and a pause that holds every device not yet started.
+  - [ ] Driver and BIOS updates come through Windows Update's driver category, then through Dell's, HP's and Lenovo's own command-line tools where they are installed. Each make is verified on a physical lab machine of that make, and which machines those are is the owner's to say when the phase opens.
+  - [ ] A failed upgrade leaves the device on its previous version and reports why.
+
+### Phase 8 · macOS and Linux
+
+Broad platform support, moved out of 1.0 on 2026-12-11. `P8.1` and `P8.2` were `P5.1` and `P5.2`. Their criteria are unchanged, apart from depending on Phase 7 for applications.
+
+- [ ] **P8.1 · The macOS agent** · Track A · Depends on: P1.5, v1.0.0 · **Owner gate:** an Apple Developer ID for signing and notarisation
+  - [ ] A `launchd` daemon for arm64 and x64, with inventory, `zsh`, `bash` and `osascript` scripts, and a POSIX PTY shell.
+  - [ ] Compliance for FileVault, Gatekeeper, SIP, XProtect and the firewall; `softwareupdate` and Homebrew inventory and updates under the same ring model.
+  - [ ] RustDesk, Duplicati and Time Machine monitors, and a signed, notarised `.pkg`.
+  - Note (owner, 2026-12-10): the owner already has an Apple Developer ID and makes signing available when this step is reached (Q-37). Build and test unsigned until then.
+
+- [ ] **P8.2 · The Linux agent** · Track A · Depends on: P1.5, v1.0.0
+  - [ ] A systemd service for x64 and arm64, with inventory, `bash`, `sh` and `python3` scripts, and a POSIX PTY shell.
+  - [ ] Package updates through `apt`, `dnf`, `pacman` and `zypper`, and posture for the firewall (UFW, nftables), SSH and automatic updates.
+  - [ ] RustDesk, Duplicati, restic and systemd-unit monitors; a `.deb`, an `.rpm` and a tarball built in CI, with the distributions tested listed in `docs/` (Q-18).
+
+- [ ] **P8.3 · Applications and vulnerabilities on macOS and Linux** · Track P, A and S · Depends on: P8.1, P8.2, P7.1, P7.3
+  - [ ] Phase 7's package model on Homebrew and `.pkg` installers, and on each distribution's own packages: install, update, remove, required and forbidden.
+  - [ ] Phase 7's vulnerability matching for macOS builds and distribution packages, using each vendor's own security data, with the source of each recorded.
+
+### Phase 9 · Desired state beyond Defender
+
+The model of D-17, applied to more of the machine. A setting is typed and versioned, set at the level of the cascade it belongs to, enforced offline from the cached policy, read back after every write, and never fought when something else owns it (R-4).
+
+- Spec: `docs/spec/baselines.md`, one section for each family, with the interfaces used, what owns a setting when the agent cannot, and each source with its date. Like the Defender baseline, it is read twice before code is built from it.
+
+- [ ] **P9.1 · BitLocker and recovery keys** · Track P, A, S and W · Depends on: P2.1, P2.4
+  - [ ] Policy can require BitLocker on the OS drive and on fixed data drives, with the encryption method and protector it names. The agent turns it on and reads it back. A drive that Group Policy or an MDM controls is reported as managed elsewhere.
+  - [ ] Each recovery password is read on the device and stored sealed. A key that changes on the device replaces the stored one, and the previous key is kept for 90 days.
+  - [ ] Revealing a key needs the role, a fresh step-up and writes one audit entry naming the device and volume. Policy can rotate the key after a reveal. An auditor sees that a key exists, never the key.
+  - [ ] FileVault recovery keys on macOS are escrowed the same way once `P8.1` is done.
+  - [ ] The threat model states what the server holding every disk's key is worth to a thief, and what sealing and step-up leave.
+  - Note: HHS's breach guidance treats encrypted data as secured only if the key is kept apart from the data ([HHS](https://www.hhs.gov/hipaa/for-professionals/breach-notification/guidance/index.html)). The recovery password is readable through WMI ([GetKeyProtectorNumericalPassword](https://learn.microsoft.com/en-us/windows/win32/secprov/getkeyprotectornumericalpassword-win32-encryptablevolume)).
+
+- [ ] **P9.2 · Local administrator passwords** · Track P, A, S and W · Depends on: P9.1
+  - [ ] Policy names a local administrator account for each device. The agent sets a random password of the policy's length, rotates it on a schedule and after each reveal, and sends it sealed. A reveal works as for a BitLocker key.
+  - [ ] Membership of the local Administrators group is desired state with an allowlist. This extends D-20's alert on an unexpected administrator.
+  - [ ] A device where Windows LAPS already backs up to Active Directory or Entra ID is reported and left alone, so that a password never has two managers.
+  - Note: Windows LAPS backs up only to Active Directory or Entra ID ([LAPS CSP](https://learn.microsoft.com/en-us/windows/client-management/mdm/laps-csp)), so a workgroup PC has no Microsoft escrow at all.
+
+- [ ] **P9.3 · Hardening families** · Track P, A, S and W · Depends on: P2.1, P2.4
+  - [ ] Each of these is a typed family, enforced and repaired offline as Defender is:
+    - Windows Firewall on for each profile, with its default inbound action;
+    - a screen lock after inactivity, and a lockout after failed sign-ins;
+    - autorun off;
+    - removable storage allowed, read-only or blocked;
+    - SMBv1 off.
+  - [ ] Generic resources: a service's start type and state, a registry value, and a scheduled task's presence, each declared, enforced and reported with the level that set it.
+  - [ ] A setting that Group Policy or an MDM owns is reported as managed elsewhere and never fought. The agent never writes Group Policy's own registry values (the reasoning of Q-28).
+
+- [ ] **P9.4 · Baselines mapped to frameworks** · Track P and W · Depends on: P9.1, P9.2, P9.3
+  - [ ] A baseline template aligned to CIS Controls v8.1, Implementation Group 1. Each of its settings is mapped to Cyber Essentials and to the Essential Eight's maturity levels, and each source is recorded with its date.
+  - [ ] The compliance matrix (`P2.5`) shows each family as it shows Defender, and Phase 13's evidence packs read from it.
+
+### Phase 10 · Technician tools, remote support and incident response
+
+What a technician does every day without disturbing the person at the desk, and what they do when a machine looks compromised.
+
+- [ ] **P10.1 · Background tools** · Track P, A, S and W · Depends on: P1.4
+  - [ ] The tools:
+    - files: browse, download, and upload, bounded in size;
+    - processes: list and end;
+    - services: start, stop, restart, and change start type;
+    - event logs: query and filter;
+    - the registry: read, and write with step-up.
+  - [ ] Each tool is a row of the permission table, and each use writes one audit entry. Nothing a device returns is rendered as markup.
+  - [ ] Each works while the user is signed in and undisturbed, verified on Windows 10, 11 and Server, and on macOS and Linux where the tool applies.
+
+- [ ] **P10.2 · Custom fields, saved filters and Wake-on-LAN** · Track P, D, S, A and W · Depends on: P1.4, P2.7
+  - [ ] Custom fields per tenant, typed as text, number, date, choice or flag. Only a script's declared output or an operator writes one. They are shown and filtered in the fleet table, and monitors can use them.
+  - [ ] Saved filters (dynamic groups) over inventory, custom fields and state are targets for scripts, schedules, policy and reports, resolved when they run. A bulk action shows its device count first, and needs step-up above a size the tenant sets.
+  - [ ] Wake-on-LAN through another online agent on the same subnet, audited.
+
+- [ ] **P10.3 · Remote support, deeper** · Track A, S and W · Depends on: P4.1
+  - [ ] Attended access, where the user accepts, and unattended access are policy for each tenant.
+  - [ ] Where RustDesk supports it, a secret for one session is made on the device and shown to the technician once; the server never stores it. Check what RustDesk offers in its own documentation first.
+  - [ ] Session start and end are recorded from RustDesk's own records, not from the click (`P4.1`'s launch evidence, extended).
+  - [ ] A tenant may name another remote tool it already uses. OwnRMM opens it from a URL template with the device's identifier and audits the launch. D-19 stands: OwnRMM builds no remote desktop of its own.
+
+- [ ] **P10.4 · Incident response** · Track P, A, S and W · Depends on: P2.2, P10.1
+  - [ ] Isolating a device makes its firewall allow only OwnRMM's own connection until an operator lifts it. It needs step-up, and it survives a reboot and a lost connection.
+  - [ ] Defender actions from the device page: a quick or full scan, a signature update, the threat history, and remediation.
+  - [ ] A triage bundle (processes, autoruns, recent event logs, network connections), hashed and kept as script output is (Q-11).
+  - [ ] The presence and health of common EDR agents (Microsoft Defender for Endpoint, Huntress, SentinelOne, CrowdStrike and others) are reported per device, so that evidence packs can say which machines have one. Defender Antivirus alone is antivirus, not EDR, on insurers' forms.
+
+- [ ] **P10.5 · Asset lifecycle** · Track A, S and W · Depends on: P1.6
+  - [ ] Each laptop reports its battery's design and full-charge capacity, and its cycle count where reported. A monitor alerts below a set health.
+  - [ ] Archiving a retired device revokes its agent and keeps its history and audit trail. The device can still be found, and restored.
+  - [ ] Warranty dates from Dell, HP and Lenovo, opt-in for each tenant with the tenant's own API key (sealed), shown with the date they were read.
+
+### Phase 11 · Network, servers and backups
+
+Monitoring past the machines that run an agent. Nearly every commercial RMM discovers and polls network devices; Level and Action1 are the exceptions.
+
+- [ ] **P11.1 · Probes and discovery** · Track P, A, S and W · Depends on: P1.6
+  - [ ] An operator gives a Windows or Linux agent the probe role for a site, with step-up. The probe finds devices on the subnets its policy names (ARP, ping) and lists unmanaged computers. It installs the agent on one only when an operator says so, with step-up.
+  - [ ] A probe never listens, and sends nothing outside the networks its policy names.
+
+- [ ] **P11.2 · SNMP and network checks** · Track P, A, S and W · Depends on: P11.1, P2.6
+  - [ ] SNMP v2c and v3 (authPriv) polling of switches, firewalls, printers, UPS units and NAS boxes, with interface, status and supply readings. Credentials are sealed.
+  - [ ] Ping, TCP port, HTTP and TLS certificate-expiry monitors run from a probe or from the server, with D-20's alert rules. The server's own checks cannot reach its own network (`AGENTS.md`, section 11).
+
+- [ ] **P11.3 · Windows Server roles** · Track A, S and W · Depends on: P2.6
+  - [ ] Monitors for:
+    - Active Directory replication and services, DNS, and DHCP scope use;
+    - Hyper-V virtual machines' state, checkpoint age and replication;
+    - SQL Server services and last backup, and IIS application pools;
+    - Storage Spaces, and RAID controller health where the vendor's tool is installed;
+    - certificates in the machine store nearing expiry.
+  - [ ] Each is verified on a lab server with the role installed, and reported as not applicable elsewhere (D-9).
+
+- [ ] **P11.4 · More backup monitors** · Track A, S and W · Depends on: P4.2
+  - [ ] Veeam Agent and Backup & Replication, Windows Server Backup, restic, Borg, Kopia, Macrium, Synology Active Backup and Time Machine: the last result, its age and any error, read on the machine with no backup secret sent to the server.
+  - [ ] A restore test is recorded: who, when, what was restored and whether it opened. A report can then tell "backed up" from "restore tested", for each device.
+
+### Phase 12 · API, automation and connectors
+
+Everything the console does becomes available to an operator's own scripts and tools, and OwnRMM connects to the systems an MSP already runs.
+
+- [ ] **P12.1 · Service accounts and the public API** · Track P, D and S · Depends on: v1.0.0
+  - [ ] Service accounts with scoped, expiring tokens, stored as hashes. Each token is bound to rows of the permission table and to tenants. A token cannot pass step-up, so it cannot perform a high-risk action alone. How a token passes the request guard is written in `docs/security.md` before it is built.
+  - [ ] An OpenAPI document generated from `ownrmm-proto`, versioned, with a written promise of compatibility. The console uses nothing the document does not describe.
+  - [ ] `ownrmm-cli` and a PowerShell module over the public API.
+
+- [ ] **P12.2 · Policy as code and data export** · Track P, S and W · Depends on: P12.1
+  - [ ] Policies, scripts, monitors and saved filters export to files and apply from them, with a diff first. An apply writes one audit entry for each change.
+  - [ ] A tenant's whole data (devices, inventory, history, policies, scripts, alerts and the audit chain) exports to a documented open format, and the chain in the export verifies with `ownrmm-cli`. Leaving OwnRMM is easy.
+
+- [ ] **P12.3 · An MCP server** · Track S · Depends on: P12.1
+  - [ ] `ownrmm-cli` serves MCP over the public API with a service-account token, so an operator's own AI tool can read the fleet and propose actions.
+  - [ ] A proposed change waits in the console for a person's approval, with step-up where the row needs it. The audit entry names the approver and marks the action as AI-proposed.
+  - [ ] OwnRMM hosts no model and makes no outside request of its own (no telemetry).
+
+- [ ] **P12.4 · Ticket and documentation connectors** · Track S and W · Depends on: P2.6, P12.1
+  - [ ] Ticket connectors open, update and close one ticket per incident (`P2.6`'s incident and event IDs): Zammad first, which the owner uses, then HaloPSA, Autotask and ConnectWise PSA. A retried delivery never opens a second ticket.
+  - [ ] Assets and their inventory are kept in step with Hudu and IT Glue, one way, from OwnRMM.
+  - [ ] Each connector's secret is sealed, and its destination is checked as any outbound request is.
+
+- [ ] **P12.5 · Alert channels and the event stream** · Track S and W · Depends on: P2.6
+  - [ ] Microsoft Teams joins `P2.6`'s channels through a Workflows webhook (Microsoft retired Office 365 connectors in 2026), along with Telegram, Matrix and Gotify.
+  - [ ] Every outgoing webhook is signed with an HMAC over its body and a timestamp, with a secret for each route.
+  - [ ] The audit log and alert events stream to a SIEM, over syslog with TLS and as JSON lines. Each audit entry carries its chain hashes.
+
+- [ ] **P12.6 · Coming from another RMM** · Track S and W · Depends on: P12.1
+  - [ ] Import tenants, sites and the user's own scripts, with their parameters, from CSV and from the export files of the most common RMMs, with a dry run first.
+  - [ ] A published guide to running OwnRMM beside the old tool, where one tool owns each setting, update and reboot (from `P6.4`'s rehearsal).
+  - [ ] Only exports of the user's own data are read; no code of another product is (D-1).
+
+- [ ] **P12.7 · The community script library** · Track P and O · Depends on: P1.4, P4.6
+  - [ ] Scripts in the repository, MIT-licensed, each with typed parameters, a test on lab machines and a review by someone who did not write it. Each release lists every script's hash in a manifest signed as releases are (D-12), under a purpose of its own (PR-20).
+  - [ ] A tenant imports a script by version and hash. A newer version is offered, never applied silently.
+  - [ ] In signed-script mode, an imported script still needs a signature from one of the tenant's own operators (D-13).
+
+### Phase 13 · Reports, evidence and MSP features
+
+What an MSP hands its clients, and what lets it run many clients from one instance.
+
+- [ ] **P13.1 · Reports** · Track S and W · Depends on: P3.3
+  - [ ] Reports for each tenant on fleet health, patching and latency, Defender and posture, backups, alerts and changes. They are built on the server with no outside service, scheduled and emailed, and carry the tenant's logo.
+  - [ ] Each states its scope, time and policy, carries its own hash and the audit chain's head, and verifies with `ownrmm-cli`.
+
+- [ ] **P13.2 · Evidence packs** · Track P, S and W · Depends on: P13.1, P9.4
+  - [ ] Packs mapped to the HIPAA Security Rule, CIS Controls v8.1 IG1, Cyber Essentials, the Essential Eight and common cyber-insurance questions. Each says what OwnRMM can show and what it cannot (training, backup immutability, MFA outside OwnRMM unless `P13.6` supplies it), and names its sources with their dates.
+  - [ ] A pack covers a stated period of up to 12 months from stored history, not only today's state.
+
+- [ ] **P13.3 · Custom roles and SCIM** · Track P, D and S · Depends on: P1.2b
+  - [ ] Custom roles made from rows of the permission table, beside the four built-in roles (D-7). A custom role can never hold a `super_admin` row, and the walk of MT-80 covers custom roles.
+  - [ ] SCIM 2.0 provisioning of operators from an identity provider. Each change is audited, and a deprovisioned operator's sessions end at once.
+
+- [ ] **P13.4 · Client portal and branding** · Track S and W · Depends on: P13.1, P13.3
+  - [ ] A client's own users sign in to a portal that shows their tenant's devices and reports and lets them raise a request. They can change nothing, and the portal is a role like any other.
+  - [ ] Per-tenant branding (name, logo, colours) of the portal, the tray app and reports. The agent's binary and its signature never change.
+
+- [ ] **P13.5 · The tray app** · Track A, S and W · Depends on: P3.2, P12.4
+  - [ ] Built on `P3.2`'s notice mode: the same binary, running in the user's session as the user, holding no key.
+  - [ ] "Get help": the user describes the problem, and the request carries device facts and, only if the user agrees, a screenshot. It opens an incident or a ticket.
+  - [ ] "About this computer" shows the device's name and address and the tenant's support contact. Self-service installs offer the applications the tenant approved (`P7.1`). A tenant can turn the tray app off.
+
+- [ ] **P13.6 · Microsoft 365, read-only** · Track S and W · Depends on: P12.1
+  - [ ] A tenant connects its Microsoft 365 tenant by granting an app read-only scopes. The secret is sealed.
+  - [ ] Users, MFA registration, licences, and each device's Entra join and Intune state are read on a schedule, shown beside the device, and used by the evidence packs.
+  - [ ] Nothing is changed in Microsoft 365. User onboarding and offboarding stay with the admin centre or a tool built for it.
+
+### Phase 14 · Mobile apps and languages
+
+- [ ] **P14.1 · iOS and Android apps** · Track W · Depends on: P12.1, P1.8 · **Owner gate:** the store accounts and each publication
+  - [ ] Built with Tauri 2 from the console's own code, under `mobile/`. Like the fuzz harness, it is outside the seven crates, with its own lockfile, and its packages are recorded in `licenses/`.
+  - [ ] Sign-in with a passkey. On a phone an operator triages and acknowledges alerts, reads a device, runs an approved script and passes step-up.
+  - [ ] No push service of the project's own: alerts reach phones through ntfy or Pushover, as in 1.0, and the app opens an alert from their link.
+  - [ ] The apps can be built and installed from source as well as from the stores.
+
+- [ ] **P14.2 · Languages** · Track W · Depends on: P1.8
+  - [ ] The console, the tray app and the mobile apps are translatable, with dates, numbers and time zones that follow the locale. They ship in English and in the languages contributors maintain, each checked by a native speaker.
+  - [ ] A missing translation falls back to English, and a test fails on any string that is not in the catalog.
+
+### Phase 15 · Hardening OwnRMM itself
+
+The ideas the plan review parked until after 1.0, and the agent tamper protection operators ask for. Each is measured against the threat model.
+
+- [ ] **P15.1 · Two-person approval** · Track P, D, S and W · Depends on: P10.2
+  - [ ] An action on a whole tenant or fleet (a bulk script, a policy that weakens protection, revoking many devices) waits for a second operator's approval. Both are audited, and the approver cannot be the requester.
+
+- [ ] **P15.2 · Device keys in the TPM** · Track A and S · Depends on: P1.5
+  - [ ] Where a machine has a TPM 2.0, the device key is made in it and cannot be exported; elsewhere it is a software key as D-11 says. Each device reports which.
+  - [ ] An enrolled device moves to a TPM key without re-enrolling, by a proof that its old key signs.
+
+- [ ] **P15.3 · Commands signed by the operator's passkey** · Track P, A and S · Depends on: P1.2b, P4.6
+  - [ ] A high-risk command carries a WebAuthn assertion made by the operator's own passkey over the command's bytes. The agent checks it against keys it trusts independently of the server, so step-up holds even against a server that has been taken over.
+
+- [ ] **P15.4 · The second security review** · Track O, with fixes in every track · Depends on: Phases 7 to 14, P15.1, P15.2, P15.3, P15.5
+  - [ ] An adversarial review of everything 2.0 added, recorded in `docs/security-review.md` as `P6.2`'s was, with every finding fixed or accepted by the owner.
+
+- [ ] **P15.5 · Uninstall needs a code** · Track A, S and W · Depends on: P4.4
+  - [ ] Removing the agent needs a one-time code, made in the console with step-up and audited, and the MSI refuses to remove the agent without it. The threat model states what a local administrator can still do.
+
+### Phase 16 · Scale and availability
+
+1.0 proves 2,500 agents on one shared host. 2.0 serves larger MSPs and companies, and survives one machine failing.
+
+- [ ] **P16.1 · Several server instances** · Track S and O · Depends on: v1.0.0
+  - [ ] Several instances share the agent connections behind the proxy, and a job reaches its device whichever instance holds its connection.
+  - [ ] Upgrades with no downtime for operators. Agents reconnect by themselves.
+
+- [ ] **P16.2 · A database that survives a machine** · Track D and O · Depends on: P16.1
+  - [ ] PostgreSQL with a standby and failover. The server reaches a database on another machine over TLS, with the TLS backend pinned and recorded like any crate (Q-40 reopened).
+
+- [ ] **P16.3 · The 25,000-agent proof** · Track O and S · Depends on: P16.1, P16.2
+  - [ ] The test runs 25,000 agents for 24 hours, with a reconnect storm and one server instance killed mid-run. No job may be lost or duplicated, and the run is measured and recorded in `docs/load-test.md` (D-25).
+
+### Phase 17 · 2.0
+
+- [ ] **P17.1 · `v2.0.0`** · Track O · Depends on: Phases 7 to 16 · **Owner gate:** the tag and its release notes
+  - [ ] Every step of Phases 7 to 16 is ticked and has shipped in a `1.x` release.
+  - [ ] `README.md`, `CONTRIBUTING.md`, `docs/` and the site describe what shipped.
+  - [ ] `v2.0.0` is tagged and its notes published with the owner's approval.
+
+## 2.0 release checklist
+
+2.0 is feature-complete when each line holds (D-27). Each claim within it is still measured (D-25).
+
+- [ ] Applications are deployed, patched and removed in rings with evidence, and vulnerabilities are matched and closed (Phase 7).
+- [ ] macOS and Linux agents enroll, report, patch and run scripts over the same protocol (Phase 8).
+- [ ] BitLocker, local administrator passwords and the hardening families are desired state, with keys and passwords escrowed behind step-up (Phase 9).
+- [ ] Background tools, custom fields, saved filters, deeper RustDesk support, incident response and asset lifecycle are in the console (Phase 10).
+- [ ] Probes discover and poll the network, and server roles and the major backup tools are monitored (Phase 11).
+- [ ] The public API, policy as code, the MCP server, the ticket and documentation connectors, the SIEM stream, the importers and the community library work (Phase 12).
+- [ ] Reports, evidence packs, custom roles, SCIM, the client portal, branding, the tray app and Microsoft 365 reading work (Phase 13).
+- [ ] The iOS and Android apps are published with the owner's approval, and the interfaces are translatable (Phase 14).
+- [ ] Two-person approval, TPM keys, passkey-signed commands and uninstall codes are in, and a second security review is closed (Phase 15).
+- [ ] 25,000 agents with a server instance killed, by measurement (Phase 16).
+- [ ] `v2.0.0` is tagged with the owner's approval (`P17.1`).
+
+## Ideas not yet scheduled
+
+Ideas that are not decisions. Each becomes a step only if the owner adds it. Everything that was here on 2026-12-10 is now a step on the road to 2.0: two-person approval (`P15.1`), TPM keys (`P15.2`), passkey-signed commands (`P15.3`), third-party patching (`P7.2`) and network monitoring (Phase 11).
 
 When you find work you are not doing now, add it here or as a step, never only in chat or a commit message.
 
@@ -511,6 +807,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 ## Handoff log
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
+
+**2026-12-11 · The road to 2.0, decided by the owner one question at a time (docs only; nothing deployed).**
+
+- **1.0 is narrower:** the macOS and Linux agents left 1.0 (`P5.1` and `P5.2` are now `P8.1` and `P8.2`). Windows Server, the kit, OIDC and the docs site stay. D-9 was reworded, and D-27 records the road to 2.0.
+- **1.0 gained** (owner-approved): fuller inventory, Windows 11 readiness, ESU licence year and Secure Boot certificates (`P1.6`); agent-removal and unexpected remote-tool alerts (`P2.6`); a reboot notice in the user's session (`P3.2`); patch latency (`P3.3`); and mass deployment (`P4.4`).
+- **Road to 2.0:** Phases 7 to 16, each a `1.x` release: software and vulnerabilities first, then macOS and Linux, desired state beyond Defender, technician tools, network and server monitoring, the API and connectors (Zammad first, an MCP server), reports and MSP features, Tauri mobile apps and languages, hardening, and 25,000 agents with HA. 2.0 is feature-complete when Phase 17 is ticked.
+- **Research:** three surveys (operator demand, nineteen competing products, compliance and insurance) are summarised with sources in [community priorities](docs/community-priorities.md#beyond-10-the-road-to-20).
+- **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` beside either.
 
 **2026-12-11 · `P0.7` done: the site is live at https://ownrmm.com, and Phase 0 is closed (`8c9ab31`, CI green).**
 
@@ -526,10 +830,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Next, at the owner's request:** deploy the site and finish `P0.7` before any other step. Its `Remaining:` line says how.
 - **The lab (Q-21):** five VMs on the Hyper-V host that also runs `ubuntu-vm`: Windows 10 22H2, Windows 10 IoT Enterprise LTSC 2021, Windows 11 26H2, Windows 11 IoT Enterprise LTSC 2024 and Windows Server 2019. The owner expects them up by the time the site is live; their SSH host aliases are still to come, and no lab address is committed.
 - **After the deploy:** `P1.2b` or `P1.3`, as before, with `P1.5` beside either.
-
-**2026-12-10 · Operator research and Windows acceptance criteria**
-
-- Checked survey figures, practitioner accounts and published alternatives. The [research note](docs/community-priorities.md) identifies which operator tasks could justify a switch and how to learn from an abandoned trial.
-- Made the existing Windows milestone explicit at `P1.9`. The `P3.3` reports distinguish edition, servicing channel and ESU coverage so an empty scan cannot certify an unsupported machine.
-- At `P6.2`, record the scope and origin of the review. At `P6.4`, rehearse which tool controls policy and reboots before comparing its results with the incumbent.
-- Phase 1 continues with `P1.2b` or `P1.3`, with `P1.5` ready alongside either. The Windows lab is needed for `P1.6`.

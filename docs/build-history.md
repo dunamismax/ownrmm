@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-11 (after the road to 2.0)
+
+**2026-12-10 · Operator research and Windows acceptance criteria**
+
+- Checked survey figures, practitioner accounts and published alternatives. The [research note](docs/community-priorities.md) identifies which operator tasks could justify a switch and how to learn from an abandoned trial.
+- Made the existing Windows milestone explicit at `P1.9`. The `P3.3` reports distinguish edition, servicing channel and ESU coverage so an empty scan cannot certify an unsupported machine.
+- At `P6.2`, record the scope and origin of the review. At `P6.4`, rehearse which tool controls policy and reboots before comparing its results with the incumbent.
+- Phase 1 continues with `P1.2b` or `P1.3`, with `P1.5` ready alongside either. The Windows lab is needed for `P1.6`.
+
 ## Handoff moved from `BUILD.md` on 2026-12-11 (after `P0.7`)
 
 **2026-12-10 · The brand: a mark, a wordmark, icons and artwork, in the site, the console and the README (approved by the owner; nothing to deploy: the site still waits on DNS).**

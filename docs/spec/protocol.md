@@ -265,7 +265,7 @@ One agent runs everywhere and reports what the machine in front of it can do (D-
   | `bitlocker` | BitLocker state can be read |
   | `tpm` | a TPM is present; `value` is its specification version |
 
-  An agent on macOS or Linux reports each Windows capability as unavailable with a `detail`, and adds its own when Phase 5 defines them.
+  An agent on macOS or Linux reports each Windows capability as unavailable with a `detail`, and adds its own when Phase 8 defines them.
 - **PR-68.** The server ignores a capability name it does not know. It treats a capability an agent did not report as unavailable.
 - **PR-69.** The agent sends `hello` again when anything in it changes (an operating-system upgrade, a renamed machine), at most once a minute.
 

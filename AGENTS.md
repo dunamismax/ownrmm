@@ -49,6 +49,7 @@ These settled decisions (the `D-n` table in [BUILD.md](BUILD.md#settled-decision
 - **Defender and Windows Update are desired state** (D-17, D-18), enforced by the agent from a cached policy, online or offline.
 - **RustDesk and backups are integrated, not rebuilt** (D-19).
 - **1.0 is proven, and claims are measured** (D-23, D-25).
+- **The road to 2.0 is decided** (D-27): Phases 7 to 17 in `BUILD.md`, none started before `v1.0.0`, each shipping as a `1.x` release.
 
 When choosing between two ways of doing something, prefer the one that is measured over the one that is assumed, and the one that fails safe over the one that fails open.
 
@@ -137,11 +138,11 @@ OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `o
 | Schema, migrations, tenant-scoped queries, the audit log | `crates/ownrmm-db/` (with `migrations/`): the only crate that holds SQL | `P0.6` |
 | HTTP API, the agent channel, sign-in, the scheduler, alerts | `crates/ownrmm-server/` (binary `ownrmm-server`) | `P1.1` |
 | The agent's loop, transport, identity and offline cache; the operating-system traits | `crates/ownrmm-agent-core/` | `P1.5` |
-| The agent binary and its Windows, macOS and Linux backends | `crates/ownrmm-agent/` (binary `ownrmm-agent`) | `P1.6`, `P5.1`, `P5.2` |
+| The agent binary and its Windows, macOS and Linux backends | `crates/ownrmm-agent/` (binary `ownrmm-agent`) | `P1.6`; macOS and Linux after 1.0, `P8.1` and `P8.2` |
 | Operator tool: bootstrap, tokens, the offline signer, the audit verifier | `crates/ownrmm-cli/` (binary `ownrmm-cli`) | `P0.6`, `P1.2a`, `P4.5` |
 | The console | `web/` | `P0.1`, `P1.8` |
 | The public site | `site/` | `P0.7` |
-| Installers | `installer/`: WiX MSI, macOS package, Linux packages | `P4.4`, Phase 5 |
+| Installers | `installer/`: WiX MSI, macOS package, Linux packages | `P4.4`; macOS and Linux packages in Phase 8 |
 | Hosting | `deploy/`: the systemd unit, Caddy configuration, deploy and smoke scripts, the Docker Compose kit; the public site's fragment and deploy in `deploy/site/` | `P0.7`, `P1.9`, `P5.3` |
 
 **The dependency walls.** `scripts/check-workspace.sh` checks them in the local gate and in CI, across normal, build and dev dependencies on every target, with every feature on.
@@ -614,6 +615,8 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | [docs/spec/defender-baseline.md](docs/spec/defender-baseline.md) | Every managed Defender setting, its values and built-in default, and what the agent does when something else owns it (`DF-n`) |
 | [docs/spec/defender-baseline-sources.md](docs/spec/defender-baseline-sources.md) | What each page of Microsoft's documentation said on the day the baseline was written. Replaced as a whole, with its date, when the baseline is revised |
 | `docs/spec/patching.md` | Rings, windows and reboots (`P3.2`) |
+| `docs/spec/software.md` | Packages, third-party patching and vulnerabilities (`P7.1`, road to 2.0) |
+| `docs/spec/baselines.md` | BitLocker, local administrator passwords and the hardening families beyond Defender (Phase 9, road to 2.0) |
 | [docs/brand/](docs/brand/README.md) | The mark, wordmark, icons and artwork, the script that draws them (`node docs/brand/draw.mjs`), the palette, and where each file is used. Change the script, never a file it writes |
 | [docs/community-priorities.md](docs/community-priorities.md) | Verified operator research, self-hosted RMM adoption gaps, ranked roadmap decisions, and criteria that would change the ranking |
 | [docs/schema.md](docs/schema.md) | Every table, index and function, the roles and what each may do, the audit chains, the job queue, measured sizes for metrics and measured query plans. A step that adds a table or a function adds it here |

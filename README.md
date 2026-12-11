@@ -106,7 +106,7 @@ error.
 | **Updates** | Windows Update Agent, rings, windows, reboot control | `softwareupdate`, Homebrew | `apt`, `dnf`, `pacman`, `zypper` |
 | **Scripts** | PowerShell, CMD | `zsh`, `bash`, `osascript` | `bash`, `sh`, `python3` |
 | **Shell** | ConPTY | POSIX PTY | POSIX PTY |
-| **Order of work** | First | After Windows | After Windows |
+| **Order of work** | 1.0 | After 1.0 (Phase 8) | After 1.0 (Phase 8) |
 
 **Windows targets.** The planned x64 agent targets Windows 10 version 1809
 and later, Windows 11, and Windows Server 2019 and later. ARM64 builds require
@@ -197,8 +197,9 @@ why Windows patch evidence, reliable job results and recovery come first.
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |
-| 5 | macOS and Linux agents, the Docker Compose kit, single sign-on and the documentation site | Not started |
+| 5 | The public kit: the Docker Compose kit, single sign-on and the documentation site | Not started |
 | 6 | Proof: 2,500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | Not started |
+| 7 to 17 | The road to 2.0, each phase a `1.x` release: third-party patching and vulnerabilities; macOS and Linux agents; BitLocker, local administrator passwords and hardening as policy; background tools and incident response; network, server and backup monitoring; a public API, an MCP server and ticket connectors; reports, evidence packs and MSP features; mobile apps and translations; further hardening; and 25,000 agents with high availability | After `v1.0.0` |
 
 ## Repository layout
 
