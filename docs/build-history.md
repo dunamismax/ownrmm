@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-10 · Handoff for the lab walkthrough
+
+**2026-12-10 · The lab walkthrough became `P1.10`, and outside trials became an owner gate (docs only; nothing to deploy).**
+
+- **Split, with the owner's approval:** the walkthrough criterion that the roadmap review added to `P1.9` is now its own step, `P1.10`. It needed someone who did not write the guide, so `P1.9` and the first usable milestone would have waited on a person.
+- **Who follows the guide:** a fresh session first, which a session can finish, and then a person, which keeps `P1.10` open and blocks nothing in Phase 2.
+- **Q-43, decided:** inviting anyone outside the owner's own team before 1.0 is an owner gate, because until `P4.4` and `P6.2` the agent is unsigned, unaudited and runs as `SYSTEM`. An evaluator uses an instance of their own.
+- **Marked unverified:** `docs/community-priorities.md` now says its figures and links have not been checked a second time against their sources.
+- **Next:** unchanged. `P1.2`, with `P1.5` ready beside it.
+
 ## 2026-12-10 · Handoff: `P1.1` finished
 
 **2026-12-10 · `P1.1` finished: the server skeleton and its security baseline (pushed; nothing to deploy: the server has no host yet, `P1.9`, and the site still waits on DNS).**

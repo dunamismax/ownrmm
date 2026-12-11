@@ -21,18 +21,13 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 
 </div>
 
-> **Status: there is nothing to install yet.** This repository holds the plan,
-> the specs, and the first real code: the wire types, signatures and release
-> manifest checks that the server and the agent will share, and the database
-> layer, with tenant isolation enforced by PostgreSQL itself and a hash-chained
-> audit log. The server has its security baseline (two listeners that share no
-> route) and its first operator routes: sign-in with a password and a TOTP
-> code, sessions, step-up for high-risk actions, and the four roles enforced
-> from one permission table. Passkeys are not built yet, the agent is not
-> written yet and the console is a placeholder, all checked on Linux, Windows
-> and macOS on every push. No feature of an RMM works yet.
-> Everything below describes what OwnRMM is being built to do.
-> [BUILD.md](BUILD.md) records what has actually been built and what comes next.
+> **In development. There is no installable RMM release yet.** The repository
+> has the protocol and release-manifest checks, PostgreSQL tenant isolation,
+> a hash-chained audit log, and operator sign-in with password and TOTP,
+> sessions, roles and step-up. The agent and console are placeholders.
+> The first usable milestone is a Windows 10 and a Windows 11 lab machine
+> reporting inventory, running a diagnostic with live output, and showing
+> who ran it. The features below describe the planned product. [Build tracker](BUILD.md)
 
 ## What OwnRMM is
 
@@ -113,10 +108,12 @@ error.
 | **Shell** | ConPTY | POSIX PTY | POSIX PTY |
 | **Order of work** | First | After Windows | After Windows |
 
-**Supported Windows.** Windows 10 version 1809 and later, Windows 11, and
-Windows Server 2019 and later, on x64. ARM64 builds are made and are
-unsupported until they have been tested on real hardware. Windows 7 and
-32-bit Windows are not supported.
+**Windows targets.** The planned x64 agent targets Windows 10 version 1809
+and later, Windows 11, and Windows Server 2019 and later. ARM64 builds require
+real-hardware verification before support. Windows 7 and 32-bit Windows are
+outside the plan. Agent compatibility and eligibility for Microsoft security
+updates are separate questions. Windows 10 coverage depends on the edition,
+servicing channel and, where applicable, Extended Security Updates (ESU) enrollment. [Microsoft servicing tables](https://learn.microsoft.com/en-us/windows/release-health/supported-versions-windows-client) · [Windows 10 ESU](https://learn.microsoft.com/en-us/windows/whats-new/extended-security-updates)
 
 ## Security model
 
@@ -141,11 +138,11 @@ Around that:
 - **The console loads nothing from anywhere else.** A strict
   Content-Security-Policy with no inline script or style, no CDN, no web fonts
   from a third party and no analytics.
-- **Windows builds are code-signed** before they are deployed widely. Because
-  the server hostname and enrollment token are passed at install time rather
-  than compiled into the binary, one universal signed agent works for any
-  self-hosted instance without a per-server signing subscription, and teams that
-  want full build sovereignty can compile and sign with their own release keys.
+- **Windows signing is planned before broad deployment.** Each Windows target
+  will have a signed agent and installer that any self-hosted instance can use.
+  The operator supplies the server address and enrollment token at install time.
+  Self-hosters can use the project build without a signing subscription or
+  build and sign their own.
 
 Even with signed-script mode enabled, the server retains authority over
 Defender policy, patch approvals and reboots. The threat model explains these
@@ -189,7 +186,9 @@ limits and identifies the test planned for each control.
 ## Roadmap
 
 [BUILD.md](BUILD.md) is the tracker: every step, its acceptance criteria, the
-settled decisions and the questions still open.
+settled decisions and the questions still open. The operator research explains
+why Windows patch evidence, reliable job results and recovery come first.
+[Community priorities](docs/community-priorities.md)
 
 | Phase | What | Status |
 | --- | --- | --- |

@@ -77,6 +77,7 @@ Build on the settled decisions (`D-n`) and use the defaults in **Open questions*
 
 - any DNS change; any change to a shared service on `ubuntu-vm` (Caddy's build or modules, PostgreSQL's configuration, the backup system) or to another site; and any change on any other host. OwnRMM's own resources on `ubuntu-vm` (its release tree, unit, Caddy fragment through the host's own tool, database, configuration directory and backup entry), deploys of OwnRMM, and reading the host have standing approval (Q-7);
 - enrolling a machine that is not a lab machine, or sending any command, policy or update to one;
+- each invitation for someone outside the owner's team to try a pre-1.0 build (Q-43 in `BUILD.md`);
 - anything that costs money or uses a real identity: a code-signing account, an Apple Developer ID, a domain, an account with any outside service;
 - tagging a release (`v1.0.0`, etc.) or publishing release notes;
 - a step marked **Owner gate**;
@@ -127,7 +128,7 @@ At most **three** sessions work on OwnRMM at once (Q-14), in this one checkout, 
 
 OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `ownrmm-agent`, over small library crates), **PostgreSQL 18**, a static **SvelteKit 3 · Svelte 5 · strict TypeScript 6 · Tailwind CSS 4** console (`@sveltejs/adapter-static`), and **Caddy**. There is no Node process, no Redis and no message broker in production.
 
-**Every crate and `web/` exist** (`P0.1`); `ownrmm-proto`, `ownrmm-db` and `ownrmm-server` hold code, and the rest are skeletons. Each row names the step where its code lands.
+**Every crate and `web/` exist** (`P0.1`); `ownrmm-proto`, `ownrmm-db`, `ownrmm-server` and `ownrmm-cli` hold code. The policy and agent crates are skeletons. Each row names the step where its code lands.
 
 | Layer | Location | Lands at |
 | --- | --- | --- |
