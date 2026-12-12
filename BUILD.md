@@ -121,7 +121,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 
 **Q-25 to Q-29 came out of the specs (`P0.4`), and the owner answered them on 2026-12-10.** Q-30 to Q-38 record what else the owner decided that day, when asked about everything still open. Each answer is now a decision: change one only with the owner's approval.
 
-**Q-39 came out of `P0.5`, Q-40 and Q-41 out of `P0.6`, Q-42 out of `P1.1`, and Q-44 and Q-45 out of `P1.2a`; Q-46 to Q-53 came out of the plan review of 2026-12-12.** The owner decided all of them on 2026-12-12 except Q-42, whose default the work uses until `P1.9` brings it back. Q-43 is decided.
+**Q-39 came out of `P0.5`, Q-40 and Q-41 out of `P0.6`, Q-42 out of `P1.1`, and Q-44 and Q-45 out of `P1.2a`; Q-46 to Q-53 came out of the plan review of 2026-12-12.** The owner decided all of them on 2026-12-12 except Q-42, whose default the work uses until `P1.9` brings it back. Q-54 came out of the readability pass of 2026-12-12 and is not decided. Q-43 is decided.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -178,6 +178,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-51 | What is safe after signing key theft? | **Decided (2026-12-12), as the default proposed:** two trusted keys give availability, not a guaranteed race win against a thief. Stop updates, verify installed digests and trust independently. Use local recovery if proof is incomplete. Only the owner handles release keys. | P4.5, P6.3 |
 | Q-52 | Can the lab matrix be proved? | **Decided (2026-12-12), as the default proposed:** Q-21 describes planned machines. Confirm access and reset permissions for each host before changes. Leave unsupported hardware and missing OS evidence open. Never substitute production or assume physical machines meet the VM definition. | P1.6, P7.4 |
 | Q-53 | When can an automatic job run in signed mode? | **Decided (2026-12-12), as the default proposed:** deny until an independent signature covers that execution, target, parameters, expiry and anti-replay state. No secret schedules under Q-39. | P2.7, P4.6 |
+| Q-54 | **May a device key held in a TPM use another algorithm than Ed25519?** D-11 makes every device identity an Ed25519 key, and PR-20 to PR-26 verify only that family. Most TPM 2.0 chips make ECDSA P-256 and RSA keys, and few or none make Ed25519, so `P15.2`'s non-exportable TPM key cannot meet D-11 on most hardware. The choices are a second key family (P-256) for TPM-held keys, which changes D-11 and the protocol, or keeping Ed25519 with the TPM only protecting the key at rest, which gives up non-exportability. | **Default, not yet decided:** device keys stay software Ed25519 keys under D-11, and `P15.2` does not start until the owner decides. Nothing before 2.0 depends on it. | P15.2 |
 
 The later owner limit in Q-15 supersedes 20. Use a pool of **at most 10** and count the listener and any candidate within the role limit of 12. Q-42 marks authenticate the proxy. They cannot prevent local socket exhaustion. Q-3 prices and Q-21 availability are dated observations to recheck at use.
 
@@ -191,7 +192,7 @@ The later owner limit in Q-15 supersedes 20. Use a pool of **at most 10** and co
 - [ ] **Phase 5 · The public kit.** The Docker Compose kit (`P5.3`), OpenID Connect sign-in (`P5.4`) and the documentation site (`P5.5`). The macOS and Linux agents, once `P5.1` and `P5.2`, are `P8.1` and `P8.2` on the road to 2.0.
 - [ ] **Phase 6 · Proof and 1.0.** The load and resilience proof (`P6.1`), the security audit (`P6.2`), backups, a restore drill and observability (`P6.3`), the shadow run (`P6.4`), and decommissioning the old tools and `v1.0.0` (`P6.5`).
 
-Phases 2, 3 and 4 require Phase 1 to be finished. There is one exception. P1.10's last criterion waits on a person to follow the lab guide, and that wait does not hold up Phase 2: Phase 2 may start once P1.10b is done. Record both statuses (P1.10b done, P1.10 still open), and keep Phase 1 unchecked. The dependencies that steps below name on other phases apply in addition to these. Phase 5 starts after Phases 1 to 4, and Phase 6 after Phase 5.
+Phases 2, 3 and 4 require Phase 1 to be finished. There is one exception. P1.10's last criterion waits on a person to follow the lab guide, and that wait does not hold up Phase 2: Phase 2 may start once P1.10b is done. Record both statuses (P1.10b done, P1.10 still open), and keep Phase 1 unchecked. The exception is Phase 2's alone: a step of Phase 3 or 4 waits for P1.10, even when the dependencies it lists are all in Phase 1. The dependencies that steps below name on other phases apply in addition to these. Phase 5 starts after Phases 1 to 4, and Phase 6 after Phase 5.
 
 **The [road to 2.0](#road-to-20)** (D-27). After `v1.0.0` each phase from 7 through 16 ships as a `1.x` release in order. Phase 17 closes 2.0.
 
@@ -349,7 +350,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 - [ ] **P1.3f · Revoke and archive** · Track P, D, S · Depends on: P1.3e
   - Spec: TM-6, TM-23, TM-24, TM-32; PR-110 to PR-112, PR-139, PR-144; MT-7, MT-71, MT-95, MT-97, MT-98. Touches: tenant routes, revocation, archive and channel tests.
-  - [ ] Through the operator API, revoke one device and archive one of two tenants. A request without the required proof is refused. Race each against an enrollment in flight. Verify that the connection closes at once, a reconnect is denied, the history is kept and can only be read, and the other tenant is not affected. After P1.4c, and before P1.4 is closed, repeat these tests with live and queued work.
+  - [ ] Through the operator API, revoke one device and archive one of two tenants. A request without the required proof is refused. Race each against an enrollment in flight. Verify that the connection closes at once, a reconnect is denied, the history is kept and can only be read, and the other tenant is not affected.
 
 - [ ] **P1.3 · Enrollment and the agent channel** · Track D, S · Depends on: P1.3f
   - Spec: TM-1 to TM-7, TM-10 to TM-13; PR-27 to PR-53; MT-38 to MT-40, MT-95, MT-97. Touches: presence, fleet, schema.
@@ -396,7 +397,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] The server keeps a script library with versions, typed parameters, operating-system filters, a timeout and an output cap. A run is a job row that moves through queued, sent, acknowledged, running and finished, and each change is recorded with its time.
   - [ ] A job for an offline device waits and is delivered on reconnect until it expires. No job runs twice, proven by a test that drops the connection at every stage.
   - [ ] An ad-hoc script needs step-up. The audit entry holds the script's SHA-256, public parameters and secret names only (Q-29), the target, the exit code and the hash of the stored output.
-  - [ ] A test runs the real server with a simulated counter of process launches. At every fault point, a normal run that succeeds counts exactly one launch, and an interrupted run counts at most one. Repeat the tests of P1.3f with live jobs and streams. Verify TM-50 before and after cancellation, expiry and purge.
+  - [ ] A test runs the real server with a simulated counter of process launches. At every fault point, a normal run that succeeds counts exactly one launch, and an interrupted run counts at most one. Repeat the tests of P1.3f (revocation and archive) with live and queued jobs and open streams. Verify TM-50 before and after cancellation, expiry and purge.
   - Note (from `P1.2a`): the rows this step's routes name are in `authz.rs`: `RunApprovedScript`, `RunAdHocScript`, `CancelJob`, `SeeJobs`, `ReadJobOutput`, `ReadScriptText` and `EditTenantLibrary`. Three of their cells depend on the request, and the handler states each as a fact: `JobATechnicianCouldStart`, `ScriptApprovedForTechnicians`. A secret parameter is sealed with `SealingKeys::seal(SealedPlace::JobSecretEnv, <the job's id>, ...)`, which exists; the server's keys are in its state.
   - Note (from `P1.1`): a request to upgrade on the operator API must carry the operator origin, or the guard refuses it (TM-27), so a browser's live-output socket is already safe from another site's page. Whatever streams to the browser is a route in `operator_routes` like any other.
   - Note (from `P0.6`): `jobs` and `job_output` exist with every state of PR-77 and PR-139, and `TenantTx` can queue a job, claim a device's queued jobs four at a time, and expire one; `cross_tenant::due_job_expiry` is the sweep. Still to add: the library's functions, every other state change, storing output, and sealing a secret parameter into `secret_env_sealed`. A claim is written as a materialized CTE (MT-93): keep it so.
@@ -404,7 +405,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 - [ ] **P1.5a · Prove the TLS provider and import checks** · Track A, O · Depends on: P0.5
   - Spec: TM-1, TM-8, TM-15, TM-19, TM-41, TM-52; PR-1 to PR-26, PR-53, PR-104, PR-133, PR-141, PR-144 to PR-150. Touches: agent manifests, CI, scripts, licenses.
-  - [ ] Choose the TLS crypto provider, `aws-lc-rs` or `ring`, by building the agent with each one for every target in CI, with the C runtime linked statically on Windows. Record the choice and its reasons as a settled decision (R-2).
+  - [ ] Choose the TLS crypto provider, `aws-lc-rs` or `ring`, by building the agent with each one for every target in CI, with the C runtime linked statically on Windows. Record the measured choice and its reasons in the step's `Evidence:` line, and propose it as a settled decision (R-2). It becomes one only when the owner approves it (next criterion).
   - [ ] Record the results of both providers across every target (the two target matrices). Add a fixture that the runtime-import check must fail on, and record that it fails. Give the measured choice to the owner for approval before adding its row to the settled decisions (`D-n`). Keep the change that selects the provider separate from every other manifest edit.
 
 - [ ] **P1.5b · Transport and retry** · Track A · Depends on: P1.5a, P1.2r
@@ -611,7 +612,7 @@ This phase proves that OwnRMM covers, enforces and reports Defender's settings. 
   - Spec: TM-19, TM-20, TM-39, TM-40, TM-52; PR-92 to PR-96, PR-146, PR-149; MT-59, MT-95, MT-96; DF-41, DF-61. Verified on Windows lab machines and in CI. Touches: core policy cache and cycle.
   - [ ] The agent stores the compiled policy, checks for drift on the schedule the policy sets (15 to 60 minutes), and repairs it with no connection to the server. Results queue on the device and upload when it reconnects.
   - [ ] The cached policy is protected like the device key. A cache that fails its integrity check is discarded and reported, never applied.
-  - [ ] Include an explicit observation-only policy for P6.4, under which the agent makes no local writes, including across a reboot. A change of ownership must satisfy MT-96. Each cycle's deadline is set on the monotonic clock. The jitter is bounded so that the handover limit is still met. A resume from sleep triggers a check. The state DF-55 lists survives a crash. A corrupt incoming document never replaces good state.
+  - [ ] Include an explicit observation-only policy for P6.4, under which the agent makes no local writes, including across a reboot. A change of ownership must satisfy MT-96. Each cycle's deadline is set on the monotonic clock. DF-50's jitter never pushes a handover past DF-47's deadline of one drift interval after the change: the deadline wins. `P2.3` tests the handover itself on a lab machine. A resume from sleep triggers a check. The state DF-55 lists survives a crash. A corrupt incoming document never replaces good state.
 
 - [ ] **P2.4 · Offline enforcement** · Track A, S · Depends on: P2.4b
   - Spec: TM-19, TM-20, TM-39, TM-40, TM-52; PR-92 to PR-96, PR-146, PR-149; MT-59, MT-95, MT-96; DF-41, DF-61. Verified on Windows lab machines and in CI. Touches: offline lab tests and report ingest.
@@ -692,7 +693,7 @@ This phase proves that OwnRMM covers, enforces and reports Defender's settings. 
 
 ## Phase 3 · Windows Update
 
-- [ ] **P3.1a · Write patch rules first** · Track P · Depends on: P1.6, P1.9, P1.10b
+- [ ] **P3.1a · Write patch rules first** · Track P · Depends on: P1.6, P1.9, P1.10
   - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Touches: docs/spec/patching.md, protocol, api.
   - [ ] Write `docs/spec/patching.md` with numbered rules, and have it read a second time by someone who did not write it. It defines an update's identity as its UpdateID plus revision; updates with several KB (Microsoft Knowledge Base) numbers or none; the source; release evidence; supersedence; policy; approvals; and the notice and restart state machines. It covers [asynchronous completion](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/guidelines-for-asynchronous-wua-operations) and [partial results](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/ne-wuapi-operationresultcode), with tests.
 
@@ -996,7 +997,7 @@ What makes v1.0.0 something anyone can install, sign in to and read about. The m
 
 - [ ] **P6.4o · Verify observation-only operation** · Track O · Depends on: P6.1, P6.2, P6.3
   - Spec: TM-19, TM-20, TM-52, TM-54; PR-92 to PR-96, PR-149; MT-95, MT-96; DF-45 to DF-50. Touches: Windows lab evidence in `docs/shadow-run.md` against P2.4b and P3.2d.
-  - [ ] In the lab, use an observer that was explicitly provisioned as one. Record which tool owns each setting, each patch action and each reboot. There are no competing writes before, during or after a disconnect or a reboot. Prove that a transfer of authority requires approval, an audit entry and a fresh policy that applies. If the implementation changes before the shadow run, run P6.2 again.
+  - [ ] In the lab, use an observer that was explicitly provisioned as one. Record which tool owns each setting, each patch action and each reboot. There are no competing writes before, during or after a disconnect or a reboot. Prove that a transfer of authority requires approval, an audit entry and a fresh policy that applies. If the implementation changes after P6.2 is ticked and before the shadow run starts, repeat the checks of P6.2 that the change affects (P6.2's second criterion) and record them here. This step closes when no such change is left unchecked.
 
 - [ ] **P6.4a · Rehearse ownership transfer** · Track O · Depends on: P6.4o, P4.4, P4.5
   - Spec: TM-19 to TM-21, TM-52, TM-54; PR-149; MT-95; DF-45, DF-60. Touches: docs/shadow-run.md and Windows lab.
@@ -1384,7 +1385,7 @@ The ideas the plan review parked until after 1.0, and the agent tamper protectio
   - Sessions: (a) TPM support, then (b) migration.
   - [ ] Where a machine has a TPM 2.0, the agent makes the device key in it, and the key cannot be exported. Elsewhere the key is a software key, as D-11 says. Each device reports which kind it has.
   - [ ] An enrolled device moves to a TPM key without enrolling again, by a proof that its old key signs.
-  - [ ] Before migration is built, show on named TPM hardware that the key cannot be exported and that it is compatible with D-11. If the TPM lacks the algorithm, that claim cannot be made. Tests cover a TPM reset, an interrupted migration and a replay of the old key.
+  - [ ] Before migration is built, show on named TPM hardware that the key cannot be exported and that it is compatible with D-11. If the TPM lacks the algorithm, that claim cannot be made. Most TPM 2.0 chips cannot make an Ed25519 key, so this step does not start until the owner decides Q-54. Tests cover a TPM reset, an interrupted migration and a replay of the old key.
 
 - [ ] **P15.3 · Commands signed by the operator's passkey** · Track P, D, S, A, W · Depends on: P1.2b, P4.6
   - Spec: TM-17, TM-18, TM-23; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/hardening.md`. Touches: assertion and trusted-key verification.
@@ -1471,7 +1472,7 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 
 - Criteria, risks and the track rules are plain sentences again. Spec lines spell rule IDs out (`TM-22 to TM-25`, searchable) and name code areas with `Touches:`; [Reading a step](#parallel-execution-tracks) explains both. Headings, D and Q rows, notes and the 667 checkboxes are unchanged in number and order.
 - Each rewritten line was checked by a script (every rule ID, number, path and link kept) and by a second reader against its original; the ten drifts found were put back.
-- Found, not fixed (each needs a step's own session): `P3.1a`'s dependencies let Phase 3 start before `P1.10`, which the phase rule allows only for Phase 2; `P1.5a` can tick its decision before the owner approves the D row; `P1.3f`'s repeat after `P1.4c` sits in a step that may already be ticked; `P6.4o` re-runs `P6.2` without a bound; `P2.4b` leans on `P2.3`'s handover limit; D-11's Ed25519 identity may not fit TPM-held keys (`P15.2`).
+- Fixed six plan faults found on the way: `P3.1a` waits for `P1.10` (only Phase 2 may start early), `P1.5a` proposes its D row rather than recording it, the repeat of `P1.3f`'s tests lives in `P1.4`, `P6.4o` repeats only the `P6.2` checks a change affects, and `P2.4b` states DF-47's deadline itself. D-11's Ed25519 identity does not fit most TPMs: Q-54 holds `P15.2` until the owner decides.
 - **Next:** unchanged, `P1.2t`, with `P1.2r` and `P1.2f` beside it.
 
 **2026-12-12 · The owner's decisions on the plan review, and a check of it (prose only).**
