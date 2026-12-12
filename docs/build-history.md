@@ -14,6 +14,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-11 · The road to 2.0, decided by the owner one question at a time (docs only; nothing deployed).**
+
+- **1.0 is narrower:** the macOS and Linux agents left 1.0 (`P5.1` and `P5.2` are now `P8.1` and `P8.2`). Windows Server, the kit, OIDC and the docs site stay. D-9 was reworded, and D-27 records the road to 2.0.
+- **1.0 gained** (owner-approved): fuller inventory, Windows 11 readiness, ESU licence year and Secure Boot certificates (`P1.6`); agent-removal and unexpected remote-tool alerts (`P2.6`); a reboot notice in the user's session (`P3.2`); patch latency (`P3.3`); and mass deployment (`P4.4`).
+- **Road to 2.0:** Phases 7 to 16, each a `1.x` release: software and vulnerabilities first, then macOS and Linux, desired state beyond Defender, technician tools, network and server monitoring, the API and connectors (Zammad first, an MCP server), reports and MSP features, Tauri mobile apps and languages, hardening, and 25,000 agents with HA. 2.0 is feature-complete when Phase 17 is ticked.
+- **Research:** three surveys (operator demand, nineteen competing products, compliance and insurance) are summarised with sources in [community priorities](docs/community-priorities.md#beyond-10-the-road-to-20).
+- **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` beside either.
+
 **2026-12-11 · `P0.7` done: the site is live at https://ownrmm.com, and Phase 0 is closed (`8c9ab31`, CI green).**
 
 - **Deployed** by `deploy/site/` in the host's flow (prepare as `sawyer`, one cutover under the lock): Caddy serves the release's `build/` from disk, with no unit, port or database. `site/scripts/smoke.js` checks every answer against `security-headers.js`, through the host's Caddy on each deploy and from anywhere with `--public`.

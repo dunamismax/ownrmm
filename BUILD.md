@@ -11,15 +11,15 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | | |
 | --- | --- |
 | **Current phase** | **Phase 1 · The core slice**, in progress: `P1.1` (the server's security baseline) and `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) are built. Follow-up tests for freshness and request bounds remain open. `P1.2` was split: passkeys and the routes that manage operators are `P1.2b`. Phase 0 closed on 2026-12-11, when `P0.7` put the site live at https://ownrmm.com. |
-| **Next step** | `P1.2t` investigates the intermittent TM-25 test. A different reader can take `P1.2r` alongside it and Track O can take `P1.2f`. Land contract changes before consumers. |
-| **In progress** | Reviewing the plan, specs and gate evidence. No implementation or lab work. |
-| **Background run** | No test is running. No lab is reserved. |
+| **Next step** | `P1.2t` fixes the reproduced HTTP Date boundary failure in TM-25. A different reader can take `P1.2r` alongside it and Track O can take `P1.2f`. Land contract changes before consumers. |
+| **In progress** | No active step. No lab is reserved. |
+| **Background run** | Local checks finished. Check CI on arrival. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Phase 1 can proceed. Before lab work confirm Q-21 aliases, snapshots and host permissions privately. P1.9 needs Q-34 hostnames, the owner-staged zone credential, separate DNS approvals and a backup boundary for sealing keys. See Q-46–53 for pending safety decisions and Q-43 for invitations. |
 | **Live site** | [ownrmm.com](https://ownrmm.com) and the host's current symlink both identify `917f96f` (checked 2026-12-12). The server is undeployed. [Site runbook](deploy/site/README.md) |
 | **Host follow-up** | The 2026-12-12 backup recovered the site files but failed overall coverage, including two other projects. DDNS still runs `3997eb4` without the new site names. The owner previously requested the xrayservice `bea58d3` change. Resume in that project only after backup coverage, credential staging and current approval checks, since a host address change can strand the site. |
 | **`main`** | The protocol and manifest checks, PostgreSQL tenant isolation, job queue and audit chains are built. The server has two guarded loopback listeners, with health and ten operator API routes covering sign-in, sessions, step-up, password changes, tenants, roles and audit logs. The CLI can bootstrap the first operator and verify the audit chains. The agent, policy engine and operator console are placeholders, and the static public site is live. |
-| **Last updated** | 2026-12-12, plan review on `5d8b880`. The latest five runs passed, with only the path filter on the newest. Local Rust gate passed on repeat with PostgreSQL 18.7 after one TM-25 failure. |
+| **Last updated** | 2026-12-12, review against `5d8b880`. Five incoming runs passed, newest filter only. PostgreSQL 18.7 Rust gate passed on repeat. A timed TM-25 rerun isolated the Date difference. |
 
 ## The 1.0 product
 
@@ -120,7 +120,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 
 **Q-25 to Q-29 came out of the specs (`P0.4`), and the owner answered them on 2026-12-10.** Q-30 to Q-38 record what else the owner decided that day, when asked about everything still open. Each answer is now a decision: change one only with the owner's approval.
 
-**Q-39 came out of `P0.5`, Q-40 and Q-41 out of `P0.6`, Q-42 out of `P1.1`, and Q-44 and Q-45 out of `P1.2a`. None is answered yet.** Each has a default, which the work uses until the owner decides. (Q-43 is decided.)
+**Q-39 came out of `P0.5`, Q-40 and Q-41 out of `P0.6`, Q-42 out of `P1.1`, and Q-44 and Q-45 out of `P1.2a`. None is answered yet.** Each has a default, which the work uses until the owner decides. Q-46 to Q-53 are review defaults. Q-43 is decided.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -226,8 +226,8 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 [MT]: docs/spec/multi-tenancy.md
 [DF]: docs/spec/defender-baseline.md
 
-- Work one unchecked step per session. A suffix is an independently verifiable step. The original ID is the integration check and requires all its children. Record closed prerequisite IDs in the next dependent step so no history lookup is needed. P1.2a is already closed. Later P1.2 work ends at P1.2b. Ranges and checklists remain open until every case passes.
-- When a row names multiple tracks or repeated cases, split it on entry into numbered sessions in dependency order, one contract, persistence change, consumer, monitor, platform or lab cohort per session. Retain the parent proof. Each such session inherits its row’s Spec, gates and prerequisites. Gate specific actions individually when reached. Use the public entry point of that layer and a rejection fixture. Merge reviewed specifications and wire types first, then the schema, then consumers. For a new table reserve P and D together for the four required files in one commit (AGENTS section 8). No parallel consumer until it lands.
+- Work one unchecked step per session. A suffix is an independently verifiable step. The original ID is the integration check and requires all its children. For each session read Now, the track rules, the target row and its parent, the cited rules and the tests for that scope. Record closed prerequisite IDs in the next dependent step so no history lookup is needed. P1.2a is already closed. Later P1.2 work ends at P1.2b. Reserve the unsuffixed ID for integration elsewhere. Ranges and checklists remain open until every case passes.
+- For rows with multiple tracks or repeated cases, record numbered sessions under the step in dependency order, one contract, persistence change, consumer, monitor, platform or lab cohort per session. Retain the parent proof. Each such session inherits its row’s Spec, gates and prerequisites. Gate specific actions individually when reached. Use the public entry point of that layer and a rejection fixture. Merge reviewed specifications and wire types first, then the schema, then consumers. For a new table reserve P and D together for the four required files in one commit (AGENTS section 8). No parallel consumer until it lands.
 - Every new route inherits TM-22–27,32,34,51 and MT-64–80,95–98. Exercise real sockets with the production roles and a foreign tenant. Every table inherits TM-29–32 and MT-9–13. Every channel change inherits TM-5,10,19,52 and PR-10–26,53,120–124,149. Use old and new peers both ways. Every launcher inherits TM-15–18,39,40,45,49,50 and PR-135,144,147,150,152 where applicable. Every dependency change inherits TM-43–45. Resolve missing rules through AGENTS section 8 first.
 - **Windows lab + CI** means CI's Windows job plus disposable Windows 10, 11 and Server 2019 or later VMs for OS behavior, unless a check is OS-specific. Log build, architecture, commands, expected and observed values, reset and test counts. Require a Windows 10 1809 client for that floor claim. Server 2019 is distinct. ARM64 remains unsupported pending D-26 evidence. Native sleep and hardware checks lacking a suitable VM stay open. Other host changes need their own approvals.
 - UI steps inherit P1.8 accessibility, theme, keyboard, CSP and real-server checks. Use controlled receivers and synthetic fixtures for external integrations. Never contact a real recipient, enroll a non-lab device or publish on the strength of a test criterion.
@@ -253,7 +253,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 - [ ] Defender policy is enforced and its drift repaired with the server unreachable; an exclusion outside policy raises an alert; a setting owned by something else is reported and not fought (Phase 2, D-17).
 - [ ] Windows updates install by ring, inside maintenance windows, with the reboot behaviour policy promises, on Windows 10, 11 and Server (Phase 3, D-18).
 - [ ] Scripts run with live output, schedules and triggers; a shell opens on every supported system; every high-risk action demands step-up on the server (`P1.4`, `P2.7`, `P4.3`, D-14).
-- [ ] RustDesk connects in one click and is checked against the tenant's relay; backup health is reported with no backup passphrase or backup storage key on the server. Verify separate sealed read-only B2 monitoring credentials under D-19 (`P4.1`, `P4.2`, D-19).
+- [ ] RustDesk connects in one click and is checked against the tenant's relay; backup health is reported with no backup secret on the server (`P4.1`, `P4.2`, D-19). Verify separate sealed read-only B2 monitoring credentials.
 - [ ] The agent and its installer are code-signed; an update is accepted only when the offline release key signed it, and a broken update rolls itself back (`P4.4`, `P4.5`, D-12, D-22).
 - [ ] Signed-script mode stops a server that the tests have deliberately made malicious (`P4.6`, D-13).
 - [ ] The audit log is append-only, its chain verifies end to end after a restore, and its head is anchored off the host (`P0.6`, `P6.3`, D-15).
@@ -269,10 +269,10 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 
 A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. `P1.1` (the server skeleton and its security baseline) and `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) are finished and in `docs/build-history.md`; `docs/security.md` states what they enforce.
 
-- [ ] **P1.2t · Reproduce the sign-in comparison failure** · Track S · Depends on: P1.2a
+- [ ] **P1.2t · Make the sign-in comparison deterministic** · Track S · Depends on: P1.2a
   - Spec: [sign-in](docs/security.md#11-sign-in), [TM-25](docs/spec/threat-model.md). Files: `crates/ownrmm-server/src/tests/{signin,permissions,client}.rs`.
-  - [ ] Exercise all six refusals across a real HTTP second boundary and under concurrency. Identify the differing header safely. Keep byte equality for application headers and body, status, one hash per attempt and audit reasons. Control transport time in the fixture if needed. Test a deliberately changed header still fails. Check the analogous MT-87 comparison.
-  - Remaining: `5d8b880` failed once at `signin.rs:235` (load 15.26 on inspection). The full gate, 24 isolated retries and eight server library runs then passed. No differing value captured. Do not assume a cause.
+  - [ ] Exercise all six refusals across a real HTTP second boundary and under concurrency. Control transport time only in the fixture and retain byte equality for all headers and the body, identical status, one hash per attempt and audit reasons. Verify the running server still emits a valid Date. Test a deliberately changed header still fails. Check the analogous MT-87 comparison.
+  - Remaining: The initial gate failed at `signin.rs:235`. After 60 isolated passes and eight passing server reruns, timed trial 24 reproduced it with only `Date` different (16:58:01 vs 16:58:02 GMT). Run `cargo test -p ownrmm-server --lib --locked tm_25_sign_in_answers_the_same` with the test DB required across a second boundary.
 
 - [ ] **P1.2r · Independent spec reading** · Track P · Depends on: P1.2a
   - Spec: [review rule](AGENTS.md#8-conventions-and-invariants). Files: [protocol](docs/spec/protocol.md), [tenancy](docs/spec/multi-tenancy.md), [threat model](docs/spec/threat-model.md).
@@ -281,6 +281,10 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 - [ ] **P1.2f · Run Rust checks for embedded files** · Track O · Depends on: P0.2
   - Spec: [CI](AGENTS.md#ci), [TM-43](docs/spec/threat-model.md). Files: `scripts/{ci-filter,test-ci-filter}.sh`.
   - [ ] First prove that a lone `docs/spec/multi-tenancy.md` change misses `authz.rs` and changes to `web/src/lib/api/types.ts` and `web/scripts/lib/security-headers.js` miss `api.rs` and `headers.rs`. Require Rust for all three, retaining web for both web inputs. Compare every embedded tracked file with filter output. Inject a diff failure and require all jobs or a failed filter.
+
+- [ ] **P1.2p · Verify reproducible CI inputs** · Track O · Depends on: P1.2f
+  - Spec: [TM] 43, [CI](AGENTS.md#ci). Files: `.github/workflows/ci.yml`, `scripts/{check-workflows,test-check-workflows}.sh`.
+  - [ ] First prove a mutable service image such as the current `postgres:18` passes the checker. Pin the official 18 image by reviewed digest, record the tested server version and make an unpinned service fail. Keep action and permission checks intact.
 
 - [ ] **P1.2s · Close authority races** · Track P, D, S · Depends on: P1.2t, P1.2r
   - Spec: [TM] 22–25 [MT] 64–80,95,98, [security](docs/security.md). Files: PDS / authz, access, session, account, signin, platform.
@@ -314,7 +318,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A WebAuthn proof made in the last five minutes and bound to the session is accepted for each high-risk action (D-14), beside a TOTP code, and nothing else is.
   - [ ] Use the same session, refusal and throttling paths as TOTP. Reject replay across tabs or actions, swapped user handles and wrong RP or origin. Test a discoverable passkey in a browser and Windows Hello in a Windows lab.
 
-- [ ] **P1.2b · Passkeys and operator integration** · Track S · Depends on: P1.2i, P1.2f
+- [ ] **P1.2b · Passkeys and operator integration** · Track S · Depends on: P1.2i, P1.2p
   - Spec: [TM] 22–25 [MT] 64–80,95,98, [security](docs/security.md). Files: S / tests/permissions, authz, security.
   - [ ] The walk of MT-80 covers every route this step adds without a change to the test, and each sign-in and step-up path is in the audit log.
   - [ ] Retain the existing walk unchanged. Also test the exact open-route set and valid bodies per MT-98. Any incompatibility with the existing walk stays open for the owner.
@@ -325,7 +329,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 - [ ] **P1.3b · Site storage and admission locks** · Track P, D · Depends on: P1.3a
   - Spec: [TM] 1–7,10–13 [PR] 27–53 [MT] 38–40,95,97. Files: PD / sites, devices, cross_tenant, migrations.
-  - [ ] Race final use, revoked device, audit failure and archive against PR-35–37. Verify one spend or none, exact tenant, site and chain. Store the duplicate-key alert durably before notification.
+  - [ ] Race final use, revoked device, audit failure and archive against PR-35–37. Verify one spend or none, exact tenant, site and chain. Preserve token digests needed for PR-35. Bound storage per tenant and measure retained rows including refusals. Store the duplicate-key alert durably before notification.
 
 - [ ] **P1.3c · Site and token API** · Track S · Depends on: P1.3b, P1.2s, P1.2g
   - Spec: [TM] 1–7,10–13 [PR] 27–53 [MT] 38–40,95,97. Files: S / routes, tenant handlers, CLI.
@@ -370,7 +374,11 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: [TM] 15,35,50 [PR] 69–90,129,139,144–150 [MT] 23,88,91,93,95. Files: S / routes, library, job handlers.
   - [ ] Reject nonapproved technician runs, invalid OS, ranges and conflicting environment names. Pin the version and seal secrets. Refuse canonical audit payloads above 65,536 bytes before queueing. Never truncate an audit event. Test boundary sizes.
 
-- [ ] **P1.4e · Dispatch and recover** · Track S · Depends on: P1.4d
+- [ ] **P1.4l · Approve library versions** · Track P, D, S · Depends on: P1.4d
+  - Spec: [TM] 23,24,32,50 [PR] 135,144 [MT] 70,71,88,95,98. Files: PDS / global and tenant libraries, approval routes and audit tests.
+  - [ ] Exercise both libraries through the API. Edits create unapproved versions. A technician may read and run only the approved version. Withdrawing approval blocks future runs. Verify global scope, tenant isolation, step-up on every edit and the correct chains.
+
+- [ ] **P1.4e · Dispatch and recover** · Track S · Depends on: P1.4l
   - Spec: [TM] 15,35,50 [PR] 69–90,129,139,144–150 [MT] 23,88,91,93,95. Files: S / channel, scheduler, registry.
   - [ ] A wakeup is only a hint. The server's one listening connection (MT-23) wakes the channel of the job's device in memory, through a map with one entry for each connected device, removed when it disconnects. A lost notification never strands a job. When the listening connection is re-established, and every 30 seconds whatever happens, the server offers each connected device the eligible queued jobs it has not yet been offered (PR-75). A test drops the listening connection while jobs are queued. With free slots each job is offered within the interval. Saturate all four, release one and verify retry within 30 seconds. Follow PR-145.
   - [ ] Lose acknowledgments, race cancel with grant and restart during replay across authentic sockets. Confirm one grant, no leaked slots and no rerouting between devices.
@@ -430,7 +438,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 - [ ] **P1.6d · Collect inventory** · Track A · Depends on: P1.6c, P1.6a
   - Spec: [TM] 9,16,39–41,45,49 [PR] 65–81,133–141,150 [MT] 13,95 · Windows lab + CI. Files: A / os/windows inventory.
   - [ ] Inventory: hostname, manufacturer, model and serial number, BIOS version and date, OS edition, build and activation, CPU, memory, disks with SMART health, BitLocker state, TPM version, Secure Boot, domain, Entra or workgroup join, the signed-in and last signed-in user, network adapters and addresses, installed software, services, local administrators, uptime and pending reboot, with the capability flags of D-9.
-  - [ ] Compare each field with a dated independent OS observation, including per-user software and unloaded profiles. Record unavailable and access-denied data explicitly. Use one session per collector group.
+  - [ ] Compare each field with a dated independent OS observation, including per-user software and unloaded profiles. Record unavailable and access-denied data explicitly. Separate hardware, OS, network, software and account collectors into five sessions.
 
 - [ ] **P1.6e · Verify readiness** · Track P, A · Depends on: P1.6d
   - Spec: [TM] 9,16,39–41,45,49 [PR] 65–81,133–141,150 [MT] 13,95 · Windows lab + CI. Files: PA / inventory spec and Windows licensing.
@@ -497,7 +505,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 - [ ] **P1.9c · Rehearse upgrade and candidate** · Track O, S · Depends on: P1.9b, P1.8
   - Spec: [TM] 12,13,28,33,34,47,48,53,56 [PR] 1–4,118 [MT] 23,40, [security](docs/security.md). Files: OS / deploy/update.sh, unit, server startup.
-  - [ ] Rehearse every supported old schema to current, repeat, concurrent migrate, lock timeout, insufficient space and failed candidate. Keep the serving version compatible through expansion. No destructive change while old code reads it. Candidate cannot take presence epoch, dispatch, sweep or accept clients. Fence the old process before activation. Fix forward after migration.
+  - [ ] Rehearse every supported old schema to current, repeat, concurrent migrate, lock timeout, insufficient space and failed candidate. On a clean install rehearse the same checks against an empty DB. Keep the serving version compatible through expansion. No destructive change while old code reads it. Candidate cannot take presence epoch, dispatch, sweep or accept clients. Fence the old process before activation. Fix forward after migration.
 
 - [ ] **P1.9d · Provision and restrict access** · Track O · Depends on: P1.9c · **Owner gate:** each hostname and DNS record, each shared host change
   - Spec: [TM] 12,13,28,33,34,47,48,53,56 [PR] 1–4,118 [MT] 23,40, [security](docs/security.md). Files: O / deploy, unit, Caddy fragment.
@@ -510,7 +518,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: [TM] 12,13,28,33,34,47,48,53,56 [PR] 1–4,118 [MT] 23,40, [security](docs/security.md). Files: OS / deploy/update.sh, smoke, backup.
   - [ ] `deploy/update.sh` follows the contract's flow, fix-forward with no rollback: build outside the deploy lock, then stage, dump the database, migrate, run a candidate, switch, verify that `/healthz` reports the commit, and record. Connected agents reconnect by themselves after the restart.
   - [ ] The instance is entered in the host's backup and its restore check passes, and every other site on the host is confirmed healthy afterwards.
-  - [ ] Check candidate revision on authenticated proxy health and agent 404, all unrelated sites, independent down alert, connection drain and deploy lock. Compare recovered audit heads and test decryption without printing secrets.
+  - [ ] Check candidate revision on proxy-marked health and agent 404, all unrelated sites, independent down alert, connection drain and deploy lock. Compare recovered audit heads and test decryption without printing secrets.
 
 - [ ] **P1.9 · The first deploy** · Track O · Depends on: P1.9e, P1.6, P1.8 · **Owner gate:** the hostnames and their DNS records (Q-2, Q-19), and any change to a shared service on the host (Q-7)
   - Spec: [TM] 12,13,28,33,34,47,48,53,56 [PR] 1–4,118 [MT] 23,40, [security](docs/security.md). Files: O / deploy smoke, lab log.
@@ -530,7 +538,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 ## Phase 2 · Defender and alerting
 
-The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened, and reported on.
+Prove Defender coverage, enforcement and reporting. Use P2.4b to rehearse observer-only operation before transferring control.
 
 - [ ] **P2.1a · Compile Defender policy** · Track P · Depends on: P1.6, P1.9, P1.10b
   - Spec: [TM] 19,20 [PR] 92–96 [MT] 53–63,81,85,96 [DF] 61. Files: P / policy fold and protocol fixtures.
@@ -576,13 +584,13 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 
 - [ ] **P2.4a · Persist and deliver policy** · Track P, D, S · Depends on: P2.1
   - Spec: [TM] 19,20,39,40,52 [PR] 92–96,146,149 [MT] 59,95,96 [DF] 41,61. Files: PDS / policy storage, channel, report API.
-  - [ ] Specify report and acknowledgement first. Add a forward migration and round-trip all nine DF-56 states. Preserve historical values explicitly. Test compile on assignment, changed hash, incompatible family, stale acknowledgement and reconnect through real channel.
+  - [ ] Specify report and acknowledgement first. First prove the existing six-value compliance constraint rejects DF-56 states such as not_enforced and drift. Add a forward migration and round-trip all nine DF-56 states. Preserve historical values explicitly. Test compile on assignment, changed hash, incompatible family, stale acknowledgement and reconnect through real channel.
 
 - [ ] **P2.4b · Enforce offline** · Track A · Depends on: P2.4a, P2.2
   - Spec: [TM] 19,20,39,40,52 [PR] 92–96,146,149 [MT] 59,95,96 [DF] 41,61 · Windows lab + CI. Files: A / core policy cache and cycle.
   - [ ] The agent stores the compiled policy, checks for drift on the schedule the policy sets (15 to 60 minutes), and repairs it with no connection to the server. Results queue and upload on reconnect.
   - [ ] The cached policy is protected like the device key. A cache that fails its integrity check is discarded and reported, never applied.
-  - [ ] Use a monotonic cycle deadline. Bound jitter by the handover limit, trigger a check on resume, persist DF-55 across crash and never replace good state with a corrupt incoming document.
+  - [ ] Include an explicit observation-only policy for P6.4 with no local writes across reboot. A change of ownership must satisfy MT-96. Use a monotonic cycle deadline. Bound jitter by the handover limit, trigger a check on resume, persist DF-55 across crash and never replace good state with a corrupt incoming document.
 
 - [ ] **P2.4 · Offline enforcement** · Track A, S · Depends on: P2.4b
   - Spec: [TM] 19,20,39,40,52 [PR] 92–96,146,149 [MT] 59,95,96 [DF] 41,61 · Windows lab + CI. Files: AS / offline lab tests and report ingest.
@@ -593,7 +601,11 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - Spec: [TM] 20,21,23,24 [PR] 92–96 [MT] 63,80,95,96 [DF] 56,61. Files: PDS / policy API and assignments.
   - [ ] Exercise create, preview, edit, delete, assignment and moves across site, ring and tags via MT-98. Race two previews. Reject stale base and re-evaluate weakening inside commit. A refused move changes no target.
 
-- [ ] **P2.5b · Edit and preview** · Track W · Depends on: P2.5a, P2.4
+- [ ] **P2.5g · Recompile across tenants** · Track P, D, S · Depends on: P2.5a
+  - Spec: [TM] 20,23,24 [PR] 92–96 [MT] 41,62,63,86,96 [DF] 61. Files: PDS / global policy, tenant sweep and channel.
+  - [ ] Change global policy and built-ins separately. Resume a stopped sweep over two tenants with simultaneous local edits. Verify each affected hash reaches its device, no stale version wins and the super-admin proof and platform audit are required for weakening.
+
+- [ ] **P2.5b · Edit and preview** · Track W · Depends on: P2.5g, P2.4
   - Spec: [TM] 20,21,23,24 [PR] 92–96 [MT] 63,80,95,96 [DF] 56,61. Files: W / web policy forms and e2e.
   - [ ] Operators edit policy at each level, see any device's effective policy with where each value came from, and preview what a change will alter before saving it. Weakening a Defender setting needs step-up (D-14).
   - [ ] Reconcile preview and committed version and per-setting provenance. Include empty scope and a conflict that requires a new preview.
@@ -693,7 +705,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - Spec: [TM] 19,23,52,54 [PR] 92–96,146,149 [MT] 63,69,95, `docs/spec/patching.md` (P3.1a) · Windows lab + CI. Files: A / Windows patch and notice scheduler.
   - [ ] Reboot policy is one of suppress, notify with snooze, or only inside a window. A test shows a signed-in user is never rebooted without the notice the policy promises.
   - [ ] Disconnect after policy receipt. Enforce the cached approvals, window and reboot limits through restart. No newly approved work on uncertain time (P2.4).
-  - [ ] Recheck policy, user sessions and window immediately before install and restart. Persist snoozes through reboot. Test conflicting replies, locked or newly connected users, stale reply and lost notice. Never catch up a missed reboot or interrupt an in-progress WUA operation at window close.
+  - [ ] Prove P6.4 observation-only devices neither install nor initiate reboots. Recheck policy, user sessions and window immediately before install and restart. Persist snoozes through reboot. Test conflicting replies, locked or newly connected users, stale reply and lost notice. Never catch up a missed reboot or interrupt an in-progress WUA operation at window close.
 
 - [ ] **P3.2 · Rings, approvals, windows and reboots** · Track A, S, W · Depends on: P3.2d, P2.6
   - Spec: [TM] 19,23,52,54 [PR] 92–96,146,149 [MT] 63,69,95, `docs/spec/patching.md` (P3.1a) · Windows lab + CI. Files: ASW / availability events, patch UI and lab.
@@ -712,7 +724,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 - [ ] **P3.3c · Export one frozen scope** · Track S · Depends on: P3.3b
   - Spec: [TM] 24,35,36 [PR] 149 [MT] 80,95, `docs/spec/patching.md` (P3.1a). Files: S / export routes and rendering.
   - [ ] CSV and PDF exports for an insurer or an auditor, generated on the server with no outside service, stating the date, the scope and the policy in force.
-  - [ ] Test both formats against concurrent updates, revoked role, foreign IDs, formula prefixes after whitespace, embedded newlines and external PDF resources. Open both offline and count rows.
+  - [ ] Exercise inventory and compliance exports as well as patch state, including cross-tenant and auditor cases. Test both formats against concurrent updates, revoked role, foreign IDs, formula prefixes after whitespace, embedded newlines and external PDF resources. Open both offline and count rows.
 
 - [ ] **P3.3 · Patch compliance and exports** · Track S, W · Depends on: P3.3c
   - Spec: [TM] 24,35,36 [PR] 149 [MT] 80,95, `docs/spec/patching.md` (P3.1a). Files: SW / patch UI and export reconciliation.
@@ -756,7 +768,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 
 - [ ] **P4.3a · Specify terminal lifecycle** · Track P · Depends on: P1.4
   - Spec: [TM] 16–18,23,26,27,49,51 [PR] 149,152 [MT] 80,95. Files: P / protocol and API.
-  - [ ] Define bounded frames and rates, resize, idle and hard limits, authorization loss, teardown on either disconnect and crash audit. No input, transcript or replayable join credential in logs.
+  - [ ] Specify bounded frames and rates, resize, idle and hard limits, authorization loss, teardown on either disconnect and crash audit. No input, transcript or replayable join credential in logs.
 
 - [ ] **P4.3b · Contain terminal processes** · Track A · Depends on: P4.3a, P1.6
   - Spec: [TM] 16–18,23,26,27,49,51 [PR] 149,152 [MT] 80,95 · Windows lab + CI. Files: A / PTY trait and os/windows.
@@ -766,7 +778,7 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
 - [ ] **P4.3c · Enforce the session lease** · Track D, S · Depends on: P4.3b
   - Spec: [TM] 16–18,23,26,27,49,51 [PR] 149,152 [MT] 80,95. Files: DS / terminal routes, session and audit.
   - [ ] Opening a session needs the role and a fresh step-up. A session has an idle timeout and a hard maximum, ends when the operator's session ends, and is recorded in the audit log as Q-11 decides.
-  - [ ] Exercise disable, role loss, archive, logout, abandoned tab and server restart. Count open and end records, reject reuse and prevent delivery of buffered content.
+  - [ ] Verify terminals default off for technicians and enabling them through tenant settings requires proof and audit. Exercise disable, role loss, archive, logout, abandoned tab and server restart. Count open and end records, reject reuse and prevent delivery of buffered content.
 
 - [ ] **P4.3 · The interactive shell** · Track W · Depends on: P4.3c, P1.8
   - Spec: [TM] 16–18,23,26,27,49,51 [PR] 149,152 [MT] 80,95. Files: W / web terminal, design and e2e.
@@ -804,12 +816,16 @@ The reason the owner's fleet has an RMM at all: Defender hardened, kept hardened
   - [ ] A server that offers a manifest signed by any other key, or a genuine old one, is refused, and the refusal is reported. This is tested against a test server made deliberately malicious.
   - [ ] Use development fixtures only. Verify no network or DB needed and reject malformed, wrong target, minimum version gap, equal version and changed file. Exercise two public roots and retirement, including a stale peer.
 
+- [ ] **P4.5s · Serve verified releases** · Track S · Depends on: P4.5b
+  - Spec: [TM] 10,12,14,46 [PR] 7–9,98–103,131,142,151 [MT] 95. Files: S / agent routes, immutable release storage and tests.
+  - [ ] Serve the exact content-addressed bytes through the agent listener. Test unknown hash, wrong size, changed content, truncation, timeout, redirect, wrong origin, a blocked old client and a verified intermediate upgrade. Never expose the admin origin or take a file path from a request.
+
 - [ ] **P4.5c · Recover on Windows** · Track A · Depends on: P4.5b
   - Spec: [TM] 14,40,42,46,55 [PR] 97–103,130,142,149,151 [MT] 95 · Windows lab + CI. Files: A / Windows updater and service.
   - [ ] The rollback does not depend on the new program. Before the swap, the agent writes a record of the update where only `SYSTEM` and Administrators can write. The old program, or a helper copy of it, holds the deadline: if the new version has not completed its handshake with the server within a deadline the spec sets (90 seconds by default), the old program is put back and started. A reboot in the middle of the swap resumes or reverses it from that record. Tested with a build that exits at start, a build that starts and never connects, and a power cut at each step of the swap. How Windows lets the running program be replaced is recorded in the spec, from Microsoft's documentation and a lab test.
   - [ ] Also test full disk, denied rename, helper crash, corrupt record, reboot after swap and handshake without heartbeat receipt. Prove exactly one healthy service, intact journal, mode and trust. Quarantine if neither image verifies.
 
-- [ ] **P4.5d · Gate each ring** · Track P, D, S, A · Depends on: P4.5c
+- [ ] **P4.5d · Gate each ring** · Track P, D, S, A · Depends on: P4.5c, P4.5s
   - Spec: [TM] 14,40,42,46,55 [PR] 97–103,130,142,149,151 [MT] 95 · Windows lab + CI. Files: PDSA / rollout storage, server and lab.
   - [ ] Updates roll out by ring (Q-16). The new version must check in healthy before the old one is removed; if it does not, the agent goes back to the old version by itself. A test ships a build that cannot connect, and every test agent recovers (R-5).
   - [ ] Freeze membership per wave and record every target. One stale, failing, missing or rolled-back observation blocks promotion. Resume after restart without redispatching failed versions.
@@ -875,13 +891,13 @@ What makes v1.0.0 something anyone can install, sign in to and read about. The m
 - [ ] **P5.4 · OpenID Connect sign-in** · Track S, W · Depends on: P5.4b, P1.8
   - Spec: [TM] 22–25,27,38,51 [MT] 80,95,98, [security](docs/security.md). Files: SW / session, web sign-in, permission tests.
   - [ ] A high-risk action still needs a local step-up after an OpenID Connect sign-in.
-  - [ ] Pass no local proof into the new session. Walk every high-risk action before and after fresh local verification with a stub identity provider.
+  - [ ] Test changing sign-in settings as each role through the API with and without local proof, including the last usable administrator. Pass no local proof into the new session. Walk every high-risk action before and after fresh local verification with a stub identity provider.
 
 - [ ] **P5.5a · Reconcile shipped documentation** · Track W, O · Depends on: P0.7, P5.3, P5.4, P4.5, P4.6
   - Spec: [TM] 26,42,46. Files: WO / site, README, CONTRIBUTING and guides.
   - [ ] `ownrmm.com` carries the install guide for each operating system, the self-hosting guide, the architecture and the security document, generated from `docs/` so that there is one copy.
   - [ ] No tracker and no third-party request. If a demo is shown, its data is synthetic and says so.
-  - [ ] Check claims against named evidence, signing instructions against known good and changed files and platform labels against D-26. Distinguish unsigned labs, release artifacts and unverified options.
+  - [ ] Check README phase order and status against Now, claims against named evidence, signing instructions against known good and changed files and platform labels against D-26. Distinguish unsigned labs, release artifacts and unverified options.
 
 - [ ] **P5.5 · The documentation site** · Track W, O · Depends on: P5.5a
   - Spec: [TM] 26,42,46. Files: WO / site/e2e, deploy/site and guides.
@@ -939,7 +955,11 @@ What makes v1.0.0 something anyone can install, sign in to and read about. The m
   - [ ] A written runbook for the worst day, a compromised server: how to revoke every device, rotate what can be rotated, and re-enroll the fleet.
   - [ ] Rehearse on lab copies. Freeze dispatch and ingress, rebuild from trusted artifacts, invalidate sessions, grants and tokens, rotate DB, proxy, integration and sealing material. Reconcile revocations since backup, quarantine uncertain jobs and require clean recovery for untrusted devices. Exercise Q-27 separately without production keys.
 
-- [ ] **P6.4a · Rehearse ownership transfer** · Track O · Depends on: P6.1, P6.2, P6.3, P4.4, P4.5
+- [ ] **P6.4o · Verify observation-only operation** · Track O · Depends on: P6.1, P6.2, P6.3
+  - Spec: [TM] 19,20,52,54 [PR] 92–96,149 [MT] 95,96 [DF] 45–50. Files: O / Windows lab evidence in `docs/shadow-run.md` against P2.4b and P3.2d.
+  - [ ] Use an explicitly provisioned observer in a lab. Record the owner of each setting, patch action and reboot. No competing writes before, during or after a disconnect or reboot. Prove authority transfer requires approval, audit and a fresh applicable policy. Re-run P6.2 on any implementation change before the shadow run.
+
+- [ ] **P6.4a · Rehearse ownership transfer** · Track O · Depends on: P6.4o, P4.4, P4.5
   - Spec: [TM] 19–21,52,54 [PR] 149 [MT] 95 [DF] 45,60. Files: O / docs/shadow-run.md and Windows lab.
   - [ ] Rehearse coexistence on lab machines first. Name one tool responsible for changing each Defender setting, installing updates and initiating reboots in each ring. Verify the observing tool leaves those actions alone through a disconnect and reconnect before transferring responsibility on a canary.
   - [ ] Record rollback of management responsibility, stop signals, reset and evidence by ring. If no tested observation-only path exists, leave production closed.
@@ -1408,6 +1428,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-12 · Plan and spec review against `5d8b880` (prose only).**
+
+- Split implementation from integration and native proof. `42b9ce5` covers 1.0 and `e00ed99` the later phases. No settled decision changed.
+- `3855da5` tightened authority, same-journal recovery and restore rules. P1.2r requires a different reader before implementation.
+- **Evidence:** PostgreSQL 18.7 on the Mac, 200 Rust tests passed on repeat, one ignored. The intermittent TM-25 mismatch reproduced with only HTTP Date different.
+- **Next:** P1.2t, with P1.2r and P1.2f on independent tracks. Keep secret issuance, signing, host and hardware decisions gated.
+
 **2026-12-11 · The public site, the console placeholder and the brand artwork redesigned (`917f96f`, live on ownrmm.com).**
 
 - The homepage separates what is built from the Windows roadmap, and the road to 2.0 opens in a `<details>` element with no JavaScript. The old section links still land, and the console placeholder shows the new wordmark and stays disconnected.
@@ -1421,12 +1448,4 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Already covered:** the server cannot switch signed-script mode off (PR-143, TM-17); one `LISTEN` connection, not one per agent (MT-23); presence in memory with batched flushes (MT-40); metrics partitioned and dropped (Q-12); Authenticode signing (D-22, Q-3); and the name (Q-20).
 - **Added:** `P1.3` measures the presence flush's churn on `devices`. `P1.4` stops a lost wakeup from stranding a job and sizes `job_output`'s retention. `P1.6` stores inventory only when it changed, and states that every 1.0 script runs as `SYSTEM`. `P3.2` treats the notice pipe as untrusted. `P4.5` makes the rollback independent of the new program and settles PR-130 after an outage. `P4.6` names the legitimate way out of signed-script mode.
 - **Idea, not scheduled:** running a script as the signed-in user.
-- **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` beside either.
-
-**2026-12-11 · The road to 2.0, decided by the owner one question at a time (docs only; nothing deployed).**
-
-- **1.0 is narrower:** the macOS and Linux agents left 1.0 (`P5.1` and `P5.2` are now `P8.1` and `P8.2`). Windows Server, the kit, OIDC and the docs site stay. D-9 was reworded, and D-27 records the road to 2.0.
-- **1.0 gained** (owner-approved): fuller inventory, Windows 11 readiness, ESU licence year and Secure Boot certificates (`P1.6`); agent-removal and unexpected remote-tool alerts (`P2.6`); a reboot notice in the user's session (`P3.2`); patch latency (`P3.3`); and mass deployment (`P4.4`).
-- **Road to 2.0:** Phases 7 to 16, each a `1.x` release: software and vulnerabilities first, then macOS and Linux, desired state beyond Defender, technician tools, network and server monitoring, the API and connectors (Zammad first, an MCP server), reports and MSP features, Tauri mobile apps and languages, hardening, and 25,000 agents with HA. 2.0 is feature-complete when Phase 17 is ticked.
-- **Research:** three surveys (operator demand, nineteen competing products, compliance and insurance) are summarised with sources in [community priorities](docs/community-priorities.md#beyond-10-the-road-to-20).
 - **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` beside either.
