@@ -47,6 +47,8 @@ pnpm exec playwright install      # the browsers the tests drive, once per machi
 From the repository root. Always pass `--locked`.
 
 ```sh
+export OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test OWNRMM_TEST_DATABASE_REQUIRED=1  # create the test database first (below)
+unset DATABASE_URL
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -68,6 +70,7 @@ The workspace is seven crates under [crates/](crates/), and the compiler and `sc
   `fuzz/seeds/` holds one valid example of every message, so the fuzzer starts from real frames. After adding a message type, add it to `print_the_fuzz_seed_corpus` in `crates/ownrmm-proto/tests/protocol.rs` and write the files again, from the repository root:
 
   ```sh
+  set -o pipefail
   cargo test -q -p ownrmm-proto --locked --test protocol print_the_fuzz_seed_corpus -- --ignored --nocapture | grep '^SEED ' | cut -c6- | awk '{ file = sprintf("crates/ownrmm-proto/fuzz/seeds/%02d.json", NR); printf "%s", $0 > file; close(file) }'
   ```
 
@@ -96,7 +99,7 @@ cargo test -p ownrmm-db --locked
 - With the variable unset, each database test prints `SKIPPED` and passes without having run. Set it. CI's Linux job sets `OWNRMM_TEST_DATABASE_REQUIRED=1` as well, which makes an unset variable a failure.
 - A build needs no database: the query macros read `.sqlx/`. After changing a query or a migration, run `./scripts/sqlx-prepare.sh` and commit `.sqlx/`; CI runs it with `--check`. `./scripts/sqlx-prepare.sh --keep` leaves a migrated database in place and prints a `DATABASE_URL` for it, to write queries against.
 - **Never edit a migration that has been applied anywhere.** Add a new file. sqlx stores each file's checksum and refuses to run when one has changed.
-- **A new table** goes in its migration, in [docs/schema.md](docs/schema.md), and in the list it belongs to in `crates/ownrmm-db/src/tests/mod.rs`. The catalog tests fail until it is in all three, and a tenant-owned table needs a row for each fixture tenant in `seed_tenant` there, so that the isolation tests have something to try.
+- **A new table** goes in [MT-9 or MT-10](docs/spec/multi-tenancy.md) first, its migration, [docs/schema.md](docs/schema.md) and the lists in `crates/ownrmm-db/src/tests/mod.rs`. Catalog tests check the database against the lists. Review the docs separately, and a tenant-owned table needs a row for each fixture tenant in `seed_tenant` there, so that the isolation tests have something to try.
 - **A new query** is a method on `TenantTx` that names `tenant_id` in its `WHERE` clause. Row-level security is the second barrier, not the first.
 
 ### The server

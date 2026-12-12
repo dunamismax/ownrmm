@@ -11,14 +11,15 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | | |
 | --- | --- |
 | **Current phase** | **Phase 1 · The core slice**, in progress: `P1.1` (the server's security baseline) and `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) are done. `P1.2` was split: passkeys and the routes that manage operators are `P1.2b`. Phase 0 closed on 2026-12-11, when `P0.7` put the site live at https://ownrmm.com. |
-| **Next step** | **`P1.2b`** (passkeys, and managing operators, Track S) or **`P1.3`** (enrollment and the agent channel, Track S): both are ready and both write the server's routing, so one session takes them one after the other. `P1.3` needs nothing of `P1.2b`. `P1.8` (the console) needs `P1.2b` for its passkey sign-in and can start on everything else. `P1.5` (the agent core, Track A) can start beside either using the `P0.5` protocol types. Its real-server enrollment and reconnect checks need the `P1.3` server. Each has a note "from `P1.2a`". |
-| **In progress** | None. |
+| **Next step** | `P1.2t` investigates the intermittent TM-25 test. A different reader can take `P1.2r` alongside it and Track O can take `P1.2f`. Land contract changes before consumers. |
+| **In progress** | Reviewing the plan, specs and gate evidence. No implementation or lab work. |
 | **Background run** | None. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
-| **Waiting on the owner** | Nothing blocks Phase 1. For the live site, approved by the owner on 2026-12-11 and half done: the DDNS updater's allowlist names `ownrmm.com` and `www` (xrayservice `bea58d3`, pushed, not switched), but xrayservice refuses to deploy while the host's last backup run failed, and it fails until `rustfromthegroundup.com` and `0xvane.dev` (other projects) have their backup rows. Then run xrayservice's `deploy/prepare.sh` and its DDNS switch with a staged credential holding the two zone and record ID pairs; until then the records go stale if the host's address changes. Q-39 to Q-42, Q-44 and Q-45, each with a default. Before `P1.6`: the SSH host aliases of the five lab VMs, which the owner is building now and expects to be up by the time the site is live (Q-5, Q-21). At `P1.9`: the business domain's name, and a Cloudflare token scoped to that zone that the owner places in a root-only file on the host (Q-2, Q-19, Q-34). |
-| **Live site** | https://ownrmm.com serves `917f96f` (deployed 2026-12-11, the redesign of the site and its artwork; first deployed at `8c9ab31` the same day): static files that Caddy serves from `/srv/www/ownrmm.com/current/build`, with `www` and `http://` redirecting to the apex and certificates from Let's Encrypt that Caddy renews. [deploy/site/README.md](deploy/site/README.md) is how to deploy and check it, and the host's backup inventory has its row. The server is not deployed (`P1.9`). |
+| **Waiting on the owner** | Phase 1 can proceed. Before lab work confirm Q-21 aliases, snapshots and host permissions privately. P1.9 needs Q-34 hostnames, the owner-staged zone credential, separate DNS approvals and a backup boundary for sealing keys. See Q-39 to Q-45 for existing defaults and Q-43 for invitations. |
+| **Live site** | [ownrmm.com](https://ownrmm.com) and the host's current symlink both identify `917f96f` (checked 2026-12-12). The server is undeployed. [Site runbook](deploy/site/README.md) |
+| **Host follow-up** | The 2026-12-12 backup recovered the site files but failed overall coverage, including two other projects. DDNS still runs `3997eb4` without the new site names. The owner previously requested the xrayservice `bea58d3` change. Resume in that project only after backup coverage, credential staging and current approval checks, since a host address change can strand the site. |
 | **`main`** | The protocol and manifest checks, PostgreSQL tenant isolation, job queue and audit chains are built. The server has two guarded loopback listeners, with health and ten operator API routes covering sign-in, sessions, step-up, password changes, tenants, roles and audit logs. The CLI can bootstrap the first operator and verify the audit chains. The agent, policy engine and operator console are placeholders, and the static public site is live. |
-| **Last updated** | 2026-12-11. The public site, the console placeholder and the brand artwork were redesigned (handoff log). The last design review added criteria to `P1.3`, `P1.4`, `P1.6`, `P3.2`, `P4.5` and `P4.6`. The owner settled the road to 2.0 (D-27) and kept 1.0 focused on Windows 10, 11 and Server. |
+| **Last updated** | 2026-12-12, plan review on `5d8b880`. The latest five runs passed, with only the path filter on the newest. Local Rust gate passed on repeat with PostgreSQL 18.7 after one TM-25 failure. |
 
 ## The 1.0 product
 
@@ -251,6 +252,19 @@ Later phases publish their waves here when they open. The pattern repeats: **Tra
 ## Phase 1 · The core slice
 
 A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. `P1.1` (the server skeleton and its security baseline) and `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) are finished and in `docs/build-history.md`; `docs/security.md` states what they enforce.
+
+- [ ] **P1.2t · Reproduce the sign-in comparison failure** · Track S · Depends on: P1.2a
+  - Spec: [sign-in](docs/security.md#11-sign-in), [TM-25](docs/spec/threat-model.md). Files: `ownrmm-server/src/tests/{signin,permissions,client}.rs`.
+  - [ ] Exercise all six refusals across a real HTTP second boundary and under concurrency. Identify the differing header safely. Keep byte equality for application headers and body, status, one hash per attempt and audit reasons. Control transport time in the fixture if needed. Test a deliberately changed header still fails. Check the analogous MT-87 comparison.
+  - Remaining: `5d8b880` failed once at `signin.rs:235` (load 15.26 on inspection). The full gate, 24 isolated retries and eight server library runs then passed. No differing value captured. Do not assume a cause.
+
+- [ ] **P1.2r · Independent spec reading** · Track P · Depends on: P1.2a
+  - Spec: [review rule](AGENTS.md#8-conventions-and-invariants). Files: [protocol](docs/spec/protocol.md), [tenancy](docs/spec/multi-tenancy.md), [threat model](docs/spec/threat-model.md).
+  - [ ] A reader other than the author walks the 2026-12-12 diffs and PR-145–152, MT-95–98 and TM-51–56 against the earlier rules. Trace lost replies, same-ID restores, cancellation, server restart, credential races, clock changes and key retirement. Record corrections at each spec's end and resolve pending labels before dependent code. New contracts still require their own independent pass.
+
+- [ ] **P1.2f · Run Rust checks for embedded files** · Track O · Depends on: P0.2
+  - Spec: [CI](AGENTS.md#ci), [TM-43](docs/spec/threat-model.md). Files: `scripts/{ci-filter,test-ci-filter}.sh`.
+  - [ ] First prove that a lone `docs/spec/multi-tenancy.md` change misses `authz.rs` and changes to `web/src/lib/api/types.ts` and `web/scripts/lib/security-headers.js` miss `api.rs` and `headers.rs`. Require Rust for all three, retaining web for both web inputs. Compare every embedded tracked file with filter output. Inject a diff failure and require all jobs or a failed filter.
 
 - [ ] **P1.2b · Passkeys, and managing operators** · Track S (with D and P for what it adds) · Depends on: P1.2a
   - [ ] Passkey registration and sign-in (WebAuthn), with user verification required. A passkey signs in by itself: it is something the operator has and something they are or know.
