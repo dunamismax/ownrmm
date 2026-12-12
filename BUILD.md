@@ -414,7 +414,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 - [ ] **P1.5d · Journal and start grant** · Track A · Depends on: P1.5c, P1.4a
   - Spec: [TM] 1,8,15,19,41,52 [PR] 1–26,53,104,133,141,144–150. Files: A / core journal, process simulation.
-  - [ ] Run TM-15 with an empty, corrupt and rewound same-ID journal. Kill between writes and process events. Exercise missing parameter file, stale grants, cancellation and lost acknowledgments. No duplicate or ungranted process.
+  - [ ] Run TM-15 with an empty, corrupt and rewound same-ID journal. Kill between writes and process events. Exercise missing parameter file, stale grants, cancellation and lost acknowledgments. Disconnect after grant and before spawn. Assert zero offline starts and at most one launch across the resumed and delayed original grants. No duplicate or ungranted process.
 
 - [ ] **P1.5 · The agent core** · Track A · Depends on: P1.5d, P1.4
   - Spec: [TM] 1,8,15,19,41,52 [PR] 1–26,53,104,133,141,144–150. Files: A / core integration tests, resource budget.
@@ -1431,8 +1431,8 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 **2026-12-12 · Plan and spec review against `5d8b880` (prose only).**
 
 - Split implementation from integration and native proof. `42b9ce5` covers 1.0 and `e00ed99` the later phases. No settled decision changed.
-- `3855da5` tightened authority, same-journal recovery and restore rules. P1.2r requires a different reader before implementation.
-- **Evidence:** PostgreSQL 18.7 on the Mac, 200 Rust tests passed on repeat, one ignored. The intermittent TM-25 mismatch reproduced with only HTTP Date different.
+- `3855da5` tightened authority, same-journal recovery and restore rules. Test enrollment repeats and disconnect before spawn. P1.2r requires a different reader before implementation.
+- **Evidence:** PostgreSQL 18.7 on the Mac, 200 Rust tests passed on repeat, one ignored. Only HTTP Date differed on the reproduced TM-25 failure.
 - **Next:** P1.2t, with P1.2r and P1.2f on independent tracks. Keep secret issuance, signing, host and hardware decisions gated.
 
 **2026-12-11 · The public site, the console placeholder and the brand artwork redesigned (`917f96f`, live on ownrmm.com).**
