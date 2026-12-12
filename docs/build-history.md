@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-11 · The public site, the console placeholder and the brand artwork redesigned (`917f96f`, live on ownrmm.com).**
+
+- The homepage separates what is built from the Windows roadmap, and the road to 2.0 opens in a `<details>` element with no JavaScript. The old section links still land, and the console placeholder shows the new wordmark and stays disconnected.
+- `docs/brand/draw.mjs` draws the new three-facet mark, the wordmarks and the server illustration in both schemes. Run again in a scratch copy, it reproduced every file except the social card's font-rendered text. No dependency changed.
+- Review fixes before commit: the tracker link is a literal (the site's lint refused a computed external `href`), headings are tracked less tightly, the security band is darker and edged in the dark scheme, and the illustration's alt text names all four managed computers.
+- **Evidence** (owner's Mac): both web gates passed, with Vitest at 32 site and 22 console tests. Playwright passed in all five projects, with 41 site tests passed, 4 skipped by design, and 20 console tests passed; the axe WCAG 2.2 AA checks ran in both schemes.
+- **Next:** unchanged, `P1.2b` or `P1.3`, with `P1.5` beside either.
+
+
 **2026-12-11 · A design review's five points checked against the specs (docs only).**
 
 - **Already covered:** the server cannot switch signed-script mode off (PR-143, TM-17); one `LISTEN` connection, not one per agent (MT-23); presence in memory with batched flushes (MT-40); metrics partitioned and dropped (Q-12); Authenticode signing (D-22, Q-3); and the name (Q-20).
