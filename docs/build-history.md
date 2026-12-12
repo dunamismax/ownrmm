@@ -14,6 +14,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-11 · A design review's five points checked against the specs (docs only).**
+
+- **Already covered:** the server cannot switch signed-script mode off (PR-143, TM-17); one `LISTEN` connection, not one per agent (MT-23); presence in memory with batched flushes (MT-40); metrics partitioned and dropped (Q-12); Authenticode signing (D-22, Q-3); and the name (Q-20).
+- **Added:** `P1.3` measures the presence flush's churn on `devices`. `P1.4` stops a lost wakeup from stranding a job and sizes `job_output`'s retention. `P1.6` stores inventory only when it changed, and states that every 1.0 script runs as `SYSTEM`. `P3.2` treats the notice pipe as untrusted. `P4.5` makes the rollback independent of the new program and settles PR-130 after an outage. `P4.6` names the legitimate way out of signed-script mode.
+- **Idea, not scheduled:** running a script as the signed-in user.
+- **Next:** unchanged. `P1.2b` or `P1.3`, with `P1.5` beside either.
+
+
 **2026-12-11 · The road to 2.0, decided by the owner one question at a time (docs only; nothing deployed).**
 
 - **1.0 is narrower:** the macOS and Linux agents left 1.0 (`P5.1` and `P5.2` are now `P8.1` and `P8.2`). Windows Server, the kit, OIDC and the docs site stay. D-9 was reworded, and D-27 records the road to 2.0.
