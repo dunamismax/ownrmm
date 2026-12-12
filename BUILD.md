@@ -182,7 +182,7 @@ The later owner limit in Q-15 supersedes 20. Use a pool of **at most 10** and co
 
 ## Phase overview
 
-- [x] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site, live at https://ownrmm.com (`P0.7`). Closed on 2026-12-11; every step is in `docs/build-history.md`.
+- [x] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site, live at https://ownrmm.com (`P0.7`). Closed on 2026-12-11; its completed steps are in `docs/build-history.md`.
 - [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`), the first deploy (`P1.9`) and the lab walkthrough (`P1.10`). **`P1.9` meets the first usable milestone.**
 - [ ] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
@@ -227,7 +227,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 [DF]: docs/spec/defender-baseline.md
 
 - Work one unchecked step per session. A suffix is an independently verifiable step. The original ID is the integration check and requires all its children. Record closed prerequisite IDs in the next dependent step so no history lookup is needed. P1.2a is already closed. Later P1.2 work ends at P1.2b. Ranges and checklists remain open until every case passes.
-- When a row names multiple tracks or repeated cases, split it on entry into numbered sessions in order of dependency, one contract, persistence change, consumer, monitor, platform or lab cohort per session. Retain the parent proof. Each such session inherits its row’s Spec, gates and prerequisites. Gate specific actions individually when reached. Use the public entry point of that layer and a rejection fixture. Merge reviewed specifications and wire types first, then the schema, then consumers. For a new table reserve P and D together for the four required files in one commit (AGENTS section 8). No parallel consumer until it lands.
+- When a row names multiple tracks or repeated cases, split it on entry into numbered sessions in dependency order, one contract, persistence change, consumer, monitor, platform or lab cohort per session. Retain the parent proof. Each such session inherits its row’s Spec, gates and prerequisites. Gate specific actions individually when reached. Use the public entry point of that layer and a rejection fixture. Merge reviewed specifications and wire types first, then the schema, then consumers. For a new table reserve P and D together for the four required files in one commit (AGENTS section 8). No parallel consumer until it lands.
 - Every new route inherits TM-22–27,32,34,51 and MT-64–80,95–98. Exercise real sockets with the production roles and a foreign tenant. Every table inherits TM-29–32 and MT-9–13. Every channel change inherits TM-5,10,19,52 and PR-10–26,53,120–124,149. Use old and new peers both ways. Every launcher inherits TM-15–18,39,40,45,49,50 and PR-135,144,147,150,152 where applicable. Every dependency change inherits TM-43–45. Resolve missing rules through AGENTS section 8 first.
 - **Windows lab + CI** means CI's Windows job plus disposable Windows 10, 11 and Server 2019 or later VMs for OS behavior, unless a check is OS-specific. Log build, architecture, commands, expected and observed values, reset and test counts. Require a Windows 10 1809 client for that floor claim. Server 2019 is distinct. ARM64 remains unsupported pending D-26 evidence. Native sleep and hardware checks lacking a suitable VM stay open. Other host changes need their own approvals.
 - UI steps inherit P1.8 accessibility, theme, keyboard, CSP and real-server checks. Use controlled receivers and synthetic fixtures for external integrations. Never contact a real recipient, enroll a non-lab device or publish on the strength of a test criterion.
@@ -978,55 +978,78 @@ What makes v1.0.0 something anyone can install, sign in to and read about. The m
 
 1.0 replaces Datto RMM and Kaseya on the owner's Windows fleet. 2.0 makes OwnRMM a complete RMM for the businesses, MSPs and sysadmins that 1.0 does not yet serve. The owner chose every phase below, one decision at a time, on 2026-12-11 (D-27), from the research recorded in [docs/community-priorities.md](docs/community-priorities.md#beyond-10-the-road-to-20).
 
-**How it works.** No step here starts before `v1.0.0`, unless the owner says otherwise. After that, each phase ships as a `1.x` release when its steps are done. 2.0 is declared when every phase is ticked (D-27); within each phase, every claim is still measured (D-25). The criteria below are the least each step must prove. When a phase opens, it gets its spec, its waves under [Parallel tracks](#parallel-execution-tracks) and fuller criteria, like any phase. The rules of [How to keep this file](#how-to-keep-this-file) and every invariant of `AGENTS.md` apply unchanged. In particular, a new family of settings is specified under `docs/spec/` before it is built, and a high-risk action asks for step-up on the server.
+**How it works.** Start only after `v1.0.0`. Complete and ship Phases 7–16 in order, each as a `1.x` release, before Phase 17. Prior phase shipment is an implicit prerequisite on every row. Additional dependencies are listed explicitly. Recheck sources and add the phase’s safe waves when it opens.
+
+**Session order within each step.** The lettered subjects below are separate sessions. For example P7.1a, P7.1b and P7.1c must land in order before P7.1 integration. Record each result before moving on. First write the feature rules and refusal fixtures in the named spec, with an independent second reading. Then land contracts, database and consumers per [Parallel tracks](#parallel-execution-tracks). Split repeated subjects by adapter, OS, tool, role or report. Finish with the original integration checks and a cross-tenant refusal through the real interface. Every OS claim requires its native lab plus available CI. Each owner gate applies to the action even if it falls in an earlier session.
 
 **Out of scope, even for 2.0:** mobile device management for phones and tablets, a ticketing or billing system of OwnRMM's own (it connects to one instead, `P12.4`), a remote desktop of its own (D-19), a hosted service for other people's fleets, and any AI model hosted by OwnRMM.
 
 ### Phase 7 · Software and vulnerabilities
 
-Third-party patching is the gap operators name first (Kaseya's 2024 benchmark: 22%, up from 16%), and every commercial RMM has it. This phase comes first after 1.0.
+The [priorities](docs/community-priorities.md) explain why third-party patching leads Phase 7.
 
-- [ ] **P7.1 · Packages and deployment** · Track P, S, A and W · Depends on: v1.0.0
-  - Spec: `docs/spec/software.md`, written first. It records how the agent finds and runs WinGet as `SYSTEM`, from Microsoft's documentation, with the date.
+- [ ] **P7.1 · Packages and deployment** · Track P, D, S, A, W · Depends on: v1.0.0, P2.4, P4.6
+  - Spec: [TM] 23,38,40,49 [MT] 80,95,98 [PR] 149,152 · `docs/spec/software.md`. Files: PDSAW / package store and targets.
+  - Sessions: a. store and selection → b. deployment → c. desired state.
+  - [ ] Document WinGet discovery and execution as `SYSTEM` from dated Microsoft sources. Test availability from the service session.
   - [ ] A package is a WinGet identifier or a file in the tenant's own package store, pinned by SHA-256 and, where it is signed, by its signer. An operator installs, updates or removes it on a device, a site or a saved filter's devices.
   - [ ] Install, update and removal run as `SYSTEM`, and success is read back from the machine as the installed version, never from an exit code alone. A failed or partial install says why.
   - [ ] Required and forbidden software is desired state. The agent installs what is missing and removes what is forbidden from its cached policy, connected or not (`P2.4`), and reports what it changed.
   - [ ] Verified on Windows 10, 11 and Server lab machines, including a package whose hash no longer matches, which is refused.
+  - [ ] Freeze tenant-scoped selections over installed software for package use here. P10.2 later generalizes filters. Record source and pinned installer for each architecture. Reject changed bytes, missing cache offline and stale approvals.
 
-- [ ] **P7.2 · Third-party patching** · Track P, S, A and W · Depends on: P7.1, P3.2
+- [ ] **P7.2 · Third-party patching** · Track P, D, S, A, W · Depends on: P3.3, P7.1, P3.2
+  - Spec: [TM] 19,23,54 [MT] 80,95,98 [PR] 149,152 · `docs/spec/software.md`. Files: PDSAW / catalog and app patch state.
+  - Sessions: a. deferrals → b. running apps → c. evidence.
   - [ ] Application updates follow `P3.2`'s rings, approvals, holds and maintenance windows. A policy says what happens to an application that is running: wait, close it after the user's notice (`P3.2`'s notice mode), or skip until the next window.
   - [ ] Application patch state and latency join `P3.3`'s dashboard and exports, and reconcile to the same device totals.
   - [ ] The applications OwnRMM can patch are listed plainly, with how each one's updates are found. An application it cannot patch is shown as such, never as up to date.
   - Note: before choosing the catalog, ask which packages, release channels and exceptions block a switch ([community priorities](docs/community-priorities.md#ranked-decisions), rank 6).
+  - [ ] Test each running-app policy, missed window and failed restart. Compare installed versions before and after, including a hold and a refused notice.
 
-- [ ] **P7.3 · Vulnerabilities** · Track P, S and W · Depends on: P7.1
+- [ ] **P7.3 · Vulnerabilities** · Track P, D, S, W · Depends on: P7.1
+  - Spec: [TM] 36,38 [MT] 80,95,98 · `docs/spec/software.md`. Files: PDSW / feed ingestion and findings.
+  - Sessions: a. feed snapshot → b. matching → c. remediation evidence.
   - [ ] OS builds and installed software are matched to published CVEs, with CISA's Known Exploited Vulnerabilities catalog ranked first. The server fetches its feeds on a schedule, as an outbound request checked as `AGENTS.md` section 11 says. An instance with no internet imports them as a file.
   - [ ] A finding names the update or package that fixes it, and closes when the device reports the fixed version.
   - [ ] Tested against a fixed snapshot of the feeds. An unknown or ambiguous match is shown as unknown, never as clean.
+  - [ ] Replay a versioned fixture with overlapping names, superseded fixes and a withdrawn advisory. An unavailable feed preserves last observation with age.
 
-- [ ] **P7.4 · Feature updates, drivers and firmware** · Track P, A, S and W · Depends on: P3.2, P1.6
+- [ ] **P7.4 · Feature updates, drivers and firmware** · Track P, D, S, A, W · Depends on: P3.2, P1.6 · **Owner gate:** each physical test host (Q-52)
+  - Spec: [TM] 14,19,54 [MT] 80,95,98 [PR] 149,152 · `docs/spec/software.md`. Files: PDSAW / upgrade campaigns and vendor backends.
+  - Sessions: a. OS campaign → b. drivers → c. firmware by vendor.
   - [ ] Windows feature updates and the Windows 10 to 11 upgrade run as a campaign: readiness from `P1.6`, a ring, a window, `P3.2`'s notice, a result for each device, and a pause that holds every device not yet started.
   - [ ] Driver and BIOS updates come through Windows Update's driver category, then through Dell's, HP's and Lenovo's own command-line tools where they are installed. Each make is verified on a physical lab machine of that make, and which machines those are is the owner's to say when the phase opens.
-  - [ ] A failed upgrade leaves the device on its previous version and reports why.
+  - [ ] A failed upgrade leaves the device on its previous version and reports why. Verify the running version after restart. If the hardware cannot guarantee this, keep the criterion open for the owner.
+  - [ ] Stop on failed readiness or unverifiable recovery. Use a simulated interruption for component tests. Verify pause before the next device. Never interrupt a firmware flash on hardware. The physical-machine criterion stays blocked by Q-52 pending an owner decision.
 
 ### Phase 8 · macOS and Linux
 
 Broad platform support, moved out of 1.0 on 2026-12-11. `P8.1` and `P8.2` were `P5.1` and `P5.2`. Their criteria are unchanged, apart from depending on Phase 7 for applications.
 
-- [ ] **P8.1 · The macOS agent** · Track A · Depends on: P1.5, v1.0.0 · **Owner gate:** an Apple Developer ID for signing and notarisation
+- [ ] **P8.1 · The macOS agent** · Track P, D, S, A, W, O · Depends on: P7.1, P7.2, P7.3, P7.4, P1.5, v1.0.0 · **Owner gate:** an Apple Developer ID for signing and notarisation
+  - Spec: [TM] 8,16,39,45 [MT] 80,95,98 [PR] 149,152 · `docs/spec/platforms.md`. Files: PDSAWO / os/macos, pkg, CI.
+  - Sessions: a. daemon and PTY → b. posture and patching → c. monitors → d. package.
   - [ ] A `launchd` daemon for arm64 and x64, with inventory, `zsh`, `bash` and `osascript` scripts, and a POSIX PTY shell.
   - [ ] Compliance for FileVault, Gatekeeper, SIP, XProtect and the firewall; `softwareupdate` and Homebrew inventory and updates under the same ring model.
   - [ ] RustDesk, Duplicati and Time Machine monitors, and a signed, notarised `.pkg`.
   - Note (owner, 2026-12-10): the owner already has an Apple Developer ID and makes signing available when this step is reached (Q-37). Build and test unsigned until then.
+  - [ ] Test both architectures on native disposable macOS systems. Verify permissions across upgrade, unattended restart and removal. No notarization before the gate.
 
-- [ ] **P8.2 · The Linux agent** · Track A · Depends on: P1.5, v1.0.0
+- [ ] **P8.2 · The Linux agent** · Track P, D, S, A, W, O · Depends on: P7.1, P7.2, P7.3, P7.4, P1.5, v1.0.0
+  - Spec: [TM] 8,16,39,45 [MT] 80,95,98 [PR] 149,152 · `docs/spec/platforms.md`. Files: PDSAWO / os/linux, packaging, CI.
+  - Sessions: a. service and PTY → b. updates and posture → c. monitors → d. packages.
   - [ ] A systemd service for x64 and arm64, with inventory, `bash`, `sh` and `python3` scripts, and a POSIX PTY shell.
   - [ ] Package updates through `apt`, `dnf`, `pacman` and `zypper`, and posture for the firewall (UFW, nftables), SSH and automatic updates.
   - [ ] RustDesk, Duplicati, restic and systemd-unit monitors; a `.deb`, an `.rpm` and a tarball built in CI, with the distributions tested listed in `docs/` (Q-18).
+  - [ ] Test each distribution and architecture on native disposable Linux systems. Exercise package lock contention, missing provider, restart and removal.
 
-- [ ] **P8.3 · Applications and vulnerabilities on macOS and Linux** · Track P, A and S · Depends on: P8.1, P8.2, P7.1, P7.3
+- [ ] **P8.3 · Applications and vulnerabilities on macOS and Linux** · Track P, D, S, A, W · Depends on: P8.1, P8.2, P7.1, P7.3
+  - Spec: [TM] 19,38,49 [MT] 80,95,98 [PR] 149,152 · `docs/spec/platforms.md`. Files: PDSAW / native packages and feed mapping.
+  - Sessions: a. packages → b. vendor findings.
   - [ ] Phase 7's package model on Homebrew and `.pkg` installers, and on each distribution's own packages: install, update, remove, required and forbidden.
   - [ ] Phase 7's vulnerability matching for macOS builds and distribution packages, using each vendor's own security data, with the source of each recorded.
+  - [ ] For each backend compare package-manager readback with a vendor advisory covering a backport. Unknown mapping never implies a vulnerability or a fix.
 
 ### Phase 9 · Desired state beyond Defender
 
@@ -1034,21 +1057,29 @@ The model of D-17, applied to more of the machine. A setting is typed and versio
 
 - Spec: `docs/spec/baselines.md`, one section for each family, with the interfaces used, what owns a setting when the agent cannot, and each source with its date. Like the Defender baseline, it is read twice before code is built from it.
 
-- [ ] **P9.1 · BitLocker and recovery keys** · Track P, A, S and W · Depends on: P2.1, P2.4
+- [ ] **P9.1 · BitLocker and recovery keys** · Track P, D, S, A, W · Depends on: P8.1, P2.1, P2.4
+  - Spec: [TM] 23,32,34,53 [MT] 80,95,98 [PR] 149,152 · `docs/spec/baselines.md`. Files: PDSAW / volume escrow and recovery UI.
+  - Sessions: a. escrow and recovery → b. enforcement → c. reveal → d. rotation → e. FileVault.
   - [ ] Policy can require BitLocker on the OS drive and on fixed data drives, with the encryption method and protector it names. The agent turns it on and reads it back. A drive that Group Policy or an MDM controls is reported as managed elsewhere.
   - [ ] Each recovery password is read on the device and stored sealed. A key that changes on the device replaces the stored one, and the previous key is kept for 90 days.
   - [ ] Revealing a key needs the role, a fresh step-up and writes one audit entry naming the device and volume. Policy can rotate the key after a reveal. An auditor sees that a key exists, never the key.
   - [ ] FileVault recovery keys on macOS are escrowed the same way once `P8.1` is done.
   - [ ] The threat model states what the server holding every disk's key is worth to a thief, and what sealing and step-up leave.
   - Note: HHS's breach guidance treats encrypted data as secured only if the key is kept apart from the data ([HHS](https://www.hhs.gov/hipaa/for-professionals/breach-notification/guidance/index.html)). The recovery password is readable through WMI ([GetKeyProtectorNumericalPassword](https://learn.microsoft.com/en-us/windows/win32/secprov/getkeyprotectornumericalpassword-win32-encryptablevolume)).
+  - [ ] Before enabling protection, verify recoverability after interrupted escrow and restore. Rotate and open the lab volume with the expected key, then test the 90-day boundary. Q-46 also governs reveal.
 
-- [ ] **P9.2 · Local administrator passwords** · Track P, A, S and W · Depends on: P9.1
+- [ ] **P9.2 · Local administrator passwords** · Track P, D, S, A, W · Depends on: P9.1
+  - Spec: [TM] 23,34,53 [MT] 80,95,98 [PR] 149,152 · `docs/spec/baselines.md`. Files: PDSAW / local account rotation.
+  - Sessions: a. rotation → b. allowlist → c. provider conflict.
   - [ ] Policy names a local administrator account for each device. The agent sets a random password of the policy's length, rotates it on a schedule and after each reveal, and sends it sealed. A reveal works as for a BitLocker key.
   - [ ] Membership of the local Administrators group is desired state with an allowlist. This extends D-20's alert on an unexpected administrator.
   - [ ] A device where Windows LAPS already backs up to Active Directory or Entra ID is reported and left alone, so that a password never has two managers.
   - Note: Windows LAPS backs up only to Active Directory or Entra ID ([LAPS CSP](https://learn.microsoft.com/en-us/windows/client-management/mdm/laps-csp)), so a workgroup PC has no Microsoft escrow at all.
+  - [ ] Lose the reply during rotation. Prove local recovery, one usable current credential and no lockout. Do not take ownership from another provider.
 
-- [ ] **P9.3 · Hardening families** · Track P, A, S and W · Depends on: P2.1, P2.4
+- [ ] **P9.3 · Hardening families** · Track P, D, S, A, W · Depends on: P2.1, P2.4
+  - Spec: [TM] 18–20,52 [MT] 80,95,98 [PR] 149,152 · `docs/spec/baselines.md`. Files: PDSAW / hardening families and resource backends.
+  - Sessions: a. each hardening family → b. each generic resource → c. conflicts.
   - [ ] Each of these is a typed family, enforced and repaired offline as Defender is:
     - Windows Firewall on for each profile, with its default inbound action;
     - a screen lock after inactivity, and a lockout after failed sign-ins;
@@ -1057,16 +1088,22 @@ The model of D-17, applied to more of the machine. A setting is typed and versio
     - SMBv1 off.
   - [ ] Generic resources: a service's start type and state, a registry value, and a scheduled task's presence, each declared, enforced and reported with the level that set it.
   - [ ] A setting that Group Policy or an MDM owns is reported as managed elsewhere and never fought. The agent never writes Group Policy's own registry values (the reasoning of Q-28).
+  - [ ] One resource per run. Demonstrate offline repair and external control, no second write and no path to unsigned execution via a service or task.
 
-- [ ] **P9.4 · Baselines mapped to frameworks** · Track P and W · Depends on: P9.1, P9.2, P9.3
+- [ ] **P9.4 · Baselines mapped to frameworks** · Track P, D, S, W · Depends on: P9.1, P9.2, P9.3
+  - Spec: [TM] 24,36 [MT] 80,95,98 · `docs/spec/baselines.md`. Files: PDSW / baseline templates and mappings.
+  - Sessions: a. template → b. mappings → c. compliance matrix.
   - [ ] A baseline template aligned to CIS Controls v8.1, Implementation Group 1. Each of its settings is mapped to Cyber Essentials and to the Essential Eight's maturity levels, and each source is recorded with its date.
-  - [ ] The compliance matrix (`P2.5`) shows each family as it shows Defender, and Phase 13's evidence packs read from it.
+  - [ ] The compliance matrix (`P2.5`) shows each family as it shows Defender, and supplies the mapped data that P13.2 must read and reconcile.
+  - [ ] Freeze a dated mapping fixture per framework. Reconcile every row to evidence or mark a gap. Produce the input for P13.2 now and test the full export there.
 
 ### Phase 10 · Technician tools, remote support and incident response
 
 What a technician does every day without disturbing the person at the desk, and what they do when a machine looks compromised.
 
-- [ ] **P10.1 · Background tools** · Track P, A, S and W · Depends on: P1.4
+- [ ] **P10.1 · Background tools** · Track P, D, S, A, W · Depends on: P1.4
+  - Spec: [TM] 16,18,23,35,40 [MT] 80,95,98 [PR] 149,152 · `docs/spec/tools.md`. Files: PDSAW / tool frames and per-tool views.
+  - Sessions: a. one tool per session → b. role matrix.
   - [ ] The tools:
     - files: browse, download, and upload, bounded in size;
     - processes: list and end;
@@ -1075,42 +1112,63 @@ What a technician does every day without disturbing the person at the desk, and 
     - the registry: read, and write with step-up.
   - [ ] Each tool is a row of the permission table, and each use writes one audit entry. Nothing a device returns is rendered as markup.
   - [ ] Each works while the user is signed in and undisturbed, verified on Windows 10, 11 and Server, and on macOS and Linux where the tool applies.
+  - [ ] Name each tool separately in policy. Test a permission loss mid-use, denied cross-device handle, bounded result and cleanup. Exercise each OS backend in its own lab.
 
-- [ ] **P10.2 · Custom fields, saved filters and Wake-on-LAN** · Track P, D, S, A and W · Depends on: P1.4, P2.7
+- [ ] **P10.2 · Custom fields, saved filters and Wake-on-LAN** · Track P, D, S, A, W · Depends on: P7.1, P1.4, P2.7
+  - Spec: [TM] 15,23,24 [MT] 80,95,98 [PR] 149,152 · `docs/spec/tools.md`. Files: PDSAW / fields, filters and wake relay.
+  - Sessions: a. fields → b. filters → c. wake relay.
   - [ ] Custom fields per tenant, typed as text, number, date, choice or flag. Only a script's declared output or an operator writes one. They are shown and filtered in the fleet table, and monitors can use them.
   - [ ] Saved filters (dynamic groups) over inventory, custom fields and state are targets for scripts, schedules, policy and reports, resolved when they run. A bulk action shows its device count first, and needs step-up above a size the tenant sets.
   - [ ] Wake-on-LAN through another online agent on the same subnet, audited.
+  - [ ] Migrate package filters without expanding membership. Freeze previewed target IDs, reject drift and test an offline relay and cross-site refusal.
 
-- [ ] **P10.3 · Remote support, deeper** · Track A, S and W · Depends on: P4.1
+- [ ] **P10.3 · Remote support, deeper** · Track P, D, S, A, W · Depends on: P4.1
+  - Spec: [TM] 23,34,38 [MT] 80,95,98 [PR] 149,152 · `docs/spec/tools.md`. Files: PDSAW / remote launch and evidence.
+  - Sessions: a. consent → b. credentials → c. session evidence → d. templates.
   - [ ] Attended access, where the user accepts, and unattended access are policy for each tenant.
   - [ ] Where RustDesk supports it, a secret for one session is made on the device and shown to the technician once; the server never stores it. Check what RustDesk offers in its own documentation first.
   - [ ] Session start and end are recorded from RustDesk's own records, not from the click (`P4.1`'s launch evidence, extended).
   - [ ] A tenant may name another remote tool it already uses. OwnRMM opens it from a URL template with the device's identifier and audits the launch. D-19 stands: OwnRMM builds no remote desktop of its own.
+  - [ ] Reject noncanonical targets and altered templates. Exercise denied consent, missing vendor evidence and an expired one-use credential without storing it. Apply Q-46.
 
-- [ ] **P10.4 · Incident response** · Track P, A, S and W · Depends on: P2.2, P10.1
+- [ ] **P10.4 · Incident response** · Track P, D, S, A, W · Depends on: P2.2, P10.1
+  - Spec: [TM] 18,23,35,52 [MT] 80,95,98 [PR] 149,152 · `docs/spec/tools.md`. Files: PDSAW / containment and triage.
+  - Sessions: a. containment → b. Defender actions → c. triage → d. each monitor.
   - [ ] Isolating a device makes its firewall allow only OwnRMM's own connection until an operator lifts it. It needs step-up, and it survives a reboot and a lost connection.
   - [ ] Defender actions from the device page: a quick or full scan, a signature update, the threat history, and remediation.
   - [ ] A triage bundle (processes, autoruns, recent event logs, network connections), hashed and kept as script output is (Q-11).
   - [ ] The presence and health of common EDR agents (Microsoft Defender for Endpoint, Huntress, SentinelOne, CrowdStrike and others) are reported per device, so that evidence packs can say which machines have one. Defender Antivirus alone is antivirus, not EDR, on insurers' forms.
+  - [ ] Test loss of management connectivity on an isolated resettable VM. Prove authorized local recovery, retained audit and bounded evidence access before any wider use.
 
-- [ ] **P10.5 · Asset lifecycle** · Track A, S and W · Depends on: P1.6
+- [ ] **P10.5 · Asset lifecycle** · Track P, D, S, A, W · Depends on: P1.6
+  - Spec: [TM] 6,24,38 [MT] 80,95,98 [PR] 149,152 · `docs/spec/tools.md`. Files: PDSAW / asset history and warranty.
+  - Sessions: a. battery → b. archive → c. warranty by vendor.
   - [ ] Each laptop reports its battery's design and full-charge capacity, and its cycle count where reported. A monitor alerts below a set health.
   - [ ] Archiving a retired device revokes its agent and keeps its history and audit trail. The device can still be found, and restored.
   - [ ] Warranty dates from Dell, HP and Lenovo, opt-in for each tenant with the tenant's own API key (sealed), shown with the date they were read.
+  - [ ] Archive a connected lab device with pending work. Keep its history, deny reconnection, verify no vendor query without opt-in and show unknown battery data.
 
 ### Phase 11 · Network, servers and backups
 
 Monitoring past the machines that run an agent. Nearly every commercial RMM discovers and polls network devices; Level and Action1 are the exceptions.
 
-- [ ] **P11.1 · Probes and discovery** · Track P, A, S and W · Depends on: P1.6
+- [ ] **P11.1 · Probes and discovery** · Track P, D, S, A, W · Depends on: P8.2, P1.6
+  - Spec: [TM] 8,9,23,38 [MT] 80,95,98 [PR] 149,152 · `docs/spec/monitoring.md`. Files: PDSAW / site probe policy and results.
+  - Sessions: a. probe scope → b. discovery → c. withdrawal.
   - [ ] An operator gives a Windows or Linux agent the probe role for a site, with step-up. The probe finds devices on the subnets its policy names (ARP, ping) and lists unmanaged computers. It installs the agent on one only when an operator says so, with step-up.
   - [ ] A probe never listens, and sends nothing outside the networks its policy names.
+  - [ ] Use only a closed, owner-authorized synthetic lab. Prove policy withdrawal stops activity and observation at the scope boundary shows zero out-of-scope requests. Resolve TM-38 before any private-destination exception.
 
-- [ ] **P11.2 · SNMP and network checks** · Track P, A, S and W · Depends on: P11.1, P2.6
+- [ ] **P11.2 · SNMP and network checks** · Track P, D, S, A, W · Depends on: P11.1, P2.6
+  - Spec: [TM] 34,37,38 [MT] 80,95,98 [PR] 149,152 · `docs/spec/monitoring.md`. Files: PDSAW / check adapters and secrets.
+  - Sessions: a. one protocol per session → b. scope proof.
   - [ ] SNMP v2c and v3 (authPriv) polling of switches, firewalls, printers, UPS units and NAS boxes, with interface, status and supply readings. Credentials are sealed.
   - [ ] Ping, TCP port, HTTP and TLS certificate-expiry monitors run from a probe or from the server, with D-20's alert rules. The server's own checks cannot reach its own network (`AGENTS.md`, section 11).
+  - [ ] Use synthetic fixtures per protocol. Prove wrong scope, missing secret and stale data cannot pass. Keep TM-38 intact on server paths pending explicit approval.
 
-- [ ] **P11.3 · Windows Server roles** · Track A, S and W · Depends on: P2.6
+- [ ] **P11.3 · Windows Server roles** · Track P, D, S, A, W · Depends on: P2.6
+  - Spec: [TM] 24,35,37 [MT] 80,95,98 [PR] 149,152 · `docs/spec/monitoring.md`. Files: PDSAW / Windows Server role monitors.
+  - Sessions: a. one role per session → b. absence matrix.
   - [ ] Monitors for:
     - Active Directory replication and services, DNS, and DHCP scope use;
     - Hyper-V virtual machines' state, checkpoint age and replication;
@@ -1118,131 +1176,207 @@ Monitoring past the machines that run an agent. Nearly every commercial RMM disc
     - Storage Spaces, and RAID controller health where the vendor's tool is installed;
     - certificates in the machine store nearing expiry.
   - [ ] Each is verified on a lab server with the role installed, and reported as not applicable elsewhere (D-9).
+  - [ ] Per role compare a healthy, failed, inaccessible and absent installation. Missing permission is distinct from absence.
 
-- [ ] **P11.4 · More backup monitors** · Track A, S and W · Depends on: P4.2
+- [ ] **P11.4 · More backup monitors** · Track P, D, S, A, W · Depends on: P4.2
+  - Spec: [TM] 34,37,38 [MT] 80,95,98 [PR] 149,152 · `docs/spec/monitoring.md`. Files: PDSAW / backup readers and restore evidence.
+  - Sessions: a. one adapter per session → b. restore report.
   - [ ] Veeam Agent and Backup & Replication, Windows Server Backup, restic, Borg, Kopia, Macrium, Synology Active Backup and Time Machine: the last result, its age and any error, read on the machine with no backup secret sent to the server.
   - [ ] A restore test is recorded: who, when, what was restored and whether it opened. A report can then tell "backed up" from "restore tested", for each device.
+  - [ ] One adapter per session. Compare success, missed, failed and stale runs. Require an independently recorded open of the restored fixture for recovery claims.
 
 ### Phase 12 · API, automation and connectors
 
 Everything the console does becomes available to an operator's own scripts and tools, and OwnRMM connects to the systems an MSP already runs.
 
-- [ ] **P12.1 · Service accounts and the public API** · Track P, D and S · Depends on: v1.0.0
+- [ ] **P12.1 · Service accounts and the public API** · Track P, D, S, W, O · Depends on: v1.0.0
+  - Spec: [TM] 23,24,34,51 [MT] 80,95,98 · `docs/spec/integrations.md`. Files: PDSWO / API scopes, generator, CLI and module.
+  - Sessions: a. tokens → b. generated contract → c. CLI → d. PowerShell.
   - [ ] Service accounts with scoped, expiring tokens, stored as hashes. Each token is bound to rows of the permission table and to tenants. A token cannot pass step-up, so it cannot perform a high-risk action alone. How a token passes the request guard is written in `docs/security.md` before it is built.
   - [ ] An OpenAPI document generated from `ownrmm-proto`, versioned, with a written promise of compatibility. The console uses nothing the document does not describe.
   - [ ] `ownrmm-cli` and a PowerShell module over the public API.
+  - [ ] Test every permitted action against expiry, revoked scope, foreign tenant and a step-up requirement. No unattended credential can substitute for human proof.
 
-- [ ] **P12.2 · Policy as code and data export** · Track P, S and W · Depends on: P12.1
+- [ ] **P12.2 · Policy as code and data export** · Track P, D, S, W · Depends on: P10.2, P12.1
+  - Spec: [TM] 23,34,36 [MT] 80,95,98 · `docs/spec/integrations.md`. Files: PDSW / policy import and tenant export.
+  - Sessions: a. diff → b. apply → c. export.
   - [ ] Policies, scripts, monitors and saved filters export to files and apply from them, with a diff first. An apply writes one audit entry for each change.
   - [ ] A tenant's whole data (devices, inventory, history, policies, scripts, alerts and the audit chain) exports to a documented open format, and the chain in the export verifies with `ownrmm-cli`. Leaving OwnRMM is easy.
+  - [ ] Reapply the same snapshot twice. Second diff is empty. Reject cross-tenant IDs and stale previews. Verify exported chains, omitted credentials and redactions.
 
-- [ ] **P12.3 · An MCP server** · Track S · Depends on: P12.1
+- [ ] **P12.3 · An MCP server** · Track P, D, S, W · Depends on: P12.1
+  - Spec: [TM] 23,24,51 [MT] 80,95,98 · `docs/spec/integrations.md`. Files: PDSW / CLI integration and approval queue.
+  - Sessions: a. read path → b. proposed writes → c. approval.
   - [ ] `ownrmm-cli` serves MCP over the public API with a service-account token, so an operator's own AI tool can read the fleet and propose actions.
   - [ ] A proposed change waits in the console for a person's approval, with step-up where the row needs it. The audit entry names the approver and marks the action as AI-proposed.
   - [ ] OwnRMM hosts no model and makes no outside request of its own (no telemetry).
+  - [ ] Bind approval to an immutable action, target set and deadline. Change each after preview. Refuse replay and check a read-only token cannot submit a change.
 
-- [ ] **P12.4 · Ticket and documentation connectors** · Track S and W · Depends on: P2.6, P12.1
+- [ ] **P12.4 · Ticket and documentation connectors** · Track P, D, S, W · Depends on: P2.6, P12.1
+  - Spec: [TM] 34,37,38 [MT] 80,95,98 · `docs/spec/integrations.md`. Files: PDSW / connector delivery and mapping.
+  - Sessions: a. one connector per session → b. replay.
   - [ ] Ticket connectors open, update and close one ticket per incident (`P2.6`'s incident and event IDs): Zammad first, which the owner uses, then HaloPSA, Autotask and ConnectWise PSA. A retried delivery never opens a second ticket.
   - [ ] Assets and their inventory are kept in step with Hudu and IT Glue, one way, from OwnRMM.
   - [ ] Each connector's secret is sealed, and its destination is checked as any outbound request is.
+  - [ ] One fake receiver per connector. Lose a successful reply, retry and reconcile one remote record. Confirm two tenants never share an external identifier mapping.
 
-- [ ] **P12.5 · Alert channels and the event stream** · Track S and W · Depends on: P2.6
+- [ ] **P12.5 · Alert channels and the event stream** · Track P, D, S, W · Depends on: P2.6
+  - Spec: [TM] 32,34,37,38 [MT] 80,95,98 · `docs/spec/integrations.md`. Files: PDSW / channel adapters and event delivery.
+  - Sessions: a. one channel per session → b. signing → c. SIEM.
   - [ ] Microsoft Teams joins `P2.6`'s channels through a Workflows webhook (Microsoft retired Office 365 connectors in 2026), along with Telegram, Matrix and Gotify.
   - [ ] Every outgoing webhook is signed with an HMAC over its body and a timestamp, with a secret for each route.
   - [ ] The audit log and alert events stream to a SIEM, over syslog with TLS and as JSON lines. Each audit entry carries its chain hashes.
+  - [ ] Test timestamp, signature, duplicate suppression, key overlap, outage and ordered replay per destination. Verify streamed audit hashes against the source.
 
-- [ ] **P12.6 · Coming from another RMM** · Track S and W · Depends on: P12.1
+- [ ] **P12.6 · Coming from another RMM** · Track P, D, S, W, O · Depends on: P12.1
+  - Spec: [TM] 23,34,36 [MT] 80,95,98 · `docs/spec/integrations.md`. Files: PDSWO / importer, coexistence guide.
+  - Sessions: a. one importer per session → b. guide.
   - [ ] Import tenants, sites and the user's own scripts, with their parameters, from CSV and from the export files of the most common RMMs, with a dry run first.
   - [ ] A published guide to running OwnRMM beside the old tool, where one tool owns each setting, update and reboot (from `P6.4`'s rehearsal).
   - [ ] Only exports of the user's own data are read; no code of another product is (D-1).
+  - [ ] Dry-run a synthetic export, interrupt, resume and repeat. No duplicate, implicit approval or enabled imported automation. Inspect only permitted data formats.
 
-- [ ] **P12.7 · The community script library** · Track P and O · Depends on: P1.4, P4.6
+- [ ] **P12.7 · The community script library** · Track P, D, S, A, W, O · Depends on: P1.4, P4.6
+  - Spec: [TM] 17,42,46,50 [MT] 80,95,98 [PR] 149,152 · `docs/spec/integrations.md`. Files: PDSAWO / script fixtures and signed catalog.
+  - Sessions: a. per-script review → b. manifest → c. import.
   - [ ] Scripts in the repository, MIT-licensed, each with typed parameters, a test on lab machines and a review by someone who did not write it. Each release lists every script's hash in a manifest signed as releases are (D-12), under a purpose of its own (PR-20).
   - [ ] A tenant imports a script by version and hash. A newer version is offered, never applied silently.
   - [ ] In signed-script mode, an imported script still needs a signature from one of the tenant's own operators (D-13).
+  - [ ] Test manifest substitution, revoked operator, malicious version change and unsigned import refusal. Preserve offline owner-only signing and per-script review.
 
 ### Phase 13 · Reports, evidence and MSP features
 
 What an MSP hands its clients, and what lets it run many clients from one instance.
 
-- [ ] **P13.1 · Reports** · Track S and W · Depends on: P3.3
+- [ ] **P13.1 · Reports** · Track P, D, S, W · Depends on: P3.3
+  - Spec: [TM] 24,32,36 [MT] 80,95,98 · `docs/spec/reporting.md`. Files: PDSW / snapshot reporting.
+  - Sessions: a. one report per session → b. independent verification.
   - [ ] Reports for each tenant on fleet health, patching and latency, Defender and posture, backups, alerts and changes. They are built on the server with no outside service, scheduled and emailed, and carry the tenant's logo.
   - [ ] Each states its scope, time and policy, carries its own hash and the audit chain's head, and verifies with `ownrmm-cli`.
+  - [ ] Generate twice against one snapshot, verify hashes independently and deny a stale grant before download. Reconcile all device totals including unknowns.
 
-- [ ] **P13.2 · Evidence packs** · Track P, S and W · Depends on: P13.1, P9.4
+- [ ] **P13.2 · Evidence packs** · Track P, D, S, W · Depends on: P13.6, P13.1, P9.4
+  - Spec: [TM] 24,36 [MT] 80,95,98 · `docs/spec/reporting.md`. Files: PDSW / period evidence and mappings.
+  - Sessions: a. one framework per session → b. period reconciliation.
   - [ ] Packs mapped to the HIPAA Security Rule, CIS Controls v8.1 IG1, Cyber Essentials, the Essential Eight and common cyber-insurance questions. Each says what OwnRMM can show and what it cannot (training, backup immutability, MFA outside OwnRMM unless `P13.6` supplies it), and names its sources with their dates.
   - [ ] A pack covers a stated period of up to 12 months from stored history, not only today's state.
+  - [ ] One pack per framework. Verify a historical policy change, incomplete period and missing external evidence. Never extrapolate a present observation backwards.
 
-- [ ] **P13.3 · Custom roles and SCIM** · Track P, D and S · Depends on: P1.2b
+- [ ] **P13.3 · Custom roles and SCIM** · Track P, D, S, W · Depends on: P1.2b
+  - Spec: [TM] 22–24,51 [MT] 80,95,98 · `docs/spec/reporting.md`. Files: PDSW / provisioning and role model.
+  - Sessions: a. roles → b. SCIM → c. deprovisioning.
   - [ ] Custom roles made from rows of the permission table, beside the four built-in roles (D-7). A custom role can never hold a `super_admin` row, and the walk of MT-80 covers custom roles.
   - [ ] SCIM 2.0 provisioning of operators from an identity provider. Each change is audited, and a deprovisioned operator's sessions end at once.
+  - [ ] Replay lifecycle events out of order. Test prohibited role escalation, loss of access during a stream and retention of a usable local administrator.
 
-- [ ] **P13.4 · Client portal and branding** · Track S and W · Depends on: P13.1, P13.3
+- [ ] **P13.4 · Client portal and branding** · Track P, D, S, W · Depends on: P13.5, P13.1, P13.3
+  - Spec: [TM] 24,26,36 [MT] 80,95,98 · `docs/spec/reporting.md`. Files: PDSW / portal and branding.
+  - Sessions: a. portal → b. branding per surface.
   - [ ] A client's own users sign in to a portal that shows their tenant's devices and reports and lets them raise a request. They can change nothing, and the portal is a role like any other.
   - [ ] Per-tenant branding (name, logo, colours) of the portal, the tray app and reports. The agent's binary and its signature never change.
+  - [ ] Build tray support before applying the brand. Test tenant switching, stale downloads, untrusted logos and denied asset URLs in every surface.
 
-- [ ] **P13.5 · The tray app** · Track A, S and W · Depends on: P3.2, P12.4
+- [ ] **P13.5 · The tray app** · Track P, D, S, A, W · Depends on: P7.1, P3.2, P12.4
+  - Spec: [TM] 18,23,54 [MT] 80,95,98 [PR] 149,152 · `docs/spec/reporting.md`. Files: PDSAW / notice mode, tray and tickets.
+  - Sessions: a. session lifecycle → b. support → c. self-service.
   - [ ] Built on `P3.2`'s notice mode: the same binary, running in the user's session as the user, holding no key.
   - [ ] "Get help": the user describes the problem, and the request carries device facts and, only if the user agrees, a screenshot. It opens an incident or a ticket.
   - [ ] "About this computer" shows the device's name and address and the tenant's support contact. Self-service installs offer the applications the tenant approved (`P7.1`). A tenant can turn the tray app off.
+  - [ ] Test two local users, revocation, disabled tray and unavailable ticket service. No privileged install follows a local request without policy authorization.
 
-- [ ] **P13.6 · Microsoft 365, read-only** · Track S and W · Depends on: P12.1
+- [ ] **P13.6 · Microsoft 365, read-only** · Track P, D, S, W · Depends on: P12.1
+  - Spec: [TM] 24,34,38 [MT] 80,95,98 · `docs/spec/reporting.md`. Files: PDSW / directory connector.
+  - Sessions: a. consent → b. directory reads → c. device reads.
   - [ ] A tenant connects its Microsoft 365 tenant by granting an app read-only scopes. The secret is sealed.
   - [ ] Users, MFA registration, licences, and each device's Entra join and Intune state are read on a schedule, shown beside the device, and used by the evidence packs.
   - [ ] Nothing is changed in Microsoft 365. User onboarding and offboarding stay with the admin centre or a tool built for it.
+  - [ ] Verify granted read scopes, tenant binding, pagination, throttling and revoked consent against a stub with zero mutations.
 
 ### Phase 14 · Mobile apps and languages
 
-- [ ] **P14.1 · iOS and Android apps** · Track W · Depends on: P12.1, P1.8 · **Owner gate:** the store accounts and each publication
+- [ ] **P14.1 · iOS and Android apps** · Track P, S, W, O · Depends on: P12.1, P1.8 · **Owner gate:** the store accounts and each publication
+  - Spec: [TM] 22–27,43 [MT] 80,95,98 · `docs/spec/mobile.md`. Files: PSWO / mobile, CI and session API.
+  - Sessions: a. source builds → b. sign-in → c. triage → d. publication per OS.
   - [ ] Built with Tauri 2 from the console's own code, under `mobile/`. Like the fuzz harness, it is outside the seven crates, with its own lockfile, and its packages are recorded in `licenses/`.
   - [ ] Sign-in with a passkey. On a phone an operator triages and acknowledges alerts, reads a device, runs an approved script and passes step-up.
   - [ ] No push service of the project's own: alerts reach phones through ntfy or Pushover, as in 1.0, and the app opens an alert from their link.
   - [ ] The apps can be built and installed from source as well as from the stores.
+  - [ ] One platform at a time on actual OS builds. Test deep links after sign-out, hostile origins, background expiry, step-up and clean source install. Record store proof separately.
 
-- [ ] **P14.2 · Languages** · Track W · Depends on: P1.8
+- [ ] **P14.2 · Languages** · Track A, W · Depends on: P13.5, P14.1, P1.8
+  - Spec: [TM] 26 [MT] 80,95,98 [PR] 149,152 · `docs/spec/mobile.md`. Files: AW / message catalogs and UI tests.
+  - Sessions: a. catalogs → b. translation per surface → c. fallback.
   - [ ] The console, the tray app and the mobile apps are translatable, with dates, numbers and time zones that follow the locale. They ship in English and in the languages contributors maintain, each checked by a native speaker.
   - [ ] A missing translation falls back to English, and a test fails on any string that is not in the catalog.
+  - [ ] Run a long pseudo-locale on all three surfaces. Test DST and missing message fallback, screen reader labels and the untranslated-string failure fixture.
 
 ### Phase 15 · Hardening OwnRMM itself
 
 The ideas the plan review parked until after 1.0, and the agent tamper protection operators ask for. Each is measured against the threat model.
 
-- [ ] **P15.1 · Two-person approval** · Track P, D, S and W · Depends on: P10.2
+- [ ] **P15.1 · Two-person approval** · Track P, D, S, W · Depends on: P10.2
+  - Spec: [TM] 23,24,51 [MT] 80,95,98 · `docs/spec/hardening.md`. Files: PDSW / approval queue and audit.
+  - Sessions: a. approval → b. two-party execution.
   - [ ] An action on a whole tenant or fleet (a bulk script, a policy that weakens protection, revoking many devices) waits for a second operator's approval. Both are audited, and the approver cannot be the requester.
+  - [ ] Race approval, expiry, membership changes and revocation. Permit one execution only on the identical request with two distinct still-authorized principals.
 
-- [ ] **P15.2 · Device keys in the TPM** · Track A and S · Depends on: P1.5
+- [ ] **P15.2 · Device keys in the TPM** · Track P, D, S, A · Depends on: P1.5
+  - Spec: [TM] 1,4,6,39 [MT] 80,95,98 [PR] 149,152 · `docs/spec/hardening.md`. Files: PDSA / device identity and migration.
+  - Sessions: a. TPM support → b. migration.
   - [ ] Where a machine has a TPM 2.0, the device key is made in it and cannot be exported; elsewhere it is a software key as D-11 says. Each device reports which.
   - [ ] An enrolled device moves to a TPM key without re-enrolling, by a proof that its old key signs.
+  - [ ] Prove non-exportability and D-11 compatibility on named TPM hardware before migration. Missing algorithm support blocks that claim. Test reset, interrupted migration and old-key replay.
 
-- [ ] **P15.3 · Commands signed by the operator's passkey** · Track P, A and S · Depends on: P1.2b, P4.6
+- [ ] **P15.3 · Commands signed by the operator's passkey** · Track P, D, S, A, W · Depends on: P1.2b, P4.6
+  - Spec: [TM] 17,18,23 [MT] 80,95,98 [PR] 149,152 · `docs/spec/hardening.md`. Files: PDSAW / assertion and trusted-key verification.
+  - Sessions: a. assertion → b. command validation.
   - [ ] A high-risk command carries a WebAuthn assertion made by the operator's own passkey over the command's bytes. The agent checks it against keys it trusts independently of the server, so step-up holds even against a server that has been taken over.
+  - [ ] Test challenge bound to canonical command digest, origin, RP, nonce, verification, expiry and target. Mutate one field per case. Show what a compromised console can still misrepresent.
 
 - [ ] **P15.4 · The second security review** · Track O, with fixes in every track · Depends on: Phases 7 to 14, P15.1, P15.2, P15.3, P15.5
+  - Spec: [TM] 1–56 [MT] 80,95,98 · `docs/spec/hardening.md`. Files: O / docs/security-review.md.
+  - Sessions: a. per-component review → b. independent retest.
   - [ ] An adversarial review of everything 2.0 added, recorded in `docs/security-review.md` as `P6.2`'s was, with every finding fixed or accepted by the owner.
+  - [ ] Apply P6.2 to each component added through Phase 15. P16.3 repeats the same review for later changes before completion of 2.0.
 
-- [ ] **P15.5 · Uninstall needs a code** · Track A, S and W · Depends on: P4.4
+- [ ] **P15.5 · Uninstall needs a code** · Track P, D, S, A, W · Depends on: P4.4
+  - Spec: [TM] 23,32,39,42 [MT] 80,95,98 [PR] 149,152 · `docs/spec/hardening.md`. Files: PDSAW / uninstaller and approval API.
+  - Sessions: a. issue → b. consume → c. recovery.
   - [ ] Removing the agent needs a one-time code, made in the console with step-up and audited, and the MSI refuses to remove the agent without it. The threat model states what a local administrator can still do.
+  - [ ] Consume exactly once on the intended device. Test expiry, offline recovery, interrupted repair and local administrator limitations. No restriction on authorized owner recovery.
 
 ### Phase 16 · Scale and availability
 
 1.0 proves 2,500 agents on one shared host. 2.0 serves larger MSPs and companies, and survives one machine failing.
 
-- [ ] **P16.1 · Several server instances** · Track S and O · Depends on: v1.0.0
+- [ ] **P16.1 · Several server instances** · Track P, D, S, O · Depends on: v1.0.0
+  - Spec: [TM] 6,15,47,56 [PR] 110,145–149 [MT] 23,40,80,95,98 · `docs/spec/availability.md`. Files: PDSO / connection registry and rollout.
+  - Sessions: a. registry → b. dispatch → c. rolling upgrade.
   - [ ] Several instances share the agent connections behind the proxy, and a job reaches its device whichever instance holds its connection.
   - [ ] Upgrades with no downtime for operators. Agents reconnect by themselves.
+  - [ ] Prove one active device owner and grant across failover, including a delayed old writer. Record zero failed operator requests throughout a rolling upgrade.
 
-- [ ] **P16.2 · A database that survives a machine** · Track D and O · Depends on: P16.1
+- [ ] **P16.2 · A database that survives a machine** · Track P, D, S, O · Depends on: P16.1
+  - Spec: [TM] 30,33,53,56 [PR] 147–149 [MT] 23,40,80,95,98 · `docs/spec/availability.md`. Files: PDSO / DB TLS and standby runbook.
+  - Sessions: a. transport → b. failover → c. recovery.
   - [ ] PostgreSQL with a standby and failover. The server reaches a database on another machine over TLS, with the TLS backend pinned and recorded like any crate (Q-40 reopened).
+  - [ ] Reject wrong CA and hostname. Fence old primary before failover and compare audit heads, revocations and grants. Freeze dispatch on uncertainty. Cross-host changes need separate authorization.
 
-- [ ] **P16.3 · The 25,000-agent proof** · Track O and S · Depends on: P16.1, P16.2
+- [ ] **P16.3 · The 25,000-agent proof** · Track O, S · Depends on: P15.4, P16.1, P16.2
+  - Spec: [TM] 15,41,47,56 [PR] 104,145–149 [MT] 23,40,80,95,98 · `docs/spec/availability.md`. Files: OS / load harness and security review.
+  - Sessions: a. baseline → b. 24-hour proof → c. independent review.
   - [ ] The test runs 25,000 agents for 24 hours, with a reconnect storm and one server instance killed mid-run. No job may be lost or duplicated, and the run is measured and recorded in `docs/load-test.md` (D-25).
+  - [ ] Extend P6.1 accounting over the full run. Verify real failover, latency, backlog drain and zero missing or duplicate IDs. Complete the independent P15.4 addendum for Phase 16.
 
 ### Phase 17 · 2.0
 
-- [ ] **P17.1 · `v2.0.0`** · Track O · Depends on: Phases 7 to 16 · **Owner gate:** the tag and its release notes
+- [ ] **P17.1 · `v2.0.0`** · Track O, W · Depends on: P16.3, Phases 7 to 16 · **Owner gate:** the tag and its release notes
+  - Spec: [TM] 42,43,46 [MT] 80,95,98 · `docs/security-review.md`. Files: OW / guides, site and release records.
+  - Sessions: a. release evidence → b. documentation → c. tag → d. notes.
   - [ ] Every step of Phases 7 to 16 is ticked and has shipped in a `1.x` release.
   - [ ] `README.md`, `CONTRIBUTING.md`, `docs/` and the site describe what shipped.
   - [ ] `v2.0.0` is tagged and its notes published with the owner's approval.
+  - [ ] Reconcile shipped hashes and per-phase tags, recheck both checklists against the candidate, then verify approved tag target and notes separately.
 
 ## 2.0 release checklist
 
@@ -1253,8 +1387,8 @@ The ideas the plan review parked until after 1.0, and the agent tamper protectio
 - [ ] BitLocker, local administrator passwords and the hardening families are desired state, with keys and passwords escrowed behind step-up (Phase 9).
 - [ ] Background tools, custom fields, saved filters, deeper RustDesk support, incident response and asset lifecycle are in the console (Phase 10).
 - [ ] Probes discover and poll the network, and server roles and the major backup tools are monitored (Phase 11).
-- [ ] The public API, policy as code, the MCP server, the ticket and documentation connectors, the SIEM stream, the importers and the community library work (Phase 12).
-- [ ] Reports, evidence packs, custom roles, SCIM, the client portal, branding, the tray app and Microsoft 365 reading work (Phase 13).
+- [ ] Each Phase 12 API, policy, connector, stream, importer and community library proof passes on the release revision, including the MCP approval flow.
+- [ ] Every Phase 13 report, evidence pack, role, SCIM, portal, branding, tray and Microsoft 365 fixture passes on the release revision.
 - [ ] The iOS and Android apps are published with the owner's approval, and the interfaces are translatable (Phase 14).
 - [ ] Two-person approval, TPM keys, passkey-signed commands and uninstall codes are in, and a second security review is closed (Phase 15).
 - [ ] 25,000 agents with a server instance killed, by measurement (Phase 16).
