@@ -282,8 +282,11 @@ jobs:
   # runs it where this runner's processor can, and checks the executable's own
   # header and import table: the right processor, and no C runtime DLL. Then it
   # builds the executable that last check must fail on, and fails unless it does.
+  #
+  # The ARM64 agent is built twice: on the x86-64 runner, which cannot run it,
+  # and on GitHub's Windows 11 ARM64 runner, which builds it natively and runs it.
   agent-windows:
-    name: Agent build (${{ matrix.target }}, ${{ matrix.provider }})
+    name: Agent build (${{ matrix.target }}, ${{ matrix.provider }}, on ${{ matrix.os }})
     needs: filter
     if: needs.filter.outputs.rust == 'true'
     strategy:
@@ -292,13 +295,23 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             provider: aws-lc-rs
+            os: windows-latest
           - target: x86_64-pc-windows-msvc
             provider: ring
+            os: windows-latest
           - target: aarch64-pc-windows-msvc
             provider: aws-lc-rs
+            os: windows-latest
           - target: aarch64-pc-windows-msvc
             provider: ring
-    runs-on: windows-latest
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            provider: aws-lc-rs
+            os: windows-11-arm
+          - target: aarch64-pc-windows-msvc
+            provider: ring
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       TARGET: ${{ matrix.target }}
@@ -320,7 +333,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ github.job }}-${{ matrix.target }}-${{ matrix.provider }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.cargo/config.toml') }}
+          key: cargo-${{ github.job }}-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.provider }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.cargo/config.toml') }}
 
       - name: Build ownrmm-agent with the provider, run it, and check its header and imports
         run: ./scripts/ci-agent-build.sh "$PROVIDER" "$TARGET"
