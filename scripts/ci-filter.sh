@@ -67,12 +67,17 @@ classify() {
     .github/* | .gitattributes | .gitignore) echo everything ;;
     # The wire types generate web/src/lib/api/, so a change there is a change to both sides.
     crates/ownrmm-proto/*) echo "rust web" ;;
-    crates/* | .sqlx/* | Cargo.toml | Cargo.lock | rustfmt.toml | clippy.toml) echo rust ;;
+    # .cargo/config.toml decides how every crate is compiled and linked: the
+    # Windows builds' static C runtime is there.
+    crates/* | .sqlx/* | .cargo/* | Cargo.toml | Cargo.lock | rustfmt.toml | clippy.toml) echo rust ;;
     # Scripts the Rust jobs run. scripts/test-ci-filter.sh reads the workflows
     # and fails while a job runs a script that would not start it.
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh) echo "rust ops" ;;
     scripts/ci-rust-toolchain.sh | scripts/pe-machine.sh) echo "rust ops" ;;
+    # The agent's build with each TLS provider, in the Rust gates and the agent
+    # builds, and the two readers of a Windows executable it runs.
+    scripts/ci-agent-build.sh | scripts/pe-imports.sh) echo "rust ops" ;;
     # Run by the Rust gate and by the console's real-server tests, wherever a job
     # has the PostgreSQL service. Those tests start on rust or on web, so a rule
     # that names rust starts both jobs.

@@ -1,0 +1,24 @@
+# Settings for every cargo build in this repository, on a developer's machine
+# and in CI alike. A new setting here changes what ships: say why beside it.
+
+# Windows builds link the C runtime statically, so the agent needs no
+# redistributable installed on the machines it is sent to (AGENTS.md section 8,
+# R-2). The two targets are the ones the agent is built for (D-26). CI reads
+# each executable's import table and fails on a runtime DLL
+# (scripts/pe-imports.sh --no-c-runtime). An environment that sets RUSTFLAGS
+# replaces these flags: scripts/ci-agent-build.sh does that once, on purpose,
+# to build the executable that check must fail on.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# aws-lc-sys looks for an AWS-LC already installed on the machine it is built
+# on (OPENSSL_DIR, pkg-config) and links that one in place of its own source,
+# unless it is told not to (aws-lc-sys 0.48.0, builder/system_detect.rs). The
+# agent's cryptography is the source that Cargo.lock names, and nothing a
+# build machine happens to hold (D-10), so the search is off. It matters only
+# while a build has the aws-lc-rs provider (P1.5a).
+[env]
+AWS_LC_SYS_USE_SYSTEM = "0"

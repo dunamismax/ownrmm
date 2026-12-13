@@ -62,6 +62,7 @@ expect_jobs "the lockfile" "true false false" Cargo.lock
 expect_jobs "the toolchain pin, which the workflow check reads too" "true false true" rust-toolchain.toml
 expect_jobs "the formatter settings" "true false false" rustfmt.toml
 expect_jobs "the root clippy settings" "true false false" clippy.toml
+expect_jobs "cargo's settings, where the Windows builds' static C runtime is" "true false false" .cargo/config.toml
 expect_jobs "a pure crate's clippy settings" "true false false" crates/ownrmm-policy/clippy.toml
 expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-abc.json
 expect_jobs "a console source file" "false true false" web/src/routes/+page.svelte
@@ -83,6 +84,9 @@ expect_jobs "the installer of the tool it needs" "true false true" scripts/ci-in
 expect_jobs "the toolchain installer every Rust job runs" "true false true" scripts/ci-rust-toolchain.sh
 expect_jobs "the PE header reader the agent builds run" "true false true" scripts/pe-machine.sh
 expect_jobs "the PE header reader's test, which only the ops job runs" "false false true" scripts/test-pe-machine.sh
+expect_jobs "the agent's build with each TLS provider, which every Rust job runs" "true false true" scripts/ci-agent-build.sh
+expect_jobs "the PE import reader, which that build runs" "true false true" scripts/pe-imports.sh
+expect_jobs "the PE import reader's test, which only the ops job runs" "false false true" scripts/test-pe-imports.sh
 expect_jobs "the check of the test database's version, which each job with the service runs" "true false true" scripts/ci-postgres-version.sh
 expect_jobs "that check's own test, which only the ops job runs" "false false true" scripts/test-ci-postgres-version.sh
 expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-0000.json
