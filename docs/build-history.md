@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2w` was built)
+
+**2026-12-13 · The owner's decisions on every open question (prose only).**
+
+- The owner was asked about everything still open and answered it all. Q-42 and Q-55 to Q-78 are decided, each as the default it was built on, so no code changes; the rows, the notes under the steps, the three specs, `deploy/README.md` and `AGENTS.md` section 10 now say decided where they said default. Q-54 waits until before `P15.2`.
+- Two choices the host preflight left: the sealing keys live in one root-only file outside `/etc` that the unit loads, with the recovery copy off the host (Q-48, `P1.9b` names the path); and the host's Caddy gets `caddy-dns/cloudflare` through its own `caddy-build` (Q-35). The owner approved that one rebuild, and `P1.9d` still shows the command and the tool's check of every site before it runs it.
+- The plan changed in two places, both at the owner's word. `P1.2m` is added: a separate session reads MT-95's lock order, because `P1.2s`'s reader was started by the session that wrote the rule, and `P1.2o` waits for it. `P1.8e` (the real-server browser tests in CI) is taken early, and `P1.8b` waits for it (Q-70).
+- Also decided: `p256` with `rsa` verifies passkey signatures, over `ring` (pinned by one dependency commit before the first verifier, the note under `P1.2i`); the workflow check keeps refusing a step that runs `docker`, `podman` or `nerdctl` itself (`P1.2p`); and the status colours of `/style` stay as `P1.8a` chose them (Q-72).
+- **Next:** `P1.2m`, `P1.2d`, `P1.3a` and `P1.4a` on Track P, one at a time; `P1.8e` on Track O; `P1.5a` on Tracks A and O.
+
 ## 2026-12-13 · `P1.8e` finished (Phase 1 · The core slice)
 
 - [x] **P1.8e · Run the console's real-server tests in CI** · Track O · Depends on: P1.8a (closed)

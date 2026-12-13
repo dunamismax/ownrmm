@@ -290,23 +290,42 @@ impl PlatformTx {
     }
 
     /// Locks the rows of whoever is acting, the operator's and then the session's, and reads both under
-    /// the locks (MT-95). `holds` is how each is held: shared for a change the operator makes, exclusive for
-    /// a row this transaction will change. `None` when the session cannot act: it or its operator does not
-    /// exist, it is revoked or another operator's, or the operator is disabled. Whether it has expired or
-    /// sat idle is the caller's to judge, with a clock it reads after this returns.
+    /// the locks (MT-95). Both are held exclusively, as everything holds them (Q-79): this transaction
+    /// waits for every change, sign-in and withdrawal of that operator that asked before it, and those that
+    /// ask after it wait for this. `None` when the session cannot act: it or its operator does not exist,
+    /// it is revoked or another operator's, or the operator is disabled. Whether it has expired or sat idle
+    /// is the caller's to judge, with a clock it reads after this returns.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] when a lock below these in MT-95's list is already held, or a database
     /// error.
-    pub async fn lock_actor(
+    pub async fn lock_actor(&mut self, operator: &Id, session: &Id) -> Result<Option<Session>, Error> {
+        let (operator, session) = (convert::uuid(operator)?, convert::uuid(session)?);
+        authority::lock_actor(&mut self.tx, &mut self.held, operator, session, None).await.map(|(actor, _)| actor)
+    }
+
+    /// [`PlatformTx::lock_actor`] for a change the actor makes to another operator: it locks that
+    /// operator's row as well, exclusively, and reads it under the lock. The two operators' rows are taken
+    /// in ascending order of identifier and both before the session's row, which comes after every
+    /// operator's in MT-95's list, so a caller cannot take the second afterwards. The second of the pair is
+    /// the other operator, or `None` when there is none. When `other` is the actor, it is the actor.
+    ///
+    /// The other operator's row may be taken before the actor's, and so before the actor is judged: the
+    /// caller is a request the gate has let through for an action that names that operator.
+    ///
+    /// # Errors
+    ///
+    /// As [`PlatformTx::lock_actor`].
+    pub async fn lock_actor_and(
         &mut self,
         operator: &Id,
         session: &Id,
-        holds: (Hold, Hold),
-    ) -> Result<Option<Session>, Error> {
+        other: &Id,
+    ) -> Result<(Option<Session>, Option<Operator>), Error> {
         let (operator, session) = (convert::uuid(operator)?, convert::uuid(session)?);
-        authority::lock_actor(&mut self.tx, &mut self.held, operator, session, holds).await
+        let other = Some(convert::uuid(other)?);
+        authority::lock_actor(&mut self.tx, &mut self.held, operator, session, other).await
     }
 
     /// What [`PlatformTx::lock_actor`] reads, with no lock: for a transaction from
@@ -319,18 +338,19 @@ impl PlatformTx {
         authority::read_actor(&mut self.tx, convert::uuid(operator)?, convert::uuid(session)?).await
     }
 
-    /// Locks one operator's row and reads it under the lock: what a sign-in does before it creates a
-    /// session, and what a change to an operator starts with. `None` when there is no such operator.
+    /// Locks one operator's row, exclusively, and reads it under the lock: what a sign-in does before it
+    /// creates a session, and what a transaction with no session of its own starts a change to an operator
+    /// with. `None` when there is no such operator.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] when the lock would be out of order, or a database error.
-    pub async fn lock_operator(&mut self, operator: &Id, hold: Hold) -> Result<Option<Operator>, Error> {
-        authority::lock_operator(&mut self.tx, &mut self.held, convert::uuid(operator)?, hold).await
+    pub async fn lock_operator(&mut self, operator: &Id) -> Result<Option<Operator>, Error> {
+        authority::lock_operator(&mut self.tx, &mut self.held, convert::uuid(operator)?).await
     }
 
-    /// The password hash an operator has now. A change of password holds the operator's row exclusively, so
-    /// under a lock on that row this is the hash until the transaction ends (MT-95).
+    /// The password hash an operator has now. A change of password holds the operator's row, as everything
+    /// that takes it does, so under a lock on that row this is the hash until the transaction ends (MT-95).
     ///
     /// # Errors
     ///
@@ -398,7 +418,7 @@ impl PlatformTx {
         if self.held.require_exclusive(Place::Operator, operator).is_ok() {
             return Ok(());
         }
-        authority::lock_operator(&mut self.tx, &mut self.held, operator, Hold::Exclusive).await.map(|_| ())
+        authority::lock_operator(&mut self.tx, &mut self.held, operator).await.map(|_| ())
     }
 
     /// Records an event in the platform's audit chain. The entry is written when the transaction commits.
@@ -444,13 +464,20 @@ impl PlatformTx {
 
     /// Creates an operator. The caller records the action with [`PlatformTx::audit`].
     ///
+    /// A request that has an actor calls this after [`PlatformTx::lock_actor`], when it holds every other
+    /// row it will take: the insert can wait for another transaction that holds the same address and has
+    /// not committed, and the address has its turn after every row and before the heads (MT-95, "An insert
+    /// that can meet another"). The new row has no turn: nobody can wait for a row that is not committed,
+    /// so its identifier may be lower or higher than the actor's. After this the transaction may take the
+    /// rows it makes for the new operator ([`PlatformTx::set_password`], [`PlatformTx::set_totp`]) and the
+    /// platform's head, and nothing else.
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::Unique`] when the address is taken, [`ErrorKind::Check`] for an address or a name the
-    /// table refuses, or another database error.
+    /// table refuses, [`ErrorKind::LockOrder`] when a head is already held, or another database error.
     pub async fn create_operator(&mut self, operator: &NewOperator) -> Result<(), Error> {
-        // A row this transaction inserts is its own until it commits.
-        self.held.take(Place::Operator, convert::uuid(&operator.id)?, Hold::Exclusive)?;
+        self.held.make_operator(convert::uuid(&operator.id)?)?;
         sqlx::query!(
             "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
              VALUES ($1, $2, $3, $4, 'epoch'::timestamptz + $5::bigint * interval '1 millisecond')",
@@ -484,12 +511,12 @@ impl PlatformTx {
 
     /// Disables an operator: they sign in nowhere, and every session of theirs stops at its next request
     /// (MT-37). `false` when there is no such operator or they are disabled already. The statement takes
-    /// the operator's row exclusively, so it waits for every change that operator has in flight, and each
-    /// change that comes after it sees it (MT-95).
+    /// the operator's row exclusively, as every change that operator makes does: it waits for those that
+    /// asked for the row before it, and each that asks after it waits for it and then sees it (MT-95).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::LockOrder`] when the row is held shared or a lock below it is held, or a database error.
+    /// [`ErrorKind::LockOrder`] when a lock below the row is held, or a database error.
     pub async fn disable_operator(&mut self, id: &Id, now_ms: u64) -> Result<bool, Error> {
         self.held.take(Place::Operator, convert::uuid(id)?, Hold::Exclusive)?;
         let done = sqlx::query!(
@@ -504,14 +531,14 @@ impl PlatformTx {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Sets or replaces an operator's password hash. It holds the operator's row exclusively, taking it if
-    /// this transaction has not, so a sign-in that is rechecking the old hash under that row has finished
-    /// first or sees the new one (MT-95).
+    /// Sets or replaces an operator's password hash. It holds the operator's row, taking it if this
+    /// transaction has not, so a sign-in that is rechecking the old hash under that row has finished first
+    /// or sees the new one (MT-95).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::ForeignKey`] when there is no such operator, [`ErrorKind::LockOrder`] when the
-    /// operator's row is held shared or a lock below it is held, or another database error.
+    /// [`ErrorKind::ForeignKey`] when there is no such operator, [`ErrorKind::LockOrder`] when a lock below
+    /// the operator's row is held and the row is not, or another database error.
     pub async fn set_password(&mut self, operator: &Id, hash: &PasswordHash, now_ms: u64) -> Result<(), Error> {
         let guard = convert::uuid(operator)?;
         self.guard_operator(guard).await?;
@@ -531,13 +558,12 @@ impl PlatformTx {
     }
 
     /// Sets or replaces an operator's TOTP seed, sealed for that operator's row. A replaced seed's
-    /// `last_step` is forgotten with it. Like [`PlatformTx::set_password`] it holds the operator's row
-    /// exclusively.
+    /// `last_step` is forgotten with it. Like [`PlatformTx::set_password`] it holds the operator's row.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::ForeignKey`] when there is no such operator, [`ErrorKind::LockOrder`] when the
-    /// operator's row is held shared or a lock below it is held, or another database error.
+    /// [`ErrorKind::ForeignKey`] when there is no such operator, [`ErrorKind::LockOrder`] when a lock below
+    /// the operator's row is held and the row is not, or another database error.
     pub async fn set_totp(&mut self, operator: &Id, seed: &Sealed, confirmed: bool, now_ms: u64) -> Result<(), Error> {
         let guard = convert::uuid(operator)?;
         self.guard_operator(guard).await?;
@@ -682,13 +708,12 @@ impl PlatformTx {
 
     /// Revokes every session of an operator but one: what a change of password does, so that whoever else
     /// held a session loses it. Returns how many were revoked. One statement changes several sessions here,
-    /// so it runs under the operator's row held exclusively, taking it if this transaction has not: two
-    /// such changes then never hold each other's sessions (MT-95).
+    /// so it runs under the operator's row, taking it if this transaction has not: two such changes then
+    /// never hold each other's sessions (MT-95).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::LockOrder`] when the operator's row is held shared or a lock below a session's is held,
-    /// or a database error.
+    /// [`ErrorKind::LockOrder`] when a lock below a session's is held, or a database error.
     pub async fn revoke_other_sessions(&mut self, operator: &Id, keep: &Id, now_ms: u64) -> Result<u64, Error> {
         self.guard_operator(convert::uuid(operator)?).await?;
         self.held.take(Place::Session, ONE, Hold::Exclusive)?;

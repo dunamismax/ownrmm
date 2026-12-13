@@ -41,10 +41,13 @@ pub(crate) fn any_port() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-pub(crate) fn config(database_url: &str) -> Config {
+/// The pool a test's server has unless the test asks for another.
+pub(crate) const POOL: u32 = 4;
+
+pub(crate) fn config(database_url: &str, pool_size: u32) -> Config {
     Config {
         database_url: Secret::new(database_url.to_owned()),
-        pool_size: 4,
+        pool_size,
         agent_listen: any_port(),
         operator_listen: any_port(),
         agent_proxy_secret: Secret::new(AGENT_MARK.to_owned()),
@@ -96,14 +99,26 @@ impl TestServer {
         extra_agent_routes: Vec<Route>,
         extra_operator_routes: Vec<Route>,
     ) -> Self {
+        Self::start_sized(bounds, database_url, POOL, extra_agent_routes, extra_operator_routes).await
+    }
+
+    /// [`TestServer::start_on_both`], with a pool of `pool_size` connections: for a test that parks several
+    /// requests in their transactions at once, each of which holds one.
+    pub(crate) async fn start_sized(
+        bounds: Bounds,
+        database_url: &str,
+        pool_size: u32,
+        extra_agent_routes: Vec<Route>,
+        extra_operator_routes: Vec<Route>,
+    ) -> Self {
         let (log, captured) = Log::captured();
         let mut agent_routes = routes::agent_routes();
         agent_routes.extend(extra_agent_routes);
         let mut operator_routes = routes::operator_routes();
         operator_routes.extend(extra_operator_routes);
-        let running = start_with_routes(&config(database_url), bounds, log, agent_routes, operator_routes)
-            .await
-            .expect("the server starts");
+        let config = config(database_url, pool_size);
+        let running =
+            start_with_routes(&config, bounds, log, agent_routes, operator_routes).await.expect("the server starts");
         Self { running, log: captured }
     }
 

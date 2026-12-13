@@ -20,7 +20,8 @@
 //! - [`Cleared::platform_change`], [`Cleared::tenant_change`], [`Cleared::tenant_creation`] and
 //!   [`Signed::change`] begin the transaction a change commits in. Each takes the locks on the rows the
 //!   authority rests on, in the order of MT-95, reads those rows again under the locks and the clock after
-//!   them, and judges as the gate did. [`Change::commit`] then locks the audit chain heads, which are the
+//!   them, and judges as the gate did. The actor's own rows are taken exclusively (Q-79): one operator's
+//!   changes run one at a time, and a sign-out or a disabling waits for those that asked before it. [`Change::commit`] then locks the audit chain heads, which are the
 //!   last locks, reads the clock once more and judges every limit of time against it, and only then commits.
 //! - [`Cleared::platform_read`] and [`Cleared::tenant_read`] begin a transaction that only reads, on one
 //!   snapshot: who is asking and what they are shown are read as of one moment, and no lock is taken.
@@ -180,8 +181,9 @@ pub(crate) struct Reading<T> {
 
 impl Signed {
     /// Begins the transaction of a change an operator makes to their own session: a sign-out, a step-up.
-    /// It locks the operator's row shared and the session's row exclusively, reads both again and judges
-    /// the session at a clock read after the locks.
+    /// It locks the operator's row and the session's row, exclusively as every change does (MT-95, Q-79),
+    /// reads both again and judges the session at a clock read after the locks. It waits there for the
+    /// operator's changes that asked before it, and those that ask after it wait for it.
     ///
     /// # Errors
     ///
@@ -190,7 +192,7 @@ impl Signed {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
         let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
         let session = tx
-            .lock_actor(&self.session.operator.id, &self.session.id, (Hold::Shared, Hold::Exclusive))
+            .lock_actor(&self.session.operator.id, &self.session.id)
             .await
             .map_err(failed)?
             .ok_or(Refusal::Unauthenticated)?;
@@ -247,24 +249,19 @@ impl Cleared {
     }
 
     /// Begins the transaction of a change to the platform's rows, or to the operator's own account, and
-    /// judges the request again under its locks (MT-95). `operator` is how the operator's row is held:
-    /// shared for a change the operator makes, exclusive for one that changes their factors or ends other
-    /// sessions of theirs.
+    /// judges the request again under its locks (MT-95). The actor's rows are held exclusively, so the
+    /// change may go on to change the operator's factors or end other sessions of theirs.
     ///
     /// # Errors
     ///
     /// The gate's answers, as of now: [`Refusal::Unauthenticated`] for a session that has ended,
     /// [`Refusal::PermissionDenied`] for a role that may not, [`Refusal::StepUpRequired`] for a proof that
     /// is missing or stale; or a database failure.
-    pub(crate) async fn platform_change(&self, state: &Shared, operator: Hold) -> Result<Change<PlatformTx>, Refusal> {
+    pub(crate) async fn platform_change(&self, state: &Shared) -> Result<Change<PlatformTx>, Refusal> {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
         let (operator_id, session_id) = self.ids();
         let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
-        let session = tx
-            .lock_actor(operator_id, session_id, (operator, Hold::Shared))
-            .await
-            .map_err(failed)?
-            .ok_or(Refusal::Unauthenticated)?;
+        let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
         // The clock is read after the locks, and so after every wait for them.
         let now_ms = state.wall.now_ms();
         let role = role_outside_a_tenant(session.operator.is_super_admin);
@@ -296,11 +293,7 @@ impl Cleared {
         }
         let (operator_id, session_id) = self.ids();
         let mut tx = scope.begin(&state.db).await.map_err(failed)?;
-        let session = tx
-            .lock_actor(operator_id, session_id, (Hold::Shared, Hold::Shared))
-            .await
-            .map_err(failed)?
-            .ok_or(Refusal::Unauthenticated)?;
+        let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
         let archived = tx.lock_tenant(tenant).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
         let role = if session.operator.is_super_admin {
             if archived {
@@ -334,11 +327,7 @@ impl Cleared {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
         let (operator_id, session_id) = self.ids();
         let mut tx = scope.begin(&state.db).await.map_err(failed)?;
-        let session = tx
-            .lock_actor(operator_id, session_id, (Hold::Shared, Hold::Shared))
-            .await
-            .map_err(failed)?
-            .ok_or(Refusal::Unauthenticated)?;
+        let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
         let now_ms = state.wall.now_ms();
         let role = role_outside_a_tenant(session.operator.is_super_admin);
         let standing = Standing::decided(session, self.action, role, self.facts, self.signed.limits())?;

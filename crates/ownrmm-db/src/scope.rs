@@ -289,21 +289,16 @@ impl TenantTx {
         Ok(())
     }
 
-    /// Locks the rows of whoever is acting, as [`crate::PlatformTx::lock_actor`] does: the platform's rows
-    /// about the actor come before any row of a tenant (MT-95).
+    /// Locks the rows of whoever is acting, exclusively, as [`crate::PlatformTx::lock_actor`] does: the
+    /// platform's rows about the actor come before any row of a tenant (MT-95).
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] when a lock below these in MT-95's list is already held, or a database
     /// error.
-    pub async fn lock_actor(
-        &mut self,
-        operator: &Id,
-        session: &Id,
-        holds: (Hold, Hold),
-    ) -> Result<Option<Session>, Error> {
+    pub async fn lock_actor(&mut self, operator: &Id, session: &Id) -> Result<Option<Session>, Error> {
         let (operator, session) = (convert::uuid(operator)?, convert::uuid(session)?);
-        authority::lock_actor(&mut self.tx, &mut self.held, operator, session, holds).await
+        authority::lock_actor(&mut self.tx, &mut self.held, operator, session, None).await.map(|(actor, _)| actor)
     }
 
     /// What [`TenantTx::lock_actor`] reads, with no lock: for a transaction from

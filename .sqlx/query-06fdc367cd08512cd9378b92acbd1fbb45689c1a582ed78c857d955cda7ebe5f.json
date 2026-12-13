@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, email, display_name, is_super_admin, disabled_at IS NOT NULL AS \"disabled!\"\n                   FROM app.operators\n                   WHERE id = $1 FOR SHARE",
+  "query": "SELECT id, email, display_name, is_super_admin, disabled_at IS NOT NULL AS \"disabled!\"\n           FROM app.operators\n           WHERE id = $1\n           FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -67,5 +67,5 @@
       null
     ]
   },
-  "hash": "dfdf4e033f3c295c4c3d05ce3325594ba32f07e15004f057dccb0fccffa7ed57"
+  "hash": "06fdc367cd08512cd9378b92acbd1fbb45689c1a582ed78c857d955cda7ebe5f"
 }

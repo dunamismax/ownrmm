@@ -50,6 +50,17 @@ impl World {
         Some(Self { database, server, db })
     }
 
+    /// [`World::start`], with a server whose pool holds `pool_size` connections. A request that waits for a
+    /// row holds one while it waits, and the gate needs one for every request that arrives: a test that
+    /// parks `n` requests behind a held one asks for `n + 2`.
+    pub(crate) async fn start_with_pool(bounds: Bounds, pool_size: u32) -> Option<Self> {
+        let database = TestDatabase::create().await?;
+        let url = database.web_url();
+        let server = TestServer::start_sized(bounds, &url, pool_size, Vec::new(), Vec::new()).await;
+        let db = database.connect(2).await;
+        Some(Self { database, server, db })
+    }
+
     pub(crate) fn state(&self) -> &AppState {
         &self.server.running.state
     }

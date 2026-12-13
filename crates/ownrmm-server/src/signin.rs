@@ -20,7 +20,7 @@ use axum::http::header::SET_COOKIE;
 use axum::response::Response;
 use ownrmm_db::credentials::{SealedPlace, TotpSeed};
 use ownrmm_db::platform::{self, NewSession, Operator, PlatformTx};
-use ownrmm_db::{AuditRecord, Hold, cross_tenant};
+use ownrmm_db::{AuditRecord, cross_tenant};
 use ownrmm_proto::api::{
     CREDENTIAL_REQUEST_BYTES, OperatorSelf, SessionInfo, SignInRequest, StepUpRequest, TenantMembership,
 };
@@ -155,14 +155,15 @@ async fn try_sign_in(state: &Shared, client: ClientKey, request_body: Body) -> R
     let password_matches = password::check(state, hash.clone(), request.password).await;
 
     // The hash took time, and the request waited its turn for it. Signing in is a protected change (MT-95):
-    // what was read before that wait is read again now, under the operator's row, which every change of a
-    // factor holds exclusively. A password verified before a concurrent change creates no session.
+    // what was read before that wait is read again now, under the operator's row, which this takes
+    // exclusively, as every change of that operator does (Q-79). A password verified before a concurrent
+    // change creates no session, and a sign-in that asks for the row after a disabling waits for it.
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
     let (reason, known) = match operator {
         None => ("unknown_account", None),
         Some(operator) => {
-            let locked = tx.lock_operator(&operator.id, Hold::Shared).await.map_err(failed)?;
+            let locked = tx.lock_operator(&operator.id).await.map_err(failed)?;
             let stored = tx.password_hash(&operator.id).await.map_err(failed)?;
             let reason = if locked.as_ref().is_none_or(|locked| locked.disabled) {
                 "disabled"
@@ -250,8 +251,9 @@ pub async fn sign_out(State(state): State<AppState>, Extension(signed): Extensio
 async fn try_sign_out(state: &Shared, signed: &Signed) -> Result<Response, Refusal> {
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let operator = &signed.session.operator.id;
-    // The session's row is held exclusively, so every change this session has in flight has finished, and
-    // every change that comes after waits for this and then finds the session gone (MT-95).
+    // The operator's row and the session's are held, so every change of the operator that asked before
+    // this has finished, and every change that asks after waits for this and then finds the session gone
+    // (MT-95).
     let mut change = signed.change(state).await?;
     let now_ms = change.now_ms;
     if change.tx.revoke_session(&signed.session.id, now_ms).await.map_err(failed)? {
@@ -283,8 +285,8 @@ async fn try_step_up(state: &Shared, signed: &Signed, request_body: Body) -> Res
     limited(&state.step_up_attempts, key, state.clock.monotonic_ms())?;
     let request: StepUpRequest = respond::read_json(request_body, CREDENTIAL_REQUEST_BYTES).await?;
 
-    // The body took time: the session is judged again under its locks, and its row is held exclusively,
-    // because an accepted code is written to it (MT-95).
+    // The body took time: the session is judged again under its locks. An accepted code is written to its
+    // row, which is held, as by every change (MT-95).
     let mut change = signed.change(state).await?;
     let actor = AuditActor::Operator(operator.id.clone());
     let detail = [("method", "totp"), ("session", signed.session.id.as_str())];

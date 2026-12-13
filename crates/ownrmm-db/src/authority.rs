@@ -12,6 +12,12 @@
 //! transaction remembers the last place it took a lock at, and a lock that would go back up the list, or
 //! strengthen one that is held, is refused before any statement is sent. A path that breaks the order
 //! fails the first test that walks it.
+//!
+//! **One operator at a time** (MT-95, Q-79). Whatever takes an operator's row or a session's row takes it
+//! exclusively: neither has a sharer. One operator's changes, sign-ins and whatever changes that operator
+//! therefore run one after the other, and what withdraws the operator's authority waits for those that
+//! asked for the row before it and not for those that ask after. A tenant's row is still shared by every
+//! change in the tenant ([`Hold`]).
 
 use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
@@ -21,7 +27,8 @@ use crate::error::{Error, ErrorKind};
 use crate::platform::{Operator, Session};
 use crate::scope::Role;
 
-/// How a transaction holds a row (MT-95, "The modes").
+/// How a transaction holds a row (MT-95, "The modes"). A caller chooses it for a tenant's row alone: an
+/// operator's row and a session's row are always held exclusively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Hold {
     /// `FOR SHARE`: the row cannot change until this transaction ends, and others may hold it too.
@@ -50,6 +57,10 @@ pub(crate) enum Place {
     Role,
     /// 11: a job.
     Job,
+    /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
+    /// index, for another transaction that holds the same address and has not committed. Its turn is after
+    /// every row and before the heads (MT-95, "An insert that can meet another").
+    OperatorAddress,
     /// 12: the tenant's audit chain head.
     TenantHead,
     /// 13: the platform's audit chain head.
@@ -67,6 +78,9 @@ pub(crate) const ONE: Uuid = Uuid::nil();
 #[derive(Debug, Default)]
 pub(crate) struct Held {
     rows: Vec<(Place, Uuid, Hold)>,
+    /// The operators this transaction inserted. Nobody can wait for a row that is not committed, so such a
+    /// row and the rows made for it have no turn in the order.
+    made: Vec<Uuid>,
 }
 
 fn out_of_order(context: &'static str) -> Error {
@@ -90,6 +104,11 @@ impl Held {
             // A row this transaction holds is not waited for again; it is never strengthened.
             return if hold > have { Err(out_of_order("a held lock would be strengthened")) } else { Ok(()) };
         }
+        if matches!(place, Place::Password | Place::Totp) && self.made.contains(&key) {
+            // A row made for an operator this transaction inserted: nobody else can hold it or wait for it.
+            self.rows.push((place, key, hold));
+            return Ok(());
+        }
         if let Some((last, of, _)) = self.rows.iter().max_by_key(|(at, of, _)| (*at, *of)) {
             // Operators' rows are taken in ascending order of identifier. Rows of the other kinds are
             // serialized by the one row above them, so only their place counts.
@@ -99,6 +118,28 @@ impl Held {
             }
         }
         self.rows.push((place, key, hold));
+        Ok(())
+    }
+
+    /// Notes an operator this transaction is about to insert: the address, which is what another
+    /// transaction can hold or wait for, and the new row, which is this transaction's own.
+    ///
+    /// The address has its turn late, after every row and before the heads, so an operator is inserted
+    /// when the transaction holds every other row it will take: a row asked for afterwards is refused,
+    /// unless it is a head or a row made for the new operator. The new row has no turn among operators'
+    /// rows, whichever identifier is the lower, and is noted as held exclusively, so that it is the guard of
+    /// the rows made for it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a head is already held.
+    pub(crate) fn make_operator(&mut self, operator: Uuid) -> Result<(), Error> {
+        // The address is noted by the operator it is for: a second one made later has a turn of its own.
+        self.take(Place::OperatorAddress, operator, Hold::Exclusive)?;
+        if self.held(Place::Operator, operator).is_none() {
+            self.rows.push((Place::Operator, operator, Hold::Exclusive));
+        }
+        self.made.push(operator);
         Ok(())
     }
 
@@ -115,38 +156,30 @@ impl Held {
     }
 }
 
-/// Locks an operator's row and reads it. `None` when there is no such operator.
+/// Locks an operator's row, exclusively, and reads it. `None` when there is no such operator. An
+/// operator's row has no sharer (MT-95, Q-79): whoever asks for it waits for everyone who asked before.
 pub(crate) async fn lock_operator(
     connection: &mut PgConnection,
     held: &mut Held,
     operator: Uuid,
-    hold: Hold,
 ) -> Result<Option<Operator>, Error> {
-    held.take(Place::Operator, operator, hold)?;
-    macro_rules! locked {
-        ($mode:literal) => {
-            sqlx::query!(
-                r#"SELECT id, email, display_name, is_super_admin, disabled_at IS NOT NULL AS "disabled!"
-                   FROM app.operators
-                   WHERE id = $1 "#
-                    + $mode,
-                operator
-            )
-            .fetch_optional(&mut *connection)
-            .await?
-            .map(|row| Operator {
-                id: convert::id(row.id),
-                email: row.email,
-                display_name: row.display_name,
-                is_super_admin: row.is_super_admin,
-                disabled: row.disabled,
-            })
-        };
-    }
-    Ok(match hold {
-        Hold::Shared => locked!("FOR SHARE"),
-        Hold::Exclusive => locked!("FOR NO KEY UPDATE"),
-    })
+    held.take(Place::Operator, operator, Hold::Exclusive)?;
+    let row = sqlx::query!(
+        r#"SELECT id, email, display_name, is_super_admin, disabled_at IS NOT NULL AS "disabled!"
+           FROM app.operators
+           WHERE id = $1
+           FOR NO KEY UPDATE"#,
+        operator
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(row.map(|row| Operator {
+        id: convert::id(row.id),
+        email: row.email,
+        display_name: row.display_name,
+        is_super_admin: row.is_super_admin,
+        disabled: row.disabled,
+    }))
 }
 
 /// A session's row as it reads under its lock.
@@ -159,36 +192,29 @@ struct SessionRow {
     revoked: bool,
 }
 
+/// Locks a session's row, exclusively, and reads it. A session's row has no sharer either.
 async fn lock_session(
     connection: &mut PgConnection,
     held: &mut Held,
     session: Uuid,
-    hold: Hold,
 ) -> Result<Option<SessionRow>, Error> {
-    held.take(Place::Session, session, hold)?;
-    macro_rules! locked {
-        ($mode:literal) => {
-            sqlx::query_as!(
-                SessionRow,
-                r#"SELECT operator_id AS operator,
-                          (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
-                          (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
-                          (extract(epoch FROM last_seen_at) * 1000)::bigint AS "last_seen_ms?",
-                          (extract(epoch FROM step_up_at) * 1000)::bigint AS "step_up_ms?",
-                          revoked_at IS NOT NULL AS "revoked!"
-                   FROM app.sessions
-                   WHERE id = $1 "#
-                    + $mode,
-                session
-            )
-            .fetch_optional(&mut *connection)
-            .await?
-        };
-    }
-    Ok(match hold {
-        Hold::Shared => locked!("FOR SHARE"),
-        Hold::Exclusive => locked!("FOR NO KEY UPDATE"),
-    })
+    held.take(Place::Session, session, Hold::Exclusive)?;
+    let row = sqlx::query_as!(
+        SessionRow,
+        r#"SELECT operator_id AS operator,
+                  (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                  (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                  (extract(epoch FROM last_seen_at) * 1000)::bigint AS "last_seen_ms?",
+                  (extract(epoch FROM step_up_at) * 1000)::bigint AS "step_up_ms?",
+                  revoked_at IS NOT NULL AS "revoked!"
+           FROM app.sessions
+           WHERE id = $1
+           FOR NO KEY UPDATE"#,
+        session
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(row)
 }
 
 fn session_from(id: Uuid, operator: Operator, row: &SessionRow) -> Result<Session, Error> {
@@ -202,26 +228,42 @@ fn session_from(id: Uuid, operator: Operator, row: &SessionRow) -> Result<Sessio
     })
 }
 
-/// Locks the rows of whoever is acting, the operator's and then the session's, and reads both under the
-/// locks. `None` when the session cannot act: there is no such operator or session, the session is another
-/// operator's or is revoked, or the operator is disabled. The locks that could be taken are held all the
-/// same, until the transaction ends.
+/// Locks the rows of whoever is acting, the operator's and then the session's, both exclusively, and reads
+/// both under the locks. The first of the pair is `None` when the session cannot act: there is no such
+/// operator or session, the session is another operator's or is revoked, or the operator is disabled. The
+/// locks that could be taken are held all the same, until the transaction ends.
+///
+/// `other` is a second operator, whom the change is made to. A session's row comes after every operator's
+/// in MT-95's list, so that operator's row is taken here and not afterwards: before the actor's when its
+/// identifier is the lower, and between the actor's row and the session's when it is the higher. The second
+/// of the pair is that operator as their row reads under its lock, or `None` when `other` is `None` or names
+/// nobody. When `other` is the actor, the one row is taken once.
 pub(crate) async fn lock_actor(
     connection: &mut PgConnection,
     held: &mut Held,
     operator: Uuid,
     session: Uuid,
-    holds: (Hold, Hold),
-) -> Result<Option<Session>, Error> {
-    let found = lock_operator(connection, held, operator, holds.0).await?;
-    let row = lock_session(connection, held, session, holds.1).await?;
-    let (Some(found), Some(row)) = (found, row) else {
-        return Ok(None);
-    };
-    if found.disabled || row.revoked || row.operator != operator {
-        return Ok(None);
+    other: Option<Uuid>,
+) -> Result<(Option<Session>, Option<Operator>), Error> {
+    let mut target = None;
+    if let Some(other) = other.filter(|other| *other < operator) {
+        target = lock_operator(connection, held, other).await?;
     }
-    session_from(session, found, &row).map(Some)
+    let found = lock_operator(connection, held, operator).await?;
+    if other == Some(operator) {
+        target.clone_from(&found);
+    }
+    if let Some(other) = other.filter(|other| *other > operator) {
+        target = lock_operator(connection, held, other).await?;
+    }
+    let row = lock_session(connection, held, session).await?;
+    let actor = match (found, row) {
+        (Some(found), Some(row)) if !found.disabled && !row.revoked && row.operator == operator => {
+            Some(session_from(session, found, &row)?)
+        }
+        _ => None,
+    };
+    Ok((actor, target))
 }
 
 /// Locks one session's row, with no row of its operator: what a renewal does, which changes that one row
@@ -232,7 +274,7 @@ pub(crate) async fn lock_session_alone(
     held: &mut Held,
     session: Uuid,
 ) -> Result<Option<LockedSession>, Error> {
-    let row = lock_session(connection, held, session, Hold::Exclusive).await?;
+    let row = lock_session(connection, held, session).await?;
     row.filter(|row| !row.revoked)
         .map(|row| {
             Ok(LockedSession {
@@ -375,6 +417,7 @@ mod tests {
             Place::Tenant,
             Place::Role,
             Place::Job,
+            Place::OperatorAddress,
             Place::TenantHead,
             Place::PlatformHead,
         ];
@@ -426,6 +469,58 @@ mod tests {
         // Shared and then exclusive is how two transactions come to wait for each other.
         assert!(refused(held.take(Place::Operator, id(1), Hold::Exclusive)));
         assert_eq!(held.rows.len(), 3);
+    }
+
+    #[test]
+    fn mt_95_a_new_operator_has_an_address_with_a_late_turn_and_a_row_with_none() {
+        // After the actor's rows, whichever identifier is the lower: the new row is nobody's to wait for.
+        for (actor, made) in [(id(5), id(2)), (id(2), id(5))] {
+            let mut held = Held::default();
+            held.take(Place::Operator, actor, Hold::Exclusive).expect("the actor's row");
+            held.take(Place::Session, id(9), Hold::Exclusive).expect("the actor's session");
+            held.make_operator(made).expect("after the actor's rows");
+            // The new row is the guard of the rows made for it, and those have no turn either.
+            held.require_exclusive(Place::Operator, made).expect("the maker holds the new row");
+            held.take(Place::Password, made, Hold::Exclusive).expect("a row made for the new operator");
+            held.take(Place::Totp, made, Hold::Exclusive).expect("another");
+            // Everything else has had its turn: the address came after it. The actor's own factor rows,
+            // another operator's row, a session, the platform's one row and a row of a tenant are refused.
+            assert!(refused(held.take(Place::Password, actor, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Totp, actor, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Operator, id(7), Hold::Exclusive)));
+            assert!(refused(held.take(Place::Session, id(8), Hold::Exclusive)));
+            assert!(refused(held.take(Place::PlatformState, ONE, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Tenant, id(3), Hold::Shared)));
+            assert!(refused(held.take(Place::Job, ONE, Hold::Exclusive)));
+            // The rows it holds already are asked for again freely, and the heads are still to come.
+            held.take(Place::Operator, actor, Hold::Exclusive).expect("held already");
+            held.take(Place::Session, id(9), Hold::Exclusive).expect("held already");
+            held.take(Place::TenantHead, ONE, Hold::Exclusive).expect("a head");
+            held.take(Place::PlatformHead, ONE, Hold::Exclusive).expect("the last lock");
+        }
+
+        // Created before the actor's rows, the actor's rows would be asked for after the address.
+        let mut held = Held::default();
+        held.make_operator(id(5)).expect("nothing is held yet");
+        assert!(refused(held.take(Place::Operator, id(2), Hold::Exclusive)));
+        assert!(refused(held.take(Place::Operator, id(7), Hold::Exclusive)));
+        assert!(refused(held.take(Place::Session, id(9), Hold::Exclusive)));
+
+        // The first operator of an instance: under the platform's one row, and then its own factor rows.
+        let mut held = Held::default();
+        held.take(Place::PlatformState, ONE, Hold::Exclusive).expect("place 1");
+        held.make_operator(id(4)).expect("the first operator");
+        held.take(Place::Password, id(4), Hold::Exclusive).expect("its password");
+        held.take(Place::Totp, id(4), Hold::Exclusive).expect("its seed");
+        held.take(Place::PlatformHead, ONE, Hold::Exclusive).expect("the head");
+        // No operator is made once a head is held.
+        assert!(refused(held.make_operator(id(6))));
+        // A second operator made by one transaction waits at one more address, and is its own as well.
+        let mut held = Held::default();
+        held.make_operator(id(4)).expect("one");
+        held.make_operator(id(3)).expect("two");
+        held.take(Place::Totp, id(3), Hold::Exclusive).expect("made for the second");
+        held.take(Place::Password, id(4), Hold::Exclusive).expect("made for the first");
     }
 
     #[test]
