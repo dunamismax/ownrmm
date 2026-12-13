@@ -11,15 +11,15 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | | |
 | --- | --- |
 | **Current phase** | **Phase 1 · The core slice**, in progress: `P1.1` (the server's security baseline) and `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) are built. Follow-up tests for freshness and request bounds remain open. `P1.2` was split: passkeys and the routes that manage operators are `P1.2b`. Phase 0 closed on 2026-12-11, when `P0.7` put the site live at https://ownrmm.com. |
-| **Next step** | `P1.2t` fixes the reproduced HTTP Date boundary failure in TM-25. A different reader can take `P1.2r` alongside it and Track O can take `P1.2f`. Land contract changes before consumers. |
+| **Next step** | `P1.2r`, the independent spec reading, landed on 2026-12-13. `P1.2t` (the HTTP Date boundary in TM-25's comparison) and `P1.2f` (CI's filter) are the next landings, each from its own session. After them, `P1.2s` writes MT-95's lock order into the spec before its code, and `P1.4a` writes the start grant's frames and has them read. Land contract changes before consumers. |
 | **In progress** | No active step. No lab is reserved. |
 | **Background run** | Local checks finished. Check CI on arrival. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
-| **Waiting on the owner** | Phase 1 can proceed. Before lab work confirm Q-21 aliases, snapshots and host permissions privately. P1.9 needs Q-34 hostnames, the owner-staged zone credential, separate DNS approvals, the place for sealing keys under Q-48, and the Q-42 choice. P4.4c brings the CI signing design back to the owner (Q-49). |
+| **Waiting on the owner** | Phase 1 can proceed. Before lab work confirm Q-21 aliases, snapshots and host permissions privately. P1.9 needs Q-34 hostnames, the owner-staged zone credential, separate DNS approvals, the place for sealing keys under Q-48, and the Q-42 choice. P4.4c brings the CI signing design back to the owner (Q-49). Q-55 to Q-58 are new defaults from the spec reading: none blocks. |
 | **Live site** | [ownrmm.com](https://ownrmm.com) and the host's current symlink both identify `917f96f` (checked 2026-12-12). The server is undeployed. [Site runbook](deploy/site/README.md) |
 | **Host follow-up** | The host's backup of 2026-12-12 restored ownrmm.com's files; its failures were in other projects, which are outside this repository. A host address or DNS change can strand the site, and is an owner gate (Q-7). |
 | **`main`** | The protocol and manifest checks, PostgreSQL tenant isolation, job queue and audit chains are built. The server has two guarded loopback listeners, with health and ten operator API routes covering sign-in, sessions, step-up, password changes, tenants, roles and audit logs. The CLI can bootstrap the first operator and verify the audit chains. The agent, policy engine and operator console are placeholders, and the static public site is live. |
-| **Last updated** | 2026-12-12, review against `5d8b880`. Five incoming runs passed, newest filter only. PostgreSQL 18.7 Rust gate passed on repeat. A timed TM-25 rerun isolated the Date difference. |
+| **Last updated** | 2026-12-13, `P1.2r`: the 2026-12-12 amendments to the three specs were read independently and corrected (prose only, no code). MT-80's table test passed against the changed document. `P1.2t`'s `Remaining:` line keeps the TM-25 reproduction. |
 
 ## The 1.0 product
 
@@ -179,6 +179,10 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-52 | Can the lab matrix be proved? | **Decided (2026-12-12), as the default proposed:** Q-21 describes planned machines. Confirm access and reset permissions for each host before changes. Leave unsupported hardware and missing OS evidence open. Never substitute production or assume physical machines meet the VM definition. | P1.6, P7.4 |
 | Q-53 | When can an automatic job run in signed mode? | **Decided (2026-12-12), as the default proposed:** deny until an independent signature covers that execution, target, parameters, expiry and anti-replay state. No secret schedules under Q-39. | P2.7, P4.6 |
 | Q-54 | **May a device key held in a TPM use another algorithm than Ed25519?** D-11 makes every device identity an Ed25519 key, and PR-20 to PR-26 verify only that family. Most TPM 2.0 chips make ECDSA P-256 and RSA keys, and few or none make Ed25519, so `P15.2`'s non-exportable TPM key cannot meet D-11 on most hardware. The choices are a second key family (P-256) for TPM-held keys, which changes D-11 and the protocol, or keeping Ed25519 with the TPM only protecting the key at rest, which gives up non-exportability. | **Default, not yet decided:** device keys stay software Ed25519 keys under D-11, and `P15.2` does not start until the owner decides. Nothing before 2.0 depends on it. | P15.2 |
+| Q-55 | **How does a device that the server forgot come back?** A restore to before a device's enrollment forgets it: its agent gets `4401`, has not been told it is revoked, and PR-133 forbids it to enroll again whatever token it is given. | **Default, not yet decided:** only by a deliberate local reset by an administrator of the machine, which discards the `device_id` and the key and enrolls as a new device. A token alone never moves an agent that holds a `device_id`. The alternative, letting `4401` with a new token enroll again, saves a visit and lets a stray token on an enrolled machine make a second device. The restore's change record (Q-48) should carry enrollments, so that this is rare. | P1.5, P6.3 |
+| Q-56 | **After a restore, do the jobs that were still queued in the backup run?** A backup cannot say what was delivered after it was taken. The agent's journal stops a second run unless it was lost in the same period. | **Default, not yet decided:** no. A restored server ends every unfinished job as `lost` and offers none in full; an operator starts them again, and a late result from an agent still corrects the record (`docs/spec/protocol.md`, PR-148). | P1.4c, P1.9b, P6.3 |
+| Q-57 | **Does a probation that fails only because the server could not be reached bar the release?** PR-151 rolls back on any uncertainty and bars the version until a higher verified release is installed, so a deploy that collides with a rollout bars a good release on the agents it caught. | **Default, not yet decided:** yes, as PR-151 says. The agent begins a swap only on a live connection, which narrows the window, and `P4.5a` measures how often it happens. The alternative is to tell an unreachable server from a failed check, which a broken release could imitate. | P4.5a |
+| Q-58 | **Does changing or removing any sign-in factor end the operator's other sessions?** Changing the password already does (`P1.2a`). A passkey or a TOTP seed that is removed or replaced may be the one an attacker's session was made with. | **Default, not yet decided:** yes, for every factor (`docs/spec/multi-tenancy.md`, MT-95). It adds a check and removes none. | P1.2k |
 
 The later owner limit in Q-15 supersedes 20. Use a pool of **at most 10** and count the listener and any candidate within the role limit of 12. Q-42 marks authenticate the proxy. They cannot prevent local socket exhaustion. Q-3 prices and Q-21 availability are dated observations to recheck at use.
 
@@ -271,10 +275,6 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A test sends each of the six sign-in refusals over real HTTP, across the boundary between two seconds of the clock, and also concurrently. Only the test fixture controls the transport time (the HTTP `Date` header); the server's code does not. The comparison keeps byte equality for every header and the body, and still checks that the status is identical, that each attempt computes exactly one password hash, and that the audit reasons match. A test shows that the running server still sends a valid `Date` header. Another test changes a header on purpose and shows that the comparison still fails. Check the MT-87 comparison, which works the same way, for the same problem.
   - Remaining: The first run of the gate failed at `signin.rs:235`. After 60 isolated passes and eight passing reruns of the server's tests, timed trial 24 reproduced it: only the `Date` header differed (16:58:01 against 16:58:02 GMT). Run `cargo test -p ownrmm-server --lib --locked tm_25_sign_in_answers_the_same` with the test database required, and make it run across a second boundary.
 
-- [ ] **P1.2r · Independent spec reading** · Track P · Depends on: P1.2a
-  - Spec: [review rule](AGENTS.md#8-conventions-and-invariants). Files: [protocol](docs/spec/protocol.md), [tenancy](docs/spec/multi-tenancy.md), [threat model](docs/spec/threat-model.md).
-  - [ ] A reader who is not the author reads the 2026-12-12 changes to the specs and the rules PR-145 to PR-152, MT-95 to MT-98 and TM-51 to TM-56, and checks them against the earlier rules. The reader follows each of these cases through the rules: lost replies, restores with the same ID, cancellation, a server restart, races on credentials, clock changes and the retirement of a key. The reader records corrections in the last section of each spec. Every label that says a reading is pending is resolved before any code that depends on that spec is written. A contract written later still needs an independent reading of its own.
-
 - [ ] **P1.2f · Run Rust checks for embedded files** · Track O · Depends on: P0.2
   - Spec: [CI](AGENTS.md#ci), [TM-43](docs/spec/threat-model.md). Files: `scripts/{ci-filter,test-ci-filter}.sh`.
   - [ ] First write tests that show three gaps in the CI filter today. A change to `docs/spec/multi-tenancy.md` alone does not start the Rust jobs, although `authz.rs` embeds that file. Changes to `web/src/lib/api/types.ts` and to `web/scripts/lib/security-headers.js` do not start them either, although `api.rs` and `headers.rs` embed those files. Then make a change to any of the three files start the Rust jobs, and keep starting the web jobs for the two web files. A test compares every tracked file that Rust code embeds with what the filter outputs for it. A test makes the diff fail on purpose and requires that the filter then either starts every job or fails itself.
@@ -283,15 +283,16 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-43; [CI](AGENTS.md#ci). Files: `.github/workflows/ci.yml`, `scripts/{check-workflows,test-check-workflows}.sh`.
   - [ ] First write a test that shows `scripts/check-workflows.sh` accepts a service image named by a tag that can change, such as the current `postgres:18`. Then pin the official PostgreSQL 18 image by a digest that has been reviewed, and record the PostgreSQL server version that was tested. Make the checker fail on any service image that is not pinned. The existing checks of actions and of the token's permissions keep working as they do now.
 
-- [ ] **P1.2s · Close authority races** · Track P, D, S · Depends on: P1.2t, P1.2r
-  - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: authz, access, session, account, signin, platform.
+- [ ] **P1.2s · Close authority races** · Track P, D, S · Depends on: P1.2t, P1.2r (closed)
+  - Spec: TM-22 to TM-25, TM-51; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: authz, access, session, account, signin, platform.
   - [ ] First write tests that hold a request body, or a transaction lock, past each limit: the five-minute step-up proof, the 60-minute idle limit and the 12-hour session limit. While each is held, another request rotates the password, demotes the operator, disables the operator or signs out. The tests prove that a request at exactly a limit is denied, that a password verified before a concurrent change cannot create a session, and that a late update of the last-activity time cannot revive an expired session. The server rechecks authority after every wait (MT-95). A test shows that polling alone never renews a session (Q-45).
+  - Note (from `P1.2r`): MT-95 asked for a documented lock order and gave none. The reading fixed three points of it; write the whole order into MT-95 before any code, with the rows of roles in it. MT-95 now also asks for locks that conflict with the withdrawal (a read alone does not serialize under Read Committed), treats signing in as a protected change, denies at equality and when a time is ahead of the server's clock, and says the losing action answers as the gate would.
 
 - [ ] **P1.2g · Bound request lifetime** · Track S · Depends on: P1.2t
   - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: listener, guard, password, security.
   - [ ] Tests hold the headers, the body and the upgrade of a request, each one separately, on both listeners. The server sets a finite deadline and a concurrency bound for each, and tests prove them, including for a chunked body. A test disconnects the client while its password is being hashed, and counts the blocking workers that are actually running: each one counts against the permit limit until its hash completes. While all of this is held, a new health request must still succeed.
 
-- [ ] **P1.2c · Specify operator setup and passkeys** · Track P · Depends on: P1.2r
+- [ ] **P1.2c · Specify operator setup and passkeys** · Track P · Depends on: P1.2r (closed)
   - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: operator API and MT-71,98.
   - [ ] Write and publish test fixtures, checked against [WebAuthn](https://www.w3.org/TR/webauthn-3/), for ES256 and RS256, the relying party ID (RP ID), the exact origin, the purpose, user presence and user verification, credential ownership, the challenge's lifetime and recovery. Before choosing how to verify assertions, review the license and the verifier. The server rejects an unsupported algorithm or extension safely.
 
@@ -308,6 +309,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: account, routes, step-up.
   - [ ] An operator adds and removes their own passkeys and replaces their own TOTP seed, each with step-up (MT-71) and each one audit entry. Replacing a seed does not lock out an operator who abandons it half-way.
   - [ ] The server replaces an old factor only after the operator proves possession of the new one. A setup that is still pending expires, and it cannot be used to sign in. Removals that run concurrently cannot remove the operator's last usable sign-in method.
+  - Note (from `P1.2r`): MT-95 says that changing or removing any sign-in factor ends the operator's other sessions, as a password change does. It is a default the owner has not confirmed (Q-58).
 
 - [ ] **P1.2i · Sign in and confirm with passkeys** · Track S · Depends on: P1.2k, P1.2g
   - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: signin, session, routes.
@@ -324,13 +326,15 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Note (from `P1.2a`, to decide here): the WebAuthn crate. `webauthn-rs` is MPL-2.0 and links OpenSSL, and `AGENTS.md` section 12 lets nothing under a copyleft license into the server, so the choice is between a permissively licensed crate and verifying an assertion here: ES256 (`-7`) with `p256` and RS256 (`-257`) for RSA-backed TPMs (many Windows Hello devices default to RS256, so accepting both avoids locking out Windows operators), a CBOR reader for the credential's key, and the checks of the WebAuthn specification written down first, as a spec is. Discoverable credentials let the sign-in page ask for no address, so it reveals nothing about accounts (TM-25). Which further algorithms to accept beside ES256 and RS256 is a question for the owner only if a device the owner uses needs another.
   - Note (from `P0.4`): `docs/security.md` names GitHub's private vulnerability reporting, and `P1.2a` turned the repository setting on (Q-36).
 
-- [ ] **P1.3a · Tenant lifecycle and site contracts** · Track P · Depends on: P1.2r
+- [ ] **P1.3a · Tenant lifecycle and site contracts** · Track P · Depends on: P1.2r (closed)
   - Spec: TM-1 to TM-7, TM-10 to TM-13; PR-27 to PR-53; MT-38 to MT-40, MT-95, MT-97. Touches: api, tenancy, protocol.
   - [ ] Write in the spec, for sites, enrollment, revocation, archive, the device list and the fleet: the permissions, the paths, the limits, the pagination and the audit deltas (the audit entries each change adds). Include the open routes and the duplicate-key event. Follow Q-46 (decided 2026-12-12) wherever a route returns a secret.
+  - Note (from `P1.2r`): PR-35 now says a repeat writes no audit entry, PR-36 says which devices it means, and PR-133 says the agent erases an abandoned pending key and what happens to a device the server forgot (Q-55). MT-7 and MT-39 changed for archived tenants: see `P1.3f`.
 
 - [ ] **P1.3b · Site storage and admission locks** · Track P, D · Depends on: P1.3a
   - Spec: TM-1 to TM-7, TM-10 to TM-13; PR-27 to PR-53; MT-38 to MT-40, MT-95, MT-97. Touches: sites, devices, cross_tenant, migrations.
   - [ ] Tests race each of these against the enrollment checks of PR-35 to PR-37: a token's final use, a revoked device, a failed audit write and an archive. Each test verifies that exactly one use is spent or none, and that the result is in exactly the right tenant, site and audit chain. Keep the token digests that PR-35 needs. Bound the storage each tenant can use, and measure the rows kept, refusals included. Store the duplicate-key alert durably before any notification is sent.
+  - Note (from `P1.2r`): the lock order's fixed points are in MT-95: the tenant's row, then a token, a device and a job, with the audit chain heads last.
 
 - [ ] **P1.3c · Site and token API** · Track S · Depends on: P1.3b, P1.2s, P1.2g
   - Spec: TM-1 to TM-7, TM-10 to TM-13; PR-27 to PR-53; MT-38 to MT-40, MT-95, MT-97. Touches: routes, tenant handlers, CLI.
@@ -349,8 +353,9 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A test races a revocation against the registration of a connection. A test replaces a connection and closes the old one late, then asserts that there is one live mapping and that the PR-51 alert was raised. Also test the resource limits before authentication, wrong signatures, the version pairs of PR-149, the `bye` frame at shutdown and close code `1012`.
 
 - [ ] **P1.3f · Revoke and archive** · Track P, D, S · Depends on: P1.3e
-  - Spec: TM-6, TM-23, TM-24, TM-32; PR-110 to PR-112, PR-139, PR-144; MT-7, MT-71, MT-95, MT-97, MT-98. Touches: tenant routes, revocation, archive and channel tests.
+  - Spec: TM-6, TM-23, TM-24, TM-32; PR-49, PR-110 to PR-112, PR-139, PR-144; MT-7, MT-39, MT-71, MT-95, MT-97, MT-98. Touches: tenant routes, revocation, archive and channel tests.
   - [ ] Through the operator API, revoke one device and archive one of two tenants. A request without the required proof is refused. Race each against an enrollment in flight. Verify that the connection closes at once, a reconnect is denied, the history is kept and can only be read, and the other tenant is not affected.
+  - Note (from `P1.2r`): code to change here, found by the reading and not changed by it: `app.x_device_tenant` (`crates/ownrmm-db/migrations/0003_cross_tenant.sql`) skips an archived tenant, so a revoked device of one gets `4401`. MT-7 and MT-39 now say it must not skip, so that the handshake ends in `4403`. Change it in a new migration, with `docs/schema.md`'s row for the function. MT-97 also says an archive ends jobs as `revoked`, closes channels with `4403`, and writes one counting entry in each chain.
 
 - [ ] **P1.3 · Enrollment and the agent channel** · Track D, S · Depends on: P1.3f
   - Spec: TM-1 to TM-7, TM-10 to TM-13; PR-27 to PR-53; MT-38 to MT-40, MT-95, MT-97. Touches: presence, fleet, schema.
@@ -361,22 +366,26 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Note (from `P1.1`): the agent's routes go in `agent_routes`, under `/v1/agent/`. The limiter and the four address rules of the protocol's section 16 exist (`Rule::ENROLL_REQUESTS`, `ENROLL_REFUSALS`, `CHANNEL_UPGRADES`, `HANDSHAKE_FAILURES`, with `Limiter::check` to count and `peek` to ask): this step adds a limiter for each to `AppState` and applies it on its route, the enrollment limit before the body is read (PR-32). The agent listener already refuses a declared body over 8 KiB, answers every refusal as `{"error": ...}` through `Refusal`, and serves each connection with upgrades allowed, ending it gracefully on shutdown; the channel must send `bye` and close with `1012` there (PR-118). axum is built without its `ws` feature: choose the WebSocket crate and pin it first.
   - Note (from `P0.6`): already in `ownrmm-db`: `TenantScope::for_enrollment_token` and `for_device` (MT-38, MT-39), `TenantTx::insert_device`, which returns `false` without aborting the transaction when a key is taken, and `cross_tenant::presence_flush` with `take_presence_epoch`. Still to add there: locking a token's row and the checks of PR-35 to PR-37 in their order, spending a use, revoking a device, and what `hello` stores.
 
-- [ ] **P1.4a · Freeze the job contract** · Track P · Depends on: P1.2r
+- [ ] **P1.4a · Freeze the job contract** · Track P · Depends on: P1.2r (closed)
   - Spec: TM-15, TM-35, TM-50; PR-69 to PR-90, PR-129, PR-139, PR-144 to PR-150; MT-23, MT-88, MT-91, MT-93, MT-95. Touches: protocol, api, job, fixtures.
   - [ ] Write in the spec, and have it reviewed: PR-147's wire states, deadlines and the order of cancellation. First write tests that fail today: one for a time exactly equal to a job's expiry, and one for a delayed job whose original lifetime is over 30 days. Replace the existing expectation that accepts equality with one that rejects it. Keep success at the last instant, and test overflow.
+  - Note (from `P1.2r`): the reading left these for this step to write into the spec and have read: the frames of PR-147's grant (request, grant, refusal and its reasons), how long a grant may wait, the feature's name and PR-122's last sentence, and a final state for "granted and never started" if `interrupted` is not wanted. PR-145 now defines *eligible*, PR-148 says a reminder after `job.cancel` is what resolves a cancel, and a name PR-150 reserves makes an offer `invalid`. Also decide whether an operator's request to run a script carries a key that makes a repeated request the same job: a lost reply otherwise makes two jobs.
 
 - [ ] **P1.4b · Size output and design retention** · Track P, D · Depends on: P1.4a
   - Spec: TM-15, TM-35, TM-50; PR-69 to PR-90, PR-129, PR-139, PR-144 to PR-150; MT-23, MT-88, MT-91, MT-93, MT-95. Touches: job_output, schema, migrations.
   - [ ] The size of `job_output` at 2,500 devices, at a stated job rate with 90 days kept (Q-11), is worked out in `docs/schema.md` as the metrics' was. If deleting expired output would cost the host more vacuum work than dropping a partition, the table is partitioned by month and retention drops partitions, as it does for metrics (MT-84). Decide this before the table holds data.
   - [ ] Run the purge twice against aged rows of active and of archived tenants. Hashes and audit chains are preserved. Verify the 90-day boundary, even inside the oldest partition that remains. Test restored data before access is reopened.
+  - Note (from `P1.2r`): MT-97 says the retention path for archived tenants is a function of section 7 that deletes expired output and nothing else. Add it to `docs/spec/multi-tenancy.md` first (MT-36).
 
 - [ ] **P1.4c · Persist job transitions** · Track P, D · Depends on: P1.4b, P1.3b
   - Spec: TM-15, TM-35, TM-50; PR-69 to PR-90, PR-129, PR-139, PR-144 to PR-150; MT-23, MT-88, MT-91, MT-93, MT-95. Touches: jobs, library, migrations.
   - [ ] A test races claims from two transactions against more than four jobs. It proves the limit on total slots, the materialized claim, exactly one durable grant, every transition of PR-139, and the late correction and expiry of PR-148, including the erasure of a secret when the audit write fails.
+  - Note (from `P1.2r`): code to change here, found by the reading and not changed by it: `TenantTx::claim_queued_jobs` bounds one claim at four and does not count the jobs already sent, acknowledged or running (MT-42, PR-145). The grant's durable record holds the nonce or its hash (PR-147). A restored server ends every unfinished job as `lost` (PR-148, Q-56), and a job whose sealed value cannot be opened is never offered and expires.
 
 - [ ] **P1.4d · Library and run API** · Track S · Depends on: P1.4c, P1.3
   - Spec: TM-15, TM-35, TM-50; PR-69 to PR-90, PR-129, PR-139, PR-144 to PR-150; MT-23, MT-88, MT-91, MT-93, MT-95. Touches: routes, library, job handlers.
   - [ ] The server rejects a technician's run of a version that is not approved, an invalid operating system or range, and environment names that conflict. A run pins the script's version, and its secret values are sealed. The server refuses a canonical audit payload larger than 65,536 bytes before the job is queued. An audit event is never truncated. Test the sizes at the boundary.
+  - Note (from `P1.2r`): the server refuses a parameter name that PR-150 reserves, when a script is saved and when a job is queued.
 
 - [ ] **P1.4l · Approve library versions** · Track P, D, S · Depends on: P1.4d
   - Spec: TM-23, TM-24, TM-32, TM-50; PR-135, PR-144; MT-70, MT-71, MT-88, MT-95, MT-98. Touches: global and tenant libraries, approval routes and audit tests.
@@ -386,6 +395,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-15, TM-35, TM-50; PR-69 to PR-90, PR-129, PR-139, PR-144 to PR-150; MT-23, MT-88, MT-91, MT-93, MT-95. Touches: channel, scheduler, registry.
   - [ ] A wakeup is only a hint. The server's one listening connection (MT-23) wakes the channel of the job's device in memory, through a map with one entry for each connected device, removed when it disconnects. A lost notification never strands a job. When the listening connection is re-established, and every 30 seconds whatever happens, the server offers each connected device the eligible queued jobs it has not yet been offered (PR-75). A test drops the listening connection while jobs are queued. With free slots, each job is offered within the interval. A test fills all four slots of a device, releases one and verifies that the next job is offered within 30 seconds. Follow PR-145.
   - [ ] Over real authenticated sockets, tests lose acknowledgments, race a cancel against a grant, and restart the server during a replay. They confirm exactly one grant, no leaked slots and no job sent to the wrong device.
+  - Note (from `P1.2r`): PR-145 now says the 30-second reconcile is one statement for each tenant that has a connected device, never one for each device, and that `journal_full` is retried after five minutes. After `job.cancel`, a reminder resolves the cancel (PR-148), and reminders stop at a final state (PR-136).
 
 - [ ] **P1.4f · Bound and stream output** · Track D, S · Depends on: P1.4e
   - Spec: TM-15, TM-35, TM-50; PR-69 to PR-90, PR-129, PR-139, PR-144 to PR-150; MT-23, MT-88, MT-91, MT-93, MT-95. Touches: output, stream routes.
@@ -408,11 +418,12 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] Choose the TLS crypto provider, `aws-lc-rs` or `ring`, by building the agent with each one for every target in CI, with the C runtime linked statically on Windows. Record the measured choice and its reasons in the step's `Evidence:` line, and propose it as a settled decision (R-2). It becomes one only when the owner approves it (next criterion).
   - [ ] Record the results of both providers across every target (the two target matrices). Add a fixture that the runtime-import check must fail on, and record that it fails. Give the measured choice to the owner for approval before adding its row to the settled decisions (`D-n`). Keep the change that selects the provider separate from every other manifest edit.
 
-- [ ] **P1.5b · Transport and retry** · Track A · Depends on: P1.5a, P1.2r
+- [ ] **P1.5b · Transport and retry** · Track A · Depends on: P1.5a, P1.2r (closed)
   - Spec: TM-1, TM-8, TM-15, TM-19, TM-41, TM-52; PR-1 to PR-26, PR-53, PR-104, PR-133, PR-141, PR-144 to PR-150. Touches: core transport, clock, retry.
   - [ ] Transport: the agent connects with rustls, TLS 1.3 only, compiled-in root certificates, an optional pinned server key and an optional HTTP proxy. It never consults the machine's trust store. When a TLS connection fails, the local log says which check failed: the certificate's validity dates, its issuer, the name, or the pin (PR-109). Tests cover a wrong clock, TLS inspection by a middlebox, and a wrong pin, and the log never claims a cause the agent has not proved (R-7).
   - [ ] The agent reconnects with exponential backoff that has random jitter and a maximum delay, and it still reconnects when the server's address changes. A test with a thousand simulated agents restarts the server and shows that they do not all come back in the same second.
   - [ ] Tests simulate clock skew, the wall clock jumping, a long suspend, stale DNS answers, the network changing to or from metered, a captive portal that answers with HTML, and a proxy that demands credentials. In every case the agent forwards no credential, follows no redirect, never falls back to another source of trust, and does not reconnect in a loop. Check the behaviour against Q-47 and PR-146.
+  - Note (from `P1.2r`): PR-146 now defines a backward jump (a server time more than 60 seconds behind the estimate, a default for this step to measure and correct in the spec) and an uncertain resume, and says the estimate never moves back within one connection.
 
 - [ ] **P1.5c · Loop and durable cache** · Track A · Depends on: P1.5b
   - Spec: TM-1, TM-8, TM-15, TM-19, TM-41, TM-52; PR-1 to PR-26, PR-53, PR-104, PR-133, PR-141, PR-144 to PR-150. Touches: core traits, driver, store.
@@ -423,6 +434,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 - [ ] **P1.5d · Journal and start grant** · Track A · Depends on: P1.5c, P1.4a
   - Spec: TM-1, TM-8, TM-15, TM-19, TM-41, TM-52; PR-1 to PR-26, PR-53, PR-104, PR-133, PR-141, PR-144 to PR-150. Touches: core journal, process simulation.
   - [ ] Run TM-15's tests against the simulated agent with a journal that is empty, one that is corrupt, and one rewound to an earlier copy holding the same job ID. Kill the agent between journal writes and process events. Exercise a missing parameter file, stale start grants, cancellation and lost acknowledgments. Disconnect after the start grant and before the process is spawned. Assert that nothing starts while the agent is offline (zero offline starts), and that the job launches at most once across the resumed grant and the delayed original grant. No process is ever started twice or without a grant.
+  - Note (from `P1.2r`): PR-147 now says the grant covers a job's process only, the agent asks only when it could start at once, it starts only on a connection that is alive by PR-62, and a refused second request ends the job `interrupted` with no start time. TM-15's proof gained that case.
 
 - [ ] **P1.5 · The agent core** · Track A · Depends on: P1.5d, P1.4
   - Spec: TM-1, TM-8, TM-15, TM-19, TM-41, TM-52; PR-1 to PR-26, PR-53, PR-104, PR-133, PR-141, PR-144 to PR-150. Touches: core integration tests, resource budget.
@@ -464,6 +476,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-9, TM-16, TM-39 to TM-41, TM-45, TM-49; PR-65 to PR-81, PR-133 to PR-141, PR-150; MT-13, MT-95. Verified on Windows lab machines and in CI. Touches: os/windows process and pipes.
   - [ ] Scripts: the agent runs PowerShell and CMD scripts with a timeout that ends the whole process tree, an output cap, the exit code and live streaming of output. Past the cap the agent keeps draining stdout and stderr and discards the excess bytes, so a child process that writes a lot never deadlocks on a full Windows pipe. Parameters are passed as data and never spliced into a command line. Every script runs as `SYSTEM` in session 0. Nothing in 1.0 runs a script as the signed-in user, and the only process the agent starts in a user's session is `P3.2`'s notice mode, which runs no code from the server.
   - [ ] The agent starts each interpreter from a fixed absolute path, in an environment it controls. Tests cover Unicode, empty values, shell metacharacters, both pipes flooded at once, a descendant process that holds a pipe open, a stop and a timeout. After each, verify that no process survives and that no process holds a handle it was not meant to inherit.
+  - Note (from `P1.2r`): two things PR-146 and PR-150 left for the Windows backend to settle and record in the spec: that the clock behind `timeout_s` counts sleep, and the reserved parameter names.
 
 - [ ] **P1.6h · Install and reconnect** · Track A · Depends on: P1.6f, P1.6g
   - Spec: TM-9, TM-16, TM-39 to TM-41, TM-45, TM-49; PR-65 to PR-81, PR-133 to PR-141, PR-150; MT-13, MT-95. Verified on Windows lab machines and in CI. Touches: installer, service configuration.
@@ -516,6 +529,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 - [ ] **P1.9b · Prepare isolated recovery** · Track O, S · Depends on: P1.9a, P1.4
   - Spec: TM-12, TM-13, TM-28, TM-33, TM-34, TM-47, TM-48, TM-53, TM-56; PR-1 to PR-4, PR-118; MT-23, MT-40; [security](docs/security.md). Touches: deploy backup checks, CLI, runbook.
   - [ ] Before any live secret exists, demonstrate on disposable data that the sealing keys are kept and restored separately. Also demonstrate that the head of each audit chain is retained independently, taken from the same [dump snapshot](https://www.postgresql.org/docs/18/app-pgdump.html), and demonstrate TM-53's quarantine of a restored instance. Q-48 applies.
+  - Note (from `P1.2r`): TM-53's quarantine is now defined in the last section of `docs/spec/threat-model.md`. A server cannot see by itself that its database was rewound; this step chooses the mark kept outside the database (the one to try first is named there) and says whether the health route answers during quarantine. Q-55 and Q-56 are defaults.
 
 - [ ] **P1.9c · Rehearse upgrade and candidate** · Track O, S · Depends on: P1.9b, P1.8
   - Spec: TM-12, TM-13, TM-28, TM-33, TM-34, TM-47, TM-48, TM-53, TM-56; PR-1 to PR-4, PR-118; MT-23, MT-40; [security](docs/security.md). Touches: deploy/update.sh, unit, server startup.
@@ -841,6 +855,7 @@ This phase proves that OwnRMM covers, enforces and reports Defender's settings. 
   - Spec: TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Touches: protocol and release fixtures.
   - [ ] The spec says how PR-130's `previously_failed` treats a rollback during which the server could not be reached at all, so that a network outage cannot bar a good release for good, and a release that breaks its own connection is not retried for ever.
   - [ ] Before any code is written, the spec fixes the exact health deadline, the states of the update transaction, what cached state counts as compatible, and how the service recovers. Under PR-151, a higher verified release is what replaces a barred version, even after an outage. The server never offers a rolled-back version again to test whether connectivity is back.
+  - Note (from `P1.2r`): PR-151 gained four requirements from the reading: a candidate in probation sends its first heartbeat as soon as it has sent `hello`; a retired release key stays retired through a rollback only by a protected record outside the program; a release signed only by a new key needs an earlier release that carries that key, named by `min_version`; and recovery never restores the journal, that record or the barred versions. Q-57 is the default for a probation that failed because the server was unreachable.
 
 - [ ] **P4.5b · Verify manifests offline** · Track P, A, S · Depends on: P4.5a
   - Spec: TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Verified on Windows lab machines and in CI. Touches: manifest, CLI, agent verifier.
@@ -872,6 +887,7 @@ This phase proves that OwnRMM covers, enforces and reports Defender's settings. 
 - [ ] **P4.6a · Define signed intent** · Track P · Depends on: P1.4, P4.5
   - Spec: TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Touches: protocol, canonical vectors.
   - [ ] The spec defines a signed intent that binds Q-10's trust provisioning, the signer, the device, the immutable script, the full execution parameters, the limits, freshness and cancellation. Review how an intent could be replayed across machines, key lists, schedules and restores. Any execution path without a verified equivalent is denied.
+  - Note (from `P1.2r`): PR-152 now names the one source of freshness that does not depend on the server (time passed on the clock of PR-53 since the agent last verified something the independent signer signed) and the rollback of an endpoint that defeats anti-replay state. Close that case or state it as what remains.
 
 - [ ] **P4.6b · Provision and revoke trust** · Track A, S · Depends on: P4.6a
   - Spec: TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Verified on Windows lab machines and in CI. Touches: CLI, installer, agent trust store.
@@ -987,6 +1003,7 @@ What makes v1.0.0 something anyone can install, sign in to and read about. The m
   - Spec: TM-6, TM-32 to TM-35, TM-53, TM-56; PR-110, PR-144, PR-147; MT-45, MT-95, MT-97; [security](docs/security.md). Touches: restore tool, runbook and CLI.
   - [ ] Nightly backups through the host's system, and a restore drill into a scratch database that verifies the audit chain end to end, with its time recorded. The chain's head is anchored off the host (Q-17).
   - [ ] Verify the head of each tenant's chain and of the platform's chain, all from the identical backup snapshot. The drill fails on a missing chain, a missing key, a stale anchor or a gap since capture. Restore in isolation with outbound work disabled, and verify a synthetic sealed value. Record the actual interval of data lost and the time until service is safely back.
+  - Note (from `P1.2r`): the threat model's section 6, item 12, now lists what a restore undoes beyond revocations: a disabled operator, a changed password or second factor, a sign-out, an archive, a withdrawn approval, a cancelled job, and devices enrolled since. The change record covers each, or the procedure reports it as lost.
 
 - [ ] **P6.3 · Backups, a restore drill and observability** · Track O, S · Depends on: P6.3c, P4.5, P4.6
   - Spec: TM-6, TM-32 to TM-35, TM-53, TM-56; PR-110, PR-144, PR-147; MT-45, MT-95, MT-97; [security](docs/security.md). Touches: incident runbook and drill.
@@ -1468,6 +1485,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-13 · `P1.2r` done: the 2026-12-12 spec amendments read independently (prose only, no code).**
+
+- A reader who did not write PR-145 to PR-152, MT-95 to MT-98 and TM-51 to TM-56 followed seven cases through the three specs. The corrections are in the rules, and each spec's last section lists them. No cell of the permission table changed.
+- Found and not changed, with notes under the steps: `app.x_device_tenant` skips archived tenants, so their revoked devices get `4401` (`P1.3f`); `claim_queued_jobs` bounds one claim, not a device's four slots (`P1.4c`).
+- Owed before code: `P1.2s` writes MT-95's lock order, and `P1.4a` writes the start grant's frames and has them read. TM-53's quarantine is now defined for `P1.9b`.
+- Q-55 to Q-58 are new defaults for the owner: a device the server forgot, queued jobs after a restore, a probation that failed on an unreachable server, and sessions after a factor change.
+- **Next:** `P1.2t` and `P1.2f` land from their own sessions, then `P1.2s`.
+
 **2026-12-12 · BUILD.md rewritten for plain reading (prose only, no requirement changed).**
 
 - Criteria, risks and the track rules are plain sentences again. Spec lines spell rule IDs out (`TM-22 to TM-25`, searchable) and name code areas with `Touches:`; [Reading a step](#parallel-execution-tracks) explains both. Headings, D and Q rows, notes and the 667 checkboxes are unchanged in number and order.
@@ -1482,10 +1507,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Decided: Q-46 (a secret is returned once, in the response that creates it; AGENTS section 8 and TM-34 match), Q-49 (CI signing comes back at P4.4c), and the defaults of Q-39 to Q-41, Q-44, Q-45, Q-47, Q-48 and Q-50 to Q-53. Q-42 stays with P1.9. The Phase 2 exception after P1.10b and the reworded audit invariant are confirmed.
 - Restored 43 step notes the review had dropped (what earlier steps left in the code), adjusted five to the new decisions, gave R-11 back its meaning (the new risk is R-16), and removed another project's name from **Now**.
 - **Next:** P1.2t, with P1.2r and P1.2f beside it.
-
-**2026-12-12 · Plan and spec review against `5d8b880` (prose only).**
-
-- Split implementation from integration and native proof. `42b9ce5` covers 1.0 and `e00ed99` the later phases. No settled decision changed.
-- `3855da5` tightened authority, same-journal recovery and restore rules. Test enrollment repeats and disconnect before spawn. P1.2r requires a different reader before implementation.
-- **Evidence:** PostgreSQL 18.7 on the Mac, 200 Rust tests passed on repeat, one ignored. Only HTTP Date differed on the reproduced TM-25 failure.
-- **Next:** P1.2t, with P1.2r and P1.2f on independent tracks. Keep secret issuance, signing, host and hardware decisions gated.

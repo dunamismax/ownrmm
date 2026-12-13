@@ -14,6 +14,22 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2r` finished (Phase 1 · The core slice)
+
+- [x] **P1.2r · Independent spec reading** · Track P · Depends on: P1.2a
+  - Spec: [review rule](AGENTS.md#8-conventions-and-invariants). Files: [protocol](docs/spec/protocol.md), [tenancy](docs/spec/multi-tenancy.md), [threat model](docs/spec/threat-model.md).
+  - [x] A reader who is not the author reads the 2026-12-12 changes to the specs and the rules PR-145 to PR-152, MT-95 to MT-98 and TM-51 to TM-56, and checks them against the earlier rules. The reader follows each of these cases through the rules: lost replies, restores with the same ID, cancellation, a server restart, races on credentials, clock changes and the retirement of a key. The reader records corrections in the last section of each spec. Every label that says a reading is pending is resolved before any code that depends on that spec is written. A contract written later still needs an independent reading of its own.
+  - Evidence: the commit that moved this step here, "Record the independent reading of the 2026-12-12 spec amendments (P1.2r)", 2026-12-13. A reader who did not write the amendments followed the seven cases through all three specs: 12 holes closed and 7 points made precise in the protocol, 5 and 4 in tenancy, and 5 changes in the threat model, each listed in its spec's last section. All six pending-reading labels are resolved, the permission table is byte-identical, and `mt_80_the_servers_table_and_the_documents_table_are_the_same_data` passed on the owner's Mac.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2r`)
+
+**2026-12-12 · Plan and spec review against `5d8b880` (prose only).**
+
+- Split implementation from integration and native proof. `42b9ce5` covers 1.0 and `e00ed99` the later phases. No settled decision changed.
+- `3855da5` tightened authority, same-journal recovery and restore rules. Test enrollment repeats and disconnect before spawn. P1.2r requires a different reader before implementation.
+- **Evidence:** PostgreSQL 18.7 on the Mac, 200 Rust tests passed on repeat, one ignored. Only HTTP Date differed on the reproduced TM-25 failure.
+- **Next:** P1.2t, with P1.2r and P1.2f on independent tracks. Keep secret issuance, signing, host and hardware decisions gated.
+
 **2026-12-11 · The public site, the console placeholder and the brand artwork redesigned (`917f96f`, live on ownrmm.com).**
 
 - The homepage separates what is built from the Windows roadmap, and the road to 2.0 opens in a `<details>` element with no JavaScript. The old section links still land, and the console placeholder shows the new wordmark and stays disconnected.
