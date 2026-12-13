@@ -252,8 +252,8 @@ The WebAuthn fixtures of `docs/spec/operator-accounts.md` (run and passed on the
 ```sh
 node crates/ownrmm-proto/fixtures/webauthn/make.mjs              # after changing a case: rewrites cases.json
 node crates/ownrmm-proto/fixtures/webauthn/make.mjs --check      # fails if cases.json is not what the script writes
-node crates/ownrmm-proto/fixtures/webauthn/check.mjs             # decides every case again, independently (189 cases)
-node crates/ownrmm-proto/fixtures/webauthn/check.mjs --self-test # proves that check fails when it should (198 damaged cases)
+node crates/ownrmm-proto/fixtures/webauthn/check.mjs             # decides every case again, independently (207 cases)
+node crates/ownrmm-proto/fixtures/webauthn/check.mjs --self-test # proves that check fails when it should (224 damaged cases)
 ```
 
 The database layer (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P0.6`):

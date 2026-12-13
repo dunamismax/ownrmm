@@ -33,7 +33,93 @@ const unb64 = (text, reason = 'encoding') => {
 	return bytes;
 };
 
-// --- JSON as ownrmm_proto::json reads it: no duplicate member, no byte order mark --------------------
+// --- JSON as ownrmm_proto::json reads it (protocol.md, section 3; OA-47) -------------------------------
+// UTF-8 with no byte order mark; no member twice, at any depth and however it is spelled; integers only,
+// within 2^53 - 1; sixteen levels of arrays and objects at most; no unpaired surrogate; nothing after it.
+const readJson = (text) => {
+	let at = 0;
+	const fail = () => refuse('encoding');
+	const skip = () => {
+		while (at < text.length && ' \t\n\r'.includes(text[at])) at += 1;
+	};
+	const ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+	const string = () => {
+		let out = '';
+		for (at += 1; ; ) {
+			if (at >= text.length || text.charCodeAt(at) < 0x20) fail();
+			const character = text[at];
+			if (character === '"') break;
+			if (character !== '\\') {
+				out += character;
+				at += 1;
+			} else if (Object.hasOwn(ESCAPES, text[at + 1] ?? '')) {
+				out += ESCAPES[text[at + 1]];
+				at += 2;
+			} else {
+				const hex = text.slice(at + 2, at + 6);
+				if (text[at + 1] !== 'u' || !/^[0-9a-fA-F]{4}$/.test(hex)) fail();
+				out += String.fromCharCode(parseInt(hex, 16));
+				at += 6;
+			}
+		}
+		at += 1;
+		if (!out.isWellFormed()) fail();
+		return out;
+	};
+	const value = (level) => {
+		skip();
+		const character = text[at];
+		if (character === '{' || character === '[') {
+			if (level > 16) fail();
+			const closing = character === '{' ? '}' : ']';
+			const object = Object.create(null);
+			const array = [];
+			at += 1;
+			skip();
+			if (text[at] === closing) at += 1;
+			else {
+				for (;;) {
+					if (closing === '}') {
+						skip();
+						if (text[at] !== '"') fail();
+						const name = string();
+						if (name in object) fail();
+						skip();
+						if (text[at] !== ':') fail();
+						at += 1;
+						object[name] = value(level + 1);
+					} else array.push(value(level + 1));
+					skip();
+					at += 1;
+					if (text[at - 1] === closing) break;
+					if (text[at - 1] !== ',') fail();
+				}
+			}
+			return closing === '}' ? object : array;
+		}
+		if (character === '"') return string();
+		for (const [word, meaning] of [['true', true], ['false', false], ['null', null]]) {
+			if (text.startsWith(word, at)) {
+				at += word.length;
+				return meaning;
+			}
+		}
+		const number = /-?(?:0|[1-9][0-9]*)/y;
+		number.lastIndex = at;
+		const digits = number.exec(text)?.[0];
+		if (digits === undefined) fail();
+		at += digits.length;
+		// A fraction, an exponent or a leading zero: the next character is then not one that may follow a value.
+		if (at < text.length && !' \t\n\r,}]'.includes(text[at])) fail();
+		const integer = BigInt(digits);
+		if (integer > 9007199254740991n || integer < -9007199254740991n) fail();
+		return Number(integer);
+	};
+	const whole = value(1);
+	skip();
+	if (at !== text.length) fail();
+	return whole;
+};
 const parseClientData = (bytes) => {
 	let text;
 	try {
@@ -42,24 +128,20 @@ const parseClientData = (bytes) => {
 		refuse('encoding');
 	}
 	if (text.charCodeAt(0) === 0xfeff) refuse('encoding');
-	let value;
-	try {
-		value = JSON.parse(text);
-	} catch {
-		refuse('encoding');
-	}
+	const value = readJson(text);
 	if (value === null || typeof value !== 'object' || Array.isArray(value)) refuse('encoding');
-	// JSON.parse keeps the last of two members with one name. Count the names at the top level instead.
-	const names = [...text.matchAll(/"((?:[^"\\]|\\.)*)"\s*:/g)].map((match) => match[1]);
-	const topLevel = names.filter((name) => Object.hasOwn(value, name));
-	if (new Set(topLevel).size !== topLevel.length) refuse('encoding');
 	return value;
 };
 
-// --- CBOR (RFC 8949): definite lengths, shortest heads, no tag, no float, unique keys ------------------
-/** Reads one item at `offset`. Returns [value, next offset]. Maps come back as arrays of [key, value]. */
-const readCbor = (bytes, offset, depth = 0) => {
-	if (depth > 4 || offset >= bytes.length) refuse('cbor');
+// --- CBOR as OA-64 reads it: definite lengths, shortest heads, no eight-byte argument, no tag, no float,
+// no simple value but false and true, text that is UTF-8, keys that are integers or text and are not
+// repeated, and at most four levels of arrays and maps -----------------------------------------------------
+/**
+ * Reads one item at `offset`. `inside` is how many arrays and maps the item is inside. Returns
+ * [value, next offset]. Maps come back as arrays of {key, value, encodedKey}.
+ */
+const readCbor = (bytes, offset, inside = 0) => {
+	if (offset >= bytes.length) refuse('cbor');
 	const first = bytes[offset];
 	const major = first >> 5;
 	const info = first & 31;
@@ -90,27 +172,29 @@ const readCbor = (bytes, offset, depth = 0) => {
 			}
 		}
 		case 4: {
+			if (inside >= 4) refuse('cbor'); // a fifth level, empty or not
 			const items = [];
 			for (let index = 0; index < argument; index += 1) {
 				let item;
-				[item, at] = readCbor(bytes, at, depth + 1);
+				[item, at] = readCbor(bytes, at, inside + 1);
 				items.push(item);
 			}
 			return [items, at];
 		}
 		case 5: {
+			if (inside >= 4) refuse('cbor');
 			const entries = [];
 			const seen = new Set();
 			for (let index = 0; index < argument; index += 1) {
 				const keyStart = at;
 				let key;
 				let value;
-				[key, at] = readCbor(bytes, at, depth + 1);
+				[key, at] = readCbor(bytes, at, inside + 1);
 				if (typeof key !== 'number' && typeof key !== 'string') refuse('cbor');
 				const encodedKey = bytes.subarray(keyStart, at).toString('hex');
 				if (seen.has(encodedKey)) refuse('cbor');
 				seen.add(encodedKey);
-				[value, at] = readCbor(bytes, at, depth + 1);
+				[value, at] = readCbor(bytes, at, inside + 1);
 				entries.push({ key, value, encodedKey });
 			}
 			return [{ map: entries }, at];
@@ -123,12 +207,14 @@ const readCbor = (bytes, offset, depth = 0) => {
 			return refuse('cbor'); // a tag
 	}
 };
-/** CTAP2 canonical order: a shorter key first, then byte by byte (CTAP 2.2, section 8). */
+/** CTAP2 canonical order: the lower major type first, then the shorter key, then byte by byte (CTAP 2.2, section 8). */
 const inCanonicalOrder = (entries) =>
 	entries.every((entry, index) => {
 		if (index === 0) return true;
-		const before = entries[index - 1].encodedKey;
-		return before.length < entry.encodedKey.length || (before.length === entry.encodedKey.length && before < entry.encodedKey);
+		const [before, after] = [entries[index - 1].encodedKey, entry.encodedKey];
+		const major = (encoded) => parseInt(encoded.slice(0, 2), 16) >> 5;
+		if (major(before) !== major(after)) return major(before) < major(after);
+		return before.length < after.length || (before.length === after.length && before < after);
 	});
 const asObject = (item) => new Map(item.map.map(({ key, value }) => [key, value]));
 
@@ -146,8 +232,8 @@ const readKey = (bytes) => {
 	}
 	if (end !== bytes.length || !item?.map || !inCanonicalOrder(item.map)) refuse('key');
 	const key = asObject(item);
+	if (!key.has(3)) refuse('key');
 	const alg = key.get(3);
-	if (!Number.isInteger(alg)) refuse('key');
 	if (alg !== -7 && alg !== -257) refuse('algorithm');
 	const labels = [...key.keys()].join(',');
 	if (alg === -7) {
@@ -225,9 +311,6 @@ const checkExtensions = (data, clientExtensionResults, registering) => {
 	for (const { key, value } of data.extensions ?? []) {
 		if (!registering || key !== 'credProtect' || ![1, 2, 3].includes(value)) refuse('extension');
 	}
-	if (clientExtensionResults === null || typeof clientExtensionResults !== 'object' || Array.isArray(clientExtensionResults)) {
-		refuse('encoding');
-	}
 	for (const [name, value] of Object.entries(clientExtensionResults)) {
 		if (!registering || name !== 'credProps') refuse('extension');
 		const members = Object.keys(value ?? {});
@@ -241,7 +324,7 @@ const checkCeremony = (one) => {
 	const { presented, ceremony_record: record, now_ms: now } = one;
 	if (presented.setup_token !== undefined) {
 		const token = (one.setup_tokens ?? []).find((candidate) => candidate.name === presented.setup_token);
-		if (!token || token.spent || token.replaced || now >= token.expires_ms) refuse('setup');
+		if (!token || token.spent || token.replaced || now < token.issued_ms || now >= token.expires_ms) refuse('setup');
 		if (one.operators.find((operator) => operator.name === token.operator).disabled) refuse('disabled');
 	}
 	if (!record || record.consumed) refuse('ceremony');
@@ -268,13 +351,16 @@ const checkClientData = (bytes, type, record, relyingParty) => {
 /** OA-46 and OA-61: the declared members and no other, and the sizes of what they decode to. */
 const OUTER = ['id', 'rawId', 'type', 'response', 'clientExtensionResults', 'authenticatorAttachment'];
 const INNER = {
-	assertion: { clientDataJSON: [1, 1024], authenticatorData: [0, 256], signature: [1, 512], userHandle: [0, 64] },
+	assertion: { clientDataJSON: [1, 1024], authenticatorData: [37, 256], signature: [1, 512], userHandle: [0, 64] },
 	registration: { clientDataJSON: [1, 1024], attestationObject: [1, 4096] }
 };
 const UNREAD = ['authenticatorData', 'publicKey', 'publicKeyAlgorithm', 'transports'];
 const checkEnvelope = (response, kind) => {
 	if (Object.keys(response).some((member) => !OUTER.includes(member))) refuse('encoding');
 	if (response.type !== 'public-key' || typeof response.id !== 'string' || response.id !== response.rawId) refuse('encoding');
+	if ('authenticatorAttachment' in response && typeof response.authenticatorAttachment !== 'string') refuse('encoding');
+	const results = response.clientExtensionResults;
+	if (results === null || typeof results !== 'object' || Array.isArray(results)) refuse('encoding');
 	const rawId = unb64(response.rawId);
 	if (rawId.length < 1 || rawId.length > 1023) refuse('encoding');
 	const inner = response.response;
@@ -335,7 +421,12 @@ const judgeAssertion = (one, relyingParty) => {
 		sign_count: data.signCount,
 		backup_state: Boolean(data.flag.bs)
 	};
-	if (record.purpose.endsWith('_confirm')) accepted.confirmed = true;
+	if (record.purpose.endsWith('_confirm')) {
+		// OA-68: the passkey is stored now, so OA-67 is judged again, against what is stored now.
+		if (held) refuse('duplicate_credential');
+		if (operator.passkeys.length >= 10) refuse('limit');
+		accepted.confirmed = true;
+	}
 	return accepted;
 };
 

@@ -455,7 +455,7 @@ const registration = (name, expect, rules, why, o = {}) => {
 	if (purpose === 'setup_register') {
 		one.presented.setup_token = 't1';
 		one.ceremony_record.setup_token = 't1';
-		one.setup_tokens = [{ name: 't1', operator: 'ada', expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
+		one.setup_tokens = [{ name: 't1', operator: 'ada', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
 	}
 	if (expect === 'accept') {
 		one.accepted = {
@@ -468,7 +468,7 @@ const registration = (name, expect, rules, why, o = {}) => {
 			backup_state: flags.includes('bs')
 		};
 	}
-	o.finish?.(one);
+	o.finish?.(one, { key, authData });
 	cases.push(one);
 };
 
@@ -626,6 +626,9 @@ const build = () => {
 	assertion('assert_cross_origin_not_boolean', 'encoding', ['OA-47'], 'crossOrigin as text.', {
 		clientData: { crossOrigin: 'false' }
 	});
+	assertion('assert_client_data_with_fraction', 'encoding', ['OA-47'], 'A member the server does not know holds 1.5. The one parser reads integers only, whatever the member.', {
+		clientData: { extra: [['ratio', 1.5]] }
+	});
 
 	// --- Authenticator data -------------------------------------------------------------------------
 	assertion('assert_rp_id_parent_domain', 'rp_id', ['OA-50'], 'Made for the parent domain: a credential scoped more widely than the console.', {
@@ -660,7 +663,7 @@ const build = () => {
 		flags: ['up', 'uv', 'at'],
 		authenticatorDataTail: attested(ecA)
 	});
-	assertion('assert_authenticator_data_too_short', 'encoding', ['OA-50'], '36 bytes: one short of the fixed part.', {
+	assertion('assert_authenticator_data_too_short', 'encoding', ['OA-46', 'OA-50'], '36 bytes: one short of the fixed part.', {
 		authenticatorData: cat(sha256(utf8(RP.id)), [flagsByte(['up', 'uv'])], [0, 0, 0])
 	});
 	assertion('assert_authenticator_data_trailing_byte', 'encoding', ['OA-51'], 'A byte after the 37 that the flags account for.', {
@@ -731,6 +734,21 @@ const build = () => {
 			one.response.remember = true;
 		}
 	});
+	assertion('assert_without_authenticator_attachment', 'accept', ['OA-46'], 'authenticatorAttachment is optional: a browser that does not know it leaves it out.', {
+		finish: (one) => {
+			delete one.response.authenticatorAttachment;
+		}
+	});
+	assertion('assert_authenticator_attachment_not_text', 'encoding', ['OA-46'], 'authenticatorAttachment is text when it is present.', {
+		finish: (one) => {
+			one.response.authenticatorAttachment = 7;
+		}
+	});
+	assertion('assert_without_client_extension_results', 'encoding', ['OA-46'], 'clientExtensionResults is required, and is judged with the request\'s shape.', {
+		finish: (one) => {
+			delete one.response.clientExtensionResults;
+		}
+	});
 
 	// --- Whose credential ------------------------------------------------------------------------------
 	assertion('assert_unknown_credential', 'unknown_credential', ['OA-55'], 'No operator has this credential.', {
@@ -741,7 +759,7 @@ const build = () => {
 	assertion('assert_removed_by_recovery', 'unknown_credential', ['OA-33', 'OA-55'], 'Recovery removed every passkey of the operator; the one on their old device no longer signs in.', {
 		finish: (one) => {
 			one.operators[0].passkeys = [];
-			one.setup_tokens = [{ name: 't1', operator: 'ada', expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
+			one.setup_tokens = [{ name: 't1', operator: 'ada', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
 		}
 	});
 	assertion('assert_swapped_user_handle', 'ownership', ['OA-55'], 'A valid assertion by one operator\'s passkey, sent with another operator\'s user handle.', {
@@ -945,6 +963,29 @@ const build = () => {
 			one.operators[0].passkeys = [passkey(ecA)];
 		}
 	});
+	// The SubjectPublicKeyInfo of a P-256 key (RFC 5480), which is what getPublicKey() returns.
+	const spki = ({ x, y }) =>
+		cat(Buffer.from('3059301306072a8648ce3d020106082a8648ce3d03010703420004', 'hex'), toBytes(x, 32), toBytes(y, 32));
+	registration('register_with_every_member_to_json_writes', 'accept', ['OA-61'], 'The whole of what toJSON() writes: the copies beside the attestation object are declared and not read.', {
+		finish: (one, { key, authData }) => {
+			Object.assign(one.response.response, {
+				authenticatorData: b64(authData),
+				publicKey: b64(spki(key)),
+				publicKeyAlgorithm: -7,
+				transports: ['hybrid', 'internal']
+			});
+		}
+	});
+	registration('register_copies_that_disagree', 'accept', ['OA-61'], 'The copies say other things than the attestation object. Nothing is taken from them, so what is recorded is the attestation object\'s.', {
+		finish: (one) => {
+			Object.assign(one.response.response, {
+				authenticatorData: b64(derive('not the authenticator data', 37)),
+				publicKey: null,
+				publicKeyAlgorithm: -8,
+				transports: 7
+			});
+		}
+	});
 
 	// --- Registration: the ceremony, the setup token, recovery ------------------------------------------------
 	registration('register_at_expiry', 'ceremony', ['OA-13'], 'Exactly at the ceremony\'s expiry.', {
@@ -966,7 +1007,7 @@ const build = () => {
 	registration('register_response_sent_to_setup', 'ceremony', ['OA-11'], 'A response made for adding a passkey, sent as a new operator\'s setup.', {
 		finish: (one) => {
 			one.presented = { purpose: 'setup_register', browser: 'b1', session: null, setup_token: 't1' };
-			one.setup_tokens = [{ name: 't1', operator: 'ada', expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
+			one.setup_tokens = [{ name: 't1', operator: 'ada', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
 		}
 	});
 	const setup = (name, why, finish) => registration(name, 'setup', ['OA-27', 'OA-28'], why, { purpose: 'setup_register', finish });
@@ -975,7 +1016,7 @@ const build = () => {
 	});
 	setup('register_setup_token_replaced', 'A newer setup token was issued for the operator: the older one, and what was begun with it, is dead.', (one) => {
 		one.setup_tokens[0].replaced = true;
-		one.setup_tokens.push({ name: 't2', operator: 'ada', expires_ms: T0 + 3_600_000, spent: false, replaced: false });
+		one.setup_tokens.push({ name: 't2', operator: 'ada', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: false });
 	});
 	setup('register_setup_token_spent', 'The setup was already completed with this token.', (one) => {
 		one.setup_tokens[0].spent = true;
@@ -983,11 +1024,14 @@ const build = () => {
 	setup('register_setup_token_unknown', 'The request carries a token the server does not hold.', (one) => {
 		one.presented.setup_token = 't9';
 	});
+	setup('register_setup_token_issued_after_the_clock', 'The token is dated after the server\'s clock, so a clock that steps back extends no token.', (one) => {
+		one.setup_tokens[0].issued_ms = one.now_ms + 1;
+	});
 	registration('register_setup_token_of_another_operator', 'ceremony', ['OA-12'], 'A valid token of another operator, with a ceremony that was begun with this operator\'s token.', {
 		purpose: 'setup_register',
 		finish: (one) => {
 			one.presented.setup_token = 't2';
-			one.setup_tokens.push({ name: 't2', operator: 'grace', expires_ms: T0 + 3_600_000, spent: false, replaced: false });
+			one.setup_tokens.push({ name: 't2', operator: 'grace', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: false });
 		}
 	});
 	registration('register_setup_disabled_operator', 'disabled', ['OA-28'], 'The operator was disabled after the token was issued.', {
@@ -1069,6 +1113,19 @@ const build = () => {
 		[cbor.int(3), cbor.int(-65535)],
 		[cbor.int(-1), cbor.bytes(toBytes(rsaA.n))],
 		[cbor.int(-2), cbor.bytes(toBytes(rsaA.e))]
+	]));
+	withKey('register_key_alg_as_text', 'algorithm', ['OA-65'], 'alg as the text ES256. COSE allows a text there; the server offered -7 and -257, and any other value is an algorithm it did not offer.', cbor.map([
+		[cbor.int(1), cbor.int(2)],
+		[cbor.int(3), cbor.text('ES256')],
+		[cbor.int(-1), cbor.int(1)],
+		[cbor.int(-2), cbor.bytes(toBytes(ecA.x, 32))],
+		[cbor.int(-3), cbor.bytes(toBytes(ecA.y, 32))]
+	]));
+	withKey('register_key_without_alg', 'key', ['OA-65'], 'No alg at all: there is no algorithm to refuse, and the key is not one the server can read.', cbor.map([
+		[cbor.int(1), cbor.int(2)],
+		[cbor.int(-1), cbor.int(1)],
+		[cbor.int(-2), cbor.bytes(toBytes(ecA.x, 32))],
+		[cbor.int(-3), cbor.bytes(toBytes(ecA.y, 32))]
 	]));
 	withKey('register_es256_with_rsa_key_type', 'key', ['OA-65'], 'alg says ES256 and kty says RSA.', cbor.map([
 		[cbor.int(1), cbor.int(3)],
@@ -1231,6 +1288,34 @@ const build = () => {
 				[cbor.text('attStmt'), attStmt]
 			])
 	});
+	// --- Registration: how strictly CBOR is read (OA-64) ------------------------------------------------------------------
+	const nested = (innermost) => packed((key, signed) => [
+		[cbor.text('alg'), cbor.int(-7)],
+		[cbor.text('sig'), cbor.bytes(sign(key, signed))],
+		[cbor.text('x5c'), cbor.array([innermost])]
+	]);
+	registration('register_four_levels_of_cbor', 'attestation', ['OA-64', 'OA-66'], 'Four arrays and maps, one inside another, are read: the statement is then refused for its certificates.', {
+		attestation: nested(cbor.array([cbor.bytes(derive('not a certificate', 64))]))
+	});
+	registration('register_five_levels_of_cbor', 'encoding', ['OA-64'], 'A fifth array inside the fourth, empty as it is, is one level too many.', {
+		attestation: nested(cbor.array([cbor.array([])]))
+	});
+	registration('register_extension_with_eight_byte_integer', 'encoding', ['OA-64'], '4,294,967,296 needs an eight-byte argument, which the server reads nowhere.', {
+		flags: ['up', 'uv', 'at', 'ed'],
+		extensions: cbor.map([[cbor.text('example'), Buffer.from('1b0000000100000000', 'hex')]])
+	});
+	registration('register_extension_with_byte_string_key', 'encoding', ['OA-64'], 'A map whose key is a byte string. A key is an integer or text.', {
+		flags: ['up', 'uv', 'at', 'ed'],
+		extensions: cbor.map([[cbor.bytes(utf8('example')), cbor.bool(true)]])
+	});
+	registration('register_fmt_not_utf8', 'encoding', ['OA-64'], 'fmt is a text string whose bytes are not UTF-8.', {
+		attestationObject: (fmt, attStmt, authData) =>
+			cbor.map([
+				[cbor.text('fmt'), Buffer.from([0x64, 0x6e, 0x6f, 0xff, 0x65])],
+				[cbor.text('attStmt'), attStmt],
+				[cbor.text('authData'), cbor.bytes(authData)]
+			])
+	});
 	registration('register_unknown_extension', 'extension', ['OA-54'], 'An authenticator extension output outside the two the server reads.', {
 		flags: ['up', 'uv', 'at', 'ed'],
 		extensions: cbor.map([[cbor.text('hmac-secret'), cbor.bool(true)]])
@@ -1290,6 +1375,28 @@ const build = () => {
 			one.operators[0].passkeys = [passkey(ecA)];
 		}
 	});
+	confirm('confirm_with_own_user_handle', 'accept', 'A discoverable credential returns its user handle, which is the handle the creation options gave it.', {
+		finish: (one) => {
+			one.response.response.userHandle = OPERATORS.ada.user_handle;
+		}
+	});
+	confirm('confirm_with_another_user_handle', 'user_handle', 'A user handle that is present must be the operator\'s own at a confirmation too (OA-55).', {
+		finish: (one) => {
+			one.response.response.userHandle = OPERATORS.grace.user_handle;
+		}
+	});
+	confirm('confirm_when_ten_passkeys_exist', 'limit', 'Two registrations were open when the operator had nine passkeys. The first was confirmed; the second would be an eleventh.', {
+		finish: (one) => {
+			one.operators[0].passkeys = Array.from({ length: 10 }, (_, index) =>
+				passkey(ecB, { id: b64(derive(`one of ten credentials ${index}`)) })
+			);
+		}
+	});
+	confirm('confirm_credential_registered_meanwhile', 'duplicate_credential', 'The credential id was stored for another operator after this registration was accepted.', {
+		finish: (one) => {
+			one.operators[1].passkeys = [passkey(ecA)];
+		}
+	});
 	confirm('confirm_badly_signed', 'signature', 'Whoever answers does not hold the new key.', { signedBy: 'es256_b' });
 	confirm('confirm_without_user_verification', 'user_verification', 'The confirmation needs user verification too.', { flags: ['up'] });
 	confirm('confirm_setup_es256', 'accept', 'A new operator\'s first passkey proves itself, and the setup token is spent.', {
@@ -1299,7 +1406,7 @@ const build = () => {
 			one.ceremony_record.session = null;
 			one.ceremony_record.setup_token = 't1';
 			one.sessions = [];
-			one.setup_tokens = [{ name: 't1', operator: 'ada', expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
+			one.setup_tokens = [{ name: 't1', operator: 'ada', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: false }];
 		}
 	});
 	confirm('confirm_setup_after_token_replaced', 'setup', 'Recovery began again while this setup was open: a newer token replaced the one it was begun with.', {
@@ -1310,8 +1417,8 @@ const build = () => {
 			one.ceremony_record.setup_token = 't1';
 			one.sessions = [];
 			one.setup_tokens = [
-				{ name: 't1', operator: 'ada', expires_ms: T0 + 3_600_000, spent: false, replaced: true },
-				{ name: 't2', operator: 'ada', expires_ms: T0 + 3_600_000, spent: false, replaced: false }
+				{ name: 't1', operator: 'ada', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: true },
+				{ name: 't2', operator: 'ada', issued_ms: T0 - 60_000, expires_ms: T0 + 3_600_000, spent: false, replaced: false }
 			];
 		}
 	});

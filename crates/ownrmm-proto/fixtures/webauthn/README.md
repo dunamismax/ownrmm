@@ -1,6 +1,6 @@
 # WebAuthn fixtures
 
-`cases.json` holds 189 synthetic WebAuthn ceremonies: 30 that a server following [docs/spec/operator-accounts.md](../../../../docs/spec/operator-accounts.md) accepts, and 159 that it refuses, each for one named reason. They are the fixtures of that document's section 9 (OA-80 to OA-83). The verifier of operators' passkeys is tested against every one of them.
+`cases.json` holds 207 synthetic WebAuthn ceremonies: 34 that a server following [docs/spec/operator-accounts.md](../../../../docs/spec/operator-accounts.md) accepts, and 173 that it refuses, each for one named reason. They are the fixtures of that document's section 9 (OA-80 to OA-83). The verifier of operators' passkeys is tested against every one of them.
 
 | File | What it is |
 | --- | --- |
@@ -42,18 +42,20 @@ presented           the route's purpose, and the browser, session and setup toke
 ceremony_record     what the server holds for the ceremony the request names, or null
 sessions            which operator each session belongs to
 operators           each operator's user handle, whether disabled, and their passkeys as stored
-setup_tokens        each setup token's operator, expiry and state (setup cases only)
+setup_tokens        each setup token's operator, issue time, expiry and state (setup cases only)
 response            the JSON that PublicKeyCredential.toJSON() writes
 accepted            what the server records (accepted cases only)
 ```
 
-Browsers, sessions and setup tokens are named (`b1`, `s1`, `t1`), not shown: a test maps each name to a real cookie, session or token of its own. Every refused case has exactly one fault, except `assert_expired_and_badly_signed`, which has two and proves the order of the checks. The file is JSON under the rules of `docs/spec/protocol.md`, section 3, so `ownrmm_proto::json` reads it.
+Browsers, sessions and setup tokens are named (`b1`, `s1`, `t1`), not shown: a test maps each name to a real cookie, session or token of its own. A sign-in presents no session: its routes read none (OA-41). Every refused case has exactly one fault, with three exceptions that have two and prove the order of the checks: `assert_expired_and_badly_signed`, and `register_five_levels_of_cbor` and `register_extension_with_eight_byte_integer`, whose CBOR could not be valid in any other way. The file is JSON under the rules of `docs/spec/protocol.md`, section 3, so `ownrmm_proto::json` reads it.
 
 ## How they were checked
 
-1. **Two implementations.** `make.mjs` writes CBOR, DER and signatures with its own arithmetic. `check.mjs` reads them with its own readers, verifies every signature with Node's `crypto` (OpenSSL), and shares no code with `make.mjs`. It agrees with all 189 cases.
-2. **The check can fail.** `check.mjs --self-test` damages each accepted case in up to eight places (the challenge, the client data, the RP ID, the origin, the clock, the signature, the signed data, the attested key). All 198 damaged copies are refused, or are accepted with a different result where nothing signs the damaged part.
-3. **WebAuthn's own vectors.** On 2026-12-13 `check.mjs`'s readers and rules were run over the test vectors of WebAuthn Level 3 (W3C Recommendation, 25 August 2026), sections 16.2 to 16.7 and 16.10: ES256 with no attestation, with self attestation, with `crossOrigin`, with `topOrigin` and with a 1,023-byte credential id; packed attestation with ES256; and RS256. Every signature verified, and every vector was judged as its own flags and client data call for (22 results). Those vectors are W3C's and are not copied here.
+1. **Two implementations.** `make.mjs` writes CBOR, DER and signatures with its own arithmetic. `check.mjs` reads them with its own readers, verifies every signature with Node's `crypto` (OpenSSL), and shares no code with `make.mjs`. It agrees with all 207 cases.
+2. **The check can fail.** `check.mjs --self-test` damages each accepted case in up to eight places (the challenge, the client data, the RP ID, the origin, the clock, the signature, the signed data, the attested key). All 224 damaged copies are refused, or are accepted with a different result where nothing signs the damaged part.
+3. **WebAuthn's own vectors.** On 2026-12-13 `check.mjs`'s readers and rules were run over the test vectors of WebAuthn Level 3 (W3C Recommendation, 25 August 2026), sections 16.2 to 16.7 and 16.10: ES256 with no attestation, with self attestation, with `crossOrigin`, with `topOrigin` and with a 1,023-byte credential id; packed attestation with ES256; and RS256. Every signature verified, and every vector was judged as its own flags and client data call for (22 results). The independent reading ran them again the same day, after it changed `check.mjs`, with the same results. Those vectors are W3C's and are not copied here.
 4. **The candidate verifiers.** On the same day the 40 signatures of the fixtures (20 valid, 20 not) were run, in a scratch build outside this repository, through `p256` 0.14.0 with `rsa` 0.10.0 and through `ring` 0.17.14. Both agreed with every one.
+
+5. **A second reader.** On the same day a reader who did not write the rules or these files read `check.mjs` beside sections 6 and 7 of the spec, rule by rule, corrected it where it differed from a rule, and added eighteen cases for what the reading found. The spec's last section lists them.
 
 `check.mjs` is a check of the fixtures. It is not the server's verifier and nothing ships with it.

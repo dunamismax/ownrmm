@@ -14,6 +14,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2v` finished (Phase 1 · The core slice)
+
+- [x] **P1.2v · Read the operator accounts spec** · Track P · Depends on: P1.2c (closed)
+  - Spec: OA-1 to OA-92; [operator accounts](docs/spec/operator-accounts.md#independent-reading); [Spec first](AGENTS.md#8-conventions-and-invariants). Files: `docs/spec/operator-accounts.md`, `crates/ownrmm-proto/fixtures/webauthn/`.
+  - [x] A reader who did not write `operator-accounts.md` covers OA-1 to OA-92 against WebAuthn and follows the cases its last section lists. Corrections are written into the rules and listed there, and the label that says the reading is not done is resolved. The fixtures still agree with the rules, or change with the rule in the same commit.
+  - Note (from `P1.2c`): the reader also runs the three `node` commands of [AGENTS.md, section 7](AGENTS.md#7-commands) and reads `check.mjs` beside sections 6 and 7 of the spec. WebAuthn must be read whole (`AGENTS.md`, section 9). Q-59 to Q-61 are defaults the owner has not confirmed.
+  - Note (from `P1.2g`): the same reader also reads the amendments `P1.2g` made without a second reading: TM-57 and section 6, item 16, of `docs/spec/threat-model.md`, and PR-39's last sentence and two rows of section 16 in `docs/spec/protocol.md`. Each spec's last section, "Request lifetime", lists them and is where the corrections go. Q-62 to Q-64 are defaults the owner has not confirmed.
+  - Evidence: the commit that moved this step here, "Read the operator accounts spec independently (P1.2v)", 2026-12-13. OA-1 to OA-92 were read against WebAuthn Level 3 (fetched whole), CTAP 2.2 and the cited RFCs, with `P1.2g`'s amendments (TM-57, section 6 item 16, PR-39, two rows of section 16); the corrections are in the rules and in each spec's last section, and all six labels are resolved. On the owner's Mac (PostgreSQL 18.7, database required) the Rust gate passed with 218 tests, 96 of them the server's, and `make.mjs --check`, `check.mjs` (207 cases, 189 before) and `check.mjs --self-test` (224 damaged copies) pass.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2v`)
+
+**2026-12-13 · `P1.2c` done: operator setup, recovery and passkeys are specified, with WebAuthn fixtures (prose, fixtures and one test file).**
+
+- `docs/spec/operator-accounts.md` is new: OA-1 to OA-92 cover creating and changing operators, setup tokens, recovery, an operator's own factors, passkey sign-in and step-up, and each check of a WebAuthn response, with the routes, limits, audit entries and what `P1.2d` stores. No cell of the permission table changed; one row is proposed in OA-76.
+- 189 fixtures are in `crates/ownrmm-proto/fixtures/webauthn/`, written by `make.mjs` from keys it derives from printed labels (no private key is stored) and decided again by `check.mjs`. **Evidence** (owner's Mac): they agree with OpenSSL, with WebAuthn's own section 16 vectors and with `p256`/`rsa` and `ring`; the Rust gate passed with 218 tests.
+- Added `P1.2v`, the independent reading `AGENTS.md` asks for before code is built from a spec; `P1.2d` now waits for it. No wire type was added for that reason: `P1.2d` owes OA-71's types in `api.rs`.
+- No dependency was added. `p256` 0.14.0 with `rsa` 0.10.0 is recommended for the signature arithmetic and pinned by one commit before the first verifier. Q-59 to Q-61 are new defaults for the owner.
+- **Next:** `P1.2g` and `P1.2p` land from their own sessions; then `P1.2v`, `P1.3a` or `P1.4a` on Track P.
+
 ## 2026-12-13 · `P1.2p` finished (Phase 1 · The core slice)
 
 - [x] **P1.2p · Verify reproducible CI inputs** · Track O · Depends on: P1.2f (closed)

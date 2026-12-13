@@ -2885,6 +2885,68 @@
 			}
 		},
 		{
+			"name": "assert_client_data_with_fraction",
+			"ceremony": "assertion",
+			"expect": "encoding",
+			"rules": [
+				"OA-47"
+			],
+			"why": "A member the server does not know holds 1.5. The one parser reads integers only, whatever the member.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "sign_in",
+				"browser": "b1",
+				"session": null
+			},
+			"ceremony_record": {
+				"purpose": "sign_in",
+				"challenge": "wpqInwZ3p-TvBI4QoO30AC5vvAfD-IwD5mQRhVmvqDk",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": null,
+				"operator": null,
+				"candidate": null
+			},
+			"sessions": [],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": [
+						{
+							"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+							"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						}
+					]
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoid3BxSW53WjNwLVR2Qkk0UW9PMzBBQzV2dkFmRC1Jd0Q1bVFSaFZtdnFEayIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZSwicmF0aW8iOjEuNX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEUCIAwfM6TAvvLNmNriudXYukJ4DK7-ISsqrK22rRUrFrC7AiEAxGejZtqwm2f6tqSeHkCvC2kuyOONKgtmiAdpz6hGNyY",
+					"userHandle": "mQX8XnZWGCvUXmjp73Alyg"
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
 			"name": "assert_rp_id_parent_domain",
 			"ceremony": "assertion",
 			"expect": "rp_id",
@@ -3637,6 +3699,7 @@
 			"ceremony": "assertion",
 			"expect": "encoding",
 			"rules": [
+				"OA-46",
 				"OA-50"
 			],
 			"why": "36 bytes: one short of the fixed part.",
@@ -4573,6 +4636,196 @@
 			}
 		},
 		{
+			"name": "assert_without_authenticator_attachment",
+			"ceremony": "assertion",
+			"expect": "accept",
+			"rules": [
+				"OA-46"
+			],
+			"why": "authenticatorAttachment is optional: a browser that does not know it leaves it out.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "sign_in",
+				"browser": "b1",
+				"session": null
+			},
+			"ceremony_record": {
+				"purpose": "sign_in",
+				"challenge": "CQt-x8f7Tw2i2-6AP2dO1cLnAO36kleWJKulov4trrU",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": null,
+				"operator": null,
+				"candidate": null
+			},
+			"sessions": [],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": [
+						{
+							"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+							"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						}
+					]
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQ1F0LXg4ZjdUdzJpMi02QVAyZE8xY0xuQU8zNmtsZVdKS3Vsb3Y0dHJyVSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEYCIQCwPpdvx63ZBYR54p06bmQZzmyX6A_hR_E5pZa8uR87nAIhAOVLoQRyZP2riYQz62Pign12Zs1hVQO57M3QZ9slnNhZ",
+					"userHandle": "mQX8XnZWGCvUXmjp73Alyg"
+				},
+				"clientExtensionResults": {}
+			},
+			"accepted": {
+				"operator": "ada",
+				"credential_id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"sign_count": 0,
+				"backup_state": false
+			}
+		},
+		{
+			"name": "assert_authenticator_attachment_not_text",
+			"ceremony": "assertion",
+			"expect": "encoding",
+			"rules": [
+				"OA-46"
+			],
+			"why": "authenticatorAttachment is text when it is present.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "sign_in",
+				"browser": "b1",
+				"session": null
+			},
+			"ceremony_record": {
+				"purpose": "sign_in",
+				"challenge": "htefYLxQedwEScXh887UakomBIQXY0TsbIPJqIiVnz0",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": null,
+				"operator": null,
+				"candidate": null
+			},
+			"sessions": [],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": [
+						{
+							"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+							"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						}
+					]
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiaHRlZllMeFFlZHdFU2NYaDg4N1Vha29tQklRWFkwVHNiSVBKcUlpVm56MCIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEYCIQDUn_NoQtoO4iEFBnsR2Coja9mHcoqzenD75YG_l0yWpwIhAJSxeq2QIL155sDkVvtjnYTY_5mOfb3FmG3hyuk0Qvcs",
+					"userHandle": "mQX8XnZWGCvUXmjp73Alyg"
+				},
+				"authenticatorAttachment": 7,
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "assert_without_client_extension_results",
+			"ceremony": "assertion",
+			"expect": "encoding",
+			"rules": [
+				"OA-46"
+			],
+			"why": "clientExtensionResults is required, and is judged with the request's shape.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "sign_in",
+				"browser": "b1",
+				"session": null
+			},
+			"ceremony_record": {
+				"purpose": "sign_in",
+				"challenge": "cVxJPA1uK2pQ5LDJcRIxkRyINHKyDwhocGENPX-XA8o",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": null,
+				"operator": null,
+				"candidate": null
+			},
+			"sessions": [],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": [
+						{
+							"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+							"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						}
+					]
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY1Z4SlBBMXVLMnBRNUxESmNSSXhrUnlJTkhLeUR3aG9jR0VOUFgtWEE4byIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEQCIC0iA-DhniwDClcl3_qOSwrq43W53gnn_JB2_vJmbudaAiA0YVAW877TvaqurVgneF2GJ4uAO-0iCvopRCmVlY5ZdQ",
+					"userHandle": "mQX8XnZWGCvUXmjp73Alyg"
+				},
+				"authenticatorAttachment": "platform"
+			}
+		},
+		{
 			"name": "assert_unknown_credential",
 			"ceremony": "assertion",
 			"expect": "unknown_credential",
@@ -4684,6 +4937,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -7186,6 +7440,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -7272,6 +7527,149 @@
 				"operator": "ada",
 				"credential_id": "TxYVhbHctCb4_X6b3UtbsJlORP7FR4SCU9gpO1AXhw8",
 				"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+				"algorithm": -7,
+				"sign_count": 0,
+				"backup_eligible": false,
+				"backup_state": false
+			}
+		},
+		{
+			"name": "register_with_every_member_to_json_writes",
+			"ceremony": "registration",
+			"expect": "accept",
+			"rules": [
+				"OA-61"
+			],
+			"why": "The whole of what toJSON() writes: the copies beside the attestation object are declared and not read.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "Gs-4jkKW5OMt9Zw7Mtar-7AlgDnth-JRK4sgt_wcLnM",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiR3MtNGprS1c1T010OVp3N010YXItN0FsZ0RudGgtSlJLNHNndF93Y0xuTSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVikftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"transports": [
+						"hybrid",
+						"internal"
+					],
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmlauvSbL7JIlGE5LZrJfDAqftj_vml1be9tUwftRmAYEJzS12bPIHUkk398dlzZumuSnJpY0Sk9CYb6rrKi_Iw",
+					"publicKeyAlgorithm": -7
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			},
+			"accepted": {
+				"operator": "ada",
+				"credential_id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+				"algorithm": -7,
+				"sign_count": 0,
+				"backup_eligible": false,
+				"backup_state": false
+			}
+		},
+		{
+			"name": "register_copies_that_disagree",
+			"ceremony": "registration",
+			"expect": "accept",
+			"rules": [
+				"OA-61"
+			],
+			"why": "The copies say other things than the attestation object. Nothing is taken from them, so what is recorded is the attestation object's.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "J0yzkTUuZauFT1lpyuX2_Ee3pwpQIhUPLeW23ywHF18",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiSjB5emtUVXVaYXVGVDFscHl1WDJfRWUzcHdwUUloVVBMZVcyM3l3SEYxOCIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVikftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"transports": 7,
+					"authenticatorData": "pZW6EmEwemydXQ_p2JXj6ch4_1BLIj_hCFSaloA_kMuR-jPhmw",
+					"publicKey": null,
+					"publicKeyAlgorithm": -8
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			},
+			"accepted": {
+				"operator": "ada",
+				"credential_id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
 				"algorithm": -7,
 				"sign_count": 0,
 				"backup_eligible": false,
@@ -7526,6 +7924,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -7593,6 +7992,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797000020000,
 					"spent": false,
 					"replaced": false
@@ -7660,6 +8060,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": true
@@ -7667,6 +8068,7 @@
 				{
 					"name": "t2",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -7734,6 +8136,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": true,
 					"replaced": false
@@ -7801,6 +8204,75 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
+					"expires_ms": 1797003600000,
+					"spent": false,
+					"replaced": false
+				}
+			]
+		},
+		{
+			"name": "register_setup_token_issued_after_the_clock",
+			"ceremony": "registration",
+			"expect": "setup",
+			"rules": [
+				"OA-27",
+				"OA-28"
+			],
+			"why": "The token is dated after the server's clock, so a clock that steps back extends no token.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "setup_register",
+				"browser": "b1",
+				"session": null,
+				"setup_token": "t1"
+			},
+			"ceremony_record": {
+				"purpose": "setup_register",
+				"challenge": "ZEU-jHHIk_pTBbpAgvB4ReN1HtZ7FPqKaFNPL_0xPU8",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": null,
+				"operator": "ada",
+				"candidate": null,
+				"setup_token": "t1"
+			},
+			"sessions": [],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiWkVVLWpISElrX3BUQmJwQWd2QjRSZU4xSHRaN0ZQcUthRk5QTF8weFBVOCIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVikftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			},
+			"setup_tokens": [
+				{
+					"name": "t1",
+					"operator": "ada",
+					"issued_ms": 1797000020001,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -7867,6 +8339,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -7874,6 +8347,7 @@
 				{
 					"name": "t2",
 					"operator": "grace",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -7940,6 +8414,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -9078,6 +9553,126 @@
 				"response": {
 					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiWm9lQVBvaWtDWDQwNDlObHJwSGh0bHliYk1MbDFhSWNSSGEwVVI0Tk5fOCIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
 					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVkBZ37TgOAIEvQoW0_GcZ2UAvl2OHxpmN_IwAjmxNj6Up1hRQAAAAAAAAAAAAAAAAAAAAAAAAAAACCuz9eksH3tdfVr-qgtJ1M2kxH6h8pVy5HnGwObpzt-TqQBAwM5__4gWQEAtgojdFa7afMFjXMKDqJ37wJ68ltTUoMc_7OTJ13CM_Q2lbZFRGXk8LhZ2-k_jXWhwcHXvf-5tHwyInFbHrrX-KrVpLvbchUL7iUcKNwquEDDYLxUbiO2BR_bqws_6y9Hc5V1HYU4OJihxaQmdQWfogceJTeijZ4LqV3_sjGacMiWGd1AUFznpHYC_JuOtBsuk8D7lHkDkeiIYfi7wnUYsdAJhjGPkpIhRW25I7PU8aO0135BU5ycSrnPRU7f4EXrhTs4elKxcu-_73-xSR9VSC_CF-VICUE_nJSXHfb7rn3P0XTGzHM5gpiUjnWI5EP_14MlobwhGM71D1XsUOQv7yFDAQAB",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "register_key_alg_as_text",
+			"ceremony": "registration",
+			"expect": "algorithm",
+			"rules": [
+				"OA-65"
+			],
+			"why": "alg as the text ES256. COSE allows a text there; the server offered -7 and -257, and any other value is an algorithm it did not offer.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "vc-f5PhAX_4SAr-rv58yUWUdAqEIpdgbXIQb0cCj8oc",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoidmMtZjVQaEFYXzRTQXItcnY1OHlVV1VkQXFFSXBkZ2JYSVFiMGNDajhvYyIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVipftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECA2VFUzI1NiABIVggmlauvSbL7JIlGE5LZrJfDAqftj_vml1be9tUwftRmAYiWCAEJzS12bPIHUkk398dlzZumuSnJpY0Sk9CYb6rrKi_Iw",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "register_key_without_alg",
+			"ceremony": "registration",
+			"expect": "key",
+			"rules": [
+				"OA-65"
+			],
+			"why": "No alg at all: there is no algorithm to refuse, and the key is not one the server can read.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "lxi0Cfg7dOVYAS_04WQcpnRXNaKCb6A26EsQJO4h0JM",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoibHhpMENmZzdkT1ZZQVNfMDRXUWNwblJYTmFLQ2I2QTI2RXNRSk80aDBKTSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViiftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpAECIAEhWCCaVq69JsvskiUYTktmsl8MCp-2P--aXVt721TB-1GYBiJYIAQnNLXZs8gdSSTf3x2XNm6a5KcmljRKT0JhvqusqL8j",
 					"transports": [
 						"internal"
 					]
@@ -11016,6 +11611,307 @@
 			}
 		},
 		{
+			"name": "register_four_levels_of_cbor",
+			"ceremony": "registration",
+			"expect": "attestation",
+			"rules": [
+				"OA-64",
+				"OA-66"
+			],
+			"why": "Four arrays and maps, one inside another, are read: the statement is then refused for its certificates.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "I0rTi1P6pcPk105BEP9a1rouGkWTLFAT_LtRjJiWn_k",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiSTByVGkxUDZwY1BrMTA1QkVQOWExcm91R2tXVExGQVRfTHRSakppV25fayIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRmcGFja2VkZ2F0dFN0bXSjY2FsZyZjc2lnWEcwRQIhAOba8NvcSPu99nlfTe7cpgWIaRcA4WidKS1dQ7lClEbhAiAEyvCOlMPYRff0mr6Aj9xSKI23JE3xCac1siur1vk4cGN4NWOBgVhAX5b8TmYSvRd4FUh-oGS6Md40Fq6ETdF-zt6chic1b2v2U4dYNbHCEHf2BPYm_5dzAjXzukzQ-FWHmTmd9gmhsmhhdXRoRGF0YVikftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "register_five_levels_of_cbor",
+			"ceremony": "registration",
+			"expect": "encoding",
+			"rules": [
+				"OA-64"
+			],
+			"why": "A fifth array inside the fourth, empty as it is, is one level too many.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "kECukrbAMgk5_1giIAFYQU1Jp1HmugTW_utXlY9N2d8",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoia0VDdWtyYkFNZ2s1XzFnaUlBRllRVTFKcDFIbXVnVFdfdXRYbFk5TjJkOCIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRmcGFja2VkZ2F0dFN0bXSjY2FsZyZjc2lnWEYwRAIgLMuC_ui6_RV2CGYxVEAYj7KTleuAQUDenOIyw5wbRfcCIEuNyFCtHpZKcNu8wCbAVOR6uiFodzIQIvd5OzQKAukVY3g1Y4GBgGhhdXRoRGF0YVikftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "register_extension_with_eight_byte_integer",
+			"ceremony": "registration",
+			"expect": "encoding",
+			"rules": [
+				"OA-64"
+			],
+			"why": "4,294,967,296 needs an eight-byte argument, which the server reads nowhere.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "zfZNuWMGaN8gmS_-4MqIA3gDHD40owShDlXOlmVRwkw",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiemZaTnVXTUdhTjhnbVNfLTRNcUlBM2dESEQ0MG93U2hEbFhPbG1WUndrdyIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVi2ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWHFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyOhZ2V4YW1wbGUbAAAAAQAAAAA",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "register_extension_with_byte_string_key",
+			"ceremony": "registration",
+			"expect": "encoding",
+			"rules": [
+				"OA-64"
+			],
+			"why": "A map whose key is a byte string. A key is an integer or text.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "B4fOIWt9KlmESvn_mv2zaY8SSavRrMm6rHPH1ct2SNc",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiQjRmT0lXdDlLbG1FU3ZuX212MnphWThTU2F2UnJNbTZySFBIMWN0MlNOYyIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViuftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWHFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyOhR2V4YW1wbGX1",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "register_fmt_not_utf8",
+			"ceremony": "registration",
+			"expect": "encoding",
+			"rules": [
+				"OA-64"
+			],
+			"why": "fmt is a text string whose bytes are not UTF-8.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_register",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_register",
+				"challenge": "dHojkxJYBpF61QdPD-pl2GzdCufG4uU_8xCWRLmIop4",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": null
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiZEhvamt4SllCcEY2MVFkUEQtcGwyR3pkQ3VmRzR1VV84eENXUkxtSW9wNCIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"attestationObject": "o2NmbXRkbm__ZWdhdHRTdG10oGhhdXRoRGF0YVikftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWFFAAAAAAAAAAAAAAAAAAAAAAAAAAAAIK7P16Swfe119Wv6qC0nUzaTEfqHylXLkecbA5unO35OpQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"transports": [
+						"internal"
+					]
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
 			"name": "register_unknown_extension",
 			"ceremony": "registration",
 			"expect": "extension",
@@ -11801,6 +12697,350 @@
 			}
 		},
 		{
+			"name": "confirm_with_own_user_handle",
+			"ceremony": "assertion",
+			"expect": "accept",
+			"rules": [
+				"OA-68"
+			],
+			"why": "A discoverable credential returns its user handle, which is the handle the creation options gave it.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_confirm",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_confirm",
+				"challenge": "9monXFpA2pBpuPHKtsQWoqxkS8xaRcpre2ofK8LT0Pw",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": {
+					"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+					"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"sign_count": 0,
+					"backup_eligible": false,
+					"backup_state": false
+				}
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiOW1vblhGcEEycEJwdVBIS3RzUVdvcXhrUzh4YVJjcHJlMm9mSzhMVDBQdyIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEQCIG59U43-pVErQmyPY8xCCeKF_qr3aZLb2dYwW54sIwSmAiABsondGS3j3WLRyD4TbCREW7z7cG4B-mHHwSnAfskWDw",
+					"userHandle": "mQX8XnZWGCvUXmjp73Alyg"
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			},
+			"accepted": {
+				"operator": "ada",
+				"credential_id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"sign_count": 0,
+				"backup_state": false,
+				"confirmed": true
+			}
+		},
+		{
+			"name": "confirm_with_another_user_handle",
+			"ceremony": "assertion",
+			"expect": "user_handle",
+			"rules": [
+				"OA-68"
+			],
+			"why": "A user handle that is present must be the operator's own at a confirmation too (OA-55).",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_confirm",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_confirm",
+				"challenge": "aAYs74rQnkHbtwtHDmJyQ_t5Q0Cs1gyYcKGYsoFSygE",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": {
+					"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+					"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"sign_count": 0,
+					"backup_eligible": false,
+					"backup_state": false
+				}
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYUFZczc0clFua0hidHd0SERtSnlRX3Q1UTBDczFneVljS0dZc29GU3lnRSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEUCIQCRW6OrUqvLA3i0tyxYaE_wowD5HVdOewT5xOPOyajR1gIgRgEzG-G7TsISyhtmuVpm3eSTZsI7Ijx55w5MTvZohOg",
+					"userHandle": "g9mkv0zhY5yBFzmVpbcxTg"
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "confirm_when_ten_passkeys_exist",
+			"ceremony": "assertion",
+			"expect": "limit",
+			"rules": [
+				"OA-68"
+			],
+			"why": "Two registrations were open when the operator had nine passkeys. The first was confirmed; the second would be an eleventh.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_confirm",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_confirm",
+				"challenge": "T_yRxYhMqfFkVnju3Nmu7Ph2Bqj-wvp8LWCz3GKi7zQ",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": {
+					"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+					"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"sign_count": 0,
+					"backup_eligible": false,
+					"backup_state": false
+				}
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": [
+						{
+							"id": "j0AFwAvhGXB2RIUjYxPzKuSjsQuYACPuqq4d9MqQWx8",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "M8ixtoy9pW905goSOK95m2rDf82eBEU00KI5OiZiURM",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "Kaz7NHz3jiMYHGlIHukeDRt3-2x3uNFDtbIgwteZwcY",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "0alFfVRuRq9n6WniPgrXaBZckz64qgEpQu0sxcI_NUE",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "muCSC-V73aUZ6C718sAC_zZi9WWiNy8_5TWA4Y27-GM",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "S3gC8FnUwsyI4aLZDsvPYU3OCsXITkAbMgxQ3yWfdA4",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "xBbQ4rAbtHfW6TaoJsKoeznf1W-Q1hwsTFtPRAijWx8",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "CncPjrSnp15NcOvRpDw946pfejgn7sBjYnEjb_Oq8RE",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "vsjMs8ome39NzTHoc1l8Oc1sRBvbdCb6lXmQRv0-4jk",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						},
+						{
+							"id": "LGSEXp7JlAi22JKkkT4OEPhqWE0xP9rHX6M9SFDxqiA",
+							"public_key": "pQECAyYgASFYIP1EeLmcSoCbQfwWrjMpjhrLiOO01gtYyNDQ9CGfNpnVIlggho0sMC-BJyxtUhgZV3lK9PrShnm2dEEECwHQ_TL_TFQ",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						}
+					]
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": []
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVF95UnhZaE1xZkZrVm5qdTNObXU3UGgyQnFqLXd2cDhMV0N6M0dLaTd6USIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEYCIQDg1enl-Sz8Tu9lMuxi4zRW4Fba5D26krTb9FZNDe_ZSQIhAMXVVAw8QIsK5nqmIbayc-krpiSEiXSz16mI9j6KkMEp"
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
+			"name": "confirm_credential_registered_meanwhile",
+			"ceremony": "assertion",
+			"expect": "duplicate_credential",
+			"rules": [
+				"OA-68"
+			],
+			"why": "The credential id was stored for another operator after this registration was accepted.",
+			"now_ms": 1797000020000,
+			"presented": {
+				"purpose": "passkey_confirm",
+				"browser": "b1",
+				"session": "s1"
+			},
+			"ceremony_record": {
+				"purpose": "passkey_confirm",
+				"challenge": "JHkwOcUwPIQa-UOy_dBkcqJIChVUAJUdTcWw7zqzwxM",
+				"issued_ms": 1797000000000,
+				"expires_ms": 1797000600000,
+				"consumed": false,
+				"browser": "b1",
+				"session": "s1",
+				"operator": "ada",
+				"candidate": {
+					"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+					"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+					"sign_count": 0,
+					"backup_eligible": false,
+					"backup_state": false
+				}
+			},
+			"sessions": [
+				{
+					"name": "s1",
+					"operator": "ada"
+				}
+			],
+			"operators": [
+				{
+					"name": "ada",
+					"user_handle": "mQX8XnZWGCvUXmjp73Alyg",
+					"disabled": false,
+					"passkeys": []
+				},
+				{
+					"name": "grace",
+					"user_handle": "g9mkv0zhY5yBFzmVpbcxTg",
+					"disabled": false,
+					"passkeys": [
+						{
+							"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+							"public_key": "pQECAyYgASFYIJpWrr0my-ySJRhOS2ayXwwKn7Y_75pdW3vbVMH7UZgGIlggBCc0tdmzyB1JJN_fHZc2bprkpyaWNEpPQmG-q6yovyM",
+							"sign_count": 0,
+							"backup_eligible": false,
+							"backup_state": false
+						}
+					]
+				}
+			],
+			"response": {
+				"id": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"rawId": "rs_XpLB97XX1a_qoLSdTNpMR-ofKVcuR5xsDm6c7fk4",
+				"type": "public-key",
+				"response": {
+					"clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSkhrd09jVXdQSVFhLVVPeV9kQmtjcUpJQ2hWVUFKVWRUY1d3N3pxend4TSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5vd25ybW0udGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+					"authenticatorData": "ftOA4AgS9ChbT8ZxnZQC-XY4fGmY38jACObE2PpSnWEFAAAAAA",
+					"signature": "MEUCIQC3A1d1cjs1OGevi1q9ofROpG7fwNxp6OGi4xcmbu1-kAIgSwz0DRqXThTPQyAZJ5CFNE3Ia58G3uTcSTIngU5nMVI"
+				},
+				"authenticatorAttachment": "platform",
+				"clientExtensionResults": {}
+			}
+		},
+		{
 			"name": "confirm_badly_signed",
 			"ceremony": "assertion",
 			"expect": "signature",
@@ -11999,6 +13239,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false
@@ -12069,6 +13310,7 @@
 				{
 					"name": "t1",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": true
@@ -12076,6 +13318,7 @@
 				{
 					"name": "t2",
 					"operator": "ada",
+					"issued_ms": 1796999940000,
 					"expires_ms": 1797003600000,
 					"spent": false,
 					"replaced": false

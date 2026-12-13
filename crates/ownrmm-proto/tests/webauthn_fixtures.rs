@@ -2,7 +2,8 @@
 //! them. This is not the verifier: `fixtures/webauthn/check.mjs` decides every case, and the verifier that
 //! `P1.2d` and `P1.2i` build is tested against every case (OA-83). These tests keep the file whole, keep its
 //! reasons the spec's closed list, and prove the one claim about this crate that the spec already makes: that
-//! `ownrmm_proto::json` reads the client data of every accepted case and refuses the three that are not JSON.
+//! `ownrmm_proto::json` reads the client data of every accepted case and refuses the four that are not JSON
+//! as the protocol's section 3 has it.
 
 #![expect(
     clippy::expect_used,
@@ -86,7 +87,7 @@ fn oa_80_the_fixtures_are_whole_and_their_reasons_are_the_specs_list() {
     assert_eq!(fixtures.get("v"), Some(&Value::Int(1)));
     let cases = cases(&fixtures);
     // OA-80 says how many there are. A case added or lost changes this number and that sentence together.
-    assert_eq!(cases.len(), 189);
+    assert_eq!(cases.len(), 207);
 
     let mut names = BTreeSet::new();
     let mut used = BTreeSet::new();
@@ -139,8 +140,9 @@ fn oa_47_the_one_parser_reads_accepted_client_data_and_refuses_what_is_not_json(
         let parsed = json::parse(&client_data, 1024);
 
         if text(case, "expect") != "accept" {
-            // A duplicate member, a byte order mark and text that stops half-way are refused by the parser
-            // itself (OA-47), and so is the one case whose client data is over its size (OA-46).
+            // A duplicate member, a byte order mark, a number with a fraction and text that stops half-way are
+            // refused by the parser itself (OA-47), and so is the one case whose client data is over its size
+            // (OA-46).
             if parsed.is_err() {
                 refused.insert(name);
             }
@@ -165,7 +167,7 @@ fn oa_47_the_one_parser_reads_accepted_client_data_and_refuses_what_is_not_json(
             assert_eq!(data.get(32).map(|flags| flags & 0b0000_0101), Some(0b0000_0101), "{name}");
         }
     }
-    assert_eq!(accepted, 30);
+    assert_eq!(accepted, 34);
     assert_eq!(
         refused.into_iter().collect::<Vec<_>>(),
         [
@@ -173,6 +175,7 @@ fn oa_47_the_one_parser_reads_accepted_client_data_and_refuses_what_is_not_json(
             "assert_client_data_not_json",
             "assert_client_data_too_long",
             "assert_client_data_with_byte_order_mark",
+            "assert_client_data_with_fraction",
         ]
     );
 }

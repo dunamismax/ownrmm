@@ -342,11 +342,12 @@ Done by a reader who did not write the amendments, together with the readings of
 
 ## Operator accounts · 2026-12-13 (`P1.2c`)
 
-How operators are created, changed, set up and recovered, how a passkey is registered and used, and what the server checks in a WebAuthn response are specified in [operator-accounts.md](operator-accounts.md), whose rules are `OA-n`. Those rules await an independent reading, and nothing is built from them yet. No rule and no cell of this document changed. Where the two documents meet:
+How operators are created, changed, set up and recovered, how a passkey is registered and used, and what the server checks in a WebAuthn response are specified in [operator-accounts.md](operator-accounts.md), whose rules are `OA-n`. Those rules were read independently the same day (`P1.2v`), and nothing is built from them yet. No rule and no cell of this document changed. Where the two documents meet:
 
 - **MT-10.** The setup tokens and the ceremonies are two new platform tables. `P1.2d` adds them to MT-10 in the commit that creates them (OA-78).
 - **MT-67.** What a WebAuthn proof is, and how it is bound to its session, is OA-43 and section 6 of that document.
 - **MT-71.** "Creating or changing an operator" includes issuing a setup token, which is also how an operator who has lost every factor is recovered (OA-26, OA-33). "Changing one's own passkeys, password or TOTP" is its section 4.
-- **MT-95.** The order of the locks on the rows it adds is proposed in OA-77, for `P1.2s` to place in the whole order. A changed factor ends the operator's other sessions (OA-40, Q-58).
+- **MT-95.** The order of the locks on the rows it adds is proposed in OA-77, for `P1.2s` to place in the whole order. One order differs, and the reading (`P1.2v`) wrote it into OA-77: a `sign_in` ceremony is locked before its operator, who is not known until the response is read, and no other transaction holds an operator's row while it waits for such a ceremony. A changed factor ends the operator's other sessions (OA-40, Q-58).
+- **MT-45, MT-72.** A wrong code for a pending TOTP seed is not a step-up attempt and writes no entry, and a refused registration writes none (OA-31, OA-39, OA-69). Disabling an operator ends their unspent setup token in the same transaction, and the one entry of the change says so (OA-22, OA-75).
 - **MT-98.** The exact list of open routes, with what authenticates each, is OA-70.
 - **Section 10.** One row is proposed and is not in force: "See operators and which sign-in methods each has" (OA-76). It enters the table above and `authz.rs` in one commit, with the routes that need it (`P1.2o`).
