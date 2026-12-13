@@ -1,5 +1,5 @@
-//! How an operator's secrets are made, kept and checked: the password hash, the sealed values, and the TOTP
-//! seed and its codes.
+//! How an operator's secrets are made, kept and checked: the password hash, the sealed values, the TOTP
+//! seed and its codes, and the verifier of a WebAuthn response.
 //!
 //! The server and the operator tool both keep credentials, and they must keep them the same way, so the rules
 //! live here, beside the columns they fill, and nowhere else. Nothing here reads a clock or a random source:
@@ -11,6 +11,8 @@
 //!   is never in the database, bound to the column and the row it was sealed for.
 //! - **A TOTP code** is RFC 6238 with HMAC-SHA-1, six digits and a 30-second step, which is what
 //!   authenticator apps implement.
+//! - **A passkey's response** is verified by [`verify_assertion`] and [`verify_registration`], and by nothing
+//!   else: the only code in the workspace that calls an ECDSA or RSA library (OA-8).
 //!
 //! No error and no `Debug` output of this module shows a password, a key, a seed or a code.
 
@@ -25,6 +27,13 @@ use hmac::{Hmac, Mac};
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
+
+mod passkey;
+
+pub use passkey::{
+    Asserting, AssertionCheck, Decoy, PasskeyOperator, PasskeyRoom, RegistrationCheck, RelyingParty, VerifiedAssertion,
+    VerifiedRegistration, verify_assertion, verify_registration,
+};
 
 /// Something about a credential that cannot be used. It says which kind and never shows the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

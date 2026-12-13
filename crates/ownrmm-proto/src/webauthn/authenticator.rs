@@ -415,16 +415,20 @@ mod tests {
                 assert_eq!(read.check_extensions(&client_outputs(refused)), Err(Reason::Extension), "{refused}");
             }
         }
-        // credProtect 0 and 4, as text, as a boolean; another extension; and credProtect beside another.
+        // credProtect 0 and 4, as text, as a boolean; another extension; credProtect beside another; and
+        // credProtect after a byte order mark, which is another name.
         let mut hmac_secret = vec![0xa1, 0x6b];
         hmac_secret.extend_from_slice(b"hmac-secret");
         hmac_secret.push(0xf5);
         let mut two = vec![0xa2, 0x61, b'x', 0x01, 0x6b];
         two.extend_from_slice(b"credProtect");
         two.push(0x02);
-        for extensions in
-            [cred_protect(0x00), cred_protect(0x04), cred_protect(0x20), cred_protect(0xf5), hmac_secret, two]
-        {
+        let mut marked = vec![0xa1, 0x6e, 0xef, 0xbb, 0xbf];
+        marked.extend_from_slice(b"credProtect");
+        marked.push(0x02);
+        let refused =
+            [cred_protect(0x00), cred_protect(0x04), cred_protect(0x20), cred_protect(0xf5), hmac_secret, two, marked];
+        for extensions in refused {
             let bytes = with(&extensions);
             let read = registration(&bytes, b"id").expect("the structure is whole");
             assert_eq!(read.check_extensions(&no_client_outputs()), Err(Reason::Extension));

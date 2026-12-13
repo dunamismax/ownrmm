@@ -207,6 +207,12 @@ mod tests {
         let length = signature_as_text.len();
         signature_as_text[length - 3..].copy_from_slice(&[0x62, b'a', b'b']);
         assert_eq!(statement("packed", &signature_as_text, es256), Err(Reason::Attestation));
+        // Text that begins with a byte order mark is other text: nothing strips it (OA-64).
+        assert_eq!(statement("\u{feff}none", &[0xa0], es256), Err(Reason::Attestation));
+        assert_eq!(statement("\u{feff}packed", &packed(&[0x26]), es256), Err(Reason::Attestation));
+        let mut marked_key = vec![0xa3, 0x66, 0xef, 0xbb, 0xbf, b'f', b'm', b't'];
+        marked_key.extend_from_slice(&object("none", &[0xa0])[5..]);
+        assert_eq!(AttestationObject::read(&marked_key).err(), Some(Reason::Encoding));
         for format in ["fido-u2f", "tpm", "android-key", "android-safetynet", "apple", "", "None", "packed "] {
             assert_eq!(statement(format, &[0xa0], es256), Err(Reason::Attestation), "{format}");
             assert_eq!(statement(format, &packed(&[0x26]), es256), Err(Reason::Attestation), "{format}");

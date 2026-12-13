@@ -58,4 +58,6 @@ Browsers, sessions and setup tokens are named (`b1`, `s1`, `t1`), not shown: a t
 
 5. **A second reader.** On the same day a reader who did not write the rules or these files read `check.mjs` beside sections 6 and 7 of the spec, rule by rule, corrected it where it differed from a rule, and added eighteen cases for what the reading found. The spec's last section lists them.
 
+6. **The server's own readers and verifier.** On the same day `P1.2x` built both, and each gives every one of the 207 cases its `expect`: the readers in `crates/ownrmm-proto/tests/webauthn_readers.rs`, the verifier in `crates/ownrmm-db/src/credentials/passkey/tests.rs`. A reader of that code found `check.mjs` laxer than the rules in two places that no case shows: it took `credProps` as an array, and it stripped a byte order mark from CBOR text. Both are corrected, and it agrees with all 207 cases as before.
+
 `check.mjs` is a check of the fixtures. It is not the server's verifier and nothing ships with it.

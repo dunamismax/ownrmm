@@ -166,7 +166,9 @@ const readCbor = (bytes, offset, inside = 0) => {
 			const slice = bytes.subarray(at, at + argument);
 			if (major === 2) return [Buffer.from(slice), at + argument];
 			try {
-				return [new TextDecoder('utf-8', { fatal: true }).decode(slice), at + argument];
+				// ignoreBOM keeps a byte order mark in the text, where the default would strip it: text that
+				// begins with one is other text.
+				return [new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(slice), at + argument];
 			} catch {
 				return refuse('cbor');
 			}
@@ -314,7 +316,8 @@ const checkExtensions = (data, clientExtensionResults, registering) => {
 	for (const [name, value] of Object.entries(clientExtensionResults)) {
 		if (!registering || name !== 'credProps') refuse('extension');
 		const members = Object.keys(value ?? {});
-		if (value === null || typeof value !== 'object' || members.some((member) => member !== 'rk')) refuse('extension');
+		if (value === null || typeof value !== 'object' || Array.isArray(value)) refuse('extension');
+		if (members.some((member) => member !== 'rk')) refuse('extension');
 		if ('rk' in value && typeof value.rk !== 'boolean') refuse('extension');
 	}
 };

@@ -148,7 +148,9 @@ impl CeremonyBinding {
         }
     }
 
-    fn operator(&self) -> Option<&Id> {
+    /// The operator the ceremony is bound to: every binding's but a `sign_in` ceremony's.
+    #[must_use]
+    pub fn operator(&self) -> Option<&Id> {
         match self {
             Self::Browser => None,
             Self::Session { operator, .. } | Self::SetupToken { operator, .. } => Some(operator),
@@ -304,6 +306,11 @@ pub struct BegunCeremony {
 pub struct ConsumedCeremony {
     /// The ceremony.
     pub id: Id,
+    /// The purpose it was consumed as: the statement found the row by it (OA-11).
+    pub purpose: CeremonyPurpose,
+    /// What it was consumed as bound to: the statement found the row by this too (OA-12). The verifier of a
+    /// WebAuthn response compares both with what it is asked to verify.
+    pub binding: CeremonyBinding,
     /// Its challenge, for the purposes that have one: what the response's client data must repeat.
     pub challenge: Option<[u8; 32]>,
     /// When it began.
@@ -598,6 +605,8 @@ impl PlatformTx {
         }
         Ok(Some(ConsumedCeremony {
             id: id.clone(),
+            purpose,
+            binding: binding.clone(),
             challenge,
             begun_ms: convert::unsigned(row.begun_ms)?,
             expires_ms: convert::unsigned(row.expires_ms)?,

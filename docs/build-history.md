@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2x`'s second session)
+
+**2026-12-13 · `P1.2n` done: the two signature crates are pinned.**
+
+- `p256` `=0.14.0` (no default features, `ecdsa`) and `rsa` `=0.10.0` (no default features, `pkcs1v15`) are in the root `[workspace.dependencies]` and taken by `ownrmm-db` alone. Both versions were read from the registry on 2026-12-13: neither is yanked, both are `MIT OR Apache-2.0`, and the features have the names the step gives. No code calls either: `P1.2x`'s second session is the first.
+- The lockfile gained 17 packages, lost none and changed no version. Sixteen are built, the sixteen OA-85 counted, each MIT or Apache-2.0, all pure Rust with no build script; the seventeenth, `serdect`, is an optional dependency that nothing compiles. No `getrandom` feature came on anywhere. `rand_core`'s feature came on in `crypto-bigint`, `crypto-common` and `signature`: it is a crate of traits the server already linked.
+- `scripts/check-workspace.sh` refuses the two as a direct dependency of any crate but `ownrmm-db`, and refuses them and the fourteen that came with them anywhere in an agent crate's or a pure crate's tree. That is more names than the criterion asks for, on purpose (the note under the step). Its test has 35 cases, nine new, and takes about 100 seconds.
+- One thing learned, now in `AGENTS.md`, section 9: a build of the whole workspace gives shared crates the server's features, also in the agent it links, so an agent that is measured or shipped is built with `-p ownrmm-agent`, as CI builds it. A note under `P1.2x` gives the measured cost of one unoptimised verification (no profile override is needed) and the entry points of both crates.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 3.0 to 6.3): the full Rust gate with the database required and none skipped (`ownrmm-db` 84, `ownrmm-server` 116 and 7); `sqlx-prepare.sh --check`; the Windows type-check of `ownrmm-db`; the workspace check and its 35 cases, and a scratch copy without the rule in which exactly the 8 new refusals failed; the ops gate; `pnpm e2e:server --project chromium`, 14 passed. CI run `49171104025` for `df4a06a` passed in every job that started: the three Rust gates, both agent builds, the scripts' job and the console against a real server (70 passed in five projects). **Next:** `P1.2x`'s first session, `P1.3a` or `P1.4a`, one at a time; `P1.2x`'s second session after its first.
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2x`'s first session)
 
 **2026-12-13 · `P1.2q` done: each operator's changes take a turn before they take a connection.**
