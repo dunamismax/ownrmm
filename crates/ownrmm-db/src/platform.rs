@@ -11,9 +11,11 @@
 //! arrives as a [`PasswordHash`], a seed as a [`Sealed`] value and a session token as its SHA-256.
 //!
 //! Three kinds of row have a file of their own beside this one: ceremonies, setup tokens and passkeys
-//! (`docs/spec/operator-accounts.md`, OA-78). Their functions are methods of [`PlatformTx`] like the rest.
+//! (`docs/spec/operator-accounts.md`, OA-78). So have the statement that changes an operator's own row and
+//! the ones that list operators (OA-22, OA-24). Their functions are methods of [`PlatformTx`] like the rest.
 
 mod ceremonies;
+mod operators;
 mod passkeys;
 mod setup;
 
@@ -21,6 +23,9 @@ pub use ceremonies::{
     BegunCeremony, Candidate, CeremonyBinding, CeremonyBounds, CeremonyCarries, CeremonyPurpose, ConsumedCeremony,
     NewCeremony,
 };
+#[cfg(test)]
+pub(crate) use operators::PAGE_OF_OPERATORS;
+pub use operators::{ChangedMembers, ListedOperator, OPERATORS_PAGE, OperatorChange};
 pub use passkeys::{NewPasskey, Passkey, SignInMethods, StoredPasskey};
 pub use setup::{NewSetupToken, SetupRefusal, SetupToken, judge_setup_token};
 
@@ -524,6 +529,12 @@ impl PlatformTx {
     /// (MT-37). `false` when there is no such operator or they are disabled already. The statement takes
     /// the operator's row exclusively, as every change that operator makes does: it waits for those that
     /// asked for the row before it, and each that asks after it waits for it and then sees it (MT-95).
+    ///
+    /// This is the one statement and no more: it ends no session's row and no setup token, and says
+    /// nothing of the other members. A request to change an operator (OA-22) uses
+    /// [`PlatformTx::change_operator`], under the row it has already locked, after the sessions and the
+    /// token; this stays for a transaction that has no actor and nothing else to do, as a test of what a
+    /// disabling does to a request in flight is.
     ///
     /// # Errors
     ///

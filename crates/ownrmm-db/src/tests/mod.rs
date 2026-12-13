@@ -9,6 +9,7 @@ mod authority;
 mod catalog;
 mod ceremonies;
 mod isolation;
+mod operators;
 mod paths;
 mod platform;
 mod queue;

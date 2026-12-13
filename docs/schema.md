@@ -108,11 +108,56 @@ These belong to no tenant (MT-10): no `tenant_id`, no row-level security. Sectio
 
 **Plans** (PostgreSQL 18.7 on the owner's Mac, 2026-12-13, with 4,096 ceremonies that have no session, which is the most the server holds). Consuming reads `ceremonies_pkey`. The replacement reads `ceremonies_session_purpose`, `ceremonies_setup_token_purpose` or `ceremonies_browser_sign_in`, and the eviction takes its rows from `ceremonies_without_session`. The cleanup, and the count of ceremonies with no session, read the table whole: it is bounded at a few thousand rows of about 150 bytes, and a filter of two columns joined by `OR` has no index that serves it better at that size. A setup token is found through `operator_setup_tokens_token_key` and a passkey through `operator_passkeys_credential_key`.
 
-**What is not here yet.** A statement that changes an operator's own row, and one that lists operators (OA-22, OA-24): `P1.2o` adds them. A session that is deleted (`P6.3a`) must have its ceremonies deleted first: `ceremonies` points at `sessions`.
+**What is not here yet.** A session that is deleted (`P6.3a`) must have its ceremonies deleted first: `ceremonies` points at `sessions`. The statement that changes an operator's own row and the ones that list operators, which this paragraph used to name, are below.
+
+### Changing and listing operators
+
+`P1.2e` (OA-22, OA-24; no migration). The functions are methods of `PlatformTx`, in `crates/ownrmm-db/src/platform/operators.rs`. No route calls them yet: `P1.2o` builds the routes.
+
+**Changing an operator's own row** is `change_operator`. It takes all four members a request carries (`OperatorChange`) and a time, and is refused unless the caller holds that operator's row exclusively. It reads the row, which is held, and sends two statements at most:
+
+- one `UPDATE` of `display_name`, `is_super_admin` and `disabled_at`, when one of the three differs. None is a column of a key, so the statement takes no lock the transaction does not hold. Disabling sets `disabled_at` to the time given; an operator who stays disabled keeps the time they have; enabling clears it and touches nothing else, so their factors are as they were and a setup token that was ended stays ended.
+- one `UPDATE` of `email`, when it differs, and last. It is the statement that is stronger by itself (MT-95): it waits at `operators_email_key` for another transaction that holds the same address and has not committed, and it takes a lock on the row that a foreign key's check waits for.
+
+It answers which members it altered (`ChangedMembers`), or nothing when the identifier names no operator. A change that altered none sends no statement and writes no version of the row. An address another operator has is `ErrorKind::Unique` (`operators_email_key`), and an address or a name the table refuses is `ErrorKind::Check` (`operators_email_form`, `operators_display_name_length`): the transaction has then failed, and nothing of it is kept, the first statement's change included.
+
+What comes before it is the caller's, in MT-95's order, and each step is a function that existed: `lock_platform_state` when the request says `disabled: true` or `is_super_admin: false` (`OperatorChange::could_leave_no_super_admin`, which reads the request and no row); `lock_actor_and` for both operators' rows and the actor's session; `usable_super_admins_besides`; `revoke_sessions` when `disabled` or `is_super_admin` changes (`ChangedMembers::ends_sessions`); `end_setup_tokens` when the operator is disabled; then `change_operator`; then the head. `OperatorChange::against` says which members a change would alter in the row the caller read under its lock, so that it can decide those steps before it changes anything. `disable_operator` stays as the one statement of a disabling, for a transaction that has no actor and does nothing else: the server's tests use it to show what a disabling does to a request in flight.
+
+**Listing operators** is `operators_page` and `listed_operator`, for a transaction from `begin_read`. Both run one statement, written once, that returns for each operator the row's own five members and three things about what they have: whether a password hash and a confirmed TOTP seed (two `EXISTS`), how many passkeys (a count), and the expiry of the setup token that is neither spent nor replaced (the one row `operator_setup_tokens_one_live` allows). It names no column that holds a hash, a seed, a credential id, a key or a token's hash. A page is at most 100 (`OPERATORS_PAGE`), after the operator a cursor names or from the start. The cursor is an operator's identifier, so that no address is put in a URL: the page starts after the address that operator has now, and an identifier that names nobody gives an empty page. No operator's row is deleted (MT-16), so an identifier a page returned always names one. OA-24 orders by address and then identifier. The address is unique, so the identifier never decides, and the statement orders by the address alone, which is the unique index's own order.
+
+**The page's plan** (PostgreSQL 18.7 on the owner's Mac, 2026-12-13, load average 4.8; 1,003 operators, 503 password hashes, 503 seeds of which 440 confirmed, 750 passkeys and 1,496 setup tokens of which 248 outstanding). `tests::operators::oa_24_a_page_of_1000_operators_is_read_from_the_address_index_at_its_cursor` explains the statement that runs, as the web role, and fails if the page reads `operators` from end to end, sorts, enters the index anywhere but at its cursor, reads an operator it does not return, or finds passkeys or tokens without an index. Run it with `cargo test -p ownrmm-db --locked oa_24_a_page_of_1000 -- --nocapture` to read the plans.
+
+```text
+Limit (actual rows=100.00 loops=1)
+  InitPlan 7
+    ->  Index Scan using operators_pkey on operators c (actual rows=1.00 loops=1)
+          Index Cond: (id = '...'::uuid)
+  ->  Index Scan using operators_email_key on operators o (actual rows=100.00 loops=1)
+        Index Cond: (email > (InitPlan 7).col1)
+        SubPlan 2
+          ->  Seq Scan on operator_passwords p (actual rows=503.00 loops=1)
+        SubPlan 4
+          ->  Seq Scan on operator_totp t (actual rows=440.00 loops=1)
+                Filter: (confirmed_at IS NOT NULL)
+        SubPlan 5
+          ->  Aggregate (actual rows=1.00 loops=100)
+                ->  Index Only Scan using operator_passkeys_operator on operator_passkeys k (actual rows=0.78 loops=100)
+                      Index Cond: (operator_id = o.id)
+        SubPlan 6
+          ->  Index Scan using operator_setup_tokens_one_live on operator_setup_tokens s (actual rows=0.24 loops=100)
+                Index Cond: (operator_id = o.id)
+```
+
+| Statement | How it reaches its rows | Buffers read |
+| --- | --- | --- |
+| The first page of 100 | `operators_email_key` from its start; 100 operators read and 100 returned | 383 |
+| A page of 100 after the 501st operator | `operators_pkey` for the cursor, then `operators_email_key` from that address; 100 read and 100 returned | 389 |
+
+The two `EXISTS` are the one place a table is read whole. The planner hashes `operator_passwords` and `operator_totp` once for the page (10 and 9 buffers here), because that is cheaper at this size than a hundred probes of each primary key; each table holds one row for an operator at most, and no column of either leaves the database. The buffer counts are from one run, and the test does not time anything. One operator by identifier reads `operators_pkey` and the same four subqueries once.
 
 ### Row locks and their order
 
-`P1.2s`, `P1.2w` and `P1.2d` (MT-95). These are statements of `ownrmm-db`, in `authority.rs` and beside the changes they guard.
+`P1.2s`, `P1.2w`, `P1.2d` and `P1.2e` (MT-95). These are statements of `ownrmm-db`, in `authority.rs` and beside the changes they guard.
 
 - **What a change locks.** `PlatformTx::lock_actor` and `TenantTx::lock_actor` lock the operator's row and then the session's, and read both under the locks. Both are `FOR NO KEY UPDATE`, always: an operator's row and a session's row have no sharer (Q-79, `P1.2w`), so one operator's changes take them one after the other, in the order they asked. `PlatformTx::lock_operator`, which a sign-in uses, is the same statement on the operator's row alone, and `PlatformTx::lock_session`, which a renewal uses, on the session's. `PlatformTx::lock_actor_and` locks a second operator's row as well, for a change the actor makes to that operator: the two operators' rows in ascending order of identifier, and both before the session's row. `TenantTx::lock_tenant` locks the tenant's row and takes a `Hold`: `Shared` is `FOR SHARE`, which every change in the tenant takes, and `Exclusive` is `FOR NO KEY UPDATE`. `TenantTx::lock_role` locks the actor's own role, shared. Nothing takes `FOR UPDATE` on a row of `operators`, `sessions` or `tenants`, and nothing deletes one, so the `FOR KEY SHARE` of a foreign key's check never waits for these locks.
 - **What guards what.** `set_password`, `set_totp`, `revoke_other_sessions`, `revoke_sessions` and `lock_other_sessions` take the operator's row if the transaction does not hold it, as a transaction with no actor does. What `P1.2d` added is stricter and takes nothing itself: a setup token, a passkey, the count of an operator's factors, and a ceremony of a session or of a setup token are refused unless the caller already holds that operator's row exclusively, and a setup's ceremony unless it has locked the token as well. `set_operator_role` and `remove_operator_role` take the tenant's row exclusively in the same way. `renew_session` asks that the session's row is held exclusively.
@@ -120,6 +165,7 @@ These belong to no tenant (MT-10): no `tenant_id`, no row-level security. Sectio
 - **A `sign_in` ceremony is first.** It is the one row of MT-95's list that is locked out of the list's order, before its operator. The record keeps that as a place ahead of all others: it is taken when nothing is held, and refused to a transaction that holds any row. Every other ceremony has the list's place 5.
 - **Sessions before a ceremony.** A change that will end its operator's other sessions once it has judged a response locks them first with `lock_other_sessions`, consumes its ceremony, and then calls `revoke_other_sessions`, which finds the rows held. Asked for after the ceremony, the sessions are refused.
 - **A new operator.** `create_operator` can wait at the unique index on the address for another transaction that holds the same address and has not committed. `Held` notes that wait as a turn of its own, after every row and before the heads, and notes the new row as held by its maker with no turn among operators' rows. So an operator is inserted after the actor's rows are locked, whichever of the two identifiers is the lower, and afterwards the transaction takes the rows it makes for that operator (`set_password`, `set_totp`, `issue_setup_token`, `store_passkey`) and a head, and nothing else: any other lock is `ErrorKind::LockOrder`.
+- **A changed address.** `change_operator` waits where `create_operator` does, at the unique index on the address, and its statement takes a stronger lock on the operator's row than this list knows: a foreign key's check of that operator waits for it, and it waits for one that is in flight (`tests::operators::mt_95_a_changed_address_waits_for_a_check_of_its_operator_and_a_changed_name_does_not`). `Held` gives it the turn a new operator's address has, after every row and before the heads, and asks that the operator's row is already held exclusively; nothing is excused afterwards, since no row here is the transaction's own making. The turn is noted whether or not the address changes, so a path that takes a lock after `change_operator` is `ErrorKind::LockOrder` every time it is walked, and not only when an address happens to change. Once a head is held no address is changed, also one whose turn was noted before the head: whoever holds an address asks for the head.
 - **The heads last.** `PlatformTx::lock_audit_chain` and `TenantTx::lock_audit_chains` lock the heads the transaction will append to, the tenant's before the platform's, without appending: the server reads its clock after them and then commits. `commit` appends under the same locks.
 - **Transactions that only read.** `PlatformTx::begin_read` and `TenantScope::begin_read` begin with `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`: one snapshot for everything read, no write, no lock. `read_actor` is `lock_actor` without the locks.
 - **A wait the database ends** (SQLSTATE `57014`, `55P03`, `40P01`, `40001`) is `ErrorKind::Unavailable`: nothing was changed, and the same request may succeed when it is made again. The host gives the web role 30 seconds a statement and 30 seconds idle in a transaction, and a test database is provisioned with the same.

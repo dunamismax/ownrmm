@@ -156,6 +156,32 @@ impl Held {
         Ok(())
     }
 
+    /// Notes a change of an operator's e-mail address, which waits as a new operator's insert does: at the
+    /// unique index, for another transaction that holds the same address and has not committed. The
+    /// statement also takes a stronger lock on the row than this list knows, whatever it says (MT-95,
+    /// "Statements that are stronger by themselves").
+    ///
+    /// The address has the turn a new operator's has, after every row and before the heads, so it is
+    /// changed when the transaction holds every other row it will take: a lock asked for afterwards is
+    /// refused, unless it is a head. The row is not this transaction's own making, so it must hold it
+    /// already, exclusively, and nothing is excused afterwards as the rows made for a new operator are.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the operator's row is not held exclusively, and when a head is
+    /// already held.
+    pub(crate) fn change_address(&mut self, operator: Uuid) -> Result<(), Error> {
+        self.require_exclusive(Place::Operator, operator)?;
+        // A second change of one operator's address finds its turn noted, and a turn that is held is asked
+        // for again freely. The wait is a new one each time, though, so it is refused after a head here
+        // and not left to `take`: whoever holds an address asks for the head, and must not find it held by
+        // a transaction that waits at that address.
+        if self.rows.iter().any(|(at, _, _)| *at > Place::OperatorAddress) {
+            return Err(out_of_order("an address would be changed after a head is held"));
+        }
+        self.take(Place::OperatorAddress, operator, Hold::Exclusive)
+    }
+
     /// Requires that this transaction already holds a row exclusively: the guard of the rows below it.
     ///
     /// # Errors
@@ -544,6 +570,62 @@ mod tests {
         held.make_operator(id(3)).expect("two");
         held.take(Place::Totp, id(3), Hold::Exclusive).expect("made for the second");
         held.take(Place::Password, id(4), Hold::Exclusive).expect("made for the first");
+    }
+
+    #[test]
+    fn mt_95_a_changed_address_has_the_late_turn_and_needs_its_operators_row() {
+        // The whole of a change one operator makes to another, whichever identifier is the lower: place 1,
+        // both operators' rows, the actor's session, the other's sessions and setup token, then the address.
+        for (actor, other) in [(id(5), id(2)), (id(2), id(5))] {
+            let mut held = Held::default();
+            held.take(Place::PlatformState, ONE, Hold::Exclusive).expect("place 1");
+            held.take(Place::Operator, actor.min(other), Hold::Exclusive).expect("the lower operator");
+            held.take(Place::Operator, actor.max(other), Hold::Exclusive).expect("the higher operator");
+            held.take(Place::Session, id(9), Hold::Exclusive).expect("the actor's session");
+            held.take(Place::Session, ONE, Hold::Exclusive).expect("the other's sessions");
+            held.take(Place::SetupToken, other, Hold::Exclusive).expect("the other's setup token");
+            held.change_address(other).expect("after every other row");
+            // Nothing is the transaction's own making here: the operator's own rows are refused too.
+            assert!(refused(held.take(Place::Passkey, other, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Password, other, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Totp, other, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Ceremony, id(6), Hold::Exclusive)));
+            assert!(refused(held.take(Place::Operator, id(7), Hold::Exclusive)));
+            assert!(refused(held.take(Place::Session, id(8), Hold::Exclusive)));
+            assert!(refused(held.take(Place::Tenant, id(3), Hold::Shared)));
+            assert!(refused(held.take(Place::Job, ONE, Hold::Exclusive)));
+            // What it holds is asked for again freely, and so is the address; the heads are still to come.
+            held.take(Place::Session, ONE, Hold::Exclusive).expect("held already");
+            held.take(Place::SetupToken, other, Hold::Exclusive).expect("held already");
+            held.change_address(other).expect("noted already");
+            held.take(Place::TenantHead, ONE, Hold::Exclusive).expect("a head");
+            held.take(Place::PlatformHead, ONE, Hold::Exclusive).expect("the last lock");
+        }
+
+        // Without the operator's row, held exclusively, no address is changed, and nothing is noted.
+        let mut held = Held::default();
+        assert!(refused(held.change_address(id(4))));
+        held.take(Place::Operator, id(4), Hold::Shared).expect("shared");
+        assert!(refused(held.change_address(id(4))));
+        held.take(Place::Operator, id(6), Hold::Exclusive).expect("another operator's row");
+        assert!(refused(held.change_address(id(4))), "another operator's row is no guard");
+        assert_eq!(held.rows.len(), 2);
+        // Nor once a head is held: whoever holds an address asks for the head, so nobody waits at an
+        // address while holding it. That holds for an address whose turn was noted before the head too:
+        // a second change of it would wait anew.
+        held.change_address(id(6)).expect("before the head");
+        held.take(Place::TenantHead, ONE, Hold::Exclusive).expect("a head");
+        assert!(refused(held.change_address(id(6))), "noted before, and asked for again after a head");
+        let mut held = Held::default();
+        held.take(Place::Operator, id(6), Hold::Exclusive).expect("an operator's row");
+        held.take(Place::PlatformHead, ONE, Hold::Exclusive).expect("the head");
+        assert!(refused(held.change_address(id(6))));
+        // Two addresses in one transaction: each has its own turn, in either order of identifier.
+        let mut held = Held::default();
+        held.take(Place::Operator, id(2), Hold::Exclusive).expect("one");
+        held.take(Place::Operator, id(5), Hold::Exclusive).expect("two");
+        held.change_address(id(5)).expect("the higher first");
+        held.change_address(id(2)).expect("then the lower");
     }
 
     #[test]
