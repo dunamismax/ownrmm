@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.9a`)
+
+**2026-12-13 · `P1.2p` done: CI names its PostgreSQL image by digest, and the filter starts a job for the scripts and pin files it reads (scripts, the workflow and prose only).**
+
+- CI's database service was `postgres:18`, a tag that moves at every release. It is now the official image's index by digest, with `# 18.7` beside it, read from Docker Hub that day; the Rust gate fails unless the server reports the recorded version. `AGENTS.md`, section 7, says how to review a newer one; nothing announces one (Q-65).
+- `scripts/check-workflows.sh` has a sixth rule: an image is `name@sha256:<digest> # version`, a job's `container` is never one word, and no step runs `docker`, `podman` or `nerdctl` itself. The last goes beyond the criterion's words: it fails safe, and the check is where an exception would be written.
+- The note's two gaps, both decided as "a job's input starts that job": `scripts/ci-rust-toolchain.sh` and `scripts/pe-machine.sh` start the Rust jobs, and `rust-toolchain.toml`, `web/.node-version` and `web/package.json` start the ops job. `scripts/test-ci-filter.sh` reads which scripts each job runs (13 today), and runs the workflow check in a tree of the ops job's files alone. Runner labels still move (Q-66).
+- **Evidence** (owner's Mac): ten image cases and seven filter checks failed first; 51 and 82 cases pass after (30 and 70 before), under bash 5 and 3.2, with shellcheck, actionlint and the other checks' tests (9 and 26 cases). The `linux/amd64` image ran 18.7 locally; the Rust gate (Linux) of this push is its first run on a runner.
+- **Next:** wave 2 is complete. `P1.2v`, `P1.3a` or `P1.4a` (Track P, one at a time) are ready; `P1.2s` needs Tracks P, D and S; `P1.8a`, `P1.5a` and `P1.9a` can start early.
+
 ## 2026-12-13 · `P1.8a` finished (Phase 1 · The core slice)
 
 - [x] **P1.8a · Serve a same-origin development console** · Track W · Depends on: P1.2a
