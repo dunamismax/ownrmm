@@ -299,7 +299,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 
 ## Phase 1 · The core slice
 
-A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. `P1.1` (the server skeleton and its security baseline), `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) `P1.2s` (authority judged again where a request commits) and `P1.2w` (one operator's changes one at a time) are finished and in `docs/build-history.md`; `docs/security.md` states what they enforce.
+A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. `P1.1` (the server skeleton and its security baseline), `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code), `P1.2s` (authority judged again where a request commits) and `P1.2w` (one operator's changes one at a time) are finished and in `docs/build-history.md`; `docs/security.md` states what they enforce.
 
 - [ ] **P1.2d · Persist ceremonies** · Track P, D · Depends on: P1.2c (closed), P1.2v (closed)
   - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; OA-10 to OA-19, OA-25 to OA-28, OA-71, OA-78; [security](docs/security.md). Touches: platform migrations, passkeys, setup.
