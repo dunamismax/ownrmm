@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.operator_passkeys\n             SET sign_count = $3, backup_state = $4,\n                 last_used_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n             WHERE id = $1 AND operator_id = $2 AND ($3 > sign_count OR ($3 = 0 AND sign_count = 0))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d30b33a159f0c6b8de740c645a9005c8c33f19e106067f03904937a08b2ccfb9"
+}

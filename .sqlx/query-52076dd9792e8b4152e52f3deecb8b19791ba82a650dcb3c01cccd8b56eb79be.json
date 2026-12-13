@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH doomed AS MATERIALIZED (\n                 SELECT id FROM app.ceremonies\n                 WHERE setup_token_id = $1 AND purpose = $2 AND consumed_at IS NULL\n                       AND expires_at > 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                 ORDER BY begun_at, id\n                 LIMIT greatest(\n                     (SELECT count(*) FROM app.ceremonies\n                      WHERE setup_token_id = $1 AND purpose = $2 AND consumed_at IS NULL\n                            AND expires_at > 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')\n                     - $4::bigint,\n                     0)\n                 FOR UPDATE SKIP LOCKED\n             )\n             DELETE FROM app.ceremonies AS c USING doomed WHERE c.id = doomed.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "52076dd9792e8b4152e52f3deecb8b19791ba82a650dcb3c01cccd8b56eb79be"
+}

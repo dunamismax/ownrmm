@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH doomed AS MATERIALIZED (\n                     SELECT id FROM app.ceremonies\n                     WHERE session_id IS NULL\n                     ORDER BY begun_at, id\n                     LIMIT greatest((SELECT count(*) FROM app.ceremonies WHERE session_id IS NULL) - $1::bigint, 0)\n                     FOR UPDATE SKIP LOCKED\n                 )\n                 DELETE FROM app.ceremonies AS c USING doomed WHERE c.id = doomed.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c629d20d9dbb420096c91b7a7c8971d7a2f945c8b2242bfb0bfb8854c927a9a8"
+}

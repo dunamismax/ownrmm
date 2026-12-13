@@ -38,32 +38,44 @@ pub enum Hold {
     Exclusive,
 }
 
-/// A place in MT-95's list, in its order.
+/// A place in MT-95's list, in its order. The numbers are the list's. A place is added here with the first
+/// statement that locks a row of its kind, so the list's places 7, 10, 11 and 13 have none yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Place {
+    /// A `sign_in` ceremony, which is the list's one exception: it is locked before its operator, who is
+    /// not known until its response is read (MT-95, "One exception"). It is first here so that nothing can
+    /// be held when it is asked for: a transaction that holds an operator's row, or the platform's one row,
+    /// never waits for such a ceremony.
+    SignInCeremony,
     /// 1: the platform's one row.
     PlatformState,
     /// 2: an operator's row.
     Operator,
     /// 3: a session's row.
     Session,
+    /// 4: an operator's setup tokens, noted by their operator, whose row guards them.
+    SetupToken,
+    /// 5: a ceremony of a session or of a setup token.
+    Ceremony,
+    /// 6: an operator's passkey rows, noted by their operator.
+    Passkey,
     /// 6: an operator's password row.
     Password,
     /// 6: an operator's TOTP row.
     Totp,
-    /// 7: the tenant's row.
+    /// 8: the tenant's row.
     Tenant,
-    /// 8: a role's row.
+    /// 9: a role's row.
     Role,
-    /// 11: a job.
+    /// 12: a job.
     Job,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
-    /// every row and before the heads (MT-95, "An insert that can meet another").
+    /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
     OperatorAddress,
-    /// 12: the tenant's audit chain head.
+    /// 14: the tenant's audit chain head.
     TenantHead,
-    /// 13: the platform's audit chain head.
+    /// 15: the platform's audit chain head.
     PlatformHead,
 }
 
@@ -104,7 +116,8 @@ impl Held {
             // A row this transaction holds is not waited for again; it is never strengthened.
             return if hold > have { Err(out_of_order("a held lock would be strengthened")) } else { Ok(()) };
         }
-        if matches!(place, Place::Password | Place::Totp) && self.made.contains(&key) {
+        let of_an_operator = matches!(place, Place::SetupToken | Place::Passkey | Place::Password | Place::Totp);
+        if of_an_operator && self.made.contains(&key) {
             // A row made for an operator this transaction inserted: nobody else can hold it or wait for it.
             self.rows.push((place, key, hold));
             return Ok(());
@@ -409,9 +422,13 @@ mod tests {
         // The whole list, top to bottom, in one transaction.
         let mut held = Held::default();
         let down = [
+            Place::SignInCeremony,
             Place::PlatformState,
             Place::Operator,
             Place::Session,
+            Place::SetupToken,
+            Place::Ceremony,
+            Place::Passkey,
             Place::Password,
             Place::Totp,
             Place::Tenant,
@@ -481,12 +498,18 @@ mod tests {
             held.make_operator(made).expect("after the actor's rows");
             // The new row is the guard of the rows made for it, and those have no turn either.
             held.require_exclusive(Place::Operator, made).expect("the maker holds the new row");
-            held.take(Place::Password, made, Hold::Exclusive).expect("a row made for the new operator");
+            held.take(Place::SetupToken, made, Hold::Exclusive).expect("a row made for the new operator");
+            held.take(Place::Passkey, made, Hold::Exclusive).expect("another");
+            held.take(Place::Password, made, Hold::Exclusive).expect("another");
             held.take(Place::Totp, made, Hold::Exclusive).expect("another");
             // Everything else has had its turn: the address came after it. The actor's own factor rows,
             // another operator's row, a session, the platform's one row and a row of a tenant are refused.
+            assert!(refused(held.take(Place::SetupToken, actor, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Passkey, actor, Hold::Exclusive)));
             assert!(refused(held.take(Place::Password, actor, Hold::Exclusive)));
             assert!(refused(held.take(Place::Totp, actor, Hold::Exclusive)));
+            assert!(refused(held.take(Place::Ceremony, id(6), Hold::Exclusive)));
+            assert!(refused(held.take(Place::SignInCeremony, id(6), Hold::Exclusive)));
             assert!(refused(held.take(Place::Operator, id(7), Hold::Exclusive)));
             assert!(refused(held.take(Place::Session, id(8), Hold::Exclusive)));
             assert!(refused(held.take(Place::PlatformState, ONE, Hold::Exclusive)));
@@ -521,6 +544,30 @@ mod tests {
         held.make_operator(id(3)).expect("two");
         held.take(Place::Totp, id(3), Hold::Exclusive).expect("made for the second");
         held.take(Place::Password, id(4), Hold::Exclusive).expect("made for the first");
+    }
+
+    #[test]
+    fn mt_95_a_sign_in_ceremony_comes_before_its_operator_and_after_nothing() {
+        // The one exception: the ceremony, then the operator it turns out to name, then the rest in order.
+        let mut held = Held::default();
+        held.take(Place::SignInCeremony, id(8), Hold::Exclusive).expect("nothing is held yet");
+        held.take(Place::Operator, id(2), Hold::Exclusive).expect("the operator of its response");
+        held.take(Place::Passkey, id(2), Hold::Exclusive).expect("that operator's passkey");
+        held.take(Place::PlatformHead, ONE, Hold::Exclusive).expect("the head");
+        // Whoever holds an operator's row, a session's or the platform's one row never waits for one.
+        for first in [Place::PlatformState, Place::Operator, Place::Session, Place::SetupToken, Place::Ceremony] {
+            let mut held = Held::default();
+            held.take(first, id(2), Hold::Exclusive).expect("the first lock");
+            assert!(refused(held.take(Place::SignInCeremony, id(8), Hold::Exclusive)), "after {first:?}");
+        }
+        // A ceremony of a session has the list's place 5: after the actor's rows and a setup token.
+        let mut held = Held::default();
+        held.take(Place::Operator, id(2), Hold::Exclusive).expect("the actor");
+        held.take(Place::Session, id(3), Hold::Exclusive).expect("the session");
+        held.take(Place::Ceremony, id(8), Hold::Exclusive).expect("its ceremony");
+        assert!(refused(held.take(Place::Session, ONE, Hold::Exclusive)), "a session after a ceremony");
+        assert!(refused(held.take(Place::SetupToken, id(2), Hold::Exclusive)), "a token after a ceremony");
+        held.take(Place::Passkey, id(2), Hold::Exclusive).expect("a factor");
     }
 
     #[test]

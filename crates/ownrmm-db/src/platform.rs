@@ -9,6 +9,20 @@
 //! Who may do any of this is the server's to decide, from section 10 of the spec; the database does not
 //! know. No function here reads the clock, makes an identifier or sees a secret in the clear: a password
 //! arrives as a [`PasswordHash`], a seed as a [`Sealed`] value and a session token as its SHA-256.
+//!
+//! Three kinds of row have a file of their own beside this one: ceremonies, setup tokens and passkeys
+//! (`docs/spec/operator-accounts.md`, OA-78). Their functions are methods of [`PlatformTx`] like the rest.
+
+mod ceremonies;
+mod passkeys;
+mod setup;
+
+pub use ceremonies::{
+    BegunCeremony, Candidate, CeremonyBinding, CeremonyBounds, CeremonyCarries, CeremonyPurpose, ConsumedCeremony,
+    NewCeremony,
+};
+pub use passkeys::{NewPasskey, Passkey, SignInMethods, StoredPasskey};
+pub use setup::{NewSetupToken, SetupRefusal, SetupToken, judge_setup_token};
 
 use ownrmm_proto::audit::{AuditChain, StoredEntry};
 use ownrmm_proto::encoding::Id;
@@ -449,10 +463,7 @@ impl PlatformTx {
     ///
     /// A database error.
     pub async fn create_first_operator(&mut self, operator: &NewOperator) -> Result<bool, Error> {
-        self.held.take(Place::PlatformState, ONE, Hold::Exclusive)?;
-        sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR UPDATE")
-            .fetch_one(&mut *self.tx)
-            .await?;
+        self.lock_platform_state().await?;
         let existing =
             sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.operators"#).fetch_one(&mut *self.tx).await?;
         if existing != 0 {
@@ -723,6 +734,53 @@ impl PlatformTx {
              WHERE operator_id = $1 AND id <> $2 AND revoked_at IS NULL",
             convert::uuid(operator)?,
             convert::uuid(keep)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Locks every session of an operator but one, without changing any: what a change that will end them
+    /// does first when it must take a lock further down MT-95's list before it knows whether to end them.
+    /// Confirming a new passkey or a new seed is such a change: a session's row is place 3 and a ceremony
+    /// place 5, so the sessions are locked here, the ceremony is consumed and its response judged, and
+    /// [`PlatformTx::revoke_other_sessions`] then ends rows this transaction already holds. Returns how many
+    /// it locked. No session of that operator is made meanwhile, because a sign-in needs the operator's row.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below a session's is held, or a database error.
+    pub async fn lock_other_sessions(&mut self, operator: &Id, keep: &Id) -> Result<u64, Error> {
+        self.guard_operator(convert::uuid(operator)?).await?;
+        self.held.take(Place::Session, ONE, Hold::Exclusive)?;
+        let locked = sqlx::query_scalar!(
+            "SELECT id FROM app.sessions
+             WHERE operator_id = $1 AND id <> $2 AND revoked_at IS NULL
+             FOR NO KEY UPDATE",
+            convert::uuid(operator)?,
+            convert::uuid(keep)?,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        Ok(locked.len() as u64)
+    }
+
+    /// Revokes every session of an operator, the one that asked included: what recovery does, and what a
+    /// change of `disabled` or `is_super_admin` does (OA-22, OA-33). Returns how many were revoked. Like
+    /// [`PlatformTx::revoke_other_sessions`] it runs under the operator's row.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below a session's is held, or a database error.
+    pub async fn revoke_sessions(&mut self, operator: &Id, now_ms: u64) -> Result<u64, Error> {
+        self.guard_operator(convert::uuid(operator)?).await?;
+        self.held.take(Place::Session, ONE, Hold::Exclusive)?;
+        let done = sqlx::query!(
+            "UPDATE app.sessions
+             SET revoked_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             WHERE operator_id = $1 AND revoked_at IS NULL",
+            convert::uuid(operator)?,
             convert::ms(now_ms)?,
         )
         .execute(&mut *self.tx)

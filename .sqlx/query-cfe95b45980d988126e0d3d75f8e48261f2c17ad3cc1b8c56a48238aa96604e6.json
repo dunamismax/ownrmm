@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.operator_passkeys WHERE operator_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cfe95b45980d988126e0d3d75f8e48261f2c17ad3cc1b8c56a48238aa96604e6"
+}

@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM app.operator_passkeys WHERE operator_id = $1) AS \"passkeys!\",\n                      EXISTS (SELECT 1 FROM app.operator_passwords WHERE operator_id = $1) AS \"password!\",\n                      EXISTS (SELECT 1 FROM app.operator_totp WHERE operator_id = $1) AS \"totp!\",\n                      EXISTS (SELECT 1 FROM app.operator_totp WHERE operator_id = $1 AND confirmed_at IS NOT NULL)\n                          AS \"totp_confirmed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "passkeys!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "password!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "totp!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "totp_confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "aaa3a523e9daecb63304ee0a4ba4013776cac251ac963bf3ff4bdfe469c232c0"
+}

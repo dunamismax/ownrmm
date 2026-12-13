@@ -213,6 +213,10 @@ impl PasswordHash {
 pub enum SealedPlace {
     /// `operator_totp.seed_sealed`, for the operator's row.
     OperatorTotpSeed,
+    /// `ceremonies.pending_seed_sealed`, for the ceremony's row: a seed that is not yet anybody's (OA-18).
+    /// It is never copied to where it will live: the request that completes the ceremony opens it and
+    /// seals it again as [`SealedPlace::OperatorTotpSeed`] for the operator's row.
+    CeremonyPendingSeed,
     /// `jobs.secret_env_sealed`, for the job's row (`P1.4`).
     JobSecretEnv,
     /// `alert_routes.secret_sealed`, for the route's row (`P2.6`).
@@ -223,6 +227,7 @@ impl SealedPlace {
     fn name(self) -> &'static str {
         match self {
             Self::OperatorTotpSeed => "operator_totp.seed_sealed",
+            Self::CeremonyPendingSeed => "ceremonies.pending_seed_sealed",
             Self::JobSecretEnv => "jobs.secret_env_sealed",
             Self::AlertRouteSecret => "alert_routes.secret_sealed",
         }

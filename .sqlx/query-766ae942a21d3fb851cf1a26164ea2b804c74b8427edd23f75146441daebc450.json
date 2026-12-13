@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\n               FROM app.operators AS o\n               WHERE o.is_super_admin AND o.disabled_at IS NULL AND o.id <> $1\n                 AND (EXISTS (SELECT 1 FROM app.operator_passkeys AS k WHERE k.operator_id = o.id)\n                      OR (EXISTS (SELECT 1 FROM app.operator_passwords AS p WHERE p.operator_id = o.id)\n                          AND EXISTS (SELECT 1 FROM app.operator_totp AS t\n                                      WHERE t.operator_id = o.id AND t.confirmed_at IS NOT NULL)))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "766ae942a21d3fb851cf1a26164ea2b804c74b8427edd23f75146441daebc450"
+}

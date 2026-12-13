@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.operator_setup_tokens (id, operator_id, token_sha256, issued_by, issued_at, expires_at)\n             VALUES ($1, $2, $3, $4,\n                     'epoch'::timestamptz + $5::bigint * interval '1 millisecond',\n                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e7fd9ade14d16ec95bc4471100715d6cf5a3508805e09cba6963d45f5ef0597e"
+}

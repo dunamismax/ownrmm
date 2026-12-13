@@ -7,6 +7,7 @@
 mod audit_chain;
 mod authority;
 mod catalog;
+mod ceremonies;
 mod isolation;
 mod paths;
 mod platform;
@@ -53,11 +54,13 @@ pub(crate) const PARTITIONED_TABLES: &[&str] = &["metric_rollups", "metric_sampl
 /// Every platform table (MT-10), and the migration tool's own.
 pub(crate) const PLATFORM_TABLES: &[&str] = &[
     "_sqlx_migrations",
+    "ceremonies",
     "global_policies",
     "global_script_versions",
     "global_scripts",
     "operator_passkeys",
     "operator_passwords",
+    "operator_setup_tokens",
     "operator_totp",
     "operators",
     "platform_audit_chain_head",

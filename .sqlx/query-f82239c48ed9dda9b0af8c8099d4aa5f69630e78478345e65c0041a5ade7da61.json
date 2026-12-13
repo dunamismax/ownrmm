@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\"\n               FROM app.operator_setup_tokens\n               WHERE operator_id = $1 AND spent_at IS NULL AND replaced_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "operator_setup_tokens",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "f82239c48ed9dda9b0af8c8099d4aa5f69630e78478345e65c0041a5ade7da61"
+}

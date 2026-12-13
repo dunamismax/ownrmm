@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.operator_passkeys\n                 (id, operator_id, credential_id, public_key, sign_count, backup_eligible, backup_state, label,\n                  created_at, last_used_at)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8,\n                     'epoch'::timestamptz + $9::bigint * interval '1 millisecond',\n                     'epoch'::timestamptz + $9::bigint * interval '1 millisecond')\n             ON CONFLICT ON CONSTRAINT operator_passkeys_credential_key DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Bool",
+        "Bool",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "659fcaf3367d1a0045c3a50c0180732a49cace6d483d1d8a663683c5ee3790d1"
+}

@@ -23,6 +23,9 @@ use crate::limits::KIB;
 pub const CREDENTIAL_REQUEST_BYTES: usize = 4 * KIB;
 /// The largest body of any other request this file declares so far.
 pub const SMALL_REQUEST_BYTES: usize = 16 * KIB;
+/// The largest body of a request that carries a WebAuthn response (OA-73). Every other request of
+/// `docs/spec/operator-accounts.md`, OA-70, is held to [`CREDENTIAL_REQUEST_BYTES`].
+pub const PASSKEY_REQUEST_BYTES: usize = 16 * KIB;
 
 /// The four roles (D-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -263,6 +266,561 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
+// ------------------------------------------------------------------- operator accounts (OA-70, OA-71)
+//
+// What each request and answer of `docs/spec/operator-accounts.md`, OA-71, carries. `P1.2d` declares them
+// for the steps that build the routes; no route reads or writes one yet. Every request refuses a member it
+// does not know, and a request that holds a token, a password, a code or a credential shows only sizes
+// (PR-144).
+
+/// The body of a request that carries nothing: `{}`. Every route that begins a ceremony for a session takes
+/// it, and so does `POST /api/v1/session/passkey/options`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct EmptyRequest {}
+
+/// A WebAuthn response as `PublicKeyCredential.toJSON()` writes it: a JSON object that this type does not
+/// look inside (OA-46). Everything in it is judged by one reader, after the ceremony, so that every fault in
+/// it has a reason. Anything that is not an object is a body the request's type cannot read.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CredentialJson(pub serde_json::Map<String, serde_json::Value>);
+
+impl fmt::Debug for CredentialJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A response holds a signature and whatever else a client put there: only its size is shown.
+        f.debug_struct("CredentialJson").field("members", &self.0.len()).finish()
+    }
+}
+
+/// An assertion for a ceremony: what `POST /api/v1/session/passkey`, `POST /api/v1/session/step-up/passkey`
+/// and `POST /api/v1/account/passkeys/confirm` take.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAssertionRequest {
+    /// The ceremony the options named.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// What `navigator.credentials.get()` returned, as `toJSON()` writes it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub credential: CredentialJson,
+}
+
+impl fmt::Debug for PasskeyAssertionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyAssertionRequest")
+            .field("ceremony_id", &self.ceremony_id)
+            .field("credential", &self.credential)
+            .finish()
+    }
+}
+
+/// A registration response for a ceremony, with the label the operator gives the new passkey: what
+/// `POST /api/v1/account/passkeys` takes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyRegistrationRequest {
+    /// The ceremony the options named.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// A label for the passkey: 1 to 64 bytes, with no control character.
+    pub label: String,
+    /// What `navigator.credentials.create()` returned, as `toJSON()` writes it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub credential: CredentialJson,
+}
+
+impl fmt::Debug for PasskeyRegistrationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyRegistrationRequest")
+            .field("ceremony_id", &self.ceremony_id)
+            .field("label_len", &self.label.len())
+            .field("credential", &self.credential)
+            .finish()
+    }
+}
+
+/// What `PUT /api/v1/account/totp` takes: a code from the pending seed, which proves the operator's
+/// authenticator holds it (OA-39).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmTotpRequest {
+    /// The ceremony that holds the pending seed.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// The six digits the authenticator shows for the new seed.
+    pub totp: String,
+}
+
+impl fmt::Debug for ConfirmTotpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmTotpRequest")
+            .field("ceremony_id", &self.ceremony_id)
+            .field("totp_len", &self.totp.len())
+            .finish()
+    }
+}
+
+/// What `POST /api/v1/operators` takes (OA-20). The creator chooses no credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateOperatorRequest {
+    /// The new operator's e-mail address.
+    pub email: String,
+    /// The name shown beside what they do: 1 to 128 bytes, with no control character.
+    pub display_name: String,
+    /// Whether to make a `super_admin`.
+    pub is_super_admin: bool,
+    /// How long the setup token lives, in seconds, from 600 to 86,400, or `null` for an hour (OA-25). The
+    /// member must be there.
+    #[serde(deserialize_with = "present")]
+    pub setup_lifetime_s: Option<u64>,
+}
+
+/// What `PUT /api/v1/operators/{operator_id}` takes: all four, so that nothing changes because a member was
+/// left out (OA-22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct ChangeOperatorRequest {
+    /// The operator's e-mail address.
+    pub email: String,
+    /// The name shown beside what they do.
+    pub display_name: String,
+    /// Whether they are a `super_admin`.
+    pub is_super_admin: bool,
+    /// Whether they are disabled.
+    pub disabled: bool,
+}
+
+/// What `POST /api/v1/operators/{operator_id}/setup-token` takes (OA-26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct IssueSetupTokenRequest {
+    /// Whether this is a recovery: for an operator who has any sign-in factor, a new token removes every
+    /// one of them, and only when the request says so (OA-33).
+    pub recover: bool,
+    /// How long the token lives, in seconds, from 600 to 86,400, or `null` for an hour. The member must be
+    /// there.
+    #[serde(deserialize_with = "present")]
+    pub setup_lifetime_s: Option<u64>,
+}
+
+/// What `POST /api/v1/setup/passkey/options` takes: the setup token, which is the request's authentication
+/// (OA-29). A token is never put in a URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SetupRequest {
+    /// The setup token: 43 characters.
+    pub setup_token: String,
+}
+
+impl fmt::Debug for SetupRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupRequest").field("setup_token_len", &self.setup_token.len()).finish()
+    }
+}
+
+/// What `POST /api/v1/setup/passkey` takes: a registration response, with the token (OA-30).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SetupPasskeyRegistrationRequest {
+    /// The setup token.
+    pub setup_token: String,
+    /// The ceremony the options named.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// A label for the passkey: 1 to 64 bytes, with no control character.
+    pub label: String,
+    /// What `navigator.credentials.create()` returned, as `toJSON()` writes it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub credential: CredentialJson,
+}
+
+impl fmt::Debug for SetupPasskeyRegistrationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupPasskeyRegistrationRequest")
+            .field("setup_token_len", &self.setup_token.len())
+            .field("ceremony_id", &self.ceremony_id)
+            .field("label_len", &self.label.len())
+            .field("credential", &self.credential)
+            .finish()
+    }
+}
+
+/// What `POST /api/v1/setup/passkey/confirm` takes: the assertion that confirms the candidate, with the
+/// token (OA-30, OA-68).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SetupPasskeyConfirmRequest {
+    /// The setup token.
+    pub setup_token: String,
+    /// The ceremony the registration's answer named.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// What `navigator.credentials.get()` returned, as `toJSON()` writes it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub credential: CredentialJson,
+}
+
+impl fmt::Debug for SetupPasskeyConfirmRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupPasskeyConfirmRequest")
+            .field("setup_token_len", &self.setup_token.len())
+            .field("ceremony_id", &self.ceremony_id)
+            .field("credential", &self.credential)
+            .finish()
+    }
+}
+
+/// What `POST /api/v1/setup/password` takes: the new password, with the token (OA-31).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SetupPasswordRequest {
+    /// The setup token.
+    pub setup_token: String,
+    /// The new password: 12 to 128 bytes.
+    pub new_password: String,
+}
+
+impl fmt::Debug for SetupPasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupPasswordRequest")
+            .field("setup_token_len", &self.setup_token.len())
+            .field("new_password_len", &self.new_password.len())
+            .finish()
+    }
+}
+
+/// What `POST /api/v1/setup/password/confirm` takes: a code from the pending seed, with the token (OA-31).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SetupPasswordConfirmRequest {
+    /// The setup token.
+    pub setup_token: String,
+    /// The ceremony that holds the pending password and seed.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// The six digits the authenticator shows for the new seed.
+    pub totp: String,
+}
+
+impl fmt::Debug for SetupPasswordConfirmRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupPasswordConfirmRequest")
+            .field("setup_token_len", &self.setup_token.len())
+            .field("ceremony_id", &self.ceremony_id)
+            .field("totp_len", &self.totp.len())
+            .finish()
+    }
+}
+
+/// The one type of credential WebAuthn defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub enum PublicKeyType {
+    /// `public-key`.
+    #[default]
+    #[serde(rename = "public-key")]
+    PublicKey,
+}
+
+/// What the server asks of an authenticator, for user verification and for a discoverable credential: always
+/// `required` (OA-41, OA-52, OA-60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum Requirement {
+    /// `required`.
+    #[default]
+    Required,
+}
+
+/// The attestation the server asks for: none (OA-60, OA-66).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AttestationPreference {
+    /// `none`.
+    #[default]
+    None,
+}
+
+/// A credential the options name: WebAuthn's `PublicKeyCredentialDescriptorJSON`, without transports, which
+/// the server does not keep (OA-6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PasskeyDescriptor {
+    /// `public-key`.
+    #[serde(rename = "type")]
+    pub kind: PublicKeyType,
+    /// The credential id, in base64url without padding.
+    pub id: String,
+}
+
+/// The options of a ceremony that ends in an assertion, in the JSON that
+/// `PublicKeyCredential.parseRequestOptionsFromJSON()` reads (WebAuthn, section 5.1.9; OA-41, OA-43, OA-68).
+/// The member names are WebAuthn's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRequestOptions {
+    /// The ceremony's challenge, in base64url without padding.
+    pub challenge: String,
+    /// How long the browser waits, in milliseconds: 300,000 (OA-13).
+    pub timeout: u32,
+    /// The relying party's identifier: the host of the operator origin, exactly (OA-3).
+    pub rp_id: String,
+    /// The credentials that may answer: none for a sign-in, the operator's own for a step-up, and the
+    /// candidate alone for a confirmation.
+    pub allow_credentials: Vec<PasskeyDescriptor>,
+    /// Always `required`.
+    pub user_verification: Requirement,
+}
+
+/// The relying party, as creation options name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PasskeyRelyingParty {
+    /// The RP ID (OA-3).
+    pub id: String,
+    /// `OwnRMM`.
+    pub name: String,
+}
+
+/// The account a new credential is for, as creation options name it (OA-4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyUser {
+    /// The user handle: the 16 bytes of the operator's identifier, in base64url without padding. It names
+    /// nothing outside OwnRMM.
+    pub id: String,
+    /// The operator's e-mail address.
+    pub name: String,
+    /// The operator's display name.
+    pub display_name: String,
+}
+
+/// One algorithm the server accepts for a new credential: `-7` (ES256) or `-257` (RS256), and no other
+/// (OA-65).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PasskeyParameters {
+    /// `public-key`.
+    #[serde(rename = "type")]
+    pub kind: PublicKeyType,
+    /// The COSE algorithm identifier.
+    pub alg: i32,
+}
+
+/// What the server asks of the authenticator that makes a credential (OA-60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyAuthenticatorSelection {
+    /// Always `required`: a passkey is a discoverable credential (OA-2).
+    pub resident_key: Requirement,
+    /// Always `true`, for clients that read the older member.
+    pub require_resident_key: bool,
+    /// Always `required`.
+    pub user_verification: Requirement,
+}
+
+/// The options of a ceremony that ends in a registration, in the JSON that
+/// `PublicKeyCredential.parseCreationOptionsFromJSON()` reads (WebAuthn, section 5.1.8; OA-60). The member
+/// names are WebAuthn's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyCreationOptions {
+    /// The relying party.
+    pub rp: PasskeyRelyingParty,
+    /// The operator the credential is for.
+    pub user: PasskeyUser,
+    /// The ceremony's challenge, in base64url without padding.
+    pub challenge: String,
+    /// ES256, then RS256, and nothing else.
+    pub pub_key_cred_params: Vec<PasskeyParameters>,
+    /// How long the browser waits, in milliseconds: 300,000.
+    pub timeout: u32,
+    /// The operator's existing passkeys, so that an authenticator is not registered twice.
+    pub exclude_credentials: Vec<PasskeyDescriptor>,
+    /// A discoverable credential with user verification.
+    pub authenticator_selection: PasskeyAuthenticatorSelection,
+    /// Always `none`.
+    pub attestation: AttestationPreference,
+}
+
+/// The answer of a route that begins a ceremony which ends in an assertion: a sign-in, a step-up, and the
+/// confirmation of a candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PasskeyAssertionCeremony {
+    /// The ceremony: the finishing request names it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// What to hand to `PublicKeyCredential.parseRequestOptionsFromJSON()`.
+    pub public_key: PasskeyRequestOptions,
+}
+
+/// The answer of a route that begins a ceremony which ends in a registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PasskeyRegistrationCeremony {
+    /// The ceremony: the finishing request names it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// What to hand to `PublicKeyCredential.parseCreationOptionsFromJSON()`.
+    pub public_key: PasskeyCreationOptions,
+}
+
+/// The algorithm of a passkey, as the API and the audit log write it (OA-71, OA-75).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub enum PasskeyAlgorithm {
+    /// ECDSA with P-256 and SHA-256: COSE `-7`.
+    #[serde(rename = "ES256")]
+    Es256,
+    /// RSASSA-PKCS1-v1_5 with SHA-256: COSE `-257`.
+    #[serde(rename = "RS256")]
+    Rs256,
+}
+
+/// One of an operator's own passkeys, as `GET /api/v1/account/factors` lists it (OA-36). It shows no
+/// credential id and no key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PasskeyInfo {
+    /// The passkey's identifier: what `DELETE /api/v1/account/passkeys/{passkey_id}` names.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// The label the operator gave it.
+    pub label: String,
+    /// Its algorithm.
+    pub algorithm: PasskeyAlgorithm,
+    /// Whether the credential may be backed up: a multi-device passkey.
+    pub backup_eligible: bool,
+    /// Whether it was backed up when it was last used.
+    pub backup_state: bool,
+    /// When it was stored.
+    pub created_ms: u64,
+    /// When it was last used, or `null`.
+    pub last_used_ms: Option<u64>,
+}
+
+/// The body of `GET /api/v1/account/factors`: the sign-in factors the operator who asks has (OA-36).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AccountFactors {
+    /// Whether they have a password.
+    pub password: bool,
+    /// Whether they have a confirmed TOTP seed.
+    pub totp: bool,
+    /// Their passkeys: at most ten.
+    pub passkeys: Vec<PasskeyInfo>,
+}
+
+/// The answer of `POST /api/v1/account/totp` and of `POST /api/v1/setup/password`: a new TOTP seed, which
+/// is in this one answer and can never be read again (OA-5, OA-31, OA-39).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PendingTotp {
+    /// The ceremony that holds the pending seed: the request that proves it names this.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ceremony_id: Id,
+    /// The seed, in base32. A console that draws a QR code builds the `otpauth:` text in memory and never
+    /// stores, logs or navigates to it.
+    pub totp_secret: String,
+    /// When the ceremony expires, in milliseconds since the Unix epoch.
+    pub expires_ms: u64,
+}
+
+impl fmt::Debug for PendingTotp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingTotp")
+            .field("ceremony_id", &self.ceremony_id)
+            .field("totp_secret_len", &self.totp_secret.len())
+            .field("expires_ms", &self.expires_ms)
+            .finish()
+    }
+}
+
+/// An operator, as a `super_admin` sees them (OA-24). It shows no secret, no credential id and no key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct OperatorInfo {
+    /// The operator's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// The address they sign in with.
+    pub email: String,
+    /// The name shown beside what they do.
+    pub display_name: String,
+    /// Whether they are a `super_admin`.
+    pub is_super_admin: bool,
+    /// Whether they are disabled.
+    pub disabled: bool,
+    /// Whether they have a password with a confirmed TOTP seed.
+    pub password_totp: bool,
+    /// How many passkeys they have.
+    pub passkeys: u32,
+    /// Until when a setup token of theirs is outstanding, or `null` when none is.
+    pub setup_expires_ms: Option<u64>,
+}
+
+/// The answer of `POST /api/v1/operators`: the new operator and, once, their setup token (OA-20).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct CreatedOperator {
+    /// The new operator, who has no sign-in method yet.
+    pub operator: OperatorInfo,
+    /// The setup token: 43 characters, in this one answer and never again (OA-25).
+    pub setup_token: String,
+    /// When the token expires, in milliseconds since the Unix epoch.
+    pub setup_expires_ms: u64,
+}
+
+impl fmt::Debug for CreatedOperator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedOperator")
+            .field("operator", &self.operator.id)
+            .field("setup_token_len", &self.setup_token.len())
+            .field("setup_expires_ms", &self.setup_expires_ms)
+            .finish()
+    }
+}
+
+/// The answer of `POST /api/v1/operators/{operator_id}/setup-token`: a setup token, once (OA-26).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct IssuedSetupToken {
+    /// The setup token: 43 characters, in this one answer and never again.
+    pub setup_token: String,
+    /// When it expires, in milliseconds since the Unix epoch.
+    pub setup_expires_ms: u64,
+}
+
+impl fmt::Debug for IssuedSetupToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedSetupToken")
+            .field("setup_token_len", &self.setup_token.len())
+            .field("setup_expires_ms", &self.setup_expires_ms)
+            .finish()
+    }
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -289,6 +847,37 @@ pub fn typescript() -> String {
         SetTenantRoleRequest::decl(&config),
         AuditEvent::decl(&config),
         Page::<ts_rs::Dummy>::decl(&config),
+        EmptyRequest::decl(&config),
+        PasskeyAssertionRequest::decl(&config),
+        PasskeyRegistrationRequest::decl(&config),
+        ConfirmTotpRequest::decl(&config),
+        CreateOperatorRequest::decl(&config),
+        ChangeOperatorRequest::decl(&config),
+        IssueSetupTokenRequest::decl(&config),
+        SetupRequest::decl(&config),
+        SetupPasskeyRegistrationRequest::decl(&config),
+        SetupPasskeyConfirmRequest::decl(&config),
+        SetupPasswordRequest::decl(&config),
+        SetupPasswordConfirmRequest::decl(&config),
+        PublicKeyType::decl(&config),
+        Requirement::decl(&config),
+        AttestationPreference::decl(&config),
+        PasskeyDescriptor::decl(&config),
+        PasskeyRequestOptions::decl(&config),
+        PasskeyRelyingParty::decl(&config),
+        PasskeyUser::decl(&config),
+        PasskeyParameters::decl(&config),
+        PasskeyAuthenticatorSelection::decl(&config),
+        PasskeyCreationOptions::decl(&config),
+        PasskeyAssertionCeremony::decl(&config),
+        PasskeyRegistrationCeremony::decl(&config),
+        PasskeyAlgorithm::decl(&config),
+        PasskeyInfo::decl(&config),
+        AccountFactors::decl(&config),
+        PendingTotp::decl(&config),
+        OperatorInfo::decl(&config),
+        CreatedOperator::decl(&config),
+        IssuedSetupToken::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
@@ -391,5 +980,228 @@ mod tests {
             serde_json::to_string(&info).expect("json"),
             r#"{"id":"07070707-0707-0707-0707-070707070707","name":"t","archived":false,"role":"auditor"}"#
         );
+    }
+
+    #[test]
+    fn oa_71_a_request_of_an_operator_account_is_read_strictly_and_takes_the_credential_whole() {
+        let ceremony = "07070707-0707-0707-0707-070707070707";
+        let read = |text: &str| crate::json::decode::<PasskeyAssertionRequest>(text.as_bytes(), PASSKEY_REQUEST_BYTES);
+        // `credential` is a JSON object, and what is in it is not this type's to judge (OA-46).
+        let good = format!(
+            r#"{{"ceremony_id":"{ceremony}","credential":{{"id":"AQ","type":"public-key","more":[1,{{"deep":null}}]}}}}"#
+        );
+        let request = read(&good).expect("a request");
+        assert_eq!(request.ceremony_id.as_str(), ceremony);
+        assert_eq!(request.credential.0.len(), 3);
+        assert!(
+            read(&format!(r#"{{"ceremony_id":"{ceremony}","credential":{{}}}}"#)).is_ok(),
+            "an empty object is read"
+        );
+        for bad in [
+            format!(r#"{{"ceremony_id":"{ceremony}"}}"#),
+            format!(r#"{{"ceremony_id":"{ceremony}","credential":null}}"#),
+            format!(r#"{{"ceremony_id":"{ceremony}","credential":"e30"}}"#),
+            format!(r#"{{"ceremony_id":"{ceremony}","credential":[]}}"#),
+            format!(r#"{{"ceremony_id":"{ceremony}","credential":{{}},"label":"x"}}"#),
+            r#"{"ceremony_id":"not an identifier","credential":{}}"#.to_owned(),
+            // The one parser's rules hold inside the credential too: no fraction, no member twice.
+            format!(r#"{{"ceremony_id":"{ceremony}","credential":{{"n":1.5}}}}"#),
+            format!(r#"{{"ceremony_id":"{ceremony}","credential":{{"id":"a","id":"b"}}}}"#),
+        ] {
+            assert!(read(&bad).is_err(), "{bad}");
+        }
+        // A body over the bound is refused before it is parsed.
+        let large =
+            format!(r#"{{"ceremony_id":"{ceremony}","credential":{{"pad":"{}"}}}}"#, "a".repeat(PASSKEY_REQUEST_BYTES));
+        assert!(read(&large).is_err());
+
+        // `{}` and nothing else.
+        let empty = |text: &str| crate::json::decode::<EmptyRequest>(text.as_bytes(), CREDENTIAL_REQUEST_BYTES);
+        assert!(empty("{}").is_ok() && empty(r#"{"anything":1}"#).is_err() && empty("[]").is_err());
+
+        // A member that may be `null` may not be left out, and nothing changes because one was (OA-22, OA-25).
+        let create =
+            |text: &str| crate::json::decode::<CreateOperatorRequest>(text.as_bytes(), CREDENTIAL_REQUEST_BYTES);
+        let made = create(r#"{"email":"a@b","display_name":"A","is_super_admin":false,"setup_lifetime_s":null}"#);
+        assert_eq!(made.expect("a request").setup_lifetime_s, None);
+        let made = create(r#"{"email":"a@b","display_name":"A","is_super_admin":true,"setup_lifetime_s":600}"#);
+        assert_eq!(made.expect("a request").setup_lifetime_s, Some(600));
+        assert!(create(r#"{"email":"a@b","display_name":"A","is_super_admin":false}"#).is_err());
+        assert!(create(r#"{"email":"a@b","display_name":"A","is_super_admin":false,"setup_lifetime_s":-1}"#).is_err());
+        assert!(
+            create(r#"{"email":"a@b","display_name":"A","is_super_admin":false,"setup_lifetime_s":"600"}"#).is_err()
+        );
+        let issue =
+            |text: &str| crate::json::decode::<IssueSetupTokenRequest>(text.as_bytes(), CREDENTIAL_REQUEST_BYTES);
+        assert!(issue(r#"{"recover":true,"setup_lifetime_s":null}"#).expect("a request").recover);
+        assert!(issue(r#"{"setup_lifetime_s":null}"#).is_err(), "recovery is always something the request said");
+        assert!(issue(r#"{"recover":false}"#).is_err());
+        assert!(issue(r#"{"recover":null,"setup_lifetime_s":null}"#).is_err());
+        let change =
+            |text: &str| crate::json::decode::<ChangeOperatorRequest>(text.as_bytes(), CREDENTIAL_REQUEST_BYTES);
+        let whole = r#"{"email":"a@b","display_name":"A","is_super_admin":false,"disabled":true}"#;
+        assert!(change(whole).expect("a request").disabled);
+        for member in ["email", "display_name", "is_super_admin", "disabled"] {
+            let mut tree = crate::json::parse(whole.as_bytes(), CREDENTIAL_REQUEST_BYTES).expect("json");
+            let crate::json::Value::Object(members) = &mut tree else { panic!("an object") };
+            members.remove(member);
+            assert!(crate::json::from_value::<ChangeOperatorRequest>(tree).is_err(), "without {member}");
+        }
+        // The setup routes take the token in the body, and refuse a member they do not know.
+        let setup =
+            |text: &str| crate::json::decode::<SetupPasswordConfirmRequest>(text.as_bytes(), CREDENTIAL_REQUEST_BYTES);
+        let confirm = format!(r#"{{"setup_token":"t","ceremony_id":"{ceremony}","totp":"287082"}}"#);
+        assert_eq!(setup(&confirm).expect("a request").totp, "287082");
+        assert!(setup(&format!(r#"{{"ceremony_id":"{ceremony}","totp":"287082"}}"#)).is_err());
+        assert!(
+            setup(&format!(r#"{{"setup_token":"t","ceremony_id":"{ceremony}","totp":"287082","email":"a@b"}}"#))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pr_144_a_request_or_an_answer_of_an_operator_account_shows_no_token_code_password_or_credential() {
+        let ceremony_id = Id::from_bytes([7; 16]);
+        let mut members = serde_json::Map::new();
+        members.insert("signature".to_owned(), serde_json::Value::String("c2VjcmV0LXNpZ25hdHVyZQ".to_owned()));
+        let credential = CredentialJson(members);
+        let token = "s3cr3t-setup-token-of-43-characters-exactly".to_owned();
+        let operator = OperatorInfo {
+            id: ceremony_id.clone(),
+            email: "ada@example.test".to_owned(),
+            display_name: "Ada".to_owned(),
+            is_super_admin: false,
+            disabled: false,
+            password_totp: false,
+            passkeys: 0,
+            setup_expires_ms: Some(9),
+        };
+        let shown = [
+            format!(
+                "{:?}",
+                PasskeyAssertionRequest { ceremony_id: ceremony_id.clone(), credential: credential.clone() }
+            ),
+            format!(
+                "{:?}",
+                PasskeyRegistrationRequest {
+                    ceremony_id: ceremony_id.clone(),
+                    label: "A label".to_owned(),
+                    credential: credential.clone()
+                }
+            ),
+            format!("{:?}", ConfirmTotpRequest { ceremony_id: ceremony_id.clone(), totp: "287082".to_owned() }),
+            format!("{:?}", SetupRequest { setup_token: token.clone() }),
+            format!(
+                "{:?}",
+                SetupPasskeyRegistrationRequest {
+                    setup_token: token.clone(),
+                    ceremony_id: ceremony_id.clone(),
+                    label: "A label".to_owned(),
+                    credential: credential.clone()
+                }
+            ),
+            format!(
+                "{:?}",
+                SetupPasskeyConfirmRequest { setup_token: token.clone(), ceremony_id: ceremony_id.clone(), credential }
+            ),
+            format!(
+                "{:?}",
+                SetupPasswordRequest { setup_token: token.clone(), new_password: "correct horse battery".to_owned() }
+            ),
+            format!(
+                "{:?}",
+                SetupPasswordConfirmRequest {
+                    setup_token: token.clone(),
+                    ceremony_id: ceremony_id.clone(),
+                    totp: "287082".to_owned()
+                }
+            ),
+            format!(
+                "{:?}",
+                PendingTotp { ceremony_id, totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_owned(), expires_ms: 1 }
+            ),
+            format!("{:?}", CreatedOperator { operator, setup_token: token.clone(), setup_expires_ms: 2 }),
+            format!("{:?}", IssuedSetupToken { setup_token: token, setup_expires_ms: 3 }),
+        ]
+        .join("\n");
+        for secret in ["s3cr3t", "287082", "correct horse", "c2VjcmV0", "GEZDGNBV", "A label", "ada@example.test"] {
+            assert!(!shown.contains(secret), "{secret} is shown in:\n{shown}");
+        }
+        assert!(shown.contains("setup_token_len: 43") && shown.contains("totp_len: 6"), "{shown}");
+        assert!(shown.contains("CredentialJson { members: 1 }"), "{shown}");
+    }
+
+    #[test]
+    fn oa_60_the_options_are_written_in_the_json_a_browser_parses() {
+        let descriptor = PasskeyDescriptor { kind: PublicKeyType::PublicKey, id: "AQID".to_owned() };
+        let request = PasskeyRequestOptions {
+            challenge: "Y2hhbGxlbmdl".to_owned(),
+            timeout: 300_000,
+            rp_id: "rmm.example.test".to_owned(),
+            allow_credentials: vec![descriptor.clone()],
+            user_verification: Requirement::Required,
+        };
+        // WebAuthn, section 5.1.9: the member names of `PublicKeyCredentialRequestOptionsJSON`.
+        assert_eq!(
+            serde_json::to_string(&request).expect("json"),
+            r#"{"challenge":"Y2hhbGxlbmdl","timeout":300000,"rpId":"rmm.example.test","allowCredentials":[{"type":"public-key","id":"AQID"}],"userVerification":"required"}"#
+        );
+        let creation = PasskeyCreationOptions {
+            rp: PasskeyRelyingParty { id: "rmm.example.test".to_owned(), name: "OwnRMM".to_owned() },
+            user: PasskeyUser {
+                id: "BwcHBwcHBwcHBwcHBwcHBw".to_owned(),
+                name: "ada@example.test".to_owned(),
+                display_name: "Ada".to_owned(),
+            },
+            challenge: "Y2hhbGxlbmdl".to_owned(),
+            pub_key_cred_params: vec![
+                PasskeyParameters { kind: PublicKeyType::PublicKey, alg: -7 },
+                PasskeyParameters { kind: PublicKeyType::PublicKey, alg: -257 },
+            ],
+            timeout: 300_000,
+            exclude_credentials: vec![descriptor],
+            authenticator_selection: PasskeyAuthenticatorSelection {
+                resident_key: Requirement::Required,
+                require_resident_key: true,
+                user_verification: Requirement::Required,
+            },
+            attestation: AttestationPreference::None,
+        };
+        // Section 5.1.8: `PublicKeyCredentialCreationOptionsJSON`, and OA-60's values.
+        assert_eq!(
+            serde_json::to_string(&creation).expect("json"),
+            concat!(
+                r#"{"rp":{"id":"rmm.example.test","name":"OwnRMM"},"#,
+                r#""user":{"id":"BwcHBwcHBwcHBwcHBwcHBw","name":"ada@example.test","displayName":"Ada"},"#,
+                r#""challenge":"Y2hhbGxlbmdl","#,
+                r#""pubKeyCredParams":[{"type":"public-key","alg":-7},{"type":"public-key","alg":-257}],"#,
+                r#""timeout":300000,"excludeCredentials":[{"type":"public-key","id":"AQID"}],"#,
+                r#""authenticatorSelection":{"residentKey":"required","requireResidentKey":true,"userVerification":"required"},"#,
+                r#""attestation":"none"}"#
+            )
+        );
+        // An answer is written through the one encoder, as every message is.
+        let answer = PasskeyAssertionCeremony { ceremony_id: Id::from_bytes([7; 16]), public_key: request };
+        let bytes = crate::json::encode(&answer, CREDENTIAL_REQUEST_BYTES).expect("encoded");
+        let back: PasskeyAssertionCeremony = crate::json::decode(&bytes, CREDENTIAL_REQUEST_BYTES).expect("decoded");
+        assert_eq!(back, answer);
+        assert_eq!(serde_json::to_string(&PasskeyAlgorithm::Es256).expect("json"), "\"ES256\"");
+        assert_eq!(serde_json::to_string(&PasskeyAlgorithm::Rs256).expect("json"), "\"RS256\"");
+        let typescript = typescript();
+        for needle in [
+            "rpId: string",
+            "allowCredentials: Array<PasskeyDescriptor>",
+            "pubKeyCredParams: Array<PasskeyParameters>",
+            "displayName: string",
+            "export type PublicKeyType = \"public-key\"",
+            "export type PasskeyAlgorithm = \"ES256\" | \"RS256\"",
+            "credential: Record<string, unknown>",
+            "setup_lifetime_s: number | null",
+            "setup_expires_ms: number | null",
+            "last_used_ms: number | null",
+            "public_key: PasskeyCreationOptions",
+        ] {
+            assert!(typescript.contains(needle), "{needle} is missing from:\n{typescript}");
+        }
     }
 }

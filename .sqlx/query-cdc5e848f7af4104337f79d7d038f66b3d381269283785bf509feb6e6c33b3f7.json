@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.ceremonies\n                 (id, purpose, challenge, browser_sha256, session_id, operator_id, setup_token_id, begun_at,\n                  expires_at, candidate_credential_id, candidate_public_key, candidate_sign_count,\n                  candidate_backup_eligible, candidate_backup_state, candidate_label, pending_seed_sealed,\n                  pending_seed_key_version, pending_password_hash)\n             VALUES ($1, $2, $3, $4, $5, $6, $7,\n                     'epoch'::timestamptz + $8::bigint * interval '1 millisecond',\n                     'epoch'::timestamptz + $9::bigint * interval '1 millisecond',\n                     $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Bool",
+        "Bool",
+        "Text",
+        "Bytea",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cdc5e848f7af4104337f79d7d038f66b3d381269283785bf509feb6e6c33b3f7"
+}

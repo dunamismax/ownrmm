@@ -1,0 +1,156 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.ceremonies\n               SET consumed_at = 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'\n               WHERE id = $1 AND purpose = $2 AND browser_sha256 = $3\n                 AND session_id IS NOT DISTINCT FROM $4::uuid\n                 AND operator_id IS NOT DISTINCT FROM $5::uuid\n                 AND setup_token_id IS NOT DISTINCT FROM $6::uuid\n                 AND consumed_at IS NULL\n                 AND begun_at <= 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'\n                 AND expires_at > 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'\n               RETURNING challenge,\n                         (extract(epoch FROM begun_at) * 1000)::bigint AS \"begun_ms!\",\n                         (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                         candidate_credential_id, candidate_public_key, candidate_sign_count,\n                         candidate_backup_eligible, candidate_backup_state, candidate_label,\n                         pending_seed_sealed, pending_seed_key_version, pending_password_hash",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "challenge",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "challenge"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "begun_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "candidate_credential_id",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "candidate_credential_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "candidate_public_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "candidate_public_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "candidate_sign_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "candidate_sign_count"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "candidate_backup_eligible",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "candidate_backup_eligible"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "candidate_backup_state",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "candidate_backup_state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "candidate_label",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "candidate_label"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "pending_seed_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "pending_seed_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "pending_seed_key_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "pending_seed_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "pending_password_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "pending_password_hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "c26150784a651d7e4c8a7333c2703ddba91b8c08f0f20f8bb206387f3ea23ea0"
+}

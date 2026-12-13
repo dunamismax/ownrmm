@@ -1,0 +1,75 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id, t.operator_id,\n                      (extract(epoch FROM t.issued_at) * 1000)::bigint AS \"issued_ms!\",\n                      (extract(epoch FROM t.expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      t.spent_at IS NOT NULL AS \"spent!\",\n                      t.replaced_at IS NOT NULL AS \"replaced!\",\n                      o.disabled_at IS NOT NULL AS \"operator_disabled!\"\n               FROM app.operator_setup_tokens AS t\n               JOIN app.operators AS o ON o.id = t.operator_id\n               WHERE t.token_sha256 = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "operator_setup_tokens",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "operator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "operator_setup_tokens",
+            "name": "operator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "issued_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "spent!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "replaced!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "operator_disabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "080d67aa56124138785e3d223372fcc69b2054dc27174cfc54dd9f8684a3daca"
+}
