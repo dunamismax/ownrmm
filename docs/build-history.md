@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2s` finished (Phase 1 · The core slice)
+
+- [x] **P1.2s · Close authority races** · Track P, D, S · Depends on: P1.2t (closed), P1.2r (closed)
+  - Spec: TM-22 to TM-25, TM-51; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: authz, access, session, account, signin, platform.
+  - [x] First write tests that hold a request body, or a transaction lock, past each limit: the five-minute step-up proof, the 60-minute idle limit and the 12-hour session limit. While each is held, another request rotates the password, demotes the operator, disables the operator or signs out. The tests prove that a request at exactly a limit is denied, that a password verified before a concurrent change cannot create a session, and that a late update of the last-activity time cannot revive an expired session. The server rechecks authority after every wait (MT-95). A test shows that polling alone never renews a session (Q-45).
+  - Note (from `P1.2r`): MT-95 asked for a documented lock order and gave none. The reading fixed three points of it; write the whole order into MT-95 before any code, with the rows of roles in it. MT-95 now also asks for locks that conflict with the withdrawal (a read alone does not serialize under Read Committed), treats signing in as a protected change, denies at equality and when a time is ahead of the server's clock, and says the losing action answers as the gate would.
+  - Note (from `P1.2v`): OA-77's order has one exception that MT-95 must carry: a `sign_in` ceremony is locked before its operator, who is not known until the response is read. No other transaction holds an operator's row and waits for such a ceremony.
+  - Evidence: the commit "Judge authority again where a request commits (P1.2s)", 2026-12-13. MT-95 holds the lock order (fifteen places) and the three judgements, and a fresh-context reader that did not write it read it before any code: eleven findings, all written into the rule and listed in the spec's last section. On the owner's Mac (PostgreSQL 18.7, load 2.3 to 4.7): the ten socket tests of `tests/authority.rs` all failed against the unchanged server and pass now, with an eleventh for reads; the Rust gate passed with 240 tests, the database required and none skipped (`ownrmm-db` 54, `ownrmm-server` 108); three copies of the new tests at once, three times, passed; `pnpm e2e:server --project chromium` passed 14 against the changed server.
+  - CI: CI run `49131462487` for `cd92cc1` passed: the Rust gate on Linux (240 tests, the database required and none skipped), on Windows and on macOS (where the 24 tests of `ownrmm-server` and the 36 of `ownrmm-db` that need a database skip, as designed), and both Windows agent builds; the filter started no ops or web job.
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2s` landed)
 
 **2026-12-13 · `P1.8a` done: the console has its design kit, and one local origin serves it in front of a real server.**
