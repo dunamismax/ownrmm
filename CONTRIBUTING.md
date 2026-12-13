@@ -74,6 +74,13 @@ The workspace is seven crates under [crates/](crates/), and the compiler and `sc
   cargo test -q -p ownrmm-proto --locked --test protocol print_the_fuzz_seed_corpus -- --ignored --nocapture | grep '^SEED ' | cut -c6- | awk '{ file = sprintf("crates/ownrmm-proto/fuzz/seeds/%02d.json", NR); printf "%s", $0 > file; close(file) }'
   ```
 
+  The readers of a WebAuthn response have seeds of their own, taken from the fixtures: a request's `credential`, client data, authenticator data, an attestation object and a key of each algorithm. After changing a reader, or the cases the seeds are taken from, write them again:
+
+  ```sh
+  set -o pipefail
+  cargo test -q -p ownrmm-proto --locked --test webauthn_readers print_the_webauthn_fuzz_seeds -- --ignored --nocapture | grep '^WEBAUTHN-SEED ' | while read -r _ name hex; do printf '%s' "$hex" | xxd -r -p > "crates/ownrmm-proto/fuzz/seeds/webauthn-$name.bin"; done
+  ```
+
   A crash the fuzzer finds is a bug: add the input as a test before fixing it.
 - **`ownrmm-proto` and `ownrmm-policy` are pure:** no I/O, no async runtime, no clock. Each carries a `clippy.toml` that bans the clock, the file system, the network, processes and threads. Pass time and randomness in.
 - **The agent crates never reach `sqlx`, `ownrmm-db` or `ownrmm-server`,** and never an operating system's TLS stack or trust store. Nothing on the server side depends on an agent crate. Only `ownrmm-db` depends on `sqlx`.

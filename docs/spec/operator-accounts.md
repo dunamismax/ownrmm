@@ -1,8 +1,8 @@
 # Operator accounts: setup, passkeys and recovery
 
-How a `super_admin` creates, changes and disables an operator; how a new operator sets their own credentials with a setup token; how an operator registers a passkey, signs in with it and proves a second factor with it; how an operator who has lost every factor gets back in; and exactly what the server checks in a WebAuthn response. `P1.2d` (storage), `P1.2o` (managing operators), `P1.2k` (an operator's own factors), `P1.2i` (passkey sign-in and step-up) and `P1.2b` (the permission walk) are built from this document.
+How a `super_admin` creates, changes and disables an operator; how a new operator sets their own credentials with a setup token; how an operator registers a passkey, signs in with it and proves a second factor with it; how an operator who has lost every factor gets back in; and exactly what the server checks in a WebAuthn response. `P1.2d` (storage), `P1.2x` (the readers and the verifier of a WebAuthn response), `P1.2o` (managing operators), `P1.2k` (an operator's own factors), `P1.2i` (passkey sign-in and step-up) and `P1.2b` (the permission walk) are built from this document.
 
-**Status:** written 2026-12-13 for `P1.2c`, and read the same day by a reader who did not write it (`P1.2v`; [AGENTS.md](../../AGENTS.md#8-conventions-and-invariants), "Spec first"). What that reading changed is written into the rules and listed [at the end of this document](#independent-reading); every rule keeps its number. `P1.2d` built what [OA-78](#8-the-api) lists on 2026-12-13: the two tables, the two columns, the database layer's functions and the wire types of OA-71 ([Persisted](#persisted--2026-12-13-p12d)). No route is built. The fixtures of [section 9](#9-fixtures) exist and are checked. The permission table of [multi-tenancy.md](multi-tenancy.md#10-roles-and-permissions) is unchanged: the one row this document asks for is a proposal ([OA-76](#8-the-api)).
+**Status:** written 2026-12-13 for `P1.2c`, and read the same day by a reader who did not write it (`P1.2v`; [AGENTS.md](../../AGENTS.md#8-conventions-and-invariants), "Spec first"). What that reading changed is written into the rules and listed [at the end of this document](#independent-reading); every rule keeps its number. `P1.2d` built what [OA-78](#8-the-api) lists on 2026-12-13: the two tables, the two columns, the database layer's functions and the wire types of OA-71 ([Persisted](#persisted--2026-12-13-p12d)). `P1.2x` built the readers of [OA-8](#1-the-model) the same day, in `ownrmm-proto` ([Read](#read--2026-12-13-p12x)). No route is built. The fixtures of [section 9](#9-fixtures) exist and are checked. The permission table of [multi-tenancy.md](multi-tenancy.md#10-roles-and-permissions) is unchanged: the one row this document asks for is a proposal ([OA-76](#8-the-api)).
 
 **How to read it.** Every rule has an identifier (`OA-1`, `OA-2`, ...) that never changes and is never reused. A test that proves a rule names it. Rules in the other specs are cited as `MT-n` ([multi-tenancy.md](multi-tenancy.md)), `TM-n` ([threat-model.md](threat-model.md)) and `PR-n` ([protocol.md](protocol.md)); what the server does today is in [../security.md](../security.md), sections 11 to 15.
 
@@ -480,3 +480,43 @@ Left to `P1.2o`: the routes, the `409`s of OA-22 and OA-23, the audit entry and 
 ### Built · 2026-12-13 (`P1.2q`)
 
 `P1.2q` built the turn after its reading; the record is in [multi-tenancy.md](multi-tenancy.md#built--2026-12-13-p12q). Of this document's routes only the password sign-in and the TOTP step-up exist, and both take their operator's turn. Two functions were added for the routes to come, because the steps that build them hold no track that could add a statement: `setup_token_by_hash`, the lookup a setup request makes before its turn (`P1.2o`), and `passkey_of`, the lookup by user handle and credential identifier that a passkey sign-in makes before its turn (`P1.2i`). Both read on the pool and lock nothing.
+
+### Read · 2026-12-13 (`P1.2x`)
+
+`P1.2x`'s first session built the readers of OA-8: `ownrmm_proto::webauthn`, pure, and the only code in the workspace that reads these bytes. No rule's text changed and no case of the fixtures did. Each reader gives a typed value or one reason of OA-44, carries none of its input in an error, and shows sizes alone in its `Debug` output (PR-144).
+
+| Reader | Reads | Rules |
+| --- | --- | --- |
+| `AssertionResponse::read`, `RegistrationResponse::read` | The request's `credential`: the declared members and no other, each binary member decoded and within its size | OA-46, OA-61 |
+| `ClientData::read` | `clientDataJSON`, with `ownrmm_proto::json` and no second parser | OA-47 |
+| `AuthenticatorData::read` | The hash, the flags, the counter and exactly what the flags call for after them; for a registration, the attested data | OA-50 to OA-53, OA-63 |
+| `AuthenticatorData::check_extensions` | The authenticator's extension outputs and the client's | OA-54 |
+| `AttestationObject::read`, `AttestationObject::statement` | The attestation object, and its statement's shape for the new key's algorithm | OA-63, OA-66 |
+| `CoseKey::read` | A credential public key, new or stored | OA-56, OA-64, OA-65 |
+| `EcdsaSignature::read` | An ES256 signature's DER, and that `r` and `s` are from 1 to `n − 1` | OA-57 |
+
+**Who decides which reason.** The step that built the readers was to settle it, and settled it by one question: can the response's own bytes answer, together with the RP ID, which is fixed when the server starts (OA-3)? Then a reader decides. Does the answer need something the server holds (a ceremony, a token, an operator, a credential record, a count) or a signature library? Then the verifier decides.
+
+| Decided by | Reasons |
+| --- | --- |
+| The readers alone | `encoding`, `rp_id`, `flags`, `user_presence`, `user_verification`, `extension`, `algorithm` |
+| The verifier alone | `ceremony`, `setup`, `disabled`, `type`, `challenge`, `origin`, `cross_origin`, `user_handle`, `unknown_credential`, `ownership`, `counter`, `duplicate_credential`, `limit` |
+| Both | `backup_flags`: a reader for backed up and not eligible, the verifier for an eligibility that is not the record's (OA-53). `key`: a reader for everything OA-65 lists but the point being on the curve, which the verifier judges with the library that will use the key. `attestation`: a reader for the statement's shape, the verifier for a self attestation that does not verify (OA-66). `signature`: a reader for an ES256 signature that is not strict DER or whose integers are out of range, the verifier for an RS256 signature's length and value against its key's modulus and for every signature that does not verify (OA-57) |
+
+The four comparisons of client data (OA-48, OA-49) are the verifier's although the origin is as fixed as the RP ID, because the challenge, which is the ceremony's, is compared between the type and the origin: the reader gives the members and the verifier compares them in OA-48's order.
+
+What building them settled:
+
+- **The order across readers is the verifier's to keep,** and each reader keeps the order of the rules it holds. OA-44's order passes from what a reader can judge to what the server holds and back (the client data is read, then compared; a key's shape, then its point; the extensions after the key at registration, by OA-63), so there is no one function that reads a whole response. `AuthenticatorData::read` runs OA-50 to OA-53's first check in order and, for a registration, compares the credential id with `rawId` last. `CoseKey::read` runs OA-65's order. The verifier's test over every case is the proof of the whole order (OA-83).
+- **Authenticator data that was read says the user was present and verified.** The type cannot hold data that says otherwise, so nothing after the reader can forget to ask (OA-2, OA-52).
+- **A key the server accepts has exactly one encoding, and so has an ES256 signature.** OA-64 and OA-65 leave a key no freedom: canonical order, shortest heads, fixed labels and sizes. Strict DER with minimal integers leaves a signature none. `CoseKey::to_bytes` and `EcdsaSignature::to_der` write that encoding, and the fuzz target fails if a reader accepts bytes that are not what it writes back.
+- **A coordinate is compared with the field's prime by the reader,** as bytes. Whether the point is on the curve needs arithmetic the pure crate does not have, and is the verifier's, immediately after the reader's `key` and before OA-54, so the reason and the order are OA-65's and OA-63's.
+- **The DER of an ES256 signature is read here, not by a library** (OA-86). Two integers of at most 33 bytes make a sequence of at most 70, so a length in the long form is never the shortest and is refused. The verifier hands the library two integers, never the bytes that arrived.
+- **`userHandle` is absent or text.** `null` is `encoding`. An empty user handle is read as a handle of no bytes, which names nobody: what that is answered is the verifier's (OA-55).
+- **The copies `toJSON()` writes beside the attestation object are not kept** by the reader (OA-61): no caller can read one by mistake.
+
+**The proof.** `crates/ownrmm-proto/tests/webauthn_readers.rs` runs the readers over all 207 cases in the order the verifier calls them. Every input of the 34 accepted cases is read whole, and what is read is what the case says is recorded. A reader refuses 96 cases, each for the case's own reason: `encoding` 34, `rp_id` 4, `flags` 5, `user_presence` 2, `user_verification` 4, `backup_flags` 2, `extension` 5, `algorithm` 6, `key` 19, `signature` 6 and `attestation` 9. No case that is refused with `encoding` is read without that error. The other 77 are read without error and are the verifier's; the 17 of them whose reason a reader also decides are listed there by name. Every stored key in the file is read by the reader that reads a new one, and the two that are refused are the two cases made for that (OA-56). The decoders' fuzz target (`ownrmm_proto::fuzz::decode_everything`) hands its bytes to every reader, alone and through a request's `credential`, with thirteen seeds taken from the fixtures under `fuzz/seeds/`; the same function runs under proptest in `cargo test`, over the seeds with bytes changed.
+
+**OA-85 and OA-86 are settled.** `P1.2n` pinned `p256` `=0.14.0` and `rsa` `=0.10.0` in `ownrmm-db` alone (`df4a06a`), as OA-85 recommended. Nothing in `ownrmm-proto` calls either.
+
+Left to the second session: the verifier of OA-8 in `ownrmm_db::credentials`, every case through its public functions, and the cases that hold OA-57 whatever a library accepts.

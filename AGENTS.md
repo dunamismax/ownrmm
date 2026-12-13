@@ -133,7 +133,7 @@ OwnRMM runs on **Rust** (`ownrmm-server` on axum + tokio + sqlx + rustls, and `o
 
 | Layer | Location | Lands at |
 | --- | --- | --- |
-| Wire types, device signatures, release manifests, the operator API's types | `crates/ownrmm-proto/`: generates `web/src/lib/api/` | `P0.5` |
+| Wire types, device signatures, release manifests, the operator API's types, the readers of a WebAuthn response | `crates/ownrmm-proto/`: generates `web/src/lib/api/` | `P0.5`; the readers at `P1.2x` |
 | The policy cascade and the desired-against-actual diff | `crates/ownrmm-policy/`: pure | `P2.1` |
 | Schema, migrations, tenant-scoped queries, the audit log | `crates/ownrmm-db/` (with `migrations/`): the only crate that holds SQL | `P0.6` |
 | HTTP API, the agent channel, sign-in, the scheduler, alerts | `crates/ownrmm-server/` (binary `ownrmm-server`) | `P1.1` |
@@ -193,7 +193,7 @@ ownrmm/
 ├── Cargo.toml, Cargo.lock, rust-toolchain.toml, rustfmt.toml, clippy.toml, .sqlx/
 ├── LICENSE, licenses/              MIT; rust-crates.md, web-packages.md, and the agent's dependency reasons
 ├── crates/
-│   ├── ownrmm-proto/               wire frames, Ed25519 envelopes, manifests, API types; the TypeScript generator
+│   ├── ownrmm-proto/               wire frames, Ed25519 envelopes, manifests, API types, the readers of a WebAuthn response; the TypeScript generator
 │   ├── ownrmm-policy/              the cascade and the diff engine
 │   ├── ownrmm-db/                  sqlx queries; migrations/ (never edit an applied migration); provision/ (test databases)
 │   ├── ownrmm-server/              the binary: API, agent channel, sign-in, scheduler, alert dispatch
@@ -248,6 +248,10 @@ cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=
 
 # After adding a message type: print one valid example of each, and write them under fuzz/seeds/ (CONTRIBUTING.md).
 cargo test -p ownrmm-proto --locked --test protocol print_the_fuzz_seed_corpus -- --ignored --nocapture
+
+# After changing a reader of a WebAuthn response, or a case its seeds are taken from: print the seeds, and
+# write them as fuzz/seeds/webauthn-<name>.bin (CONTRIBUTING.md has the whole command).
+cargo test -p ownrmm-proto --locked --test webauthn_readers print_the_webauthn_fuzz_seeds -- --ignored --nocapture
 ```
 
 The WebAuthn fixtures of `docs/spec/operator-accounts.md` (run and passed on the owner's Mac, 2026-12-13, `P1.2c`). They need Node and no package:
@@ -511,6 +515,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 - **A decoder's error carries none of its input, and `Debug` never shows a value that may be secret.** A refused message can hold a token or a script parameter, and errors and `Debug` output end up in logs. A type that holds a key, a token, or a script's arguments, environment, input or output writes its own `Debug` that shows names and sizes only (PR-144).
 - **Encoding checks what decoding checks.** A message is written through its type's `encode`, which refuses a value its own decoder would refuse, so nothing OwnRMM sends is rejected by a peer that follows the spec.
 - **A signature is made and checked through `ownrmm_proto::sign`,** which puts the purpose in front of the payload, verifies strictly, and refuses a key of the wrong family (PR-20 to PR-26). No other crate calls an Ed25519 library directly.
+- **A WebAuthn response is read by `ownrmm_proto::webauthn`, and by nothing else** (OA-8): the request's `credential`, client data, authenticator data, the attestation object, a COSE key and an ES256 signature's DER. Each reader gives a typed value or one reason of OA-44, and `docs/spec/operator-accounts.md`, "Read", says which reasons are a reader's to decide. A reader reads nothing the server holds but the RP ID. A new reader joins `fuzz::decode_everything` with a seed under `fuzz/seeds/`, and where what it accepts has one encoding, it writes that encoding back and the fuzz function compares.
 
 ### The server
 

@@ -1,11 +1,12 @@
-//! Wire types for OwnRMM: the agent protocol's frames, device signatures, release manifests and the operator
-//! API's request and response types.
+//! Wire types for OwnRMM: the agent protocol's frames, device signatures, release manifests, the operator
+//! API's request and response types, and the readers of a WebAuthn response.
 //!
 //! This crate is pure. It has no I/O, no async runtime and no system clock, so the server, the agent and the
 //! tests share one deterministic implementation. Time and randomness are passed in.
 //!
-//! It is built from `docs/spec/protocol.md`, and a test that proves a rule carries the rule's identifier in
-//! its name (`pr_24_...`), so `grep -ri "pr_24" crates/` finds the proof.
+//! It is built from `docs/spec/protocol.md`, and [`webauthn`] from `docs/spec/operator-accounts.md`. A test
+//! that proves a rule carries the rule's identifier in its name (`pr_24_...`, `oa_64_...`), so
+//! `grep -ri "pr_24" crates/` finds the proof.
 //!
 //! # Reading untrusted bytes
 //!
@@ -30,5 +31,6 @@ pub mod json;
 pub mod limits;
 pub mod manifest;
 pub mod sign;
+pub mod webauthn;
 
 pub use error::{DecodeError, EncodeError};

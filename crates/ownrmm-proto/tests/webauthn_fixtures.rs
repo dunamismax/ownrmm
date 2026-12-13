@@ -1,7 +1,8 @@
 //! The WebAuthn fixtures of `docs/spec/operator-accounts.md`, section 9, held to what that document says of
-//! them. This is not the verifier: `fixtures/webauthn/check.mjs` decides every case, and the verifier that
-//! `P1.2d` and `P1.2i` build is tested against every case (OA-83). These tests keep the file whole, keep its
-//! reasons the spec's closed list, and prove the one claim about this crate that the spec already makes: that
+//! them. This is not the verifier: `fixtures/webauthn/check.mjs` decides every case, the readers are run
+//! over every case in `webauthn_readers.rs`, and the verifier in `ownrmm_db::credentials` is tested against
+//! every case there (OA-83). These tests keep the file whole, keep its reasons the spec's closed list, and
+//! prove the one claim about this crate that the spec made before the readers existed: that
 //! `ownrmm_proto::json` reads the client data of every accepted case and refuses the four that are not JSON
 //! as the protocol's section 3 has it.
 

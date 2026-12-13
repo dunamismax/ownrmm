@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2x`'s first session)
+
+**2026-12-13 · `P1.2q` done: each operator's changes take a turn before they take a connection.**
+
+- Built from MT-95 and OA-77 as rewritten for Q-83 and read by a session the coordinator started, whose eight corrections were built as written. `turns.rs` gives each operator a turn in the server's memory; `access.rs` and the sign-in take it immediately before a change's transaction begins; it is held until the database has answered the transaction's end, also for a request whose client went away, and a commit runs in a task from its start. A renewal asks for its session's row without waiting. One operator's queue holds one connection, and a disabling from outside the turns meets the one change in flight.
+- Track D was held for an awaited `rollback` on both kinds of transaction, the renewal's statement, and the two lookups on the pool that the reading asked for on behalf of `P1.2o` and `P1.2i` (`setup_token_by_hash`, `passkey_of`). They were built here and not planned into a later step: each is one statement proved by a test in `ownrmm-db`, and the two steps that need them hold Track S alone. The two spec records `P1.2e` left under this step are added, word for word.
+- No criterion was reworded. One sentence of the author's in MT-95 was wrong by the measurement and is corrected: a withdrawal that begins to wait in the same moment as a slow change loses to it, because the database ended a statement at its limit 0.15 seconds late.
+- Open with the owner, each built to its default: Q-82, back with its measurement and one smaller option; Q-84, Q-85 and Q-86, new; Q-81.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 1.8 to 5.9): the full Rust gate with the database required and none skipped (`ownrmm-db` 84, `ownrmm-server` 116 and 7, with one measurement ignored); the turned-round test failed first with `503` after 10.0 seconds; four mutated servers each failed their test; `pnpm e2e:server --project chromium` passed 14 with a real sign-in. CI run `49168076144` for `3b376a1` failed in the Rust gate (Linux) on one new unit test of the queue, which awaited forty spawned requests in the order it had spawned them; `26488c8` fixed the test and changed no code of the server. CI run `49168669600` for `26488c8` then passed in every job that started: the Rust gate (Linux), with the database required, passed `ownrmm-db` 84 and `ownrmm-server` 116 and 7; the Windows and macOS gates and both agent builds passed; "Console against a real server" passed 70 and skipped 5 in five projects, with 15 lines `ran`. The web gate and the scripts' job did not start. **Next:** `P1.2x`'s first session, `P1.3a` or `P1.4a`, one at a time; `P1.2n` alone.
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after the owner's rule for second readings)
 
 **2026-12-13 · `P1.2e` done: the database layer changes and lists operators.**
