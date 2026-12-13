@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after the owner's decisions)
+
+**2026-12-13 · `P1.9a` in part: the host is read, and one fact is left that needs root (one new file and prose only).**
+
+- Nothing on the host changed. [deploy/README.md](deploy/README.md) begins the server's runbook with what its deploy can rely on: the contract's paths, ports 4341 and 4342, 248 GB free, Caddy's build and defaults, the database tool's limits and what the backup takes.
+- Two findings stop later steps for the owner. The host's Caddy has no Cloudflare DNS module (Q-35, before `P1.9d`). The contract's configuration directory is backed up beside the database, where the sealing keys may not be (Q-48, before `P1.9b`). The blockers are recorded privately.
+- No agent can be given a pin on this instance: Caddy makes a new key at every renewal (Q-75). Caddy keeps an idle connection to an upstream for 2 minutes by default, so the server's fragment sets its own transport. Q-73 to Q-76 are new defaults, and notes are under `P1.9b`, `P1.9c`, `P1.9d` and `P1.9`.
+- Left open: the cluster's `max_connections`. `sudo` asks for a password on the host, so that read, and every root step of a deploy, is the owner's to run. A note under `P1.8e` records that the path filter compared a push with an older commit than the last passing run.
+- **Evidence** (owner's Mac): shellcheck, actionlint and the workflow check pass, with 83 filter cases and 51 workflow cases. **Next:** `P1.2s` as a single worker (Tracks P, D and S); `P1.2d`, `P1.3a` and `P1.4a` are ready on Track P, one at a time.
+
 ## 2026-12-13 · `P1.2s` finished (Phase 1 · The core slice)
 
 - [x] **P1.2s · Close authority races** · Track P, D, S · Depends on: P1.2t (closed), P1.2r (closed)

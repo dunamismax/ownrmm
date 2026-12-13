@@ -6,7 +6,7 @@ How a `super_admin` creates, changes and disables an operator; how a new operato
 
 **How to read it.** Every rule has an identifier (`OA-1`, `OA-2`, ...) that never changes and is never reused. A test that proves a rule names it. Rules in the other specs are cited as `MT-n` ([multi-tenancy.md](multi-tenancy.md)), `TM-n` ([threat-model.md](threat-model.md)) and `PR-n` ([protocol.md](protocol.md)); what the server does today is in [../security.md](../security.md), sections 11 to 15.
 
-**What it rests on.** The settled decisions D-7, D-14, D-15 and D-16, the answers Q-44, Q-45 and Q-46 and the defaults Q-58 to Q-61 in [BUILD.md](../../BUILD.md#settled-decisions); MT-5, MT-37, MT-45, MT-64 to MT-72, MT-87, MT-95 and MT-98; TM-22 to TM-27, TM-34 and TM-51; and these documents, each read on 2026-12-13:
+**What it rests on.** The settled decisions D-7, D-14, D-15 and D-16, the answers Q-44, Q-45 and Q-46, and Q-58 to Q-61, which the owner decided on 2026-12-13 as the defaults these rules were written to, in [BUILD.md](../../BUILD.md#settled-decisions); MT-5, MT-37, MT-45, MT-64 to MT-72, MT-87, MT-95 and MT-98; TM-22 to TM-27, TM-34 and TM-51; and these documents, each read on 2026-12-13:
 
 | Cited as | Document |
 | --- | --- |
@@ -327,9 +327,9 @@ Stated plainly.
 
 **Defaults the owner has not been asked about.** Each is safe as written, and each is a question in [BUILD.md](../../BUILD.md#open-questions):
 
-- Q-59: whether multi-device (synced) passkeys are accepted. Default: yes (OA-53).
-- Q-60: how long a setup token lives. Default: one hour, and up to a day when the `super_admin` asks (OA-25).
-- Q-61: whether recovery removes an operator's old factors at once. Default: yes (OA-33).
+- Q-59: whether multi-device (synced) passkeys are accepted. Decided by the owner on 2026-12-13: yes (OA-53).
+- Q-60: how long a setup token lives. Decided by the owner on 2026-12-13: one hour, and up to a day when the `super_admin` asks (OA-25).
+- Q-61: whether recovery removes an operator's old factors at once. Decided by the owner on 2026-12-13: yes (OA-33).
 
 ## Independent reading
 

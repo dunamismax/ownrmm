@@ -9,7 +9,7 @@ The host's web platform contract wins where this page differs: `docs/web-platfor
 | What | Where | Source |
 | --- | --- | --- |
 | Releases | `/srv/www/<site>/releases/<commit>`, one immutable directory for each commit, `root:root`, readable by all and writable by nobody else; the live one is the absolute symlink `/srv/www/<site>/current` | Contract, section 4 |
-| `<site>` | By the contract, the site's primary domain. The server's is a name this repository never holds, so the default is the fixed name `ownrmm-server` (Q-73) | Contract, section 4; Q-2 |
+| `<site>` | By the contract, the site's primary domain. The server's is a name this repository never holds, so it is the fixed name `ownrmm-server` (Q-73, decided 2026-12-13) | Contract, section 4; Q-2 |
 | A release holds | `REVISION` (the 40-character commit and a newline), the binary, the console's built files, and `deploy/` (the unit and the fragment it was built with) | Contract, section 4 |
 | Build work | `~/web-work/<site>-<commit>/` in the owner's account, from `git archive <commit>` of `origin/main`, outside the deploy lock. The host's cleanup removes these after a few days: a deploy never depends on an old one | Contract, sections 4 and 8 |
 | Configuration | `/etc/web-apps/ownrmm/`, directory `0700 root:root`, files `0600 root:root`. The name is the database's | Contract, section 6 |
@@ -69,7 +69,7 @@ Caddy gets and renews every certificate itself. ownrmm.com's, read from the live
 3. Caddy has no way to make the next key ahead of time, so the second pin, for the key that comes next, cannot be made while Caddy holds the keys.
 4. The host's backup leaves Caddy's certificates and keys out on purpose: a rebuilt host gets new ones, and every pinned agent would be stranded at once.
 
-Old and new pins therefore cannot overlap across a renewal here. The default is that the owner's instance uses no pin and relies on the compiled-in roots (PR-3): Q-75. To watch a renewal change the key: the SHA-256 of the key of ownrmm.com's certificate was `c59f13aa7198a320df071985a2908032e7963c96fca011659933d59d6739955a` on 2026-12-13, and its first renewal is due from about 2027-02-09, or when the issuer says.
+Old and new pins therefore cannot overlap across a renewal here. The owner decided on 2026-12-13 that this instance uses no pin and relies on the compiled-in roots (PR-3): Q-75. To watch a renewal change the key: the SHA-256 of the key of ownrmm.com's certificate was `c59f13aa7198a320df071985a2908032e7963c96fca011659933d59d6739955a` on 2026-12-13, and its first renewal is due from about 2027-02-09, or when the issuer says.
 
 ```sh
 echo | openssl s_client -connect ownrmm.com:443 -servername ownrmm.com 2>/dev/null \
@@ -90,7 +90,7 @@ echo | openssl s_client -connect ownrmm.com:443 -servername ownrmm.com 2>/dev/nu
 - **Every database in the cluster is dumped daily** and restored into a disposable cluster, where every table is read. A new database needs no entry.
 - **The backup fails on anything live that it does not cover:** a database, a unit in `/etc/systemd/system`, a directory under `/srv`, a Caddy site, a directory in `/etc/web-apps`. The server's release tree needs a row in `config/applications.json`, and its unit a line in `config/paths.txt`, before the next run at about 07:30 UTC.
 - **The row is kind `site` with no entry point,** like the public site's: its `required` files are `REVISION` and the binary, and its `output` is the directory of the console's files. The backup's drill starts an entry point with Node and nothing else, so it checks the server's files and cannot start the server. Proving that a restored instance starts, and starts in quarantine (TM-53), is OwnRMM's own check (`P1.9b`, `P6.3`).
-- **The sealing keys (Q-48).** The backup takes `/etc/web-apps/` whole, every file under `/etc` that no package owns, and the dump of every database, and keeps them together. A sealing key in `/etc/web-apps/ownrmm/`, where the contract puts every setting, is therefore in the same backup as the database it protects, which Q-48 forbids. Keeping it apart needs either an exclusion in the backup's own configuration, which is a change to a shared service, or a file outside `/etc` that the unit loads in a way the contract's section 6 does not describe. `P1.9b` proves whichever the owner chooses, on disposable data, before a live key exists.
+- **The sealing keys (Q-48).** The backup takes `/etc/web-apps/` whole, every file under `/etc` that no package owns, and the dump of every database, and keeps them together. A sealing key in `/etc/web-apps/ownrmm/`, where the contract puts every setting, is therefore in the same backup as the database it protects, which Q-48 forbids. Keeping it apart needed either an exclusion in the backup's own configuration, which is a change to a shared service, or a file outside `/etc` that the unit loads in a way the contract's section 6 does not describe. The owner chose the second on 2026-12-13: one root-only file outside `/etc`, with the recovery copy kept off the host. `P1.9b` names the path and proves on disposable data, before a live key exists, that the backup does not take it.
 
 ## What the contract does not say about a Rust server
 
@@ -109,12 +109,12 @@ The contract is written for Node sites. These are the places where the server ca
 
 Each is in [BUILD.md](../BUILD.md) as an open question or under the step that settles it.
 
-1. **Q-35, a blocker for `P1.9d`:** the Caddy build has no Cloudflare DNS module. The owner decides how the operator hostname gets a certificate.
-2. **Q-48, a blocker for `P1.9b`:** where the sealing keys live so that the host's backup does not hold them beside the database.
-3. **Q-73, the release directory's name.** The contract names it for the primary domain, and Q-2 keeps that domain out of this repository. Default: `/srv/www/ownrmm-server`, with the unit `ownrmm-server.service` and the account `ownrmm-web`.
-4. **Q-74, where Caddy reads the two proxy marks from,** since it cannot read `/etc/web-apps/ownrmm/`.
-5. **Q-75, pins.** Default: none on the owner's instance.
-6. **Q-42.** The contract allows a fragment only `reverse_proxy 127.0.0.1:<port>`, and a candidate only a port: a Unix socket does not fit it without changing it. The default stands: two loopback ports and a mark for each.
+1. **Q-35, decided 2026-12-13:** the Caddy build has no Cloudflare DNS module. The owner chose to add `caddy-dns/cloudflare` with the host's own `caddy-build` and approved that one rebuild. `P1.9d` shows the owner the exact command and the tool's check of every site's configuration before it runs it, inside the deploy lock.
+2. **Q-48, decided 2026-12-13:** the sealing keys live in one root-only file outside `/etc` that the unit loads, so that the host's backup does not hold them beside the database ([Backup](#backup)). `P1.9b` names the path.
+3. **Q-73, the release directory's name.** The contract names it for the primary domain, and Q-2 keeps that domain out of this repository. Decided 2026-12-13: `/srv/www/ownrmm-server`, with the unit `ownrmm-server.service` and the account `ownrmm-web`.
+4. **Q-74, where Caddy reads the two proxy marks from,** since it cannot read `/etc/web-apps/ownrmm/`. Decided 2026-12-13: two files in a directory of OwnRMM's own that root and the `caddy` account alone can read. `P1.9d` names the directory.
+5. **Q-75, pins.** Decided 2026-12-13: none on the owner's instance.
+6. **Q-42.** The contract allows a fragment only `reverse_proxy 127.0.0.1:<port>`, and a candidate only a port: a Unix socket does not fit it without changing it. Decided 2026-12-13: two loopback ports and a mark for each.
 7. **Answered: the cluster's limits.** Read as root on 2026-12-13:
 
    ```sh
