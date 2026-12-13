@@ -14,6 +14,22 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2f` finished (Phase 1 · The core slice)
+
+- [x] **P1.2f · Run Rust checks for embedded files** · Track O · Depends on: P0.2
+  - Spec: [CI](AGENTS.md#ci), [TM-43](docs/spec/threat-model.md). Files: `scripts/{ci-filter,test-ci-filter}.sh`.
+  - [x] First write tests that show three gaps in the CI filter today. A change to `docs/spec/multi-tenancy.md` alone does not start the Rust jobs, although `authz.rs` embeds that file. Changes to `web/src/lib/api/types.ts` and to `web/scripts/lib/security-headers.js` do not start them either, although `api.rs` and `headers.rs` embed those files. Then make a change to any of the three files start the Rust jobs, and keep starting the web jobs for the two web files. A test compares every tracked file that Rust code embeds with what the filter outputs for it. A test makes the diff fail on purpose and requires that the filter then either starts every job or fails itself.
+  - Evidence: the commit that moved this step here, "Start the Rust jobs for files Rust code embeds (P1.2f)", 2026-12-13. Against the unchanged filter six of the new checks failed (the three embedded files, two diffs made to fail, and the comparison of every embedded file); after the change `./scripts/test-ci-filter.sh` passed all 70 cases (55 before) on the owner's Mac under bash 5 and bash 3.2, with the rest of the Deploy and CI gate. The new test had not run on Linux before this push: CI's filter job on it is the first Linux run.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2f`)
+
+**2026-12-12 · BUILD.md rewritten for plain reading (prose only, no requirement changed).**
+
+- Criteria, risks and the track rules are plain sentences again. Spec lines spell rule IDs out (`TM-22 to TM-25`, searchable) and name code areas with `Touches:`; [Reading a step](#parallel-execution-tracks) explains both. Headings, D and Q rows, notes and the 667 checkboxes are unchanged in number and order.
+- Each rewritten line was checked by a script (every rule ID, number, path and link kept) and by a second reader against its original; the ten drifts found were put back.
+- Fixed six plan faults found on the way: `P3.1a` waits for `P1.10` (only Phase 2 may start early), `P1.5a` proposes its D row rather than recording it, the repeat of `P1.3f`'s tests lives in `P1.4`, `P6.4o` repeats only the `P6.2` checks a change affects, and `P2.4b` states DF-47's deadline itself. D-11's Ed25519 identity does not fit most TPMs: Q-54 holds `P15.2` until the owner decides.
+- **Next:** unchanged, `P1.2t`, with `P1.2r` and `P1.2f` beside it.
+
 ## 2026-12-13 · `P1.2t` finished (Phase 1 · The core slice)
 
 - [x] **P1.2t · Make the sign-in comparison deterministic** · Track S · Depends on: P1.2a

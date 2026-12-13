@@ -16,9 +16,9 @@ set -euo pipefail
 #   ops    shellcheck, actionlint, and the checks of the workflows themselves
 #
 # It fails safe. A path no rule names, a base commit that is missing or is not
-# an ancestor of HEAD, and a change to the workflows all select every job. Only
-# a path a rule calls prose selects none, so a push of prose alone runs this
-# filter and nothing else.
+# an ancestor of HEAD, a comparison that git cannot make, and a change to the
+# workflows all select every job. Only a path a rule calls prose selects none,
+# so a push of prose alone runs this filter and nothing else.
 #
 # A new directory, or a new file at the repository root, needs a rule in
 # classify() below. scripts/test-ci-filter.sh fails while a tracked file has
@@ -39,6 +39,14 @@ fail() {
 classify() {
   local path="$1"
   case "$path" in
+    # Files outside crates/ that Rust code embeds (include_str! and its kin). A
+    # test in the crate compares each with the code, so the Rust gate answers
+    # for it wherever it sits. These rules come first: every later rule would
+    # call the file prose or web. scripts/test-ci-filter.sh reads the Rust
+    # sources and fails while an embedded file has no rule that names rust.
+    docs/spec/multi-tenancy.md) echo rust ;;                  # crates/ownrmm-server/src/authz.rs
+    web/src/lib/api/types.ts) echo "rust web" ;;              # crates/ownrmm-proto/src/api.rs
+    web/scripts/lib/security-headers.js) echo "rust web" ;;   # crates/ownrmm-server/src/headers.rs
     # The working manuals, wherever they sit, and the documents no job reads.
     AGENTS.md | */AGENTS.md | LICENSE | docs/* | licenses/*) echo prose ;;
     # What decides how every job runs or what every checkout holds.
@@ -141,10 +149,20 @@ case "$mode" in
       select_all
     else
       echo "ci-filter: comparing $base with $(git rev-parse HEAD)" >&2
+      # The list goes to a file first, so that a diff that fails is seen. Read
+      # straight from the command, a failure looks like the end of the list,
+      # and a diff that listed nothing would start no job.
+      changed="$(mktemp "${TMPDIR:-/tmp}/ownrmm-ci-filter-diff.XXXXXX")"
+      trap 'rm -f "$changed"' EXIT
       # --no-renames lists both the old and the new path of a moved file.
-      while IFS= read -r -d '' path; do
-        note_path "$path"
-      done < <(git diff --no-renames --name-only -z "$base" HEAD)
+      if git diff --no-renames --name-only -z "$base" HEAD > "$changed"; then
+        while IFS= read -r -d '' path; do
+          note_path "$path"
+        done < "$changed"
+      else
+        echo "ci-filter: every job, because git could not compare $base with HEAD" >&2
+        select_all
+      fi
     fi
     ;;
 esac

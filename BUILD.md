@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | | |
 | --- | --- |
 | **Current phase** | **Phase 1 · The core slice**, in progress: `P1.1` (the server's security baseline) and `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) are built. Follow-up tests for freshness and request bounds remain open. `P1.2` was split: passkeys and the routes that manage operators are `P1.2b`. Phase 0 closed on 2026-12-11, when `P0.7` put the site live at https://ownrmm.com. |
-| **Next step** | `P1.2r` (the independent spec reading) and `P1.2t` (the HTTP Date boundary in the TM-25 and MT-87 comparisons) landed on 2026-12-13. `P1.2f` (CI's filter) is the next landing, from its own session. After it, `P1.2s` writes MT-95's lock order into the spec before its code, `P1.2g` is ready on Track S, and `P1.4a` writes the start grant's frames and has them read. Land contract changes before consumers. |
+| **Next step** | Wave 1 is complete: `P1.2r`, `P1.2t` and `P1.2f` landed on 2026-12-13. Ready now: `P1.2p` (Track O), `P1.2g` (Track S), and `P1.2c`, `P1.3a` or `P1.4a` (Track P, one at a time). `P1.2s` needs Tracks P, D and S together and writes MT-95's lock order into the spec before its code; `P1.4a` writes the start grant's frames and has them read. Land contract changes before consumers. |
 | **In progress** | No active step. No lab is reserved. |
 | **Background run** | Local checks finished. Check CI on arrival. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
@@ -19,7 +19,7 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | **Live site** | [ownrmm.com](https://ownrmm.com) and the host's current symlink both identify `917f96f` (checked 2026-12-12). The server is undeployed. [Site runbook](deploy/site/README.md) |
 | **Host follow-up** | The host's backup of 2026-12-12 restored ownrmm.com's files; its failures were in other projects, which are outside this repository. A host address or DNS change can strand the site, and is an owner gate (Q-7). |
 | **`main`** | The protocol and manifest checks, PostgreSQL tenant isolation, job queue and audit chains are built. The server has two guarded loopback listeners, with health and ten operator API routes covering sign-in, sessions, step-up, password changes, tenants, roles and audit logs. The CLI can bootstrap the first operator and verify the audit chains. The agent, policy engine and operator console are placeholders, and the static public site is live. |
-| **Last updated** | 2026-12-13, `P1.2t`: the test client checks and then sets the HTTP `Date`, so the TM-25 and MT-87 comparisons stay byte for byte and no longer fail across a second (test code and prose only). The Rust gate passed with 203 tests on PostgreSQL 18.7. Earlier the same day `P1.2r` corrected the 2026-12-12 spec amendments. |
+| **Last updated** | 2026-12-13, `P1.2f`: CI's filter starts the Rust jobs for the three files Rust code embeds outside `crates/`, a test finds every embedded file, and a diff that fails selects every job (scripts and prose only). `./scripts/test-ci-filter.sh` passed with 70 cases on the owner's Mac; CI's filter job on that push is its first Linux run. Earlier the same day `P1.2t` and `P1.2r` landed. |
 
 ## The 1.0 product
 
@@ -232,7 +232,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 - Every new route inherits TM-22 to TM-27, TM-32, TM-34, TM-51 and MT-64 to MT-80, MT-95 to MT-98. Its tests go through real sockets, use the production roles, and include a request for a foreign tenant. Every table a step adds or changes inherits TM-29 to TM-32 and MT-9 to MT-13. Every change to the agent channel inherits TM-5, TM-10, TM-19, TM-52 and PR-10 to PR-26, PR-53, PR-120 to PR-124, PR-149. Its tests pair old and new peers in both directions: an old agent with a new server, and a new agent with an old server. Every launcher (code that starts a process) inherits TM-15 to TM-18, TM-39, TM-40, TM-45, TM-49, TM-50 and PR-135, PR-144, PR-147, PR-150, PR-152 where they apply. Every dependency change inherits TM-43 to TM-45. If a rule a step needs is missing, add it to the spec first, as `AGENTS.md` section 8 says.
 - **Windows lab + CI** means CI's Windows job plus disposable Windows 10, Windows 11 and Windows Server 2019 or later VMs for operating-system behaviour, unless a check is specific to one operating system. Log the build, the architecture, the commands, the expected and observed values, the snapshot reset and the test counts. A claim that Windows 10 1809 is supported (the oldest version) needs a run on a Windows 10 1809 client. Server 2019 is a separate system and does not stand in for it. ARM64 stays unsupported until there is evidence for D-26. A check of sleep or hardware that needs a native machine, when no suitable VM exists, stays unticked. Changes to any other host need their own approvals.
 - Steps that change the console inherit P1.8's checks of accessibility, both themes, keyboard use, the Content-Security-Policy, and running against a real server. Tests of an external integration use receivers the test controls and synthetic fixtures. A test criterion never justifies contacting a real recipient, enrolling a device that is not a lab machine, or publishing anything.
-- **The first independent assignments** are P1.2r (Track P) and P1.2f (Track O). P1.8a (Track W), P1.5a (Tracks A and O) and P1.9a (Track O, read-only on the host) can start early on whichever tracks are free. A session reserves every track its step names and releases them when its commit lands. Changes to manifests land one at a time, before the parallel sessions that use them start. Never run an integration step at the same time as any of its unfinished children. A step that checks the generated API types also reserves Track W, so that the check runs against a console checkout no other session is changing.
+- **The first independent assignments** (P1.2t, P1.2r and P1.2f) are closed. P1.2p (Track O), P1.2g (Track S), and P1.2c, P1.3a or P1.4a (Track P, one at a time) are ready, and P1.2s reserves Tracks P, D and S together. P1.8a (Track W), P1.5a (Tracks A and O) and P1.9a (Track O, read-only on the host) can start early on whichever tracks are free. A session reserves every track its step names and releases them when its commit lands. Changes to manifests land one at a time, before the parallel sessions that use them start. Never run an integration step at the same time as any of its unfinished children. A step that checks the generated API types also reserves Track W, so that the check runs against a console checkout no other session is changing.
 
 **Collision and hardware rules for simultaneous sessions:**
 
@@ -270,13 +270,10 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 
 A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. `P1.1` (the server skeleton and its security baseline) and `P1.2a` (operators, sessions, roles and step-up, with a password and a TOTP code) are finished and in `docs/build-history.md`; `docs/security.md` states what they enforce.
 
-- [ ] **P1.2f · Run Rust checks for embedded files** · Track O · Depends on: P0.2
-  - Spec: [CI](AGENTS.md#ci), [TM-43](docs/spec/threat-model.md). Files: `scripts/{ci-filter,test-ci-filter}.sh`.
-  - [ ] First write tests that show three gaps in the CI filter today. A change to `docs/spec/multi-tenancy.md` alone does not start the Rust jobs, although `authz.rs` embeds that file. Changes to `web/src/lib/api/types.ts` and to `web/scripts/lib/security-headers.js` do not start them either, although `api.rs` and `headers.rs` embed those files. Then make a change to any of the three files start the Rust jobs, and keep starting the web jobs for the two web files. A test compares every tracked file that Rust code embeds with what the filter outputs for it. A test makes the diff fail on purpose and requires that the filter then either starts every job or fails itself.
-
-- [ ] **P1.2p · Verify reproducible CI inputs** · Track O · Depends on: P1.2f
+- [ ] **P1.2p · Verify reproducible CI inputs** · Track O · Depends on: P1.2f (closed)
   - Spec: TM-43; [CI](AGENTS.md#ci). Files: `.github/workflows/ci.yml`, `scripts/{check-workflows,test-check-workflows}.sh`.
   - [ ] First write a test that shows `scripts/check-workflows.sh` accepts a service image named by a tag that can change, such as the current `postgres:18`. Then pin the official PostgreSQL 18 image by a digest that has been reviewed, and record the PostgreSQL server version that was tested. Make the checker fail on any service image that is not pinned. The existing checks of actions and of the token's permissions keep working as they do now.
+  - Note (from `P1.2f`): two more inputs the filter misses, found and not changed. The Rust jobs run `scripts/ci-rust-toolchain.sh` and `scripts/pe-machine.sh`, which the filter sends to the ops job alone; and `scripts/check-workflows.sh`, in the ops job, reads `rust-toolchain.toml`, `web/.node-version` and `web/package.json`, which do not start it. Decide each here with a failing test first, in `scripts/{ci-filter,test-ci-filter}.sh`.
 
 - [ ] **P1.2s · Close authority races** · Track P, D, S · Depends on: P1.2t (closed), P1.2r (closed)
   - Spec: TM-22 to TM-25, TM-51; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: authz, access, session, account, signin, platform.
@@ -1480,6 +1477,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-13 · `P1.2f` done: CI's filter starts the Rust jobs for files Rust code embeds (scripts and prose only).**
+
+- `scripts/ci-filter.sh` called `docs/spec/multi-tenancy.md` prose, and `web/src/lib/api/types.ts` and `web/scripts/lib/security-headers.js` web only, although `authz.rs`, `api.rs` and `headers.rs` embed them. Each now starts the Rust jobs, and the two web files still start the web jobs.
+- `scripts/test-ci-filter.sh` reads the Rust sources for `include_str!`, `include_bytes!`, `include!`, `#[path]` and sqlx's `migrate!` and `query_file!` (8 embeddings today), and fails while an embedded file has no rule that names `rust` or an embedding cannot be followed.
+- Found on the way and fixed: the filter read `git diff` through a process substitution, so a diff that failed looked like a push that changed nothing and started no job. A failed diff now selects every job; two tests make it fail on purpose. AGENTS.md section 9 has the pitfall.
+- **Evidence** (owner's Mac): six new checks failed against the unchanged filter; all 70 cases pass after it (55 before), under bash 5 and 3.2, with shellcheck, actionlint and the other checks' tests (30, 9 and 26 cases). CI's filter job on this push is the test's first Linux run.
+- **Next:** wave 1 is complete. `P1.2p` (Track O, with a note on two more inputs the filter misses), `P1.2g` (Track S), and `P1.2c`, `P1.3a` or `P1.4a` (Track P) are ready; `P1.2s` needs Tracks P, D and S.
+
 **2026-12-13 · `P1.2t` done: the sign-in comparison no longer depends on the clock (test code and prose only).**
 
 - hyper writes the HTTP `Date` from the system clock, so TM-25's and MT-87's byte-for-byte comparisons failed whenever a second ended between two answers. The test client now checks each answer's `Date` against its own exchange and then sets it; everything else is compared as sent. No server code changed.
@@ -1495,10 +1500,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Owed before code: `P1.2s` writes MT-95's lock order, and `P1.4a` writes the start grant's frames and has them read. TM-53's quarantine is now defined for `P1.9b`.
 - Q-55 to Q-58 are new defaults for the owner: a device the server forgot, queued jobs after a restore, a probation that failed on an unreachable server, and sessions after a factor change.
 - **Next:** `P1.2t` and `P1.2f` land from their own sessions, then `P1.2s`.
-
-**2026-12-12 · BUILD.md rewritten for plain reading (prose only, no requirement changed).**
-
-- Criteria, risks and the track rules are plain sentences again. Spec lines spell rule IDs out (`TM-22 to TM-25`, searchable) and name code areas with `Touches:`; [Reading a step](#parallel-execution-tracks) explains both. Headings, D and Q rows, notes and the 667 checkboxes are unchanged in number and order.
-- Each rewritten line was checked by a script (every rule ID, number, path and link kept) and by a second reader against its original; the ten drifts found were put back.
-- Fixed six plan faults found on the way: `P3.1a` waits for `P1.10` (only Phase 2 may start early), `P1.5a` proposes its D row rather than recording it, the repeat of `P1.3f`'s tests lives in `P1.4`, `P6.4o` repeats only the `P6.2` checks a change affects, and `P2.4b` states DF-47's deadline itself. D-11's Ed25519 identity does not fit most TPMs: Q-54 holds `P15.2` until the owner decides.
-- **Next:** unchanged, `P1.2t`, with `P1.2r` and `P1.2f` beside it.
