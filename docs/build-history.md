@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after the owner's rule for second readings)
+
+**2026-12-13 · `P1.2e` done: the database layer changes and lists operators.**
+
+- `PlatformTx::change_operator` changes an operator's own row under that operator's row: the display name, `is_super_admin` and `disabled` by one statement, the e-mail address by a second, last. It says which members it altered, and nothing for an identifier that names nobody. No migration, table, index, dependency or new place in MT-95's list was needed.
+- The address's turn is noted whether or not the address changes, so a path that locks anything but a head after a change fails every time it is walked. Once a head is held no address is changed. `disable_operator` is kept for a transaction with no actor.
+- `operators_page` and `listed_operator` read what OA-24 shows and no secret. The cursor is an operator's identifier, so no address goes in a URL; the page orders by the address alone, which is unique.
+- No rule proved wrong. Two records for the specs could not land, because both spec files held `P1.2q`'s rewrite, uncommitted: their text is in a note under `P1.2q`, whose author adds them. The note under `P1.2o` gives the order of a whole change and says that a transaction is dropped after `ErrorKind::Unique` or `ErrorKind::Check`.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 3.7 to 5.3): `cargo test --workspace` with the database required, none skipped (`ownrmm-db` 81, ten new; `ownrmm-server` 104 and 7); six changed copies of the code each failed the tests named for them; the page read 383 and 389 buffers at 1,003 operators; `pnpm e2e:server` in Chromium passed. CI run `49162528181` for `0a83d39` passed in every job that started, the Rust gate (Linux) with `ownrmm-db` 81. **Next:** `P1.2q`'s rewrite is read and landed; `P1.2n` alone; `P1.2x`; then `P1.2o`.
+
 ## Step moved from `BUILD.md` on 2026-12-13 (`P1.2n` closed)
 
 - [x] **P1.2n · Pin the signature crates** · Track O, D · Depends on: P1.2c (closed)
