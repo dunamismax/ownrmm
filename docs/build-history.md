@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.8e` was built)
+
+**2026-12-13 · `P1.2s` done: a request is judged again where it commits, after every wait.**
+
+- MT-95 now holds the order of every row lock (fifteen places, shared and exclusive), when authority is judged (at the gate, under the locks, and against the clock after the last lock), and how a session is renewed. A fresh-context reader that did not write it read it before any code and found eleven things, among them two contradictions; all are in the rule, and the reading is recorded in the spec's last section.
+- The server (`access.rs`, `session.rs`) and the database layer (`authority.rs`): a handler asks for its transaction, which locks the operator, the session, the tenant and the role, reads them again and the clock after them, and judges the limits once more before it commits. A sign-in rechecks the operator and the hash it verified. A read runs on one snapshot. `ownrmm-db` refuses a lock out of order before it sends it. No migration, no wire type and no dependency changed.
+- Behaviour an operator would see: a session ends at exactly 60 minutes idle and 12 hours; a `GET` never renews one, and `POST /api/v1/session/activity` is the eleventh route, for a console to send when its operator acts (Q-77). A wait the database ends is `503`. A withdrawal can be made to wait by the changes it would stop, within bounds (Q-78).
+- Found on the way: sqlx's macros refuse `concat!` (the manual said otherwise); a test database's web role has the host's 30-second limits; PostgreSQL lets a new shared lock pass a waiting exclusive one. All three are in `AGENTS.md`, section 9. Notes are under `P1.2d`, `P1.2o`, `P1.2k`, `P1.3b`, `P1.3c`, `P1.3f`, `P1.4c`, `P1.4f`, `P1.8b` and `P2.5a`.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 2.3 to 4.7, database required): the ten new socket tests failed against the unchanged server and pass now; the Rust gate passed with 240 tests and none skipped; `pnpm e2e:server --project chromium` passed 14. CI run `49131462487` passed on Linux, Windows and macOS; the database tests run on Linux alone. **Next:** `P1.2d` (Tracks P and D), then `P1.2o`.
+
 ## 2026-12-13 · `P1.2m` finished (Phase 1 · The core slice)
 
 - [x] **P1.2m · Read the authority lock order** · Track P · Depends on: P1.2s (closed)

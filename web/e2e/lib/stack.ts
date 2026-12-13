@@ -9,6 +9,13 @@ import { codeAt, STEP_SECONDS, stepAt } from '../../scripts/lib/totp.js';
 export const STACK = process.env.OWNRMM_E2E_STACK === '1';
 export const NO_STACK =
 	'needs a real ownrmm-server: run with OWNRMM_E2E_STACK=1 and OWNRMM_TEST_DATABASE_URL set';
+/**
+ * The tag every such test carries, beside its skip: `test.describe(title, { tag: SERVER_TAG }, ...)`.
+ * A run that must have a server (OWNRMM_E2E_STACK_REQUIRED=1, as CI's job for these tests sets)
+ * fails unless every tagged test ran and passed in every browser project, and a run without a
+ * server fails if it skipped an untagged test for want of one (e2e/lib/server-reporter.ts).
+ */
+export { SERVER_TAG } from '../../scripts/lib/server-tests.js';
 
 type StackState = {
 	origin: string;

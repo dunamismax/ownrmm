@@ -1,12 +1,13 @@
 import { expect, test } from '@playwright/test';
 import { SECURITY_HEADERS } from '../scripts/lib/security-headers.js';
 import type { ApiError, Health, SessionInfo } from '../src/lib/api/types.ts';
-import { NO_STACK, STACK, stackState, withFreshCode } from './lib/stack.ts';
+import { NO_STACK, SERVER_TAG, STACK, stackState, withFreshCode } from './lib/stack.ts';
 import { watch } from './lib/watch.ts';
 
 // The console and the operator API from one origin (docs/security.md, section 9). The first tests
 // need no server. The rest run against a real ownrmm-server and a throwaway database, and are
-// skipped, by name, unless the run was started with OWNRMM_E2E_STACK=1.
+// skipped, by name, unless the run was started with OWNRMM_E2E_STACK=1. They carry SERVER_TAG, by
+// which a run that must have a server knows them.
 
 const SESSION_COOKIE = '__Host-ownrmm_session';
 // A token is 32 random bytes as 43 characters of base64url (docs/security.md, section 12).
@@ -40,7 +41,7 @@ test.describe('with no server behind the origin', () => {
 	});
 });
 
-test.describe('in front of a real server', () => {
+test.describe('in front of a real server', { tag: SERVER_TAG }, () => {
 	test.skip(!STACK, NO_STACK);
 
 	test('the server’s health arrives through the origin, and not around it', async ({

@@ -15,6 +15,9 @@ set -euo pipefail
 #   web    the web gate
 #   ops    shellcheck, actionlint, and the checks of the workflows themselves
 #
+# The console's real-server tests start when either `rust` or `web` is true:
+# they run the server and the console together, so they have no line of their own.
+#
 # It fails safe. A path no rule names, a base commit that is missing or is not
 # an ancestor of HEAD, a comparison that git cannot make, and a change to the
 # workflows all select every job. Only a path a rule calls prose selects none,
@@ -70,6 +73,10 @@ classify() {
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh) echo "rust ops" ;;
     scripts/ci-rust-toolchain.sh | scripts/pe-machine.sh) echo "rust ops" ;;
+    # Run by the Rust gate and by the console's real-server tests, wherever a job
+    # has the PostgreSQL service. Those tests start on rust or on web, so a rule
+    # that names rust starts both jobs.
+    scripts/ci-postgres-version.sh) echo "rust ops" ;;
     web/* | site/*) echo web ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.

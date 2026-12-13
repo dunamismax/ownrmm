@@ -104,6 +104,9 @@ jobs:
       - name: Test the PE header reader
         run: ./scripts/test-pe-machine.sh
 
+      - name: Test the check of the test database's version
+        run: ./scripts/test-ci-postgres-version.sh
+
   rust-linux:
     name: Rust gate (Linux)
     needs: filter
@@ -163,14 +166,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # The image line above records one server version beside the digest. A digest
-      # that runs another server, or a record nobody updated, fails here.
+      # that runs another server, or a record nobody updated, fails here. So does
+      # an image line in another job that is not this one, letter for letter.
       - name: Check the test database is the PostgreSQL the image line records
-        run: |
-          recorded="$(awk '$1 == "image:" && $2 ~ /^postgres@sha256:/ { print $4 }' .github/workflows/ci.yml)"
-          version="$(psql "$OWNRMM_TEST_DATABASE_URL" -At -c 'show server_version')"
-          echo "PostgreSQL $version (the image line records $recorded)"
-          [[ "$recorded" == 18.* ]]
-          [[ "$version" == "$recorded" || "$version" == "$recorded "* ]]
+        run: ./scripts/ci-postgres-version.sh
 
       - name: cargo test
         run: cargo test --workspace --locked
@@ -279,6 +278,130 @@ jobs:
           built="$(./scripts/pe-machine.sh "target/$TARGET/release/ownrmm-agent.exe")"
           echo "ownrmm-agent.exe is built for $built"
           [[ "$built" == "$MACHINE" ]]
+
+  # The browser tests that need a real ownrmm-server (web/e2e, tagged @server),
+  # which the web gate skips by name: it has no Rust toolchain and no database.
+  # This job has both. It builds the server and the console from this commit,
+  # and `pnpm e2e:server` puts them behind one local origin over TLS
+  # (web/scripts/serve-stack.js) in all five browser projects. It starts when
+  # either side changed, since the tests are about the two together.
+  console-server:
+    name: Console against a real server
+    needs: filter
+    if: needs.filter.outputs.rust == 'true' || needs.filter.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        # The Rust gate's image, and the same line: the comment there says where
+        # the digest was read. scripts/ci-postgres-version.sh fails if the two
+        # lines differ, or if the server is not the version they record.
+        image: postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 # 18.7
+        env:
+          # A database that exists only for this job, on a runner that is
+          # thrown away after it: no password to keep.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: ownrmm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ownrmm_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      OWNRMM_TEST_DATABASE_URL: postgres://postgres@localhost:5432/ownrmm_test
+      # A skipped test is a pass to Playwright. Here that would be a pass that
+      # proved nothing, so a test that needs a server and did not run and pass,
+      # in any project, is a failure in this job (web/e2e/lib/server-reporter.ts).
+      OWNRMM_E2E_STACK_REQUIRED: "1"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain that rust-toolchain.toml pins
+        run: ./scripts/ci-rust-toolchain.sh
+
+      - name: Cache crates and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            ~/.cargo/bin/sqlx
+            ~/.cargo/bin/cargo-sqlx
+          key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Install the pnpm that packageManager pins
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+
+      # The same two lockfiles as the web gate names, so that the two jobs share
+      # one cache of packages. This job installs the console's alone.
+      - name: Install the Node.js that .node-version pins
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.node-version
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            site/pnpm-lock.yaml
+
+      - name: Check the installed versions are the pinned ones
+        working-directory: web
+        run: |
+          node_want="v$(tr -d '[:space:]' < .node-version)"
+          pnpm_want="$(sed -n 's/.*"packageManager": *"pnpm@\([^"+]*\).*/\1/p' package.json)"
+          echo "node $(node --version) (pinned $node_want), pnpm $(pnpm --version) (pinned $pnpm_want)"
+          [[ -n "$pnpm_want" && "$(node --version)" == "$node_want" && "$(pnpm --version)" == "$pnpm_want" ]]
+
+      - name: Check the test database is the PostgreSQL the image line records
+        run: ./scripts/ci-postgres-version.sh
+
+      - name: pnpm install
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm build
+        working-directory: web
+        run: pnpm build
+
+      # What web/scripts/serve-stack.js needs to make its database.
+      - name: Install sqlx-cli
+        run: ./scripts/ci-install-sqlx-cli.sh
+
+      # The command serve-stack.js runs itself as the tests start, here first so
+      # that a build that fails says so in a step of its own, and the build does
+      # not count against the time the tests wait for their server.
+      - name: Build the server and the operator tool
+        run: cargo build --locked -p ownrmm-server -p ownrmm-cli
+
+      - name: Install the browsers
+        working-directory: web
+        run: pnpm exec playwright install --with-deps
+
+      # The log ends with one line for each test that needs a server, in each
+      # project, and the step fails if one of them did not run and pass.
+      - name: pnpm e2e:server
+        working-directory: web
+        run: pnpm e2e:server
+
+      # The server's own log: it holds no secret and nothing a request sent
+      # (docs/security.md, section 8). The file with the operator the run made
+      # is removed as the stack stops, and is never printed.
+      - name: Show the server's log if the tests failed
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for log in artifacts/web-e2e/*.server.log; do
+            echo "== $log (its last 200 lines)"
+            tail -n 200 "$log"
+          done
 
   web:
     name: Web gate

@@ -83,6 +83,8 @@ expect_jobs "the installer of the tool it needs" "true false true" scripts/ci-in
 expect_jobs "the toolchain installer every Rust job runs" "true false true" scripts/ci-rust-toolchain.sh
 expect_jobs "the PE header reader the agent builds run" "true false true" scripts/pe-machine.sh
 expect_jobs "the PE header reader's test, which only the ops job runs" "false false true" scripts/test-pe-machine.sh
+expect_jobs "the check of the test database's version, which each job with the service runs" "true false true" scripts/ci-postgres-version.sh
+expect_jobs "that check's own test, which only the ops job runs" "false false true" scripts/test-ci-postgres-version.sh
 expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-0000.json
 expect_jobs "a migration" "true false false" crates/ownrmm-db/migrations/0001_platform.sql
 expect_jobs "the provisioning templates" "true false false" crates/ownrmm-db/provision/cluster.sql
@@ -181,6 +183,22 @@ expect_base "--base: several commits are read together" "$first" "false true fal
 commit_file "$REPO" BUILD.md > /dev/null
 expect_base "--base: a failing push is not forgotten by the prose push after it" "$second" "false true false"
 expect_base "--base: prose since the last passing run" "$third" "$nothing"
+
+# The base is whatever GitHub's list of runs called the last to pass, and that
+# list can be one run behind: on 2026-12-13 the push of 5e63bdd was compared
+# with 96b1677, though the run for 2c0692c, between them, had passed four
+# minutes earlier. An answer that is behind is an older commit of the same
+# history, so the comparison reads more commits and can only start more jobs.
+# Here: a Rust commit passes, a web commit follows, and the list still names
+# the commit before both.
+STALE="$SCRATCH/stale"
+mkdir -p "$STALE"
+git_in "$STALE" init --quiet --initial-branch=main
+stale_listed="$(commit_file "$STALE" README.md)"
+stale_passed="$(commit_file "$STALE" crates/ownrmm-db/src/lib.rs)"
+commit_file "$STALE" web/src/app.css > /dev/null
+REPO="$STALE" expect_base "--base: the run that really passed last" "$stale_passed" "false true false"
+REPO="$STALE" expect_base "--base: a list of runs that is one run behind starts more jobs, never fewer" "$stale_listed" "true true false"
 
 git_in "$REPO" mv web/src/app.css docs/app.css
 git_in "$REPO" commit --quiet -m "move a file out of web"
@@ -524,10 +542,15 @@ expect_text "a tracked source deleted from the working tree is skipped" "" "$(em
 # out, and each scripts/NAME in such a script's own lines, and so on. A longer
 # path that exists (web/scripts/NAME) is that file and not a repository
 # script. It prints `needs`, the job's areas, the script, and how the job
-# reaches it; or `unreadable` and a job whose `if:` names no area, since the
-# test cannot say when that job runs. A job with no `if:` always runs, and
-# needs no rule. It does not see a script whose name is put together when the
-# job runs.
+# reaches it, for a job that starts only when every area it names is true
+# (one area, or several joined by `&&`); `any` and the same, for a job that
+# starts when one of its areas is true (joined by `||`), where a script that
+# starts one of them starts the job; or `unreadable` and a job whose `if:`
+# names no area or mixes `&&` with `||`, since the test cannot say when that
+# job runs. A job with no `if:` always runs, and needs no rule. It does not
+# see a script whose name is put together when the job runs, or one that a
+# file outside scripts/ runs (web/scripts/serve-stack.js runs
+# scripts/sqlx-prepare.sh, which the Rust gate's rule already covers).
 JOBS="$SCRATCH/job-scripts.pl"
 cat > "$JOBS" << 'PERL'
 use strict;
@@ -565,7 +588,7 @@ opendir(my $listing, $directory) or exit 0;
 my @workflows = map { "$directory/$_" } sort grep { /\.ya?ml$/ } readdir $listing;
 closedir $listing;
 for my $workflow (@workflows) {
-  my ($in_jobs, $job, @order, %areas, %conditional, %direct) = (0);
+  my ($in_jobs, $job, @order, %areas, %conditional, %direct, %joined) = (0);
   for my $line (lines_of($workflow)) {
     if ($line =~ /^jobs:\s*$/) { $in_jobs = 1; next; }
     $in_jobs = 0 if $line =~ /^[^\s#]/;
@@ -581,16 +604,19 @@ for my $workflow (@workflows) {
       $condition =~ s/\s#.*$//;
       $conditional{$job} = 1;
       $areas{$job}{$_} = 1 for $condition =~ /needs\.filter\.outputs\.([A-Za-z0-9_]+)/g;
+      $joined{$job}{$_} = 1 for $condition =~ /(&&|\|\|)/g;
     }
     $direct{$job}{$_} = 1 for scripts_in($line);
   }
   for my $name (@order) {
     next unless $conditional{$name};
     my @needs = sort keys %{ $areas{$name} || {} };
-    if (!@needs) {
+    my @joins = sort keys %{ $joined{$name} || {} };
+    if (!@needs || @joins > 1) {
       print "unreadable\t-\t-\tjob $name\n";    # bash reads two tabs together as one
       next;
     }
+    my $kind = @joins && $joins[0] eq '||' ? 'any' : 'needs';
     my %via = map { $_ => "job $name" } keys %{ $direct{$name} || {} };
     my @queue = sort keys %via;
     while (defined(my $script = shift @queue)) {
@@ -602,7 +628,7 @@ for my $workflow (@workflows) {
         }
       }
     }
-    print "needs\t@needs\t$_\t$via{$_}\n" for sort keys %via;
+    print "$kind\t@needs\t$_\t$via{$_}\n" for sort keys %via;
   }
 }
 PERL
@@ -614,27 +640,31 @@ job_scripts_in() {
 # Prints one line for each script under the given root that a job runs and
 # that would not start the job, and for each job the scan cannot place.
 job_scripts_without_their_job() {
-  local root="$1" kind needs script via rule area
+  local root="$1" kind needs script via rule area started
   while IFS=$'\t' read -r kind needs script via; do
-    if [[ "$kind" != needs ]]; then
+    if [[ "$kind" != needs && "$kind" != any ]]; then
       echo "$via: cannot tell which areas start this job"
       continue
     fi
     rule="$(printf '%s\n' "$script" | "$FILTER" --explain 2> /dev/null | cut -f 1)"
     [[ "$rule" == everything ]] && continue
+    started=false
     for area in $needs; do
       case " $rule " in
-        *" $area "*) ;;
-        *) echo "$via runs $script and starts on '$area', but the filter calls the script '$rule'" ;;
+        *" $area "*) started=true ;;
+        *) [[ "$kind" == any ]] || echo "$via runs $script and starts on '$area', but the filter calls the script '$rule'" ;;
       esac
     done
+    if [[ "$kind" == any && "$started" == false ]]; then
+      echo "$via runs $script and starts on one of '${needs// /\', \'}', but the filter calls the script '$rule'"
+    fi
   done < <(job_scripts_in "$root")
 }
 
 cases=$((cases + 1))
 reached="$(job_scripts_in "$ROOT")"
 missing="$(job_scripts_without_their_job "$ROOT")"
-count="$(printf '%s' "$reached" | grep -c '^needs' || true)"
+count="$(printf '%s' "$reached" | grep -cE '^(needs|any)' || true)"
 if [[ "$count" -eq 0 ]]; then
   failures=$((failures + 1))
   echo "FAIL  every script a job runs starts that job: the scan found no script in any job, so it proves nothing"
@@ -717,6 +747,57 @@ expect_text "a job that names two areas needs both, and a job that names none is
   "job both runs scripts/check-workspace.sh and starts on 'web', but the filter calls the script 'rust ops'
 job sometimes: cannot tell which areas start this job" \
   "$(job_scripts_without_their_job "$RUNS")"
+
+# A job that starts on either of two areas, as the console's real-server tests
+# do: a script that starts one of them starts the job. The workspace check
+# starts the Rust jobs, the test of the PE header reader starts neither.
+cat > "$RUNS/.github/workflows/ci.yml" << 'YAML'
+jobs:
+  either:
+    if: needs.filter.outputs.rust == 'true' || needs.filter.outputs.web == 'true'
+    steps:
+      - run: ./scripts/check-workspace.sh
+      - run: ./scripts/test-pe-machine.sh
+  mixed:
+    if: needs.filter.outputs.rust == 'true' && needs.filter.outputs.web == 'true' || needs.filter.outputs.ops == 'true'
+    steps:
+      - run: ./scripts/check-workspace.sh
+YAML
+echo 'echo tested' > "$RUNS/scripts/test-pe-machine.sh"
+expect_text "the scan: a job that starts on either of two areas" \
+  "any rust web scripts/check-workspace.sh job either
+any rust web scripts/test-pe-machine.sh job either
+unreadable - - job mixed" \
+  "$(job_scripts_in "$RUNS" | tr '\t' ' ')"
+expect_text "a job that starts on either area needs one of them, and a mixed condition is reported" \
+  "job either runs scripts/test-pe-machine.sh and starts on one of 'rust', 'web', but the filter calls the script 'ops'
+job mixed: cannot tell which areas start this job" \
+  "$(job_scripts_without_their_job "$RUNS")"
+
+# The console's real-server tests are about the server and the console
+# together, so the job that runs them starts when either side changed. The
+# workflow is read as it is: the job that runs `pnpm e2e:server` has exactly
+# that condition.
+cases=$((cases + 1))
+condition="$(perl -e '
+  my ($job, %if, %runs);
+  while (my $line = <STDIN>) {
+    $job = $1 if $line =~ /^  ([A-Za-z0-9_-]+):\s*$/;
+    next unless defined $job;
+    $if{$job} = $1 if $line =~ /^    if:\s*(.*?)\s*$/;
+    $runs{$job} = 1 if $line =~ /^\s+run:\s+pnpm e2e:server\s*$/;
+  }
+  print join("\n", map { "$_: " . ($if{$_} // "always") } sort keys %runs), "\n";
+' < "$ROOT/.github/workflows/ci.yml")"
+want_condition="console-server: needs.filter.outputs.rust == 'true' || needs.filter.outputs.web == 'true'"
+if [[ "$condition" == "$want_condition" ]]; then
+  echo "ok    the console's real-server tests start when the filter says rust or web"
+else
+  failures=$((failures + 1))
+  echo "FAIL  the console's real-server tests start when the filter says rust or web"
+  echo "      wanted: $want_condition"
+  echo "      got:    ${condition//$'\n'/$'\n'              }"
+fi
 
 # The workflow check, which the ops job runs, reads files outside scripts/:
 # the three pin files it compares the workflows with. Here it runs in a tree
