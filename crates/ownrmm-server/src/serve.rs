@@ -19,6 +19,7 @@ use crate::entropy::{EntropyError, random_bytes};
 use crate::guard;
 use crate::listener::{self, Serving};
 use crate::log::{Log, Value};
+use crate::room::Stage;
 use crate::routes;
 use crate::state::{AppState, Bounds, Listener, build_revision};
 
@@ -135,6 +136,9 @@ pub(crate) async fn start_with_routes(
             listener,
             max_connections,
             header_timeout: bounds.header_timeout,
+            waiting: state.room(Stage::Headers, listener).clone(),
+            upgrade_timeout: bounds.upgrade_timeout,
+            upgrades: state.room(Stage::Upgrade, listener).clone(),
             closing: closing_seen.clone(),
             log: log.clone(),
         };

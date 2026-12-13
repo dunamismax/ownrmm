@@ -14,6 +14,23 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2g` finished (Phase 1 · The core slice)
+
+- [x] **P1.2g · Bound request lifetime** · Track S · Depends on: P1.2t (closed)
+  - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: listener, guard, password, security.
+  - [x] Tests hold the headers, the body and the upgrade of a request, each one separately, on both listeners. The server sets a finite deadline and a concurrency bound for each, and tests prove them, including for a chunked body. A test disconnects the client while its password is being hashed, and counts the blocking workers that are actually running: each one counts against the permit limit until its hash completes. While all of this is held, a new health request must still succeed.
+  - Evidence: the commit that moved this step here, "Bound how long a client can hold a request (P1.2g)", 2026-12-13. On the owner's Mac against PostgreSQL 18.7 with the database required, the Rust gate passed with 218 tests, 96 of them the server's and none skipped, at load averages 3.5 to 4.6; the server's library tests passed 20 of 20 repeat runs, and the eight new tests 60 of 60 with three and five copies running at once (load up to 11.0). Removing each bound in turn failed its test, and the old password turn showed 4 workers hashing against a limit of 2. Clippy passed for the Windows target; CI's Windows job is the first run there.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2g`)
+
+**2026-12-13 · `P1.2t` done: the sign-in comparison no longer depends on the clock (test code and prose only).**
+
+- hyper writes the HTTP `Date` from the system clock, so TM-25's and MT-87's byte-for-byte comparisons failed whenever a second ended between two answers. The test client now checks each answer's `Date` against its own exchange and then sets it; everything else is compared as sent. No server code changed.
+- The TM-25 test sends the six refusals one after another and all at once, each on both sides of a second it waits for, and asserts that the raw answers differ in `Date` alone. New tests show the server still sends one valid `Date`, and that changing any header, the status or the body fails the comparison.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, database required): the Rust gate passed with 203 tests, 83 of them the server's; the changed tests passed 30 of 30 repeat runs at load averages 3.4 to 5.3; clippy for the Windows target passed.
+- AGENTS.md section 9 has the pitfall: compare answers with `client::same_answer`, never `reply.headers` as sent.
+- **Next:** `P1.2f` lands from its own session, then `P1.2s`; `P1.2g` is ready on Track S.
+
 ## 2026-12-13 · `P1.2c` finished (Phase 1 · The core slice)
 
 - [x] **P1.2c · Specify operator setup and passkeys** · Track P · Depends on: P1.2r (closed)

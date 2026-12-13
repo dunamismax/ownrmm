@@ -2,7 +2,7 @@
 
 The numbers and rules the server enforces, each with the place that enforces it and the test that proves it. The specs under [spec/](spec/) say what must hold and why ([threat-model.md](spec/threat-model.md), [protocol.md](spec/protocol.md), [multi-tenancy.md](spec/multi-tenancy.md)); this file says what the code does about it, so that a number is written once and a reader can check it.
 
-A step that adds a security parameter adds it here in the same commit. Sections 1 to 10 are the server's HTTP baseline (`P1.1`). Sections 11 to 16 are operators: sign-in with a password and a TOTP code, sessions, step-up, the permission table, how secrets are kept, and how to report a vulnerability (`P1.2a`). Passkeys are not built yet (`P1.2b`).
+A step that adds a security parameter adds it here in the same commit. Sections 1 to 10 are the server's HTTP baseline (`P1.1`); how long a client can hold the server, and how many can at once, was added to section 6 by `P1.2g`. Sections 11 to 16 are operators: sign-in with a password and a TOTP code, sessions, step-up, the permission table, how secrets are kept, and how to report a vulnerability (`P1.2a`). Passkeys are not built yet (`P1.2b`).
 
 Contents:
 
@@ -63,9 +63,11 @@ One middleware (`crates/ownrmm-server/src/guard.rs`) runs these checks in this o
 | 4 | On the operator listener: `Origin`, for an unsafe method or an upgrade ([section 4](#4-origin)) | `403 origin_refused` |
 | 5 | The body's declared size against the listener's ceiling ([section 6](#6-bounds)) | `413 too_large`, before a byte of the body is read |
 
+A request that passes all five and has a body is then given the body deadline and a place among the listener's arriving bodies ([section 6](#6-bounds)). The guard puts both around the body itself, so they hold whatever reads it. A request with no body takes neither.
+
 Then the router runs: a handler, or `404 not_found`, or `405 method_not_allowed` for a path that exists under another method. Whatever answers, the response leaves with the headers of [section 7](#7-response-headers).
 
-A handler reads a body only with `guard::read_body`, which stops at a limit whether or not the body declared its length, and parses what it read with `ownrmm-proto`, never with a JSON extractor ([AGENTS.md](../AGENTS.md#8-conventions-and-invariants)).
+A handler reads a body only with `guard::read_body`, which stops at a limit whether or not the body declared its length, and parses what it read with `ownrmm-proto`, never with a JSON extractor ([AGENTS.md](../AGENTS.md#8-conventions-and-invariants)). It answers `408 timeout` for a body that did not all arrive by its deadline, and `503 unavailable` for one that gave way to a newer request.
 
 ## 4. Origin
 
@@ -117,6 +119,14 @@ Every bound is a field of `Bounds` in `crates/ownrmm-server/src/state.rs`. The d
 | Connections open at once, agent listener | 8,192 | The listener stops accepting; a new connection waits in the kernel's queue |
 | Connections open at once, operator listener | 512 | The same |
 | Time to send a request's headers, and idle time between requests on one connection | 60 seconds | The connection is closed |
+| Connections waiting for a request's headers at once, agent listener | 1,024 | The one that has waited longest is closed |
+| The same, operator listener | 128 | The same |
+| Time for a request's body to arrive, from its headers to its last byte | 10 seconds | `408 timeout`, and the connection is closed |
+| Requests whose body is arriving at once, agent listener | 256 | The one that has taken longest is answered `503 unavailable`, and its connection is closed |
+| The same, operator listener | 64 | The same |
+| Time for an upgraded connection to complete what it was upgraded for | 10 seconds: the agent channel's handshake time ([protocol.md, section 16](spec/protocol.md#16-limits)) | The connection is closed |
+| Upgraded connections short of that at once, agent listener | 4,096 | The one that has taken longest is closed |
+| The same, operator listener | 32 | The same |
 | Buffer for one request's request line and headers | 16 KiB | The HTTP layer refuses the request and closes the connection |
 | `GET /healthz` waiting for the database | 2 seconds | `503`, with `"database": "unavailable"` |
 | Shutdown waiting for requests in flight | 10 seconds | Every connection still open is cut off, and the log says `"drained": false` |
@@ -124,7 +134,7 @@ Every bound is a field of `Bounds` in `crates/ownrmm-server/src/state.rs`. The d
 | One text value in a log line | 256 bytes | Cut on a character boundary |
 | Body of a request that signs in, proves a second factor or changes a credential | 4 KiB | `413 too_large` |
 | Body of any other request of sections 11 to 14 | 16 KiB | `413 too_large` |
-| Password hashes computed at once | 2, each taking 64 MiB ([section 15](#15-secrets-at-rest)) | A sign-in waits its turn |
+| Password hashes computed at once | 2, each taking 64 MiB ([section 15](#15-secrets-at-rest)) | A sign-in waits its turn. A hash keeps its turn until it has been computed, whether or not its client is still there |
 | Entries in one page of an audit log | 100 | The page's `next_cursor` leads to the next |
 
 - HTTP is HTTP/1.1 only (PR-7). The server drives each connection itself, which is what lets it bound headers and connections.
@@ -132,6 +142,20 @@ Every bound is a field of `Bounds` in `crates/ownrmm-server/src/state.rs`. The d
 - **Start.** The pool opens no connection when the server starts. A database that is down does not stop the server from starting: it starts, logs `database_unavailable_at_start`, and answers `503` on `GET /healthz` until the database answers. A setting that is missing or not usable does stop it, with exit code 2 and the variable's name.
 
 Proved by `a_body_over_the_limit_is_413_whether_or_not_it_declared_its_length`, `a_listener_serves_no_more_connections_than_its_bound`, `a_connection_that_does_not_finish_its_headers_is_closed`, `a_shutdown_answers_the_request_in_flight_and_then_refuses_connections`, `a_shutdown_does_not_wait_past_its_drain_timeout`, the two `healthz_` tests, and, for the program itself, `crates/ownrmm-server/tests/program.rs`.
+
+### How long a client can hold the server
+
+A client can hold a connection at three points without being served: before a request's headers have arrived, while its body arrives, and after an upgrade it has not completed. Each has a finite deadline, which bounds how long one client holds one place, and a bound on how many are held there at once, on each listener (TM-57, `P1.2g`). The numbers are the rows above; the code is `crates/ownrmm-server/src/room.rs`, `listener.rs` and `guard.rs`.
+
+- **The rule at a bound: the one that has been there longest gives way.** The server cannot tell a slow client from a new one that is about to be quick, but it knows which has had the most time. A real request is through each stage in milliseconds, so whoever gives way is whoever is holding a place. A new request is therefore never refused, and never waits, because others hold a stage. Giving way costs the server nothing: a connection is closed, or a request is answered `503`.
+- **Headers.** A connection waits for headers from when it is accepted until a request's headers are complete, and again from when a response has been written to its end: an idle connection between requests waits like a new one. The order of waiting is the order of arriving. A connection with a request in flight is not waiting, however long the request takes, and is never told to give way.
+- **Body.** The deadline is for the whole body and starts when the request passes the guard: a body that keeps arriving a byte at a time does not move it. Bytes that have already arrived are read, late or not, so the server gives up only when it would otherwise wait. A request that gave way, or ran out of time, is answered and its connection closed, because what is left of its body is never read. Only a request that carried the proxy's mark gets this far.
+- **Upgrade.** A handler upgrades a connection through `listener::Connection::upgrade` and through nothing else. The upgraded connection is the same connection, in the same task: it still counts against the listener's connection bound, and a shutdown still ends it. It is *in progress* until its handler says it is complete (`Pending::established`), which for the agent channel will be a handshake that ended in `welcome` (`P1.4`). While in progress it is held to the deadline and the bound; once complete it is held to its protocol's own rules. No route upgrades yet: the tests use routes of their own, on both listeners.
+- **A password hash keeps its turn until it is computed.** A blocking worker cannot be stopped, so a hash that has begun runs to its end. The turn goes into the worker with the work and comes back when the worker has finished. A client that hangs up while its password is being hashed therefore frees nothing, and the number of workers hashing never passes the limit.
+- **The sums.** On each listener the three stage bounds together are fewer than its connections (1,024 + 256 + 4,096 of 8,192; 128 + 64 + 32 of 512), so with every stage held to its last place the listener still accepts. What is left on the agent listener, 2,816, holds the 2,500 channels 1.0 is proven with (D-23); `P6.1` measures whether these numbers survive a reconnect storm.
+- **The log** says `stage_full`, with the listener, the stage and how many gave way, at most once in ten seconds for one stage on one listener.
+
+Proved, on both listeners and on real sockets (`crates/ownrmm-server/src/tests/lifetime.rs`), by `only_so_many_connections_wait_for_headers_at_once_and_the_one_that_waited_longest_gives_way`, `a_body_that_does_not_arrive_in_time_is_answered_408_and_its_connection_closed` (a declared length and a chunked body, each stopped at several points, and a body that trickles), `only_so_many_bodies_arrive_at_once_and_the_one_that_has_taken_longest_gives_way`, `an_upgrade_that_is_not_completed_in_time_is_closed`, `only_so_many_upgrades_are_in_progress_at_once_and_the_one_that_has_taken_longest_gives_way`, `an_upgraded_connection_still_counts_against_its_listener_and_a_shutdown_ends_it`, `tm_25_a_password_hash_keeps_its_turn_until_it_is_computed_though_its_client_has_gone` (which counts the workers that are hashing) and `a_health_request_succeeds_while_every_stage_is_held_to_its_bound_and_every_password_turn_is_taken`. The header deadline is `a_connection_that_does_not_finish_its_headers_is_closed`, above. The rule itself is proved by the tests in `room.rs`, and `every_stage_a_client_can_hold_has_a_finite_deadline_and_fewer_places_than_the_listener_has_connections` holds the defaults to the sums.
 
 ## 7. Response headers
 
@@ -173,12 +197,16 @@ Proved by `a_request_line_in_the_log_names_the_route_and_never_the_path`, `no_er
 3. Pass `Origin` through unchanged, and speak HTTP/1.1 to the server.
 4. Close its idle connections to the server sooner than the server does (under 60 seconds), so that it never sends a request on a connection the server is closing.
 5. Send the headers of [section 7](#7-response-headers) on the responses it builds itself, and keep rate limits of its own.
+6. Keep fewer idle connections to each listener than the listener lets wait for headers (128 on the operator listener, 1,024 on the agent listener), so that the server never closes an idle connection the proxy is about to use.
 
 ## 10. What remains
 
 Stated plainly, so that nobody assumes more than is there.
 
-- **A local account can still occupy connections.** Something on the host that is not the proxy cannot get a request past the mark, but it can open connections to a loopback port and hold each for the header timeout, up to the listener's bound. That can delay real connections; it cannot read or change anything. A Unix socket that only the proxy's account can open would close this, and `P1.9` decides between that and the marks when it reads the host's contract (TM-48).
+- **A local account can still disturb connections.** Something on the host that is not the proxy cannot get a request past the mark, but it can open connections to a loopback port. It can no longer hold a listener's places: at most 128 or 1,024 connections wait for headers, and one more arrival closes the one that has waited longest ([section 6](#6-bounds)). What it can still do is arrive so fast that a real connection is the longest waiting in the instant before its headers are read, or close the proxy's idle connections by out-waiting them. It cannot read or change anything. A Unix socket that only the proxy's account can open would close this, and `P1.9` decides between that and the marks when it reads the host's contract (TM-48).
+- **Three waits have a bound and no deadline of their own.** A request that is being handled waits for the database for as long as the pool and the host's statement timeout allow (10 and 30 seconds). A sign-in waits for a password turn for as long as the sign-ins ahead of it take; the sign-in limits bound how many one address can queue. And a response is written for as long as the client takes to read it, which for the proxy is at once. Each holds a connection, and the listener's connection bound is what bounds them together.
+- **An upgraded connection that is complete has no deadline here.** Its protocol's rules bound it: for the agent channel, the heartbeat and one connection for one device (`P1.4`).
+- **A sign-in whose client hangs up while its password is being hashed gets no answer and leaves no audit entry.** The request ends with its connection. Both sign-in limits were already spent and the hash is still computed, so nothing is learned and nothing is saved by hanging up.
 - **A request the HTTP layer cannot parse** (a malformed request line, headers over the buffer, a header timeout) is answered by the HTTP layer itself with a bare `400`, `408` or `431` and no body, or by closing the connection. Those responses do not carry the headers of section 7. They reveal nothing, and the proxy in front adds its own.
 - **`405` responses carry no `Allow` header.**
 - **The agent listener's rate limits are not attached to anything yet,** because it has no route yet (`P1.3`).
@@ -284,7 +312,7 @@ The rules are in one module, `ownrmm_db::credentials`, which the server and `own
 
 - A stored hash is read strictly: any text this module would not have written is an error and never a match. A hash that asks for more than 1 GiB, 16 passes or 16 lanes is refused before it is computed, so a row that was tampered with cannot make a sign-in allocate without bound.
 - Tags are compared in constant time.
-- Hashing runs off the async runtime, two at a time at most, so a burst of sign-ins waits and the server's memory does not multiply.
+- Hashing runs off the async runtime, two at a time at most, so a burst of sign-ins waits and the server's memory does not multiply. A hash keeps its turn until it has been computed, whether or not the client that asked is still there ([section 6](#6-bounds)).
 
 **Sealed values.** A value the server must read back is kept *sealed* ([schema.md, section 2](schema.md#2-conventions)). The first is `operator_totp.seed_sealed`.
 

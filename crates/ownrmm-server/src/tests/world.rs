@@ -39,8 +39,13 @@ pub(crate) struct World {
 impl World {
     /// `None` when no test database is configured: the test then returns at once.
     pub(crate) async fn start(bounds: Bounds) -> Option<Self> {
+        Self::start_on_both(bounds, Vec::new(), Vec::new()).await
+    }
+
+    /// [`World::start`], with a test's own routes on each listener besides the real ones.
+    pub(crate) async fn start_on_both(bounds: Bounds, agent: Vec<Route>, operator: Vec<Route>) -> Option<Self> {
         let database = TestDatabase::create().await?;
-        let server = TestServer::start_with(bounds, &database.web_url(), Vec::new()).await;
+        let server = TestServer::start_on_both(bounds, &database.web_url(), agent, operator).await;
         let db = database.connect(2).await;
         Some(Self { database, server, db })
     }

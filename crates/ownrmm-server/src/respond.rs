@@ -30,6 +30,8 @@ pub enum Refusal {
     OriginRefused,
     /// The body is larger than the listener or the route allows.
     TooLarge,
+    /// The body did not all arrive within the time a body is given.
+    Timeout,
     /// No such route on this listener, or nothing there that this operator may know of (MT-65).
     NotFound,
     /// The route exists and does not take this method.
@@ -69,6 +71,7 @@ impl Refusal {
             Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Timeout => StatusCode::REQUEST_TIMEOUT,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
         }
@@ -83,6 +86,7 @@ impl Refusal {
             Self::RateLimited { .. } => "rate_limited",
             Self::OriginRefused => "origin_refused",
             Self::TooLarge => "too_large",
+            Self::Timeout => "timeout",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::Unauthenticated => "unauthenticated",
@@ -103,6 +107,7 @@ impl Refusal {
             Self::RateLimited { .. } => "Too many requests. Try again shortly.",
             Self::OriginRefused => "This request did not come from the console.",
             Self::TooLarge => "This request is too large.",
+            Self::Timeout => "This request took too long to arrive.",
             Self::NotFound => "There is nothing here.",
             Self::MethodNotAllowed => "This cannot be done here.",
             Self::Unauthenticated => "Sign in to continue.",
@@ -170,12 +175,13 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 15] = [
+    const ALL: [Refusal; 16] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
         Refusal::OriginRefused,
         Refusal::TooLarge,
+        Refusal::Timeout,
         Refusal::NotFound,
         Refusal::MethodNotAllowed,
         Refusal::Unauthenticated,

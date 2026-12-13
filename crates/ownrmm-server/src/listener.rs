@@ -1,24 +1,42 @@
 //! One listener: accepting connections and serving HTTP/1.1 on each, within stated bounds.
 //!
-//! The server drives hyper's connection itself, not through a ready-made serve loop, for three bounds
-//! that loop does not offer (AGENTS.md section 8, "Bounded everything"):
+//! The server drives hyper's connection itself, not through a ready-made serve loop, for the bounds that loop
+//! does not offer (AGENTS.md section 8, "Bounded everything"):
 //!
 //! - **Connections.** A listener serves at most `max_connections` at once. When that many are open it stops
-//!   accepting, and a new connection waits in the kernel's queue until one closes.
+//!   accepting, and a new connection waits in the kernel's queue until one closes. A connection counts from
+//!   when it is accepted until it is closed, whatever it comes to speak: one that was upgraded is the same
+//!   connection, in the same task, holding the same place.
 //! - **Headers.** A connection that has not sent a request's headers within `header_timeout` is closed; so is
 //!   one that sits idle that long between requests. Headers are read into at most [`HEADER_BUFFER_BYTES`].
+//!   At most `waiting` connections wait for headers at once: when one more does, the one that has waited
+//!   longest is closed ([`crate::room`]).
+//! - **Upgrades.** A connection that a handler upgraded ([`Connection::upgrade`]) has `upgrade_timeout` to
+//!   complete what it was upgraded for, which its handler says with [`Pending::established`]; until then it
+//!   is one of at most `upgrades`, and the one that has taken longest gives way to one more.
 //! - **Shutdown.** When the server is told to stop, every connection finishes the request it is answering
-//!   and closes; an idle one closes at once. If the caller stops waiting and drops [`serve`], every
-//!   connection that is still open is cut off with it.
+//!   and closes; an idle one closes at once, and so does an upgrade that is not complete. If the caller stops
+//!   waiting and drops [`serve`], every connection that is still open is cut off with it.
+//!
+//! A request's body has its own deadline and bound, which the request guard sets ([`crate::guard`]).
 //!
 //! HTTP is HTTP/1.1 (PR-7): the reverse proxy in front speaks it to the server whatever the client spoke.
 
+use std::fmt;
+use std::future::{Future, pending, poll_fn};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::Request;
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
+use hyper::service::{Service, service_fn};
+use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
@@ -26,6 +44,8 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::log::{Log, Value};
+use crate::respond::Refusal;
+use crate::room::{Place, Room};
 use crate::state::Listener;
 
 /// The most bytes hyper buffers for one request's head: its request line and headers.
@@ -49,6 +69,12 @@ pub struct Serving {
     pub max_connections: usize,
     /// How long a connection may take to send a request's headers.
     pub header_timeout: Duration,
+    /// The connections that are waiting for a request's headers: as many at once as this room has places.
+    pub waiting: Arc<Room>,
+    /// How long an upgraded connection may take to complete what it was upgraded for.
+    pub upgrade_timeout: Duration,
+    /// The upgraded connections that are short of that: as many at once as this room has places.
+    pub upgrades: Arc<Room>,
     /// Becomes `true` when the server is stopping.
     pub closing: watch::Receiver<bool>,
     /// Where to say what happened.
@@ -60,12 +86,246 @@ async fn closed(mut closing: watch::Receiver<bool>) {
     let _ = closing.wait_for(|closing| *closing).await;
 }
 
+/// The connection an upgraded request arrived on, as bytes to read and write.
+pub type Stream = TokioIo<Upgraded>;
+
+type Continuation = Box<dyn FnOnce(Stream, Pending) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// What a handler asked for when it answered a request with `101`.
+struct Asked {
+    on_upgrade: OnUpgrade,
+    then: Continuation,
+}
+
+/// What one connection's task and the requests on that connection share.
+struct Link {
+    /// The listener's connections that are waiting for a request's headers.
+    waiting_room: Arc<Room>,
+    /// This connection's place among them, while it waits.
+    waiting: Mutex<Option<Place>>,
+    /// What to run when the connection has been upgraded, if a handler asked.
+    asked: Mutex<Option<Asked>>,
+}
+
+impl Link {
+    /// A connection that was just accepted: it waits for its first request's headers. Called as each
+    /// connection is accepted, so that the order of waiting is the order of arriving.
+    fn accepted(waiting_room: Arc<Room>) -> Arc<Self> {
+        let place = waiting_room.enter();
+        Arc::new(Self { waiting_room, waiting: Mutex::new(Some(place)), asked: Mutex::new(None) })
+    }
+
+    /// The connection waits for a request's headers again: the response before was written to its end.
+    fn waits(&self) {
+        let place = self.waiting_room.enter();
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner) = Some(place);
+    }
+
+    /// The connection waits for headers no longer: a request's have arrived, or the connection is done with
+    /// HTTP. If its place had been told to give way and nobody had acted on that yet, nobody will.
+    fn occupied(&self) {
+        let place = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // Given back here, with this connection's own lock released.
+        drop(place);
+    }
+
+    /// Ready when the connection is waiting for headers and its place was told to give way.
+    fn poll_gave_way(&self, context: &mut Context<'_>) -> Poll<()> {
+        match self.waiting.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            Some(place) => place.poll_gave_way(context),
+            None => Poll::Pending,
+        }
+    }
+}
+
+/// A request's hold on the connection it arrived on. The listener puts one in every request's extensions.
+#[derive(Clone)]
+pub struct Connection(Arc<Link>);
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection").finish_non_exhaustive()
+    }
+}
+
+impl Connection {
+    /// Arranges for `then` to be given the connection once the response to `request` has been written.
+    ///
+    /// The handler that calls this answers `101` with the `connection` and `upgrade` headers of the protocol
+    /// it switches to; any other answer leaves the connection speaking HTTP and `then` is never run. `then`
+    /// runs in the connection's own task, so the connection still counts against the listener's bound and is
+    /// still ended by a shutdown. Until `then` calls [`Pending::established`], the connection is held to the
+    /// upgrade deadline and to the bound on upgrades in progress.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::BadRequest`] when the request did not ask to switch protocols, so there is nothing to
+    /// upgrade.
+    pub fn upgrade<F, Fut>(&self, request: &mut Request, then: F) -> Result<(), Refusal>
+    where
+        F: FnOnce(Stream, Pending) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        // hyper leaves this in a request's extensions when the request carries `Upgrade`, and only then.
+        let on_upgrade = request.extensions_mut().remove::<OnUpgrade>().ok_or(Refusal::BadRequest)?;
+        let then: Continuation = Box::new(move |stream, pending| Box::pin(then(stream, pending)));
+        *self.0.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(Asked { on_upgrade, then });
+        Ok(())
+    }
+}
+
+/// An upgraded connection's side of the listener's bounds.
+pub struct Pending {
+    established: watch::Sender<bool>,
+    closing: watch::Receiver<bool>,
+}
+
+impl fmt::Debug for Pending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pending").field("established", &*self.established.borrow()).finish_non_exhaustive()
+    }
+}
+
+impl Pending {
+    /// Says that the connection has completed what it was upgraded for: the peer has proved whatever the
+    /// protocol asks it to prove. From then on the upgrade deadline does not apply, and the connection is no
+    /// longer one of the upgrades in progress. It cannot be taken back.
+    pub fn established(&self) {
+        self.established.send_replace(true);
+    }
+
+    /// Waits until the server is stopping. A protocol that has a way to say goodbye says it then and returns.
+    pub async fn closing(&self) {
+        closed(self.closing.clone()).await;
+    }
+}
+
+/// A response's body, and the moment the connection is free again: when hyper drops it, the response has
+/// been written to its end or the connection is gone, and the connection waits for headers once more.
+struct Answering {
+    inner: Body,
+    link: Arc<Link>,
+}
+
+impl HttpBody for Answering {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.link.waits();
+    }
+}
+
+/// What one listener's connections share.
+struct Shared {
+    builder: http1::Builder,
+    app: Router,
+    upgrade_room: Arc<Room>,
+    upgrade_timeout: Duration,
+    closing: watch::Receiver<bool>,
+}
+
+/// One connection, from when it was accepted to when it is closed.
+async fn connection(stream: tokio::net::TcpStream, link: Arc<Link>, shared: Arc<Shared>) {
+    let finished = {
+        let app = TowerToHyperService::new(shared.app.clone());
+        let service = service_fn(|mut request: hyper::Request<Incoming>| {
+            // The headers are here: this connection is being served, not waited on.
+            link.occupied();
+            request.extensions_mut().insert(Connection(link.clone()));
+            let answered = app.call(request);
+            let link = link.clone();
+            async move { answered.await.map(|response| response.map(|inner| Answering { inner, link })) }
+        });
+        let http = shared.builder.serve_connection(TokioIo::new(stream), service).with_upgrades();
+        let mut http = std::pin::pin!(http);
+        // In this order: a place the connection takes while it is polled is watched in the same turn, so
+        // that whoever tells it to give way finds this task listening.
+        tokio::select! {
+            biased;
+            () = closed(shared.closing.clone()) => {
+                http.as_mut().graceful_shutdown();
+                http.as_mut().await.is_ok()
+            }
+            // An error here is the peer's: a reset, a malformed request, a timeout. Nothing to report.
+            result = http.as_mut() => result.is_ok(),
+            // Too many connections wait for headers, and this one has waited longest. It has no request in
+            // flight: its place is given back the moment a request's headers arrive.
+            () = poll_fn(|context| link.poll_gave_way(context)) => false,
+        }
+        // Here hyper's connection is dropped, and with it whatever it still held: a request cut short, a
+        // response not written.
+    };
+    // Whatever the connection does next, it is not waiting for a request's headers.
+    link.occupied();
+    let asked = link.asked.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if finished && let Some(asked) = asked {
+        upgraded(asked, &shared).await;
+    }
+}
+
+/// An upgraded connection, from the `101` to its end.
+async fn upgraded(asked: Asked, shared: &Shared) {
+    let Asked { on_upgrade, then } = asked;
+    let (established, mut is_established) = watch::channel(false);
+    let handle = Pending { established, closing: shared.closing.clone() };
+    let work = async move {
+        // An error is a request that could not be upgraded after all: there is no connection to give.
+        if let Ok(stream) = on_upgrade.await {
+            then(TokioIo::new(stream), handle).await;
+        }
+    };
+    let mut work = std::pin::pin!(work);
+    let deadline = tokio::time::sleep(shared.upgrade_timeout);
+    let mut deadline = std::pin::pin!(deadline);
+    // While this is held, the upgrade is in progress: it has a deadline, and it can be told to give way.
+    let mut place = Some(shared.upgrade_room.enter());
+    while let Some(held) = &place {
+        let now_established = async {
+            // An error is a handler that dropped its `Pending` without a word: never established.
+            if is_established.wait_for(|established| *established).await.is_err() {
+                pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = work.as_mut() => return,
+            () = now_established => place = None,
+            // Returning drops the work, and with it the connection.
+            () = held.gave_way() => return,
+            () = &mut deadline => return,
+            () = closed(shared.closing.clone()) => return,
+        }
+    }
+    // Established: the protocol's own rules bound it from here, and a shutdown is its to answer.
+    work.await;
+}
+
 /// Accepts connections until the server is closing, then returns once every connection has finished.
 pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
-    let Serving { listener, max_connections, header_timeout, closing, log } = serving;
+    let Serving { listener, max_connections, header_timeout, waiting, upgrade_timeout, upgrades, closing, log } =
+        serving;
     let permits = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut builder = http1::Builder::new();
     builder.timer(TokioTimer::new()).header_read_timeout(header_timeout).max_buf_size(HEADER_BUFFER_BYTES);
+    let shared = Arc::new(Shared { builder, app, upgrade_room: upgrades, upgrade_timeout, closing: closing.clone() });
     // Every connection's task belongs to this set, so that dropping this future ends them all. The set holds
     // at most one finished task more than there are connections: it is emptied of them before each accept.
     let mut connections = JoinSet::new();
@@ -93,19 +353,10 @@ pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
             () = closed(closing.clone()) => break,
         };
         let _ = stream.set_nodelay(true);
-        let connection =
-            builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone())).with_upgrades();
-        let closing = closing.clone();
+        let link = Link::accepted(waiting.clone());
+        let shared = shared.clone();
         connections.spawn(async move {
-            let mut connection = std::pin::pin!(connection);
-            tokio::select! {
-                // An error here is the peer's: a reset, a malformed request, a timeout. Nothing to report.
-                _ = connection.as_mut() => {}
-                () = closed(closing) => {
-                    connection.as_mut().graceful_shutdown();
-                    let _ = connection.await;
-                }
-            }
+            connection(stream, link, shared).await;
             drop(permit);
         });
     }

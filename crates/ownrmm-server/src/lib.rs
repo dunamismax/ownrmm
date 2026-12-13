@@ -4,6 +4,8 @@
 //!
 //! - [`config`]: settings from the environment, with no secret in an error or in `Debug` output.
 //! - [`listener`]: HTTP/1.1 on a loopback port, with a cap on connections and a timeout on headers.
+//! - [`room`]: the bound on how many connections may be held at one stage: before a request's headers, while
+//!   its body arrives, and in an upgrade that is not complete (`P1.2g`).
 //! - [`guard`]: what every request passes before a handler sees it (the proxy's mark, the client address,
 //!   the rate limit, `Origin`, the body's size) and the headers every response leaves with.
 //! - [`routes`]: every route, in one table for each listener, each with what it asks of its caller.
@@ -39,6 +41,7 @@ pub mod log;
 pub mod password;
 pub mod ratelimit;
 pub mod respond;
+pub mod room;
 pub mod routes;
 pub mod serve;
 pub mod session;

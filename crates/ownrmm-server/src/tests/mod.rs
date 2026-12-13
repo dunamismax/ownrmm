@@ -9,6 +9,7 @@ mod baseline;
 pub(crate) mod client;
 mod health;
 mod lifecycle;
+mod lifetime;
 mod permissions;
 mod signin;
 pub(crate) mod world;
@@ -84,10 +85,22 @@ impl TestServer {
 
     /// Starts a server with the real route tables and, on the operator listener, a test's own routes besides.
     pub(crate) async fn start_with(bounds: Bounds, database_url: &str, extra_operator_routes: Vec<Route>) -> Self {
+        Self::start_on_both(bounds, database_url, Vec::new(), extra_operator_routes).await
+    }
+
+    /// Starts a server with the real route tables and, on each listener, a test's own routes besides.
+    pub(crate) async fn start_on_both(
+        bounds: Bounds,
+        database_url: &str,
+        extra_agent_routes: Vec<Route>,
+        extra_operator_routes: Vec<Route>,
+    ) -> Self {
         let (log, captured) = Log::captured();
+        let mut agent_routes = routes::agent_routes();
+        agent_routes.extend(extra_agent_routes);
         let mut operator_routes = routes::operator_routes();
         operator_routes.extend(extra_operator_routes);
-        let running = start_with_routes(&config(database_url), bounds, log, routes::agent_routes(), operator_routes)
+        let running = start_with_routes(&config(database_url), bounds, log, agent_routes, operator_routes)
             .await
             .expect("the server starts");
         Self { running, log: captured }

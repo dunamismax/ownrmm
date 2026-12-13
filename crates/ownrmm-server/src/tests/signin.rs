@@ -1,7 +1,5 @@
 //! Signing in, sessions and their limits, on real sockets and a real database (TM-22, TM-25, TM-34).
 
-use std::sync::atomic::Ordering;
-
 use ownrmm_db::platform::{self, PlatformTx};
 use ownrmm_proto::api::SessionInfo;
 use ownrmm_proto::audit::AuditActor;
@@ -222,7 +220,7 @@ fn tm_25_sign_in_answers_the_same_for_a_known_and_an_unknown_account_after_the_s
         assert!(tx.disable_operator(&gone.id, world.now_ms()).await.expect("disabled"));
         tx.commit().await.expect("a commit");
 
-        let checks = || world.state().0.password_checks.load(Ordering::Relaxed);
+        let checks = || world.state().0.password_turns.begun();
         let mut answers: Vec<(String, Reply)> = Vec::new();
 
         // One after another, and then again in a later second: the second between two answers is what the
@@ -542,7 +540,7 @@ fn tm_25_sign_in_is_limited_by_client_address_and_by_account() {
         assert_eq!(audit.len(), 2 + 2 + 4 + 1);
         assert!(actions(&audit).iter().all(|action| *action == "operator.sign_in_failed"));
         // No password hash was computed for a refused attempt either.
-        assert_eq!(world.state().0.password_checks.load(Ordering::Relaxed), 9);
+        assert_eq!(world.state().0.password_turns.begun(), 9);
         owned.stop().await;
     });
 }

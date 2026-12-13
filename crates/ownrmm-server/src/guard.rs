@@ -11,25 +11,34 @@
 //!    request to upgrade the connection (TM-27): `403` unless it is exactly the operator origin.
 //! 5. **The body's declared size** against the listener's ceiling: `413` before a byte of it is read.
 //!
+//! A request that passes and has a body then takes a place among the listener's arriving bodies and is given
+//! the body deadline, both of which hold whoever reads the body and however ([`Held`]).
+//!
 //! Then the handler runs. Whatever answers, handler or refusal, the response leaves with the security headers
 //! of AGENTS.md section 11 and `cache-control: no-store`, and one log line records it.
 
+use std::fmt;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 
 use axum::Router;
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::{CONTENT_LENGTH, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Method};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
+use hyper::body::{Frame, SizeHint};
+use tokio::time::Sleep;
 
 use crate::client::{CLIENT_ADDRESS_HEADER, ClientKey, PROXY_MARK_HEADER, parse_client_address};
 use crate::headers;
 use crate::log::{Level, Value};
 use crate::ratelimit::Decision;
 use crate::respond::Refusal;
+use crate::room::{Place, Stage};
 use crate::routes::Route;
 use crate::state::{AppState, Listener, Shared};
 
@@ -161,7 +170,7 @@ async fn guard(State(gate): State<Gate>, mut request: Request, next: Next) -> Re
     let route = request.extensions().get::<MatchedPath>().map(|matched| matched.as_str().to_owned());
 
     let (mut response, client) = match admit(&gate, &mut request) {
-        Ok(client) => (next.run(request).await, Some(client)),
+        Ok(client) => (next.run(hold_body(&gate, request)).await, Some(client)),
         Err((refusal, client)) => (refusal.response(gate.listener), client),
     };
     headers::apply(&mut response);
@@ -189,6 +198,90 @@ async fn guard(State(gate): State<Gate>, mut request: Request, next: Next) -> Re
     response
 }
 
+/// Why the server stopped waiting for a request's body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// The body deadline passed before the body's last byte arrived.
+    Late,
+    /// The listener's arriving bodies were at their bound, and this one had been arriving longest.
+    GaveWay,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Late => "the body did not arrive in time",
+            Self::GaveWay => "the body gave way to a newer request",
+        })
+    }
+}
+
+impl std::error::Error for Cut {}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A request's body while it arrives: the body itself, a place among the listener's arriving bodies, and
+/// the time by which its last byte must have come.
+///
+/// The guard puts this around the body of every request it lets through, so the two bounds hold whatever
+/// reads the body: a handler cannot wait on a client past the deadline, and a client cannot hold a place past
+/// it. The place is given back when the body has been read to its end or is dropped unread.
+struct Held {
+    inner: Body,
+    place: Option<Place>,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl HttpBody for Held {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_frame(context) {
+            Poll::Ready(None) => {
+                this.place = None;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(frame)) => Poll::Ready(Some(frame.map_err(axum::Error::into_inner))),
+            // Nothing has arrived. That is the only time the server gives up on a body: bytes that are
+            // already here are read, late or not.
+            Poll::Pending => {
+                if this.place.as_ref().is_some_and(|place| place.poll_gave_way(context).is_ready()) {
+                    this.place = None;
+                    return Poll::Ready(Some(Err(Box::new(Cut::GaveWay))));
+                }
+                if this.deadline.as_mut().poll(context).is_ready() {
+                    this.place = None;
+                    return Poll::Ready(Some(Err(Box::new(Cut::Late))));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Gives a request that has a body its place and its deadline. A request with no body takes neither.
+fn hold_body(gate: &Gate, request: Request) -> Request {
+    if request.body().is_end_stream() {
+        return request;
+    }
+    let place = gate.state.room(Stage::Body, gate.listener).enter();
+    let deadline = Box::pin(tokio::time::sleep(gate.state.0.bounds.body_timeout));
+    request.map(|inner| Body::new(Held { inner, place: Some(place), deadline }))
+}
+
 /// Reads a request's body, up to `limit` bytes.
 ///
 /// A handler reads a body with this and with nothing else, so that a body sent in pieces with no declared
@@ -197,14 +290,22 @@ async fn guard(State(gate): State<Gate>, mut request: Request, next: Next) -> Re
 ///
 /// # Errors
 ///
-/// [`Refusal::TooLarge`] as soon as the body passes `limit`, and [`Refusal::BadRequest`] when it cannot be
-/// read to its end.
+/// [`Refusal::TooLarge`] as soon as the body passes `limit`; [`Refusal::Timeout`] when the body deadline
+/// passes before its last byte; [`Refusal::Unavailable`] when it gave way to a newer request because the
+/// listener's arriving bodies were at their bound; and [`Refusal::BadRequest`] when it cannot be read to its
+/// end for any other reason.
 pub async fn read_body(mut body: Body, limit: usize) -> Result<Vec<u8>, Refusal> {
     let mut read = Vec::new();
     loop {
         match std::future::poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
             None => return Ok(read),
-            Some(Err(_)) => return Err(Refusal::BadRequest),
+            Some(Err(error)) => {
+                return Err(match error.into_inner().downcast_ref::<Cut>() {
+                    Some(Cut::Late) => Refusal::Timeout,
+                    Some(Cut::GaveWay) => Refusal::Unavailable,
+                    None => Refusal::BadRequest,
+                });
+            }
             Some(Ok(frame)) => {
                 // A frame that is not data is a trailer, which this server has no use for.
                 if let Ok(data) = frame.into_data() {

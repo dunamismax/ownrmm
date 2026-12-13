@@ -8,13 +8,14 @@ use std::time::Duration;
 use ownrmm_db::Db;
 use ownrmm_db::credentials::{PASSWORD_PARAMS, PasswordHash, PasswordParams, SealingKeys};
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, KIB};
-use tokio::sync::Semaphore;
 
 use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
+use crate::password::Turns;
 use crate::ratelimit::{Limiter, Rule};
+use crate::room::{Room, Stage};
 
 /// Which of the two listeners a request arrived on (D-16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,26 @@ pub struct Bounds {
     pub operator_connections: usize,
     /// How long a connection may take to send a request's headers, or sit idle between requests.
     pub header_timeout: Duration,
+    /// The most connections on the agent listener that may be waiting for a request's headers at once. When
+    /// one more waits, the one that has waited longest is closed.
+    pub agent_waiting: usize,
+    /// The same, on the operator listener.
+    pub operator_waiting: usize,
+    /// How long a request's body may take to arrive, from its headers to its last byte.
+    pub body_timeout: Duration,
+    /// The most requests on the agent listener whose body may be arriving at once. When one more begins, the
+    /// one that has taken longest is answered `503`.
+    pub agent_bodies: usize,
+    /// The same, on the operator listener.
+    pub operator_bodies: usize,
+    /// How long an upgraded connection may take to complete what it was upgraded for: the agent channel's
+    /// handshake time (`docs/spec/protocol.md`, section 16).
+    pub upgrade_timeout: Duration,
+    /// The most upgraded connections on the agent listener that may be short of that at once. When one more
+    /// is upgraded, the one that has taken longest is closed.
+    pub agent_upgrades: usize,
+    /// The same, on the operator listener.
+    pub operator_upgrades: usize,
     /// How long `GET /healthz` waits for the database before it answers `503`.
     pub health_timeout: Duration,
     /// How long a shutdown waits for requests in flight.
@@ -92,6 +113,14 @@ impl Default for Bounds {
             agent_connections: 8_192,
             operator_connections: 512,
             header_timeout: Duration::from_secs(60),
+            agent_waiting: 1_024,
+            operator_waiting: 128,
+            body_timeout: Duration::from_secs(10),
+            agent_bodies: 256,
+            operator_bodies: 64,
+            upgrade_timeout: Duration::from_secs(10),
+            agent_upgrades: 4_096,
+            operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
             drain_timeout: Duration::from_secs(10),
             sign_in_client: Rule::SIGN_IN_CLIENT,
@@ -127,6 +156,19 @@ fn revision_or_unknown(given: Option<&'static str>) -> &'static str {
     }
 }
 
+/// One stage's room on each listener.
+pub(crate) struct Pair {
+    agent: Arc<Room>,
+    operator: Arc<Room>,
+}
+
+/// Every room: three stages, two listeners (`crate::room`).
+pub(crate) struct Rooms {
+    headers: Pair,
+    body: Pair,
+    upgrade: Pair,
+}
+
 pub(crate) struct Shared {
     pub(crate) db: Db,
     pub(crate) log: Log,
@@ -145,12 +187,12 @@ pub(crate) struct Shared {
     pub(crate) sign_in_account: Limiter,
     pub(crate) step_up_attempts: Limiter,
     /// Bounds the password hashes computed at once, and so the memory they take together.
-    pub(crate) password_gate: Semaphore,
+    pub(crate) password_turns: Arc<Turns>,
+    /// The stages a client can hold a connection at, each with its places, for each listener.
+    pub(crate) rooms: Rooms,
     /// A hash of a password nobody knows, checked when a sign-in names no account that has one, so that
     /// such a sign-in costs what a real one costs (TM-25).
     pub(crate) decoy_hash: PasswordHash,
-    /// How many password hashes have been checked. Read by tests; a sign-in that names no account counts.
-    pub(crate) password_checks: AtomicU64,
     /// Requests without the proxy's mark since the last log line about them, for each listener.
     pub(crate) unmarked: [AtomicU64; 2],
     /// When the last log line about unmarked requests was written, on the monotonic clock.
@@ -172,10 +214,20 @@ impl AppState {
     /// is the hash of random bytes that were then thrown away.
     #[must_use]
     pub fn new(config: &Config, bounds: Bounds, db: Db, log: Log, salt: Salt, decoy_hash: PasswordHash) -> Self {
+        let clock = Clock::start();
+        let pair = |stage, agent, operator| Pair {
+            agent: Room::new(stage, Listener::Agent, agent, log.clone(), clock),
+            operator: Room::new(stage, Listener::Operator, operator, log.clone(), clock),
+        };
         Self(Arc::new(Shared {
+            rooms: Rooms {
+                headers: pair(Stage::Headers, bounds.agent_waiting, bounds.operator_waiting),
+                body: pair(Stage::Body, bounds.agent_bodies, bounds.operator_bodies),
+                upgrade: pair(Stage::Upgrade, bounds.agent_upgrades, bounds.operator_upgrades),
+            },
             db,
             log,
-            clock: Clock::start(),
+            clock,
             bounds,
             revision: build_revision(),
             operator_origin: config.operator_origin.clone(),
@@ -187,9 +239,8 @@ impl AppState {
             sign_in_client: Limiter::new(bounds.sign_in_client, bounds.limiter_keys),
             sign_in_account: Limiter::new(bounds.sign_in_account, bounds.limiter_keys),
             step_up_attempts: Limiter::new(bounds.step_up_attempts, bounds.limiter_keys),
-            password_gate: Semaphore::new(bounds.password_checks_at_once.max(1)),
+            password_turns: Turns::new(bounds.password_checks_at_once),
             decoy_hash,
-            password_checks: AtomicU64::new(0),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
             salt,
@@ -207,6 +258,20 @@ impl AppState {
         match listener {
             Listener::Agent => self.0.bounds.agent_body_bytes,
             Listener::Operator => self.0.bounds.operator_body_bytes,
+        }
+    }
+
+    /// The room that bounds one stage on one listener.
+    pub(crate) fn room(&self, stage: Stage, listener: Listener) -> &Arc<Room> {
+        let rooms = &self.0.rooms;
+        let pair = match stage {
+            Stage::Headers => &rooms.headers,
+            Stage::Body => &rooms.body,
+            Stage::Upgrade => &rooms.upgrade,
+        };
+        match listener {
+            Listener::Agent => &pair.agent,
+            Listener::Operator => &pair.operator,
         }
     }
 }
@@ -246,5 +311,28 @@ mod tests {
         assert_eq!(bounds.step_up_window, Duration::from_secs(300));
         assert_eq!(bounds.password_params, PasswordParams { memory_kib: 65_536, passes: 3, lanes: 4 });
         assert_eq!(bounds.password_checks_at_once, 2);
+    }
+
+    #[test]
+    fn every_stage_a_client_can_hold_has_a_finite_deadline_and_fewer_places_than_the_listener_has_connections() {
+        let bounds = Bounds::default();
+        // `docs/security.md`, section 6.
+        assert_eq!(bounds.header_timeout, Duration::from_secs(60));
+        assert_eq!(bounds.body_timeout, Duration::from_secs(10));
+        // The agent channel's handshake time (`docs/spec/protocol.md`, section 16).
+        assert_eq!(bounds.upgrade_timeout, Duration::from_secs(10));
+        assert_eq!((bounds.agent_connections, bounds.operator_connections), (8_192, 512));
+        assert_eq!((bounds.agent_waiting, bounds.agent_bodies, bounds.agent_upgrades), (1_024, 256, 4_096));
+        assert_eq!((bounds.operator_waiting, bounds.operator_bodies, bounds.operator_upgrades), (128, 64, 32));
+        // With every stage held to its last place, a listener still has connections to accept a request on.
+        for (connections, waiting, bodies, upgrades) in [
+            (bounds.agent_connections, bounds.agent_waiting, bounds.agent_bodies, bounds.agent_upgrades),
+            (bounds.operator_connections, bounds.operator_waiting, bounds.operator_bodies, bounds.operator_upgrades),
+        ] {
+            assert!(waiting >= 1 && bodies >= 1 && upgrades >= 1);
+            assert!(waiting + bodies + upgrades < connections, "{waiting} + {bodies} + {upgrades} of {connections}");
+        }
+        // On the agent listener what is left holds the fleet 1.0 is proven with: 2,500 channels (D-23).
+        assert!(bounds.agent_connections - bounds.agent_waiting - bounds.agent_bodies - bounds.agent_upgrades >= 2_500);
     }
 }
