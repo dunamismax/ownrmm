@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 
-use super::{ADMIN, ADMIN_SESSION, T0, count, fixture_id, id, must, new_id, two_tenants};
+use super::{ADMIN, ADMIN_SESSION, T0, count, fixture_id, id, must, new_id, two_tenants, web};
 use crate::credentials::{PasswordHash, PasswordParams};
-use crate::platform::{NewOperator, NewSession, PlatformTx};
-use crate::testing::{run, waiting_for_a_lock};
-use crate::{AuditRecord, Db, ErrorKind, Hold, Role, TenantScope};
+use crate::platform::{
+    NewOperator, NewPasskey, NewSession, NewSetupToken, PlatformTx, StoredPasskey, passkey_of, setup_token_by_hash,
+};
+use crate::testing::{in_a_transaction, run, waiting_for_a_lock};
+use crate::{AuditRecord, Db, ErrorKind, Hold, LockedSession, Renewable, Role, RolledBack, TenantScope};
 
 const QUICK: PasswordParams = PasswordParams { memory_kib: 64, passes: 1, lanes: 1 };
 
@@ -658,4 +660,201 @@ fn racing_for(
         tx.create_operator(&newcomer(&new_id(n), email)).await.map_err(failed)?;
         tx.commit().await.map_err(failed)
     })
+}
+
+/// Sends a statement that will wait for a row, sees it waiting, and drops its future: what a request that
+/// goes away leaves behind. The transaction is the caller's still.
+async fn abandoned_at(db: &Db, tx: &mut PlatformTx, operator: &Id, waiting: u64) {
+    let mut asked = std::pin::pin!(tx.lock_operator(operator));
+    let mut seen = std::pin::pin!(until_waiting(db, waiting));
+    std::future::poll_fn(|cx| {
+        assert!(asked.as_mut().poll(cx).is_pending(), "the row was free");
+        seen.as_mut().poll(cx)
+    })
+    .await;
+}
+
+#[test]
+fn mt_95_an_awaited_rollback_returns_when_the_statement_in_flight_has_ended_or_failed() {
+    run(async {
+        let Some((database, mut superuser)) = two_tenants().await else { return };
+        let db = database.connect(4).await;
+        // Two operators' rows, taken in ascending order: the abandoned transaction holds the lower and
+        // waits for the higher.
+        let (low, high) =
+            if id(ADMIN).as_str() < tech(1).as_str() { (id(ADMIN), tech(1)) } else { (tech(1), id(ADMIN)) };
+
+        // With nothing in flight the database answers the `ROLLBACK`.
+        let mut plain = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(plain.lock_operator(&low).await.expect("the lock").is_some());
+        assert!(matches!(plain.rollback().await, RolledBack::Answered));
+
+        // A statement is dropped while it waits for a row. The transaction is not ended by that: the
+        // backend goes on waiting, and the rollback returns when the statement has been answered, which is
+        // when the holder lets go, and not before.
+        let mut holder = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(holder.lock_operator(&high).await.expect("the lock").is_some());
+        let mut abandoned = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(abandoned.lock_operator(&low).await.expect("the lock").is_some());
+        abandoned_at(&db, &mut abandoned, &high, 1).await;
+        let rolling = tokio::spawn(abandoned.rollback());
+        // The `ROLLBACK` cannot be sent while the statement is unanswered: the backend is still waiting for
+        // the row, inside its transaction, and the lower row is still held.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!rolling.is_finished(), "the rollback returned while its statement was still waiting");
+        assert_eq!((waiting_for_a_lock(&db).await, in_a_transaction(&db).await), (1, 2));
+        holder.commit().await.expect("a commit");
+        assert!(matches!(rolling.await.expect("the task"), RolledBack::Answered));
+        // Both rows are free at once.
+        let mut next = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(next.lock_operator(&low).await.expect("the lock").is_some());
+        assert!(next.lock_operator(&high).await.expect("the lock").is_some());
+        assert!(matches!(next.rollback().await, RolledBack::Answered));
+        db.close().await;
+
+        // The same, with a statement limit of a third of a second, set as the host sets its 30 (MT-23). The
+        // statement fails at the limit, and its error comes back in the rollback's place with no `ROLLBACK`
+        // sent. PostgreSQL let the transaction's rows go when the statement failed: the lower row is free
+        // while the holder still holds the higher, and the connection is good for the next statement.
+        let name = database.name();
+        must(&mut superuser, &format!("ALTER ROLE {name}_web IN DATABASE {name} SET statement_timeout = '330ms'"))
+            .await;
+        let db = database.connect(4).await;
+        let mut holder = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(holder.lock_operator(&high).await.expect("the lock").is_some());
+        let mut abandoned = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(abandoned.lock_operator(&low).await.expect("the lock").is_some());
+        abandoned_at(&db, &mut abandoned, &high, 1).await;
+        match abandoned.rollback().await {
+            RolledBack::StatementFailed(error) => {
+                assert_eq!((error.kind(), error.sqlstate()), (ErrorKind::Unavailable, Some("57014")));
+            }
+            other => panic!("the rollback returned {other:?}"),
+        }
+        let mut next = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(next.lock_operator(&low).await.expect("the lower row is free").is_some());
+        assert!(matches!(next.rollback().await, RolledBack::Answered));
+        db.ping().await.expect("the pool answers");
+        assert!(matches!(holder.rollback().await, RolledBack::Answered));
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_95_a_renewal_asks_for_its_sessions_row_and_waits_for_nothing() {
+    run(async {
+        let Some((database, _superuser)) = two_tenants().await else { return };
+        let db = database.connect(4).await;
+        let (admin, session) = (id(ADMIN), id(ADMIN_SESSION));
+
+        // A row that is free is given, with its times, and the last use can be written under it.
+        let mut renewal = PlatformTx::begin(&db).await.expect("a transaction");
+        let Renewable::Times(LockedSession { created_ms, expires_ms, last_seen_ms }) =
+            renewal.lock_session_at_once(&session).await.expect("the statement")
+        else {
+            panic!("a free row was not given")
+        };
+        assert!(created_ms < expires_ms && last_seen_ms.is_none());
+        renewal.renew_session(&session, T0 + 5).await.expect("a renewal");
+        renewal.commit().await.expect("a commit");
+
+        // A foreign key's check of the row does not keep it from a renewal.
+        let mut checking = web(&database).await;
+        must(&mut checking, "BEGIN").await;
+        must(&mut checking, &format!("SELECT 1 FROM app.sessions WHERE id = '{session}' FOR KEY SHARE")).await;
+        let mut renewal = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(matches!(renewal.lock_session_at_once(&session).await.expect("the statement"), Renewable::Times(_)));
+        drop(renewal);
+        must(&mut checking, "ROLLBACK").await;
+
+        // A row that a change holds is not waited for. Nothing came, nothing is held, and the layer
+        // refuses to write the last use.
+        let mut change = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(change.lock_actor(&admin, &session).await.expect("the locks").is_some());
+        let mut renewal = PlatformTx::begin(&db).await.expect("a transaction");
+        assert_eq!(renewal.lock_session_at_once(&session).await.expect("the statement"), Renewable::NotNow);
+        assert_eq!(waiting_for_a_lock(&db).await, 0);
+        assert_eq!(renewal.renew_session(&session, T0 + 9).await.expect_err("no row").kind(), ErrorKind::LockOrder);
+        // Asked again in the same transaction, it is asked afresh.
+        assert_eq!(renewal.lock_session_at_once(&session).await.expect("the statement"), Renewable::NotNow);
+        drop(renewal);
+        // A session nobody has looks the same.
+        let mut renewal = PlatformTx::begin(&db).await.expect("a transaction");
+        assert_eq!(renewal.lock_session_at_once(&new_id(77)).await.expect("the statement"), Renewable::NotNow);
+        drop(renewal);
+
+        // The change ends the session. A row that is there and revoked is given, and says so.
+        assert!(change.revoke_session(&session, T0 + 10).await.expect("revoked"));
+        change.commit().await.expect("a commit");
+        let mut renewal = PlatformTx::begin(&db).await.expect("a transaction");
+        assert_eq!(renewal.lock_session_at_once(&session).await.expect("the statement"), Renewable::Revoked);
+        drop(renewal);
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_95_the_lookups_before_a_turn_are_read_on_the_pool_and_lock_nothing() {
+    run(async {
+        let Some((database, _superuser)) = two_tenants().await else { return };
+        let db = database.connect(3).await;
+        let (operator, other) = (tech(1), tech(2));
+        let hash = [0x51_u8; 32];
+        let credential = vec![0x17_u8; 20];
+        let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
+        tx.lock_operator(&operator).await.expect("the lock").expect("an operator");
+        tx.issue_setup_token(&NewSetupToken {
+            id: new_id(1),
+            operator: operator.clone(),
+            token_sha256: hash,
+            issued_by: Some(id(ADMIN)),
+            issued_ms: T0,
+            expires_ms: T0 + 3_600_000,
+        })
+        .await
+        .expect("issued");
+        let stored = tx
+            .store_passkey(
+                &NewPasskey {
+                    id: new_id(2),
+                    operator: operator.clone(),
+                    credential_id: credential.clone(),
+                    public_key: vec![0xa5, 0x17],
+                    sign_count: 0,
+                    backup_eligible: false,
+                    backup_state: false,
+                    label: "A passkey".to_owned(),
+                    created_ms: T0,
+                },
+                10,
+            )
+            .await
+            .expect("the statements");
+        assert!(matches!(stored, StoredPasskey::Stored));
+        tx.commit().await.expect("a commit");
+
+        // Both lookups are answered while the operator's row is held by a change: they are single
+        // statements on a connection of their own, lock nothing and wait for nothing.
+        let mut change = PlatformTx::begin(&db).await.expect("a transaction");
+        change.lock_operator(&operator).await.expect("the lock").expect("an operator");
+        let found = setup_token_by_hash(&db, &hash).await.expect("the lookup").expect("a token");
+        assert_eq!((found.id.clone(), found.operator.clone()), (new_id(1), operator.clone()));
+        assert_eq!(found.refusal(T0 + 1), None);
+        // The transaction's own reading says the same.
+        assert_eq!(change.setup_token(&hash).await.expect("the lookup"), Some(found));
+        assert_eq!(setup_token_by_hash(&db, &[0x52; 32]).await.expect("the lookup"), None);
+
+        // A passkey is found by its credential's identifier and its operator together: the right
+        // credential with another operator finds nothing, and so does a credential nobody has.
+        assert_eq!(passkey_of(&db, &operator, &credential).await.expect("the lookup"), Some(new_id(2)));
+        assert_eq!(passkey_of(&db, &other, &credential).await.expect("the lookup"), None);
+        assert_eq!(passkey_of(&db, &operator, &[0x18; 20]).await.expect("the lookup"), None);
+        assert_eq!(passkey_of(&db, &new_id(99), &credential).await.expect("the lookup"), None);
+        assert_eq!(waiting_for_a_lock(&db).await, 0);
+        drop(change);
+        db.close().await;
+        database.destroy().await;
+    });
 }

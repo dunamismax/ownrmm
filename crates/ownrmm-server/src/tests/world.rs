@@ -52,9 +52,20 @@ impl World {
 
     /// [`World::start`], with a server whose pool holds `pool_size` connections. A request that waits for a
     /// row holds one while it waits, and the gate needs one for every request that arrives: a test that
-    /// parks `n` requests behind a held one asks for `n + 2`.
+    /// parks `n` requests at rows asks for `n + 2`. One operator's requests wait for each other in the
+    /// server's memory and hold one connection between them, however many they are (`crate::turns`).
     pub(crate) async fn start_with_pool(bounds: Bounds, pool_size: u32) -> Option<Self> {
+        Self::start_limited(bounds, pool_size, None).await
+    }
+
+    /// [`World::start_with_pool`], in a database whose web role has a statement limit of
+    /// `statement_limit_ms`, set before the server or the world opens a connection: every connection has
+    /// the limit it was opened with.
+    pub(crate) async fn start_limited(bounds: Bounds, pool_size: u32, statement_limit_ms: Option<u64>) -> Option<Self> {
         let database = TestDatabase::create().await?;
+        if let Some(ms) = statement_limit_ms {
+            database.limit_web_statements(ms).await;
+        }
         let url = database.web_url();
         let server = TestServer::start_sized(bounds, &url, pool_size, Vec::new(), Vec::new()).await;
         let db = database.connect(2).await;

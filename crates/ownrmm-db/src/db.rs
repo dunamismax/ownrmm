@@ -8,6 +8,41 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 use crate::error::{Error, ErrorKind};
 
+/// How an awaited rollback returned (MT-95, "How an awaited rollback returns"). In each case the
+/// transaction's work is over as far as its caller can know, and the rows it held are let go or about to be.
+#[derive(Debug)]
+pub enum RolledBack {
+    /// The database answered the `ROLLBACK`, after it had answered whatever statement was in flight.
+    Answered,
+    /// The statement that was in flight when the transaction was abandoned failed, by the statement limit
+    /// above all, and its error came back in the rollback's place. No `ROLLBACK` was sent yet: PostgreSQL
+    /// let the transaction's rows go when the statement failed, and the pool sends the `ROLLBACK` as it
+    /// takes the connection back.
+    StatementFailed(Error),
+    /// The connection failed before an answer came. PostgreSQL ends the transaction when it notices that
+    /// its client has gone, and nothing here can say when.
+    Unanswered(Error),
+}
+
+impl RolledBack {
+    pub(crate) fn from_sqlx(result: Result<(), sqlx::Error>) -> Self {
+        match result {
+            Ok(()) => Self::Answered,
+            Err(error) => {
+                // A database's error about the connection itself, as when an administrator ends the
+                // session, is no answer about the statement.
+                let about_the_connection = match &error {
+                    sqlx::Error::Database(database) => {
+                        database.code().is_some_and(|code| code.starts_with("08") || code.starts_with("57P"))
+                    }
+                    _ => true,
+                };
+                if about_the_connection { Self::Unanswered(error.into()) } else { Self::StatementFailed(error.into()) }
+            }
+        }
+    }
+}
+
 /// A pool of connections to the database, as the web role (MT-22).
 ///
 /// It has no method that reads or writes a table: that goes through a [`crate::TenantScope`], a

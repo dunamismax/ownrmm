@@ -26,8 +26,8 @@ pub use ceremonies::{
 #[cfg(test)]
 pub(crate) use operators::PAGE_OF_OPERATORS;
 pub use operators::{ChangedMembers, ListedOperator, OPERATORS_PAGE, OperatorChange};
-pub use passkeys::{NewPasskey, Passkey, SignInMethods, StoredPasskey};
-pub use setup::{NewSetupToken, SetupRefusal, SetupToken, judge_setup_token};
+pub use passkeys::{NewPasskey, Passkey, SignInMethods, StoredPasskey, passkey_of};
+pub use setup::{NewSetupToken, SetupRefusal, SetupToken, judge_setup_token, setup_token_by_hash};
 
 use ownrmm_proto::audit::{AuditChain, StoredEntry};
 use ownrmm_proto::encoding::Id;
@@ -35,10 +35,10 @@ use sqlx::types::Uuid;
 use sqlx::{Postgres, Transaction};
 
 use crate::audit::{self, AuditRecord, Row};
-use crate::authority::{self, Held, Hold, LockedSession, ONE, Place};
+use crate::authority::{self, Held, Hold, LockedSession, ONE, Place, Renewable};
 use crate::convert;
 use crate::credentials::{PasswordHash, Sealed};
-use crate::db::Db;
+use crate::db::{Db, RolledBack};
 use crate::error::{Error, ErrorKind};
 
 /// A person who signs in (MT-5).
@@ -387,8 +387,11 @@ impl PlatformTx {
             .map_err(|_| Error::new(ErrorKind::Invalid, "a stored password hash cannot be read"))
     }
 
-    /// Locks one session's row, and no other, and reads its times: what a renewal judges. `None` when
-    /// there is no such session or it is revoked.
+    /// Locks one session's row, and no other, and reads its times, waiting for the row if another
+    /// transaction holds it. `None` when there is no such session or it is revoked. No request of the
+    /// server waits for a session's row alone: a renewal asks with
+    /// [`PlatformTx::lock_session_at_once`]. This is for whatever must hold the row and may wait for it,
+    /// and a test holds a session's row with it.
     ///
     /// # Errors
     ///
@@ -397,9 +400,20 @@ impl PlatformTx {
         authority::lock_session_alone(&mut self.tx, &mut self.held, convert::uuid(session)?).await
     }
 
+    /// Asks for one session's row, and no other, without waiting for it: what a renewal does (MT-95, "A
+    /// renewal is a transaction of its own"). [`Renewable::NotNow`] when no row came, because another
+    /// transaction holds it or the session is gone; nothing is held then, and the caller writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the lock would be out of order, or a database error.
+    pub async fn lock_session_at_once(&mut self, session: &Id) -> Result<Renewable, Error> {
+        authority::lock_session_at_once(&mut self.tx, &mut self.held, convert::uuid(session)?).await
+    }
+
     /// Notes that an operator used a session: its idle time runs from `now_ms` (MT-95, "Renewal"). The
-    /// caller has locked the row with [`PlatformTx::lock_session`], read its clock after that, and found the
-    /// session live at `now_ms`: a renewal that was not judged so could bring an ended session back.
+    /// caller has the row from [`PlatformTx::lock_session_at_once`], read its clock after that, and found
+    /// the session live at `now_ms`: a renewal that was not judged so could bring an ended session back.
     ///
     /// # Errors
     ///
@@ -458,6 +472,17 @@ impl PlatformTx {
         audit::append_platform(&mut self.tx, &self.audit).await?;
         self.tx.commit().await?;
         Ok(())
+    }
+
+    /// Ends the transaction without keeping anything of it, and returns when the database has said so, or
+    /// has failed the statement that was in flight, or cannot be heard (MT-95, "A turn is held until its
+    /// transaction has ended"). A transaction that is only dropped is rolled back too, but later, by the
+    /// pool, and nothing learns when: whoever must know when its rows are free awaits this.
+    ///
+    /// A statement whose future was dropped goes on in PostgreSQL, so this waits for it first: for as long
+    /// as that statement waits for a row, and no longer than the statement limit.
+    pub async fn rollback(self) -> RolledBack {
+        RolledBack::from_sqlx(self.tx.rollback().await)
     }
 
     /// Creates the first operator, and only the first: `false`, with nothing written, when any operator

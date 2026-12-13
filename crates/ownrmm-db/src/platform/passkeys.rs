@@ -14,6 +14,7 @@ use sqlx::types::Uuid;
 use super::PlatformTx;
 use crate::authority::{Hold, ONE, Place};
 use crate::convert;
+use crate::db::Db;
 use crate::error::{Error, ErrorKind};
 
 /// A passkey's record (OA-6).
@@ -167,6 +168,29 @@ impl Row {
             last_used_ms: self.last_used_ms.map(convert::unsigned).transpose()?,
         })
     }
+}
+
+/// The identifier of the passkey that is stored under a credential's identifier for one operator, read on
+/// a connection from the pool, with no lock. `None` when no passkey has that credential identifier, and
+/// when the one that has it is another operator's.
+///
+/// It is the lookup a passkey sign-in makes before it asks for an operator's turn (MT-95, "What takes a
+/// turn, and whose"; OA-77): the user handle names the operator, and only a credential that is stored as
+/// theirs brings the request to their turn. It judges nothing: the record is read again, under the
+/// operator's row, with [`PlatformTx::lock_passkey`].
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] for an identifier that is not one, or a database error.
+pub async fn passkey_of(db: &Db, operator: &Id, credential_id: &[u8]) -> Result<Option<Id>, Error> {
+    let found = sqlx::query_scalar!(
+        "SELECT id FROM app.operator_passkeys WHERE credential_id = $1 AND operator_id = $2",
+        credential_id,
+        convert::uuid(operator)?
+    )
+    .fetch_optional(&db.pool)
+    .await?;
+    Ok(found.map(convert::id))
 }
 
 impl PlatformTx {

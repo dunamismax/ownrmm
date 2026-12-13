@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                  (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                  (extract(epoch FROM last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                  revoked_at IS NOT NULL AS \"revoked!\"\n           FROM app.sessions\n           WHERE id = $1\n           FOR NO KEY UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "created_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "last_seen_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b7e298321f1b06a2e329956bb9191a7557130bfae3b720192b2e5ed4e32b4c89"
+}

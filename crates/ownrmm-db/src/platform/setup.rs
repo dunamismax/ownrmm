@@ -10,6 +10,7 @@ use ownrmm_proto::encoding::Id;
 use super::PlatformTx;
 use crate::authority::{Hold, Place};
 use crate::convert;
+use crate::db::Db;
 use crate::error::Error;
 
 /// A setup token to issue.
@@ -117,42 +118,63 @@ pub fn judge_setup_token(found: Option<&SetupToken>, now_ms: u64) -> Result<(), 
     }
 }
 
+/// Reads the setup token a hash names, with no lock, on whatever it is given to ask with.
+async fn read_setup_token<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    token_sha256: &[u8; 32],
+) -> Result<Option<SetupToken>, Error> {
+    let row = sqlx::query!(
+        r#"SELECT t.id, t.operator_id,
+                  (extract(epoch FROM t.issued_at) * 1000)::bigint AS "issued_ms!",
+                  (extract(epoch FROM t.expires_at) * 1000)::bigint AS "expires_ms!",
+                  t.spent_at IS NOT NULL AS "spent!",
+                  t.replaced_at IS NOT NULL AS "replaced!",
+                  o.disabled_at IS NOT NULL AS "operator_disabled!"
+           FROM app.operator_setup_tokens AS t
+           JOIN app.operators AS o ON o.id = t.operator_id
+           WHERE t.token_sha256 = $1"#,
+        &token_sha256[..]
+    )
+    .fetch_optional(executor)
+    .await?;
+    row.map(|row| {
+        Ok(SetupToken {
+            id: convert::id(row.id),
+            operator: convert::id(row.operator_id),
+            issued_ms: convert::unsigned(row.issued_ms)?,
+            expires_ms: convert::unsigned(row.expires_ms)?,
+            spent: row.spent,
+            replaced: row.replaced,
+            operator_disabled: row.operator_disabled,
+        })
+    })
+    .transpose()
+}
+
+/// The setup token a hash names, read on a connection from the pool, with no lock: the lookup a setup
+/// request starts with, before it asks for its operator's turn and so before it has a transaction (MT-95,
+/// "What takes a turn, and whose"; OA-77). A token that does not read good here is refused from this
+/// reading and takes no turn and no operator's row. One that does is read again with
+/// [`PlatformTx::lock_setup_token`], under its operator's row.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn setup_token_by_hash(db: &Db, token_sha256: &[u8; 32]) -> Result<Option<SetupToken>, Error> {
+    read_setup_token(&db.pool, token_sha256).await
+}
+
 impl PlatformTx {
-    /// The setup token a hash names, with no lock: the lookup a setup request starts with, before it holds
-    /// any row (MT-95, "A setup request"). A token that does not read good here is refused from this
-    /// reading and takes no operator's row; one that does is read again with
-    /// [`PlatformTx::lock_setup_token`], under its operator's row.
+    /// The setup token a hash names, with no lock, read inside this transaction. It is not the lookup a
+    /// setup request starts with: that one is made before the request's turn, on the pool, with
+    /// [`setup_token_by_hash`]. A request that began its transaction to look would wait for a turn while it
+    /// holds a connection.
     ///
     /// # Errors
     ///
     /// A database error.
     pub async fn setup_token(&mut self, token_sha256: &[u8; 32]) -> Result<Option<SetupToken>, Error> {
-        let row = sqlx::query!(
-            r#"SELECT t.id, t.operator_id,
-                      (extract(epoch FROM t.issued_at) * 1000)::bigint AS "issued_ms!",
-                      (extract(epoch FROM t.expires_at) * 1000)::bigint AS "expires_ms!",
-                      t.spent_at IS NOT NULL AS "spent!",
-                      t.replaced_at IS NOT NULL AS "replaced!",
-                      o.disabled_at IS NOT NULL AS "operator_disabled!"
-               FROM app.operator_setup_tokens AS t
-               JOIN app.operators AS o ON o.id = t.operator_id
-               WHERE t.token_sha256 = $1"#,
-            &token_sha256[..]
-        )
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        row.map(|row| {
-            Ok(SetupToken {
-                id: convert::id(row.id),
-                operator: convert::id(row.operator_id),
-                issued_ms: convert::unsigned(row.issued_ms)?,
-                expires_ms: convert::unsigned(row.expires_ms)?,
-                spent: row.spent,
-                replaced: row.replaced,
-                operator_disabled: row.operator_disabled,
-            })
-        })
-        .transpose()
+        read_setup_token(&mut *self.tx, token_sha256).await
     }
 
     /// Locks an operator's setup token and reads it again, under that operator's row: what judges a token

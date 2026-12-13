@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2q` landed)
+
+**2026-12-13 · `P1.2d` done: setup tokens, ceremonies and passkeys are stored, and each is used once.**
+
+- Migration 4 adds `operator_setup_tokens` and `ceremonies` and gives a passkey its backup flags. `ownrmm_db::platform` begins and consumes a ceremony, issues, judges and spends a setup token, stores and removes a passkey, and counts the last usable `super_admin` and the last method, each under the lock MT-95 names. The wire types of OA-71 are in `api.rs`. No route uses any of it, and no dependency was added.
+- Three rules were made more exact before the code, and none changed its number: OA-16 says its bounds are exact for beginnings that run one after another, OA-28 gives a refused token's reason OA-27's order, and OA-78 names what was built. MT-95 says how the database layer keeps a `sign_in` ceremony ahead of every other row. A reading of those four passages by a session that did not write them is the coordinator's to arrange.
+- The list's order asks two things of later steps: a confirmation locks the operator's other sessions before it consumes its ceremony, and a recovery takes sessions, token and factors in that order. Both are functions and tests now.
+- Left open for planning: `P1.2o` needs Track D for two statements (changing an operator's row, listing operators), and the readers and verifier of OA-8 (Tracks P and D, after the two crates are pinned) belong to no step, though the setup routes that take a passkey need them.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 2.7 to 4.0): `cargo test --workspace` with the database required, none skipped (`ownrmm-db` 71, twelve new; `ownrmm-server` 104 and 7); the race and binding tests fail with a condition taken out of the consuming statement; `pnpm e2e:server` in Chromium passed. CI run `49155348378` for `118d508` passed in every job that started: the Rust gate (Linux), with the database required, passed `ownrmm-db` 71 and `ownrmm-server` 104 and 7; the Windows and macOS gates and both agent builds passed; the web gate passed; "Console against a real server" passed 70 and skipped 5 in five projects, with 15 lines `ran`. **Next:** `P1.2q`, `P1.3a` and `P1.4a` on Track P, one at a time; `P1.2o` after `P1.2q`.
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2e`)
 
 **2026-12-13 · The owner's answer to Q-83: add the turn (prose only).**

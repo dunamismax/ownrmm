@@ -18,11 +18,15 @@
 //! archived, its proof go stale. So a handler does not open a transaction itself. It asks for one here:
 //!
 //! - [`Cleared::platform_change`], [`Cleared::tenant_change`], [`Cleared::tenant_creation`] and
-//!   [`Signed::change`] begin the transaction a change commits in. Each takes the locks on the rows the
-//!   authority rests on, in the order of MT-95, reads those rows again under the locks and the clock after
-//!   them, and judges as the gate did. The actor's own rows are taken exclusively (Q-79): one operator's
-//!   changes run one at a time, and a sign-out or a disabling waits for those that asked before it. [`Change::commit`] then locks the audit chain heads, which are the
-//!   last locks, reads the clock once more and judges every limit of time against it, and only then commits.
+//!   [`Signed::change`] begin the transaction a change commits in. Each first takes the operator's turn
+//!   (Q-83, `crate::turns`), so that of one operator's changes one has a connection and the rest wait in
+//!   memory, in the order they asked. Each then takes the locks on the rows the authority rests on, in the
+//!   order of MT-95, reads those rows again under the locks and the clock after them, and judges as the
+//!   gate did. The actor's own rows are taken exclusively (Q-79): one operator's changes run one at a
+//!   time, and a sign-out or a disabling waits for those that asked before it. [`Change::commit`] then
+//!   locks the audit chain heads, which are the last locks, reads the clock once more and judges every
+//!   limit of time against it, and only then commits. The turn is held until the transaction has ended,
+//!   by its commit or its rollback, whatever becomes of the request.
 //! - [`Cleared::platform_read`] and [`Cleared::tenant_read`] begin a transaction that only reads, on one
 //!   snapshot: who is asking and what they are shown are read as of one moment, and no lock is taken.
 //!
@@ -41,6 +45,7 @@ use crate::authz::{Action, Facts, Grant, Section, StepUp, Verdict, decide, role_
 use crate::respond::Refusal;
 use crate::session::{Limits, Signed, authenticate, database_refusal, renew};
 use crate::state::{AppState, Listener, Shared};
+use crate::turns::{Ends, Kept};
 
 /// The name of the path parameter that names a route's tenant.
 pub const TENANT_PARAMETER: &str = "tenant_id";
@@ -110,46 +115,37 @@ impl Standing {
     }
 }
 
-/// A transaction this module can bring to its commit: it locks the audit chain heads it will append to,
-/// which are its last locks, and then commits.
-pub(crate) trait Committing: Sized {
-    /// Locks the heads.
-    async fn lock_heads(&mut self) -> Result<(), ownrmm_db::Error>;
-    /// Commits.
-    async fn finish(self) -> Result<(), ownrmm_db::Error>;
+/// Takes an operator's turn and then begins a transaction that touches the platform's rows, in that order
+/// and with nothing between (MT-95, "A turn before a connection"). The caller holds no connection.
+///
+/// # Errors
+///
+/// What [`crate::turns::Turns::take`] refuses with, or a database failure.
+pub(crate) async fn platform_transaction(state: &Shared, operator: &Id) -> Result<Kept<PlatformTx>, Refusal> {
+    let turn = state.turns.take(operator).await?;
+    let tx = PlatformTx::begin(&state.db).await.map_err(|error| database_refusal(state, &error))?;
+    Ok(Kept::new(tx, Some(turn)))
 }
 
-impl Committing for PlatformTx {
-    async fn lock_heads(&mut self) -> Result<(), ownrmm_db::Error> {
-        self.lock_audit_chain().await
-    }
-
-    async fn finish(self) -> Result<(), ownrmm_db::Error> {
-        self.commit().await
-    }
-}
-
-impl Committing for TenantTx {
-    async fn lock_heads(&mut self) -> Result<(), ownrmm_db::Error> {
-        self.lock_audit_chains().await
-    }
-
-    async fn finish(self) -> Result<(), ownrmm_db::Error> {
-        self.commit().await
-    }
+/// The same, for a transaction in a tenant.
+async fn tenant_transaction(state: &Shared, scope: &TenantScope, operator: &Id) -> Result<Kept<TenantTx>, Refusal> {
+    let turn = state.turns.take(operator).await?;
+    let tx = scope.begin(&state.db).await.map_err(|error| database_refusal(state, &error))?;
+    Ok(Kept::new(tx, Some(turn)))
 }
 
 /// A change in flight: its transaction, with the locks on the rows its authority rests on held and those
 /// rows judged under them.
-pub(crate) struct Change<T> {
-    /// The transaction. The handler makes its change in it and records it with `audit`.
-    pub(crate) tx: T,
+pub(crate) struct Change<T: Ends> {
+    /// The transaction, with its operator's turn. The handler makes its change in it and records it with
+    /// `audit`. Dropped without a commit, it is rolled back by a task that then lets the turn go.
+    pub(crate) tx: Kept<T>,
     /// The wall clock, read after the locks were taken: the time of the change and of its audit entry.
     pub(crate) now_ms: u64,
     standing: Standing,
 }
 
-impl<T: Committing> Change<T> {
+impl<T: Ends> Change<T> {
     /// Commits the change, if its authority still holds when nothing is left to wait for (MT-95, "Before
     /// the commit"). The audit chain heads are locked, the clock is read again, and the session's limits
     /// and the proof's age are judged against it: a change that waited at any lock past a limit is refused
@@ -162,7 +158,8 @@ impl<T: Committing> Change<T> {
     pub(crate) async fn commit(mut self, state: &Shared) -> Result<(), Refusal> {
         self.tx.lock_heads().await.map_err(|error| database_refusal(state, &error))?;
         self.standing.at(state.wall.now_ms())?;
-        self.tx.finish().await.map_err(|error| database_refusal(state, &error))
+        // From here the request's end cannot stop the commit or free the turn before its answer.
+        self.tx.commit(state).await
     }
 
     /// The session as its row read under the lock.
@@ -190,7 +187,7 @@ impl Signed {
     /// [`Refusal::Unauthenticated`] when the session has ended, by any cause, or a database failure.
     pub(crate) async fn change(&self, state: &Shared) -> Result<Change<PlatformTx>, Refusal> {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
-        let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
+        let mut tx = platform_transaction(state, &self.session.operator.id).await?;
         let session = tx
             .lock_actor(&self.session.operator.id, &self.session.id)
             .await
@@ -260,7 +257,7 @@ impl Cleared {
     pub(crate) async fn platform_change(&self, state: &Shared) -> Result<Change<PlatformTx>, Refusal> {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
         let (operator_id, session_id) = self.ids();
-        let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
+        let mut tx = platform_transaction(state, operator_id).await?;
         let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
         // The clock is read after the locks, and so after every wait for them.
         let now_ms = state.wall.now_ms();
@@ -287,12 +284,13 @@ impl Cleared {
         let scope = self.scope()?;
         if scope.is_read_only() {
             // Archived when the request arrived, and an archive is not undone. A transaction in it can only
-            // read, so the request is judged as a read is, and then refused as a change.
+            // read, so the request is judged as a read is, and then refused as a change. It takes no turn:
+            // it takes no operator's row.
             self.tenant_read(state).await?;
             return Err(Refusal::Conflict);
         }
         let (operator_id, session_id) = self.ids();
-        let mut tx = scope.begin(&state.db).await.map_err(failed)?;
+        let mut tx = tenant_transaction(state, scope, operator_id).await?;
         let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
         let archived = tx.lock_tenant(tenant).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
         let role = if session.operator.is_super_admin {
@@ -326,7 +324,7 @@ impl Cleared {
     ) -> Result<Change<TenantTx>, Refusal> {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
         let (operator_id, session_id) = self.ids();
-        let mut tx = scope.begin(&state.db).await.map_err(failed)?;
+        let mut tx = tenant_transaction(state, scope, operator_id).await?;
         let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
         let now_ms = state.wall.now_ms();
         let role = role_outside_a_tenant(session.operator.is_super_admin);

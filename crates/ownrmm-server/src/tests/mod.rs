@@ -13,6 +13,7 @@ mod lifecycle;
 mod lifetime;
 mod permissions;
 mod signin;
+mod turns;
 pub(crate) mod world;
 
 use std::net::SocketAddr;

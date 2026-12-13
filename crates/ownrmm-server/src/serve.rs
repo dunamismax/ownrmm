@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ownrmm_db::Db;
@@ -22,6 +23,7 @@ use crate::log::{Log, Value};
 use crate::room::Stage;
 use crate::routes;
 use crate::state::{AppState, Bounds, Listener, build_revision};
+use crate::turns::Turns;
 
 /// Why the server did not start.
 #[derive(Debug)]
@@ -70,6 +72,7 @@ pub struct Running {
     db: Db,
     log: Log,
     drain_timeout: Duration,
+    turns: Arc<Turns>,
     #[cfg(test)]
     pub(crate) state: AppState,
 }
@@ -170,6 +173,7 @@ pub(crate) async fn start_with_routes(
         db,
         log,
         drain_timeout: bounds.drain_timeout,
+        turns: state.0.turns.clone(),
         #[cfg(test)]
         state,
     })
@@ -180,8 +184,10 @@ impl Running {
     /// closed. Returns `true` when every connection finished inside the drain timeout, and `false` when the
     /// wait ran out and the rest were cut off.
     pub async fn stop(self) -> bool {
-        let Self { closing, listeners, db, log, drain_timeout, .. } = self;
+        let Self { closing, listeners, db, log, drain_timeout, turns, .. } = self;
         let _ = closing.send(true);
+        // A request that waits for its operator's turn is answered now: a drain is for what is in flight.
+        turns.stop();
         let aborts: Vec<_> = listeners.iter().map(JoinHandle::abort_handle).collect();
         let all = async {
             for listener in listeners {

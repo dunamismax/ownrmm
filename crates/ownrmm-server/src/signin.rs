@@ -37,6 +37,7 @@ use crate::respond::{self, Refusal};
 use crate::session::{Signed, Token, clear_cookie, database_refusal};
 use crate::state::{AppState, Listener, Shared};
 use crate::tenants::api_role;
+use crate::turns::Kept;
 
 /// The method an entry names: the only one this step builds. Passkeys add theirs (`P1.2b`).
 const METHOD: &str = "password_totp";
@@ -158,8 +159,16 @@ async fn try_sign_in(state: &Shared, client: ClientKey, request_body: Body) -> R
     // what was read before that wait is read again now, under the operator's row, which this takes
     // exclusively, as every change of that operator does (Q-79). A password verified before a concurrent
     // change creates no session, and a sign-in that asks for the row after a disabling waits for it.
+    //
+    // Before the row comes the operator's turn (Q-83), taken when the hash is behind it and before the
+    // pool is asked: a sign-in waits for it in memory, behind that operator's requests that asked before.
+    // A sign-in that names nobody has no operator to recheck and takes none.
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
-    let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
+    let turn = match &operator {
+        Some(operator) => Some(state.turns.take(&operator.id).await?),
+        None => None,
+    };
+    let mut tx = Kept::new(PlatformTx::begin(&state.db).await.map_err(failed)?, turn);
     let (reason, known) = match operator {
         None => ("unknown_account", None),
         Some(operator) => {
@@ -185,13 +194,13 @@ async fn try_sign_in(state: &Shared, client: ClientKey, request_body: Body) -> R
     let detail = [("method", METHOD), ("reason", reason), ("client", &client.short())];
     let now_ms = state.wall.now_ms();
     tx.audit(record(now_ms, AuditActor::System, "operator.sign_in_failed", known.as_ref(), &detail));
-    tx.commit().await.map_err(failed)?;
+    tx.commit(state).await?;
     Err(Refusal::SignInFailed)
 }
 
 async fn open_session(
     state: &Shared,
-    mut tx: PlatformTx,
+    mut tx: Kept<PlatformTx>,
     operator: &Operator,
     step: u64,
     now_ms: u64,
@@ -221,7 +230,7 @@ async fn open_session(
         Some(&operator.id),
         &detail,
     ));
-    tx.commit().await.map_err(failed)?;
+    tx.commit(state).await?;
 
     let step_up_until_ms = now_ms.saturating_add(ms(state.bounds.step_up_window));
     let info = session_info(state, operator, expires_ms, Some(step_up_until_ms)).await?;

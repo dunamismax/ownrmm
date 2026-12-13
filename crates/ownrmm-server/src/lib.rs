@@ -22,6 +22,9 @@
 //! - [`session`] and [`password`]: the session token and its cookie, and password hashing off the runtime.
 //! - [`signin`], [`account`], [`tenants`] and [`audit_log`]: the handlers.
 //!
+//! `P1.2q` put a turn in front of every change: `turns` gives each operator one, taken before a change asks
+//! the pool for its connection and held until its transaction has ended.
+//!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
 
@@ -48,6 +51,7 @@ pub mod session;
 pub mod signin;
 pub mod state;
 pub mod tenants;
+pub(crate) mod turns;
 
 #[cfg(test)]
 mod tests;

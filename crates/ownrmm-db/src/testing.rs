@@ -303,6 +303,23 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Gives the web role in this database a statement limit of `ms` milliseconds, the way the host sets
+    /// its 30 seconds (MT-23): on the role, in the database. A connection has the limit it was opened
+    /// with, so a test calls this before its server and its own pools have opened any.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails.
+    pub async fn limit_web_statements(&self, ms: u64) {
+        let name = &self.name;
+        let statement = format!("ALTER ROLE {name}_web IN DATABASE {name} SET statement_timeout = '{ms}ms'");
+        let mut connection = self.connect_as_superuser(false).await;
+        if let Err(error) = sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {
+            panic!("setting a test's statement limit failed: {}", crate::Error::from(error));
+        }
+        let _ = connection.close().await;
+    }
+
     async fn change_one_row(&self, statement: String) {
         let mut connection = self.connect_as_superuser(true).await;
         match sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {
@@ -334,6 +351,29 @@ impl TestDatabase {
             Ok(db) => db,
             Err(error) => panic!("connecting to a test database as the bypass role failed: {error}"),
         }
+    }
+}
+
+/// How many of the web role's other connections to this database are inside a transaction that was begun
+/// as one, at this moment: between its `BEGIN` and its end, whether it is running a statement, waiting for
+/// a lock or idle. A statement that is its own transaction is not counted. A test counts with it how many
+/// connections one operator's queue holds (MT-95, "A turn before a connection").
+///
+/// # Panics
+///
+/// If the database cannot be asked.
+pub async fn in_a_transaction(db: &Db) -> u64 {
+    let open: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+         WHERE datname = current_database() AND usename = current_user AND pid <> pg_backend_pid() \
+           AND xact_start IS NOT NULL \
+           AND (state LIKE 'idle in transaction%' OR xact_start < query_start)",
+    )
+    .fetch_one(&db.pool)
+    .await;
+    match open {
+        Ok(count) => u64::try_from(count).unwrap_or(0),
+        Err(error) => panic!("counting the open transactions failed: {error}"),
     }
 }
 

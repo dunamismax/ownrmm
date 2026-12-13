@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT t.id, t.operator_id,\n                      (extract(epoch FROM t.issued_at) * 1000)::bigint AS \"issued_ms!\",\n                      (extract(epoch FROM t.expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      t.spent_at IS NOT NULL AS \"spent!\",\n                      t.replaced_at IS NOT NULL AS \"replaced!\",\n                      o.disabled_at IS NOT NULL AS \"operator_disabled!\"\n               FROM app.operator_setup_tokens AS t\n               JOIN app.operators AS o ON o.id = t.operator_id\n               WHERE t.token_sha256 = $1",
+  "query": "SELECT t.id, t.operator_id,\n                  (extract(epoch FROM t.issued_at) * 1000)::bigint AS \"issued_ms!\",\n                  (extract(epoch FROM t.expires_at) * 1000)::bigint AS \"expires_ms!\",\n                  t.spent_at IS NOT NULL AS \"spent!\",\n                  t.replaced_at IS NOT NULL AS \"replaced!\",\n                  o.disabled_at IS NOT NULL AS \"operator_disabled!\"\n           FROM app.operator_setup_tokens AS t\n           JOIN app.operators AS o ON o.id = t.operator_id\n           WHERE t.token_sha256 = $1",
   "describe": {
     "columns": [
       {
@@ -71,5 +71,5 @@
       null
     ]
   },
-  "hash": "080d67aa56124138785e3d223372fcc69b2054dc27174cfc54dd9f8684a3daca"
+  "hash": "a57a6ec65ecc7c2b4335c217eb16a55e27570d3feee8bbaf753e62e89bee2158"
 }

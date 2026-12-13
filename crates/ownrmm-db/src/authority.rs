@@ -182,6 +182,12 @@ impl Held {
         self.take(Place::OperatorAddress, operator, Hold::Exclusive)
     }
 
+    /// Takes back the note of a lock that the statement did not get: one that asked without waiting and
+    /// was given no row holds nothing.
+    fn forget(&mut self, place: Place, key: Uuid) {
+        self.rows.retain(|(at, of, _)| !(*at == place && *of == key));
+    }
+
     /// Requires that this transaction already holds a row exclusively: the guard of the rows below it.
     ///
     /// # Errors
@@ -323,6 +329,62 @@ pub(crate) async fn lock_session_alone(
             })
         })
         .transpose()
+}
+
+/// What a renewal found when it asked for its session's row without waiting (MT-95, "A renewal is a
+/// transaction of its own").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewable {
+    /// The row is this transaction's, and the session is not revoked: its times, for the renewal to judge
+    /// against a clock it reads now.
+    Times(LockedSession),
+    /// The row is this transaction's, and the session is revoked: it has ended.
+    Revoked,
+    /// No row came. Another transaction holds it, or the session is gone: a statement that waits for
+    /// nothing cannot tell the two apart. Nothing is held, and nothing may be written.
+    NotNow,
+}
+
+/// Asks for one session's row without waiting, with no row of its operator: what a renewal does. A row
+/// that another transaction holds exclusively or is changing is not waited for. A foreign key's check of
+/// the row does not hold it from this (`FOR NO KEY UPDATE`, MT-95, "The modes").
+pub(crate) async fn lock_session_at_once(
+    connection: &mut PgConnection,
+    held: &mut Held,
+    session: Uuid,
+) -> Result<Renewable, Error> {
+    held.take(Place::Session, session, Hold::Exclusive)?;
+    let row = sqlx::query!(
+        r#"SELECT (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                  (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                  (extract(epoch FROM last_seen_at) * 1000)::bigint AS "last_seen_ms?",
+                  revoked_at IS NOT NULL AS "revoked!"
+           FROM app.sessions
+           WHERE id = $1
+           FOR NO KEY UPDATE SKIP LOCKED"#,
+        session
+    )
+    .fetch_optional(&mut *connection)
+    .await;
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            held.forget(Place::Session, session);
+            return Ok(Renewable::NotNow);
+        }
+        Err(error) => {
+            held.forget(Place::Session, session);
+            return Err(error.into());
+        }
+    };
+    if row.revoked {
+        return Ok(Renewable::Revoked);
+    }
+    Ok(Renewable::Times(LockedSession {
+        created_ms: convert::unsigned(row.created_ms)?,
+        expires_ms: convert::unsigned(row.expires_ms)?,
+        last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
+    }))
 }
 
 /// The times of a session whose row is locked, for a renewal to judge.

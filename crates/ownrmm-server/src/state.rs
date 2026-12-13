@@ -13,9 +13,9 @@ use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
-use crate::password::Turns;
 use crate::ratelimit::{Limiter, Rule};
 use crate::room::{Room, Stage};
+use crate::turns::Turns;
 
 /// Which of the two listeners a request arrived on (D-16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +99,15 @@ pub struct Bounds {
     pub password_params: PasswordParams,
     /// How many password hashes are computed at once. Each takes `password_params.memory_kib` of memory.
     pub password_checks_at_once: usize,
+    /// How long a request waits for its operator's turn before it is answered `503` (MT-95, "A turn before
+    /// a connection"). It is the host's limit on a statement, which is what the same wait was given at the
+    /// operator's row before there were turns.
+    pub turn_wait: Duration,
+    /// The most requests that wait for one operator's turn, not counting the one that holds it. One more
+    /// is answered `429`.
+    pub turn_waiting_per_operator: usize,
+    /// The most requests that wait for a turn, all operators together. One more is answered `503`.
+    pub turn_waiting: usize,
 }
 
 impl Default for Bounds {
@@ -132,6 +141,11 @@ impl Default for Bounds {
             step_up_window: Duration::from_secs(5 * 60),
             password_params: PASSWORD_PARAMS,
             password_checks_at_once: 2,
+            turn_wait: Duration::from_secs(30),
+            // More than twice the sign-ins that may name one account in a window: a limit's window allows
+            // its number at the end of one window and again at the start of the next.
+            turn_waiting_per_operator: 24,
+            turn_waiting: 128,
         }
     }
 }
@@ -187,7 +201,9 @@ pub(crate) struct Shared {
     pub(crate) sign_in_account: Limiter,
     pub(crate) step_up_attempts: Limiter,
     /// Bounds the password hashes computed at once, and so the memory they take together.
-    pub(crate) password_turns: Arc<Turns>,
+    pub(crate) password_turns: Arc<crate::password::Turns>,
+    /// Each operator's turn: a change takes its operator's before it asks the pool for a connection.
+    pub(crate) turns: Arc<Turns>,
     /// The stages a client can hold a connection at, each with its places, for each listener.
     pub(crate) rooms: Rooms,
     /// A hash of a password nobody knows, checked when a sign-in names no account that has one, so that
@@ -219,7 +235,10 @@ impl AppState {
             agent: Room::new(stage, Listener::Agent, agent, log.clone(), clock),
             operator: Room::new(stage, Listener::Operator, operator, log.clone(), clock),
         };
+        let turns =
+            Turns::new(bounds.turn_wait, bounds.turn_waiting_per_operator, bounds.turn_waiting, log.clone(), clock);
         Self(Arc::new(Shared {
+            turns,
             rooms: Rooms {
                 headers: pair(Stage::Headers, bounds.agent_waiting, bounds.operator_waiting),
                 body: pair(Stage::Body, bounds.agent_bodies, bounds.operator_bodies),
@@ -239,7 +258,7 @@ impl AppState {
             sign_in_client: Limiter::new(bounds.sign_in_client, bounds.limiter_keys),
             sign_in_account: Limiter::new(bounds.sign_in_account, bounds.limiter_keys),
             step_up_attempts: Limiter::new(bounds.step_up_attempts, bounds.limiter_keys),
-            password_turns: Turns::new(bounds.password_checks_at_once),
+            password_turns: crate::password::Turns::new(bounds.password_checks_at_once),
             decoy_hash,
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
@@ -334,5 +353,24 @@ mod tests {
         }
         // On the agent listener what is left holds the fleet 1.0 is proven with: 2,500 channels (D-23).
         assert!(bounds.agent_connections - bounds.agent_waiting - bounds.agent_bodies - bounds.agent_upgrades >= 2_500);
+    }
+
+    #[test]
+    fn mt_95_the_bounds_of_a_turn_are_the_documented_ones_and_stand_in_their_relations() {
+        let bounds = Bounds::default();
+        // `docs/security.md`, section 6; MT-95, "Bounded, and what is answered at each bound".
+        assert_eq!(bounds.turn_wait, Duration::from_secs(30));
+        assert_eq!((bounds.turn_waiting_per_operator, bounds.turn_waiting), (24, 128));
+        // A limit's window allows its number at the end of one window and again at the start of the next,
+        // so twice the account's limit can name one operator within seconds. They must not fill that
+        // operator's queue by themselves.
+        let strangers = usize::try_from(bounds.sign_in_account.limit).unwrap_or(usize::MAX);
+        assert!(bounds.turn_waiting_per_operator > 2 * strangers, "{strangers} sign-ins, twice over");
+        assert!(bounds.turn_waiting >= bounds.turn_waiting_per_operator);
+        // A request that waits for a turn holds a connection to the operator listener. With every queue
+        // and every stage full, the listener still has connections to accept a request on.
+        let held = bounds.operator_waiting + bounds.operator_bodies + bounds.operator_upgrades + bounds.turn_waiting;
+        assert_eq!(held, 352);
+        assert!(held < bounds.operator_connections, "{held} of {}", bounds.operator_connections);
     }
 }

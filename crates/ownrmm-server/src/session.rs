@@ -20,8 +20,8 @@ use std::fmt;
 
 use axum::http::HeaderMap;
 use axum::http::header::{COOKIE, HeaderValue};
-use ownrmm_db::PlatformTx;
 use ownrmm_db::platform::{self, Session};
+use ownrmm_db::{PlatformTx, Renewable};
 use ownrmm_proto::encoding::{b64_decode, b64_encode, sha256};
 
 use crate::log::Value;
@@ -228,16 +228,21 @@ pub(crate) async fn authenticate(state: &Shared, headers: &HeaderMap) -> Result<
 /// it for a request whose method is not `GET` or `HEAD`, once the session is found live and before anything
 /// else is judged, so a request that is then refused was still the operator's act.
 ///
-/// It is a transaction of its own that holds the session's row and no other. The clock is read after the
-/// row is locked, and the last use is written only if the session is live then: a renewal that waited past
-/// the session's end writes nothing, and an ended session stays ended. The last use is written at most once
-/// in [`Bounds::session_touch`] for one session, so a session may end that much early and never late.
+/// It is a transaction of its own that holds the session's row and no other, and it waits for nothing: it
+/// asks for the row, and a row it cannot have at once it leaves (MT-95, "A renewal is a transaction of its
+/// own"). A renewal comes before its request's turn, so the turn does not bound it, and one that waited for
+/// the row held a connection behind whatever change was in flight through the session. When the row comes,
+/// the clock is read after it and the last use is written only if the session is live then, so an ended
+/// session stays ended. When no row comes, a change holds it or the session is gone: nothing is written,
+/// and the request goes on as the gate judged it, to be judged again where it commits. The last use is
+/// written at most once in [`Bounds::session_touch`] for one session, and an act that comes while the row is
+/// held is not recorded, so a session may end early and never late.
 ///
 /// # Errors
 ///
-/// [`Refusal::Unauthenticated`] when the session ended before its row was locked. A database failure is
-/// logged and is not a refusal: the session then ends a little early, and the request goes on to fail or
-/// not on its own account.
+/// [`Refusal::Unauthenticated`] when the row came and the session has ended. A database failure is logged
+/// and is not a refusal: the session then ends a little early, and the request goes on to fail or not on
+/// its own account.
 pub(crate) async fn renew(state: &Shared, signed: &Signed) -> Result<(), Refusal> {
     let last_use = signed.session.last_seen_ms.unwrap_or(signed.session.created_ms);
     if signed.now_ms.saturating_sub(last_use) < ms(state.bounds.session_touch) {
@@ -245,10 +250,14 @@ pub(crate) async fn renew(state: &Shared, signed: &Signed) -> Result<(), Refusal
     }
     let renewed = async {
         let mut tx = PlatformTx::begin(&state.db).await?;
-        let Some(locked) = tx.lock_session(&signed.session.id).await? else {
-            return Ok(false);
+        let locked = match tx.lock_session_at_once(&signed.session.id).await? {
+            Renewable::Times(locked) => locked,
+            // The row is there and revoked: the session has ended.
+            Renewable::Revoked => return Ok(false),
+            // Held, or gone. Nothing is written, and the request goes on.
+            Renewable::NotNow => return Ok(true),
         };
-        // After the lock, and so after any wait for it.
+        // After the row is this transaction's.
         let now_ms = state.wall.now_ms();
         if !signed.limits.is_live(locked.created_ms, locked.last_seen_ms, locked.expires_ms, now_ms) {
             return Ok(false);

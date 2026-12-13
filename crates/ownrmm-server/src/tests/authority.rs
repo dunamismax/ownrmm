@@ -8,15 +8,21 @@
 //! would answer it at that moment.
 //!
 //! Nothing is shown by sleeping. A held body is seen in the body's room, a request that waits for a lock is
-//! seen waiting in `pg_stat_activity`, and a sign-in that waits to hash is counted by the turns. Time is the
-//! server's wall clock, which a test moves, and stops where a limit must be met to the millisecond.
+//! seen waiting in `pg_stat_activity`, a sign-in that waits to hash is counted by the turns at hashing, and a
+//! request that waits for its operator's turn is counted by the server's own turns (`crate::turns`). Time is
+//! the server's wall clock, which a test moves, and stops where a limit must be met to the millisecond.
+//!
+//! Since `P1.2q` one operator's requests wait for each other in the server's memory and not at the
+//! operator's row: of one operator's changes one is in its transaction, and the rest are seen waiting for
+//! their turn. What still waits at a row is what is outside that operator's turn: another operator's change,
+//! and a transaction of the test's own, which stands for `ownrmm-cli` or a second process.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use ownrmm_db::credentials::{PasswordHash, PasswordParams, SealedPlace, SealingKeys, TotpSeed};
 use ownrmm_db::platform::{self, NewSession, PlatformTx};
-use ownrmm_db::testing::waiting_for_a_lock;
+use ownrmm_db::testing::{in_a_transaction, waiting_for_a_lock};
 use ownrmm_db::{AuditRecord, Db, Role, TenantScope};
 use ownrmm_proto::api::SessionInfo;
 use ownrmm_proto::audit::AuditActor;
@@ -33,8 +39,8 @@ use crate::respond::Refusal;
 use crate::room::Stage;
 use crate::session::{COOKIE_NAME, Token, authenticate};
 
-const SECOND: u64 = 1_000;
-const MINUTE: u64 = 60 * SECOND;
+pub(super) const SECOND: u64 = 1_000;
+pub(super) const MINUTE: u64 = 60 * SECOND;
 /// The three limits (`docs/security.md`, sections 12 and 13).
 const PROOF: u64 = 5 * MINUTE;
 const IDLE: u64 = 60 * MINUTE;
@@ -43,7 +49,7 @@ const LIFE: u64 = 12 * 60 * MINUTE;
 const QUICK: PasswordParams = PasswordParams { memory_kib: 64, passes: 1, lanes: 1 };
 
 /// Waits, by wall-clock time, until the server shows what the test is waiting for.
-async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+pub(super) async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let began = Instant::now();
     while !holds() {
         assert!(began.elapsed() < PATIENCE, "the server never showed that {what}");
@@ -52,7 +58,7 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
 }
 
 /// Waits until exactly `count` of the server's and the test's connections wait for a lock.
-async fn until_waiting(db: &Db, count: u64) {
+pub(super) async fn until_waiting(db: &Db, count: u64) {
     let began = Instant::now();
     while waiting_for_a_lock(db).await != count {
         assert!(began.elapsed() < PATIENCE, "{count} connections never waited for a lock");
@@ -60,17 +66,26 @@ async fn until_waiting(db: &Db, count: u64) {
     }
 }
 
-fn operator_request(method: &str, path: &str, cookie: Option<&str>, body: Option<&str>) -> Request {
+/// Waits until exactly `count` requests wait for an operator's turn, by the server's own count.
+pub(super) async fn until_queued(world: &World, operator: &Account, count: usize) {
+    let began = Instant::now();
+    while world.state().0.turns.waiting_for(&operator.id) != count {
+        assert!(began.elapsed() < PATIENCE, "{count} requests never waited for the operator's turn");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+pub(super) fn operator_request(method: &str, path: &str, cookie: Option<&str>, body: Option<&str>) -> Request {
     World::build(method, path, cookie, body).mark(OPERATOR_MARK).from(CLIENT)
 }
 
 /// Sends a request and lets the test go on while it is answered.
-fn flight(world: &World, method: &str, path: &str, cookie: &str, body: Option<&str>) -> JoinHandle<Reply> {
+pub(super) fn flight(world: &World, method: &str, path: &str, cookie: &str, body: Option<&str>) -> JoinHandle<Reply> {
     flight_from(world, CLIENT, method, path, cookie, body)
 }
 
 /// [`flight`], from another client address: what the proxy would say of a request that came from elsewhere.
-fn flight_from(
+pub(super) fn flight_from(
     world: &World,
     client: &str,
     method: &str,
@@ -83,7 +98,7 @@ fn flight_from(
     tokio::spawn(async move { send(address, &request).await })
 }
 
-async fn landed(flight: JoinHandle<Reply>) -> Reply {
+pub(super) async fn landed(flight: JoinHandle<Reply>) -> Reply {
     tokio::time::timeout(PATIENCE, flight).await.expect("the request is answered in time").expect("its task")
 }
 
@@ -105,29 +120,29 @@ async fn released(held: Held) -> Reply {
     held.release().await.remove(0)
 }
 
-fn refusal(reply: &Reply) -> (u16, String) {
+pub(super) fn refusal(reply: &Reply) -> (u16, String) {
     (reply.status, error_code(reply))
 }
 
-fn refused(status: u16, code: &str) -> (u16, String) {
+pub(super) fn refused(status: u16, code: &str) -> (u16, String) {
     (status, code.to_owned())
 }
 
-fn password_body(password: &str) -> String {
+pub(super) fn password_body(password: &str) -> String {
     serde_json::json!({ "new_password": password }).to_string()
 }
 
-fn role_body(account: &Account, role: Option<&str>) -> String {
+pub(super) fn role_body(account: &Account, role: Option<&str>) -> String {
     serde_json::json!({ "email": account.email, "role": role }).to_string()
 }
 
-const PASSWORD_PATH: &str = "/api/v1/account/password";
-const TENANTS_PATH: &str = "/api/v1/tenants";
-const ACTIVITY_PATH: &str = "/api/v1/session/activity";
-const SESSION_PATH: &str = "/api/v1/session";
+pub(super) const PASSWORD_PATH: &str = "/api/v1/account/password";
+pub(super) const TENANTS_PATH: &str = "/api/v1/tenants";
+pub(super) const ACTIVITY_PATH: &str = "/api/v1/session/activity";
+pub(super) const SESSION_PATH: &str = "/api/v1/session";
 
 /// The session a cookie names, as the database holds it.
-async fn stored(world: &World, cookie: &str) -> Option<platform::Session> {
+pub(super) async fn stored(world: &World, cookie: &str) -> Option<platform::Session> {
     let value = cookie.strip_prefix(COOKIE_NAME).and_then(|rest| rest.strip_prefix('=')).expect("the session cookie");
     let token = Token::parse(value).expect("a token");
     platform::session_by_token(&world.db, &token.sha256()).await.expect("the lookup")
@@ -152,17 +167,17 @@ async fn session_dated(world: &World, account: &Account, created_ms: u64, step_u
     set.to_str().expect("ASCII").split(';').next().expect("a name and a value").to_owned()
 }
 
-async fn status_of(world: &World, method: &str, path: &str, cookie: &str) -> u16 {
+pub(super) async fn status_of(world: &World, method: &str, path: &str, cookie: &str) -> u16 {
     world.call(method, path, Some(cookie), None).await.status
 }
 
 /// The operator acts, without changing anything: what a console sends when a key is pressed.
-async fn act(world: &World, cookie: &str) -> u16 {
+pub(super) async fn act(world: &World, cookie: &str) -> u16 {
     status_of(world, "POST", ACTIVITY_PATH, cookie).await
 }
 
 /// How many entries of the platform's chain have an action.
-async fn count_of(world: &World, action: &str) -> usize {
+pub(super) async fn count_of(world: &World, action: &str) -> usize {
     world.platform_audit().await.iter().filter(|stored| stored.entry.action == action).count()
 }
 
@@ -173,7 +188,7 @@ async fn last_failure(world: &World) -> Option<String> {
     detail_of(last, "reason").map(str::to_owned)
 }
 
-fn record(by: &Account, action: &str, now_ms: u64) -> AuditRecord {
+pub(super) fn record(by: &Account, action: &str, now_ms: u64) -> AuditRecord {
     AuditRecord {
         time_ms: now_ms,
         actor: AuditActor::Operator(by.id.clone()),
@@ -323,49 +338,107 @@ fn mt_95_polling_alone_never_renews_a_session_and_an_act_of_the_operator_does() 
     });
 }
 
+/// A request's session as the gate judges it now: what a renewal is then given.
+async fn judged(world: &World, cookie: &str) -> crate::session::Signed {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", cookie.parse().expect("a header value"));
+    authenticate(&world.state().0, &headers).await.expect("a live session")
+}
+
 #[test]
 fn mt_95_a_renewal_that_arrives_late_cannot_bring_an_ended_session_back() {
     ownrmm_db::testing::run(async {
         let Some(owned) = World::start(roomy_bounds()).await else { return };
         let world = &owned;
-        let locks = world.database.connect(3).await;
         let ada = world.operator("ada", false).await;
 
-        // Idle for 59 minutes. The operator acts, in time, and the renewal waits for the session's row.
+        // Idle for 59 minutes. The operator acts, in time: the gate finds the session live. A renewal no
+        // longer waits for the session's row (`P1.2q`), so nothing holds it back there. What can still come
+        // between the gate's judgement and the renewal's is time, and the renewal must judge again under
+        // the row: here the session passes its idle limit after the gate judged and before the renewal ran.
         let cookie = world.session(&ada).await;
-        let made = stored(world, &cookie).await.expect("a session");
-        let (id, signed_in) = (made.id, made.created_ms);
+        let signed_in = stored(world, &cookie).await.expect("a session").created_ms;
         world.wall().advance_ms(59 * MINUTE);
-        let mut holder = PlatformTx::begin(&locks).await.expect("a transaction");
-        assert!(holder.lock_session(&id).await.expect("the lock").is_some());
-        let acting = flight(world, "POST", ACTIVITY_PATH, &cookie, None);
-        until_waiting(&locks, 1).await;
-        // While it waits the session passes its idle limit, and another request is told so.
+        let at_the_gate = judged(world, &cookie).await;
         world.wall().advance_ms(2 * MINUTE);
         assert_eq!(status_of(world, "GET", SESSION_PATH, &cookie).await, 401);
-        // The row is let go. The renewal is judged now, not when it arrived: it writes nothing.
-        drop(holder);
-        assert_eq!(refusal(&landed(acting).await), refused(401, "unauthenticated"));
+        // The renewal is judged now, not when the gate judged: it writes nothing, and says the session
+        // has ended.
+        assert_eq!(crate::session::renew(&world.state().0, &at_the_gate).await, Err(Refusal::Unauthenticated));
         assert_eq!(stored(world, &cookie).await.expect("a session").last_seen_ms, Some(signed_in));
         assert_eq!(status_of(world, "GET", SESSION_PATH, &cookie).await, 401);
         assert_eq!(act(world, &cookie).await, 401);
         assert_eq!(status_of(world, "GET", SESSION_PATH, &cookie).await, 401);
 
-        // The same at the absolute limit: in use to a second before it, and a renewal held across it.
+        // The same at the absolute limit: in use to a second before it, and a renewal that comes after it.
         let cookie = world.session(&ada).await;
         let signed_in = world.now_ms();
-        let id = stored(world, &cookie).await.expect("a session").id;
         kept_alive_until(world, &cookie, signed_in, LIFE - 2 * MINUTE).await;
         assert_eq!(act(world, &cookie).await, 204);
+        let last_use = stored(world, &cookie).await.expect("a session").last_seen_ms;
         world.wall().advance_ms(MINUTE);
+        let at_the_gate = judged(world, &cookie).await;
+        world.wall().advance_ms(MINUTE);
+        assert_eq!(crate::session::renew(&world.state().0, &at_the_gate).await, Err(Refusal::Unauthenticated));
+        assert_eq!(stored(world, &cookie).await.expect("a session").last_seen_ms, last_use);
+        assert_eq!(status_of(world, "GET", SESSION_PATH, &cookie).await, 401);
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn mt_95_a_renewal_that_finds_its_row_held_writes_nothing_holds_no_connection_and_lets_the_request_go_on() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let locks = world.database.connect(3).await;
+        let ada = world.operator("ada", true).await;
+        let cookie = world.session(&ada).await;
+        let made = stored(world, &cookie).await.expect("a session");
+        let (id, signed_in) = (made.id, made.created_ms);
+
+        // The session's last use is two minutes old, so every request that is not a read begins a renewal.
+        // Its row is held, as a change through it holds it for as long as it runs. The operator acts: the
+        // renewal does not wait, writes nothing, and the request is answered as the gate judged it.
+        world.wall().advance_ms(2 * MINUTE);
         let mut holder = PlatformTx::begin(&locks).await.expect("a transaction");
         assert!(holder.lock_session(&id).await.expect("the lock").is_some());
-        let acting = flight(world, "POST", ACTIVITY_PATH, &cookie, None);
-        until_waiting(&locks, 1).await;
-        world.wall().advance_ms(MINUTE);
+        for _ in 0..3 {
+            assert_eq!(act(world, &cookie).await, 204);
+        }
+        assert_eq!(waiting_for_a_lock(&locks).await, 0, "a renewal waited for its session's row");
+        assert_eq!(in_a_transaction(&locks).await, 1, "only the holder is in a transaction");
+        assert_eq!(stored(world, &cookie).await.expect("a session").last_seen_ms, Some(signed_in));
+        // The row is let go, and the next act is recorded.
         drop(holder);
-        assert_eq!(refusal(&landed(acting).await), refused(401, "unauthenticated"));
-        assert_eq!(status_of(world, "GET", SESSION_PATH, &cookie).await, 401);
+        until_waiting(&locks, 0).await;
+        assert_eq!(act(world, &cookie).await, 204);
+        let recorded = stored(world, &cookie).await.expect("a session").last_seen_ms.expect("a last use");
+        assert!(recorded >= signed_in + 2 * MINUTE, "the act was recorded at {recorded}");
+
+        // Through the server, as it happens by itself: a change through the session is held in its
+        // transaction, and the session's last use turns a minute old while it runs. Before `P1.2q` each
+        // further request through the session then began a renewal that waited for the session's row on a
+        // connection of its own, and a handful of them were the pool. Now each is answered at once, and the
+        // server holds one connection for the operator: the held change's.
+        let mut head = PlatformTx::begin(&locks).await.expect("a transaction");
+        head.lock_audit_chain().await.expect("the head");
+        let held = flight(world, "POST", TENANTS_PATH, &cookie, Some(&tenant_body("Held")));
+        until_waiting(&locks, 1).await;
+        world.wall().advance_ms(2 * MINUTE);
+        let acts: Vec<_> =
+            ELSEWHERE.iter().map(|client| flight_from(world, client, "POST", ACTIVITY_PATH, &cookie, None)).collect();
+        for acting in acts {
+            assert_eq!(landed(acting).await.status, 204);
+        }
+        // More than the server's pool of four could have held.
+        for _ in 0..4 {
+            assert_eq!(act(world, &cookie).await, 204);
+        }
+        assert_eq!(waiting_for_a_lock(&locks).await, 1, "only the held change waits for a lock");
+        assert_eq!(in_a_transaction(&locks).await, 2, "the test's hold on the head, and the held change");
+        drop(head);
+        assert_eq!(landed(held).await.status, 201);
         locks.close().await;
         owned.stop().await;
     });
@@ -663,8 +736,9 @@ fn mt_95_a_withdrawal_in_flight_is_seen_by_the_change_that_waited_for_it() {
         head.lock_audit_chain().await.expect("the head");
         let signing_out = flight(world, "DELETE", SESSION_PATH, &cookie, None);
         until_waiting(&locks, 1).await;
+        // It waits for the operator's turn, which the sign-out holds until it has committed.
         let changing = flight(world, "PUT", PASSWORD_PATH, &cookie, Some(&body));
-        until_waiting(&locks, 2).await;
+        until_queued(world, &stage.tia, 1).await;
         drop(head);
         assert_eq!(landed(signing_out).await.status, 204);
         assert_eq!(refusal(&landed(changing).await), refused(401, "unauthenticated"));
@@ -678,7 +752,7 @@ fn mt_95_a_withdrawal_in_flight_is_seen_by_the_change_that_waited_for_it() {
         let rotating = flight(world, "PUT", PASSWORD_PATH, &other, Some(&password_body("the rotated password")));
         until_waiting(&locks, 1).await;
         let changing = flight(world, "PUT", &roles_a, &cookie, Some(&demote));
-        until_waiting(&locks, 2).await;
+        until_queued(world, &stage.tia, 1).await;
         drop(head);
         assert_eq!(landed(rotating).await.status, 204);
         assert_eq!(refusal(&landed(changing).await), refused(401, "unauthenticated"));
@@ -794,7 +868,8 @@ fn tm_51_a_sign_in_and_a_change_of_password_at_once_leave_no_session_of_the_old_
 
         // A sign-in with the old password has checked it and holds the operator's row; it waits for the TOTP
         // row, which the test holds. A change of password arrives from another session and must wait for
-        // the sign-in. The sign-in commits first, and the change that follows ends the session it made.
+        // the sign-in: for the operator's turn, which the sign-in holds, and under it for the row. The
+        // sign-in commits first, and the change that follows ends the session it made.
         let body = World::sign_in_body(&ada, &ada.password, &world.next_code(&ada));
         let mut holder = PlatformTx::begin(&locks).await.expect("a transaction");
         holder.lock_totp(&ada.id).await.expect("the lock");
@@ -803,7 +878,7 @@ fn tm_51_a_sign_in_and_a_change_of_password_at_once_leave_no_session_of_the_old_
         let arriving = tokio::spawn(async move { send(address, &request).await });
         until_waiting(&locks, 1).await;
         let rotating = flight(world, "PUT", PASSWORD_PATH, &changer, Some(&password_body("the rotated password")));
-        until_waiting(&locks, 2).await;
+        until_queued(world, &ada, 1).await;
         drop(holder);
         let signed_in = landed(arriving).await;
         assert_eq!(landed(rotating).await.status, 204);
@@ -999,23 +1074,15 @@ fn mt_95_a_read_is_judged_on_the_snapshot_it_reads_from_and_not_only_at_the_gate
 
 /// Client addresses other than [`CLIENT`], from the ranges reserved for documentation: a session that is
 /// used from several places at once, as a stolen one may be.
-const ELSEWHERE: [&str; 3] = ["203.0.113.21", "198.51.100.4", "192.0.2.77"];
+pub(super) const ELSEWHERE: [&str; 3] = ["203.0.113.21", "198.51.100.4", "192.0.2.77"];
 
-/// A pool for the tests that park one operator's changes behind a held one. Each parked change holds a
-/// connection while it waits, and the gate needs one for every request that arrives, so no more than
-/// `QUEUE_POOL - 2` are parked behind the held one. It is seven and not more because a test database's web
-/// role has the host's limit of twelve connections (MT-23): these seven, the world's own two and the three
-/// a test holds its locks with are all of them. One more, and the pool that asks for it is told there is
-/// no connection after its ten seconds.
-const QUEUE_POOL: u32 = 7;
-
-fn tenant_body(name: &str) -> String {
+pub(super) fn tenant_body(name: &str) -> String {
     serde_json::json!({ "name": name }).to_string()
 }
 
 /// What the platform's chain gained after its first `skip` entries: each entry's action, and for a tenant's
 /// creation the name it was created with.
-async fn chain_since(world: &World, skip: usize) -> Vec<String> {
+pub(super) async fn chain_since(world: &World, skip: usize) -> Vec<String> {
     let audit = world.platform_audit().await;
     audit[skip..]
         .iter()
@@ -1027,10 +1094,12 @@ async fn chain_since(world: &World, skip: usize) -> Vec<String> {
 }
 
 #[test]
-fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_for_the_row_before_it() {
+fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_before_it() {
     ownrmm_db::testing::run(async {
-        let Some(owned) = World::start_with_pool(roomy_bounds(), QUEUE_POOL).await else { return };
+        // The default pool of four: one operator's queue holds one of its connections, however long it is.
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
         let world = &owned;
+        let turns = &world.state().0.turns;
         let locks = world.database.connect(3).await;
         let ada = world.operator("ada", true).await;
         let (first, second) = (world.session(&ada).await, world.session(&ada).await);
@@ -1039,22 +1108,26 @@ fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_for_the_row_before_i
         // A change of the operator is held in its transaction: it has done everything but commit, and waits
         // for the platform's head, which the test holds. The operator signs out of that session. More
         // changes then arrive through the same session, each from another address, and one through the
-        // operator's other session. Each is seen waiting before the next is sent, so the order in which
-        // they asked is known; with the held change they are six of the pool's seven connections.
+        // operator's other session. Each is seen waiting for the operator's turn, by the server's own
+        // count, before the next is sent, so the order in which they asked is known. Five wait, and the
+        // server holds one connection for all six: the held change's.
         let mut head = PlatformTx::begin(&locks).await.expect("a transaction");
         head.lock_audit_chain().await.expect("the head");
         let held = flight(world, "POST", TENANTS_PATH, &first, Some(&tenant_body("Held")));
         until_waiting(&locks, 1).await;
         let signing_out = flight(world, "DELETE", SESSION_PATH, &first, None);
-        until_waiting(&locks, 2).await;
+        until_queued(world, &ada, 1).await;
         let mut later = Vec::new();
-        for (sent, client) in (0_u64..).zip(ELSEWHERE) {
+        for (sent, client) in (0_usize..).zip(ELSEWHERE) {
             let body = tenant_body(&format!("Later {sent}"));
             later.push(flight_from(world, client, "POST", TENANTS_PATH, &first, Some(&body)));
-            until_waiting(&locks, 3 + sent).await;
+            until_queued(world, &ada, 2 + sent).await;
         }
         let beside = flight_from(world, ELSEWHERE[0], "POST", TENANTS_PATH, &second, Some(&tenant_body("Beside")));
-        until_waiting(&locks, 6).await;
+        until_queued(world, &ada, 5).await;
+        assert_eq!((turns.held(), turns.waiting()), (1, 5));
+        assert_eq!(waiting_for_a_lock(&locks).await, 1, "one of the operator's requests is at a row");
+        assert_eq!(in_a_transaction(&locks).await, 2, "the test's hold on the head, and the held change");
 
         // The held change ends. The sign-out waited for it alone: the changes that asked after the sign-out
         // waited for the sign-out, and are answered as the gate would answer them now.
@@ -1073,14 +1146,24 @@ fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_for_the_row_before_i
             ["tenant.create Held", "operator.sign_out", "tenant.create Beside"],
             "none of the changes that asked after the sign-out committed ahead of it"
         );
+        until("the operator's turn is given back", || turns.remembered() == 0).await;
 
-        // The same for a disabling, which no route does yet (`P1.2o`): the test's own transaction disables
-        // the operator while a change through the session that is left is held, and more keep arriving.
+        // A disabling, which no route does yet (`P1.2o`): the test's own transaction disables the operator,
+        // from outside the server's turns, as `ownrmm-cli` or another operator's change would. A change
+        // through the session that is left is held in its transaction, and more of the operator's wait for
+        // their turn. The disabling waits for no turn: at the operator's row it meets the one change that
+        // is in flight, and nothing else of that operator's.
         let before = world.platform_audit().await.len();
         let mut head = PlatformTx::begin(&locks).await.expect("a transaction");
         head.lock_audit_chain().await.expect("the head");
         let held = flight(world, "POST", TENANTS_PATH, &second, Some(&tenant_body("Held again")));
         until_waiting(&locks, 1).await;
+        let mut later = Vec::new();
+        for (sent, client) in (0_usize..).zip(ELSEWHERE) {
+            let body = tenant_body(&format!("Too late {sent}"));
+            later.push(flight_from(world, client, "POST", TENANTS_PATH, &second, Some(&body)));
+            until_queued(world, &ada, 1 + sent).await;
+        }
         let disabling = tokio::spawn({
             let (locks, operator, now_ms) = (locks.clone(), ada.id.clone(), world.now_ms());
             async move {
@@ -1090,23 +1173,20 @@ fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_for_the_row_before_i
                 disabled
             }
         });
+        // Two wait for a lock: the held change at the head, and the disabling at the operator's row. The
+        // three that asked before the disabling are still waiting for their turn, and are not at the row.
         until_waiting(&locks, 2).await;
-        let mut later = Vec::new();
-        for (sent, client) in (0_u64..).zip(ELSEWHERE) {
-            let body = tenant_body(&format!("Too late {sent}"));
-            later.push(flight_from(world, client, "POST", TENANTS_PATH, &second, Some(&body)));
-            until_waiting(&locks, 3 + sent).await;
-        }
+        assert_eq!((turns.held(), turns.waiting_for(&ada.id)), (1, 3));
         drop(head);
         assert_eq!(landed(held).await.status, 201);
         assert!(disabling.await.expect("the task"), "the operator is disabled");
-        // A disabling changes the operator's row, so nothing is asserted about the order in which those
-        // behind it are answered (MT-95): only that each waited for it and found it.
+        // Each of those that waited for a turn is given it after the held change, comes to the row behind
+        // the disabling, and finds it: also the three that had asked before it was made.
         let mut answers = Vec::new();
         for flight in later {
             answers.push(landed(flight).await.status);
         }
-        assert_eq!(answers, [401, 401, 401], "a change that asked after the disabling committed ahead of it");
+        assert_eq!(answers, [401, 401, 401], "a change committed ahead of a disabling that was waiting for the row");
         assert_eq!(chain_since(world, before).await, ["tenant.create Held again"]);
         assert_eq!(status_of(world, "GET", SESSION_PATH, &second).await, 401);
         locks.close().await;
@@ -1115,41 +1195,43 @@ fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_for_the_row_before_i
 }
 
 #[test]
-fn mt_95_one_operators_changes_sign_in_and_sign_out_end_in_the_order_they_asked_for_the_row() {
+fn mt_95_one_operators_changes_sign_in_and_sign_out_end_in_the_order_they_asked() {
     ownrmm_db::testing::run(async {
-        let Some(owned) = World::start_with_pool(roomy_bounds(), QUEUE_POOL).await else { return };
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
         let world = &owned;
         let locks = world.database.connect(3).await;
         let ada = world.operator("ada", true).await;
         let (first, second) = (world.session(&ada).await, world.session(&ada).await);
         let before = world.platform_audit().await.len();
 
-        // The operator's row is held by a transaction that only locks it, as a change in flight does. Two
-        // changes arrive, through two sessions and from two addresses; then a sign-in of the same operator;
-        // then a sign-out of the first session; then one more change through that session. Each is seen
-        // waiting before the next is sent: they are five of the pool's seven connections.
+        // The operator's row is held from outside the server's turns, by a transaction that only locks it.
+        // A change arrives, takes the operator's turn and waits for the row. Then another change, through
+        // another session and from another address; then a sign-in of the same operator; then a sign-out
+        // of the first session; then one more change through that session. Each of those four is seen
+        // waiting for the turn before the next is sent.
         let mut holder = PlatformTx::begin(&locks).await.expect("a transaction");
         assert!(holder.lock_operator(&ada.id).await.expect("the lock").is_some());
         let one = flight(world, "POST", TENANTS_PATH, &first, Some(&tenant_body("One")));
         until_waiting(&locks, 1).await;
         let two = flight_from(world, ELSEWHERE[0], "POST", TENANTS_PATH, &second, Some(&tenant_body("Two")));
-        until_waiting(&locks, 2).await;
+        until_queued(world, &ada, 1).await;
         let signing_in = {
             let body = World::sign_in_body(&ada, &ada.password, &world.next_code(&ada));
             let address = world.server.address(Listener::Operator);
             let request = World::build("POST", SESSION_PATH, None, Some(&body)).mark(OPERATOR_MARK).from(ELSEWHERE[1]);
             tokio::spawn(async move { send(address, &request).await })
         };
-        until_waiting(&locks, 3).await;
+        until_queued(world, &ada, 2).await;
         let signing_out = flight(world, "DELETE", SESSION_PATH, &first, None);
-        until_waiting(&locks, 4).await;
+        until_queued(world, &ada, 3).await;
         let late = flight_from(world, ELSEWHERE[2], "POST", TENANTS_PATH, &first, Some(&tenant_body("Late")));
-        until_waiting(&locks, 5).await;
+        until_queued(world, &ada, 4).await;
+        assert_eq!(waiting_for_a_lock(&locks).await, 1, "one of the operator's requests is at the row");
         assert_eq!(world.platform_audit().await.len(), before, "nothing commits while the row is held");
 
         // The row is let go. Both changes commit, one after the other; the sign-in is next and makes a
         // session; the sign-out ends the first session; and the change that asked after it is refused.
-        // Nothing here changed the operator's row, so the order is the order of asking (MT-95).
+        // The order is the order in which they asked for the turn, and it is strict (MT-95).
         drop(holder);
         assert_eq!(landed(one).await.status, 201);
         assert_eq!(landed(two).await.status, 201);
@@ -1171,65 +1253,82 @@ fn mt_95_one_operators_changes_sign_in_and_sign_out_end_in_the_order_they_asked_
 }
 
 #[test]
-fn mt_95_one_operators_queue_can_hold_the_whole_pool_and_everyone_else_is_then_answered_503() {
+fn mt_95_one_operators_queue_holds_one_connection_and_everyone_else_is_answered() {
     ownrmm_db::testing::run(async {
-        // What the exclusive mode costs outside the row (MT-95, "What it costs everyone"; Q-83): a change
-        // that waits for its operator's row holds a connection while it waits, and the server has one pool.
-        let pool: u64 = 4;
+        // `P1.2w`'s measurement, turned round (Q-83). There, with a pool of four and four changes of one
+        // operator holding it, a read by another operator and that operator's own sign-out were each
+        // answered `503` after ten seconds. Here the pool is the same four, and three times as many of the
+        // operator's changes arrive as it has connections.
+        let pool: usize = 4;
         let Some(owned) = World::start_with_pool(roomy_bounds(), 4).await else { return };
         let world = &owned;
+        let turns = &world.state().0.turns;
         let locks = world.database.connect(3).await;
         let ada = world.operator("ada", true).await;
         let bea = world.operator("bea", false).await;
         let (adas, beas) = (world.session(&ada).await, world.session(&bea).await);
-        let before = count_of(world, "tenant.create").await;
+        let before = world.platform_audit().await.len();
 
-        // One change of the operator is held at the platform's head, and as many more of theirs arrive as
-        // the pool has connections left. Each takes one and waits for the operator's row.
+        // One change of the operator is held at the platform's head. Eleven more of theirs arrive, each
+        // seen waiting for the operator's turn before the next is sent.
         let mut head = PlatformTx::begin(&locks).await.expect("a transaction");
         head.lock_audit_chain().await.expect("the head");
-        let mut changes = Vec::new();
-        for sent in 0..pool {
-            let body = tenant_body(&format!("Queued {sent}"));
-            let client = ELSEWHERE[usize::try_from(sent).unwrap_or(0) % ELSEWHERE.len()];
-            changes.push(flight_from(world, client, "POST", TENANTS_PATH, &adas, Some(&body)));
-            until_waiting(&locks, sent + 1).await;
+        let held = flight(world, "POST", TENANTS_PATH, &adas, Some(&tenant_body("Held")));
+        until_waiting(&locks, 1).await;
+        let mut ahead = Vec::new();
+        for sent in 0..(3 * pool - 1) {
+            let body = tenant_body(&format!("Ahead {sent}"));
+            let client = ELSEWHERE[sent % ELSEWHERE.len()];
+            ahead.push(flight_from(world, client, "POST", TENANTS_PATH, &adas, Some(&body)));
+            until_queued(world, &ada, sent + 1).await;
         }
+        // The server holds one connection for the operator's queue of twelve: the held change's. The other
+        // transaction is the test's own hold on the head.
+        assert_eq!((turns.held(), turns.waiting()), (1, 3 * pool - 1));
+        assert_eq!(waiting_for_a_lock(&locks).await, 1);
+        assert_eq!(in_a_transaction(&locks).await, 2);
 
-        // The pool is full. Another operator's read, which takes no lock, and the first operator's own
-        // sign-out now wait for a connection, each at the gate, and are answered `503` when the pool's ten
-        // seconds are up: neither reaches a row.
+        // While the queue stands, another operator's read is answered at once, and so is the first
+        // operator's own read: neither waits for a connection, a row or a turn.
         let asked = Instant::now();
-        let reading = flight(world, "GET", SESSION_PATH, &beas, None);
-        let signing_out = flight(world, "DELETE", SESSION_PATH, &adas, None);
-        let read = landed(reading).await;
+        assert_eq!(status_of(world, "GET", SESSION_PATH, &beas).await, 200);
+        assert_eq!(status_of(world, "GET", SESSION_PATH, &adas).await, 200);
         let read_after = asked.elapsed();
-        assert_eq!(refusal(&read), refused(503, "unavailable"));
-        assert_eq!(refusal(&landed(signing_out).await), refused(503, "unavailable"));
-        let signed_out_after = asked.elapsed();
-        assert!(read_after >= Duration::from_secs(10), "the read was answered after {read_after:?}");
-        assert!(signed_out_after < Duration::from_secs(15), "the sign-out was answered after {signed_out_after:?}");
-        // Printed for whoever runs the test with `--nocapture`: the measurement Q-83 is decided on.
+        assert!(read_after < Duration::from_secs(5), "the reads were answered after {read_after:?}");
+        // The operator's own sign-out takes its place in the queue, and two more changes ask after it.
+        let signing_out = flight(world, "DELETE", SESSION_PATH, &adas, None);
+        until_queued(world, &ada, 3 * pool).await;
+        let mut after = Vec::new();
+        for (sent, client) in ELSEWHERE.into_iter().enumerate().take(2) {
+            let body = tenant_body(&format!("After {sent}"));
+            after.push(flight_from(world, client, "POST", TENANTS_PATH, &adas, Some(&body)));
+            until_queued(world, &ada, 3 * pool + 1 + sent).await;
+        }
+        assert_eq!((turns.held(), turns.waiting_for(&ada.id)), (1, 3 * pool + 2));
+        assert_eq!(in_a_transaction(&locks).await, 2, "the queue grew and the connections it holds did not");
         println!(
-            "pool of {pool} held by one operator: a read answered 503 after {read_after:?}, a sign-out after {signed_out_after:?}"
+            "pool of {pool}, one operator's queue of {}: two reads answered 200 in {read_after:?}",
+            turns.waiting() + 1
         );
-        assert_eq!(until_count(&locks, pool).await, pool, "the queue is as it was: nothing was lost");
 
-        // The held change ends, the queue drains in its own time, and the server answers everyone again.
+        // The held change ends. Those that asked before the sign-out commit, in the order they asked; the
+        // sign-out commits after them; and those that asked after it are answered `401`.
         drop(head);
-        for change in changes {
+        assert_eq!(landed(held).await.status, 201);
+        for change in ahead {
             assert_eq!(landed(change).await.status, 201);
         }
-        assert_eq!(count_of(world, "tenant.create").await, before + usize::try_from(pool).unwrap_or(0));
+        assert_eq!(landed(signing_out).await.status, 204);
+        for change in after {
+            assert_eq!(refusal(&landed(change).await), refused(401, "unauthenticated"));
+        }
+        let mut expected = vec!["tenant.create Held".to_owned()];
+        expected.extend((0..(3 * pool - 1)).map(|sent| format!("tenant.create Ahead {sent}")));
+        expected.push("operator.sign_out".to_owned());
+        assert_eq!(chain_since(world, before).await, expected, "the order asked");
+        until("nothing is kept for an operator with no request", || turns.remembered() == 0).await;
         assert_eq!(status_of(world, "GET", SESSION_PATH, &beas).await, 200);
-        assert_eq!(status_of(world, "DELETE", SESSION_PATH, &adas).await, 204);
         locks.close().await;
         owned.stop().await;
     });
-}
-
-/// How many connections wait for a lock, once that is `count`.
-async fn until_count(db: &Db, count: u64) -> u64 {
-    until_waiting(db, count).await;
-    waiting_for_a_lock(db).await
 }

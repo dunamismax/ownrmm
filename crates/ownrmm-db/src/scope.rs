@@ -8,7 +8,7 @@ use crate::audit::{self, AuditRecord};
 use crate::authority::{self, Held, Hold, ONE, Place};
 use crate::convert;
 use crate::cross_tenant::{self, Claimed};
-use crate::db::Db;
+use crate::db::{Db, RolledBack};
 use crate::error::{Error, ErrorKind};
 use crate::platform::Session;
 
@@ -258,6 +258,12 @@ impl TenantTx {
         audit::append_platform(&mut self.tx, &self.platform_audit).await?;
         self.tx.commit().await?;
         Ok(())
+    }
+
+    /// Ends the transaction without keeping anything of it, and returns when the database has said so, or
+    /// has failed the statement that was in flight, or cannot be heard: as [`crate::PlatformTx::rollback`].
+    pub async fn rollback(self) -> RolledBack {
+        RolledBack::from_sqlx(self.tx.rollback().await)
     }
 
     fn take_heads(&mut self) -> Result<(), Error> {

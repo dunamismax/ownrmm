@@ -34,8 +34,8 @@ pub mod testing;
 mod tests;
 
 pub use audit::{AuditRecord, ChainHead};
-pub use authority::{Hold, LockedSession};
-pub use db::Db;
+pub use authority::{Hold, LockedSession, Renewable};
+pub use db::{Db, RolledBack};
 pub use devices::{Device, NewDevice};
 pub use error::{Error, ErrorKind};
 pub use jobs::{Job, JobState, NewJob};
