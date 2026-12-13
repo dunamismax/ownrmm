@@ -12,6 +12,12 @@ publish.workspace = true
 ownrmm-proto.workspace = true
 ownrmm-agent-core.workspace = true
 
+# The provider comparison of P1.5a: each turns on the feature of the same name
+# in ownrmm-agent-core, and goes when that one does.
+[features]
+tls-aws-lc-rs = ["ownrmm-agent-core/tls-aws-lc-rs"]
+tls-ring = ["ownrmm-agent-core/tls-ring"]
+
 # The root [workspace.lints] tables, repeated with one change: `unsafe_code` is
 # "deny" here, not "forbid", so that the operating-system backends under src/os/
 # (and nothing else) can allow it. scripts/check-workspace.sh fails if these

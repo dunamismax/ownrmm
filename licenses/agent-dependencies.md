@@ -6,11 +6,22 @@ Add the row in the commit that adds the dependency. A dependency with no row her
 
 ## Direct dependencies
 
-**None yet.** The two agent crates depend only on the workspace's own `ownrmm-proto` and `ownrmm-policy`.
+One, since `P1.5a` (2026-12-13), and optional while that step compares the two TLS crypto providers: a build of the agent that names neither `tls-aws-lc-rs` nor `tls-ring` links none of it.
 
 | Crate | Used by | Why the agent needs it | What it brings in | Considered instead |
 | --- | --- | --- | --- | --- |
-| | | | | |
+| `rustls` | `ownrmm-agent-core` | The agent's TLS (D-10): one TLS 1.3 client that is the same on every operating system, verifies the server against roots the agent is given, and never reads a machine's trust store. Taken with `std` alone: without `tls12` nothing older than TLS 1.3 is compiled in (PR-2), and no provider comes unless a feature below names it | `rustls-pki-types`, `rustls-webpki`, `untrusted`, `once_cell`, and `subtle` and `zeroize`, which were here already | The operating system's TLS (Schannel, Secure Transport, OpenSSL): D-10 rules it out, and `scripts/check-workspace.sh` refuses each crate that reaches one. Writing TLS here: not something to write at all |
+
+## The two TLS crypto providers being compared
+
+`rustls` does no cryptography itself: a provider does. R-2 names two, and `P1.5a` builds the agent with each on every target to choose one. Neither is a direct dependency: each comes through a feature of `rustls`, turned on by a feature of `ownrmm-agent-core`. **The step ends with one of these rows moved into the table above and the other deleted, with its feature.** [rust-crates.md](rust-crates.md) lists every crate each brings.
+
+| Provider | Feature | Why the agent would need it | What it brings in | What it asks of a build |
+| --- | --- | --- | --- | --- |
+| `aws-lc-rs` `1.20.0` | `tls-aws-lc-rs` | Every primitive of a TLS 1.3 connection, with the post-quantum hybrid key exchange X25519MLKEM768 offered first. It is the provider `rustls` builds with by default | Linked: `aws-lc-rs` and `aws-lc-sys`, which is AWS-LC's C and assembly source (a 9.8 MB crate). At build time: `cc`, `cmake`, `dunce`, `find-msvc-tools`, `jobserver`, `pkg-config`, `shlex` | A C compiler on every target, which its own guide says must be clang-cl for `aarch64-pc-windows-msvc`. On `x86_64-pc-windows-msvc`, NASM, or else the 26 object files that ship assembled inside the crate. `AWS_LC_SYS_USE_SYSTEM=0`, or it links an AWS-LC it finds installed (`.cargo/config.toml` sets it) |
+| `ring` `0.17.14` | `tls-ring` | Every primitive of a TLS 1.3 connection with classical key exchange (X25519, P-256, P-384). No post-quantum key exchange: `rustls` `0.23.48` deprecated this provider for that reason | Linked: `ring` (Rust, C and assembly, a 1.5 MB crate), `getrandom` `0.2.17`, and on Windows `windows-sys` `0.52.0` with one import library. At build time: `cc`, `find-msvc-tools`, `shlex` | A C compiler on every target, which must be clang for `aarch64-pc-windows-msvc`. On `x86_64-pc-windows-msvc` it always links the 12 object files that ship assembled inside the crate: a build from the registry cannot assemble their source instead |
+
+What CI measured for each (build time, executable size, the tools each runner had, and the DLLs each Windows executable imports) is in the step's evidence in `BUILD.md`.
 
 ## Reaching the agent through `ownrmm-proto`
 

@@ -277,7 +277,10 @@ printf 'pub fn peek(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n' >> "$WORK/cra
 expect_fail "unsafe code in the server" "unsafe code lives only under"
 
 new_case
-sed 's|^fn main() {}$|#![allow(unsafe_code)]\nfn main() {}|' "$WORK/crates/ownrmm-agent/src/main.rs" > "$WORK/crates/ownrmm-agent/src/main.rs.new"
+{
+  printf '#![allow(unsafe_code)]\n'
+  cat "$WORK/crates/ownrmm-agent/src/main.rs"
+} > "$WORK/crates/ownrmm-agent/src/main.rs.new"
 mv "$WORK/crates/ownrmm-agent/src/main.rs.new" "$WORK/crates/ownrmm-agent/src/main.rs"
 expect_fail "the agent allowing unsafe outside src/os/" "unsafe code lives only under"
 

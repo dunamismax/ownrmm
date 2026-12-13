@@ -87,6 +87,15 @@ subtle = { version = "=2.6.1", default-features = false }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 rsa = { version = "=0.10.0", default-features = false, features = ["pkcs1v15"] }
 
+# The agent's TLS (P1.5a, D-10), in ownrmm-agent-core alone. rustls is taken
+# without its default features: no `tls12`, so the agent cannot speak anything
+# older than TLS 1.3 (PR-2), no `logging`, and no provider. The two providers
+# R-2 names are features of ownrmm-agent-core for as long as the comparison
+# lasts: `tls-aws-lc-rs` turns on rustls's `aws_lc_rs`, and `tls-ring` its
+# `ring`. Neither is a default. The step ends with one of them selected here
+# and the other gone.
+rustls = { version = "=0.23.49", default-features = false, features = ["std"] }
+
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"
 # ts-rs reads serde's attributes to name members as serde does, and warns about one it has no use for

@@ -11,6 +11,14 @@ publish.workspace = true
 [dependencies]
 ownrmm-proto.workspace = true
 ownrmm-policy.workspace = true
+rustls = { workspace = true, optional = true }
+
+# The two TLS crypto providers that P1.5a compares (R-2). Neither is a default,
+# so a build that names none links no TLS at all. CI builds the agent with each
+# one for every target. The step ends with one selected and these features gone.
+[features]
+tls-aws-lc-rs = ["dep:rustls", "rustls/aws_lc_rs"]
+tls-ring = ["dep:rustls", "rustls/ring"]
 
 [lints]
 workspace = true
