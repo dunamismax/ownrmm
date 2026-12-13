@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after the plan that followed `P1.2d`)
+
+**2026-12-13 · `P1.2w` done: one operator's changes run one at a time (Q-79).**
+
+- In three stages. The worker rewrote MT-95 and OA-77; a session the coordinator started read the rewrite and wrote its corrections into the rules; the worker then built it. Every change, and a sign-in, now takes its operator's row and its session's row exclusively. A sign-out and a disabling wait for the changes that asked before them, and the later ones are answered `401`. `PlatformTx::lock_actor_and` takes a second operator's row before the session's, for `P1.2o`, and `create_operator` works after the actor's rows, whichever identifier is the lower.
+- Two findings changed the plan. PostgreSQL keeps a row's queue only among requests that are already waiting: one that arrives as the row changes hands takes it first, and the one passed keeps its place. And a change that waits holds a connection, so one operator's queue can hold the pool: measured through the server, a read by another operator and a sign-out were each `503` after 10.0 seconds. The step's second and third criteria were reworded to what can be asserted on every run, the order for requests seen waiting, and the second gained the full-pool test. That is a criterion that proved wrong, not a lower bar.
+- Three questions are with the owner, each with a default the server is built to: Q-81 (a stricter order), Q-82 (a shorter wait under an operator's row) and Q-83 (a turn inside the server before a change takes a connection), which is decided before `P1.2o` starts. Notes are under `P1.2d`, `P1.2o`, `P1.2i`, `P1.4f`, `P1.6b` and `P2.7`.
+- A test database's web role has twelve connections, as the host's has. A test that parks `n` changes needs a server pool of `n + 2` inside that number, or a pool reports no connection after ten seconds (`AGENTS.md`, section 9).
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 2.4 to 3.5): the new socket test failed against `957f66f` with the later changes answered `201` ahead of the sign-out, and passes now; `cargo test --workspace` with the database required (ownrmm-db 58, ownrmm-server 111, none skipped), clippy, `check-workspace.sh`, `sqlx-prepare.sh --check`, the Windows type-check and `pnpm e2e:server` in Chromium passed. CI run `49148643629` for `28f1088`: passed in every job that started. The Rust gate (Linux), with the database required, passed `ownrmm-db` 58 and `ownrmm-server` 104 and 7; the Windows and macOS gates and both agent builds passed; "Console against a real server" passed 70 and skipped 5 in five projects, with 15 lines `ran`. **Next:** `P1.2d`, `P1.3a` and `P1.4a` on Track P, one at a time; Q-83 before `P1.2o`.
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2d`)
 
 **2026-12-13 · `P1.8e` done: CI runs the console's real-server tests, and a skipped one fails the job.**
