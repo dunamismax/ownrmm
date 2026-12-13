@@ -591,14 +591,15 @@ mod tests {
                     tokio::time::timeout(PATIENCE, waiter).await.expect("in time").expect("the task").expect("a turn");
                 assert_eq!(turns.held(), 1, "one holder at a time");
             }
-            for (passed, newcomer) in newcomers.into_iter().enumerate() {
-                until("the newcomers are all counted", || turns.waiting_for(&operator) == 40 - passed).await;
+            // The newcomers were spawned one after another, and tasks do not ask in the order they were
+            // spawned: the turn goes to whichever of them asked first, so each is taken as it comes.
+            until("the newcomers are all counted", || turns.waiting_for(&operator) == 40).await;
+            while !newcomers.is_empty() {
                 drop(held);
-                held = tokio::time::timeout(PATIENCE, newcomer)
-                    .await
-                    .expect("in time")
-                    .expect("the task")
-                    .expect("a turn");
+                until("a newcomer has the turn", || newcomers.iter().any(tokio::task::JoinHandle::is_finished)).await;
+                let next = newcomers.iter().position(tokio::task::JoinHandle::is_finished).expect("one is finished");
+                held = newcomers.remove(next).await.expect("the task").expect("a turn");
+                assert_eq!(turns.held(), 1, "one holder at a time");
             }
             drop(held);
             let got = order.lock().expect("the list").clone();
