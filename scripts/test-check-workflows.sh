@@ -201,6 +201,94 @@ new_case
 edit 's/^          persist-credentials: false$/          persist-credentials: true/m'
 expect_fail "a checkout told to keep its credential" "sets 'persist-credentials: false'"
 
+# 6. Images pinned by digest.
+PINNED='[a-z0-9./-]+\@sha256:[0-9a-f]{64} # [0-9][0-9.]*'
+OTHER_DIGEST="sha256:$(printf '%064d' 0 | tr 0 a)"
+
+new_case
+edit "s|^(        image: )$PINNED\$|\${1}postgres:18|m"
+expect_fail "a service image named by a major tag, which is moved at every release" "every image is pinned"
+
+new_case
+edit "s|^(        image: )$PINNED\$|\${1}postgres:18.1|m"
+expect_fail "a service image named by an exact tag, which can still be moved" "every image is pinned"
+
+new_case
+edit "s|^(        image: )$PINNED\$|\${1}postgres|m"
+expect_fail "a service image with no tag at all" "every image is pinned"
+
+new_case
+edit 's|^(        image: [a-z0-9./-]+)(\@sha256:[0-9a-f]{64} # )|${1}:18$2|m'
+expect_fail "a tag beside the digest, which names nothing the registry checks" "every image is pinned"
+
+new_case
+edit 's|^(        image: [a-z0-9./-]+\@sha256:[0-9a-f]{57})[0-9a-f]{7} # |$1 # |m'
+expect_fail "a service image pinned to a shortened digest" "every image is pinned"
+
+new_case
+edit 's|^(        image: [a-z0-9./-]+\@sha256:[0-9a-f]{64}) # [0-9][0-9.]*$|$1|m'
+expect_fail "a pinned image with no version recorded beside it" "every image is pinned"
+
+new_case
+edit 's|^(        image: )([a-z0-9./-]+\@sha256:[0-9a-f]{64})( # [0-9][0-9.]*)$|$1"$2"$3|m'
+expect_fail "a pinned image written in quotes" "every image is pinned"
+
+new_case
+edit "s|^(        image: )$PINNED\$|\$1\\\${{ matrix.image }}|m"
+expect_fail "a service image chosen by an expression" "every image is pinned"
+
+new_case
+edit "s|^(        image: )$PINNED\$|\$1>-\n          postgres:18|m"
+expect_fail "a service image written on the line after its key" "every image is pinned"
+
+new_case
+edit 's|^(    services:)$|$1\n      cache:\n        image: redis:8|m'
+expect_fail "a second service whose image is not pinned" "every image is pinned"
+
+new_case
+edit "s|^(    services:)\$|\$1\n      cache:\n        image: ghcr.io/example/cache\@$OTHER_DIGEST # 8.2.1|m"
+expect_pass "a second service pinned by digest, from another registry"
+
+new_case
+edit 's|^      postgres:\n((?:        #[^\n]*\n)*)        image: [^\n]*\n|      postgres: { image: postgres:18 }\n|m'
+expect_fail "a service written as a flow mapping" "every image is pinned"
+
+new_case
+edit 's|^        image: |        "image": |m'
+expect_fail "an image under a quoted key" "every image is pinned"
+
+new_case
+edit 's|^(    timeout-minutes: 10)$|$1\n    container: ubuntu:24.04|m'
+expect_fail "a job's container named in one word" "a job's container is written as a block"
+
+new_case
+edit 's|^(    timeout-minutes: 10)$|$1\n    container:\n      image: ubuntu:24.04|m'
+expect_fail "a job's container whose image is not pinned" "every image is pinned"
+
+new_case
+edit "s|^(    timeout-minutes: 10)\$|\$1\n    container:\n      image: ubuntu\@$OTHER_DIGEST # 24.04|m"
+expect_pass "a job's container pinned by digest"
+
+new_case
+edit 's|^(    services:)$|$1\n      # image: postgres:18 was here until P1.2p.|m'
+expect_pass "an unpinned image named only in a comment"
+
+new_case
+edit 's|^(        run: cargo fmt --check)$|$1 # not the image: postgres:18|m'
+expect_pass "an unpinned image named only in a comment after a command"
+
+new_case
+edit 's|^(        run: )(cargo fmt --check)$|${1}docker run --rm postgres:18 true \&\& $2|m'
+expect_fail "a step that starts a container itself" "no step starts a container itself"
+
+new_case
+edit 's|^(        run: )(cargo fmt --check)$|${1}podman pull postgres:18 \&\& $2|m'
+expect_fail "a step that pulls an image itself" "no step starts a container itself"
+
+new_case
+edit 's|^(        run: cargo fmt --check)$|$1 # as docker run would|m'
+expect_pass "a container tool named only in a comment"
+
 new_case
 rm "$WORK/.github/workflows/"*
 expect_fail "no workflow at all" "no workflow under"

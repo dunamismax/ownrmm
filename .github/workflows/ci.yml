@@ -11,6 +11,8 @@
 #   - No toolchain version is written here. Rust comes from rust-toolchain.toml,
 #     Node from web/.node-version, pnpm from packageManager in web/package.json.
 #   - The token is read-only, and the workflow uses no secret.
+#   - Every container image is pinned to a digest, with the version it runs in
+#     a comment.
 name: CI
 
 on:
@@ -110,7 +112,12 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:18
+        # The official image, named by the digest of its index: a tag is moved at
+        # every release, and a digest cannot be. The comment records the server
+        # version this digest runs, and a step below fails unless the server
+        # agrees. Read from Docker Hub on 2026-12-13, when the tags 18 and 18.7
+        # named it. AGENTS.md section 7 says how to review a newer one.
+        image: postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 # 18.7
         env:
           # A database that exists only for this job, on a runner that is
           # thrown away after it: no password to keep.
@@ -155,11 +162,15 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Check the test database is PostgreSQL 18
+      # The image line above records one server version beside the digest. A digest
+      # that runs another server, or a record nobody updated, fails here.
+      - name: Check the test database is the PostgreSQL the image line records
         run: |
+          recorded="$(awk '$1 == "image:" && $2 ~ /^postgres@sha256:/ { print $4 }' .github/workflows/ci.yml)"
           version="$(psql "$OWNRMM_TEST_DATABASE_URL" -At -c 'show server_version')"
-          echo "PostgreSQL $version"
-          [[ "$version" == 18.* ]]
+          echo "PostgreSQL $version (the image line records $recorded)"
+          [[ "$recorded" == 18.* ]]
+          [[ "$version" == "$recorded" || "$version" == "$recorded "* ]]
 
       - name: cargo test
         run: cargo test --workspace --locked

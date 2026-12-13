@@ -103,7 +103,7 @@ Approval for one owner-gated action does not carry over to the next.
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run; `./scripts/check-workspace.sh`; and `./scripts/sqlx-prepare.sh --check` when a query or a migration changed. End a pipeline that judges a command with the command itself, or set `pipefail`: `cargo clippy ... | tail` exits 0 whatever clippy said.
     - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings && cargo test -p ownrmm-proto --all-features --locked`; regenerate `web/src/lib/api/types.ts` ([section 7](#7-commands)) when an operator API type changed; and run the web gate as well: a wire change touches both sides. After changing a decoder, run the fuzz target for a few minutes. After changing a WebAuthn fixture or a rule of `docs/spec/operator-accounts.md` that one proves, run the three `node` checks of [section 7](#7-commands).
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`.
-    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it. So does a file outside `crates/` that Rust code newly embeds: the same test fails until its rule names `rust`. After changing the site's Caddy fragment, build `site/` and run `deploy/site/try-fragment.sh`.
+    - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it. So does a file outside `crates/` that Rust code newly embeds: the same test fails until its rule names `rust`. So do a script that a job newly runs and a file that `scripts/check-workflows.sh` newly reads: the same test fails until the rule names that job's area. After changing the site's Caddy fragment, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs and prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/` prose, `licenses/`):** no test suite required. The exception is `docs/spec/multi-tenancy.md`, which `authz.rs` embeds: after changing its section 10, run `cargo test -p ownrmm-server --locked`.
 
     Fix a failure forward with a new commit before pushing.
@@ -342,9 +342,9 @@ From the repository root. Each needs only `bash`, `git`, `perl` and the tool it 
 ```sh
 shellcheck scripts/*.sh deploy/site/*.sh
 actionlint                        # the workflows
-./scripts/check-workflows.sh      # pinned actions, a read-only token, no secret, no repeated toolchain version
-./scripts/test-check-workflows.sh # proves that check fails when it should (30 cases)
-./scripts/test-ci-filter.sh       # the path filter's rules, that every tracked file has one, and that every file Rust code embeds starts the Rust jobs (70 cases)
+./scripts/check-workflows.sh      # pinned actions and images, a read-only token, no secret, no repeated toolchain version
+./scripts/test-check-workflows.sh # proves that check fails when it should (51 cases)
+./scripts/test-ci-filter.sh       # the path filter's rules, that every tracked file has one, that every file Rust code embeds starts the Rust jobs, and that every script a job runs starts that job (82 cases)
 ./scripts/test-pe-machine.sh      # the PE header reader CI checks the Windows agent builds with (9 cases)
 git diff --name-only origin/main | ./scripts/ci-filter.sh    # which jobs a change would start
 gh run list --limit 3             # what CI made of the last pushes
@@ -357,16 +357,29 @@ gh run view <run-id> --log-failed # why a run failed
 | --- | --- | --- |
 | Path filter | Always | `scripts/test-ci-filter.sh`, then `scripts/ci-filter.sh` against the commit of the last run that passed |
 | Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `scripts/check-workflows.sh`, and the tests of the checks |
-| Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a `postgres:18` service and the database tests required to run; clippy and the tests of `ownrmm-proto` again with every feature on; `scripts/sqlx-prepare.sh --check`; `scripts/check-workspace.sh` and its test |
+| Rust gate (Linux) | `rust` | `cargo fmt`, clippy and the tests, with `OWNRMM_TEST_DATABASE_URL` set to a service that runs the official PostgreSQL 18 image, pinned by digest, a check that the server is the version recorded beside the digest, and the database tests required to run; clippy and the tests of `ownrmm-proto` again with every feature on; `scripts/sqlx-prepare.sh --check`; `scripts/check-workspace.sh` and its test |
 | Rust gate (Windows), (macOS) | `rust` | Clippy and the tests |
 | Agent build (`x86_64-pc-windows-msvc`), (`aarch64-pc-windows-msvc`) | `rust` | A release build of `ownrmm-agent`, and a check of the processor in the executable's own header |
 | Web gate | `web` | `pnpm check`, `lint`, `test`, `build`, and `pnpm e2e` in all five browser projects, for `web/` and then for `site/`; and a check that `site/` pins the Node, pnpm and packages that `web/` pins |
 
 - **The filter compares a push with the last run that passed,** not with the push before it. A failure is therefore not forgotten by a prose-only push after it: the jobs keep running, and failing, until a push fixes them. A push of prose alone after a passing run starts only the filter.
 - **A file outside `crates/` that Rust code embeds starts the Rust jobs as well as its own area's:** `docs/spec/multi-tenancy.md` (`authz.rs`), `web/src/lib/api/types.ts` (`api.rs`) and `web/scripts/lib/security-headers.js` (`headers.rs`). `scripts/test-ci-filter.sh` reads the Rust sources for `include_str!`, `include_bytes!`, `include!`, `#[path]` and sqlx's `migrate!` and `query_file!`, and fails while an embedded file has no rule that names `rust`. It does not see a file that a test opens when it runs: embed it.
+- **A script a job runs starts that job, and so does a file the workflow check reads.** `scripts/ci-rust-toolchain.sh` and `scripts/pe-machine.sh` start the Rust jobs as well as the ops job; `rust-toolchain.toml`, `web/.node-version` and `web/package.json` start the ops job as well as their own. `scripts/test-ci-filter.sh` reads each job's `if:` and the scripts it runs, directly or through another script, and runs `scripts/check-workflows.sh` in a tree of only the files that start the ops job. It does not see a script whose name is put together when the job runs, or a file that another script reads.
 - **The filter defaults to all jobs for unclassified inputs.** A path with no rule, a change under `.github/`, a base commit it cannot trust, and a comparison git cannot make all start every job.
 - **A workflow names no toolchain version.** `scripts/ci-rust-toolchain.sh` installs what `rust-toolchain.toml` pins; Node comes from `web/.node-version` and pnpm from `packageManager`. Each job checks that the version it got is the pinned one.
-- **Adding a job:** pin each action to a commit with its release in a comment (`gh api repos/<owner>/<name>/commits/<tag> --jq .sha`), give `scripts/ci-filter.sh` a rule for the paths that should start it, and add a row above. A job that needs a secret is refused by `scripts/check-workflows.sh` until the owner approves it and the check names the exception (`P4.4`).
+- **A container image is pinned by digest, with the version it runs in a comment:** `image: name@sha256:<digest> # 1.2.3`, on one line. `scripts/check-workflows.sh` refuses a tag, a job's `container` written in one word, and a step that starts a container itself (`docker`, `podman` or `nerdctl`), since no line would pin its image. CI's PostgreSQL is the official image's index, read from Docker Hub on 2026-12-13, when the tags `18` and `18.7` named it; the Rust gate fails unless the server reports the recorded version.
+- **Moving the PostgreSQL image** (run on the owner's Mac, 2026-12-13, `P1.2p`). These need Docker and the network; reading the registry needs no account.
+
+  ```sh
+  docker buildx imagetools inspect postgres:18      # the index digest the tag names now, and each platform's manifest; pulls nothing
+  docker buildx imagetools inspect postgres:18.<minor> --format '{{.Manifest.Digest}}'   # the exact tag names the same digest
+  gh api repos/docker-library/official-images/contents/library/postgres --jq .content | base64 -d   # the official list: the same tags, and the commit the image's revision annotation names
+  docker run --rm --platform linux/amd64 postgres@sha256:<digest> sh -c 'uname -m; postgres --version'   # the version to record
+  docker image rm postgres@sha256:<digest>
+  ```
+
+  Change the digest and the version together on the one line of `.github/workflows/ci.yml`, and say in the commit where and when the digest was read. The push starts every job, and the Rust gate (Linux) is the proof. Nothing announces a newer image: look when PostgreSQL publishes a minor release, and when the host's cluster moves (Q-65).
+- **Adding a job:** pin each action to a commit with its release in a comment (`gh api repos/<owner>/<name>/commits/<tag> --jq .sha`) and each image to a digest with its version in a comment, give `scripts/ci-filter.sh` a rule for the paths that should start it, and add a row above. A job that needs a secret is refused by `scripts/check-workflows.sh` until the owner approves it and the check names the exception (`P4.4`).
 
 ### The public site's deploy
 
@@ -563,6 +576,7 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **Two answers written in different seconds are not the same bytes.** hyper adds `Date` from the system clock, and no code of the server sets it. Compare answers with `client::same_answer`, which checks each `Date` and then sets it; never compare `reply.headers` as sent. To prove a comparison holds across a second, wait with `client::second_after`; do not rerun until it passes (`P1.2t`).
 - **A long specification page is cut off when it is fetched as a page.** WebAuthn came back cut at section 7.2, step 7, at every offset (`P1.2c`). Before citing a step number, read the whole page: `curl` its dated URL and strip the tags.
 - **A process substitution hides its command's failure.** `done < <(git diff ...)` reads a failed diff as an empty list, and CI's filter then started no job (`P1.2f`). Write the output to a file and test the command's exit status.
+- **`IFS=$'\t' read` joins two tabs into one separator,** because a tab is whitespace to bash. A line with an empty field in the middle shifts every later field left. Print a placeholder (`-`) for an empty field (`P1.2p`).
 
 - **Every new connection takes a place among those waiting for headers, and every request with a body takes one among the arriving bodies.** A test that holds a stage at its bound sets its holders up after everything else it sends, or its own next request displaces one. Where the order matters, wait on `room.occupied()` between arrivals.
 - **hyper drops a request when its client closes the connection** (`half_close` is off). The handler's future is cancelled at its next await and writes nothing more, its audit entry included.
@@ -609,7 +623,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 - **Headers:** a strict Content-Security-Policy (`default-src 'self'`, `script-src 'self'`, `style-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, a restrictive `Permissions-Policy`, and `Strict-Transport-Security`.
 - **Every operator action that changes anything is written to the audit log,** and the log cannot be edited through the server.
 - **Secrets never enter Git.** Database credentials, the session secret, SMTP and webhook secrets and signing credentials live in root-only files on the host, CI's secret store, or an untracked local `.env`.
-- **CI is part of the attack surface.** Third-party actions are pinned to a commit, the workflow's token is read-only by default, and only a job that signs can reach signing credentials, and only from `main`. `scripts/check-workflows.sh` holds the first two in CI, and refuses any secret until the signing job exists.
+- **CI is part of the attack surface.** Third-party actions are pinned to a commit and container images to a digest, the workflow's token is read-only by default, and only a job that signs can reach signing credentials, and only from `main`. `scripts/check-workflows.sh` holds the first three in CI, and refuses any secret until the signing job exists.
 - **OwnRMM sends nothing to this project or to anyone else.** No telemetry, no update check against a third party, no analytics.
 
 ## 12. Repository boundaries
@@ -678,7 +692,7 @@ Pin every version exact (`rust-toolchain.toml`, `Cargo.lock` with `--locked`, `.
 | GitHub Actions | `actions/checkout` `v7.0.1`, `actions/cache` `v6.1.0`, `actions/setup-node` `v7.2.0`, `pnpm/action-setup` `v6.1.1`, each by commit id (read 2026-12-10) | `.github/workflows/ci.yml` |
 | actionlint | `1.7.12` in CI, with its SHA-256 | `scripts/ci-install-actionlint.sh` |
 | TLS crypto provider | Not decided. rustls defaults to `aws-lc-rs`, which needs cmake to build; `ring` is the alternative (rustls documentation, read 2026-12-10) | `P1.5` for the agent |
-| PostgreSQL | `18` (`18.7` on the owner's Mac, where `P0.6`'s tests ran) | The host cluster; `postgres:18` in CI and the Docker Compose kit |
+| PostgreSQL | `18` (`18.7` on the owner's Mac, where `P0.6`'s tests ran) | The host cluster; in CI the official image by digest (`18.7`, read 2026-12-13), in `.github/workflows/ci.yml`; the Docker Compose kit pins its own (`P5.3`) |
 | Caddy | The host's own build, with its rate-limiting plugin | The host; the Docker Compose kit pins its own |
 | WiX | Pinned when the installer is built | `installer/` (`P4.4`) |
 | `jq`, `shellcheck`, `perl` | Any recent version (`jq` `1.8.2` and `shellcheck` `0.11.0` on the owner's Mac; CI uses its runner's) | Not pinned: `scripts/check-workspace.sh` uses only basic `jq`, and `scripts/test-check-workflows.sh` only basic `perl` |

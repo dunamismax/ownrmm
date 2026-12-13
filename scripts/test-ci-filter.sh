@@ -3,9 +3,10 @@ set -euo pipefail
 
 # Proves scripts/ci-filter.sh selects the jobs it should. It checks each rule
 # on its own paths, that every file tracked in this repository has a rule,
-# that every file the Rust sources embed starts the Rust jobs, and, in scratch
-# repositories, that --base falls back to every job whenever the comparison
-# cannot be trusted or cannot be made. It reads the working tree as it is, so
+# that every file the Rust sources embed starts the Rust jobs, that every
+# script a job runs starts that job, that the workflow check reads only files
+# that start its job, and, in scratch repositories, that --base falls back to
+# every job whenever the comparison cannot be trusted or cannot be made. It reads the working tree as it is, so
 # another session's unfinished edits do not change what it proves. It runs
 # offline in a few seconds, needs bash, git and perl, and CI runs it before it
 # trusts the filter's answer.
@@ -58,13 +59,15 @@ expect_jobs "a crate manifest" "true false false" crates/ownrmm-db/Cargo.toml
 expect_jobs "a migration" "true false false" crates/ownrmm-db/migrations/0001_tenants.sql
 expect_jobs "the root manifest" "true false false" Cargo.toml
 expect_jobs "the lockfile" "true false false" Cargo.lock
-expect_jobs "the toolchain pin" "true false false" rust-toolchain.toml
+expect_jobs "the toolchain pin, which the workflow check reads too" "true false true" rust-toolchain.toml
 expect_jobs "the formatter settings" "true false false" rustfmt.toml
 expect_jobs "the root clippy settings" "true false false" clippy.toml
 expect_jobs "a pure crate's clippy settings" "true false false" crates/ownrmm-policy/clippy.toml
 expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-abc.json
 expect_jobs "a console source file" "false true false" web/src/routes/+page.svelte
-expect_jobs "the console's Node pin" "false true false" web/.node-version
+expect_jobs "the console's Node pin, which the workflow check reads too" "false true true" web/.node-version
+expect_jobs "the console's manifest, where the workflow check reads the pnpm pin" "false true true" web/package.json
+expect_jobs "the site's pins, which only the web gate reads" "false true false" site/.node-version site/package.json
 expect_jobs "the console's lockfile" "false true false" web/pnpm-lock.yaml
 expect_jobs "the public site" "false true false" site/src/routes/+page.svelte
 expect_jobs "a repository script" "false false true" scripts/ci-filter.sh
@@ -77,6 +80,9 @@ expect_jobs "the workspace check is run by the Rust gate" "true false true" scri
 expect_jobs "the workspace check's own test" "true false true" scripts/test-check-workspace.sh
 expect_jobs "the sqlx metadata check is run by the Rust gate" "true false true" scripts/sqlx-prepare.sh
 expect_jobs "the installer of the tool it needs" "true false true" scripts/ci-install-sqlx-cli.sh
+expect_jobs "the toolchain installer every Rust job runs" "true false true" scripts/ci-rust-toolchain.sh
+expect_jobs "the PE header reader the agent builds run" "true false true" scripts/pe-machine.sh
+expect_jobs "the PE header reader's test, which only the ops job runs" "false false true" scripts/test-pe-machine.sh
 expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-0000.json
 expect_jobs "a migration" "true false false" crates/ownrmm-db/migrations/0001_platform.sql
 expect_jobs "the provisioning templates" "true false false" crates/ownrmm-db/provision/cluster.sql
@@ -502,6 +508,235 @@ crates/a/src/odd.rs:3: cannot tell what this embeds: include_str!(\"/etc/hosts\"
 # unfinished edit can leave it, is skipped and not an error.
 rm "$EMBED/crates/a/src/odd.rs"
 expect_text "a tracked source deleted from the working tree is skipped" "" "$(embedded_without_rust "$EMBED")"
+
+# Every script a job runs starts that job. A job is started by the areas its
+# `if:` names (needs.filter.outputs.rust, and so on), and a script it runs is
+# its input wherever the script sits: the Rust jobs install their toolchain
+# with a script under scripts/, which is the ops job's to every other rule.
+# The scan below reads the workflows, so a script a job runs tomorrow fails
+# here until the filter has a rule for it.
+#
+# What the scan follows: each scripts/NAME in a job's lines, comments left
+# out, and each scripts/NAME in such a script's own lines, and so on. A longer
+# path that exists (web/scripts/NAME) is that file and not a repository
+# script. It prints `needs`, the job's areas, the script, and how the job
+# reaches it; or `unreadable` and a job whose `if:` names no area, since the
+# test cannot say when that job runs. A job with no `if:` always runs, and
+# needs no rule. It does not see a script whose name is put together when the
+# job runs.
+JOBS="$SCRATCH/job-scripts.pl"
+cat > "$JOBS" << 'PERL'
+use strict;
+use warnings;
+
+my $root = shift @ARGV;
+
+sub lines_of {
+  my ($path) = @_;
+  open(my $handle, '<', $path) or return ();
+  my @lines = <$handle>;
+  close $handle;
+  chomp @lines;
+  return @lines;
+}
+
+# The repository scripts one line names, comments left out.
+sub scripts_in {
+  my ($line) = @_;
+  return () if $line =~ /^\s*#/;
+  $line =~ s/\s#.*$//;
+  my @found;
+  while ($line =~ m{((?:[A-Za-z0-9_.-]+/)*)scripts/([A-Za-z0-9_.-]+)}g) {
+    my ($before, $name) = ($1, $2);
+    $name =~ s/\.+$//;
+    my $prefix = join '/', grep { $_ ne '' && $_ ne '.' && $_ ne '..' } split m{/}, $before;
+    next if $prefix ne '' && -f "$root/$prefix/scripts/$name";
+    push @found, "scripts/$name" if -f "$root/scripts/$name";
+  }
+  return @found;
+}
+
+my $directory = "$root/.github/workflows";
+opendir(my $listing, $directory) or exit 0;
+my @workflows = map { "$directory/$_" } sort grep { /\.ya?ml$/ } readdir $listing;
+closedir $listing;
+for my $workflow (@workflows) {
+  my ($in_jobs, $job, @order, %areas, %conditional, %direct) = (0);
+  for my $line (lines_of($workflow)) {
+    if ($line =~ /^jobs:\s*$/) { $in_jobs = 1; next; }
+    $in_jobs = 0 if $line =~ /^[^\s#]/;
+    next unless $in_jobs;
+    if ($line =~ /^  ([A-Za-z0-9_-]+):\s*$/) {
+      $job = $1;
+      push @order, $job;
+      next;
+    }
+    next unless defined $job;
+    if ($line =~ /^    if:(.*)$/) {
+      my $condition = $1;
+      $condition =~ s/\s#.*$//;
+      $conditional{$job} = 1;
+      $areas{$job}{$_} = 1 for $condition =~ /needs\.filter\.outputs\.([A-Za-z0-9_]+)/g;
+    }
+    $direct{$job}{$_} = 1 for scripts_in($line);
+  }
+  for my $name (@order) {
+    next unless $conditional{$name};
+    my @needs = sort keys %{ $areas{$name} || {} };
+    if (!@needs) {
+      print "unreadable\t-\t-\tjob $name\n";    # bash reads two tabs together as one
+      next;
+    }
+    my %via = map { $_ => "job $name" } keys %{ $direct{$name} || {} };
+    my @queue = sort keys %via;
+    while (defined(my $script = shift @queue)) {
+      for my $line (lines_of("$root/$script")) {
+        for my $next (scripts_in($line)) {
+          next if exists $via{$next};
+          $via{$next} = "$via{$script}, through $script";
+          push @queue, $next;
+        }
+      }
+    }
+    print "needs\t@needs\t$_\t$via{$_}\n" for sort keys %via;
+  }
+}
+PERL
+
+job_scripts_in() {
+  perl "$JOBS" "$1"
+}
+
+# Prints one line for each script under the given root that a job runs and
+# that would not start the job, and for each job the scan cannot place.
+job_scripts_without_their_job() {
+  local root="$1" kind needs script via rule area
+  while IFS=$'\t' read -r kind needs script via; do
+    if [[ "$kind" != needs ]]; then
+      echo "$via: cannot tell which areas start this job"
+      continue
+    fi
+    rule="$(printf '%s\n' "$script" | "$FILTER" --explain 2> /dev/null | cut -f 1)"
+    [[ "$rule" == everything ]] && continue
+    for area in $needs; do
+      case " $rule " in
+        *" $area "*) ;;
+        *) echo "$via runs $script and starts on '$area', but the filter calls the script '$rule'" ;;
+      esac
+    done
+  done < <(job_scripts_in "$root")
+}
+
+cases=$((cases + 1))
+reached="$(job_scripts_in "$ROOT")"
+missing="$(job_scripts_without_their_job "$ROOT")"
+count="$(printf '%s' "$reached" | grep -c '^needs' || true)"
+if [[ "$count" -eq 0 ]]; then
+  failures=$((failures + 1))
+  echo "FAIL  every script a job runs starts that job: the scan found no script in any job, so it proves nothing"
+elif [[ -z "$missing" ]]; then
+  echo "ok    every script a job runs starts that job ($count found)"
+else
+  failures=$((failures + 1))
+  echo "FAIL  every script a job runs starts that job; give each a rule in scripts/ci-filter.sh:"
+  printf '      %s\n' "${missing//$'\n'/$'\n'      }"
+fi
+
+# The scan itself, in a scratch tree, judged by the filter's real rules: the
+# workspace check starts the Rust jobs and the ops job, and the test of the
+# PE header reader starts the ops job alone.
+RUNS="$SCRATCH/runs"
+mkdir -p "$RUNS/.github/workflows" "$RUNS/scripts" "$RUNS/web/scripts"
+cat > "$RUNS/.github/workflows/ci.yml" << 'YAML'
+name: CI
+jobs:
+  filter:
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./scripts/test-pe-machine.sh
+  rust:
+    needs: filter
+    if: needs.filter.outputs.rust == 'true'
+    steps:
+      - run: ./scripts/check-workspace.sh
+      # ./scripts/pe-machine.sh is named only in a comment.
+      - run: echo done # as is scripts/ci-filter.sh
+  web:
+    needs: filter
+    if: needs.filter.outputs.web == 'true'
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - run: node scripts/check-csp.js && node ../web/scripts/check-csp.js
+env:
+  NOT_A_JOB: scripts/test-pe-machine.sh
+YAML
+echo 'echo checked' > "$RUNS/scripts/check-workspace.sh"
+echo 'echo tested' > "$RUNS/scripts/test-pe-machine.sh"
+echo 'echo read' > "$RUNS/scripts/pe-machine.sh"
+echo 'echo filtered' > "$RUNS/scripts/ci-filter.sh"
+echo '// a console script' > "$RUNS/web/scripts/check-csp.js"
+
+expect_text "the scan: a job's own scripts, and none from a comment, an unconditional job or another directory" \
+  "needs rust scripts/check-workspace.sh job rust" \
+  "$(job_scripts_in "$RUNS" | tr '\t' ' ')"
+expect_text "a job whose scripts all start it needs no rule" "" "$(job_scripts_without_their_job "$RUNS")"
+
+cat > "$RUNS/scripts/check-workspace.sh" << 'SH'
+# A comment that names scripts/ci-filter.sh starts nothing.
+"$ROOT/scripts/test-pe-machine.sh"
+SH
+echo './scripts/pe-machine.sh a-file' > "$RUNS/scripts/test-pe-machine.sh"
+expect_text "the scan: a script reached through another script" \
+  "needs rust scripts/check-workspace.sh job rust
+needs rust scripts/pe-machine.sh job rust, through scripts/check-workspace.sh, through scripts/test-pe-machine.sh
+needs rust scripts/test-pe-machine.sh job rust, through scripts/check-workspace.sh" \
+  "$(job_scripts_in "$RUNS" | tr '\t' ' ')"
+expect_text "a script that would not start the job that runs it is reported" \
+  "job rust, through scripts/check-workspace.sh runs scripts/test-pe-machine.sh and starts on 'rust', but the filter calls the script 'ops'" \
+  "$(job_scripts_without_their_job "$RUNS" | grep -v 'scripts/pe-machine.sh and')"
+
+cat > "$RUNS/.github/workflows/ci.yml" << 'YAML'
+jobs:
+  both:
+    if: needs.filter.outputs.rust == 'true' && needs.filter.outputs.web == 'true'
+    steps:
+      - run: ./scripts/check-workspace.sh
+  sometimes:
+    if: github.event_name == 'push'
+    steps:
+      - run: ./scripts/ci-filter.sh
+YAML
+echo 'echo checked' > "$RUNS/scripts/check-workspace.sh"
+expect_text "a job that names two areas needs both, and a job that names none is reported" \
+  "job both runs scripts/check-workspace.sh and starts on 'web', but the filter calls the script 'rust ops'
+job sometimes: cannot tell which areas start this job" \
+  "$(job_scripts_without_their_job "$RUNS")"
+
+# The workflow check, which the ops job runs, reads files outside scripts/:
+# the three pin files it compares the workflows with. Here it runs in a tree
+# that holds only the tracked files that start the ops job, so a file it reads
+# tomorrow fails here until a rule sends that file to the ops job too.
+OPS_ONLY="$SCRATCH/ops-only"
+mkdir -p "$OPS_ONLY"
+while IFS=$'\t' read -r rule path; do
+  case " $rule " in
+    *" ops "* | " everything ") ;;
+    *) continue ;;
+  esac
+  [[ -f "$ROOT/$path" ]] || continue    # deleted in the working tree
+  mkdir -p "$OPS_ONLY/$(dirname "$path")"
+  cp "$ROOT/$path" "$OPS_ONLY/$path"
+done < <(git -C "$ROOT" ls-files | "$FILTER" --explain 2> /dev/null)
+cases=$((cases + 1))
+if output="$(OWNRMM_WORKSPACE_ROOT="$OPS_ONLY" "$ROOT/scripts/check-workflows.sh" 2>&1)"; then
+  echo "ok    the workflow check reads only files that start the ops job"
+else
+  failures=$((failures + 1))
+  echo "FAIL  the workflow check reads only files that start the ops job; it failed in a tree of those alone:"
+  printf '      %s\n' "${output//$'\n'/$'\n'      }"
+fi
 
 echo
 if [[ "$failures" -gt 0 ]]; then

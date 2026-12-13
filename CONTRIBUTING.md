@@ -214,7 +214,7 @@ Rules the checks enforce:
 - **Every action is pinned to a commit,** with its release in a comment: `uses: owner/name@<40-character commit id> # v1.2.3`.
 - **The workflow's token is read-only, and no workflow uses a secret.**
 - **A workflow names no toolchain version.** Rust is read from `rust-toolchain.toml`, Node from `web/.node-version` and pnpm from `packageManager`.
-- **Every tracked file has a rule in the path filter.** A new directory, or a new file at the repository root, needs one in `scripts/ci-filter.sh`; until then CI runs every job for it and `./scripts/test-ci-filter.sh` fails.
+- **Every tracked file has a rule in the path filter.** A new directory, or a new file at the repository root, needs one in `scripts/ci-filter.sh`; until then CI runs every job for it and `./scripts/test-ci-filter.sh` fails. A script that a job newly runs needs a rule that names that job's area, and so does a file that `scripts/check-workflows.sh` newly reads.
 - **Scripts run on macOS and Linux alike,** so they keep to what BSD and GNU tools share: no GNU-only `sed`.
 
 ## Before you commit

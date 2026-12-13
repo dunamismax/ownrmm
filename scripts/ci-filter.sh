@@ -47,16 +47,24 @@ classify() {
     docs/spec/multi-tenancy.md) echo rust ;;                  # crates/ownrmm-server/src/authz.rs
     web/src/lib/api/types.ts) echo "rust web" ;;              # crates/ownrmm-proto/src/api.rs
     web/scripts/lib/security-headers.js) echo "rust web" ;;   # crates/ownrmm-server/src/headers.rs
+    # The pin files that scripts/check-workflows.sh compares the workflows with,
+    # in the ops job, beside the gate each belongs to. scripts/test-ci-filter.sh
+    # runs that check in a tree of the files that start the ops job, and fails
+    # while it reads any other.
+    rust-toolchain.toml) echo "rust ops" ;;
+    web/.node-version | web/package.json) echo "web ops" ;;
     # The working manuals, wherever they sit, and the documents no job reads.
     AGENTS.md | */AGENTS.md | LICENSE | docs/* | licenses/*) echo prose ;;
     # What decides how every job runs or what every checkout holds.
     .github/* | .gitattributes | .gitignore) echo everything ;;
     # The wire types generate web/src/lib/api/, so a change there is a change to both sides.
     crates/ownrmm-proto/*) echo "rust web" ;;
-    crates/* | .sqlx/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rustfmt.toml | clippy.toml) echo rust ;;
-    # Scripts the Rust gate runs.
+    crates/* | .sqlx/* | Cargo.toml | Cargo.lock | rustfmt.toml | clippy.toml) echo rust ;;
+    # Scripts the Rust jobs run. scripts/test-ci-filter.sh reads the workflows
+    # and fails while a job runs a script that would not start it.
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh) echo "rust ops" ;;
+    scripts/ci-rust-toolchain.sh | scripts/pe-machine.sh) echo "rust ops" ;;
     web/* | site/*) echo web ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.

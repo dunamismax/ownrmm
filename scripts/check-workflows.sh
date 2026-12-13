@@ -15,6 +15,12 @@ set -euo pipefail
 #      Node from web/.node-version and pnpm from packageManager in
 #      web/package.json, so a workflow names none of them.
 #   5. Every checkout leaves no credential behind in the working copy.
+#   6. Every container image is pinned by the digest of its content, with the
+#      version it runs in a comment on the same line: a service's image and a
+#      job's container. A tag, exact or not, can be moved to another image; a
+#      digest cannot. No step starts a container for itself, where no line
+#      would say which image it got. (The check reads the workflows: a script
+#      that started one would not be seen here, and none does.)
 #
 # The checks read the files as text, line by line, so the workflows keep to
 # plain block-style YAML. scripts/test-check-workflows.sh proves each check
@@ -46,6 +52,12 @@ pnpm_pin="$(sed -n 's/.*"packageManager": *"pnpm@\([^"+]*\).*/\1/p' web/package.
 [[ -n "$rust_pin" ]] || fail "rust-toolchain.toml names no exact channel"
 [[ -n "$node_pin" ]] || fail "web/.node-version is empty"
 [[ -n "$pnpm_pin" ]] || fail "web/package.json names no pnpm in packageManager"
+
+# The patterns of check 6, kept in variables so that every bash reads the
+# quotes in them the same way. A key may be quoted or sit in a flow mapping.
+image_key='(^|[[:space:]{,])["'\'']?image["'\'']?[[:space:]]*:([[:space:]]|$)'
+container_word='(^|[[:space:]{,])["'\'']?container["'\'']?[[:space:]]*:[[:space:]]*[^[:space:]]'
+image_pinned='^[[:space:]]*image:[[:space:]]+[a-z0-9]([a-z0-9._/-]*[a-z0-9])?@sha256:[0-9a-f]{64}[[:space:]]+#[[:space:]]+[0-9][0-9A-Za-z.+-]*$'
 
 for workflow in "${workflows[@]}"; do
   echo "Checking $workflow..."
@@ -96,6 +108,19 @@ for workflow in "${workflows[@]}"; do
   if [[ "$checkouts" != "$kept_out" ]]; then
     fail "$workflow: every actions/checkout step sets 'persist-credentials: false' ($checkouts checkouts, $kept_out with it)"
   fi
+
+  # 6. Images pinned by digest. A line is found by its key, read without its
+  # comment, and then judged whole, because the version is in the comment.
+  bad="$(without_comments "$workflow" | grep -nE -- "$container_word" || true)"
+  [[ -z "$bad" ]] || fail "$workflow: a job's container is written as a block with an 'image:' line, never in one word, found: $bad"
+  while IFS= read -r line; do
+    [[ "${line%%[[:space:]]#*}" =~ $image_key ]] || continue
+    if [[ ! "$line" =~ $image_pinned ]]; then
+      fail "$workflow: every image is pinned as 'image: name@sha256:<64-character digest> # 1.2.3', on one line, found: ${line#"${line%%[![:space:]]*}"}"
+    fi
+  done < <(grep -vE '^[[:space:]]*#' "$workflow" || true)
+  bad="$(without_comments "$workflow" | grep -nE '(^|[^A-Za-z0-9_./-])(docker|podman|nerdctl)[[:space:]]+(run|pull|create|build|buildx|compose|container|image|load|import)([[:space:]]|$)' || true)"
+  [[ -z "$bad" ]] || fail "$workflow: no step starts a container itself; an image is named under 'services' or 'container', where it is pinned, found: $bad"
 done
 
 echo "Workflow rules hold."

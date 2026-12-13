@@ -14,6 +14,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2p` finished (Phase 1 · The core slice)
+
+- [x] **P1.2p · Verify reproducible CI inputs** · Track O · Depends on: P1.2f (closed)
+  - Spec: TM-43; [CI](AGENTS.md#ci). Files: `.github/workflows/ci.yml`, `scripts/{check-workflows,test-check-workflows}.sh`.
+  - [x] First write a test that shows `scripts/check-workflows.sh` accepts a service image named by a tag that can change, such as the current `postgres:18`. Then pin the official PostgreSQL 18 image by a digest that has been reviewed, and record the PostgreSQL server version that was tested. Make the checker fail on any service image that is not pinned. The existing checks of actions and of the token's permissions keep working as they do now.
+  - Note (from `P1.2f`): two more inputs the filter misses, found and not changed. The Rust jobs run `scripts/ci-rust-toolchain.sh` and `scripts/pe-machine.sh`, which the filter sends to the ops job alone; and `scripts/check-workflows.sh`, in the ops job, reads `rust-toolchain.toml`, `web/.node-version` and `web/package.json`, which do not start it. Decide each here with a failing test first, in `scripts/{ci-filter,test-ci-filter}.sh`.
+  - Built as: rule 6 of `scripts/check-workflows.sh` (an image is `name@sha256:<digest> # version`; a job's `container` is never one word; no step runs `docker`, `podman` or `nerdctl` itself, which goes beyond the criterion's words and fails safe), and a step of the Rust gate that compares the server's version with the one recorded on the image line. The note's two gaps were both decided as "a job's input starts that job": the two scripts select `rust ops`, `rust-toolchain.toml` selects `rust ops`, and `web/.node-version` and `web/package.json` select `web ops`; `scripts/test-ci-filter.sh` reads which scripts each job runs, and runs the workflow check in a tree of the ops job's files alone.
+  - Evidence: the commit that moved this step here, "Pin CI's PostgreSQL image by digest and close two filter gaps (P1.2p)", 2026-12-13. Ten new cases failed against the unchanged checker, the first with `postgres:18` accepted, and seven new checks against the unchanged filter. CI names the official image's index `sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (Docker Hub, read 2026-12-13, when the tags `18` and `18.7` named it), whose `linux/amd64` image ran PostgreSQL 18.7 on the owner's Mac; `test-check-workflows.sh` passes 51 cases (30 before) and `test-ci-filter.sh` 82 (70 before), under bash 5 and 3.2. The Rust gate (Linux) of that push is the image's first run on a runner.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2p`)
+
+**2026-12-13 · `P1.2f` done: CI's filter starts the Rust jobs for files Rust code embeds (scripts and prose only).**
+
+- `scripts/ci-filter.sh` called `docs/spec/multi-tenancy.md` prose, and `web/src/lib/api/types.ts` and `web/scripts/lib/security-headers.js` web only, although `authz.rs`, `api.rs` and `headers.rs` embed them. Each now starts the Rust jobs, and the two web files still start the web jobs.
+- `scripts/test-ci-filter.sh` reads the Rust sources for `include_str!`, `include_bytes!`, `include!`, `#[path]` and sqlx's `migrate!` and `query_file!` (8 embeddings today), and fails while an embedded file has no rule that names `rust` or an embedding cannot be followed.
+- Found on the way and fixed: the filter read `git diff` through a process substitution, so a diff that failed looked like a push that changed nothing and started no job. A failed diff now selects every job; two tests make it fail on purpose. AGENTS.md section 9 has the pitfall.
+- **Evidence** (owner's Mac): six new checks failed against the unchanged filter; all 70 cases pass after it (55 before), under bash 5 and 3.2, with shellcheck, actionlint and the other checks' tests (30, 9 and 26 cases). CI's filter job on this push is the test's first Linux run.
+- **Next:** wave 1 is complete. `P1.2p` (Track O, with a note on two more inputs the filter misses), `P1.2g` (Track S), and `P1.2c`, `P1.3a` or `P1.4a` (Track P) are ready; `P1.2s` needs Tracks P, D and S.
+
 ## 2026-12-13 · `P1.2g` finished (Phase 1 · The core slice)
 
 - [x] **P1.2g · Bound request lifetime** · Track S · Depends on: P1.2t (closed)
