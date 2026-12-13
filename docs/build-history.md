@@ -14,6 +14,24 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2t` finished (Phase 1 · The core slice)
+
+- [x] **P1.2t · Make the sign-in comparison deterministic** · Track S · Depends on: P1.2a
+  - Spec: [sign-in](docs/security.md#11-sign-in), [TM-25](docs/spec/threat-model.md). Files: `crates/ownrmm-server/src/tests/{signin,permissions,client}.rs`.
+  - [x] A test sends each of the six sign-in refusals over real HTTP, across the boundary between two seconds of the clock, and also concurrently. Only the test fixture controls the transport time (the HTTP `Date` header); the server's code does not. The comparison keeps byte equality for every header and the body, and still checks that the status is identical, that each attempt computes exactly one password hash, and that the audit reasons match. A test shows that the running server still sends a valid `Date` header. Another test changes a header on purpose and shows that the comparison still fails. Check the MT-87 comparison, which works the same way, for the same problem.
+  - Remaining: The first run of the gate failed at `signin.rs:235`. After 60 isolated passes and eight passing reruns of the server's tests, timed trial 24 reproduced it: only the `Date` header differed (16:58:01 against 16:58:02 GMT). Run `cargo test -p ownrmm-server --lib --locked tm_25_sign_in_answers_the_same` with the test database required, and make it run across a second boundary.
+  - Evidence: the commit that moved this step here, "Make the sign-in comparison independent of the clock (P1.2t)", 2026-12-13. The Rust gate passed on the owner's Mac against PostgreSQL 18.7 with the database required: 203 tests, 83 of them the server's, and clippy for the Windows target. The TM-25 and MT-87 tests passed 30 of 30 repeat runs at load averages 3.4 to 5.3; every run crosses a second on purpose and asserts that the raw answers differ in `Date` alone. Only test code and prose changed.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2t`)
+
+**2026-12-12 · The owner's decisions on the plan review, and a check of it (prose only).**
+
+- Checked the review against the code: findings 7 to 10 reproduce (job expiry at equality, Defender's six states against DF-56's nine, CI's filter missing three files Rust embeds, the `Date` header in TM-25's comparison). No D row, owner answer, step or criterion was lost or weakened.
+- The owner approved proposals A, B, D, E, H and I: D-12 and D-13 now state what a compromised server can still do, MT-80's walk may grow, the MSI never carries the token, a physical lab machine may be designated per test, and server-side monitors keep TM-38. P2.2c follows Q-28 as decided.
+- Decided: Q-46 (a secret is returned once, in the response that creates it; AGENTS section 8 and TM-34 match), Q-49 (CI signing comes back at P4.4c), and the defaults of Q-39 to Q-41, Q-44, Q-45, Q-47, Q-48 and Q-50 to Q-53. Q-42 stays with P1.9. The Phase 2 exception after P1.10b and the reworded audit invariant are confirmed.
+- Restored 43 step notes the review had dropped (what earlier steps left in the code), adjusted five to the new decisions, gave R-11 back its meaning (the new risk is R-16), and removed another project's name from **Now**.
+- **Next:** P1.2t, with P1.2r and P1.2f beside it.
+
 ## 2026-12-13 · `P1.2r` finished (Phase 1 · The core slice)
 
 - [x] **P1.2r · Independent spec reading** · Track P · Depends on: P1.2a

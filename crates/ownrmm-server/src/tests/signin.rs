@@ -7,7 +7,7 @@ use ownrmm_proto::api::SessionInfo;
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::sha256;
 
-use super::world::{World, actions, cookie_of, detail_of};
+use super::world::{Account, World, actions, cookie_of, detail_of};
 use super::*;
 use crate::ratelimit::Rule;
 use crate::session::{COOKIE_NAME, Token};
@@ -185,6 +185,32 @@ fn tm_22_a_password_and_a_code_together_sign_in_and_neither_does_alone() {
     });
 }
 
+/// Why the audit log says each of [`refusals`] failed, in their order.
+const REFUSAL_REASONS: [&str; 6] = ["password", "totp", "disabled", "unknown_account", "unknown_account", "password"];
+
+/// The six ways a sign-in is refused, as request bodies: `ada` can sign in, and `gone` is disabled.
+fn refusals(world: &World, ada: &Account, gone: &Account) -> [(&'static str, String); 6] {
+    let nobody = |email: &str| {
+        serde_json::json!({ "email": email, "password": "nobody: a long password", "totp": "123456" }).to_string()
+    };
+    [
+        ("a wrong password", World::sign_in_body(ada, "ada: not her password", &world.next_code(ada))),
+        ("a wrong code", World::sign_in_body(ada, &ada.password, "12345")),
+        ("a disabled operator", World::sign_in_body(gone, &gone.password, &world.next_code(gone))),
+        ("an account that does not exist", nobody("nobody@example.test")),
+        ("an address that cannot be one", nobody("not an address")),
+        (
+            "a password longer than any password",
+            serde_json::json!({ "email": ada.email, "password": "x".repeat(1000), "totp": "123456" }).to_string(),
+        ),
+    ]
+}
+
+/// The latest second any of these answers says it was written in. Panics on an answer with no valid `Date`.
+fn latest_date<'a>(replies: impl IntoIterator<Item = &'a Reply>) -> u64 {
+    replies.into_iter().map(|reply| reply.date().expect("a valid date")).max().expect("an answer")
+}
+
 #[test]
 fn tm_25_sign_in_answers_the_same_for_a_known_and_an_unknown_account_after_the_same_work() {
     ownrmm_db::testing::run(async {
@@ -197,47 +223,91 @@ fn tm_25_sign_in_answers_the_same_for_a_known_and_an_unknown_account_after_the_s
         tx.commit().await.expect("a commit");
 
         let checks = || world.state().0.password_checks.load(Ordering::Relaxed);
-        let mut answers = Vec::new();
-        for (who, body) in [
-            ("a wrong password", World::sign_in_body(&ada, "ada: not her password", &world.next_code(&ada))),
-            ("a wrong code", World::sign_in_body(&ada, &ada.password, "12345")),
-            ("a disabled operator", World::sign_in_body(&gone, &gone.password, &world.next_code(&gone))),
-            (
-                "an account that does not exist",
-                serde_json::json!({ "email": "nobody@example.test", "password": "nobody: a long password", "totp": "123456" })
-                    .to_string(),
-            ),
-            (
-                "an address that cannot be one",
-                serde_json::json!({ "email": "not an address", "password": "nobody: a long password", "totp": "123456" })
-                    .to_string(),
-            ),
-            (
-                "a password longer than any password",
-                serde_json::json!({ "email": ada.email, "password": "x".repeat(1000), "totp": "123456" }).to_string(),
-            ),
-        ] {
-            let before = checks();
-            let reply = world.call("POST", "/api/v1/session", None, Some(&body)).await;
-            assert_eq!(reply.status, 401, "{who}");
-            // The same work: exactly one password hash is computed, whoever the attempt names.
-            assert_eq!(checks() - before, 1, "{who}");
-            answers.push((who, reply));
+        let mut answers: Vec<(String, Reply)> = Vec::new();
+
+        // One after another, and then again in a later second: the second between two answers is what the
+        // transport writes into each, and the one thing about them the server's code does not decide.
+        for round in ["one after another", "one after another, a second later"] {
+            if !answers.is_empty() {
+                client::second_after(latest_date(answers.iter().map(|(_, reply)| reply))).await;
+            }
+            for (who, body) in refusals(world, &ada, &gone) {
+                let before = checks();
+                let reply = world.call("POST", "/api/v1/session", None, Some(&body)).await;
+                assert_eq!(reply.status, 401, "{who}, {round}");
+                // The same work: exactly one password hash is computed, whoever the attempt names.
+                assert_eq!(checks() - before, 1, "{who}, {round}");
+                answers.push((format!("{who}, {round}"), reply));
+            }
         }
-        // The same answer: status, body and headers, byte for byte.
-        let (_, first) = &answers[0];
+        // The test did cross the end of a second: as the server sent them, the first answer and the last
+        // differ, and in the transport's time alone. Compared as sent, they are not "the same".
+        let (first, last) = (answers[0].1.clone(), answers[11].1.clone());
+        assert!(latest_date(answers[..6].iter().map(|(_, reply)| reply)) < last.date().expect("a valid date"));
+        let differing: Vec<_> = first.headers.iter().zip(&last.headers).filter(|(one, other)| one != other).collect();
+        assert_eq!(differing.len(), 1, "{differing:?}");
+        assert_eq!((differing[0].0.0.as_str(), differing[0].1.0.as_str()), ("date", "date"));
+        assert_eq!((first.headers.len(), &first.body), (last.headers.len(), &last.body));
+
+        // All six at once, held by the server together, and then again in a later second.
+        let operator = world.server.address(Listener::Operator);
+        for round in ["all at once", "all at once, a second later"] {
+            client::second_after(latest_date(answers.iter().map(|(_, reply)| reply))).await;
+            let attempts = refusals(world, &ada, &gone);
+            let requests: Vec<_> = attempts
+                .iter()
+                .map(|(_, body)| {
+                    World::build("POST", "/api/v1/session", None, Some(body)).mark(OPERATOR_MARK).from(CLIENT)
+                })
+                .collect();
+            let before = checks();
+            // Each request is sent but for its last byte. With all six in the server's hands and none of
+            // them answerable, no password has been checked; then the six last bytes go out together.
+            let held = client::hold(operator, &requests).await;
+            assert_eq!(checks() - before, 0, "{round}");
+            let replies = held.release().await;
+            // Which hash was whose cannot be told when they overlap: six attempts, six hashes.
+            assert_eq!(checks() - before, 6, "{round}");
+            for ((who, _), reply) in attempts.iter().zip(replies) {
+                assert_eq!(reply.status, 401, "{who}, {round}");
+                answers.push((format!("{who}, {round}"), reply));
+            }
+        }
+        assert!(
+            latest_date(answers[..18].iter().map(|(_, reply)| reply)) < answers[18].1.date().expect("a valid date")
+        );
+
+        // The same answer: status, body and headers, byte for byte. The transport's time is the fixture's:
+        // each answer's own was checked against the clock and then set to one value (`Reply::stamped`).
         assert_eq!(
             first.text(),
             r#"{"error":"sign_in_failed","message":"The e-mail address, password or code is not right."}"#
         );
+        let stamped = first.stamped().expect("a valid date");
+        assert_eq!(stamped.header("date"), Some("Sun, 06 Nov 1994 08:49:37 GMT"));
+        assert_eq!(answers.len(), 24);
         for (who, reply) in &answers {
-            assert_eq!(reply.body, first.body, "{who}");
-            assert_eq!(reply.headers, first.headers, "{who}");
+            assert_eq!(client::same_answer(reply, &first), Ok(()), "{who}");
+            let reply = reply.stamped().expect("a valid date");
+            assert_eq!(reply.status, stamped.status, "{who}");
+            assert_eq!(reply.body, stamped.body, "{who}");
+            assert_eq!(reply.headers, stamped.headers, "{who}");
         }
-        // The reason is known to the platform's audit log and to nothing else.
+        // The reason is known to the platform's audit log and to nothing else. Attempts made one after
+        // another are in the chain in their order; attempts made at once are in it in the order they ended.
         let audit = world.platform_audit().await;
         let reasons: Vec<_> = audit.iter().filter_map(|stored| detail_of(stored, "reason")).collect();
-        assert_eq!(reasons, ["password", "totp", "disabled", "unknown_account", "unknown_account", "password"]);
+        assert_eq!(reasons.len(), 24);
+        let mut sorted_reasons = REFUSAL_REASONS;
+        sorted_reasons.sort_unstable();
+        for (round, reasons) in reasons.chunks(6).enumerate() {
+            if round < 2 {
+                assert_eq!(reasons, REFUSAL_REASONS, "round {round}");
+            }
+            let mut reasons = reasons.to_vec();
+            reasons.sort_unstable();
+            assert_eq!(reasons, sorted_reasons, "round {round}");
+        }
 
         // The letter case of an address does not matter, and the address is not echoed.
         let shouted =
@@ -246,6 +316,175 @@ fn tm_25_sign_in_answers_the_same_for_a_known_and_an_unknown_account_after_the_s
         assert_eq!(reply.status, 200);
         owned.stop().await;
     });
+}
+
+#[test]
+fn tm_25_the_comparison_of_two_answers_fails_when_a_header_the_status_or_the_body_is_changed() {
+    ownrmm_db::testing::run(async {
+        // No database: the answer compared is the one a request with no session gets, which needs none.
+        let server = TestServer::start(quick_bounds()).await;
+        let asked = || server.via_proxy(Listener::Operator, get("/api/v1/session"));
+        let one = asked().await;
+        let sent = one.date().expect("a valid date");
+        client::second_after(sent).await;
+        let other = asked().await;
+        assert_eq!((one.status, error_code(&one).as_str()), (401, "unauthenticated"));
+        // Two answers the server means to be the same, written in different seconds, are the same answer.
+        assert!(other.date().expect("a valid date") > sent);
+        assert_ne!(one.headers, other.headers);
+        assert_eq!(client::same_answer(&one, &other), Ok(()));
+
+        let changed = |change: &dyn Fn(&mut Reply)| {
+            let mut changed = other.clone();
+            change(&mut changed);
+            client::same_answer(&one, &changed).and(client::same_answer(&changed, &one))
+        };
+        assert_eq!(changed(&|_| {}), Ok(()));
+        // Every header in turn, the transport's among them: a changed value, a changed name, the header
+        // gone, the header twice, and the header one place later.
+        let count = other.headers.len();
+        assert!(count > crate::headers::SECURITY_HEADERS.len() + 2, "{:?}", other.headers);
+        for at in 0..count {
+            let name = other.headers[at].0.clone();
+            assert!(changed(&|reply| reply.headers[at].1.push('x')).is_err(), "{name}: a longer value");
+            assert!(changed(&|reply| reply.headers[at].1.clear()).is_err(), "{name}: an empty value");
+            assert!(changed(&|reply| reply.headers[at].0.push('x')).is_err(), "{name}: another name");
+            assert!(changed(&|reply| drop(reply.headers.remove(at))).is_err(), "{name}: gone");
+            assert!(
+                changed(&|reply| reply.headers.insert(at, reply.headers[at].clone())).is_err(),
+                "{name}: sent twice"
+            );
+            if at + 1 < count {
+                assert!(changed(&|reply| reply.headers.swap(at, at + 1)).is_err(), "{name}: one place later");
+            }
+        }
+        assert!(changed(&|reply| reply.headers.push(("x-added".to_owned(), "1".to_owned()))).is_err());
+        assert!(changed(&|reply| reply.status = 403).is_err());
+        assert!(changed(&|reply| reply.body.push(b' ')).is_err());
+        assert!(changed(&|reply| reply.body[0] ^= 0x20).is_err());
+
+        // The transport's time is the fixture's to set, and only inside what the clock allows: a `Date`
+        // from outside the exchange is a difference, and so is one that is not a date, or not checked.
+        let window = other.window.expect("a timed exchange");
+        let date_is = |value: String| {
+            changed(&|reply| {
+                for (name, was) in &mut reply.headers {
+                    if name == "date" {
+                        was.clone_from(&value);
+                    }
+                }
+            })
+        };
+        assert_eq!(date_is(client::http_date(window.from)), Ok(()));
+        assert_eq!(date_is(client::http_date(window.to)), Ok(()));
+        assert!(date_is(client::http_date(window.from - 1)).is_err());
+        assert!(date_is(client::http_date(window.to + 1)).is_err());
+        assert!(date_is(client::http_date(client::FIXTURE_DATE)).is_err());
+        assert!(date_is("Sunday, 06-Nov-94 08:49:37 GMT".to_owned()).is_err());
+        assert!(date_is(window.to.to_string()).is_err());
+        assert!(changed(&|reply| reply.window = None).is_err());
+        assert!(
+            changed(&|reply| reply.window = Some(client::Window { from: window.to + 1, to: window.to + 2 })).is_err()
+        );
+        assert!(server.stop().await);
+    });
+}
+
+#[test]
+fn tm_25_the_running_server_still_sends_one_valid_date_and_it_follows_the_clock() {
+    ownrmm_db::testing::run(async {
+        let server = TestServer::start(quick_bounds()).await;
+        let mut latest = 0;
+        for listener in BOTH {
+            // An answer a handler wrote, one the router wrote, and one the request guard wrote.
+            let health = server.via_proxy(listener, get("/healthz")).await;
+            let nowhere = server.via_proxy(listener, get("/no/such/route")).await;
+            let unmarked = server.send(listener, &get("/healthz")).await;
+            assert_eq!((nowhere.status, unmarked.status), (404, 403));
+            for reply in [&health, &nowhere, &unmarked] {
+                // Exactly one `Date`, in the one form HTTP writes (RFC 9110, section 5.6.7), naming a second
+                // of the system clock between the request and its answer.
+                let value = reply.header("date").expect("a date");
+                let seconds = reply.date().expect("a valid date");
+                assert_eq!(client::parse_http_date(value), Ok(seconds));
+                assert_eq!(client::http_date(seconds), value);
+                let window = reply.window.expect("a timed exchange");
+                assert!(window.from <= seconds && seconds <= window.to, "{value}");
+                assert_baseline_headers(reply);
+                latest = latest.max(seconds);
+            }
+        }
+        // It is the clock's time and not a fixed one: an answer in a later second says so.
+        let turned = client::second_after(latest).await;
+        let later = server.via_proxy(Listener::Operator, get("/healthz")).await;
+        assert!(later.date().expect("a valid date") >= turned);
+        assert!(server.stop().await);
+    });
+}
+
+#[test]
+fn the_fixture_reads_a_date_only_in_the_one_form_http_writes() {
+    // Each checked against another implementation when it was written here.
+    for (seconds, written) in [
+        (0, "Thu, 01 Jan 1970 00:00:00 GMT"),
+        (client::FIXTURE_DATE, "Sun, 06 Nov 1994 08:49:37 GMT"),
+        (951_782_400, "Tue, 29 Feb 2000 00:00:00 GMT"),
+        (1_709_251_199, "Thu, 29 Feb 2024 23:59:59 GMT"),
+        (1_709_251_200, "Fri, 01 Mar 2024 00:00:00 GMT"),
+        (1_797_094_681, "Sat, 12 Dec 2026 16:58:01 GMT"),
+        (1_798_761_599, "Thu, 31 Dec 2026 23:59:59 GMT"),
+        (4_107_456_000, "Sun, 28 Feb 2100 00:00:00 GMT"),
+        (4_107_542_400, "Mon, 01 Mar 2100 00:00:00 GMT"),
+        (253_402_300_799, "Fri, 31 Dec 9999 23:59:59 GMT"),
+    ] {
+        assert_eq!(client::http_date(seconds), written);
+        assert_eq!(client::parse_http_date(written), Ok(seconds));
+    }
+    // Every day for four centuries and more, at a time that moves through the day: written, read back, one
+    // day after the last, and its weekday the next one.
+    let mut weekday = String::new();
+    for day in 0..150_000_u64 {
+        let seconds = day * 86_400 + day * 7_919 % 86_400;
+        let written = client::http_date(seconds);
+        assert_eq!(client::parse_http_date(&written), Ok(seconds), "{written}");
+        assert_eq!(written.len(), 29, "{written}");
+        assert_ne!(written[..3], weekday, "{written}");
+        weekday = written[..3].to_owned();
+    }
+    for refused in [
+        "",
+        "Mon, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 6 Nov 1994 08:49:37 GMT",
+        "Sun, 6 Nov 1994 08:49:37 GMT ",
+        "Sun,  6 Nov 1994 08:49:37 GMT",
+        "Sun, +6 Nov 1994 08:49:37 GMT",
+        "sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Sun, 06 Nov 1994 08:49:37 gmt",
+        "Sun, 06 Nov 1994 08:49:37  GM",
+        "Sun, 06 Nov 1994 08.49.37 GMT",
+        "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 06 Nov 1994 08:60:00 GMT",
+        "Sun, 06 Nov 1994 08:49:60 GMT",
+        "Sun, 06 Nov 1994 08:49:37 GMT\r",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+        "Sun Nov  6 08:49:37 1994 GMT.",
+        "Wed, 30 Feb 2000 00:00:00 GMT",
+        "Thu, 01 Mar 2000 00:00:00 GMT",
+        "Mon, 29 Feb 2100 00:00:00 GMT",
+        "Tue, 31 Jun 2026 00:00:00 GMT",
+        "Thu, 00 Jan 1970 00:00:00 GMT",
+        "Wed, 31 Dec 1969 23:59:59 GMT",
+        "Sat, 01 Jan 0000 00:00:00 GMT",
+        "Sün, 06 Nov 1994 08:49:37 GM",
+        "1797094681",
+    ] {
+        assert!(client::parse_http_date(refused).is_err(), "{refused:?}");
+    }
+    // A refusal says what it was given, which is the server's own header and no secret.
+    assert!(client::parse_http_date("soon").expect_err("not a date").contains("\"soon\""));
 }
 
 #[test]
@@ -389,7 +628,7 @@ fn mt_71_a_password_is_changed_only_with_a_fresh_proof_and_ends_every_other_sess
         assert_eq!(world.call("GET", "/api/v1/session", Some(&cookie), None).await.status, 200);
         assert_eq!(world.call("GET", "/api/v1/session", Some(&other), None).await.status, 401);
         assert_eq!(world.sign_in(&ada).await.status, 401);
-        let renewed = super::world::Account { password: "a new and longer password".to_owned(), ..ada.clone() };
+        let renewed = Account { password: "a new and longer password".to_owned(), ..ada.clone() };
         assert_eq!(world.sign_in(&renewed).await.status, 200);
 
         let audit = world.platform_audit().await;

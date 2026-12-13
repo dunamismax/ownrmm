@@ -269,7 +269,7 @@ OWNRMM_MIGRATION_DATABASE_URL=... cargo run -p ownrmm-cli --locked -- audit veri
 The server and the operator tool (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P1.1` and `P1.2a`). It reads every setting from its environment; [CONTRIBUTING.md](CONTRIBUTING.md#the-server) lists them and [docs/security.md](docs/security.md) says what each enforces.
 
 ```sh
-cargo test -p ownrmm-server --locked            # 80 tests, about 7 s; 11 use OWNRMM_TEST_DATABASE_URL and print SKIPPED without it
+cargo test -p ownrmm-server --locked            # 83 tests, about 9 s; 11 use OWNRMM_TEST_DATABASE_URL and print SKIPPED without it
 cargo test -p ownrmm-cli --locked               # 10 tests, about 11 s: one waits 10 s for a database that never answers
 
 # A throwaway database, provisioned and migrated as the host's is, and the server on it.
@@ -547,6 +547,7 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **A changed query does not compile offline.** `SQLX_OFFLINE=true`, or no `DATABASE_URL`, compiles only the queries in `.sqlx/`. After editing SQL, run `./scripts/sqlx-prepare.sh`, or compile against `--keep`'s database.
 - **Unoptimised Argon2 takes seconds for one hash.** The root `Cargo.toml` optimises `argon2` and `blake2` in every profile, and the server's tests use small parameters through `Bounds`; `ownrmm-db` tests the real ones.
 - **A layer on one route runs after the router has matched it,** so it can read the path's parameters (`RawPathParams`) but is given no state: the request guard puts the `AppState` in the request's extensions for it.
+- **Two answers written in different seconds are not the same bytes.** hyper adds `Date` from the system clock, and no code of the server sets it. Compare answers with `client::same_answer`, which checks each `Date` and then sets it; never compare `reply.headers` as sent. To prove a comparison holds across a second, wait with `client::second_after`; do not rerun until it passes (`P1.2t`).
 
 Add a pitfall here when one costs you time; put a temporary workaround in `BUILD.md` instead.
 

@@ -364,8 +364,14 @@ fn mt_72_each_change_leaves_exactly_one_audit_entry_in_the_right_chain_and_a_ref
         );
 
         // MT-87: an address nobody signs in with gets the same answer, byte for byte, and writes nothing.
+        // The two are answered in different seconds on purpose. The transport's time is the one header the
+        // server's code does not write, and the comparison sets it itself (`client::same_answer`).
+        client::second_after(given.date().expect("a valid date")).await;
         let nobody = set(&ta, "nobody@example.test", Some("auditor")).await;
-        assert_eq!((nobody.status, &nobody.body, &nobody.headers), (given.status, &given.body, &given.headers));
+        assert!(nobody.date().expect("a valid date") > given.date().expect("a valid date"));
+        assert_ne!(nobody.headers, given.headers);
+        assert_eq!(client::same_answer(&nobody, &given), Ok(()));
+        assert_eq!((nobody.status, nobody.body.len()), (204, 0));
         assert_eq!(set(&ta, "nobody@example.test", None).await.status, 204);
         assert_eq!(tenant_chain().await.len(), 3);
 
