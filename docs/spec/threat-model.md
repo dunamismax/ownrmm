@@ -284,3 +284,15 @@ Done by a reader who did not write the amendments, together with the readings of
 - **Section 7 gained the snapshot with running memory:** one machine rolled back that way can start a job twice, and no software prevents it (PR-147).
 
 Checked and left as written: TM-54 and TM-56, whose own proofs already cover the cases that reach them (a reply from the notice that is lost or late; a restart with a broken candidate); and the statement about the TM-48 mark and Q-42.
+
+## Operator accounts · 2026-12-13 (`P1.2c`)
+
+[operator-accounts.md](operator-accounts.md) specifies how operators are set up and recovered and how passkeys are verified (`OA-n`). Its rules await an independent reading and nothing is built from them. No control here changed, and each keeps its row. What the new rules give each control to prove:
+
+- **TM-22.** A passkey signs in by itself only with user verification, so one factor alone still never signs anyone in (OA-2, OA-52). There is still no default credential and no sign-up: a new operator needs a setup token that a `super_admin` issued (OA-20, OA-25).
+- **TM-23.** A WebAuthn proof is bound to the session, the browser and the purpose of the ceremony that asked for it, and is used once (OA-11 to OA-14, OA-43).
+- **TM-25.** Beginning a passkey sign-in asks for no account and answers everyone alike; every failure is the one answer after one signature verification (OA-41, OA-42).
+- **TM-34.** A setup token is stored as a hash and a pending seed sealed; each is returned once (OA-5, OA-18, OA-25).
+- **TM-51.** A consumed challenge and a spent or replaced setup token cannot be used again, and a change that is held across a disabling, a removal or a recovery does not commit (OA-14, OA-27, OA-77, OA-89).
+
+What it does not protect against is in its own [What remains](operator-accounts.md#what-remains). The item that belongs in section 6 of this document when the routes are built: a `super_admin` who issues a setup token can use it, and only the audit chain shows that they did.

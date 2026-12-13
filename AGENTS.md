@@ -101,7 +101,7 @@ Approval for one owner-gated action does not carry over to the next.
   - **While working on a step:** run only what the change touches: the affected crate's tests (`cargo test -p <crate> --locked`), `pnpm check`, the affected Vitest files, or the affected Chromium Playwright specs.
   - **Once per session, before pushing:** run the local gate for every area changed in this session:
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, a `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked`, with `OWNRMM_TEST_DATABASE_URL` set so the database tests run; `./scripts/check-workspace.sh`; and `./scripts/sqlx-prepare.sh --check` when a query or a migration changed. End a pipeline that judges a command with the command itself, or set `pipefail`: `cargo clippy ... | tail` exits 0 whatever clippy said.
-    - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings && cargo test -p ownrmm-proto --all-features --locked`; regenerate `web/src/lib/api/types.ts` ([section 7](#7-commands)) when an operator API type changed; and run the web gate as well: a wire change touches both sides. After changing a decoder, run the fuzz target for a few minutes.
+    - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings && cargo test -p ownrmm-proto --all-features --locked`; regenerate `web/src/lib/api/types.ts` ([section 7](#7-commands)) when an operator API type changed; and run the web gate as well: a wire change touches both sides. After changing a decoder, run the fuzz target for a few minutes. After changing a WebAuthn fixture or a rule of `docs/spec/operator-accounts.md` that one proves, run the three `node` checks of [section 7](#7-commands).
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`.
     - **Deploy and CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh` and `./scripts/test-ci-filter.sh`. A check has a test that proves it still fails when it should; run it after changing the check: `./scripts/test-check-workspace.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-pe-machine.sh`. A new directory, or a new file at the repository root, needs a rule in `scripts/ci-filter.sh`: until it has one, `./scripts/test-ci-filter.sh` fails and CI runs every job for it. So does a file outside `crates/` that Rust code newly embeds: the same test fails until its rule names `rust`. After changing the site's Caddy fragment, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs and prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/` prose, `licenses/`):** no test suite required. The exception is `docs/spec/multi-tenancy.md`, which `authz.rs` embeds: after changing its section 10, run `cargo test -p ownrmm-server --locked`.
@@ -247,6 +247,15 @@ cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=
 cargo test -p ownrmm-proto --locked --test protocol print_the_fuzz_seed_corpus -- --ignored --nocapture
 ```
 
+The WebAuthn fixtures of `docs/spec/operator-accounts.md` (run and passed on the owner's Mac, 2026-12-13, `P1.2c`). They need Node and no package:
+
+```sh
+node crates/ownrmm-proto/fixtures/webauthn/make.mjs              # after changing a case: rewrites cases.json
+node crates/ownrmm-proto/fixtures/webauthn/make.mjs --check      # fails if cases.json is not what the script writes
+node crates/ownrmm-proto/fixtures/webauthn/check.mjs             # decides every case again, independently (189 cases)
+node crates/ownrmm-proto/fixtures/webauthn/check.mjs --self-test # proves that check fails when it should (198 damaged cases)
+```
+
 The database layer (run and passed on the owner's Mac against PostgreSQL 18.7, 2026-12-10, `P0.6`):
 
 ```sh
@@ -388,7 +397,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; if
 
 - Protocol, tenancy, Defender and patching behaviour is written under `docs/spec/` before it is built: numbered rules, edge cases, limits, and the source of each. Code is built from the spec, and a test that proves a rule names it.
 - A list that Microsoft maintains (attack surface reduction rule GUIDs, update categories, Defender setting names and values) is taken from current documentation and recorded in the spec with the date. Never type one from memory, and never retype one by hand: copy it by script from the fetched page and compare the result with the page.
-- **A rule's identifier is permanent.** Each spec numbers its rules (`PR-n` protocol, `MT-n` multi-tenancy, `TM-n` threat model, `DF-n` Defender). A new rule takes the next free number wherever it is placed, and a withdrawn rule keeps its number with the word *withdrawn*. The test that proves a rule carries its identifier in its name or its first comment, so `git grep -iE "PR[-_]74([^0-9]|$)" -- crates` finds the proof.
+- **A rule's identifier is permanent.** Each spec numbers its rules (`PR-n` protocol, `MT-n` multi-tenancy, `TM-n` threat model, `DF-n` Defender, `OA-n` operator accounts). A new rule takes the next free number wherever it is placed, and a withdrawn rule keeps its number with the word *withdrawn*. The test that proves a rule carries its identifier in its name or its first comment, so `git grep -iE "PR[-_]74([^0-9]|$)" -- crates` finds the proof.
 - **A spec is read twice before code is built from it.** The second reading is by someone who did not write it, looking for a missing case, and its corrections are listed at the end of the spec.
 
 ### Trust and commands
@@ -549,6 +558,7 @@ Carried over from the owner's other projects, where each cost a session to learn
 - **Unoptimised Argon2 takes seconds for one hash.** The root `Cargo.toml` optimises `argon2` and `blake2` in every profile, and the server's tests use small parameters through `Bounds`; `ownrmm-db` tests the real ones.
 - **A layer on one route runs after the router has matched it,** so it can read the path's parameters (`RawPathParams`) but is given no state: the request guard puts the `AppState` in the request's extensions for it.
 - **Two answers written in different seconds are not the same bytes.** hyper adds `Date` from the system clock, and no code of the server sets it. Compare answers with `client::same_answer`, which checks each `Date` and then sets it; never compare `reply.headers` as sent. To prove a comparison holds across a second, wait with `client::second_after`; do not rerun until it passes (`P1.2t`).
+- **A long specification page is cut off when it is fetched as a page.** WebAuthn came back cut at section 7.2, step 7, at every offset (`P1.2c`). Before citing a step number, read the whole page: `curl` its dated URL and strip the tags.
 - **A process substitution hides its command's failure.** `done < <(git diff ...)` reads a failed diff as an empty list, and CI's filter then started no job (`P1.2f`). Write the output to a file and test the command's exit status.
 
 Add a pitfall here when one costs you time; put a temporary workaround in `BUILD.md` instead.
@@ -603,7 +613,7 @@ The owner's instance will run on `ubuntu-vm` under that host's web platform cont
 
 ## 13. Documentation
 
-This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/community-priorities.md](docs/community-priorities.md), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md), [docs/brand/](docs/brand/README.md), [deploy/site/README.md](deploy/site/README.md) and the four specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
+This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), `docs/build-history.md`, [licenses/](licenses/), [docs/community-priorities.md](docs/community-priorities.md), [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md), [docs/brand/](docs/brand/README.md), [deploy/site/README.md](deploy/site/README.md) and the five specs under [docs/spec/](docs/spec/) exist today. Each other row names the step that creates the file.
 
 | File | What belongs there |
 | --- | --- |
@@ -616,6 +626,7 @@ This file, [BUILD.md](BUILD.md), [README.md](README.md), [CONTRIBUTING.md](CONTR
 | [docs/spec/protocol.md](docs/spec/protocol.md) | Agent protocol v1 and the release manifest (`PR-n`). Rules added after its second pass are listed in its last section |
 | [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) | The tenant model, the database's roles and row-level security, the cross-tenant functions, the policy cascade and the permission table (`MT-n`). What building it settled is in its last section |
 | [docs/spec/defender-baseline.md](docs/spec/defender-baseline.md) | Every managed Defender setting, its values and built-in default, and what the agent does when something else owns it (`DF-n`) |
+| [docs/spec/operator-accounts.md](docs/spec/operator-accounts.md) | Creating, changing and recovering operators, setup tokens, an operator's own factors, passkeys, and exactly what the server checks in a WebAuthn response (`OA-n`). Its fixtures, the script that writes them and the script that checks them are in `crates/ownrmm-proto/fixtures/webauthn/` |
 | [docs/spec/defender-baseline-sources.md](docs/spec/defender-baseline-sources.md) | What each page of Microsoft's documentation said on the day the baseline was written. Replaced as a whole, with its date, when the baseline is revised |
 | `docs/spec/patching.md` | WUA, rings, windows and reboots (write at `P3.1a` before the driver) |
 | `docs/spec/software.md` | Packages, third-party patching and vulnerabilities (`P7.1`, road to 2.0) |

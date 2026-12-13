@@ -14,6 +14,23 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2c` finished (Phase 1 · The core slice)
+
+- [x] **P1.2c · Specify operator setup and passkeys** · Track P · Depends on: P1.2r (closed)
+  - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; [security](docs/security.md). Touches: operator API and MT-71,98.
+  - [x] Write and publish test fixtures, checked against [WebAuthn](https://www.w3.org/TR/webauthn-3/), for ES256 and RS256, the relying party ID (RP ID), the exact origin, the purpose, user presence and user verification, credential ownership, the challenge's lifetime and recovery. Before choosing how to verify assertions, review the license and the verifier. The server rejects an unsupported algorithm or extension safely.
+  - Evidence: the commit that moved this step here, "Specify operator setup, recovery and passkeys (P1.2c)", 2026-12-13. `docs/spec/operator-accounts.md` states setup, recovery and passkeys as OA-1 to OA-92; 189 fixtures (30 accepted, 159 refused, every one of 24 reasons) are written by `make.mjs` and agree with `check.mjs`, with WebAuthn's own section 16 vectors (22 of 22 results) and with both `p256`/`rsa` and `ring` on all 40 signatures. The Rust gate passed with 218 tests on the owner's Mac (PostgreSQL 18.7, database required); the review recommends `p256` 0.14.0 with `rsa` 0.10.0, and no dependency or wire type was added.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2c`)
+
+**2026-12-13 · `P1.2r` done: the 2026-12-12 spec amendments read independently (prose only, no code).**
+
+- A reader who did not write PR-145 to PR-152, MT-95 to MT-98 and TM-51 to TM-56 followed seven cases through the three specs. The corrections are in the rules, and each spec's last section lists them. No cell of the permission table changed.
+- Found and not changed, with notes under the steps: `app.x_device_tenant` skips archived tenants, so their revoked devices get `4401` (`P1.3f`); `claim_queued_jobs` bounds one claim, not a device's four slots (`P1.4c`).
+- Owed before code: `P1.2s` writes MT-95's lock order, and `P1.4a` writes the start grant's frames and has them read. TM-53's quarantine is now defined for `P1.9b`.
+- Q-55 to Q-58 are new defaults for the owner: a device the server forgot, queued jobs after a restore, a probation that failed on an unreachable server, and sessions after a factor change.
+- **Next:** `P1.2t` and `P1.2f` land from their own sessions, then `P1.2s`.
+
 ## 2026-12-13 · `P1.2f` finished (Phase 1 · The core slice)
 
 - [x] **P1.2f · Run Rust checks for embedded files** · Track O · Depends on: P0.2

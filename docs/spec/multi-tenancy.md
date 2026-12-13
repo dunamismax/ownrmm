@@ -8,7 +8,7 @@ How OwnRMM keeps one tenant's machines, policies, scripts and records apart from
 
 **What it rests on.** The settled decisions D-4 to D-7, D-14 and D-15 and the answers Q-8, Q-15 and Q-22 in [BUILD.md](../../BUILD.md#settled-decisions); the invariants in [AGENTS.md](../../AGENTS.md#8-conventions-and-invariants); the host's platform contract, section 7 (PostgreSQL), read on the host on 2026-12-10 at `ubuntu-vm-backup` commit `926d79b`; and PostgreSQL 18's documentation for row security policies, `CREATE FUNCTION` (`SECURITY DEFINER`, and writing such functions safely), and `set_config`.
 
-Contents: [1. The model](#1-the-model) · [2. Which tables belong to a tenant](#2-which-tables-belong-to-a-tenant) · [3. Keys](#3-keys) · [4. Database roles](#4-database-roles) · [5. TenantScope](#5-tenantscope) · [6. Row-level security](#6-row-level-security) · [7. Paths that run before or across tenants](#7-paths-that-run-before-or-across-tenants) · [8. The audit chains](#8-the-audit-chains) · [9. The policy cascade](#9-the-policy-cascade) · [10. Roles and permissions](#10-roles-and-permissions) · [11. What the tests prove](#11-what-the-tests-prove) · [Second pass](#second-pass) · [Built](#built) · [Review amendments](#review-amendments--2026-12-12)
+Contents: [1. The model](#1-the-model) · [2. Which tables belong to a tenant](#2-which-tables-belong-to-a-tenant) · [3. Keys](#3-keys) · [4. Database roles](#4-database-roles) · [5. TenantScope](#5-tenantscope) · [6. Row-level security](#6-row-level-security) · [7. Paths that run before or across tenants](#7-paths-that-run-before-or-across-tenants) · [8. The audit chains](#8-the-audit-chains) · [9. The policy cascade](#9-the-policy-cascade) · [10. Roles and permissions](#10-roles-and-permissions) · [11. What the tests prove](#11-what-the-tests-prove) · [Second pass](#second-pass) · [Built](#built) · [Review amendments](#review-amendments--2026-12-12) · [Operator accounts](#operator-accounts--2026-12-13-p12c)
 
 ---
 
@@ -339,3 +339,14 @@ Done by a reader who did not write the amendments, together with the readings of
 - `P1.2s`: the whole lock order, and which requests count as a deliberate action for renewal (with `P1.8`).
 - `P1.2k`: ending an operator's other sessions when any sign-in factor changes or is removed, if the owner confirms the default (Q-58).
 - `P1.4b`: the retention function for archived tenants, in section 7. `P1.4e`: the reconcile of PR-145 as one statement for each tenant, or a function in section 7 if measurement asks for one.
+
+## Operator accounts · 2026-12-13 (`P1.2c`)
+
+How operators are created, changed, set up and recovered, how a passkey is registered and used, and what the server checks in a WebAuthn response are specified in [operator-accounts.md](operator-accounts.md), whose rules are `OA-n`. Those rules await an independent reading, and nothing is built from them yet. No rule and no cell of this document changed. Where the two documents meet:
+
+- **MT-10.** The setup tokens and the ceremonies are two new platform tables. `P1.2d` adds them to MT-10 in the commit that creates them (OA-78).
+- **MT-67.** What a WebAuthn proof is, and how it is bound to its session, is OA-43 and section 6 of that document.
+- **MT-71.** "Creating or changing an operator" includes issuing a setup token, which is also how an operator who has lost every factor is recovered (OA-26, OA-33). "Changing one's own passkeys, password or TOTP" is its section 4.
+- **MT-95.** The order of the locks on the rows it adds is proposed in OA-77, for `P1.2s` to place in the whole order. A changed factor ends the operator's other sessions (OA-40, Q-58).
+- **MT-98.** The exact list of open routes, with what authenticates each, is OA-70.
+- **Section 10.** One row is proposed and is not in force: "See operators and which sign-in methods each has" (OA-76). It enters the table above and `authz.rs` in one commit, with the routes that need it (`P1.2o`).
