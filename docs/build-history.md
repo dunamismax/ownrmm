@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after the owner's answer to Q-83)
+
+**2026-12-13 · `P1.2m` done: MT-95's lock order was read by a session of its own (prose only).**
+
+- A session that neither wrote MT-95 nor was started by its author read the lock order against the code and the schema. Every case of the step holds: a request held past a limit, at a limit, or across a withdrawal is refused or seen, and nothing commits without authority.
+- Nine corrections are in MT-95, OA-7 and OA-77, listed at the end of each spec. Those that change code are noted under their steps: a new operator's row goes in after the actor's rows (`create_operator` is refused there today), an address is changed last, issuing a setup token holds the operator's row, ceremonies are cleaned up with `SKIP LOCKED`, an archive takes devices in the flush's order, a change of the global policy takes place 1, and no lock is `FOR UPDATE` on a row that is pointed at.
+- The bound behind Q-78 did not hold: the limit is 600 a minute for an address, not ten a second, and counts neither many addresses nor a tenant's devices. A stolen session used from many addresses can hold off its own sign-out and its operator's disabling for up to twelve hours. Q-79 put that to the owner, who decided the same day: every change takes its own operator's row exclusively, so a withdrawal waits only for the changes that came before it. `docs/security.md`, section 10, says what holds until that is built.
+- The plan changed for it. `P1.2w` is added (Tracks P, D and S; the letter was free in a family whose IDs are not in order): it rewrites MT-95 and OA-77 first, then the modes in `access.rs`, `signin.rs` and the database layer. `P1.2o` waits for it, and it takes the `create_operator` finding, because it holds Track D and `P1.2o` does not. The answer came after the first commit was pushed, so it is a second commit, and nothing was amended.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 2.4 to 4.7): four connections showed sharers passing a waiting exclusive request and exclusive requests waiting in order; `cargo test -p ownrmm-server` passed 108 tests, the database required and none skipped. **Next:** `P1.8e` lands in this wave; then `P1.2w`, `P1.2d`, `P1.3a` and `P1.4a`, one at a time on Track P.
+
 ## 2026-12-13 · `P1.2w` finished (Phase 1 · The core slice)
 
 - [x] **P1.2w · Queue a withdrawal behind the changes that came before it** · Track P, D, S · Depends on: P1.2m (closed)
