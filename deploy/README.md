@@ -46,7 +46,7 @@ Read on 2026-12-13.
 
 Q-15's limits (`MemoryHigh=1G`, `MemoryMax=2G`) fit. The contract's default for a site is `MemoryHigh=256M`, `MemoryMax=512M` and `TasksMax=128` "unless measured otherwise": the unit states Q-15's figures and its own `TasksMax`, which must be above the server's worker threads and the largest blocking pool it can grow (`P1.9d` records the count).
 
-Nobody but root can change shared state, and `sudo` asks for a password: an unattended session can build and check, and cannot stage, migrate or switch. Each root step is one command, run by someone who can become root, as the site's cutover is.
+Nobody but root can change shared state, and `sudo` asks the building account for a password. The owner said on 2026-12-13 that an agent runs a root command on the host itself, over `ssh root@ubuntu-vm`. That changes who types a command, not what needs approval: every owner gate of [AGENTS.md](../AGENTS.md#3-autonomy-and-owner-gates), section 3, stands (DNS, a shared service, another site, another host), reading the host and changing OwnRMM's own resources keep their standing approval (Q-7), and a change still goes through the deploy lock and the host's own tools. A root step stays one command, as the site's cutover is, and as root it reads no env file and prints no secret.
 
 ## Caddy
 
@@ -82,7 +82,8 @@ echo | openssl s_client -connect ownrmm.com:443 -servername ownrmm.com 2>/dev/nu
 - It writes `web.env` and `migration.env` with `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` and `DATABASE_URL`. **The server reads `OWNRMM_DATABASE_URL` and `OWNRMM_MIGRATION_DATABASE_URL`, which the tool does not write.** `P1.9d` closes that without a second copy of a password that can drift, and without a secret on a command line.
 - The cluster listens on loopback only, with SCRAM. The host logs any statement of 500 ms or longer without its parameter values (the host's own notes): a slow query's text reaches the host's log, and a value never does, so every value stays a bound parameter.
 - The database `ownrmm` does not exist yet (the backup's inventory of 2026-12-13 lists none).
-- **Not read:** the cluster's `max_connections` and how many connections the other roles may take together. PostgreSQL's settings are readable only by its own account. See [Open points](#open-points).
+- **The cluster's limits**, read as root on 2026-12-13 ([open point 7](#open-points) has the command): `max_connections` is 100 and 3 of those are kept for administrators, which leaves 97 for every site's roles together. Twelve login roles have a limit, and their limits add up to 144. The server's two login roles make it 14 roles and 168.
+- **What that means for the pool.** The server in service holds at most 11 connections (a pool of 10 and the `LISTEN` connection), and its web role's limit of 12 holds a candidate inside that too. A deploy adds the migration role's few. So OwnRMM takes at most 12 of the 97 in service, and could never take more than 24. **The room is there, and nothing guarantees it:** the roles' limits together are already over what the cluster allows, so the limit of 12 bounds what OwnRMM takes and does not reserve it. How many connections the other sites hold at a given moment was not read. The server already answers `503` on `GET /healthz` when the database does not answer (`docs/security.md`, section 6). A connection that the cluster refuses must be the same case: `P1.9d` proves that, and counts the real connections before the first deploy.
 
 ## Backup
 
@@ -114,12 +115,12 @@ Each is in [BUILD.md](../BUILD.md) as an open question or under the step that se
 4. **Q-74, where Caddy reads the two proxy marks from,** since it cannot read `/etc/web-apps/ownrmm/`.
 5. **Q-75, pins.** Default: none on the owner's instance.
 6. **Q-42.** The contract allows a fragment only `reverse_proxy 127.0.0.1:<port>`, and a candidate only a port: a Unix socket does not fit it without changing it. The default stands: two loopback ports and a mark for each.
-7. **`max_connections`** and the roles' limits together, which need root to read:
+7. **Answered: the cluster's limits.** Read as root on 2026-12-13:
 
    ```sh
-   sudo runuser -u postgres -- psql -XAtc "SHOW max_connections" -c "SHOW superuser_reserved_connections" \
+   runuser -u postgres -- psql -XAt -c "SHOW max_connections" -c "SHOW superuser_reserved_connections" \
      -c "SELECT count(*), sum(rolconnlimit) FROM pg_roles WHERE rolcanlogin AND rolconnlimit > 0"
    ```
 
-   It prints three lines of numbers: the cluster's connection limit, how many of those are kept for administrators, and the count of login roles that have a limit with the sum of their limits. It reads settings and role limits only, and prints no name, password or data. Not yet run.
+   It printed `100`, `3` and `12|144`: the cluster's connection limit, how many of those are kept for administrators, and the count of login roles that have a limit with the sum of their limits. [Database](#database) says what they mean. `reserved_connections` was not read; its default is 0. The command reads settings and role limits only, and prints no name, password or data.
 8. **The agent hostname's DNS record** must follow the host's public address, which changes. The host's updater keeps a fixed list of names, and adding one is a change to a shared job and a DNS change: both are the owner's (Q-7, Q-34).

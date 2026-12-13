@@ -14,6 +14,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.9a` finished (Phase 1 · The core slice)
+
+- [x] **P1.9a · Read-only host preflight** · Track O · Depends on: P1.1
+  - Spec: TM-12, TM-13, TM-28, TM-33, TM-34, TM-47, TM-48, TM-53, TM-56; PR-1 to PR-4, PR-118; MT-23, MT-40; [security](docs/security.md). Touches: deploy runbook.
+  - [x] The host's platform contract is re-read first and wins where this step differs. The release path, the configuration directory and the ports come from the contract and from what `ss -ltn` and `/etc/caddy/sites` show free. (The plan guessed `4330` and `4331`; `4330` was already in use on 2026-12-09.)
+  - [x] Record: whether the host's Caddy has the module Q-35 asks about, the free ports, the free space, what the contract says, how certificate renewal works and whether old and new pins can overlap across it, the database cluster's limits, and what the backup covers. Record any blocker privately, outside this repository. Make no DNS change, no change to shared configuration and no change to a service.
+  - Evidence: the commits "Record the host preflight for the server's deploy (P1.9a)" and "Close the host preflight with the cluster's limits (P1.9a)", 2026-12-13. Read on `ubuntu-vm` that day with reading commands only (the contract at `ubuntu-vm-backup` `030c690`), the last of them one query as root; [deploy/README.md](deploy/README.md) holds the record: ports 4341 and 4342, `/srv/www/<site>/releases/<commit>`, `/etc/web-apps/ownrmm/`, 248 GB free, Caddy 2.11.9 with `rate_limit` and no Cloudflare DNS module, 32 idle connections and a 2-minute idle timeout to an upstream by default, `max_connections` 100 with 3 reserved and role limits of 12 that add up to 144, what the backup takes, and no overlap of pins across a renewal. The blockers are recorded privately.
+  - Note (from `P1.2g`): also record how many idle connections the host's Caddy keeps to one upstream. It must be fewer than the listener lets wait for headers, 128 for operators and 1,024 for agents (`docs/security.md`, section 9, item 6). Answered in `deploy/README.md`, Caddy: 32 by default, and the idle timeout is the one to set.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.9a` closed)
+
+**2026-12-13 · `P1.2v` done: the operator accounts spec and `P1.2g`'s amendments are read by a second reader (prose, fixtures and one test file).**
+
+- A reader who did not write them covered OA-1 to OA-92 against WebAuthn Level 3 read whole, CTAP and the cited RFCs, and TM-57, PR-39 and the two rows of the protocol's section 16. Every label that said a reading was not done is resolved, and no rule's number changed.
+- Ten holes closed in the rules, among them: two registrations accepted at nine passkeys could both be confirmed (OA-68), a setup token came back to life when its operator was enabled again (OA-22), and a sign-in could not keep OA-77's lock order. `check.mjs` was corrected where it differed from a rule, and the fixtures are 207 cases (189 before).
+- Decided inside the spec, each safe and cheap to change before `P1.2k`, for the owner to see: disabling an operator ends their unspent setup token; a TOTP seed is kept only beside a password; a wrong code for a pending seed is no step-up attempt; a failed passkey sign-in names the user handle's operator first; a step-up is judged by the operator's passkeys as they are when it arrives.
+- PR-40 now names `408`, and a `408` or `503` is not a refused enrollment. `P1.3e` must order two 10-second handshake deadlines. TM-57 does not bound a response its client does not read: Q-67 is the new default. Notes are under `P1.2d`, `P1.2s`, `P1.2o`, `P1.2k`, `P1.2i`, `P1.2b`, `P1.3d` and `P1.3e`.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, database required): the Rust gate passed with 218 tests; the three fixture commands pass at 207 cases and 224 damaged copies; WebAuthn's own vectors gave the same 22 results through the changed checker. **Next:** `P1.8a` and `P1.9a` land; then `P1.2s`, and `P1.2d` is unblocked.
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.9a`)
 
 **2026-12-13 · `P1.2p` done: CI names its PostgreSQL image by digest, and the filter starts a job for the scripts and pin files it reads (scripts, the workflow and prose only).**
