@@ -7,6 +7,7 @@ use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
 
 use crate::audit::AuditRecord;
+use crate::authority::{Hold, Place};
 use crate::convert;
 use crate::error::Error;
 use crate::scope::TenantTx;
@@ -43,6 +44,8 @@ impl TenantTx {
     /// [`crate::ErrorKind::Unique`] when the tenant exists already, or another database error.
     pub async fn create_tenant(&mut self, name: &str, by: &Id, now_ms: u64) -> Result<(), Error> {
         let now = convert::ms(now_ms)?;
+        // A row this transaction inserts is its own until it commits.
+        self.held.take(Place::Tenant, self.tenant, Hold::Exclusive)?;
         sqlx::query!(
             "INSERT INTO app.tenants (id, name, created_at)
              VALUES ($1, $2, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')",

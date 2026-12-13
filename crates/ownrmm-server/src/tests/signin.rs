@@ -555,7 +555,8 @@ fn tm_22_a_session_ends_when_it_expires_sits_idle_or_its_operator_is_disabled() 
             |cookie: String| async move { world.call("GET", "/api/v1/session", Some(&cookie), None).await.status };
         const MINUTE: u64 = 60_000;
 
-        // Unused for an hour: over. Used every fifty minutes: alive, until twelve hours from sign-in.
+        // Unused for an hour: over. Used every fifty minutes: alive, until twelve hours from sign-in. Being
+        // used is the operator acting, which a read is not (MT-95; the tests in `authority` prove that).
         let idle = world.session(&ada).await;
         world.wall().advance_ms(60 * MINUTE + 1);
         assert_eq!(alive(idle.clone()).await, 401);
@@ -564,6 +565,8 @@ fn tm_22_a_session_ends_when_it_expires_sits_idle_or_its_operator_is_disabled() 
         let signed_in_at = world.now_ms();
         for _ in 0..14 {
             world.wall().advance_ms(50 * MINUTE);
+            let acted = world.call("POST", "/api/v1/session/activity", Some(&busy), None).await;
+            assert_eq!(acted.status, 204, "after {} minutes", (world.now_ms() - signed_in_at) / MINUTE);
             assert_eq!(alive(busy.clone()).await, 200, "after {} minutes", (world.now_ms() - signed_in_at) / MINUTE);
         }
         // 700 minutes in, with 20 to go.

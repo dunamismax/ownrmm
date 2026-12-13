@@ -31,6 +31,24 @@ pub(crate) struct Turns {
     /// How many hashes a worker has begun to compute since the server started: a sign-in that names no
     /// account counts, and one that was refused before its turn does not. Read by tests.
     begun: AtomicU64,
+    /// How many requests are waiting for a turn at this moment. Read by tests.
+    waiting: AtomicUsize,
+}
+
+/// One request that is waiting for a turn, from when it begins to wait until it has one or goes away.
+struct Waiting<'a>(&'a Turns);
+
+impl<'a> Waiting<'a> {
+    fn begin(turns: &'a Turns) -> Self {
+        turns.waiting.fetch_add(1, Ordering::AcqRel);
+        Self(turns)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// One blocking worker that is computing a hash, from when it starts to when it has finished.
@@ -59,6 +77,7 @@ impl Turns {
             running: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             begun: AtomicU64::new(0),
+            waiting: AtomicUsize::new(0),
         })
     }
 
@@ -80,12 +99,28 @@ impl Turns {
         self.begun.load(Ordering::Acquire)
     }
 
+    /// Takes every turn that is free and keeps it until what this returns is dropped, so that a test can
+    /// hold a request at the point where it waits to hash a password.
+    #[cfg(test)]
+    pub(crate) fn hold_all(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        std::iter::from_fn(|| self.gate.clone().try_acquire_owned().ok()).collect()
+    }
+
+    /// How many requests are waiting for a turn now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Acquire)
+    }
+
     /// Waits for a turn, then runs `work` on a blocking worker. `None` when the worker failed.
     ///
     /// The turn is the worker's: it is given back when `work` has returned, and not when the caller stops
     /// waiting. A caller that is dropped while it waits for a turn takes none.
     async fn take<T: Send + 'static>(self: &Arc<Self>, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        let turn = self.gate.clone().acquire_owned().await.ok()?;
+        let turn = {
+            let _waiting = Waiting::begin(self);
+            self.gate.clone().acquire_owned().await.ok()?
+        };
         let turns = self.clone();
         tokio::task::spawn_blocking(move || {
             // Declared in this order so that the count goes down before the turn is given back: the workers

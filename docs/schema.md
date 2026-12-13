@@ -2,7 +2,7 @@
 
 Every table, index and function in OwnRMM's PostgreSQL 18 database, and why each is there. The rules they follow are in [spec/multi-tenancy.md](spec/multi-tenancy.md) (`MT-n`); this file says what was built from them. The SQL itself is in `crates/ownrmm-db/migrations/`, and `ownrmm-db` is the only crate that holds SQL.
 
-**Status:** written 2026-12-10 for `P0.6`, with migrations 1 to 3. `P1.2a` added no table: it added the functions that read and write operators, credentials, sessions and tenant roles, and chose how a sealed value is sealed. Nothing is deployed. A step that adds a table, an index or a function adds it here in the same commit, and to the lists in `crates/ownrmm-db/src/tests/mod.rs`, which the tests compare with the catalog.
+**Status:** written 2026-12-10 for `P0.6`, with migrations 1 to 3. `P1.2a` added no table: it added the functions that read and write operators, credentials, sessions and tenant roles, and chose how a sealed value is sealed. `P1.2s` added no table and no migration either: it added the row locks a change holds on what its authority rests on, their order, and the transactions that only read ([Row locks and their order](#row-locks-and-their-order)). Nothing is deployed. A step that adds a table, an index or a function adds it here in the same commit, and to the lists in `crates/ownrmm-db/src/tests/mod.rs`, which the tests compare with the catalog.
 
 Contents: [1. Roles](#1-roles) · [2. Conventions](#2-conventions) · [3. Platform tables](#3-platform-tables) · [4. Tenant-owned tables](#4-tenant-owned-tables) · [5. Functions](#5-functions) · [6. The audit chains](#6-the-audit-chains) · [7. The job queue](#7-the-job-queue) · [8. Metrics and their size](#8-metrics-and-their-size) · [9. Query plans at 1.0's size](#9-query-plans-at-10s-size) · [10. Migrations](#10-migrations) · [11. Tests and development databases](#11-tests-and-development-databases)
 
@@ -72,12 +72,23 @@ These belong to no tenant (MT-10): no `tenant_id`, no row-level security. Sectio
 **How the platform's rows are reached** (`P1.2a`). `ownrmm_db::platform` is the one module that reads or writes operators, their credentials and their sessions.
 
 - A change goes through a `PlatformTx`: a transaction that sets no tenant, so it sees no tenant-owned row (MT-28), and that appends to the platform's audit chain as its last step before it commits, as a `TenantTx` does for a tenant's (MT-45, MT-47). Dropped, it keeps nothing.
-- Three lookups are single statements on the pool: the operator and password hash a sign-in starts from, the session a token's SHA-256 names (not revoked, its operator not disabled), and noting a session's last use.
+- Two lookups are single statements on the pool: the operator and password hash a sign-in starts from, and the session a token's SHA-256 names (not revoked, its operator not disabled). Noting a session's last use is a transaction: `lock_session`, then `renew_session`, so that the server can read its clock between the two (MT-95).
 - The first operator is created by `platform::bootstrap`, which locks `platform_state`'s one row, counts the operators, and writes nothing unless there are none. Two callers at once cannot both succeed.
 - A password arrives as a `PasswordHash`, a seed as a `Sealed` value and a token as its SHA-256: the module never sees one in the clear.
 - `operator_totp.last_step` is read under `FOR UPDATE` while a code is checked, so one code is never accepted for two requests.
-- A tenant role (`operator_tenant_roles`, a tenant-owned table) is given, replaced and removed through `TenantTx`, with the row locked. The operator is found by address in the same transaction (MT-87).
+- A tenant role (`operator_tenant_roles`, a tenant-owned table) is given, replaced and removed through `TenantTx`, with the tenant's row held exclusively and the role's row locked. The operator is found by address in the same transaction (MT-87).
 - An ended session's row is not deleted yet (`P6.3`).
+
+### Row locks and their order
+
+`P1.2s` (MT-95). No table, index or function of the database changed: these are statements of `ownrmm-db`, in `authority.rs` and beside the changes they guard.
+
+- **What a change locks.** `PlatformTx::lock_actor` and `TenantTx::lock_actor` lock the operator's row and then the session's, and read both under the locks. `TenantTx::lock_tenant` locks the tenant's row, and `TenantTx::lock_role` the actor's own role. Each takes a `Hold`: `Shared` is `FOR SHARE`, `Exclusive` is `FOR NO KEY UPDATE`. Nothing takes `FOR UPDATE` on a row of `operators`, `sessions` or `tenants`, and nothing deletes one, so the `FOR KEY SHARE` of a foreign key's check never waits for these locks.
+- **What guards what.** `set_password`, `set_totp` and `revoke_other_sessions` take the operator's row exclusively if the transaction does not hold it so. `set_operator_role` and `remove_operator_role` take the tenant's row exclusively in the same way. `renew_session` asks that the session's row is held exclusively.
+- **The order is data.** Each `PlatformTx` and `TenantTx` carries a `Held`: the places of MT-95's list at which it holds a lock. A function that takes a lock notes it there first, and a lock above one that is held, a lock that would be strengthened and a guarded row without its guard are `ErrorKind::LockOrder` before any statement is sent. The places the code takes so far are `platform_state`, an operator, a session, a password row, a TOTP row, the tenant, a role, a job and the two chain heads; a place is added with the first statement that locks its row.
+- **The heads last.** `PlatformTx::lock_audit_chain` and `TenantTx::lock_audit_chains` lock the heads the transaction will append to, the tenant's before the platform's, without appending: the server reads its clock after them and then commits. `commit` appends under the same locks.
+- **Transactions that only read.** `PlatformTx::begin_read` and `TenantScope::begin_read` begin with `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`: one snapshot for everything read, no write, no lock. `read_actor` is `lock_actor` without the locks.
+- **A wait the database ends** (SQLSTATE `57014`, `55P03`, `40P01`, `40001`) is `ErrorKind::Unavailable`: nothing was changed, and the same request may succeed when it is made again. The host gives the web role 30 seconds a statement and 30 seconds idle in a transaction, and a test database is provisioned with the same.
 
 ## 4. Tenant-owned tables
 
@@ -217,3 +228,5 @@ The query macros in `ownrmm-db` are checked against this schema at build time. T
 The acceptance criterion for `P0.6` said "each in its own throwaway schema". That cannot be done here: the spec fixes the schema's name (`app` appears in every policy and function), and the roles are derived from the database's name. A throwaway database is the same isolation, and stronger.
 
 A test that passes drops its database and roles. One that panics leaves them, and the next run drops any that are more than an hour old.
+
+Three helpers of `ownrmm_db::testing` are for tests of authority at use (`P1.2s`). `waiting_for_a_lock` counts the web role's connections that wait for a lock, from `pg_stat_activity`, so a test that holds a lock sees the request it sent waiting and never guesses with a sleep. `TestDatabase::archive_tenant` and `TestDatabase::demote_super_admin` make, as the test's superuser, the one `UPDATE` that the routes of `P1.3f` and `P1.2o` will make, so that a request can be shown what those changes do to it before the routes exist.

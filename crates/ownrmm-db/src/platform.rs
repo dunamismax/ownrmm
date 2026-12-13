@@ -16,6 +16,7 @@ use sqlx::types::Uuid;
 use sqlx::{Postgres, Transaction};
 
 use crate::audit::{self, AuditRecord, Row};
+use crate::authority::{self, Held, Hold, LockedSession, ONE, Place};
 use crate::convert;
 use crate::credentials::{PasswordHash, Sealed};
 use crate::db::Db;
@@ -185,25 +186,6 @@ pub async fn session_by_token(db: &Db, token_sha256: &[u8; 32]) -> Result<Option
     .transpose()
 }
 
-/// Notes that a request used a session. The server calls it at most once a minute for one session, so a
-/// request is not a write.
-///
-/// # Errors
-///
-/// A database error.
-pub async fn touch_session(db: &Db, session: &Id, now_ms: u64) -> Result<(), Error> {
-    sqlx::query!(
-        "UPDATE app.sessions
-         SET last_seen_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
-         WHERE id = $1 AND revoked_at IS NULL",
-        convert::uuid(session)?,
-        convert::ms(now_ms)?,
-    )
-    .execute(&db.pool)
-    .await?;
-    Ok(())
-}
-
 /// The first operator of an instance, with the credentials they sign in with. `ownrmm-cli bootstrap` makes
 /// one; no route of the server does (TM-22).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +253,8 @@ pub fn bootstrap_blocking(url: &str, first: &FirstOperator) -> Result<bool, Erro
 pub struct PlatformTx {
     tx: Transaction<'static, Postgres>,
     audit: Vec<AuditRecord>,
+    /// The row locks this transaction holds, in the order of MT-95.
+    held: Held,
 }
 
 impl std::fmt::Debug for PlatformTx {
@@ -290,7 +274,131 @@ impl PlatformTx {
     ///
     /// A database error.
     pub async fn begin(db: &Db) -> Result<Self, Error> {
-        Ok(Self { tx: db.pool.begin().await?, audit: Vec::new() })
+        Ok(Self { tx: db.pool.begin().await?, audit: Vec::new(), held: Held::default() })
+    }
+
+    /// Begins a transaction that only reads, on one snapshot (`REPEATABLE READ`, read only): everything it
+    /// reads is as of one moment, so who is asking and what they are shown are judged together, and it
+    /// takes no lock that a change would wait for (MT-95, "Reads").
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn begin_read(db: &Db) -> Result<Self, Error> {
+        let tx = db.pool.begin_with(authority::BEGIN_READ).await?;
+        Ok(Self { tx, audit: Vec::new(), held: Held::default() })
+    }
+
+    /// Locks the rows of whoever is acting, the operator's and then the session's, and reads both under
+    /// the locks (MT-95). `holds` is how each is held: shared for a change the operator makes, exclusive for
+    /// a row this transaction will change. `None` when the session cannot act: it or its operator does not
+    /// exist, it is revoked or another operator's, or the operator is disabled. Whether it has expired or
+    /// sat idle is the caller's to judge, with a clock it reads after this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below these in MT-95's list is already held, or a database
+    /// error.
+    pub async fn lock_actor(
+        &mut self,
+        operator: &Id,
+        session: &Id,
+        holds: (Hold, Hold),
+    ) -> Result<Option<Session>, Error> {
+        let (operator, session) = (convert::uuid(operator)?, convert::uuid(session)?);
+        authority::lock_actor(&mut self.tx, &mut self.held, operator, session, holds).await
+    }
+
+    /// What [`PlatformTx::lock_actor`] reads, with no lock: for a transaction from
+    /// [`PlatformTx::begin_read`].
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn read_actor(&mut self, operator: &Id, session: &Id) -> Result<Option<Session>, Error> {
+        authority::read_actor(&mut self.tx, convert::uuid(operator)?, convert::uuid(session)?).await
+    }
+
+    /// Locks one operator's row and reads it under the lock: what a sign-in does before it creates a
+    /// session, and what a change to an operator starts with. `None` when there is no such operator.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the lock would be out of order, or a database error.
+    pub async fn lock_operator(&mut self, operator: &Id, hold: Hold) -> Result<Option<Operator>, Error> {
+        authority::lock_operator(&mut self.tx, &mut self.held, convert::uuid(operator)?, hold).await
+    }
+
+    /// The password hash an operator has now. A change of password holds the operator's row exclusively, so
+    /// under a lock on that row this is the hash until the transaction ends (MT-95).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Invalid`] for a stored hash that is not one, or another database error.
+    pub async fn password_hash(&mut self, operator: &Id) -> Result<Option<PasswordHash>, Error> {
+        let stored = sqlx::query_scalar!(
+            "SELECT password_hash FROM app.operator_passwords WHERE operator_id = $1",
+            convert::uuid(operator)?
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        stored
+            .map(PasswordHash::from_stored)
+            .transpose()
+            .map_err(|_| Error::new(ErrorKind::Invalid, "a stored password hash cannot be read"))
+    }
+
+    /// Locks one session's row, and no other, and reads its times: what a renewal judges. `None` when
+    /// there is no such session or it is revoked.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the lock would be out of order, or a database error.
+    pub async fn lock_session(&mut self, session: &Id) -> Result<Option<LockedSession>, Error> {
+        authority::lock_session_alone(&mut self.tx, &mut self.held, convert::uuid(session)?).await
+    }
+
+    /// Notes that an operator used a session: its idle time runs from `now_ms` (MT-95, "Renewal"). The
+    /// caller has locked the row with [`PlatformTx::lock_session`], read its clock after that, and found the
+    /// session live at `now_ms`: a renewal that was not judged so could bring an ended session back.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the session's row is not held exclusively, or a database error.
+    pub async fn renew_session(&mut self, session: &Id, now_ms: u64) -> Result<(), Error> {
+        let session = convert::uuid(session)?;
+        self.held.require_exclusive(Place::Session, session)?;
+        sqlx::query!(
+            "UPDATE app.sessions
+             SET last_seen_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             WHERE id = $1 AND revoked_at IS NULL",
+            session,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Locks the head of the platform's audit chain: the last lock a transaction takes (MT-47, MT-95). A
+    /// caller that judges a limit of time reads its clock after this returns, and then commits.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], which no order of calls reaches since no place is below this one, or a
+    /// database error.
+    pub async fn lock_audit_chain(&mut self) -> Result<(), Error> {
+        self.held.take(Place::PlatformHead, ONE, Hold::Exclusive)?;
+        audit::lock_platform_head(&mut self.tx).await.map(|_| ())
+    }
+
+    /// Takes an operator's row exclusively unless this transaction holds it so already: the guard of that
+    /// operator's factors and of their sessions as a set (MT-95, "Rows of one kind").
+    async fn guard_operator(&mut self, operator: Uuid) -> Result<(), Error> {
+        if self.held.require_exclusive(Place::Operator, operator).is_ok() {
+            return Ok(());
+        }
+        authority::lock_operator(&mut self.tx, &mut self.held, operator, Hold::Exclusive).await.map(|_| ())
     }
 
     /// Records an event in the platform's audit chain. The entry is written when the transaction commits.
@@ -305,6 +413,9 @@ impl PlatformTx {
     /// [`ErrorKind::Audit`] when an entry has no canonical form, or a database error. In every case nothing
     /// of the transaction is kept.
     pub async fn commit(mut self) -> Result<(), Error> {
+        if !self.audit.is_empty() {
+            self.held.take(Place::PlatformHead, ONE, Hold::Exclusive)?;
+        }
         audit::append_platform(&mut self.tx, &self.audit).await?;
         self.tx.commit().await?;
         Ok(())
@@ -318,6 +429,7 @@ impl PlatformTx {
     ///
     /// A database error.
     pub async fn create_first_operator(&mut self, operator: &NewOperator) -> Result<bool, Error> {
+        self.held.take(Place::PlatformState, ONE, Hold::Exclusive)?;
         sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR UPDATE")
             .fetch_one(&mut *self.tx)
             .await?;
@@ -337,6 +449,8 @@ impl PlatformTx {
     /// [`ErrorKind::Unique`] when the address is taken, [`ErrorKind::Check`] for an address or a name the
     /// table refuses, or another database error.
     pub async fn create_operator(&mut self, operator: &NewOperator) -> Result<(), Error> {
+        // A row this transaction inserts is its own until it commits.
+        self.held.take(Place::Operator, convert::uuid(&operator.id)?, Hold::Exclusive)?;
         sqlx::query!(
             "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
              VALUES ($1, $2, $3, $4, 'epoch'::timestamptz + $5::bigint * interval '1 millisecond')",
@@ -369,12 +483,15 @@ impl PlatformTx {
     }
 
     /// Disables an operator: they sign in nowhere, and every session of theirs stops at its next request
-    /// (MT-37). `false` when there is no such operator or they are disabled already.
+    /// (MT-37). `false` when there is no such operator or they are disabled already. The statement takes
+    /// the operator's row exclusively, so it waits for every change that operator has in flight, and each
+    /// change that comes after it sees it (MT-95).
     ///
     /// # Errors
     ///
-    /// A database error.
+    /// [`ErrorKind::LockOrder`] when the row is held shared or a lock below it is held, or a database error.
     pub async fn disable_operator(&mut self, id: &Id, now_ms: u64) -> Result<bool, Error> {
+        self.held.take(Place::Operator, convert::uuid(id)?, Hold::Exclusive)?;
         let done = sqlx::query!(
             "UPDATE app.operators
              SET disabled_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
@@ -387,12 +504,18 @@ impl PlatformTx {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Sets or replaces an operator's password hash.
+    /// Sets or replaces an operator's password hash. It holds the operator's row exclusively, taking it if
+    /// this transaction has not, so a sign-in that is rechecking the old hash under that row has finished
+    /// first or sees the new one (MT-95).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::ForeignKey`] when there is no such operator, or another database error.
+    /// [`ErrorKind::ForeignKey`] when there is no such operator, [`ErrorKind::LockOrder`] when the
+    /// operator's row is held shared or a lock below it is held, or another database error.
     pub async fn set_password(&mut self, operator: &Id, hash: &PasswordHash, now_ms: u64) -> Result<(), Error> {
+        let guard = convert::uuid(operator)?;
+        self.guard_operator(guard).await?;
+        self.held.take(Place::Password, guard, Hold::Exclusive)?;
         sqlx::query!(
             "INSERT INTO app.operator_passwords (operator_id, password_hash, changed_at)
              VALUES ($1, $2, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
@@ -408,12 +531,17 @@ impl PlatformTx {
     }
 
     /// Sets or replaces an operator's TOTP seed, sealed for that operator's row. A replaced seed's
-    /// `last_step` is forgotten with it.
+    /// `last_step` is forgotten with it. Like [`PlatformTx::set_password`] it holds the operator's row
+    /// exclusively.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::ForeignKey`] when there is no such operator, or another database error.
+    /// [`ErrorKind::ForeignKey`] when there is no such operator, [`ErrorKind::LockOrder`] when the
+    /// operator's row is held shared or a lock below it is held, or another database error.
     pub async fn set_totp(&mut self, operator: &Id, seed: &Sealed, confirmed: bool, now_ms: u64) -> Result<(), Error> {
+        let guard = convert::uuid(operator)?;
+        self.guard_operator(guard).await?;
+        self.held.take(Place::Totp, guard, Hold::Exclusive)?;
         let key_version = i32::try_from(seed.key_version)
             .map_err(|_| Error::new(ErrorKind::Invalid, "a sealing key's version is out of range"))?;
         sqlx::query!(
@@ -443,6 +571,7 @@ impl PlatformTx {
     ///
     /// A database error.
     pub async fn lock_totp(&mut self, operator: &Id) -> Result<Option<StoredTotp>, Error> {
+        self.held.take(Place::Totp, convert::uuid(operator)?, Hold::Exclusive)?;
         let row = sqlx::query!(
             r#"SELECT seed_sealed, seed_key_version, confirmed_at IS NOT NULL AS "confirmed!", last_step
                FROM app.operator_totp
@@ -471,6 +600,7 @@ impl PlatformTx {
     ///
     /// A database error.
     pub async fn record_totp_step(&mut self, operator: &Id, step: u64, now_ms: u64) -> Result<(), Error> {
+        self.held.take(Place::Totp, convert::uuid(operator)?, Hold::Exclusive)?;
         sqlx::query!(
             "UPDATE app.operator_totp
              SET last_step = $2,
@@ -518,6 +648,7 @@ impl PlatformTx {
     ///
     /// A database error.
     pub async fn mark_step_up(&mut self, session: &Id, now_ms: u64) -> Result<bool, Error> {
+        self.held.take(Place::Session, convert::uuid(session)?, Hold::Exclusive)?;
         let done = sqlx::query!(
             "UPDATE app.sessions
              SET step_up_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
@@ -536,6 +667,7 @@ impl PlatformTx {
     ///
     /// A database error.
     pub async fn revoke_session(&mut self, session: &Id, now_ms: u64) -> Result<bool, Error> {
+        self.held.take(Place::Session, convert::uuid(session)?, Hold::Exclusive)?;
         let done = sqlx::query!(
             "UPDATE app.sessions
              SET revoked_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
@@ -549,12 +681,17 @@ impl PlatformTx {
     }
 
     /// Revokes every session of an operator but one: what a change of password does, so that whoever else
-    /// held a session loses it. Returns how many were revoked.
+    /// held a session loses it. Returns how many were revoked. One statement changes several sessions here,
+    /// so it runs under the operator's row held exclusively, taking it if this transaction has not: two
+    /// such changes then never hold each other's sessions (MT-95).
     ///
     /// # Errors
     ///
-    /// A database error.
+    /// [`ErrorKind::LockOrder`] when the operator's row is held shared or a lock below a session's is held,
+    /// or a database error.
     pub async fn revoke_other_sessions(&mut self, operator: &Id, keep: &Id, now_ms: u64) -> Result<u64, Error> {
+        self.guard_operator(convert::uuid(operator)?).await?;
+        self.held.take(Place::Session, ONE, Hold::Exclusive)?;
         let done = sqlx::query!(
             "UPDATE app.sessions
              SET revoked_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'

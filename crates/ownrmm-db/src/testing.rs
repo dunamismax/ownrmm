@@ -273,6 +273,45 @@ impl TestDatabase {
         }
     }
 
+    /// Archives a tenant as the archive of MT-97 will (`P1.3f`), for a test of what a request does when the
+    /// tenant it works in is archived under it. It is one `UPDATE` of the tenant's row, so it waits for
+    /// whoever holds that row, as the real one will.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn archive_tenant(&self, tenant: &ownrmm_proto::encoding::Id, now_ms: u64) {
+        let statement = format!(
+            "UPDATE app.tenants SET archived_at = 'epoch'::timestamptz + {now_ms} * interval '1 millisecond' \
+             WHERE id = '{}' AND archived_at IS NULL",
+            tenant.as_str()
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Takes `super_admin` from an operator as the route of OA-22 will (`P1.2o`): one `UPDATE` of the
+    /// operator's row, which waits for whoever holds it.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn demote_super_admin(&self, operator: &ownrmm_proto::encoding::Id) {
+        let statement = format!(
+            "UPDATE app.operators SET is_super_admin = false WHERE id = '{}' AND is_super_admin",
+            operator.as_str()
+        );
+        self.change_one_row(statement).await;
+    }
+
+    async fn change_one_row(&self, statement: String) {
+        let mut connection = self.connect_as_superuser(true).await;
+        match sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {
+            Ok(done) => assert_eq!(done.rows_affected(), 1, "the test's change found its row"),
+            Err(error) => panic!("a test's change failed: {}", crate::Error::from(error)),
+        }
+        let _ = connection.close().await;
+    }
+
     /// A pool as a role that has the web role's grants and `BYPASSRLS`, so that only a statement's own tenant
     /// condition holds it (MT-27, MT-75). The role exists in tests alone.
     #[cfg(test)]
@@ -295,5 +334,24 @@ impl TestDatabase {
             Ok(db) => db,
             Err(error) => panic!("connecting to a test database as the bypass role failed: {error}"),
         }
+    }
+}
+
+/// How many of the web role's connections to this database are waiting for a lock at this moment. A test that
+/// holds a lock asks this until the request it sent is waiting, and so never has to guess with a sleep.
+///
+/// # Panics
+///
+/// If the database cannot be asked.
+pub async fn waiting_for_a_lock(db: &Db) -> u64 {
+    let waiting: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+         WHERE datname = current_database() AND usename = current_user AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(&db.pool)
+    .await;
+    match waiting {
+        Ok(waiting) => u64::try_from(waiting).unwrap_or(0),
+        Err(error) => panic!("asking who waits for a lock failed: {}", crate::Error::from(error)),
     }
 }

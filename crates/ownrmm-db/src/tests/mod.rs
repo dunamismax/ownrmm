@@ -5,6 +5,7 @@
 //! on a plain connection as the web role to see the database refuse them.
 
 mod audit_chain;
+mod authority;
 mod catalog;
 mod isolation;
 mod paths;

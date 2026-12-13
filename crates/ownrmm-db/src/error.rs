@@ -18,7 +18,13 @@ pub enum ErrorKind {
     Invalid,
     /// An audit entry has no canonical form, so nothing was written (MT-46, MT-91).
     Audit,
-    /// The database could not be reached, or a connection could not be had in time.
+    /// A lock was asked for out of the order of MT-95, or a row was to be changed without the lock that
+    /// guards it. Nothing was sent to the database: it is a mistake in the code that asked, and a test that
+    /// walks the path finds it.
+    LockOrder,
+    /// The database could not be reached, a connection could not be had in time, or the database ended a
+    /// wait: a statement over its time limit, a lock not had in time, a deadlock it broke. Nothing was
+    /// changed, and asking again may succeed.
     Unavailable,
     /// A migration failed.
     Migration,
@@ -100,6 +106,10 @@ impl From<sqlx::Error> for Error {
                     Some(code) if code.starts_with("08") || code.starts_with("57P") || code == "53300" => {
                         ErrorKind::Unavailable
                     }
+                    // A wait that the database ended: the statement limit (MT-23), a lock that could not be
+                    // had in time, a deadlock it broke, or a snapshot it could not keep. The transaction
+                    // changed nothing, and the same request may succeed when it is made again (MT-95).
+                    Some("57014" | "55P03" | "40P01" | "40001") => ErrorKind::Unavailable,
                     _ => ErrorKind::Database,
                 };
                 Self { kind, sqlstate, constraint: database.constraint().map(str::to_owned), context: "" }

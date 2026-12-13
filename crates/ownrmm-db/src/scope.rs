@@ -5,10 +5,12 @@ use sqlx::types::Uuid;
 use sqlx::{Postgres, Transaction};
 
 use crate::audit::{self, AuditRecord};
+use crate::authority::{self, Held, Hold, ONE, Place};
 use crate::convert;
 use crate::cross_tenant::{self, Claimed};
 use crate::db::Db;
 use crate::error::{Error, ErrorKind};
+use crate::platform::Session;
 
 /// What an operator is in one tenant (D-7, MT-5, MT-66).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,13 +174,33 @@ impl TenantScope {
                 .fetch_one(&mut *tx)
                 .await?;
         }
-        Ok(TenantTx {
+        Ok(self.transaction(tx))
+    }
+
+    /// Begins a transaction in this tenant that only reads, on one snapshot (`REPEATABLE READ`, read only):
+    /// who is asking and what they are shown are read as of one moment, and no lock is taken that a change
+    /// would wait for (MT-95, "Reads").
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn begin_read(&self, db: &Db) -> Result<TenantTx, Error> {
+        let mut tx = db.pool.begin_with(authority::BEGIN_READ).await?;
+        sqlx::query!("SELECT set_config('app.tenant_id', $1, true) AS tenant", self.tenant_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok(self.transaction(tx))
+    }
+
+    fn transaction(&self, tx: Transaction<'static, Postgres>) -> TenantTx {
+        TenantTx {
             tx,
             tenant: self.tenant,
             tenant_id: self.tenant_id.clone(),
             tenant_audit: Vec::new(),
             platform_audit: Vec::new(),
-        })
+            held: Held::default(),
+        }
     }
 }
 
@@ -192,6 +214,8 @@ pub struct TenantTx {
     pub(crate) tenant_id: Id,
     tenant_audit: Vec<AuditRecord>,
     platform_audit: Vec<AuditRecord>,
+    /// The row locks this transaction holds, in the order of MT-95.
+    pub(crate) held: Held,
 }
 
 impl std::fmt::Debug for TenantTx {
@@ -229,10 +253,98 @@ impl TenantTx {
     /// [`ErrorKind::Audit`] when an entry has no canonical form or the tenant has no chain, or a database
     /// error. In every case nothing of the transaction is kept.
     pub async fn commit(mut self) -> Result<(), Error> {
+        self.take_heads()?;
         audit::append_tenant(&mut self.tx, self.tenant, &self.tenant_id, &self.tenant_audit).await?;
         audit::append_platform(&mut self.tx, &self.platform_audit).await?;
         self.tx.commit().await?;
         Ok(())
+    }
+
+    fn take_heads(&mut self) -> Result<(), Error> {
+        if !self.tenant_audit.is_empty() {
+            self.held.take(Place::TenantHead, ONE, Hold::Exclusive)?;
+        }
+        if !self.platform_audit.is_empty() {
+            self.held.take(Place::PlatformHead, ONE, Hold::Exclusive)?;
+        }
+        Ok(())
+    }
+
+    /// Locks the heads of the audit chains this transaction will append to, the tenant's before the
+    /// platform's: the last locks a transaction takes (MT-47, MT-95). A caller that judges a limit of time
+    /// reads its clock after this returns, and then commits. A transaction with nothing to record locks
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Audit`] when the tenant has no chain, or a database error.
+    pub async fn lock_audit_chains(&mut self) -> Result<(), Error> {
+        self.take_heads()?;
+        if !self.tenant_audit.is_empty() {
+            audit::lock_tenant_head(&mut self.tx, self.tenant).await?;
+        }
+        if !self.platform_audit.is_empty() {
+            audit::lock_platform_head(&mut self.tx).await?;
+        }
+        Ok(())
+    }
+
+    /// Locks the rows of whoever is acting, as [`crate::PlatformTx::lock_actor`] does: the platform's rows
+    /// about the actor come before any row of a tenant (MT-95).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below these in MT-95's list is already held, or a database
+    /// error.
+    pub async fn lock_actor(
+        &mut self,
+        operator: &Id,
+        session: &Id,
+        holds: (Hold, Hold),
+    ) -> Result<Option<Session>, Error> {
+        let (operator, session) = (convert::uuid(operator)?, convert::uuid(session)?);
+        authority::lock_actor(&mut self.tx, &mut self.held, operator, session, holds).await
+    }
+
+    /// What [`TenantTx::lock_actor`] reads, with no lock: for a transaction from
+    /// [`TenantScope::begin_read`].
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn read_actor(&mut self, operator: &Id, session: &Id) -> Result<Option<Session>, Error> {
+        authority::read_actor(&mut self.tx, convert::uuid(operator)?, convert::uuid(session)?).await
+    }
+
+    /// Locks this tenant's row and says whether the tenant is archived, or `None` when it does not exist.
+    /// Shared, it makes an archive and a change of anyone's role here wait for this transaction;
+    /// exclusive, it is what such a change itself holds (MT-95).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the lock would be out of order, or a database error.
+    pub async fn lock_tenant(&mut self, hold: Hold) -> Result<Option<bool>, Error> {
+        authority::lock_tenant(&mut self.tx, &mut self.held, self.tenant, hold).await
+    }
+
+    /// The tenant role an operator holds here, read under this transaction's locks: the actor's own. With
+    /// the tenant's row held shared the role's row is locked shared too; with it held exclusively no role
+    /// here can change, and the row is read. A `super_admin` holds none by this table (MT-66).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the lock would be out of order, or a database error.
+    pub async fn lock_role(&mut self, operator: &Id) -> Result<Option<Role>, Error> {
+        authority::lock_role(&mut self.tx, &mut self.held, self.tenant, convert::uuid(operator)?).await
+    }
+
+    /// Takes this tenant's row exclusively unless this transaction holds it so already: the guard of every
+    /// role's row here (MT-95, "Rows of one kind").
+    pub(crate) async fn guard_tenant(&mut self) -> Result<(), Error> {
+        if self.held.require_exclusive(Place::Tenant, self.tenant).is_ok() {
+            return Ok(());
+        }
+        authority::lock_tenant(&mut self.tx, &mut self.held, self.tenant, Hold::Exclusive).await.map(|_| ())
     }
 }
 

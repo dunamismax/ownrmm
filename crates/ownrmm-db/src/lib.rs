@@ -12,6 +12,7 @@
 //! caller passes both in, so every test is deterministic.
 
 mod audit;
+mod authority;
 mod convert;
 pub mod credentials;
 pub mod cross_tenant;
@@ -33,6 +34,7 @@ pub mod testing;
 mod tests;
 
 pub use audit::{AuditRecord, ChainHead};
+pub use authority::{Hold, LockedSession};
 pub use db::Db;
 pub use devices::{Device, NewDevice};
 pub use error::{Error, ErrorKind};

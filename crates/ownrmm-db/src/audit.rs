@@ -102,6 +102,24 @@ fn seal(chain: &AuditChain, head: ChainHead, record: &AuditRecord) -> Result<Sea
     })
 }
 
+/// Locks the head of one tenant's chain and reads it: the lock a writer appends under (MT-47), and one of the
+/// two a transaction takes last (MT-95). Taking it again in the same transaction waits for nothing.
+pub(crate) async fn lock_tenant_head(connection: &mut PgConnection, tenant: Uuid) -> Result<ChainHead, Error> {
+    let row = sqlx::query!("SELECT seq, head_hash FROM app.audit_chain_heads WHERE tenant_id = $1 FOR UPDATE", tenant)
+        .fetch_optional(&mut *connection)
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::Audit, "the tenant has no audit chain"))?;
+    Ok(ChainHead { seq: convert::unsigned(row.seq)?, hash: convert::bytes32(&row.head_hash)? })
+}
+
+/// Locks the head of the platform's chain and reads it, in the same way.
+pub(crate) async fn lock_platform_head(connection: &mut PgConnection) -> Result<ChainHead, Error> {
+    let row = sqlx::query!("SELECT seq, head_hash FROM app.platform_audit_chain_head FOR UPDATE")
+        .fetch_one(&mut *connection)
+        .await?;
+    Ok(ChainHead { seq: convert::unsigned(row.seq)?, hash: convert::bytes32(&row.head_hash)? })
+}
+
 /// Appends records to one tenant's chain. The head's row is locked first, so two writers cannot collide; the
 /// unique constraints on `seq` and `prev_hash` are what stop a writer that does not (MT-47).
 pub(crate) async fn append_tenant(
@@ -113,12 +131,8 @@ pub(crate) async fn append_tenant(
     if records.is_empty() {
         return Ok(());
     }
-    let row = sqlx::query!("SELECT seq, head_hash FROM app.audit_chain_heads WHERE tenant_id = $1 FOR UPDATE", tenant)
-        .fetch_optional(&mut *connection)
-        .await?
-        .ok_or_else(|| Error::new(ErrorKind::Audit, "the tenant has no audit chain"))?;
     let chain = AuditChain::Tenant(tenant_id.clone());
-    let mut head = ChainHead { seq: convert::unsigned(row.seq)?, hash: convert::bytes32(&row.head_hash)? };
+    let mut head = lock_tenant_head(connection, tenant).await?;
     for record in records {
         let sealed = seal(&chain, head, record)?;
         sqlx::query!(
@@ -159,10 +173,7 @@ pub(crate) async fn append_platform(connection: &mut PgConnection, records: &[Au
     if records.is_empty() {
         return Ok(());
     }
-    let row = sqlx::query!("SELECT seq, head_hash FROM app.platform_audit_chain_head FOR UPDATE")
-        .fetch_one(&mut *connection)
-        .await?;
-    let mut head = ChainHead { seq: convert::unsigned(row.seq)?, hash: convert::bytes32(&row.head_hash)? };
+    let mut head = lock_platform_head(connection).await?;
     for record in records {
         let sealed = seal(&AuditChain::Platform, head, record)?;
         sqlx::query!(

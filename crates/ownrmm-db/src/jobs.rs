@@ -6,6 +6,7 @@ use ownrmm_proto::encoding::{Id, sha256};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::json::{self, Value};
 
+use crate::authority::{Hold, ONE, Place};
 use crate::convert;
 use crate::error::{Error, ErrorKind};
 use crate::scope::TenantTx;
@@ -211,6 +212,9 @@ impl TenantTx {
     ///
     /// A database error.
     pub async fn claim_queued_jobs(&mut self, device: &Id, limit: u32, now_ms: u64) -> Result<Vec<Id>, Error> {
+        // The claim skips a locked job and so waits for none, but the jobs it takes stay locked until this
+        // transaction ends: they have their place in the order all the same (MT-95).
+        self.held.take(Place::Job, ONE, Hold::Exclusive)?;
         // The claim is a materialized CTE, never a subquery in FROM: a subquery that locks rows can be run again
         // for each row of the join, and each run skips the rows this statement has already taken, so a LIMIT
         // inside it would bound nothing.
@@ -250,6 +254,7 @@ impl TenantTx {
     ///
     /// A database error.
     pub async fn expire_job(&mut self, job: &Id, now_ms: u64) -> Result<bool, Error> {
+        self.held.take(Place::Job, convert::uuid(job)?, Hold::Exclusive)?;
         let done = sqlx::query!(
             "UPDATE app.jobs
              SET state = 'expired',

@@ -139,7 +139,15 @@ fn tm_34_a_password_and_a_seed_are_stored_only_as_a_hash_and_a_sealed_value() {
         let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
         let row = tx.lock_totp(&who).await.expect("the row").expect("a row");
         assert_eq!((row.confirmed, row.last_step), (true, Some(59_000_000)));
+        // A seed is replaced under the operator's row, which comes before the seed's: asked for now, it is
+        // refused, and nothing was sent (MT-95).
+        assert_eq!(
+            tx.set_totp(&who, &sealed, false, T0 + 2).await.expect_err("out of order").kind(),
+            ErrorKind::LockOrder
+        );
+        drop(tx);
         // A new seed forgets the old one's step and is unconfirmed until a code proves it.
+        let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
         tx.set_totp(&who, &sealed, false, T0 + 2).await.expect("set");
         let row = tx.lock_totp(&who).await.expect("the row").expect("a row");
         assert_eq!((row.confirmed, row.last_step), (false, None));
@@ -198,7 +206,15 @@ fn mt_37_a_session_is_found_by_its_tokens_hash_until_it_is_revoked_or_its_operat
             4
         );
 
-        platform::touch_session(&db, &new_id(1), T0 + 60_000).await.expect("touched");
+        // A renewal locks the session's row, and is refused without that lock (MT-95).
+        let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
+        let error = tx.renew_session(&new_id(1), T0 + 60_000).await.expect_err("the row is not locked");
+        assert_eq!(error.kind(), ErrorKind::LockOrder);
+        let locked = tx.lock_session(&new_id(1)).await.expect("the lock").expect("a session");
+        assert_eq!((locked.created_ms, locked.expires_ms, locked.last_seen_ms), (T0, T0 + 43_200_000, Some(T0)));
+        tx.renew_session(&new_id(1), T0 + 60_000).await.expect("renewed");
+        assert_eq!(tx.lock_session(&new_id(77)).await.expect("the lock"), None);
+        tx.commit().await.expect("a commit");
         let found = platform::session_by_token(&db, &[0x11; 32]).await.expect("the lookup").expect("a session");
         assert_eq!(found.last_seen_ms, Some(T0 + 60_000));
 

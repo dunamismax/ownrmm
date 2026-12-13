@@ -5,6 +5,7 @@
 //! given a connection string that nothing answers, which is itself the case `GET /healthz` must report. The
 //! tests in `health` that need a real one get a throwaway database from `ownrmm-db`'s harness.
 
+mod authority;
 mod baseline;
 pub(crate) mod client;
 mod health;

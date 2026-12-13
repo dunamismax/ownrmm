@@ -1,0 +1,63 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT operator_id AS operator,\n                          (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                          (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                          (extract(epoch FROM last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                          (extract(epoch FROM step_up_at) * 1000)::bigint AS \"step_up_ms?\",\n                          revoked_at IS NOT NULL AS \"revoked!\"\n                   FROM app.sessions\n                   WHERE id = $1 FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "operator",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "operator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "created_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "last_seen_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "step_up_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "464094196b1998d44e4cd6ea8a14c329d09d9575aaf8d512187864a7a277641b"
+}

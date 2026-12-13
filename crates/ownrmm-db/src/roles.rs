@@ -2,6 +2,7 @@
 
 use ownrmm_proto::encoding::Id;
 
+use crate::authority::{Hold, Place};
 use crate::convert;
 use crate::error::{Error, ErrorKind};
 use crate::scope::{Role, TenantTx};
@@ -54,10 +55,15 @@ impl TenantTx {
     /// before, so that the caller can tell a change from none and record it with [`TenantTx::audit`].
     /// `row` is the identifier of the new row when one is made.
     ///
+    /// A change to anyone's role holds the tenant's row exclusively, taking it if this transaction has not:
+    /// it waits for every change in flight in the tenant, whose authority may rest on the role, and each
+    /// change that comes after it sees it (MT-95).
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::Invalid`] for `super_admin`, which is not a tenant's to give;
-    /// [`ErrorKind::ForeignKey`] when there is no such operator; or another database error.
+    /// [`ErrorKind::ForeignKey`] when there is no such operator; [`ErrorKind::LockOrder`] when the tenant's
+    /// row is held shared or a lock below a role's is held; or another database error.
     pub async fn set_operator_role(
         &mut self,
         row: &Id,
@@ -70,6 +76,8 @@ impl TenantTx {
             .tenant_role_name()
             .ok_or_else(|| Error::new(ErrorKind::Invalid, "super_admin is not a role a tenant gives"))?;
         let operator_uuid = convert::uuid(operator)?;
+        self.guard_tenant().await?;
+        self.held.take(Place::Role, operator_uuid, Hold::Exclusive)?;
         // The row is locked, so two changes to one operator's role are made one after the other.
         let held = sqlx::query_scalar!(
             "SELECT role FROM app.operator_tenant_roles WHERE tenant_id = $1 AND operator_id = $2 FOR UPDATE",
@@ -97,16 +105,21 @@ impl TenantTx {
     }
 
     /// Takes an operator's role in this tenant away. Returns the role they held, or `None` when they held
-    /// none. It takes effect on their next request (MT-37).
+    /// none. It takes effect on their next request (MT-37), and on a change of theirs that is in flight:
+    /// like [`TenantTx::set_operator_role`] it holds the tenant's row exclusively.
     ///
     /// # Errors
     ///
-    /// A database error.
+    /// [`ErrorKind::LockOrder`] when the tenant's row is held shared or a lock below a role's is held, or a
+    /// database error.
     pub async fn remove_operator_role(&mut self, operator: &Id) -> Result<Option<Role>, Error> {
+        let operator_uuid = convert::uuid(operator)?;
+        self.guard_tenant().await?;
+        self.held.take(Place::Role, operator_uuid, Hold::Exclusive)?;
         let held = sqlx::query_scalar!(
             "DELETE FROM app.operator_tenant_roles WHERE tenant_id = $1 AND operator_id = $2 RETURNING role",
             self.tenant,
-            convert::uuid(operator)?,
+            operator_uuid,
         )
         .fetch_optional(&mut *self.tx)
         .await?;

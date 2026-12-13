@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::platform::normalize_email;
-use ownrmm_db::{AuditRecord, ErrorKind, Role, SuperAdminView, TenantScope};
+use ownrmm_db::{AuditRecord, ErrorKind, Hold, Role, SuperAdminView, TenantScope};
 use ownrmm_proto::api::{self, CreateTenantRequest, SMALL_REQUEST_BYTES, SetTenantRoleRequest, TenantInfo};
 use ownrmm_proto::audit::AuditActor;
 
@@ -71,9 +71,9 @@ async fn try_create(state: &Shared, granted: Granted, request_body: Body) -> Res
         .ok_or(Refusal::PermissionDenied)?;
     let tenant = new_id().map_err(|_| Refusal::Internal)?;
     let scope = TenantScope::for_new_tenant(&view, &tenant).map_err(failed)?;
-    let mut tx = scope.begin(&state.db).await.map_err(failed)?;
-    tx.create_tenant(&request.name, &operator, cleared.signed.now_ms).await.map_err(failed)?;
-    tx.commit().await.map_err(failed)?;
+    let mut change = cleared.tenant_creation(state, &scope).await?;
+    change.tx.create_tenant(&request.name, &operator, change.now_ms).await.map_err(failed)?;
+    change.commit(state).await?;
     let info = TenantInfo { id: tenant, name: request.name, archived: false, role: api::Role::SuperAdmin };
     Ok(respond::body(StatusCode::CREATED, &info))
 }
@@ -86,9 +86,9 @@ pub async fn show(State(state): State<AppState>, Extension(granted): Extension<G
 async fn try_show(state: &Shared, granted: Granted) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none())?;
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
-    let mut tx = cleared.scope()?.begin(&state.db).await.map_err(failed)?;
-    let tenant = tx.tenant().await.map_err(failed)?.ok_or(Refusal::NotFound)?;
-    let info = TenantInfo { id: tenant.id, name: tenant.name, archived: tenant.archived, role: api_role(cleared.role) };
+    let mut reading = cleared.tenant_read(state).await?;
+    let tenant = reading.tx.tenant().await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let info = TenantInfo { id: tenant.id, name: tenant.name, archived: tenant.archived, role: api_role(reading.role) };
     Ok(respond::body(StatusCode::OK, &info))
 }
 
@@ -113,20 +113,18 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
         Some(role) => Some(tenant_role(role).ok_or(Refusal::BadRequest)?),
         None => None,
     };
-    let scope = cleared.scope()?;
-    if scope.is_read_only() {
-        // An archived tenant's roles stay as they were and are ignored (MT-7).
-        return Err(Refusal::Conflict);
-    }
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let by = cleared.operator().id.clone();
-    let now_ms = cleared.signed.now_ms;
-    let mut tx = scope.begin(&state.db).await.map_err(failed)?;
+    // The tenant's row is held exclusively: a change of anyone's role here waits for every change in flight
+    // in the tenant, whose authority may rest on that role, and each change after it sees it (MT-95). An
+    // archived tenant's roles stay as they were and are ignored (MT-7): that is `409` here.
+    let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
+    let (tx, now_ms) = (&mut change.tx, change.now_ms);
     let Some(operator) = tx.active_operator_by_email(&email).await.map_err(failed)? else {
         return Ok(respond::no_content());
     };
     let name = |role: Role| role.tenant_role_name().unwrap_or("super_admin");
-    let change = match role {
+    let made = match role {
         Some(role) => {
             let row = new_id().map_err(|_| Refusal::Internal)?;
             let held = match tx.set_operator_role(&row, &operator, role, &by, now_ms).await {
@@ -143,7 +141,7 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
             .map_err(failed)?
             .map(|held| ("tenant.role_remove", name(held), None)),
     };
-    if let Some((action, role, previous)) = change {
+    if let Some((action, role, previous)) = made {
         let mut pairs = vec![("role", role)];
         if let Some(previous) = previous {
             pairs.push(("previous", previous));
@@ -156,7 +154,7 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
             detail: detail(&pairs),
         });
     }
-    tx.commit().await.map_err(failed)?;
+    change.commit(state).await?;
     Ok(respond::no_content())
 }
 

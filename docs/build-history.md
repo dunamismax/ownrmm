@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2s` landed)
+
+**2026-12-13 · `P1.8a` done: the console has its design kit, and one local origin serves it in front of a real server.**
+
+- `web/src/lib/design/tokens.css` holds 18 colour tokens, one line each with a light and a dark value; a switch holds a page to either theme. `docs/design.md` documents them and `/style` shows them, with the first components. A test holds the document's tables to the stylesheet, so `docs/design.md` now starts CI's web job (one rule in `scripts/ci-filter.sh`, 83 cases).
+- The local origin (`web/scripts/lib/console-origin.js`, `forward.js`) serves `build/` and forwards exactly `/api/*` and `/healthz`, replacing whatever the client sent as the proxy's mark or the client address and rewriting nothing else. `pnpm stack` puts a throwaway database and a real `ownrmm-server` behind it; `pnpm e2e:server` runs the browser tests there. No package was added.
+- WebKit does not keep the `Secure`, `__Host-` cookie over HTTP; Chromium and Firefox do. The tests therefore run over TLS with a certificate made in memory for the run, which only the test contexts accept (Q-68). Found on the way: WebKit draws no `:focus-visible` ring on a radio button reached by arrow key.
+- Added `P1.8e` (Track O): CI cannot start a server, so it skips the three real-server tests in each project (Q-70). Q-68 to Q-72 are new defaults. The first criterion is ticked with the owner's review of `/style` still open (Q-72): the page exists for it, and the review is recorded under **Waiting on the owner**.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, load 3.7 to 5.6): 66 unit tests; 60 browser tests passed without a server and 70 with one, 14 in each of five projects; breaking the proxy two ways failed the tests that name each. **Next:** `P1.9a` lands; then `P1.2s`.
+
 ## 2026-12-13 · `P1.9a` finished (Phase 1 · The core slice)
 
 - [x] **P1.9a · Read-only host preflight** · Track O · Depends on: P1.1

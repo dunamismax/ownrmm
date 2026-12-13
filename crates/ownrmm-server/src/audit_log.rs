@@ -8,7 +8,6 @@ use axum::Extension;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use ownrmm_db::platform::PlatformTx;
 use ownrmm_proto::api::{AuditEvent, Page};
 use ownrmm_proto::audit::{AuditActor, StoredEntry};
 use ownrmm_proto::encoding::hex_encode;
@@ -84,8 +83,8 @@ async fn try_tenant(state: &Shared, granted: Granted, query: Option<&str>) -> Re
     let cleared = granted.confirm(Facts::none())?;
     let after = after_of(query)?;
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
-    let mut tx = cleared.scope()?.begin(&state.db).await.map_err(failed)?;
-    Ok(page(tx.audit_entries(after, PAGE).await.map_err(failed)?))
+    let mut reading = cleared.tenant_read(state).await?;
+    Ok(page(reading.tx.audit_entries(after, PAGE).await.map_err(failed)?))
 }
 
 /// `GET /api/v1/audit`.
@@ -98,11 +97,11 @@ pub async fn platform(
 }
 
 async fn try_platform(state: &Shared, granted: Granted, query: Option<&str>) -> Result<Response, Refusal> {
-    granted.confirm(Facts::none())?;
+    let cleared = granted.confirm(Facts::none())?;
     let after = after_of(query)?;
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
-    let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
-    Ok(page(tx.audit_entries(after, PAGE).await.map_err(failed)?))
+    let mut reading = cleared.platform_read(state).await?;
+    Ok(page(reading.tx.audit_entries(after, PAGE).await.map_err(failed)?))
 }
 
 #[cfg(test)]

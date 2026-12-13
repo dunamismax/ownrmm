@@ -20,7 +20,7 @@ use axum::http::header::SET_COOKIE;
 use axum::response::Response;
 use ownrmm_db::credentials::{SealedPlace, TotpSeed};
 use ownrmm_db::platform::{self, NewSession, Operator, PlatformTx};
-use ownrmm_db::{AuditRecord, cross_tenant};
+use ownrmm_db::{AuditRecord, Hold, cross_tenant};
 use ownrmm_proto::api::{
     CREDENTIAL_REQUEST_BYTES, OperatorSelf, SessionInfo, SignInRequest, StepUpRequest, TenantMembership,
 };
@@ -67,12 +67,6 @@ fn record(now_ms: u64, actor: AuditActor, action: &str, operator: Option<&Id>, d
     }
 }
 
-async fn write(state: &Shared, record: AuditRecord) -> Result<(), Refusal> {
-    let mut tx = PlatformTx::begin(&state.db).await.map_err(|error| database_refusal(state, &error))?;
-    tx.audit(record);
-    tx.commit().await.map_err(|error| database_refusal(state, &error))
-}
-
 /// What the console is told about a session.
 async fn session_info(
     state: &Shared,
@@ -99,19 +93,20 @@ async fn session_info(
     })
 }
 
-/// Opens an operator's TOTP row, locked, and checks a code against it. `Some(step)` is the time step the
-/// code belongs to. A missing row, a seed that does not open and a wrong, old or repeated code are all
-/// `None`.
+/// Opens an operator's TOTP row, locked, and checks a code against it at the clock read after that lock is
+/// held: a code that waited for the row past its time step is refused (MT-95). `Some((step, now_ms))` is the
+/// time step the code belongs to and the time it was judged at. A missing row, a seed that does not open
+/// and a wrong, old or repeated code are all `None`.
 async fn accepted_step(
     state: &Shared,
     tx: &mut PlatformTx,
     operator: &Id,
     code: &str,
-    now_ms: u64,
-) -> Result<Option<u64>, Refusal> {
+) -> Result<Option<(u64, u64)>, Refusal> {
     let Some(stored) = tx.lock_totp(operator).await.map_err(|error| database_refusal(state, &error))? else {
         return Ok(None);
     };
+    let now_ms = state.wall.now_ms();
     let seed = state
         .sealing_keys
         .open(SealedPlace::OperatorTotpSeed, operator, &stored.seed)
@@ -122,7 +117,7 @@ async fn accepted_step(
         state.log.error("sealed_value_does_not_open", &[("column", Logged::Text("operator_totp.seed_sealed"))]);
         return Ok(None);
     };
-    Ok(seed.verify(code, now_ms, stored.last_step))
+    Ok(seed.verify(code, now_ms, stored.last_step).map(|step| (step, now_ms)))
 }
 
 /// `POST /api/v1/session`.
@@ -157,25 +152,39 @@ async fn try_sign_in(state: &Shared, client: ClientKey, request_body: Body) -> R
         None => (None, None),
     };
     // Exactly one password hash is computed for every attempt that gets this far, whoever it names.
-    let password_matches = password::check(state, hash, request.password).await;
-    let now_ms = state.wall.now_ms();
+    let password_matches = password::check(state, hash.clone(), request.password).await;
 
+    // The hash took time, and the request waited its turn for it. Signing in is a protected change (MT-95):
+    // what was read before that wait is read again now, under the operator's row, which every change of a
+    // factor holds exclusively. A password verified before a concurrent change creates no session.
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
     let (reason, known) = match operator {
         None => ("unknown_account", None),
-        Some(operator) if operator.disabled => ("disabled", Some(operator.id)),
-        Some(operator) if !password_matches => ("password", Some(operator.id)),
         Some(operator) => {
-            let mut tx = PlatformTx::begin(&state.db).await.map_err(|error| database_refusal(state, &error))?;
-            match accepted_step(state, &mut tx, &operator.id, &request.totp, now_ms).await? {
-                Some(step) => return open_session(state, tx, &operator, step, now_ms).await,
-                None => ("totp", Some(operator.id)),
-            }
+            let locked = tx.lock_operator(&operator.id, Hold::Shared).await.map_err(failed)?;
+            let stored = tx.password_hash(&operator.id).await.map_err(failed)?;
+            let reason = if locked.as_ref().is_none_or(|locked| locked.disabled) {
+                "disabled"
+            } else if !password_matches || stored != hash {
+                "password"
+            } else {
+                // The code is judged against the clock read after the TOTP row is locked, and the session
+                // and its proof are dated then, whatever the transaction waits for afterwards.
+                match accepted_step(state, &mut tx, &operator.id, &request.totp).await? {
+                    Some((step, now_ms)) => return open_session(state, tx, &operator, step, now_ms).await,
+                    None => "totp",
+                }
+            };
+            (reason, Some(operator.id))
         }
     };
     // Which factor failed is for whoever reads the platform's audit log, and for nobody else: the answer is
     // the same for all four.
     let detail = [("method", METHOD), ("reason", reason), ("client", &client.short())];
-    write(state, record(now_ms, AuditActor::System, "operator.sign_in_failed", known.as_ref(), &detail)).await?;
+    let now_ms = state.wall.now_ms();
+    tx.audit(record(now_ms, AuditActor::System, "operator.sign_in_failed", known.as_ref(), &detail));
+    tx.commit().await.map_err(failed)?;
     Err(Refusal::SignInFailed)
 }
 
@@ -226,6 +235,13 @@ pub async fn show(State(state): State<AppState>, Extension(signed): Extension<Si
     answer(info.await.map(|info| respond::body(StatusCode::OK, &info)))
 }
 
+/// `POST /api/v1/session/activity`: the operator is there. It changes nothing itself: the gate renews the
+/// session for every request that is not a read, and this is the request a console sends when an operator
+/// who only reads presses a key or a button (MT-95, Q-45). It is never sent on a timer.
+pub async fn activity(Extension(_signed): Extension<Signed>) -> Response {
+    respond::no_content()
+}
+
 /// `DELETE /api/v1/session`.
 pub async fn sign_out(State(state): State<AppState>, Extension(signed): Extension<Signed>) -> Response {
     answer(try_sign_out(&state.0, &signed).await)
@@ -234,13 +250,16 @@ pub async fn sign_out(State(state): State<AppState>, Extension(signed): Extensio
 async fn try_sign_out(state: &Shared, signed: &Signed) -> Result<Response, Refusal> {
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let operator = &signed.session.operator.id;
-    let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
-    if tx.revoke_session(&signed.session.id, signed.now_ms).await.map_err(failed)? {
+    // The session's row is held exclusively, so every change this session has in flight has finished, and
+    // every change that comes after waits for this and then finds the session gone (MT-95).
+    let mut change = signed.change(state).await?;
+    let now_ms = change.now_ms;
+    if change.tx.revoke_session(&signed.session.id, now_ms).await.map_err(failed)? {
         let detail = [("session", signed.session.id.as_str())];
         let actor = AuditActor::Operator(operator.clone());
-        tx.audit(record(signed.now_ms, actor, "operator.sign_out", Some(operator), &detail));
+        change.tx.audit(record(now_ms, actor, "operator.sign_out", Some(operator), &detail));
     }
-    tx.commit().await.map_err(failed)?;
+    change.commit(state).await?;
     let mut response = respond::no_content();
     response.headers_mut().insert(SET_COOKIE, clear_cookie());
     Ok(response)
@@ -264,25 +283,29 @@ async fn try_step_up(state: &Shared, signed: &Signed, request_body: Body) -> Res
     limited(&state.step_up_attempts, key, state.clock.monotonic_ms())?;
     let request: StepUpRequest = respond::read_json(request_body, CREDENTIAL_REQUEST_BYTES).await?;
 
-    let now_ms = signed.now_ms;
+    // The body took time: the session is judged again under its locks, and its row is held exclusively,
+    // because an accepted code is written to it (MT-95).
+    let mut change = signed.change(state).await?;
     let actor = AuditActor::Operator(operator.id.clone());
     let detail = [("method", "totp"), ("session", signed.session.id.as_str())];
-    let mut tx = PlatformTx::begin(&state.db).await.map_err(failed)?;
-    let Some(step) = accepted_step(state, &mut tx, &operator.id, &request.totp, now_ms).await? else {
-        drop(tx);
-        write(state, record(now_ms, actor, "operator.step_up_failed", Some(&operator.id), &detail)).await?;
+    let Some((step, now_ms)) = accepted_step(state, &mut change.tx, &operator.id, &request.totp).await? else {
+        let now_ms = state.wall.now_ms();
+        change.tx.audit(record(now_ms, actor, "operator.step_up_failed", Some(&operator.id), &detail));
+        change.commit(state).await?;
         return Err(Refusal::StepUpFailed);
     };
-    tx.record_totp_step(&operator.id, step, now_ms).await.map_err(failed)?;
-    if !tx.mark_step_up(&signed.session.id, now_ms).await.map_err(failed)? {
-        // The session was revoked between the gate and here.
-        return Err(Refusal::Unauthenticated);
+    // The proof is dated when the code was judged, which is after the wait for its row.
+    change.tx.record_totp_step(&operator.id, step, now_ms).await.map_err(failed)?;
+    if !change.tx.mark_step_up(&signed.session.id, now_ms).await.map_err(failed)? {
+        // Its row is locked and was read as not revoked: this cannot be.
+        return Err(Refusal::Internal);
     }
-    tx.audit(record(now_ms, actor, "operator.step_up", Some(&operator.id), &detail));
-    tx.commit().await.map_err(failed)?;
+    change.tx.audit(record(now_ms, actor, "operator.step_up", Some(&operator.id), &detail));
+    let expires_ms = change.session().expires_ms;
+    change.commit(state).await?;
 
     let until = now_ms.saturating_add(ms(state.bounds.step_up_window));
-    let info = session_info(state, operator, signed.session.expires_ms, Some(until)).await?;
+    let info = session_info(state, operator, expires_ms, Some(until)).await?;
     Ok(respond::body(StatusCode::OK, &info))
 }
 

@@ -55,19 +55,38 @@ pub fn new_id() -> Result<Id, EntropyError> {
 #[derive(Debug, Clone, Default)]
 pub struct Wall {
     ahead_ms: Arc<AtomicU64>,
+    /// Zero in the running server. A test that judges a limit to the millisecond stops the clock, and this
+    /// is then the time it shows.
+    stopped_ms: Arc<AtomicU64>,
 }
 
 impl Wall {
     /// Milliseconds since the Unix epoch (PR-15).
     #[must_use]
     pub fn now_ms(&self) -> u64 {
-        Clock::unix_ms().saturating_add(self.ahead_ms.load(Ordering::Relaxed))
+        match self.stopped_ms.load(Ordering::Relaxed) {
+            0 => Clock::unix_ms().saturating_add(self.ahead_ms.load(Ordering::Relaxed)),
+            stopped => stopped,
+        }
     }
 
     /// Moves this clock forward, for a test.
     #[cfg(test)]
     pub(crate) fn advance_ms(&self, by_ms: u64) {
-        self.ahead_ms.fetch_add(by_ms, Ordering::Relaxed);
+        if self.stopped_ms.load(Ordering::Relaxed) == 0 {
+            self.ahead_ms.fetch_add(by_ms, Ordering::Relaxed);
+        } else {
+            self.stopped_ms.fetch_add(by_ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Stops this clock at the time it shows, for a test that must reach a limit to the millisecond: from
+    /// here on it moves only when the test moves it. Returns that time.
+    #[cfg(test)]
+    pub(crate) fn stop(&self) -> u64 {
+        let now = self.now_ms();
+        self.stopped_ms.store(now, Ordering::Relaxed);
+        now
     }
 }
 
@@ -135,6 +154,13 @@ mod tests {
         assert!(wall.now_ms() >= before + 600_000);
         // A copy of the clock is the same clock.
         assert!(wall.clone().now_ms() >= before + 600_000);
+        // Stopped, it shows one time until the test moves it, and then exactly that much later.
+        let stopped = wall.stop();
+        assert!(stopped >= before + 600_000);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert_eq!(wall.now_ms(), stopped);
+        wall.advance_ms(299_999);
+        assert_eq!(wall.clone().now_ms(), stopped + 299_999);
     }
 
     #[test]

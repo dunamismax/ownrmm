@@ -109,6 +109,7 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Post, "/api/v1/session", Open, signin::sign_in),
         route(Verb::Get, "/api/v1/session", Session, signin::show),
         route(Verb::Delete, "/api/v1/session", Session, signin::sign_out),
+        route(Verb::Post, "/api/v1/session/activity", Session, signin::activity),
         route(Verb::Post, "/api/v1/session/step-up", Session, signin::step_up),
         // The operator's own credentials.
         route(Verb::Put, "/api/v1/account/password", action(Action::ChangeOwnCredentials), account::change_password),
