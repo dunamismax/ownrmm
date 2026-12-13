@@ -390,6 +390,8 @@ A session of its own, which neither wrote MT-95's lock order nor was started by 
 - **Place 1 for a recovery** is taken when the request says `recover: true`, whatever the operator's rows hold (OA-7, OA-26).
 - **A setup request takes its operator's row before its token,** and **issuing a token holds that row exclusively,** so the tokens of one operator are serialized by the row above them, as sessions are (OA-26, OA-77).
 - **The cleanup of ceremonies waits for none** (OA-16, OA-77): it removes rows with nothing above them to serialize it, and a request that holds an operator's row must not wait for a `sign_in` ceremony.
-- **A new operator's row is inserted after the actor's rows, and an address is changed last** (OA-20, OA-22, OA-77). The database layer refuses the first today; `P1.2o` changes that with Track D.
+- **A new operator's row is inserted after the actor's rows, and an address is changed last** (OA-20, OA-22, OA-77). The database layer refuses the first today; `P1.2w` changes that.
 
-Left to the step that builds it: `P1.2d`, the cleanup; `P1.2o`, the other three.
+Left to the step that builds it: `P1.2d`, the cleanup; `P1.2w`, the new operator's row; `P1.2o`, the rest.
+
+The owner decided Q-79 the same day: every change takes its own operator's row exclusively. `P1.2w` rewrites OA-77 for that with MT-95; until then OA-77 stands as it is written.
