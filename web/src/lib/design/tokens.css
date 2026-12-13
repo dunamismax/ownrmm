@@ -1,0 +1,41 @@
+/*
+ * The console's colour tokens: the one place a colour is written (docs/design.md).
+ *
+ * Each token is one line with two values, light then dark. `light-dark()` picks by the page's
+ * `color-scheme`, which follows the operator's system setting unless they chose a theme
+ * (`data-theme` on <html>, set by static/theme.js and src/lib/design/theme.ts).
+ *
+ * Six-digit hexadecimal only: src/lib/design/tokens.spec.ts reads this file, checks every pair of
+ * src/lib/design/contrast.ts against WCAG 2.2 AA in both themes, and checks docs/design.md's tables
+ * against it. A component uses a token, never a colour of its own and never a `dark:` variant.
+ */
+:root {
+	color-scheme: light dark;
+
+	--surface: light-dark(#ffffff, #0c1529);
+	--surface-raised: light-dark(#f6f9ff, #131f3a);
+	--surface-sunken: light-dark(#eef3fc, #091022);
+	--ink: light-dark(#101a34, #f1f5ff);
+	--muted: light-dark(#495973, #b7c6e1);
+	--line: light-dark(#dbe3f1, #2a3c5b);
+	--line-strong: light-dark(#7183a3, #6b80a6);
+	--accent: light-dark(#2056ed, #81a6ff);
+	--accent-strong: light-dark(#1743c4, #a5c0ff);
+	--on-accent: light-dark(#ffffff, #0c1529);
+	--accent-soft: light-dark(#e4ecff, #1b2d57);
+	--ok: light-dark(#0f6b3c, #5fd39a);
+	--ok-soft: light-dark(#e1f5ea, #0f2e24);
+	--warn: light-dark(#8a5200, #f2b65c);
+	--warn-soft: light-dark(#fff1d6, #33250c);
+	--critical: light-dark(#b3261e, #ff8f85);
+	--critical-soft: light-dark(#fde8e6, #3a1519);
+	--on-critical: light-dark(#ffffff, #2a0a0a);
+}
+
+:root[data-theme='light'] {
+	color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+	color-scheme: dark;
+}

@@ -31,7 +31,7 @@ Three blue facets form an open cube around a hexagonal centre. The gaps separate
 | Grid | `#adc3ed` | `#415780` |
 | Connections | `#567ff9` | `#659aff` |
 
-The console placeholder uses the site’s text and accent colours. The full console’s design tokens belong in `docs/design.md` at `P1.8`.
+The console's colour tokens start from these text, accent and background colours and add the rest: [design.md](../design.md#3-colour-tokens) lists every token, and `web/src/lib/design/tokens.css` holds them.
 
 ## Drawing them again
 

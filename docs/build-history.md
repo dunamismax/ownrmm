@@ -14,6 +14,26 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.8a` finished (Phase 1 · The core slice)
+
+- [x] **P1.8a · Serve a same-origin development console** · Track W · Depends on: P1.2a
+  - Spec: TM-22 to TM-27, TM-35, TM-50; MT-64 to MT-80, MT-88, MT-95, MT-98. Touches: web/scripts, e2e, design.
+  - [x] Dark and light themes from one set of tokens, documented in `docs/design.md` and shown on a `/style` page for the owner to review.
+  - [x] A strict Content-Security-Policy with no inline script or style, checked by the build, and no request to any other origin.
+  - [x] One local origin serves the built console and forwards the API (`/api/*`) and `/healthz` to the operator listener with both proxy headers, overwriting any the browser sent. Verify in all five browser projects that the `Secure`, `__Host-` session cookie works. If a browser needs it, serve the local origin over TLS with a trusted development certificate. The cookie is never downgraded.
+  - Evidence: the commit that moved this step here, "Serve the console and the operator API from one local origin (P1.8a)", 2026-12-13. On the owner's Mac (PostgreSQL 18.7, load average 3.7 to 5.6): `pnpm test` passed 66 tests; `pnpm e2e` passed 60 and skipped 15 by name for want of a server (12 and 3 in each of chromium, chromium-phone, firefox, webkit and webkit-phone); `pnpm e2e:server` passed 70 and skipped 5 (14 and 1 in each), with a real sign-in against `ownrmm-server` in every project. Measured that day with Playwright 1.65.1: Chromium and Firefox keep the `Secure`, `__Host-` cookie from `http://127.0.0.1` and `http://localhost`, WebKit stores it from neither, and all five keep it and send it back over TLS, so the tests serve the origin over TLS with a certificate made in memory for the run, which the test contexts alone accept and no trust store holds (Q-68). Passing the browser's two proxy headers on, and taking `Secure` off the cookie, each failed the test that names it in Chromium and WebKit.
+  - Note: the first criterion is ticked because every clause that can be checked is: the themes, the tokens, the document and the page exist and are tested. The owner's review of `/style`, which the page was built for, had not happened when this step closed; it is open under **Waiting on the owner** and Q-72. CI's web job cannot start a server, so the three real-server tests have not run on Linux (Q-70, `P1.8e`). Safari's own warning page for the development certificate was not tried by hand.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.8a`)
+
+**2026-12-13 · `P1.2g` done: a client can no longer hold a request open without a deadline and a bound.**
+
+- Found: a request body had no deadline at all, an upgraded connection would have stopped counting against its listener, and a password turn came back when its client hung up while the worker ran on (4 hashing against a limit of 2, reproduced).
+- Headers, a body and an upgrade in progress each have a deadline and a bound on both listeners. At a bound the one held longest gives way, so a new request is never refused for it. `docs/security.md`, section 6, has the numbers; TM-57 is the control.
+- A handler upgrades through `listener::Connection::upgrade` only; `P1.3e` builds the channel on it. Notes are under `P1.3d`, `P1.3e`, `P1.9a` and `P6.1`. The spec amendments (TM-57, PR-39, two rows of the protocol's section 16) await `P1.2v`'s reader. Q-62 to Q-64 are new defaults.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, database required): the Rust gate passed with 218 tests, 96 of them the server's; removing each bound failed its test; 20 of 20 repeat runs, and 60 of 60 with several copies at once at load averages up to 11.
+- **Next:** `P1.2p` lands from its own session; then `P1.2v`, `P1.3a` or `P1.4a` on Track P.
+
 ## 2026-12-13 · `P1.2v` finished (Phase 1 · The core slice)
 
 - [x] **P1.2v · Read the operator accounts spec** · Track P · Depends on: P1.2c (closed)

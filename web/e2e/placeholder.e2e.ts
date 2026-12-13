@@ -1,20 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import { CONTENT_SECURITY_POLICY, SECURITY_HEADERS } from '../scripts/lib/security-headers.js';
-
-const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
-
-/** Collects what must stay empty: console errors (a refused policy is one) and page errors. */
-function watch(page: Page) {
-	const errors: string[] = [];
-	const requests: string[] = [];
-	page.on('console', (message) => {
-		if (message.type() === 'error') errors.push(message.text());
-	});
-	page.on('pageerror', (error) => errors.push(error.message));
-	page.on('request', (request) => requests.push(request.url()));
-	return { errors, requests };
-}
+import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 for (const colorScheme of ['light', 'dark'] as const) {
 	test.describe(`the placeholder page, ${colorScheme}`, () => {
@@ -62,9 +49,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			expect(results.passes.some((rule) => rule.id === 'color-contrast')).toBe(true);
 
 			expect(seen.errors).toEqual([]);
-			const origin = new URL(baseURL ?? '').origin;
-			const foreign = seen.requests.filter((url) => new URL(url).origin !== origin);
-			expect(foreign).toEqual([]);
+			expect(seen.foreign(baseURL)).toEqual([]);
 		});
 	});
 }
@@ -78,6 +63,8 @@ test('every response carries the security headers', async ({ request }) => {
 		'/favicon.ico',
 		'/apple-touch-icon.png',
 		'/robots.txt',
+		'/theme.js',
+		'/style',
 		'/a-route-only-the-browser-knows'
 	]) {
 		const response = await request.get(path);

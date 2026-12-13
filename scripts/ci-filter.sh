@@ -47,6 +47,11 @@ classify() {
     docs/spec/multi-tenancy.md) echo rust ;;                  # crates/ownrmm-server/src/authz.rs
     web/src/lib/api/types.ts) echo "rust web" ;;              # crates/ownrmm-proto/src/api.rs
     web/scripts/lib/security-headers.js) echo "rust web" ;;   # crates/ownrmm-server/src/headers.rs
+    # A document a web test reads: it compares the design document's tables with
+    # the console's tokens, so the web gate answers for it. Before `docs/*`, which
+    # would call it prose. Nothing scans for this: a test that opens another file
+    # outside web/ needs its own rule here.
+    docs/design.md) echo web ;;                               # web/src/lib/design/tokens.spec.ts
     # The pin files that scripts/check-workflows.sh compares the workflows with,
     # in the ops job, beside the gate each belongs to. scripts/test-ci-filter.sh
     # runs that check in a tree of the files that start the ops job, and fails

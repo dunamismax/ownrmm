@@ -24,7 +24,8 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 > **In development. There is no installable RMM release yet.** The repository
 > has the protocol and release-manifest checks, PostgreSQL tenant isolation,
 > a hash-chained audit log, and operator sign-in with password and TOTP,
-> sessions, roles and step-up. The agent and console are placeholders.
+> sessions, roles and step-up. The agent is a placeholder, and the console has
+> its design kit but no sign-in page yet.
 > The first usable milestone is a Windows 10 and a Windows 11 lab machine
 > reporting inventory, running a diagnostic with live output, and showing
 > who ran it. The features below describe the planned product. [Build tracker](BUILD.md)

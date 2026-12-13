@@ -1,0 +1,180 @@
+/**
+ * The local console origin: one loopback address that serves the built console's files with its
+ * security headers and, when it is given a server, forwards the operator API to it. The browser
+ * tests and `pnpm preview` run it (scripts/serve-build.js), alone or in front of a real
+ * ownrmm-server (scripts/serve-stack.js).
+ *
+ * It stands where Caddy stands in production and does what docs/security.md, section 9, asks of
+ * the operator hostname: `/api/*` and `/healthz` go to the operator listener with the proxy's two
+ * headers, and everything else is a file. It is a development and test tool, never a deployment.
+ *
+ * A page route with no file is answered from 200.html, as the adapter's fallback expects.
+ */
+
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { isIP } from 'node:net';
+import { extname, join, resolve, sep } from 'node:path';
+import { answer, forward } from './forward.js';
+import { SECURITY_HEADERS } from './security-headers.js';
+
+export const HOST = '127.0.0.1';
+
+export const UPSTREAM_VARIABLE = 'OWNRMM_OPERATOR_UPSTREAM';
+export const SECRET_VARIABLE = 'OWNRMM_OPERATOR_PROXY_SECRET';
+export const TLS_VARIABLE = 'OWNRMM_CONSOLE_TLS';
+
+/** @type {Record<string, string>} */
+const MIME = {
+	'.html': 'text/html; charset=utf-8',
+	'.js': 'text/javascript; charset=utf-8',
+	'.css': 'text/css; charset=utf-8',
+	'.json': 'application/json; charset=utf-8',
+	'.svg': 'image/svg+xml',
+	'.txt': 'text/plain; charset=utf-8',
+	'.png': 'image/png',
+	'.ico': 'image/x-icon',
+	'.woff2': 'font/woff2'
+};
+
+/** @param {string} path */
+function isFile(path) {
+	return existsSync(path) && statSync(path).isFile();
+}
+
+/**
+ * Whether a request belongs to the server: `/healthz` and everything under `/api/`, exactly as
+ * they are written. Anything else, a path that only resembles one included, is a file's.
+ *
+ * @param {string} requestUrl The request target, as it arrived.
+ */
+export function isForwarded(requestUrl) {
+	const path = requestUrl.split('?', 1)[0] ?? '';
+	return path === '/healthz' || path.startsWith('/api/');
+}
+
+/**
+ * @param {string} build
+ * @param {string} requestUrl
+ * @returns {string | null} The file to send, or null for a request that is refused.
+ */
+function resolveFile(build, requestUrl) {
+	let pathname;
+	try {
+		pathname = decodeURIComponent(new URL(requestUrl, `http://${HOST}`).pathname);
+	} catch {
+		return null;
+	}
+	const candidate = resolve(build, `.${pathname}`);
+	if (candidate !== build && !candidate.startsWith(build + sep)) return null;
+	for (const path of [candidate, `${candidate}.html`, join(candidate, 'index.html')]) {
+		if (isFile(path)) return path;
+	}
+	// A missing asset is a 404; only a page route falls back to the app shell.
+	if (extname(candidate) !== '') return null;
+	const fallback = join(build, '200.html');
+	return isFile(fallback) ? fallback : null;
+}
+
+/**
+ * @param {string} build
+ * @param {import('node:http').IncomingMessage} request
+ * @param {import('node:http').ServerResponse} response
+ */
+function serveFile(build, request, response) {
+	const method = request.method ?? 'GET';
+	if (method !== 'GET' && method !== 'HEAD') {
+		response.writeHead(405, { ...SECURITY_HEADERS, allow: 'GET, HEAD' });
+		response.end();
+		return;
+	}
+	const file = resolveFile(build, request.url ?? '/');
+	if (file === null) {
+		response.writeHead(404, { ...SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8' });
+		response.end(method === 'HEAD' ? undefined : 'Not found\n');
+		return;
+	}
+	const body = readFileSync(file);
+	const immutable = file.includes(`${sep}_app${sep}immutable${sep}`);
+	response.writeHead(200, {
+		...SECURITY_HEADERS,
+		'content-type': MIME[extname(file)] ?? 'application/octet-stream',
+		'content-length': body.byteLength,
+		'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache'
+	});
+	response.end(method === 'HEAD' ? undefined : body);
+}
+
+/**
+ * @typedef {{ host: string, port: number, secret: string }} Upstream
+ * @typedef {{ cert: string, key: string }} Tls
+ */
+
+/**
+ * @param {{ build: string, upstream?: Upstream | null, tls?: Tls | null }} options
+ * @returns {import('node:http').Server} Not yet listening. Listen on {@link HOST} only.
+ */
+export function createConsoleOrigin({ build, upstream = null, tls = null }) {
+	const root = resolve(build);
+	if (!isFile(join(root, 'index.html'))) {
+		throw new Error('No build/index.html: run `pnpm build` first.');
+	}
+
+	/**
+	 * @param {import('node:http').IncomingMessage} request
+	 * @param {import('node:http').ServerResponse} response
+	 */
+	const handle = (request, response) => {
+		const url = request.url ?? '';
+		// Only the origin form, `/path?query`. A proxy is never asked for another host here.
+		if (!url.startsWith('/')) {
+			answer(response, 400, 'bad_request', 'The request target must be a path.');
+			return;
+		}
+		if (!isForwarded(url)) {
+			serveFile(root, request, response);
+			return;
+		}
+		if (request.headers.upgrade !== undefined) {
+			// Turning an upgrade into a plain request would change what was asked. The operator API
+			// has no upgraded route yet; the step that adds one forwards it here.
+			answer(response, 501, 'not_implemented', 'This origin does not forward an upgrade yet.');
+			return;
+		}
+		if (upstream === null) {
+			answer(response, 502, 'unavailable', 'No OwnRMM server is configured behind this origin.');
+			return;
+		}
+		forward(request, response, upstream);
+	};
+
+	return tls === null ? createHttpServer(handle) : createHttpsServer(tls, handle);
+}
+
+/**
+ * Reads where the operator listener is and its mark from the environment. The two go together:
+ * neither is set, and the origin serves files alone; or both are.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @returns {Upstream | null}
+ * @throws {Error} Naming the variable that is wrong, and never its value.
+ */
+export function readUpstream(env) {
+	const address = env[UPSTREAM_VARIABLE] ?? '';
+	const secret = env[SECRET_VARIABLE] ?? '';
+	if (address === '') return null;
+	if (secret === '') throw new Error(`${SECRET_VARIABLE} must be set when ${UPSTREAM_VARIABLE} is`);
+
+	const separator = address.lastIndexOf(':');
+	const host = address.slice(0, separator).replace(/^\[(.*)\]$/, '$1');
+	const port = Number(address.slice(separator + 1));
+	const loopback = (isIP(host) === 4 && host.startsWith('127.')) || host === '::1';
+	if (separator < 1 || !loopback || !Number.isInteger(port) || port < 1 || port > 65535) {
+		// The mark is a secret between this origin and a server on this machine. It goes nowhere else.
+		throw new Error(
+			`${UPSTREAM_VARIABLE} must be a loopback address and a port, such as 127.0.0.1:4432`
+		);
+	}
+	return { host, port, secret };
+}

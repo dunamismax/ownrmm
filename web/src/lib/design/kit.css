@@ -1,0 +1,324 @@
+/*
+ * The console's components, as classes over the tokens of tokens.css (docs/design.md lists them,
+ * and /style shows each one). A colour here is always a token, in a pairing that
+ * src/lib/design/contrast.ts measures.
+ */
+
+@layer base {
+	body {
+		background-color: var(--surface);
+		color: var(--ink);
+		font-family: var(--font-sans);
+		line-height: 1.5;
+	}
+
+	:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+
+	/* Never by colour alone (WCAG 2.2, 1.4.1): a link is underlined wherever it stands. */
+	a {
+		color: var(--accent);
+		text-decoration: underline;
+		text-decoration-thickness: from-font;
+		text-underline-offset: 0.18em;
+	}
+
+	a:hover {
+		color: var(--accent-strong);
+	}
+
+	code,
+	kbd,
+	samp {
+		font-family: var(--font-mono);
+		font-size: 0.9em;
+	}
+
+	/*
+	 * SvelteKit's route announcer, hidden from sight and kept for screen readers. SvelteKit sets
+	 * these as a style attribute, which the Content-Security-Policy refuses;
+	 * scripts/announcer-style.ts removes the attribute at build time and these rules replace it.
+	 */
+	#svelte-announcer {
+		position: absolute;
+		left: 0;
+		top: 0;
+		clip: rect(0 0 0 0);
+		clip-path: inset(50%);
+		overflow: hidden;
+		white-space: nowrap;
+		width: 1px;
+		height: 1px;
+	}
+}
+
+@layer components {
+	/* An image drawn once for each theme: the one place a theme is asked about by name. */
+	.only-dark {
+		display: none;
+	}
+
+	@media (prefers-color-scheme: dark) {
+		:root:not([data-theme='light']) .only-dark {
+			display: block;
+		}
+
+		:root:not([data-theme='light']) .only-light {
+			display: none;
+		}
+	}
+
+	:root[data-theme='dark'] .only-dark {
+		display: block;
+	}
+
+	:root[data-theme='dark'] .only-light {
+		display: none;
+	}
+
+	.button {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.5rem;
+		min-height: 2.5rem;
+		padding: 0 1rem;
+		border: 1px solid var(--line-strong);
+		border-radius: var(--radius-control);
+		background-color: var(--surface-raised);
+		color: var(--ink);
+		font-size: 0.875rem;
+		font-weight: 600;
+		line-height: 1.25rem;
+		cursor: pointer;
+	}
+
+	.button:hover {
+		background-color: var(--accent-soft);
+	}
+
+	.button-primary {
+		border-color: var(--accent);
+		background-color: var(--accent);
+		color: var(--on-accent);
+	}
+
+	.button-primary:hover {
+		border-color: var(--accent-strong);
+		background-color: var(--accent-strong);
+	}
+
+	.button-danger,
+	.button-danger:hover {
+		border-color: var(--critical);
+		background-color: var(--critical);
+		color: var(--on-critical);
+	}
+
+	.button-danger:hover {
+		text-decoration: underline;
+	}
+
+	.button:disabled {
+		border-color: var(--line);
+		background-color: var(--surface-sunken);
+		color: var(--muted);
+		text-decoration: none;
+		cursor: not-allowed;
+	}
+
+	.field {
+		display: grid;
+		gap: 0.375rem;
+	}
+
+	.field > label {
+		font-size: 0.875rem;
+		font-weight: 600;
+	}
+
+	.field input,
+	.field select {
+		min-height: 2.5rem;
+		padding: 0 0.75rem;
+		border: 1px solid var(--line-strong);
+		border-radius: var(--radius-control);
+		background-color: var(--surface-sunken);
+		color: var(--ink);
+		font-size: 1rem;
+	}
+
+	.field input::placeholder {
+		color: var(--muted);
+		opacity: 1;
+	}
+
+	.field input[aria-invalid='true'] {
+		border-width: 2px;
+		border-color: var(--critical);
+	}
+
+	.field-hint {
+		color: var(--muted);
+		font-size: 0.8125rem;
+	}
+
+	.field-error {
+		color: var(--critical);
+		font-size: 0.8125rem;
+		font-weight: 600;
+	}
+
+	/* A status is its word. The dot and the colour repeat it for the eye. */
+	.badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		padding: 0.125rem 0.625rem;
+		border: 1px solid var(--line);
+		border-radius: 999px;
+		background-color: var(--surface-raised);
+		color: var(--muted);
+		font-size: 0.75rem;
+		font-weight: 600;
+		line-height: 1.25rem;
+		white-space: nowrap;
+	}
+
+	.badge::before {
+		content: '';
+		width: 0.5rem;
+		height: 0.5rem;
+		border-radius: 50%;
+		background-color: currentColor;
+	}
+
+	.badge-ok {
+		border-color: transparent;
+		background-color: var(--ok-soft);
+		color: var(--ok);
+	}
+
+	.badge-warn {
+		border-color: transparent;
+		background-color: var(--warn-soft);
+		color: var(--warn);
+	}
+
+	.badge-critical {
+		border-color: transparent;
+		background-color: var(--critical-soft);
+		color: var(--critical);
+	}
+
+	.badge-info {
+		border-color: transparent;
+		background-color: var(--accent-soft);
+		color: var(--accent);
+	}
+
+	.panel {
+		border: 1px solid var(--line);
+		border-radius: var(--radius-panel);
+		background-color: var(--surface-raised);
+		padding: 1.25rem;
+	}
+
+	/* A wide table scrolls inside its own region, which the keyboard can reach, never the page. */
+	.table-scroll {
+		overflow-x: auto;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-panel);
+	}
+
+	.data-table {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 0.875rem;
+	}
+
+	.data-table th,
+	.data-table td {
+		padding: 0.5rem 0.75rem;
+		text-align: left;
+		white-space: nowrap;
+	}
+
+	.data-table thead th {
+		border-bottom: 1px solid var(--line);
+		background-color: var(--surface-raised);
+		color: var(--muted);
+		font-weight: 600;
+	}
+
+	.data-table tbody th {
+		font-weight: 600;
+	}
+
+	.data-table tbody tr + tr > * {
+		border-top: 1px solid var(--line);
+	}
+
+	.data-table tr[aria-selected='true'] > * {
+		background-color: var(--accent-soft);
+	}
+
+	/* Counts, sizes, times and versions: digits of one width, so a column does not jitter. */
+	.data-table .numeric {
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.theme-switch {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
+		padding: 0.25rem;
+		border: 1px solid var(--line-strong);
+		border-radius: var(--radius-control);
+		background-color: var(--surface-raised);
+	}
+
+	.theme-switch legend {
+		float: left;
+		padding: 0 0.5rem;
+		color: var(--muted);
+		font-size: 0.8125rem;
+		font-weight: 600;
+	}
+
+	.theme-switch label {
+		display: inline-flex;
+		align-items: center;
+		min-height: 2rem;
+		padding: 0 0.75rem;
+		border-radius: calc(var(--radius-control) - 2px);
+		font-size: 0.875rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	/* The radio is there for the keyboard and the screen reader; its label is what is seen. */
+	.theme-switch input {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		opacity: 0;
+	}
+
+	.theme-switch label:has(input:checked) {
+		background-color: var(--accent);
+		color: var(--on-accent);
+	}
+
+	/*
+	 * `:focus-within`, not `:focus-visible`: WebKit does not call a radio button focus-visible
+	 * when an arrow key moved the focus to it (measured 2026-12-13), and the ring must show then.
+	 */
+	.theme-switch label:focus-within {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+}

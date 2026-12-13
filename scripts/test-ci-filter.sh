@@ -92,6 +92,10 @@ expect_jobs "the tenancy spec, whose permission table authz.rs embeds" "true fal
 expect_jobs "the generated API types, which api.rs embeds" "true true false" web/src/lib/api/types.ts
 expect_jobs "the console's header list, which headers.rs embeds" "true true false" web/scripts/lib/security-headers.js
 expect_jobs "a spec no Rust code embeds is still prose" "$nothing" docs/spec/protocol.md
+# A document a web test reads: web/src/lib/design/tokens.spec.ts compares the
+# design document's tables with the console's tokens, so the web gate answers
+# for it. The scan of the Rust sources does not see a file a web test opens.
+expect_jobs "the design document, whose tables a web test compares with the tokens" "false true false" docs/design.md
 expect_jobs "areas add up across paths" "true true false" crates/ownrmm-cli/src/main.rs web/src/app.css README.md
 expect_jobs "prose beside code does not hide the code" "false false true" BUILD.md scripts/ci-filter.sh docs/schema.md
 

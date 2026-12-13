@@ -166,10 +166,14 @@ pnpm check && pnpm lint && pnpm test && pnpm build
 pnpm format                       # fixes what the Prettier half of pnpm lint reports
 pnpm e2e                          # Chromium, Firefox and WebKit, desktop and phone
 pnpm e2e e2e/placeholder.e2e.ts --project chromium
-pnpm preview                      # serves build/ with the security headers, to look at by hand
+pnpm preview                      # serves build/ with the security headers, to look at by hand; /style is the design kit
+pnpm stack                        # a throwaway database, a real ownrmm-server and the built console in front of it
+pnpm e2e:server                   # the browser tests with that stack behind them, the ones that sign in included
 ```
 
-The browser tests run against the production build, so run `pnpm build` first. They start `scripts/serve-build.js` on `127.0.0.1:4197` (`E2E_PORT` changes the port), which sends the console's security headers. File arguments come before `--project`.
+The browser tests run against the production build, so run `pnpm build` first. They start the local console origin (`scripts/serve-build.js`) on `https://127.0.0.1:4197` (`E2E_PORT` changes the port), which sends the console's security headers. It is served over TLS with a certificate made in memory for the run, which only the test browsers accept: the session cookie is `Secure`, and WebKit will not keep it from plain `http`. Nothing is added to your keychain. File arguments come before `--project`.
+
+`pnpm stack` and `pnpm e2e:server` need `OWNRMM_TEST_DATABASE_URL` (as [the database tests](#the-server) do), `cargo`, `psql` and sqlx-cli. `pnpm stack` builds the server, makes and migrates a database, creates the first operator and serves the console at `http://127.0.0.1:4197`, forwarding `/api/*` and `/healthz` to the server as the reverse proxy would. It prints that operator's password and TOTP secret once; Ctrl-C stops the server and drops the database. Chromium and Firefox keep the session cookie from that address, and WebKit does not, as Playwright's builds of each measured on 2026-12-13. For Safari, start it with `OWNRMM_CONSOLE_TLS=1` and accept the browser's warning for that page; that was verified in Playwright's WebKit with the certificate accepted, and not yet by hand in Safari itself. Without `pnpm e2e:server`, the tests that need a server are skipped and say so; CI does not run them yet.
 
 Rules the build and the tests enforce:
 
@@ -177,6 +181,7 @@ Rules the build and the tests enforce:
 - **SvelteKit's one inline script is moved to a file** by `scripts/externalize-boot.js` after `vite build`, and its route announcer's inline style is removed by `scripts/announcer-style.ts`. If a SvelteKit upgrade changes either, the build fails there.
 - **No request leaves the console's own origin:** no CDN, no third-party font, no analytics. The browser tests fail on any such request and on any console error.
 - **WCAG 2.2 AA in both colour schemes,** checked with `@axe-core/playwright`.
+- **A colour is a token,** with a light and a dark value on one line of `src/lib/design/tokens.css`. [docs/design.md](docs/design.md) lists the tokens, the pairings that are measured and the components, and the `/style` page shows them.
 - **Exact pins, and the host's baseline versions.** A package the owner's host baseline names uses the baseline version ([AGENTS.md](AGENTS.md#14-toolchain)). Record a new package in [licenses/web-packages.md](licenses/web-packages.md).
 - **The public site is `site/`,** a second SvelteKit project with the same commands and the same pinned versions as `web/` (CI compares them). It is prerendered and ships no JavaScript: `pnpm build` fails if a script file or a page that refers to one is left in `site/build/`. Its browser tests use port `4198`. Keep what it says true to what is built. It is deployed to https://ownrmm.com by `deploy/site/` ([its runbook](deploy/site/README.md)), and `node scripts/smoke.js https://ownrmm.com --public` checks the live site against the same header list the tests use.
 - **`web/src/lib/api/` is generated** from `ownrmm-proto`. Never edit it by hand: change the type in `crates/ownrmm-proto/src/api.rs` and run, from the repository root, `cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts`. `cargo test` fails while the file is stale.

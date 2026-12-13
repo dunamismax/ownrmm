@@ -1,13 +1,36 @@
+import { resolve } from 'node:path';
 import { defineConfig, devices } from '@playwright/test';
 
 // Browser tests run against the production build in build/, never `pnpm dev`, served with the
-// console's real security headers by scripts/serve-build.js. Build first: `pnpm build`.
+// console's real security headers by the local console origin. Build first: `pnpm build`.
+//
+// The origin is served over TLS, with a certificate made for the run that only these browser
+// contexts accept (`ignoreHTTPSErrors`); nothing is added to a trust store. The session cookie
+// is `Secure` and `__Host-`: Chromium and Firefox keep such a cookie from http://127.0.0.1 and
+// http://localhost, and WebKit does not (measured on 2026-12-13 with Playwright 1.65.1), so one
+// scheme for all five projects has to be https.
+//
+// OWNRMM_E2E_STACK=1 puts a real ownrmm-server and a throwaway database behind the origin
+// (scripts/serve-stack.js; it needs OWNRMM_TEST_DATABASE_URL, cargo, psql and sqlx-cli). Without
+// it the origin serves files alone, and the tests that need a server are skipped and say so.
 const port = Number(process.env.E2E_PORT ?? 4197);
-const baseURL = `http://127.0.0.1:${port}`;
+const baseURL = `https://127.0.0.1:${port}`;
+const stack = process.env.OWNRMM_E2E_STACK === '1';
+
+// Where the stack writes the operator it made, for the tests alone: under artifacts/, which Git
+// ignores, readable by this account, and removed when the stack stops. Set here so that the
+// server and every worker agree on it.
+process.env.OWNRMM_STACK_STATE ??= resolve(
+	import.meta.dirname,
+	`../artifacts/web-e2e/stack-${port}.json`
+);
 
 const environment = Object.fromEntries(
 	Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)
 );
+// The origin under test is the one this file describes, whatever a developer's shell exports.
+delete environment.OWNRMM_OPERATOR_UPSTREAM;
+delete environment.OWNRMM_OPERATOR_PROXY_SECRET;
 
 export default defineConfig({
 	testDir: './e2e',
@@ -20,16 +43,19 @@ export default defineConfig({
 	reporter: process.env.CI ? 'list' : 'line',
 	use: {
 		baseURL,
+		ignoreHTTPSErrors: true,
 		trace: 'on-first-retry'
 	},
 	webServer: {
-		command: 'node scripts/serve-build.js',
+		command: stack ? 'node scripts/serve-stack.js' : 'node scripts/serve-build.js',
 		url: baseURL,
-		env: { ...environment, PORT: String(port) },
+		ignoreHTTPSErrors: true,
+		env: { ...environment, PORT: String(port), OWNRMM_CONSOLE_TLS: '1' },
 		// Never an already running server: it could be an older build.
 		reuseExistingServer: false,
-		gracefulShutdown: { signal: 'SIGTERM', timeout: 5_000 },
-		timeout: 60_000
+		// The stack builds the server first, and drops its database as it stops.
+		gracefulShutdown: { signal: 'SIGTERM', timeout: stack ? 30_000 : 5_000 },
+		timeout: stack ? 900_000 : 60_000
 	},
 	projects: [
 		{ name: 'chromium', use: { ...devices['Desktop Chrome'] } },
