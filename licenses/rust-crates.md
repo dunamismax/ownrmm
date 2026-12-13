@@ -6,7 +6,7 @@ A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in t
 
 ## Built with
 
-Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials). rustls and the WebAuthn crates are chosen and pinned at first use.
+Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls is chosen and pinned at first use.
 
 Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice, except where a section names another permissive license; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
 
@@ -228,6 +228,41 @@ Every license here is MIT or Apache-2.0 at the taker's choice.
 | `universal-hash` | `0.6.1` | MIT OR Apache-2.0 | Brought in by `poly1305` |
 
 `argon2` and `blake2` are compiled optimised in every profile (`[profile.dev.package.*]` in the root `Cargo.toml`), because an unoptimised Argon2 takes seconds for one hash.
+
+### A passkey's signature
+
+Added on 2026-12-13 (`P1.2n`). Each version, license and feature list was read that day from the registry (`cargo info`, and crates.io's record of each release for its date and that it is not yanked), then from `cargo metadata --locked`; what ships was read from `cargo tree -e no-dev --target all` for `ownrmm-server`, `ownrmm-cli`, `ownrmm-agent` and `ownrmm-agent-core`, taken before the pin and after it and compared. `p256` and `rsa` are direct dependencies of `ownrmm-db` alone, for its module `credentials`, so these sixteen crates are in the server and the operator tool and never in the agent: `scripts/check-workspace.sh` refuses the two as a direct dependency of any other crate, and refuses all sixteen anywhere in an agent crate's or a pure crate's tree. No code calls either yet: the verifier is `P1.2x`. A library does one thing here, the arithmetic of one signature (`docs/spec/operator-accounts.md`, OA-84); OwnRMM signs nothing and makes no key with them.
+
+- `p256` (released 2026-07-03) is taken with one feature, `ecdsa`, and without its defaults: no `std`, `getrandom`, `pem`, `pkcs8` or `precomputed-tables`. `ecdsa` turns on `arithmetic` and `sha256`, which is where `ecdsa`, `elliptic-curve`, `primefield`, `primeorder` and the rest of the curve's arithmetic come from. It checks ES256: ECDSA over P-256 with SHA-256.
+- `rsa` (released 2026-11-08) is taken with one feature, `pkcs1v15`, and without its defaults: no `std`, no `getrandom`, and no `encoding`, so `pkcs1`, `pkcs8` and `spki` are not built. A key is made from the modulus and the exponent that OwnRMM's own readers took from a COSE key. It checks RS256: RSASSA-PKCS1-v1_5 with SHA-256.
+- No random source came with them. No `getrandom` feature is on in any of the sixteen, and none was switched on in a crate that was already here. `crypto-bigint`, and through the two crates `crypto-common` and `signature`, have their `rand_core` feature on: `rand_core` `0.10.1` is a crate of traits with no dependency and no feature, which `rand` had already linked into the server and the operator tool.
+- Two of the sixteen are built and never called: `rfc6979` (the nonce of a deterministic signature) is a dependency of `ecdsa` that cannot be turned off, and `crypto-primes` (finding a prime, for making a key) is one of `rsa`.
+- All sixteen are pure Rust: none has a build script, a procedural macro or C code, so the server's build needs no C compiler for them.
+- They also use crates this ledger already lists, which have no second row: `const-oid`, `crypto-common`, `ctutils`, `digest`, `hmac`, `hybrid-array`, `num-traits` (and `autocfg` to build it), `rand_core`, `sha2`, `signature`, `subtle` and `zeroize`. In the server and the operator tool they turn these features on in them: `zeroize` in `block-buffer`, `digest`, `hmac`, `hybrid-array` and `sha2`; `subtle` in `ctutils` and `hybrid-array`; `rand_core` in `crypto-common`; `alloc`, `digest` and `rand_core` in `signature`; `i128` in `subtle`; and `alloc` in `zeroize`. The trees of the agent crates and of the pure crates, features included, are the same line for line as before the pin.
+- `Cargo.lock` also names `serdect` `0.4.3`, an optional dependency of several of these crates that no OwnRMM build compiles. It has no row.
+- The sixteen are the sixteen that OA-85 counted, name for name.
+- Known against them (OA-85): `p256`'s arithmetic has never been independently audited, by its own README; `rsa` was audited in 2019 and has changed since. `cargo audit` on 2026-12-13, with 1,641 advisories loaded, reported nothing against any crate in `Cargo.lock`; RUSTSEC-2023-0071, a timing leak of an RSA private key, is fixed from `rsa` `0.10.0` and never concerned verification, which uses no secret.
+
+Every license here is MIT or Apache-2.0 at the taker's choice; none is copyleft.
+
+| Crate | Version | License | Purpose |
+| --- | --- | --- | --- |
+| `base16ct` | `1.0.0` | Apache-2.0 OR MIT | Brought in by `elliptic-curve`, `sec1` |
+| `cpubits` | `0.1.1` | MIT OR Apache-2.0 | Brought in by `crypto-bigint` |
+| `crypto-bigint` | `0.7.12` | Apache-2.0 OR MIT | Brought in by `crypto-primes`, `elliptic-curve`, `primefield`, `rfc6979`, `rsa` |
+| `crypto-primes` | `0.7.2` | Apache-2.0 OR MIT | Brought in by `rsa` |
+| `der` | `0.8.3` | Apache-2.0 OR MIT | Brought in by `ecdsa`, `sec1` |
+| `ecdsa` | `0.17.1` | Apache-2.0 OR MIT | Brought in by `p256` |
+| `elliptic-curve` | `0.14.3` | Apache-2.0 OR MIT | Brought in by `ecdsa`, `p256`, `primeorder` |
+| `ff` | `0.14.0` | MIT/Apache-2.0 | Brought in by `elliptic-curve`, `group`, `primefield`, `wnaf` |
+| `group` | `0.14.0` | MIT/Apache-2.0 | Brought in by `elliptic-curve`, `wnaf` |
+| `p256` | `0.14.0` | Apache-2.0 OR MIT | Verifies a passkey's ES256 signature (OA-57, OA-65). Used for nothing else |
+| `primefield` | `0.14.0` | Apache-2.0 OR MIT | Brought in by `p256`, `primeorder`, `wnaf` |
+| `primeorder` | `0.14.0` | Apache-2.0 OR MIT | Brought in by `p256` |
+| `rfc6979` | `0.6.0` | Apache-2.0 OR MIT | Brought in by `ecdsa` |
+| `rsa` | `0.10.0` | MIT OR Apache-2.0 | Verifies a passkey's RS256 signature (OA-57, OA-65). Used for nothing else |
+| `sec1` | `0.8.1` | Apache-2.0 OR MIT | Brought in by `elliptic-curve` |
+| `wnaf` | `0.14.1` | Apache-2.0 OR MIT | Brought in by `primeorder` |
 
 ### Tests and code generation only
 

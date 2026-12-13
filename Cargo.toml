@@ -75,6 +75,18 @@ hmac = "=0.13.0"
 sha1 = { version = "=0.11.0", default-features = false }
 subtle = { version = "=2.6.1", default-features = false }
 
+# A passkey's signature (P1.2n), in ownrmm-db alone and for verification alone:
+# p256 checks ES256 (ECDSA over P-256 with SHA-256) and rsa checks RS256
+# (RSASSA-PKCS1-v1_5 with SHA-256), which are the two algorithms OA-65 accepts.
+# Server side only: scripts/check-workspace.sh refuses either as a direct
+# dependency of any other crate, and anywhere in an agent crate's or a pure
+# crate's tree. Each is taken without its default features, and so without
+# `getrandom`, `std`, PEM or PKCS#8: a verification uses no secret and draws no
+# random byte, and a key arrives as the bytes OwnRMM's own readers took from a
+# COSE key (OA-84). No code calls either yet: the verifier is P1.2x.
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+rsa = { version = "=0.10.0", default-features = false, features = ["pkcs1v15"] }
+
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"
 # ts-rs reads serde's attributes to name members as serde does, and warns about one it has no use for

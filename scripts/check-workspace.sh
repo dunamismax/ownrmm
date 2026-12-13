@@ -13,9 +13,12 @@ set -euo pipefail
 #   4. The pure crates (ownrmm-proto, ownrmm-policy): no async runtime, network,
 #      database or TLS dependency, the clippy purity bans, and a text backstop.
 #   5. SQL stays in ownrmm-db: no other crate depends on sqlx directly.
-#   6. The lint tables: every crate inherits the workspace's, except ownrmm-agent,
+#   6. A passkey's signature is verified in ownrmm-db: no other crate depends on
+#      p256 or rsa directly, and neither they nor any crate they brought into the
+#      workspace is anywhere in an agent crate's or a pure crate's tree.
+#   7. The lint tables: every crate inherits the workspace's, except ownrmm-agent,
 #      whose own tables differ only in `unsafe_code = "deny"`.
-#   7. `unsafe` appears only under crates/ownrmm-agent/src/os/, and the agent
+#   8. `unsafe` appears only under crates/ownrmm-agent/src/os/, and the agent
 #      crates name an operating system in `cfg` only there.
 #
 # Dependency checks cover normal, build and dev dependencies on every target,
@@ -42,6 +45,15 @@ server_side_crates="ownrmm-db ownrmm-server ownrmm-cli"
 expected_crates="ownrmm-agent ownrmm-agent-core ownrmm-cli ownrmm-db ownrmm-policy ownrmm-proto ownrmm-server"
 
 all_edges="normal,build,dev"
+
+# The two crates that verify a passkey's signature, and the fourteen that came
+# into the lockfile with them (P1.2n, read from `cargo tree` on 2026-12-13;
+# licenses/rust-crates.md, "A passkey's signature"). They are on the server side
+# alone. If an agent crate or a pure crate comes to need one of the fourteen for
+# a reason of its own, that is a decision: take the name out of the second list
+# in the commit that records why in licenses/.
+passkey_verifiers='p256|rsa'
+passkey_verifier_tree="$passkey_verifiers|base16ct|cpubits|crypto-bigint|crypto-primes|der|ecdsa|elliptic-curve|ff|group|primefield|primeorder|rfc6979|sec1|wnaf"
 
 # Prints the unique crate names in a crate's dependency tree, one per line,
 # without the crate itself. The second argument is the kinds of dependency to
@@ -115,6 +127,8 @@ for crate in $agent_crates; do
     "the agent never links the database layer or the server (AGENTS.md section 6)"
   forbid_in_tree "$crate" "$all_edges" 'native-tls|openssl|openssl-sys|schannel|security-framework|rustls-native-certs|rustls-platform-verifier' \
     "the agent brings its own TLS and never uses the operating system's TLS stack or trust store (D-10)"
+  forbid_in_tree "$crate" "$all_edges" "$passkey_verifier_tree" \
+    "a passkey's signature is verified on the server side alone, and the agent links neither p256, rsa nor what they bring (AGENTS.md section 6)"
 done
 for crate in $server_side_crates; do
   forbid_in_tree "$crate" "$all_edges" 'ownrmm-agent|ownrmm-agent-core' \
@@ -129,6 +143,8 @@ for crate in $pure_crates; do
     "a pure crate has no async runtime and no network, database or TLS dependency, tests included (AGENTS.md section 8)"
   forbid_in_tree "$crate" "normal,build" "$ambient_state" \
     "a pure crate is passed its time and randomness and touches no file (AGENTS.md section 8); only its tests may use these"
+  forbid_in_tree "$crate" "$all_edges" "$passkey_verifier_tree" \
+    "a pure crate reads a passkey's bytes and verifies no signature: p256, rsa and what they bring stay out of its tree, tests included (AGENTS.md section 6)"
 done
 
 guard="crates/ownrmm-proto/clippy.toml"
@@ -156,6 +172,15 @@ for manifest in crates/*/Cargo.toml; do
   [[ "$crate" == "ownrmm-db" ]] && continue
   forbid_in_tree "$crate" "$all_edges" 'sqlx(-.*)?' \
     "only ownrmm-db depends on sqlx directly; other crates use what ownrmm-db exports (AGENTS.md section 6)" \
+    --depth 1
+done
+
+echo "Checking that a passkey's signature is verified in ownrmm-db..."
+for manifest in crates/*/Cargo.toml; do
+  crate="$(basename "$(dirname "$manifest")")"
+  [[ "$crate" == "ownrmm-db" ]] && continue
+  forbid_in_tree "$crate" "$all_edges" "$passkey_verifiers" \
+    "only ownrmm-db depends on p256 or rsa directly; other crates call ownrmm_db::credentials (AGENTS.md section 6)" \
     --depth 1
 done
 

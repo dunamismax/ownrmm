@@ -29,3 +29,4 @@ Add the row in the commit that adds the dependency. A dependency with no row her
 
 - `sqlx`, `ownrmm-db`, `ownrmm-server` or `ownrmm-cli`: the agent has no database and no server code.
 - `native-tls`, `openssl`, `schannel`, `security-framework`, `rustls-native-certs` or `rustls-platform-verifier`: the agent brings its own TLS and its own roots, and never uses the operating system's TLS stack or trust store (D-10).
+- `p256`, `rsa`, or any of the fourteen crates that came into the workspace with them (`base16ct`, `cpubits`, `crypto-bigint`, `crypto-primes`, `der`, `ecdsa`, `elliptic-curve`, `ff`, `group`, `primefield`, `primeorder`, `rfc6979`, `sec1`, `wnaf`): a passkey's signature is verified on the server side alone (`P1.2n`; [rust-crates.md](rust-crates.md), "A passkey's signature"). If the agent comes to need one of the fourteen for a reason of its own, the name leaves the script's list in the commit that gives it a row above.

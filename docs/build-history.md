@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2n` landed)
+
+**2026-12-13 · The plan after `P1.2d`: three steps for what it found missing (prose only).**
+
+- `P1.2d` found two gaps: `P1.2o` needs two statements in `ownrmm-db` and holds Track S alone, and the readers and the verifier of a WebAuthn response (OA-8) were in no step. Both are closed in the plan, and no criterion of an existing step changed.
+- `P1.2e` (Track D) adds the statements that change and list operators. It is a step of its own and not a second track on `P1.2o`: a statement lands before the server work that needs it, a short session holds Track D briefly and not for the whole of the family's largest route step, and a change of an address is proved in `ownrmm-db` first, as `create_operator` was.
+- `P1.2n` (Track O, and Track D for one manifest) pins `p256` and `rsa`, as the owner chose, with the ledger and a rule in `check-workspace.sh`; it lands alone. `P1.2x` (Tracks P and D) builds the readers and then the verifier, and proves all 207 fixture cases through the verifier's public function, with changed copies that must be refused.
+- `P1.2o` now depends on `P1.2e`, `P1.2q` and `P1.2x`; `P1.2k` and `P1.2i` depend on `P1.2x` directly. `P1.2x`'s first session holds Track P and shares a wave with none of `P1.2q`, `P1.3a` and `P1.4a`; its second session and `P1.2e` hold Track D alone, and one of them at a time may run beside a Track P step.
+- The reader of `P1.2q`'s rewrite also reads what `P1.2d` changed in rules already read twice (OA-16, OA-28, three sentences of MT-95); the note is under `P1.2q`. **Next:** `P1.2q` with `P1.2e` beside it if `P1.2q` changes no statement; `P1.2n` alone; then `P1.2x`.
+
 ## Step moved from `BUILD.md` on 2026-12-13 (`P1.2q` closed)
 
 - [x] **P1.2q · Give each operator's changes a turn before they take a connection** · Track P, S, D · Depends on: P1.2w (closed)

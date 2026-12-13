@@ -46,9 +46,9 @@ add_workspace_dep() {
 }
 
 # Creates an empty local crate standing in for a third-party crate of that name.
-# A crate the workspace already pins (sqlx and tokio, from P0.6) is used as it
-# is: a second declaration would be a duplicate key, and the real crate proves
-# more than a stand-in.
+# A crate the workspace already pins (sqlx and tokio, from P0.6; p256 and rsa,
+# from P1.2n) is used as it is: a second declaration would be a duplicate key,
+# and the real crate proves more than a stand-in.
 fake_crate() {
   local name="$1"
   if grep -Eq "^$name = " "$WORK/Cargo.toml"; then
@@ -190,6 +190,72 @@ new_case
 grep -Fxq 'sqlx.workspace = true' "$WORK/crates/ownrmm-db/Cargo.toml" || add_dep ownrmm-db '[dependencies]' 'sqlx.workspace = true'
 relock
 expect_pass "ownrmm-db depending on sqlx, and the server reaching it through ownrmm-db"
+
+new_case
+fake_crate p256
+add_dep ownrmm-server '[dependencies]' 'p256.workspace = true'
+relock
+expect_fail "the server depending on p256 directly" "only ownrmm-db depends on p256 or rsa directly"
+
+new_case
+fake_crate rsa
+add_dep ownrmm-cli '[dev-dependencies]' 'rsa.workspace = true'
+relock
+expect_fail "the operator tool depending on rsa directly, in its tests" "only ownrmm-db depends on p256 or rsa directly"
+
+new_case
+fake_crate p256
+add_dep ownrmm-agent '[dev-dependencies]' 'p256.workspace = true'
+relock
+expect_fail "the agent reaching p256 through a dev dependency" "the agent links neither p256, rsa nor what they bring"
+
+new_case
+fake_crate rsa
+add_dep ownrmm-agent-core "[target.'cfg(windows)'.dependencies]" 'rsa.workspace = true'
+relock
+expect_fail "the agent core linking rsa on Windows only" "the agent links neither p256, rsa nor what they bring"
+
+# A crate that came in with the two, taken by itself: the name is refused
+# whichever crate brings it.
+new_case
+fake_crate crypto-bigint
+add_dep ownrmm-agent '[build-dependencies]' 'crypto-bigint.workspace = true'
+relock
+expect_fail "the agent reaching a crate that came with p256 and rsa" "the agent links neither p256, rsa nor what they bring"
+
+new_case
+fake_crate rsa
+add_dep ownrmm-proto '[dev-dependencies]' 'rsa.workspace = true'
+relock
+expect_fail "a pure crate verifying a signature in its tests" "a pure crate reads a passkey's bytes and verifies no signature"
+
+# In the policy crate's tests, so that the pure crates' rule is what refuses it:
+# a normal dependency of ownrmm-policy is in the agent's tree too, and the
+# agent's wall would speak first.
+new_case
+fake_crate ecdsa
+add_dep ownrmm-policy '[dev-dependencies]' 'ecdsa.workspace = true'
+relock
+expect_fail "a pure crate reaching a crate that came with p256 and rsa in its tests" "a pure crate reads a passkey's bytes and verifies no signature"
+
+new_case
+fake_crate der
+add_dep ownrmm-policy '[dependencies]' 'der.workspace = true'
+relock
+expect_fail "the agent reaching a crate that came with p256 and rsa through the policy crate" "the agent links neither p256, rsa nor what they bring"
+
+# The workspace as it is: ownrmm-db depends on both, and the server and the
+# operator tool reach them through ownrmm-db. A check that refused either
+# crate everywhere would fail here.
+new_case
+for name in p256 rsa; do
+  grep -Fxq "$name.workspace = true" "$WORK/crates/ownrmm-db/Cargo.toml" || {
+    echo "ERROR: crates/ownrmm-db/Cargo.toml no longer takes $name; this case and the rule it proves need another look" >&2
+    exit 1
+  }
+done
+relock
+expect_pass "ownrmm-db depending on p256 and rsa, and the server reaching them through ownrmm-db"
 
 new_case
 grep -v -e '^\[lints\]$' -e '^workspace = true$' "$WORK/crates/ownrmm-db/Cargo.toml" > "$WORK/crates/ownrmm-db/Cargo.toml.new"
