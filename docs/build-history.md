@@ -14,6 +14,18 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.8e` finished (Phase 1 · The core slice)
+
+- [x] **P1.8e · Run the console's real-server tests in CI** · Track O · Depends on: P1.8a (closed)
+  - Spec: TM-22, TM-27, TM-43, TM-48; [CI](AGENTS.md#ci). Files: `.github/workflows/ci.yml`, `scripts/{ci-filter,test-ci-filter,check-workflows}.sh`.
+  - [x] A CI job with the pinned Rust toolchain, the PostgreSQL service pinned as the Rust gate's is, sqlx-cli, Node, pnpm and the browsers runs `pnpm e2e:server` in all five projects whenever the filter says `rust` or `web`. Its log shows every test that needs a server ran in every project, and the job fails if one was skipped.
+  - [x] WebKit on the runner keeps the `Secure`, `__Host-` cookie over the run's TLS origin, or what it does instead is recorded and the test says why.
+  - [x] The job has a row in `AGENTS.md`, section 7, a rule in `scripts/ci-filter.sh` with its case, and passes `scripts/check-workflows.sh` with no secret.
+  - Evidence: `2520d55`. CI run `49139783560` on `ubuntu-26.04`: "Console against a real server" passed in 3.5 minutes with 70 passed and 5 skipped (the test that needs no server, once a project); its log lists 15 lines `ran`, three in each of the five projects, none after a retry; and both WebKit projects (WebKit 27.2, Playwright's build 2388) kept the `Secure`, `__Host-` cookie over the run's TLS origin and sent it back. On the owner's Mac (PostgreSQL 18.7, load 3.3 to 3.7) the same command passed 70, and a run without a server, a run of one project and a skip without the tag each failed; 90 filter cases, 51 workflow cases, 12 cases of the new version check and 75 Vitest tests pass.
+  - Note (from the owner, 2026-12-13, Q-70): take this step early, before `P1.8b` builds the sign-in pages. `P1.8b` now waits for it.
+  - Note (from `P1.8a`): added because the web job has no Rust toolchain or database, so CI skips the three real-server tests in each project by name (Q-70). `web/scripts/serve-stack.js` needs `OWNRMM_TEST_DATABASE_URL`, `cargo`, `psql` and sqlx-cli (`scripts/ci-install-sqlx-cli.sh`), and builds the server itself.
+  - Note (from `P1.8e`, the filter's base on 2026-12-13): looked into, and not reproduced. The push of `5e63bdd` was compared with `96b1677` because `gh run list --status success --limit 1`, one request to GitHub, named that commit 245 seconds after the run for `2c0692c` had passed with every job finished. Of the 18 runs read, the other 17 were handed the right commit, as soon as 28 seconds after it passed. Nothing in the repository decides that answer, so no test here can fail on it; a test now holds that an answer one run behind starts more jobs and never fewer. Measured once, on run `49138762553`: two seconds after it finished the unfiltered list named it and the filtered list did not, and six seconds later both did. The filtered list can trail, there by seconds; four minutes is not explained (Q-80).
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.8e` was built)
 
 **2026-12-13 · `P1.2s` done: a request is judged again where it commits, after every wait.**
