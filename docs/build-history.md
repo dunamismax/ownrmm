@@ -14,6 +14,23 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## 2026-12-13 · `P1.2m` finished (Phase 1 · The core slice)
+
+- [x] **P1.2m · Read the authority lock order** · Track P · Depends on: P1.2s (closed)
+  - Spec: [review rule](AGENTS.md#8-conventions-and-invariants); MT-95, OA-77. Files: [tenancy](docs/spec/multi-tenancy.md), [operator accounts](docs/spec/operator-accounts.md).
+  - [x] A reader in a session of its own, who neither wrote MT-95's lock order nor was started by the session that did, reads the rule as `P1.2s` left it and follows its cases through it: a request held past the step-up proof, the idle limit and the session limit while a password rotates, the operator is demoted or disabled, or signs out; a request at exactly a limit; and a clock ahead of the server's. The reader starts with the four parts that no second reader has walked: the paragraph on foreign keys under "The modes", with its exception for the e-mail address, which was rewritten after the first reading; places 7 and 13 of the order, which were added after it; the bound on how long a withdrawal can be made to wait, which rests on reasoning from the rate limit and not on a test; and places 10 to 12 with the presence flush, which no code takes yet. Corrections are written into the rule and listed in the spec's last section. A correction that changes what the code must do is listed there as follow-up for the step that owns the code.
+  - Note (from the owner, 2026-12-13): `P1.2s` had MT-95 read before its code by a fresh-context reader that the authoring session itself started. The owner asked for a reading by a separate session as well, as `P1.2r` and `P1.2v` were. `P1.2o` waits for it.
+  - Evidence: the commit "Read the authority lock order a second time (P1.2m)", 2026-12-13 (prose in three documents): a session the coordinator started read MT-95 against the code and the schema, found that every listed case holds, and wrote nine corrections into MT-95, OA-7 and OA-77, listed at the end of each spec. On the owner's Mac (PostgreSQL 18.7, load 2.4 to 4.7) four connections showed that sharers pass a waiting exclusive request and that exclusive requests wait in order, and `cargo test -p ownrmm-server` passed 108 tests with the database required and none skipped; Q-79 is open with the owner.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.2m`)
+
+**2026-12-13 · `P1.9a` done: the cluster's limits are read, and the host preflight is closed (prose only).**
+
+- One query as root read what was left: `max_connections` is 100 with 3 reserved, and twelve login roles have limits that add up to 144. OwnRMM takes at most 12 of the 97 in service and never more than 24. The room is there and nothing reserves it, so `P1.9d` counts the real connections ([deploy/README.md](deploy/README.md#database)).
+- The owner said on 2026-12-13 that an agent runs a root command on the host over `ssh root@ubuntu-vm`. It changes who types a command and no approval: every owner gate stands, and the deploy lock and the host's own tools are still used (`AGENTS.md`, section 10; Q-7).
+- `P1.9a` is in the history and marked closed under `P1.9b`. Q-48 (before `P1.9b`) and Q-35 (before `P1.9d`) still wait for the owner.
+- **Evidence** (owner's Mac): shellcheck, actionlint and the workflow check pass, with 83 filter cases and 51 workflow cases. The filter started the ops job alone for `f159c7d`. **Next:** `P1.2s` as a single worker (Tracks P, D and S).
+
 ## Handoff moved from `BUILD.md` on 2026-12-13 (after the owner's decisions)
 
 **2026-12-13 · `P1.9a` in part: the host is read, and one fact is left that needs root (one new file and prose only).**
