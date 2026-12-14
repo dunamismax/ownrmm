@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name\n             FROM app.sites\n             WHERE tenant_id = $1 AND ($2::text IS NULL OR name > $2)\n             ORDER BY name\n             LIMIT $3",
+  "query": "SELECT id, name, (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\"\n               FROM app.sites\n               WHERE tenant_id = $1 AND id = $2\n               FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -24,19 +24,25 @@
             "name": "name"
           }
         }
+      },
+      {
+        "ordinal": 2,
+        "name": "created_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Text",
-        "Int8"
+        "Uuid"
       ]
     },
     "nullable": [
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "60361c96a7770fc61c03868301884296294f57695c62517e4183cffa948e3b9c"
+  "hash": "1f0d3af435ce5bd0611dfe41708f8ad8fcf08cf1916a7a1626d42f04e13c79c6"
 }

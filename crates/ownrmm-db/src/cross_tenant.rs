@@ -11,11 +11,19 @@ use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
 use sqlx::types::Uuid;
 
-use crate::audit::{self, AuditRecord};
+use crate::audit::AuditRecord;
+use crate::authority::{Hold, Place};
 use crate::convert;
 use crate::db::Db;
 use crate::error::{Error, ErrorKind};
+use crate::platform::PlatformTx;
 use crate::scope::{Role, SuperAdminView};
+
+/// Default page size for `GET /api/v1/tenants` (MT-103).
+pub const TENANTS_PAGE: u32 = 100;
+
+/// Default page size for `GET /api/v1/fleet/devices` (MT-103).
+pub const FLEET_PAGE: u32 = 100;
 
 /// A tenant an operator may open, and the role they hold there (MT-37).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,125 +257,139 @@ pub struct FleetDevice {
     pub revoked: bool,
 }
 
-/// Records the use of a view across tenants in the platform's chain: once for each session, view and hour, not
-/// once for each call (MT-45). The row in `sa_view_uses` is what "once" rests on.
-async fn note_view_use(
-    connection: &mut sqlx::postgres::PgConnection,
-    view: &SuperAdminView,
-    name: &'static str,
-    now_ms: u64,
-) -> Result<(), Error> {
-    let first = sqlx::query!(
-        "INSERT INTO app.sa_view_uses (session_id, view, hour)
-         VALUES ($1, $2, date_trunc('hour', 'epoch'::timestamptz + $3::bigint * interval '1 millisecond', 'UTC'))
-         ON CONFLICT DO NOTHING",
-        convert::uuid(&view.session)?,
-        name,
-        convert::ms(now_ms)?,
-    )
-    .execute(&mut *connection)
-    .await?
-    .rows_affected()
-        == 1;
-    if first {
-        let record = AuditRecord {
-            time_ms: now_ms,
-            actor: AuditActor::Operator(view.operator.clone()),
-            action: "super_admin.view".to_owned(),
-            target: Some(("session".to_owned(), Some(view.session.clone()))),
-            detail: BTreeMap::from([("view".to_owned(), Value::Str(name.to_owned()))]),
-        };
-        audit::append_platform(connection, &[record]).await?;
+impl PlatformTx {
+    /// Records the use of a view across tenants in `sa_view_uses` (place 7) and queues `super_admin.view`
+    /// on this transaction when this is the first call for `(session, view, UTC hour)` (MT-45, MT-94,
+    /// MT-105). The caller commits this transaction under the actor's turn and locked rows.
+    async fn note_view_use(&mut self, view: &SuperAdminView, name: &'static str, now_ms: u64) -> Result<(), Error> {
+        let first = sqlx::query!(
+            "INSERT INTO app.sa_view_uses (session_id, view, hour)
+             VALUES ($1, $2, date_trunc('hour', 'epoch'::timestamptz + $3::bigint * interval '1 millisecond', 'UTC'))
+             ON CONFLICT DO NOTHING",
+            convert::uuid(&view.session)?,
+            name,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if first {
+            self.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::Operator(view.operator.clone()),
+                action: "super_admin.view".to_owned(),
+                target: Some(("session".to_owned(), Some(view.session.clone()))),
+                detail: BTreeMap::from([("view".to_owned(), Value::Str(name.to_owned()))]),
+            });
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-/// MT-44: every tenant with its counts, by name and then identifier, after the tenant `after` names, at most
-/// 200 at a time. The database refuses an operator who is not an active `super_admin`, whatever `view` says.
-///
-/// # Errors
-///
-/// [`ErrorKind::Denied`] when the operator is no longer an active `super_admin`, or a database error. Nothing
-/// is recorded then.
-pub async fn sa_tenants(
-    db: &Db,
-    view: &SuperAdminView,
-    after: Option<(&str, &Id)>,
-    limit: u32,
-    now_ms: u64,
-) -> Result<Vec<TenantSummary>, Error> {
-    let mut tx = db.pool.begin().await?;
-    let (after_name, after_id) = match after {
-        Some((name, id)) => (Some(name), Some(convert::uuid(id)?)),
-        None => (None, None),
-    };
-    let rows = sqlx::query!(
-        r#"SELECT tenant_id AS "tenant_id!", name AS "name!", archived AS "archived!", sites AS "sites!",
-                  devices AS "devices!"
-           FROM app.x_sa_tenants($1, $2, $3, $4)"#,
-        convert::uuid(&view.operator)?,
-        after_name,
-        after_id,
-        i32::try_from(limit.min(200)).unwrap_or(200),
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    note_view_use(&mut tx, view, "tenants", now_ms).await?;
-    tx.commit().await?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(TenantSummary {
-                tenant: convert::id(row.tenant_id),
-                name: row.name,
-                archived: row.archived,
-                sites: convert::unsigned(row.sites)?,
-                devices: convert::unsigned(row.devices)?,
-            })
-        })
-        .collect()
-}
+    /// MT-44, MT-95, MT-103, MT-105: every tenant with its counts, ordered `(name ASC, id ASC)`, after the
+    /// tenant `after` names (UUID cursor; unknown UUID returns empty), at most 200 at a time.
+    ///
+    /// Runs inside the caller's [`PlatformTx`] under the actor's turn and locked operator (place 2) and
+    /// session (place 3) rows, noting `sa_view_uses` at place 7 and queueing `super_admin.view` when this
+    /// is the first view in the UTC hour. The database itself still refuses an operator who is no longer an
+    /// active `super_admin` (`ErrorKind::Denied`), recording nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the actor's operator and session rows are not held exclusively or a
+    /// lock below place 7 is held, [`ErrorKind::Denied`] when the operator is not an active `super_admin`,
+    /// or another database error.
+    pub async fn sa_tenants(
+        &mut self,
+        view: &SuperAdminView,
+        after: Option<&Id>,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<Vec<TenantSummary>, Error> {
+        let operator_uuid = convert::uuid(&view.operator)?;
+        let session_uuid = convert::uuid(&view.session)?;
+        self.held.require_exclusive(Place::Operator, operator_uuid)?;
+        self.held.require_exclusive(Place::Session, session_uuid)?;
+        self.held.take(Place::SaViewUse, session_uuid, Hold::Exclusive)?;
 
-/// MT-44: one fleet table over every tenant that is not archived, by device identifier, after `after`, at most
-/// 200 at a time.
-///
-/// # Errors
-///
-/// [`ErrorKind::Denied`] when the operator is no longer an active `super_admin`, or a database error. Nothing
-/// is recorded then.
-pub async fn sa_devices(
-    db: &Db,
-    view: &SuperAdminView,
-    after: Option<&Id>,
-    limit: u32,
-    now_ms: u64,
-) -> Result<Vec<FleetDevice>, Error> {
-    let mut tx = db.pool.begin().await?;
-    let rows = sqlx::query!(
-        r#"SELECT tenant_id AS "tenant_id!", tenant_name AS "tenant_name!", device_id AS "device_id!",
-                  site_id AS "site_id!", hostname, ring AS "ring!", connected AS "connected!",
-                  (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms, revoked AS "revoked!"
-           FROM app.x_sa_devices($1, $2, $3)"#,
-        convert::uuid(&view.operator)?,
-        after.map(convert::uuid).transpose()?,
-        i32::try_from(limit.min(200)).unwrap_or(200),
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    note_view_use(&mut tx, view, "devices", now_ms).await?;
-    tx.commit().await?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(FleetDevice {
-                tenant: convert::id(row.tenant_id),
-                tenant_name: row.tenant_name,
-                device: convert::id(row.device_id),
-                site: convert::id(row.site_id),
-                hostname: row.hostname,
-                ring: row.ring,
-                connected: row.connected,
-                last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
-                revoked: row.revoked,
+        let rows = sqlx::query!(
+            r#"SELECT tenant_id AS "tenant_id!", name AS "name!", archived AS "archived!", sites AS "sites!",
+                      devices AS "devices!"
+               FROM app.x_sa_tenants($1, NULL, $2, $3)"#,
+            operator_uuid,
+            after.map(convert::uuid).transpose()?,
+            i32::try_from(limit.min(200)).unwrap_or(200),
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        self.note_view_use(view, "tenants", now_ms).await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(TenantSummary {
+                    tenant: convert::id(row.tenant_id),
+                    name: row.name,
+                    archived: row.archived,
+                    sites: convert::unsigned(row.sites)?,
+                    devices: convert::unsigned(row.devices)?,
+                })
             })
-        })
-        .collect()
+            .collect()
+    }
+
+    /// MT-44, MT-95, MT-103, MT-105: one fleet table over every non-archived tenant, ordered by device
+    /// identifier ascending (`device_id > after`), optionally including revoked devices, at most 200 at a
+    /// time.
+    ///
+    /// Runs inside the caller's [`PlatformTx`] under the actor's turn and locked operator (place 2) and
+    /// session (place 3) rows, noting `sa_view_uses` at place 7 and queueing `super_admin.view` when this
+    /// is the first view in the UTC hour.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the actor's operator and session rows are not held exclusively or a
+    /// lock below place 7 is held, [`ErrorKind::Denied`] when the operator is not an active `super_admin`,
+    /// or another database error.
+    pub async fn sa_devices(
+        &mut self,
+        view: &SuperAdminView,
+        include_revoked: bool,
+        after: Option<&Id>,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<Vec<FleetDevice>, Error> {
+        let operator_uuid = convert::uuid(&view.operator)?;
+        let session_uuid = convert::uuid(&view.session)?;
+        self.held.require_exclusive(Place::Operator, operator_uuid)?;
+        self.held.require_exclusive(Place::Session, session_uuid)?;
+        self.held.take(Place::SaViewUse, session_uuid, Hold::Exclusive)?;
+
+        let rows = sqlx::query!(
+            r#"SELECT tenant_id AS "tenant_id!", tenant_name AS "tenant_name!", device_id AS "device_id!",
+                      site_id AS "site_id!", hostname, ring AS "ring!", connected AS "connected!",
+                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms, revoked AS "revoked!"
+               FROM app.x_sa_devices($1, $2, $3, $4)"#,
+            operator_uuid,
+            include_revoked,
+            after.map(convert::uuid).transpose()?,
+            i32::try_from(limit.min(200)).unwrap_or(200),
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        self.note_view_use(view, "devices", now_ms).await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(FleetDevice {
+                    tenant: convert::id(row.tenant_id),
+                    tenant_name: row.tenant_name,
+                    device: convert::id(row.device_id),
+                    site: convert::id(row.site_id),
+                    hostname: row.hostname,
+                    ring: row.ring,
+                    connected: row.connected,
+                    last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
+                    revoked: row.revoked,
+                })
+            })
+            .collect()
+    }
 }

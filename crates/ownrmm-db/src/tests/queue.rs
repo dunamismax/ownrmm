@@ -155,7 +155,9 @@ fn mt_42_a_claim_takes_the_oldest_first_skips_what_is_locked_and_leaves_what_exp
         assert!(tx.expire_job(&new_id(7), now).await.expect("an expiry"));
         let ended = tx.job(&new_id(7)).await.expect("a read").expect("the job");
         assert_eq!((ended.state, ended.created_ms, ended.expires_ms), (JobState::Expired, T0 + 5, T0 + 500));
+        tx.commit().await.expect("a commit");
         // A job that is sent and unacknowledged past its expiry ends the same way; one that is not past it stays.
+        let mut tx = scope.begin(&db).await.expect("a transaction");
         assert!(!tx.expire_job(&new_id(1), now).await.expect("not expired"));
         assert!(tx.expire_job(&new_id(1), T0 + 10 + 3_600_000).await.expect("an expiry"));
         tx.commit().await.expect("a commit");

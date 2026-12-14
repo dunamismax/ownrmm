@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.sites (id, tenant_id, name, created_at)\n             VALUES ($1, $2, $3, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')\n             ON CONFLICT (tenant_id, name) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7eb422179a514cec9074b8f0c7ef58c3ebaea64d7cff5670b7aee20a3b0230aa"
+}

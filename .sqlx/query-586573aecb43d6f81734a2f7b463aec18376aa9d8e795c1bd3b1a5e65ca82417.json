@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM last_duplicate_audit_at) * 1000)::bigint AS \"last_audit_ms?\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND id = $2\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_audit_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "586573aecb43d6f81734a2f7b463aec18376aa9d8e795c1bd3b1a5e65ca82417"
+}

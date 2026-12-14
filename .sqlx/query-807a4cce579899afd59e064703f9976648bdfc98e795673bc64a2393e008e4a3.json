@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.enrollment_tokens\n             SET uses = uses + 1\n             WHERE tenant_id = $1 AND id = $2 AND uses < max_uses",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "807a4cce579899afd59e064703f9976648bdfc98e795673bc64a2393e008e4a3"
+}

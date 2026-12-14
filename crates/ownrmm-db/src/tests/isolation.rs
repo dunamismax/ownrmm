@@ -8,12 +8,19 @@ use super::{
     two_tenants, web,
 };
 use crate::testing::run;
-use crate::{Db, ErrorKind, NewDevice, NewJob, TenantScope};
+use crate::{CreatedSite, Db, ErrorKind, Hold, NewDevice, NewJob, SITES_PER_TENANT, TenantScope};
 
 /// The tables on which the web role lacks UPDATE, or DELETE (MT-20): there the attempt is refused outright.
 const NO_UPDATE: &[&str] = &["audit_events", "job_output"];
-const NO_DELETE: &[&str] =
-    &["audit_chain_heads", "audit_events", "device_keys", "tenant_script_versions", "tenant_settings", "tenants"];
+const NO_DELETE: &[&str] = &[
+    "audit_chain_heads",
+    "audit_events",
+    "device_keys",
+    "enrollment_tokens",
+    "tenant_script_versions",
+    "tenant_settings",
+    "tenants",
+];
 
 fn tenant_column(table: &str) -> &'static str {
     if table == "tenants" { "id" } else { "tenant_id" }
@@ -176,6 +183,11 @@ async fn the_api_reaches_only_its_own_tenant(db: &Db, admin: &mut PgConnection) 
         public_key: [0xd1; 32],
         enrollment_token: None,
         enrolled_ms: T0,
+        hostname: None,
+        os_family: None,
+        os_version: None,
+        arch: None,
+        agent_version: None,
     };
     assert_eq!(tx.insert_device(&device).await.expect_err("another tenant's site").kind(), ErrorKind::ForeignKey);
     drop(tx);
@@ -253,7 +265,11 @@ fn mt_76_a_reused_connection_carries_no_tenant() {
 
         // A transaction that is dropped half-way, as a cancelled request leaves it.
         let mut tx = scope.begin(&db).await.expect("a transaction");
-        tx.create_site(&new_id(1), "left half-done", T0).await.expect("a site");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant lock"), Some(false));
+        assert!(matches!(
+            tx.create_site(&new_id(1), "left half-done", T0, SITES_PER_TENANT).await.expect("a site"),
+            CreatedSite::Created(_)
+        ));
         assert_eq!(tx.sites(None, 10).await.expect("the sites").len(), 2);
         drop(tx);
         assert_eq!(outside().await, (0, String::new()));
@@ -268,9 +284,13 @@ fn mt_76_a_reused_connection_carries_no_tenant() {
         drop(tx);
         assert_eq!(outside().await, (0, String::new()));
 
-        // The same for a transaction that failed.
+        // The same for a transaction that failed (a check constraint refusal aborts the transaction).
         let mut tx = scope.begin(&db).await.expect("a transaction");
-        assert!(tx.create_site(&new_id(2), "hq", T0).await.is_err(), "the name is taken");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant lock"), Some(false));
+        assert!(
+            tx.create_site(&new_id(2), "", T0, SITES_PER_TENANT).await.is_err(),
+            "an empty name is refused by the check constraint"
+        );
         drop(tx);
         assert_eq!(outside().await, (0, String::new()));
 

@@ -4,6 +4,7 @@
 //! statements here are unchecked SQL on purpose: most of them are attempts the server must never make, sent
 //! on a plain connection as the web role to see the database refuse them.
 
+mod admission;
 mod audit_chain;
 mod authority;
 mod catalog;

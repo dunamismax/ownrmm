@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n             SET last_protocol_version = $3\n             WHERE tenant_id = $1 AND id = $2 AND last_protocol_version IS DISTINCT FROM $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aa73d55d67d332d0c937bf87e2923ecc180136973d1e85bbcfd264b1212b1af4"
+}

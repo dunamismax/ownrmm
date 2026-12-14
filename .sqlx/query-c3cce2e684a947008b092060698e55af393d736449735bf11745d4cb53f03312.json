@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name FROM app.sites WHERE tenant_id = $1 AND id = $2",
+  "query": "SELECT id, name, (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\"\n               FROM app.sites\n               WHERE tenant_id = $1 AND id = $2",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,12 @@
             "name": "name"
           }
         }
+      },
+      {
+        "ordinal": 2,
+        "name": "created_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -34,8 +40,9 @@
     },
     "nullable": [
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "ffd2150485ee29dfbb8d5353243761412b440eafa06f06588a2f3ef5715557e9"
+  "hash": "c3cce2e684a947008b092060698e55af393d736449735bf11745d4cb53f03312"
 }

@@ -275,10 +275,10 @@ pub fn bootstrap_blocking(url: &str, first: &FirstOperator) -> Result<bool, Erro
 /// A transaction on the platform's rows. Dropping it without [`PlatformTx::commit`] rolls everything back,
 /// the audit entries included.
 pub struct PlatformTx {
-    tx: Transaction<'static, Postgres>,
+    pub(crate) tx: Transaction<'static, Postgres>,
     audit: Vec<AuditRecord>,
     /// The row locks this transaction holds, in the order of MT-95.
-    held: Held,
+    pub(crate) held: Held,
 }
 
 impl std::fmt::Debug for PlatformTx {

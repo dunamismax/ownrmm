@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n                 SET last_duplicate_audit_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                 WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "10256a6e925561e9ad961d35ab5a77a0cfa376a11b79469b3b0cd78d42658085"
+}

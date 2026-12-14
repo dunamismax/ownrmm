@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.tenants\n             SET archived_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'\n             WHERE id = $1 AND archived_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "13aec3dd5645f41ee66caaeebcf1e9aeb952dc72503ef0261af645a432d82982"
+}

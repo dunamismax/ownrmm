@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                   SELECT d.tenant_id, d.id, (d.revoked_at IS NULL) AS newly_revoked\n                   FROM app.devices AS d\n                   WHERE d.tenant_id = $1\n                   ORDER BY d.tenant_id, d.id\n                   FOR NO KEY UPDATE OF d\n               ),\n               updated AS (\n                   UPDATE app.devices AS d\n                   SET revoked_at = coalesce(d.revoked_at, 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'),\n                       connected = false\n                   FROM targets\n                   WHERE d.tenant_id = targets.tenant_id AND d.id = targets.id\n                     AND (d.revoked_at IS NULL OR d.connected)\n                   RETURNING targets.newly_revoked\n               )\n               SELECT count(*) FILTER (WHERE newly_revoked) AS \"devices_revoked!\"\n               FROM updated",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "devices_revoked!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "aa823c7c8ad16a1be87b88af27b509342ea4905a0c8b3a037e978cd89404fedf"
+}

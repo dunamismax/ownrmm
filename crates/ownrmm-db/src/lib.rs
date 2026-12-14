@@ -18,6 +18,7 @@ pub mod credentials;
 pub mod cross_tenant;
 mod db;
 mod devices;
+mod enrollment;
 mod error;
 mod jobs;
 pub mod maintenance;
@@ -36,13 +37,25 @@ mod tests;
 pub use audit::{AuditRecord, ChainHead};
 pub use authority::{Hold, LockedSession, Renewable};
 pub use db::{Db, RolledBack};
-pub use devices::{Device, NewDevice};
+pub use devices::{
+    DEVICES_PAGE, DUPLICATE_IDENTITY_AUDIT_COOLDOWN_MS, Device, DeviceDetail, DeviceSummaryRow, DuplicateIdentityEvent,
+    DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, NewDevice,
+    RecordedDuplicateIdentity, RevokedDevice,
+};
+pub use enrollment::{
+    AdmissionOutcome, CreatedEnrollmentTokenRecord, DEVICES_PER_TENANT, ENROLL_REFUSAL_AUDIT_COOLDOWN_MS,
+    ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, EnrollmentAdmission, EnrollmentRefusalReason,
+    EnrollmentTokenRecord, LockedEnrollmentToken, NewEnrollmentToken, RevokedEnrollmentToken,
+};
 pub use error::{Error, ErrorKind};
 pub use jobs::{Job, JobState, NewJob};
 pub use migrate::migrate;
 pub use platform::PlatformTx;
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
-pub use tenants::{Site, Tenant};
+pub use tenants::{
+    ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,
+    Tenant,
+};
 
 /// The most connections the server's pool may hold: the host gives the web role 12, and the server keeps one
 /// more outside the pool to `LISTEN` (MT-23, Q-15).

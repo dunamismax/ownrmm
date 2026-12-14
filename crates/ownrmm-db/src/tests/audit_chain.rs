@@ -9,7 +9,7 @@ use sqlx::postgres::PgConnection;
 use super::{ADMIN, ADMIN_SESSION, T0, count, exec, id, in_tenant, must, new_id, seed_platform, sqlstate, text, web};
 use crate::maintenance::{self, ChainProblem, ChainReport};
 use crate::testing::{TestDatabase, run};
-use crate::{AuditRecord, Db, ErrorKind, SuperAdminView, TenantScope};
+use crate::{AuditRecord, CreatedSite, Db, ErrorKind, Hold, SITES_PER_TENANT, SuperAdminView, TenantScope};
 
 fn record(n: u64) -> AuditRecord {
     AuditRecord {
@@ -277,7 +277,13 @@ fn mt_46_an_action_whose_audit_entry_cannot_be_written_does_not_happen() {
             AuditRecord { detail: BTreeMap::from([("blob".to_owned(), Value::Str("x".repeat(70_000)))]), ..record(2) };
         for (n, bad) in [(1, not_a_name), (2, too_large)] {
             let mut tx = scope.begin(&db).await.expect("a transaction");
-            tx.create_site(&new_id(n), &format!("site {n}"), T0).await.expect("the action itself is fine");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant lock"), Some(false));
+            assert!(matches!(
+                tx.create_site(&new_id(n), &format!("site {n}"), T0, SITES_PER_TENANT)
+                    .await
+                    .expect("the action itself is fine"),
+                CreatedSite::Created(_)
+            ));
             tx.audit(record(10));
             tx.audit(bad);
             assert_eq!(tx.commit().await.expect_err("no canonical form").kind(), ErrorKind::Audit);
@@ -293,7 +299,11 @@ fn mt_46_an_action_whose_audit_entry_cannot_be_written_does_not_happen() {
         )
         .await;
         let mut tx = scope.begin(&db).await.expect("a transaction");
-        tx.create_site(&new_id(3), "site 3", T0).await.expect("the action itself is fine");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant lock"), Some(false));
+        assert!(matches!(
+            tx.create_site(&new_id(3), "site 3", T0, SITES_PER_TENANT).await.expect("the action itself is fine"),
+            CreatedSite::Created(_)
+        ));
         tx.audit(record(11));
         assert_eq!(tx.commit().await.expect_err("no chain").kind(), ErrorKind::Audit);
         assert_eq!(count(&mut admin, sites).await, 0);
@@ -301,7 +311,11 @@ fn mt_46_an_action_whose_audit_entry_cannot_be_written_does_not_happen() {
 
         // And with an entry that can be written, the action and its record arrive together.
         let mut tx = scope.begin(&db).await.expect("a transaction");
-        tx.create_site(&new_id(4), "site 4", T0).await.expect("a site");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant lock"), Some(false));
+        assert!(matches!(
+            tx.create_site(&new_id(4), "site 4", T0, SITES_PER_TENANT).await.expect("a site"),
+            CreatedSite::Created(_)
+        ));
         tx.audit(record(12));
         tx.commit().await.expect("a commit");
         assert_eq!(count(&mut admin, sites).await, 1);
@@ -309,7 +323,11 @@ fn mt_46_an_action_whose_audit_entry_cannot_be_written_does_not_happen() {
 
         // A transaction that is dropped leaves neither.
         let mut tx = scope.begin(&db).await.expect("a transaction");
-        tx.create_site(&new_id(5), "site 5", T0).await.expect("a site");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant lock"), Some(false));
+        assert!(matches!(
+            tx.create_site(&new_id(5), "site 5", T0, SITES_PER_TENANT).await.expect("a site"),
+            CreatedSite::Created(_)
+        ));
         tx.audit(record(13));
         drop(tx);
         assert_eq!(count(&mut admin, sites).await, 1);

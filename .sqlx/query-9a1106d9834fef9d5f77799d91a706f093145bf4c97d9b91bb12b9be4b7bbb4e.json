@@ -1,0 +1,145 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id, d.site_id, d.hostname, d.os_family, d.os_version, d.arch, d.agent_version,\n                          d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                          (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                          (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS \"revoked_ms?\"\n                   FROM app.devices AS d\n                   CROSS JOIN app.platform_state AS s\n                   WHERE d.tenant_id = $1\n                     AND ($2::uuid IS NULL OR d.site_id = $2)\n                     AND ($3 OR d.revoked_at IS NULL)\n                     AND d.hostname IS NOT NULL\n                     AND (d.hostname, d.id) > ($4, $5)\n                   ORDER BY d.hostname ASC NULLS LAST, d.id ASC\n                   LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "os_family",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "os_family"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "os_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "os_version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "agent_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "agent_version"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ring",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "ring"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "enrolled_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "last_seen_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "revoked_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9a1106d9834fef9d5f77799d91a706f093145bf4c97d9b91bb12b9be4b7bbb4e"
+}

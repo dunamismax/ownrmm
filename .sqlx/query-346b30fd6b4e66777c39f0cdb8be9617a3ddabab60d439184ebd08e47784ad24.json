@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n             SET revoked_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 connected = false\n             WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "346b30fd6b4e66777c39f0cdb8be9617a3ddabab60d439184ebd08e47784ad24"
+}

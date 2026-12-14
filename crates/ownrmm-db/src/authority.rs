@@ -39,7 +39,7 @@ pub enum Hold {
 }
 
 /// A place in MT-95's list, in its order. The numbers are the list's. A place is added here with the first
-/// statement that locks a row of its kind, so the list's places 7, 10, 11 and 13 have none yet.
+/// statement that locks a row of its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Place {
     /// A `sign_in` ceremony, which is the list's one exception: it is locked before its operator, who is
@@ -63,12 +63,23 @@ pub(crate) enum Place {
     Password,
     /// 6: an operator's TOTP row.
     Totp,
+    /// 7: `sa_view_uses`, a record of a `super_admin` view across tenants (MT-94, MT-105).
+    SaViewUse,
     /// 8: the tenant's row.
     Tenant,
     /// 9: a role's row.
     Role,
+    /// 10: an enrollment token (PR-34, MT-105).
+    EnrollmentToken,
+    /// 11: a device (MT-105). Several devices are always taken in ascending order, even under an
+    /// exclusive tenant lock, because `x_presence_flush` holds no tenant row (MT-95).
+    Device,
     /// 12: a job.
     Job,
+    /// 13: a site of a tenant (MT-105).
+    Site,
+    /// 13: an alert of a tenant (PR-160, MT-105).
+    Alert,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
     /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
@@ -83,8 +94,12 @@ pub(crate) enum Place {
 pub(crate) const BEGIN_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
 /// The key of a row that is the only one of its kind a transaction takes, or of several rows taken by one
-/// statement.
+/// statement under a guard that serializes them.
 pub(crate) const ONE: Uuid = Uuid::nil();
+
+/// The key of an ordered batch statement that locks every matching row of a place in ascending order:
+/// greater than every real row identifier, so a later single-row lock at the same ordered place is refused.
+pub(crate) const ALL: Uuid = Uuid::max();
 
 /// The locks one transaction holds, in the order it took them.
 #[derive(Debug, Default)]
@@ -104,13 +119,29 @@ impl Held {
         self.rows.iter().find(|(at, of, _)| *at == place && *of == key).map(|(_, _, hold)| *hold)
     }
 
+    fn has_exclusive_tenant(&self) -> bool {
+        self.rows.iter().any(|(at, _, hold)| *at == Place::Tenant && *hold == Hold::Exclusive)
+    }
+
+    /// Whether multiple rows at `place` must be locked in ascending order of identifier (MT-95, "Rows of
+    /// one kind"). Operators, platform rows at place 7, and devices are always ordered — devices because
+    /// `x_presence_flush` holds no tenant row. Tenant-owned places 10, 12 and 13 are ordered unless the
+    /// tenant's row is held exclusively.
+    fn ordered_by_key(&self, place: Place) -> bool {
+        match place {
+            Place::Operator | Place::SaViewUse | Place::Device => true,
+            Place::EnrollmentToken | Place::Job | Place::Site | Place::Alert => !self.has_exclusive_tenant(),
+            _ => false,
+        }
+    }
+
     /// Notes a lock that the next statement takes, or refuses it.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] when the row's place is above the last place this transaction took a lock
-    /// at, when it is an operator's row with a lower identifier than one already taken, and when the row is
-    /// held shared and is now asked for exclusively.
+    /// at, when it is at an ordered place with a lower identifier than one already taken, and when the row
+    /// is held shared and is now asked for exclusively.
     pub(crate) fn take(&mut self, place: Place, key: Uuid, hold: Hold) -> Result<(), Error> {
         if let Some(have) = self.held(place, key) {
             // A row this transaction holds is not waited for again; it is never strengthened.
@@ -123,14 +154,66 @@ impl Held {
             return Ok(());
         }
         if let Some((last, of, _)) = self.rows.iter().max_by_key(|(at, of, _)| (*at, *of)) {
-            // Operators' rows are taken in ascending order of identifier. Rows of the other kinds are
-            // serialized by the one row above them, so only their place counts.
-            let behind = place < *last || (place == Place::Operator && *last == Place::Operator && key < *of);
+            let behind = place < *last || (place == *last && self.ordered_by_key(place) && key < *of);
             if behind {
                 return Err(out_of_order("a lock was asked for above one that is held"));
             }
         }
         self.rows.push((place, key, hold));
+        Ok(())
+    }
+
+    /// Checks whether a statement that locks one row looked up by a non-UUID key (such as an enrollment
+    /// token's hash or a `(token, public_key)` pair) may run at `place` before the row's UUID is known.
+    /// Once the statement returns a row, the caller notes its UUID with [`Held::take`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below `place` is held, or when `place` requires ascending key
+    /// order and another row at `place` is already held (so the unknown UUID could precede it).
+    pub(crate) fn check_unknown_key(&self, place: Place) -> Result<(), Error> {
+        if let Some((last, _, _)) = self.rows.iter().max_by_key(|(at, _, _)| *at) {
+            if place < *last {
+                return Err(out_of_order("a lock was asked for above one that is held"));
+            }
+            if place == *last && self.ordered_by_key(place) {
+                return Err(out_of_order("a row looked up by key cannot follow a lock at the same place"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks whether an ordered batch lock at `place` may be taken without recording it yet, so callers
+    /// that update an earlier row first can refuse an out-of-order call before mutating anything (MT-95).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below `place` is held, or when `place` requires ascending key
+    /// order and any row at `place` is already held.
+    pub(crate) fn check_batch(&self, place: Place) -> Result<(), Error> {
+        if let Some((last, _, _)) = self.rows.iter().max_by_key(|(at, _, _)| *at) {
+            if place < *last {
+                return Err(out_of_order("a lock was asked for above one that is held"));
+            }
+            if place == *last && self.ordered_by_key(place) {
+                return Err(out_of_order("a batch lock cannot follow a lock at the same place"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes an ordered batch lock that acquires every matching row at `place` in ascending identifier
+    /// order in a single statement (such as revoking a device's jobs or archiving a tenant's rows).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below `place` is held, or when `place` requires ascending key
+    /// order and any row at `place` is already held.
+    pub(crate) fn take_batch(&mut self, place: Place, hold: Hold) -> Result<(), Error> {
+        self.check_batch(place)?;
+        if self.held(place, ALL).is_none() {
+            self.rows.push((place, ALL, hold));
+        }
         Ok(())
     }
 
@@ -188,16 +271,26 @@ impl Held {
         self.rows.retain(|(at, of, _)| !(*at == place && *of == key));
     }
 
+    /// Requires that this transaction already holds a row in at least `min` mode: the guard of the rows
+    /// below it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when it does not.
+    pub(crate) fn require_held(&self, place: Place, key: Uuid, min: Hold) -> Result<(), Error> {
+        match self.held(place, key) {
+            Some(have) if have >= min => Ok(()),
+            _ => Err(out_of_order("a guarded row would be changed without its guard")),
+        }
+    }
+
     /// Requires that this transaction already holds a row exclusively: the guard of the rows below it.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] when it does not.
     pub(crate) fn require_exclusive(&self, place: Place, key: Uuid) -> Result<(), Error> {
-        match self.held(place, key) {
-            Some(Hold::Exclusive) => Ok(()),
-            _ => Err(out_of_order("a guarded row would be changed without its guard")),
-        }
+        self.require_held(place, key, Hold::Exclusive)
     }
 }
 
@@ -519,9 +612,14 @@ mod tests {
             Place::Passkey,
             Place::Password,
             Place::Totp,
+            Place::SaViewUse,
             Place::Tenant,
             Place::Role,
+            Place::EnrollmentToken,
+            Place::Device,
             Place::Job,
+            Place::Site,
+            Place::Alert,
             Place::OperatorAddress,
             Place::TenantHead,
             Place::PlatformHead,
@@ -718,10 +816,69 @@ mod tests {
     fn mt_95_a_guarded_row_needs_its_guard_held_exclusively() {
         let mut held = Held::default();
         assert!(refused(held.require_exclusive(Place::Operator, id(1))));
+        assert!(refused(held.require_held(Place::Tenant, id(3), Hold::Shared)));
         held.take(Place::Operator, id(1), Hold::Shared).expect("shared");
         assert!(refused(held.require_exclusive(Place::Operator, id(1))));
+        held.take(Place::Tenant, id(3), Hold::Shared).expect("shared tenant");
+        held.require_held(Place::Tenant, id(3), Hold::Shared).expect("shared satisfies shared");
+        assert!(refused(held.require_exclusive(Place::Tenant, id(3))));
+        let mut held = Held::default();
         held.take(Place::Tenant, id(3), Hold::Exclusive).expect("exclusive");
+        held.require_held(Place::Tenant, id(3), Hold::Shared).expect("exclusive satisfies shared");
         held.require_exclusive(Place::Tenant, id(3)).expect("the guard is held");
         assert!(refused(held.require_exclusive(Place::Tenant, id(4))), "another tenant's row is no guard");
+    }
+
+    #[test]
+    fn mt_95_places_7_10_11_and_13_enforce_ascending_order_and_batch_rules() {
+        // Place 7 (SaViewUse) is always ordered by key, even under platform_state.
+        let mut held = Held::default();
+        held.take(Place::PlatformState, ONE, Hold::Exclusive).expect("place 1");
+        held.take(Place::SaViewUse, id(5), Hold::Exclusive).expect("first");
+        assert!(refused(held.take(Place::SaViewUse, id(3), Hold::Exclusive)));
+        held.take(Place::SaViewUse, id(7), Hold::Exclusive).expect("ascending");
+
+        // Places 10 (EnrollmentToken), 12 (Job) and 13 (Site, Alert): ascending under shared tenant lock.
+        for place in [Place::EnrollmentToken, Place::Job, Place::Site, Place::Alert] {
+            let mut held = Held::default();
+            held.take(Place::Tenant, id(1), Hold::Shared).expect("shared tenant");
+            held.take(place, id(5), Hold::Exclusive).expect("first");
+            assert!(refused(held.take(place, id(3), Hold::Exclusive)), "{place:?} descending under shared tenant");
+            assert!(refused(held.check_unknown_key(place)), "{place:?} unknown key after held row");
+            assert!(refused(held.check_batch(place)), "{place:?} check_batch after held row");
+            assert!(refused(held.take_batch(place, Hold::Exclusive)), "{place:?} batch after held row");
+            held.take(place, id(7), Hold::Exclusive).expect("ascending");
+        }
+
+        // Under exclusive tenant lock, places 10, 12 and 13 are serialized by the tenant row, so any order works.
+        for place in [Place::EnrollmentToken, Place::Job, Place::Site, Place::Alert] {
+            let mut held = Held::default();
+            held.take(Place::Tenant, id(1), Hold::Exclusive).expect("exclusive tenant");
+            held.take(place, id(7), Hold::Exclusive).expect("first");
+            held.take(place, id(2), Hold::Exclusive).expect("descending allowed under exclusive tenant");
+        }
+
+        // Place 11 (Device) is ALWAYS ordered, even under exclusive tenant lock (x_presence_flush holds no
+        // tenant row, MT-95).
+        for mode in [Hold::Shared, Hold::Exclusive] {
+            let mut held = Held::default();
+            held.take(Place::Tenant, id(1), mode).expect("tenant");
+            held.take(Place::Device, id(5), Hold::Exclusive).expect("first device");
+            assert!(refused(held.take(Place::Device, id(3), Hold::Exclusive)), "descending device under {mode:?}");
+            assert!(refused(held.check_unknown_key(Place::Device)), "unknown device after held device");
+            assert!(refused(held.take_batch(Place::Device, Hold::Exclusive)), "device batch after held device");
+            held.take(Place::Device, id(8), Hold::Exclusive).expect("ascending device");
+        }
+
+        // After a batch lock at an ordered place, no individual row at that place may follow.
+        let mut held = Held::default();
+        held.take(Place::Tenant, id(1), Hold::Exclusive).expect("exclusive tenant");
+        held.take_batch(Place::Device, Hold::Exclusive).expect("ordered device batch");
+        assert!(refused(held.take(Place::Device, id(9), Hold::Exclusive)));
+        assert!(refused(held.take_batch(Place::Device, Hold::Exclusive)));
+        held.take_batch(Place::Job, Hold::Exclusive).expect("jobs after devices");
+        held.take_batch(Place::Alert, Hold::Exclusive).expect("alerts after jobs");
+        held.take(Place::TenantHead, ONE, Hold::Exclusive).expect("tenant head");
+        held.take(Place::PlatformHead, ONE, Hold::Exclusive).expect("platform head");
     }
 }

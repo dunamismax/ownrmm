@@ -337,8 +337,8 @@ fn mt_77_every_security_definer_function_is_on_the_list_and_built_as_mt_35_says(
             for keyword in ["update ", "insert into ", "delete from "] {
                 for (at, _) in lowered.match_indices(keyword) {
                     let before = lowered.get(..at).unwrap_or_default().trim_end();
-                    if before.ends_with("for") {
-                        continue; // FOR UPDATE OF <alias>
+                    if before.ends_with("for") || before.ends_with("for no key") {
+                        continue; // FOR [NO KEY] UPDATE OF <alias>
                     }
                     let rest = lowered.get(at + keyword.len()..).unwrap_or_default().trim_start();
                     assert!(rest.starts_with("app."), "{function}: `{keyword}` names a table with no schema");

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT tenant_id AS \"tenant_id!\", tenant_name AS \"tenant_name!\", device_id AS \"device_id!\",\n                  site_id AS \"site_id!\", hostname, ring AS \"ring!\", connected AS \"connected!\",\n                  (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms, revoked AS \"revoked!\"\n           FROM app.x_sa_devices($1, $2, $3)",
+  "query": "SELECT tenant_id AS \"tenant_id!\", tenant_name AS \"tenant_name!\", device_id AS \"device_id!\",\n                      site_id AS \"site_id!\", hostname, ring AS \"ring!\", connected AS \"connected!\",\n                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms, revoked AS \"revoked!\"\n               FROM app.x_sa_devices($1, $2, $3, $4)",
   "describe": {
     "columns": [
       {
@@ -61,6 +61,7 @@
     "parameters": {
       "Left": [
         "Uuid",
+        "Bool",
         "Uuid",
         "Int4"
       ]
@@ -77,5 +78,5 @@
       null
     ]
   },
-  "hash": "179baccb0a9b8ad885241b8c05efeef93bf5a47106bff5adce7d0e0ab0254fe5"
+  "hash": "643c0d50282e0303d3c61ccf0c2b37220fe8323d24519ca2a2b9a124aacd5540"
 }

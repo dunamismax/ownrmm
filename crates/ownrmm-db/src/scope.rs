@@ -80,8 +80,10 @@ impl TenantScope {
             // A super_admin may open any tenant that exists. Whether it exists, and whether it is archived, is
             // read inside that tenant's own scope.
             let probe = Self::new(tenant.clone(), Some(Role::SuperAdmin), true)?;
-            let mut tx = probe.begin(db).await?;
-            let Some(found) = tx.tenant().await? else {
+            let mut tx = probe.begin_read(db).await?;
+            let found = tx.tenant().await?;
+            tx.rollback().await;
+            let Some(found) = found else {
                 return Ok(None);
             };
             return Ok(Some(Self::new(tenant.clone(), Some(Role::SuperAdmin), found.archived)?));
@@ -95,14 +97,26 @@ impl TenantScope {
     }
 
     /// MT-26, way 2: an authenticated device. The tenant is found from the device's own identifier (MT-39);
-    /// the agent never names it. `None` for an unknown device and for a device of an archived tenant. For the
-    /// agent listener alone.
+    /// the agent never names it. `None` for an unknown device. For a device of an archived tenant, this
+    /// returns a read-only scope (`is_read_only() == true`) so the handshake can verify the device's key and
+    /// close with `4403` while PostgreSQL itself refuses any write (MT-7, PR-49). For the agent listener
+    /// alone.
     ///
     /// # Errors
     ///
     /// A database error.
     pub async fn for_device(db: &Db, device: &Id) -> Result<Option<Self>, Error> {
-        cross_tenant::device_tenant(db, device).await?.map(|tenant| Self::new(tenant, None, false)).transpose()
+        let Some(tenant) = cross_tenant::device_tenant(db, device).await? else {
+            return Ok(None);
+        };
+        let probe = Self::new(tenant.clone(), None, true)?;
+        let mut tx = probe.begin_read(db).await?;
+        let found = tx.tenant().await?;
+        tx.rollback().await;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        Ok(Some(Self::new(tenant, None, found.archived)?))
     }
 
     /// MT-26, way 3: an enrollment token, by its SHA-256 (MT-38). `None` for an unknown token and for a token
@@ -379,9 +393,24 @@ impl SuperAdminView {
         Ok(found.map(|_| Self { operator: operator.clone(), session: session.clone() }))
     }
 
+    /// Builds a `SuperAdminView` from a [`Session`] already read under [`crate::PlatformTx::lock_actor`],
+    /// avoiding a second pool connection while holding an operator's turn and row lock (MT-95).
+    /// `None` unless the operator is an active `super_admin`.
+    #[must_use]
+    pub fn from_locked_session(session: &Session) -> Option<Self> {
+        (session.operator.is_super_admin && !session.operator.disabled)
+            .then(|| Self { operator: session.operator.id.clone(), session: session.id.clone() })
+    }
+
     /// The operator.
     #[must_use]
     pub fn operator(&self) -> &Id {
         &self.operator
+    }
+
+    /// The session.
+    #[must_use]
+    pub fn session(&self) -> &Id {
+        &self.session
     }
 }

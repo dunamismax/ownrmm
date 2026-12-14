@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.enrollment_tokens\n                 (id, tenant_id, site_id, token_sha256, max_uses, created_by, created_at, expires_at)\n             VALUES ($1, $2, $3, $4, $5, $6,\n                     'epoch'::timestamptz + $7::bigint * interval '1 millisecond',\n                     'epoch'::timestamptz + $8::bigint * interval '1 millisecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Int4",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7f600afd1b18f04413365f032f8d101c7142dc43a2671d4c8f9c90ce06498cd2"
+}
