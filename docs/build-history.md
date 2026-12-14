@@ -14,6 +14,24 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-14 (`P1.3a` closed)
+
+- [x] **P1.3a · Tenant lifecycle and site contracts** · Track P · Depends on: P1.2r (closed)
+  - Spec: TM-1 to TM-7, TM-10 to TM-13; PR-27 to PR-53; MT-38 to MT-40, MT-95, MT-97. Touches: api, tenancy, protocol.
+  - [x] Write in the spec, for sites, enrollment, revocation, archive, the device list and the fleet: the permissions, the paths, the limits, the pagination and the audit deltas (the audit entries each change adds). Include the open routes and the duplicate-key event. Follow Q-46 (decided 2026-12-12) wherever a route returns a secret.
+  - Evidence: the commit "Specify tenant lifecycle, site, enrollment and fleet contracts (P1.3a)". `docs/spec/multi-tenancy.md` gained `MT-100` to `MT-106`, `docs/spec/protocol.md` gained `PR-159` to `PR-162`, `crates/ownrmm-proto/src/api.rs` and `channel.rs` gained all operator API wire types, and `web/src/lib/api/types.ts` was regenerated; a fresh-context reader (Q-87) walked ten adversarial cases and all 7 holes and 6 precision items were applied. Owner's Mac, PostgreSQL 18.7, database required: `cargo fmt --check`, workspace and `ownrmm-proto --all-features` clippy, `cargo test --workspace --locked` (`ownrmm-proto` 121, `ownrmm-db` 99, `ownrmm-server` 154+7, `ownrmm-cli` 13, `ownrmm-agent-core` 2), `cargo test -p ownrmm-proto --all-features --locked` (121), `./scripts/check-workspace.sh`, and `web/` `pnpm check && pnpm lint && pnpm test && pnpm build && pnpm e2e --project chromium` (75 unit, 12 Chromium passed, 3 `@server` skipped).
+  - Note (from `P1.2r`): PR-35 now says a repeat writes no audit entry, PR-36 says which devices it means, and PR-133 says the agent erases an abandoned pending key and what happens to a device the server forgot (Q-55). MT-7 and MT-39 changed for archived tenants: see `P1.3f`.
+
+## Handoff moved from `BUILD.md` on 2026-12-14 (after `P1.3a` closed)
+
+**2026-12-13 · `P1.4a` closed: the job contract is frozen.**
+
+- `docs/spec/protocol.md` gained PR-153 to PR-158: the feature `job.start-grant` with `job.start_request`, `job.start_grant` and `job.start_refusal`; a grant recorded once and resumed by its nonce, good for less than 30 seconds from its request; four refusal reasons with one outcome each; the server's state `granted`; every deadline; and `request_id`, which makes a repeated run request the same jobs. `ownrmm-proto` holds the frames, `judge_start`, `expired_at` and `start_answer_in_time`, and every frame of version 1 is the same bytes as before.
+- Three decisions for the owner to see. A start refused as `already_granted` stays `interrupted`, with no new state: a journal that may be an earlier copy cannot prove nothing ran. A cancel or an expiry ends a job at once while no grant is recorded, also after it was acknowledged, where it used to wait for the agent or for 30 days; that reworded a sentence of PR-148 and two rows of PR-139 that `P1.2r` had read. The agent allows 60 seconds on the life an offer has left, for the lag of its estimate, and none on the life a job was given.
+- `ownrmm-proto` now refuses a time equal to a job's expiry and a life over 30 days however little is left; three tests failed first. MT-99 says a job's creation locks its script's version, and the global library's rows moved from place 7 to place 13 of MT-95's order. Nothing built names those rows: `authority.rs` and `docs/schema.md` need no change.
+- The reading was done inside the run by a fresh-context reader (Q-87). It found no double or offline start, and five holes, all closed: a stale duplicate ack that resolved a cancel, a refusal that ended a running job, a full 30-day job refused on arrival, an offer written before its claim, and an ungranted start with no state.
+- The plan changed in one place: `P1.4d` now holds Tracks P and S (and W), because it held Track S alone and no earlier step builds the operator API's job types. They are written with the routes that use them; the criteria are unchanged. Open: Q-88 (default no). **Next:** `P1.4b` or `P1.3a` on Track P.
+
 ## Step moved from `BUILD.md` on 2026-12-13 (`P1.5a` closed)
 
 - [x] **P1.5a · Prove the TLS provider and import checks** · Track A, O · Depends on: P0.5

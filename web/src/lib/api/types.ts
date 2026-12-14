@@ -600,3 +600,300 @@ setup_token: string,
  * When it expires, in milliseconds since the Unix epoch.
  */
 setup_expires_ms: number, };
+
+export type Capability = { 
+/**
+ * Whether the machine has it.
+ */
+available: boolean, 
+/**
+ * A version or a mode: at most 64 bytes.
+ */
+value?: string, 
+/**
+ * Why it is unavailable: at most 256 bytes.
+ */
+detail?: string, };
+
+export type DeviceRing = "canary" | "standard" | "critical";
+
+export type CreateSiteRequest = { 
+/**
+ * The site's name: 1 to 128 UTF-8 bytes, trimmed, with no control character.
+ */
+name: string, };
+
+export type RenameSiteRequest = { 
+/**
+ * The site's new name: 1 to 128 UTF-8 bytes, trimmed, with no control character.
+ */
+name: string, };
+
+export type SiteInfo = { 
+/**
+ * The site's identifier.
+ */
+id: string, 
+/**
+ * Its name, unique within its tenant.
+ */
+name: string, 
+/**
+ * When it was created, in milliseconds since the Unix epoch.
+ */
+created_ms: number, };
+
+export type CreateEnrollmentTokenRequest = { 
+/**
+ * The site of this tenant that devices enrolled with this token belong to.
+ */
+site_id: string, 
+/**
+ * How long the token lives, in seconds, from 60 to 2,592,000, or `null` for 24 hours (PR-28). The member
+ * must be present.
+ */
+lifetime_s: number | null, 
+/**
+ * How many devices may enroll with this token, from 1 to 10,000, or `null` for 1 (PR-28). The member
+ * must be present.
+ */
+max_uses: number | null, };
+
+export type EnrollmentTokenInfo = { 
+/**
+ * The token's identifier.
+ */
+id: string, 
+/**
+ * The site it binds enrolled devices to.
+ */
+site_id: string, 
+/**
+ * Maximum number of devices it can enroll.
+ */
+max_uses: number, 
+/**
+ * Number of uses spent so far.
+ */
+uses: number, 
+/**
+ * The operator who created it.
+ */
+created_by: string, 
+/**
+ * When it was created, in milliseconds since the Unix epoch.
+ */
+created_ms: number, 
+/**
+ * When it expires, in milliseconds since the Unix epoch.
+ */
+expires_ms: number, 
+/**
+ * When it was revoked, or `null` if not revoked.
+ */
+revoked_ms: number | null, };
+
+export type CreatedEnrollmentToken = { 
+/**
+ * The token's metadata.
+ */
+enrollment_token: EnrollmentTokenInfo, 
+/**
+ * The enrollment token string (`ownrmm-enroll-v1.` + 43 base64url chars): in this one answer and never
+ * again (Q-46, PR-27).
+ */
+token: string, };
+
+export type DeviceSummary = { 
+/**
+ * The device's identifier.
+ */
+id: string, 
+/**
+ * Its site.
+ */
+site_id: string, 
+/**
+ * Endpoint-reported hostname, or `null`.
+ */
+hostname: string | null, 
+/**
+ * Endpoint-reported OS family, or `null`.
+ */
+os_family: OsFamily | null, 
+/**
+ * Endpoint-reported OS version text, or `null`.
+ */
+os_version: string | null, 
+/**
+ * Endpoint-reported processor architecture, or `null`.
+ */
+arch: Arch | null, 
+/**
+ * Endpoint-reported agent version, or `null`.
+ */
+agent_version: string | null, 
+/**
+ * The device's update ring (MT-3).
+ */
+ring: DeviceRing, 
+/**
+ * Whether the device holds an active channel on the server's current presence epoch (MT-40).
+ */
+connected: boolean, 
+/**
+ * When the device enrolled, in milliseconds since the Unix epoch.
+ */
+enrolled_ms: number, 
+/**
+ * When the server last heard from the device, or `null`.
+ */
+last_seen_ms: number | null, 
+/**
+ * When the device was revoked, or `null` if active.
+ */
+revoked_ms: number | null, };
+
+export type DeviceInfo = { 
+/**
+ * The device's identifier.
+ */
+id: string, 
+/**
+ * Its site.
+ */
+site_id: string, 
+/**
+ * Endpoint-reported hostname, or `null`.
+ */
+hostname: string | null, 
+/**
+ * Endpoint-reported OS family, or `null`.
+ */
+os_family: OsFamily | null, 
+/**
+ * Endpoint-reported OS version text, or `null`.
+ */
+os_version: string | null, 
+/**
+ * Endpoint-reported processor architecture, or `null`.
+ */
+arch: Arch | null, 
+/**
+ * Endpoint-reported agent version, or `null`.
+ */
+agent_version: string | null, 
+/**
+ * The device's update ring (MT-3).
+ */
+ring: DeviceRing, 
+/**
+ * Whether the device holds an active channel on the server's current presence epoch (MT-40).
+ */
+connected: boolean, 
+/**
+ * When the device enrolled, in milliseconds since the Unix epoch.
+ */
+enrolled_ms: number, 
+/**
+ * When the server last heard from the device, or `null`.
+ */
+last_seen_ms: number | null, 
+/**
+ * When the device was revoked, or `null` if active.
+ */
+revoked_ms: number | null, 
+/**
+ * The enrollment token that admitted this device, or `null`.
+ */
+enrollment_token_id: string | null, 
+/**
+ * Capabilities last reported in `hello` (PR-67). Untrusted display data.
+ */
+capabilities: Record<string, Capability>, 
+/**
+ * Lowercase hexadecimal SHA-256 of the policy document the agent last reported, or `null`.
+ */
+reported_policy_sha256: string | null, 
+/**
+ * Last protocol version the device authenticated with (PR-149), or `null` before its first handshake.
+ */
+last_protocol_version: number | null, };
+
+export type TenantSummary = { 
+/**
+ * The tenant's identifier.
+ */
+id: string, 
+/**
+ * Its name.
+ */
+name: string, 
+/**
+ * Whether it is archived (MT-7).
+ */
+archived: boolean, 
+/**
+ * Number of sites in this tenant.
+ */
+sites: number, 
+/**
+ * Number of non-revoked devices in this tenant.
+ */
+devices: number, };
+
+export type ArchivedTenant = { 
+/**
+ * The archived tenant (`archived: true`).
+ */
+tenant: TenantInfo, 
+/**
+ * Enrollment tokens revoked by the archive.
+ */
+tokens_revoked: number, 
+/**
+ * Devices revoked by the archive.
+ */
+devices_revoked: number, 
+/**
+ * Unfinished jobs ended as `revoked` by the archive.
+ */
+jobs_revoked: number, };
+
+export type FleetDeviceInfo = { 
+/**
+ * The device's tenant.
+ */
+tenant_id: string, 
+/**
+ * The tenant's name.
+ */
+tenant_name: string, 
+/**
+ * The device's identifier.
+ */
+device_id: string, 
+/**
+ * Its site.
+ */
+site_id: string, 
+/**
+ * Endpoint-reported hostname, or `null` (PR-66).
+ */
+hostname: string | null, 
+/**
+ * The device's update ring (MT-3).
+ */
+ring: DeviceRing, 
+/**
+ * Whether the device holds an active channel on the server's current presence epoch (MT-40).
+ */
+connected: boolean, 
+/**
+ * When the server last heard from the device, or `null`.
+ */
+last_seen_ms: number | null, 
+/**
+ * Whether the device is revoked.
+ */
+revoked: boolean, };

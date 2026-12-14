@@ -313,14 +313,17 @@ pub struct Timezone {
 
 /// One capability's value (PR-67).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct Capability {
     /// Whether the machine has it.
     pub available: bool,
     /// A version or a mode: at most 64 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
     pub value: Option<String>,
     /// Why it is unavailable: at most 256 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
     pub detail: Option<String>,
 }
 

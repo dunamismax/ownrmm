@@ -10,10 +10,12 @@
 //!
 //! This file starts with what every route shares. Routes add their types as they are built (`P1.1` onward).
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::channel::Capability;
 use crate::encoding::Id;
 pub use crate::encoding::{Arch, OsFamily};
 use crate::limits::KIB;
@@ -26,6 +28,16 @@ pub const SMALL_REQUEST_BYTES: usize = 16 * KIB;
 /// The largest body of a request that carries a WebAuthn response (OA-73). Every other request of
 /// `docs/spec/operator-accounts.md`, OA-70, is held to [`CREDENTIAL_REQUEST_BYTES`].
 pub const PASSKEY_REQUEST_BYTES: usize = 16 * KIB;
+/// Default enrollment token lifetime in seconds: 24 hours (PR-28, MT-104).
+pub const ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S: u64 = 86_400;
+/// Minimum enrollment token lifetime in seconds: 1 minute (MT-104).
+pub const ENROLLMENT_TOKEN_LIFETIME_MIN_S: u64 = 60;
+/// Maximum enrollment token lifetime in seconds: 30 days (PR-28, MT-104).
+pub const ENROLLMENT_TOKEN_LIFETIME_MAX_S: u64 = 2_592_000;
+/// Default enrollment token use count (PR-28, MT-104).
+pub const ENROLLMENT_TOKEN_USES_DEFAULT: u32 = 1;
+/// Maximum enrollment token use count (PR-28, MT-104).
+pub const ENROLLMENT_TOKEN_USES_MAX: u32 = 10_000;
 
 /// The four roles (D-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -821,6 +833,256 @@ impl fmt::Debug for IssuedSetupToken {
     }
 }
 
+// ---------------------------------------------- tenant lifecycle, sites, devices and fleet (MT-100 to MT-106)
+//
+// What each request and answer of `docs/spec/multi-tenancy.md`, MT-102, carries (`P1.3a`). Every request
+// refuses unknown members (`deny_unknown_fields`), required nullable members use `present`, and
+// `CreatedEnrollmentToken` never reveals the secret token in `Debug` (Q-46, PR-144).
+
+/// A device's update ring (MT-3, D-18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRing {
+    /// Earliest rollout (+0 days).
+    Canary,
+    /// Default ring for newly enrolled devices (+7 days).
+    Standard,
+    /// Latest rollout (+14 days, or manual approval).
+    Critical,
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/sites` takes (MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateSiteRequest {
+    /// The site's name: 1 to 128 UTF-8 bytes, trimmed, with no control character.
+    pub name: String,
+}
+
+/// What `PUT /api/v1/tenants/{tenant_id}/sites/{site_id}` takes (MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RenameSiteRequest {
+    /// The site's new name: 1 to 128 UTF-8 bytes, trimmed, with no control character.
+    pub name: String,
+}
+
+/// A site of a tenant, as `GET` / `POST` / `PUT .../sites` return it (MT-2, MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SiteInfo {
+    /// The site's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Its name, unique within its tenant.
+    pub name: String,
+    /// When it was created, in milliseconds since the Unix epoch.
+    pub created_ms: u64,
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/enrollment-tokens` takes (PR-28, MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateEnrollmentTokenRequest {
+    /// The site of this tenant that devices enrolled with this token belong to.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// How long the token lives, in seconds, from 60 to 2,592,000, or `null` for 24 hours (PR-28). The member
+    /// must be present.
+    #[serde(deserialize_with = "present")]
+    pub lifetime_s: Option<u64>,
+    /// How many devices may enroll with this token, from 1 to 10,000, or `null` for 1 (PR-28). The member
+    /// must be present.
+    #[serde(deserialize_with = "present")]
+    pub max_uses: Option<u32>,
+}
+
+/// Metadata of an enrollment token (PR-28, MT-102). Never contains the secret token or its hash (Q-46, TM-34).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct EnrollmentTokenInfo {
+    /// The token's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// The site it binds enrolled devices to.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Maximum number of devices it can enroll.
+    pub max_uses: u32,
+    /// Number of uses spent so far.
+    pub uses: u32,
+    /// The operator who created it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub created_by: Id,
+    /// When it was created, in milliseconds since the Unix epoch.
+    pub created_ms: u64,
+    /// When it expires, in milliseconds since the Unix epoch.
+    pub expires_ms: u64,
+    /// When it was revoked, or `null` if not revoked.
+    pub revoked_ms: Option<u64>,
+}
+
+/// The answer of `POST /api/v1/tenants/{tenant_id}/enrollment-tokens`: the metadata and, once, the secret
+/// enrollment token (PR-27, Q-46, MT-102).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct CreatedEnrollmentToken {
+    /// The token's metadata.
+    pub enrollment_token: EnrollmentTokenInfo,
+    /// The enrollment token string (`ownrmm-enroll-v1.` + 43 base64url chars): in this one answer and never
+    /// again (Q-46, PR-27).
+    pub token: String,
+}
+
+impl fmt::Debug for CreatedEnrollmentToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The enrollment token is a secret: show only its identifier and length (Q-46, PR-144).
+        f.debug_struct("CreatedEnrollmentToken")
+            .field("id", &self.enrollment_token.id)
+            .field("token_len", &self.token.len())
+            .finish()
+    }
+}
+
+/// One device in a tenant's device list (`GET /api/v1/tenants/{tenant_id}/devices`, MT-102).
+///
+/// Text reported by the endpoint (`hostname`, `os_version`, `agent_version`) is untrusted display data, never
+/// markup (PR-66, TM-26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceSummary {
+    /// The device's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Its site.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Endpoint-reported hostname, or `null`.
+    pub hostname: Option<String>,
+    /// Endpoint-reported OS family, or `null`.
+    pub os_family: Option<OsFamily>,
+    /// Endpoint-reported OS version text, or `null`.
+    pub os_version: Option<String>,
+    /// Endpoint-reported processor architecture, or `null`.
+    pub arch: Option<Arch>,
+    /// Endpoint-reported agent version, or `null`.
+    pub agent_version: Option<String>,
+    /// The device's update ring (MT-3).
+    pub ring: DeviceRing,
+    /// Whether the device holds an active channel on the server's current presence epoch (MT-40).
+    pub connected: bool,
+    /// When the device enrolled, in milliseconds since the Unix epoch.
+    pub enrolled_ms: u64,
+    /// When the server last heard from the device, or `null`.
+    pub last_seen_ms: Option<u64>,
+    /// When the device was revoked, or `null` if active.
+    pub revoked_ms: Option<u64>,
+}
+
+/// One device in full (`GET /api/v1/tenants/{tenant_id}/devices/{device_id}` and revocation response, MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceInfo {
+    /// The device's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Its site.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Endpoint-reported hostname, or `null`.
+    pub hostname: Option<String>,
+    /// Endpoint-reported OS family, or `null`.
+    pub os_family: Option<OsFamily>,
+    /// Endpoint-reported OS version text, or `null`.
+    pub os_version: Option<String>,
+    /// Endpoint-reported processor architecture, or `null`.
+    pub arch: Option<Arch>,
+    /// Endpoint-reported agent version, or `null`.
+    pub agent_version: Option<String>,
+    /// The device's update ring (MT-3).
+    pub ring: DeviceRing,
+    /// Whether the device holds an active channel on the server's current presence epoch (MT-40).
+    pub connected: bool,
+    /// When the device enrolled, in milliseconds since the Unix epoch.
+    pub enrolled_ms: u64,
+    /// When the server last heard from the device, or `null`.
+    pub last_seen_ms: Option<u64>,
+    /// When the device was revoked, or `null` if active.
+    pub revoked_ms: Option<u64>,
+    /// The enrollment token that admitted this device, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub enrollment_token_id: Option<Id>,
+    /// Capabilities last reported in `hello` (PR-67). Untrusted display data.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, Capability>"))]
+    pub capabilities: BTreeMap<String, Capability>,
+    /// Lowercase hexadecimal SHA-256 of the policy document the agent last reported, or `null`.
+    pub reported_policy_sha256: Option<String>,
+    /// Last protocol version the device authenticated with (PR-149), or `null` before its first handshake.
+    pub last_protocol_version: Option<u32>,
+}
+
+/// One tenant in a `super_admin`'s list of all tenants (`GET /api/v1/tenants`, MT-44, MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantSummary {
+    /// The tenant's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Its name.
+    pub name: String,
+    /// Whether it is archived (MT-7).
+    pub archived: bool,
+    /// Number of sites in this tenant.
+    pub sites: u64,
+    /// Number of non-revoked devices in this tenant.
+    pub devices: u64,
+}
+
+/// The answer of `POST /api/v1/tenants/{tenant_id}/archive` (MT-97, MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ArchivedTenant {
+    /// The archived tenant (`archived: true`).
+    pub tenant: TenantInfo,
+    /// Enrollment tokens revoked by the archive.
+    pub tokens_revoked: u64,
+    /// Devices revoked by the archive.
+    pub devices_revoked: u64,
+    /// Unfinished jobs ended as `revoked` by the archive.
+    pub jobs_revoked: u64,
+}
+
+/// One device in the cross-tenant fleet view (`GET /api/v1/fleet/devices`, MT-44, MT-102).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct FleetDeviceInfo {
+    /// The device's tenant.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub tenant_id: Id,
+    /// The tenant's name.
+    pub tenant_name: String,
+    /// The device's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Its site.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Endpoint-reported hostname, or `null` (PR-66).
+    pub hostname: Option<String>,
+    /// The device's update ring (MT-3).
+    pub ring: DeviceRing,
+    /// Whether the device holds an active channel on the server's current presence epoch (MT-40).
+    pub connected: bool,
+    /// When the server last heard from the device, or `null`.
+    pub last_seen_ms: Option<u64>,
+    /// Whether the device is revoked.
+    pub revoked: bool,
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -878,6 +1140,19 @@ pub fn typescript() -> String {
         OperatorInfo::decl(&config),
         CreatedOperator::decl(&config),
         IssuedSetupToken::decl(&config),
+        Capability::decl(&config),
+        DeviceRing::decl(&config),
+        CreateSiteRequest::decl(&config),
+        RenameSiteRequest::decl(&config),
+        SiteInfo::decl(&config),
+        CreateEnrollmentTokenRequest::decl(&config),
+        EnrollmentTokenInfo::decl(&config),
+        CreatedEnrollmentToken::decl(&config),
+        DeviceSummary::decl(&config),
+        DeviceInfo::decl(&config),
+        TenantSummary::decl(&config),
+        ArchivedTenant::decl(&config),
+        FleetDeviceInfo::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
@@ -1200,6 +1475,84 @@ mod tests {
             "setup_expires_ms: number | null",
             "last_used_ms: number | null",
             "public_key: PasskeyCreationOptions",
+        ] {
+            assert!(typescript.contains(needle), "{needle} is missing from:\n{typescript}");
+        }
+    }
+
+    #[test]
+    fn mt_102_site_token_and_lifecycle_requests_are_read_strictly_and_keep_secrets_out_of_debug() {
+        let site = "07070707-0707-0707-0707-070707070707";
+        let create_site = |text: &str| crate::json::decode::<CreateSiteRequest>(text.as_bytes(), SMALL_REQUEST_BYTES);
+        assert_eq!(create_site(r#"{"name":"Main Clinic"}"#).expect("site").name, "Main Clinic");
+        assert!(create_site(r#"{"name":"Main Clinic","extra":1}"#).is_err());
+        assert!(create_site(r#"{}"#).is_err());
+
+        let rename_site = |text: &str| crate::json::decode::<RenameSiteRequest>(text.as_bytes(), SMALL_REQUEST_BYTES);
+        assert_eq!(rename_site(r#"{"name":"North Wing"}"#).expect("rename").name, "North Wing");
+        assert!(rename_site(r#"{"name":"North Wing","id":"x"}"#).is_err());
+
+        // CreateEnrollmentTokenRequest requires both `lifetime_s` and `max_uses` explicitly (null for default).
+        let create_token =
+            |text: &str| crate::json::decode::<CreateEnrollmentTokenRequest>(text.as_bytes(), SMALL_REQUEST_BYTES);
+        let defaults = create_token(&format!(r#"{{"site_id":"{site}","lifetime_s":null,"max_uses":null}}"#))
+            .expect("token with defaults");
+        assert_eq!(defaults.site_id.as_str(), site);
+        assert_eq!(defaults.lifetime_s, None);
+        assert_eq!(defaults.max_uses, None);
+        let explicit = create_token(&format!(r#"{{"site_id":"{site}","lifetime_s":3600,"max_uses":25}}"#))
+            .expect("token with explicit limits");
+        assert_eq!(explicit.lifetime_s, Some(3600));
+        assert_eq!(explicit.max_uses, Some(25));
+        for bad in [
+            format!(r#"{{"site_id":"{site}","lifetime_s":null}}"#),
+            format!(r#"{{"site_id":"{site}","max_uses":null}}"#),
+            format!(r#"{{"site_id":"{site}","lifetime_s":-1,"max_uses":1}}"#),
+            format!(r#"{{"site_id":"{site}","lifetime_s":60,"max_uses":1,"tenant_id":"{site}"}}"#),
+            r#"{"site_id":"not-a-uuid","lifetime_s":null,"max_uses":null}"#.to_owned(),
+        ] {
+            assert!(create_token(&bad).is_err(), "{bad}");
+        }
+
+        // Q-46 / PR-144: CreatedEnrollmentToken never shows the enrollment token in Debug.
+        let secret = crate::enroll::EnrollmentToken::from_random(&[0x5a; 32]).expose().to_owned();
+        let created = CreatedEnrollmentToken {
+            enrollment_token: EnrollmentTokenInfo {
+                id: Id::from_bytes([1; 16]),
+                site_id: Id::from_bytes([2; 16]),
+                max_uses: 1,
+                uses: 0,
+                created_by: Id::from_bytes([3; 16]),
+                created_ms: 1000,
+                expires_ms: 87_400_000,
+                revoked_ms: None,
+            },
+            token: secret.clone(),
+        };
+        let shown = format!("{created:?}");
+        assert!(!shown.contains(&secret), "secret leaked in Debug: {shown}");
+        assert!(!shown.contains("ownrmm-enroll-v1."), "token prefix leaked in Debug: {shown}");
+        assert!(shown.contains(&format!("token_len: {}", secret.len())), "{shown}");
+
+        // Ring wire names and generated TypeScript declarations.
+        assert_eq!(serde_json::to_string(&DeviceRing::Canary).expect("json"), "\"canary\"");
+        assert_eq!(serde_json::to_string(&DeviceRing::Standard).expect("json"), "\"standard\"");
+        assert_eq!(serde_json::to_string(&DeviceRing::Critical).expect("json"), "\"critical\"");
+        let typescript = typescript();
+        for needle in [
+            "export type DeviceRing = \"canary\" | \"standard\" | \"critical\"",
+            "export type CreateSiteRequest =",
+            "export type RenameSiteRequest =",
+            "export type SiteInfo =",
+            "export type CreateEnrollmentTokenRequest =",
+            "export type EnrollmentTokenInfo =",
+            "export type CreatedEnrollmentToken =",
+            "export type DeviceSummary =",
+            "export type DeviceInfo =",
+            "capabilities: Record<string, Capability>",
+            "export type TenantSummary =",
+            "export type ArchivedTenant =",
+            "export type FleetDeviceInfo =",
         ] {
             assert!(typescript.contains(needle), "{needle} is missing from:\n{typescript}");
         }
