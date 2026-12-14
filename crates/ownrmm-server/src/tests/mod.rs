@@ -8,6 +8,7 @@
 pub(crate) mod authenticator;
 mod authority;
 mod baseline;
+mod channel;
 pub(crate) mod client;
 mod enroll;
 mod factors;

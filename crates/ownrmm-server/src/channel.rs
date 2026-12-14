@@ -1,0 +1,1444 @@
+//! Authenticated agent WebSocket channel: `GET /v1/agent/channel` (`docs/spec/protocol.md`, PR-9 to PR-26,
+//! PR-42 to PR-69, PR-106, PR-110 to PR-127, PR-134, PR-140, PR-149, PR-160 to PR-162;
+//! `docs/spec/multi-tenancy.md`, MT-7, MT-39, MT-40, MT-95, MT-97, MT-101, MT-104 to MT-106).
+//!
+//! Upgrades strictly through [`crate::listener::Connection::upgrade`] so the connection stays inside the
+//! listener's connection bound, upgrade room, and graceful shutdown. [`Pending::established`] is called only
+//! after `welcome` has been written and flushed (`AGENTS.md` section 8).
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use axum::Extension;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+use ownrmm_db::{
+    DuplicateIdentityEvent, DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
+    HandshakeFailureReason, Hold, TenantScope,
+};
+use ownrmm_proto::channel::{
+    AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
+    HeartbeatAck, PROTOCOL_V1, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close, decode_agent_frame,
+};
+use ownrmm_proto::encoding::{FixedBytes, Id};
+use ownrmm_proto::enroll::ErrorBody;
+use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
+use ownrmm_proto::sign::{KeyFamily, PublicKey};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::time::Instant;
+
+use crate::client::ClientKey;
+use crate::entropy::{new_id, random_bytes};
+use crate::listener::{Connection, Pending, Stream};
+use crate::log::Value as Logged;
+use crate::ratelimit::{Decision, FrameRateLimiter};
+use crate::registry::{ChannelRegistry, ChannelSignal, ControlSignal, QueuedFrame};
+use crate::respond::{self, Refusal};
+use crate::state::{AppState, Listener, Shared};
+use crate::ws::{EarlyFrame, ServerWs, WsError, WsEvent, compute_accept_key, validate_client_key};
+
+const SEC_WEBSOCKET_KEY: HeaderName = HeaderName::from_static("sec-websocket-key");
+const SEC_WEBSOCKET_VERSION: HeaderName = HeaderName::from_static("sec-websocket-version");
+const SEC_WEBSOCKET_PROTOCOL: HeaderName = HeaderName::from_static("sec-websocket-protocol");
+const SEC_WEBSOCKET_ACCEPT: HeaderName = HeaderName::from_static("sec-websocket-accept");
+
+/// How often, at most, the log summarises unaudited handshake failures (PR-125, PR-127, PR-161).
+const HANDSHAKE_LOG_EVERY_MS: u64 = 10_000;
+
+/// Maximum time spent flushing a final close frame on error or shutdown.
+const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Retry-after seconds advertised in `bye { reason: "rate_limited" }` (PR-106, PR-107).
+const RATE_LIMIT_BYE_RETRY_S: u32 = 60;
+
+/// Rolling window for the per-connection `error` frame cap (protocol section 16: 10 a minute).
+const ERROR_WINDOW_MS: u64 = 60_000;
+
+/// Supported WebSocket subprotocols, newest first (PR-42).
+const SUPPORTED_PROTOCOLS: [(&str, u32); 1] = [(SUBPROTOCOL_V1, PROTOCOL_V1)];
+
+/// Categories of handshake failures that write no audit entry and are counted and logged periodically
+/// instead (PR-125, PR-127, PR-161).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnauditedHandshakeFailure {
+    UnknownDevice = 0,
+    ArchivedTenant = 1,
+    CooldownSuppressed = 2,
+}
+
+fn note_unaudited_handshake_failure(state: &Shared, kind: UnauditedHandshakeFailure) {
+    let index = kind as usize;
+    if let Some(counter) = state.handshake_failures_unaudited.get(index) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    let now = state.clock.monotonic_ms().max(1);
+    let last = state.handshake_failures_logged_ms.load(Ordering::Relaxed);
+    let due = last == 0 || now.saturating_sub(last) >= HANDSHAKE_LOG_EVERY_MS;
+    if due
+        && state.handshake_failures_logged_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let take = |idx: usize| {
+            state.handshake_failures_unaudited.get(idx).map_or(0, |counter| counter.swap(0, Ordering::Relaxed))
+        };
+        state.log.warn(
+            "handshake_failures_counted",
+            &[
+                ("unknown_device", Logged::Number(take(0))),
+                ("archived_tenant", Logged::Number(take(1))),
+                ("cooldown_suppressed", Logged::Number(take(2))),
+            ],
+        );
+    }
+}
+
+/// Exact single-occurrence header reader (returns `None` if absent, non-UTF8, or repeated).
+fn single_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    }
+}
+
+fn has_connection_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")))
+}
+
+/// Selects the newest protocol version supported by both peers from `Sec-WebSocket-Protocol` (PR-42).
+fn negotiate_subprotocol(headers: &HeaderMap) -> Option<(&'static str, u32)> {
+    let mut offered = Vec::new();
+    for value in headers.get_all(&SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(text) = value.to_str() else {
+            return None;
+        };
+        for token in text.split(',') {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                offered.push(trimmed);
+            }
+        }
+    }
+    SUPPORTED_PROTOCOLS.into_iter().find(|(supported, _)| offered.contains(supported))
+}
+
+fn unsupported_protocol_response() -> Response {
+    let body = ErrorBody {
+        error: ErrorBody::UNSUPPORTED_PROTOCOL.to_owned(),
+        supported: Some(SUPPORTED_PROTOCOLS.iter().map(|(name, _)| (*name).to_owned()).collect()),
+    }
+    .encode()
+    .ok();
+    respond::json(StatusCode::BAD_REQUEST, body)
+}
+
+/// `GET /v1/agent/channel`: upgrades to the authenticated agent WebSocket channel (PR-42, PR-162).
+pub async fn upgrade(
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientKey>,
+    Extension(connection): Extension<Connection>,
+    mut request: Request,
+) -> Response {
+    let shared = &state.0;
+
+    // RFC 6455 §4.1 / PR-162: WebSocket upgrade is strictly GET (`HEAD` must return 405, not 400 or 101).
+    if request.method() != Method::GET {
+        return Refusal::MethodNotAllowed.response(Listener::Agent);
+    }
+
+    // Protocol section 16: 600 channel upgrades a minute per client address, checked before upgrading.
+    if let Decision::Limited { retry_after_s } = shared.channel_upgrades.check(client, shared.clock.monotonic_ms()) {
+        return Refusal::RateLimited { retry_after_s }.response(Listener::Agent);
+    }
+
+    // Validate RFC 6455 HTTP/1.1 upgrade headers strictly before checking subprotocol.
+    let upgrade_ok =
+        single_str(request.headers(), &UPGRADE).is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+    let version_ok = single_str(request.headers(), &SEC_WEBSOCKET_VERSION).is_some_and(|v| v.trim() == "13");
+    let client_key =
+        single_str(request.headers(), &SEC_WEBSOCKET_KEY).map(str::trim).filter(|k| validate_client_key(k));
+    if !upgrade_ok || !has_connection_upgrade(request.headers()) || !version_ok {
+        return Refusal::BadRequest.response(Listener::Agent);
+    }
+    let Some(client_key) = client_key else {
+        return Refusal::BadRequest.response(Listener::Agent);
+    };
+    let accept_key = compute_accept_key(client_key);
+
+    // PR-42: negotiate the newest protocol version both speak, else 400 `unsupported_protocol`.
+    let Some((subprotocol, protocol_version)) = negotiate_subprotocol(request.headers()) else {
+        return unsupported_protocol_response();
+    };
+
+    let state_for_task = state.clone();
+    if let Err(refusal) = connection.upgrade(&mut request, move |stream, pending| async move {
+        run_channel(state_for_task, client, protocol_version, stream, pending).await;
+    }) {
+        return refusal.response(Listener::Agent);
+    }
+
+    // PR-126: never emit `Sec-WebSocket-Extensions` (no extensions / no compression negotiated).
+    let Ok(accept_header) = HeaderValue::from_str(&accept_key) else {
+        return Refusal::Internal.response(Listener::Agent);
+    };
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(CONNECTION, HeaderValue::from_static("Upgrade"))
+        .header(UPGRADE, HeaderValue::from_static("websocket"))
+        .header(SEC_WEBSOCKET_ACCEPT, accept_header)
+        .header(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(subprotocol))
+        .body(Body::empty())
+        .unwrap_or_else(|_| Refusal::Internal.response(Listener::Agent))
+}
+
+/// RAII guard guaranteeing a connection's registration is removed on any exit, timeout, or drop.
+struct RegistrationGuard {
+    registry: Arc<ChannelRegistry>,
+    tenant_id: Id,
+    device_id: Id,
+    session_id: Id,
+}
+
+impl Drop for RegistrationGuard {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.tenant_id, &self.device_id, &self.session_id);
+    }
+}
+
+/// RAII guard for a per-address handshake slowdown permit (`HANDSHAKE_FAILURES`), dropping the permit BEFORE
+/// checking whether the gate entry is idle.
+struct SlowPermit {
+    state: Arc<Shared>,
+    client: ClientKey,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for SlowPermit {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.state.handshake_failures.release_if_idle(self.client);
+    }
+}
+
+/// Test-only deterministic synchronization points for proving `PR-134` revocation races without sleeps.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandshakeHookPoint {
+    /// After the first read-only lookup saw `revoked = false`, immediately before `ChannelRegistry::register`.
+    BeforeRegister,
+    /// Immediately after `ChannelRegistry::register`, before the `PR-134` second read.
+    AfterRegisterBeforeRecheck,
+    /// Immediately after the `PR-134` second read succeeded, right before `welcome` is written.
+    AfterRecheckBeforeWelcome,
+}
+
+#[cfg(test)]
+pub(crate) type HandshakeHook = Arc<
+    dyn Fn(HandshakeHookPoint, &Id) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+async fn fire_hook(state: &Shared, point: HandshakeHookPoint, device_id: &Id) {
+    let hook = state.handshake_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(hook) = hook {
+        hook(point, device_id).await;
+    }
+}
+
+/// Executes the full lifecycle of one upgraded agent channel connection inside the listener's own task.
+async fn run_channel(state: AppState, client: ClientKey, protocol_version: u32, stream: Stream, pending: Pending) {
+    let shared = state.0.clone();
+    let mut ws = ServerWs::new(stream, HANDSHAKE_FRAME_BYTES, HANDSHAKE_FRAME_BYTES);
+    let handshake_deadline = Instant::now() + shared.bounds.channel_handshake_timeout;
+
+    // Step 1: perform challenge-response handshake within `channel_handshake_timeout` (PR-43, PR-161).
+    let Some(auth_ctx) = run_handshake(&shared, client, protocol_version, &mut ws, &pending, handshake_deadline).await
+    else {
+        return;
+    };
+
+    // Upgrade is now established (welcome has been written and flushed): exit Stage::Upgrade (AGENTS.md §8).
+    pending.established();
+
+    // Raise WebSocket frame bounds to negotiated EffectiveLimits (PR-140).
+    let max_recv = usize::try_from(auth_ctx.effective_limits.frame_bytes_to_server).unwrap_or(HANDSHAKE_FRAME_BYTES);
+    let max_send = usize::try_from(auth_ctx.effective_limits.frame_bytes_to_agent).unwrap_or(HANDSHAKE_FRAME_BYTES);
+    ws.set_limits(max_recv, max_send);
+
+    // Step 2: run the established authenticated session loop.
+    run_established(&shared, auth_ctx, &mut ws, &pending).await;
+}
+
+struct AuthenticatedCtx {
+    scope: TenantScope,
+    device_id: Id,
+    session_id: Id,
+    outbound_rx: mpsc::Receiver<QueuedFrame>,
+    signal: Arc<ChannelSignal>,
+    effective_limits: EffectiveLimits,
+    _registration: RegistrationGuard,
+}
+
+async fn close_with(ws: &mut ServerWs<Stream>, code: u16, reason: &str) {
+    let _ = ws.send_close(code, reason, CLOSE_WRITE_TIMEOUT).await;
+}
+
+/// Runs the pre-`welcome` Ed25519 challenge-response handshake (`PR-43` to `PR-51`, `PR-126`, `PR-127`,
+/// `PR-134`, `PR-149`, `PR-160`, `PR-161`).
+async fn run_handshake(
+    state: &Arc<Shared>,
+    client: ClientKey,
+    protocol_version: u32,
+    ws: &mut ServerWs<Stream>,
+    pending: &Pending,
+    deadline: Instant,
+) -> Option<AuthenticatedCtx> {
+    // PR-127: refuse any data frame that arrived before the server sent `challenge` (draining leading Ping/Pong).
+    match ws.check_early_frames(CLOSE_WRITE_TIMEOUT).await {
+        EarlyFrame::UnexpectedData => {
+            state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+            close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+            return None;
+        }
+        EarlyFrame::Eof => return None,
+        EarlyFrame::None => {}
+    }
+
+    // PR-44: server speaks first with `challenge`.
+    let Ok(nonce_bytes) = random_bytes::<32>() else {
+        close_with(ws, close::GOING_AWAY, "going away").await;
+        return None;
+    };
+    let challenge = Challenge { nonce: FixedBytes(nonce_bytes), server_time_ms: state.wall.now_ms() };
+    let Ok(challenge_bytes) = challenge.encode() else {
+        close_with(ws, close::GOING_AWAY, "going away").await;
+        return None;
+    };
+    let send_timeout = deadline.saturating_duration_since(Instant::now()).min(state.bounds.channel_write_timeout);
+    if send_timeout.is_zero() {
+        close_with(ws, close::TIMEOUT, "timeout").await;
+        return None;
+    }
+    if ws.send_text(&challenge_bytes, send_timeout).await.is_err() {
+        return None;
+    }
+
+    // PR-43, PR-45, PR-127: read exactly one frame (<= 4 KiB) before `deadline`.
+    let auth_bytes = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            close_with(ws, close::TIMEOUT, "timeout").await;
+            return None;
+        }
+        let sleep = tokio::time::sleep(remaining);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            () = pending.closing() => {
+                close_with(ws, close::GOING_AWAY, "going away").await;
+                return None;
+            }
+            () = &mut sleep => {
+                close_with(ws, close::TIMEOUT, "timeout").await;
+                return None;
+            }
+            event = ws.recv() => match event {
+                Ok(WsEvent::Text(bytes)) => break bytes,
+                Ok(WsEvent::Ping(payload)) => {
+                    // PR-64: answer Ping with Pong without resetting the handshake deadline.
+                    let w = deadline.saturating_duration_since(Instant::now()).min(CLOSE_WRITE_TIMEOUT);
+                    if w.is_zero() || ws.send_pong(&payload, w).await.is_err() {
+                        return None;
+                    }
+                }
+                Ok(WsEvent::Pong(_)) => {}
+                Ok(WsEvent::Closed { code, .. }) => {
+                    if let Some(c) = code {
+                        let _ = ws.send_close(c, "", CLOSE_WRITE_TIMEOUT).await;
+                    } else {
+                        let _ = ws.send_empty_close(CLOSE_WRITE_TIMEOUT).await;
+                    }
+                    return None;
+                }
+                Err(WsError::MessageTooLarge) => {
+                    close_with(ws, close::TOO_LARGE, "too large").await;
+                    return None;
+                }
+                Err(WsError::BinaryNotAllowed | WsError::ProtocolError | WsError::InvalidUtf8) => {
+                    state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+                    close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+                    return None;
+                }
+                Err(WsError::UnexpectedEof | WsError::Io(_) | WsError::WriteTimeout) => return None,
+            }
+        }
+    };
+
+    // PR-127: decode `auth` (must be `t == "auth"` and valid Envelope within 4 KiB).
+    let auth = match Auth::decode(&auth_bytes) {
+        Ok(auth) => auth,
+        Err(ownrmm_proto::DecodeError::TooLarge) => {
+            close_with(ws, close::TOO_LARGE, "too large").await;
+            return None;
+        }
+        Err(_) => {
+            state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+            close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+            return None;
+        }
+    };
+
+    // Protocol section 16: if this client address exceeded 30 failed handshakes in a minute, slow it to
+    // 2 concurrent handshakes for 1 full minute without refusing with 429.
+    let _slow_permit = if let Some(gate) = state.handshake_failures.slow_gate(client, state.clock.monotonic_ms()) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(gate);
+            state.handshake_failures.release_if_idle(client);
+            close_with(ws, close::TIMEOUT, "timeout").await;
+            return None;
+        }
+        let acquire_outcome = {
+            let sleep = tokio::time::sleep(remaining);
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                () = pending.closing() => Err(true),
+                () = &mut sleep => Err(false),
+                acquired = gate.acquire_owned() => Ok(acquired),
+            }
+        };
+        let acquired_permit = match acquire_outcome {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                state.handshake_failures.release_if_idle(client);
+                return None;
+            }
+            Err(closing) => {
+                state.handshake_failures.release_if_idle(client);
+                if closing {
+                    close_with(ws, close::GOING_AWAY, "going away").await;
+                } else {
+                    close_with(ws, close::TIMEOUT, "timeout").await;
+                }
+                return None;
+            }
+        };
+        Some(SlowPermit { state: state.clone(), client, permit: Some(acquired_permit) })
+    } else {
+        None
+    };
+
+    // Protocol section 16 / MT-104: at most 4 enrollments/handshakes in their DB step server-wide, waiting
+    // up to the remaining handshake time (and capped by `agent_db_wait`).
+    let db_wait = deadline.saturating_duration_since(Instant::now()).min(state.bounds.agent_db_wait);
+    if db_wait.is_zero() {
+        close_with(ws, close::TIMEOUT, "timeout").await;
+        return None;
+    }
+    let db_permit = {
+        let sleep = tokio::time::sleep(db_wait);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            () = pending.closing() => {
+                close_with(ws, close::GOING_AWAY, "going away").await;
+                return None;
+            }
+            () = &mut sleep => {
+                close_with(ws, close::TIMEOUT, "timeout").await;
+                return None;
+            }
+            acquired = state.agent_db_slots.clone().acquire_owned() => match acquired {
+                Ok(permit) => permit,
+                Err(_) => return None,
+            }
+        }
+    };
+
+    let expectation =
+        HandshakeExpectation { nonce: &challenge.nonce, audience: &state.agent_origin, protocol: protocol_version };
+
+    // PR-47, PR-48, MT-39: pre-tenant lookup of `key_id`. Invalid UUID or unknown device verifies against
+    // the fixed dummy key and closes `4401` with no audit entry.
+    let Ok(claimed_device) = auth.claimed_device() else {
+        let _ = auth.verify(&state.handshake_dummy_key, &expectation);
+        state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+        note_unaudited_handshake_failure(state, UnauditedHandshakeFailure::UnknownDevice);
+        close_with(ws, close::NOT_AUTHENTICATED, "not authenticated").await;
+        return None;
+    };
+
+    let (scope, device) = lookup_handshake_device(state, &claimed_device, ws).await?;
+    let (scope, device) = match (scope, device) {
+        (Some(scope), Some(device)) => (scope, device),
+        _ => {
+            let _ = auth.verify(&state.handshake_dummy_key, &expectation);
+            state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+            note_unaudited_handshake_failure(state, UnauditedHandshakeFailure::UnknownDevice);
+            close_with(ws, close::NOT_AUTHENTICATED, "not authenticated").await;
+            return None;
+        }
+    };
+
+    // PR-47, PR-48: strict Ed25519 signature and claims verification against the device's stored key.
+    let Ok(public_key) = PublicKey::from_bytes(KeyFamily::Device, &device.public_key) else {
+        state.log.error("stored_device_key_invalid", &[]);
+        close_with(ws, close::GOING_AWAY, "going away").await;
+        return None;
+    };
+    if let Err(err) = auth.verify(&public_key, &expectation) {
+        let reason = match err {
+            HandshakeError::Signature(_) => HandshakeFailureReason::BadSignature,
+            HandshakeError::Payload
+            | HandshakeError::Device
+            | HandshakeError::Nonce
+            | HandshakeError::Audience
+            | HandshakeError::Protocol => HandshakeFailureReason::BadClaims,
+        };
+        state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+        audit_handshake_failure(state, &scope, &device, reason, client).await;
+        close_with(ws, close::NOT_AUTHENTICATED, "not authenticated").await;
+        return None;
+    }
+
+    // PR-49, MT-7, MT-39: only after signature verification passes do we report `4403` for revoked devices
+    // or archived tenants.
+    if device.revoked || device.tenant_archived {
+        state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+        audit_handshake_failure(state, &scope, &device, HandshakeFailureReason::Revoked, client).await;
+        close_with(ws, close::REVOKED, "revoked").await;
+        return None;
+    }
+
+    // PR-127: refuse a second data frame sent before `welcome` (even after a leading control frame).
+    match ws.check_early_frames(CLOSE_WRITE_TIMEOUT).await {
+        EarlyFrame::UnexpectedData => {
+            state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+            close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+            return None;
+        }
+        EarlyFrame::Eof => return None,
+        EarlyFrame::None => {}
+    }
+
+    let Ok(session_id) = new_id() else {
+        close_with(ws, close::GOING_AWAY, "going away").await;
+        return None;
+    };
+    let tenant_id = scope.tenant().clone();
+
+    #[cfg(test)]
+    fire_hook(state, HandshakeHookPoint::BeforeRegister, &device.id).await;
+
+    // PR-51, PR-134, PR-160: register the new connection BEFORE the second revocation check.
+    let (outbound_rx, signal, registered) = state.channels.register(
+        tenant_id.clone(),
+        device.id.clone(),
+        session_id.clone(),
+        protocol_version,
+        state.wall.now_ms(),
+        state.clock.monotonic_ms(),
+    );
+    let registration = RegistrationGuard {
+        registry: state.channels.clone(),
+        tenant_id: tenant_id.clone(),
+        device_id: device.id.clone(),
+        session_id: session_id.clone(),
+    };
+
+    #[cfg(test)]
+    fire_hook(state, HandshakeHookPoint::AfterRegisterBeforeRecheck, &device.id).await;
+
+    // PR-134: re-read the device's revocation / archive state AFTER registering and BEFORE sending `welcome`.
+    let rechecked = match recheck_device_active(state, &scope, &device.id).await {
+        Ok(active) => active,
+        Err(()) => {
+            close_with(ws, close::GOING_AWAY, "going away").await;
+            return None;
+        }
+    };
+    if !rechecked || signal.is_revoked() {
+        // PR-160: close both this connection and any displaced C1 in its 5-second ping window with `4403`.
+        state.channels.revoke_device(&tenant_id, &device.id);
+        state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+        audit_handshake_failure(state, &scope, &device, HandshakeFailureReason::Revoked, client).await;
+        close_with(ws, close::REVOKED, "revoked").await;
+        return None;
+    }
+
+    // PR-149, MT-105: persist `last_protocol_version` only when it changed.
+    if device.last_protocol_version != Some(protocol_version) {
+        match record_protocol_version_db(state, &scope, &device.id, protocol_version).await {
+            ProtocolVersionUpdate::Updated => {}
+            ProtocolVersionUpdate::TenantArchived => {
+                state.channels.revoke_device(&tenant_id, &device.id);
+                note_unaudited_handshake_failure(state, UnauditedHandshakeFailure::ArchivedTenant);
+                close_with(ws, close::REVOKED, "revoked").await;
+                return None;
+            }
+            ProtocolVersionUpdate::DbError => {
+                close_with(ws, close::GOING_AWAY, "going away").await;
+                return None;
+            }
+        }
+    }
+
+    // PR-51, PR-160: if this replacement reached 3+ within 10 minutes, persist durable `duplicate_identity`
+    // alert and audit entry before sending `welcome`.
+    if let Some(disp) = &registered.displaced
+        && disp.rapid_replace_triggered
+    {
+        persist_duplicate_identity(
+            state,
+            &scope,
+            &device.id,
+            DuplicateTrigger::RapidReplace,
+            disp.replacements_in_window,
+            &session_id,
+            &disp.previous_session_id,
+        )
+        .await;
+    }
+
+    // Release DB admission and slowdown permits before writing `welcome` and entering the session loop.
+    drop(db_permit);
+    drop(_slow_permit);
+
+    #[cfg(test)]
+    fire_hook(state, HandshakeHookPoint::AfterRecheckBeforeWelcome, &device.id).await;
+
+    // PR-127: re-check for any second data frame that arrived during the DB round-trips above.
+    match ws.check_early_frames(CLOSE_WRITE_TIMEOUT).await {
+        EarlyFrame::UnexpectedData => {
+            state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+            close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+            return None;
+        }
+        EarlyFrame::Eof => return None,
+        EarlyFrame::None => {}
+    }
+
+    // Check handshake deadline and revocation signal one final time before committing `welcome` to the wire.
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        close_with(ws, close::TIMEOUT, "timeout").await;
+        return None;
+    }
+    if signal.is_revoked() {
+        state.channels.revoke_device(&tenant_id, &device.id);
+        close_with(ws, close::REVOKED, "revoked").await;
+        return None;
+    }
+
+    let welcome_limits = state.bounds.welcome_limits();
+    let effective_limits = welcome_limits.effective();
+    let welcome = Welcome {
+        session_id: session_id.clone(),
+        server_time_ms: state.wall.now_ms(),
+        heartbeat_interval_s: state.bounds.channel_heartbeat_interval_s,
+        limits: welcome_limits,
+        features: state.bounds.channel_features.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let Ok(welcome_bytes) = welcome.encode() else {
+        close_with(ws, close::GOING_AWAY, "going away").await;
+        return None;
+    };
+    let write_budget = deadline.saturating_duration_since(Instant::now()).min(state.bounds.channel_write_timeout);
+    if write_budget.is_zero() {
+        close_with(ws, close::TIMEOUT, "timeout").await;
+        return None;
+    }
+    if ws.send_text(&welcome_bytes, write_budget).await.is_err() {
+        return None;
+    }
+
+    Some(AuthenticatedCtx {
+        scope,
+        device_id: device.id,
+        session_id,
+        outbound_rx,
+        signal,
+        effective_limits,
+        _registration: registration,
+    })
+}
+
+async fn lookup_handshake_device(
+    state: &Shared,
+    device_id: &Id,
+    ws: &mut ServerWs<Stream>,
+) -> Option<(Option<TenantScope>, Option<HandshakeDevice>)> {
+    let scope = match TenantScope::for_device(&state.db, device_id).await {
+        Ok(Some(scope)) => scope,
+        Ok(None) => return Some((None, None)),
+        Err(err) => {
+            state.log.error("handshake_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            close_with(ws, close::GOING_AWAY, "going away").await;
+            return None;
+        }
+    };
+    let mut tx = match scope.begin_read(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("handshake_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            close_with(ws, close::GOING_AWAY, "going away").await;
+            return None;
+        }
+    };
+    let device = match tx.device_for_handshake(device_id).await {
+        Ok(device) => {
+            let _ = tx.rollback().await;
+            device
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("handshake_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            close_with(ws, close::GOING_AWAY, "going away").await;
+            return None;
+        }
+    };
+    Some((Some(scope), device))
+}
+
+async fn recheck_device_active(state: &Shared, scope: &TenantScope, device_id: &Id) -> Result<bool, ()> {
+    let mut tx = scope.begin_read(&state.db).await.map_err(|err| {
+        state.log.error("handshake_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+    })?;
+    let res = tx.device_for_handshake(device_id).await;
+    let _ = tx.rollback().await;
+    match res {
+        Ok(Some(dev)) => Ok(!dev.revoked && !dev.tenant_archived),
+        Ok(None) => Ok(false),
+        Err(err) => {
+            state.log.error("handshake_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            Err(())
+        }
+    }
+}
+
+enum ProtocolVersionUpdate {
+    Updated,
+    TenantArchived,
+    DbError,
+}
+
+async fn record_protocol_version_db(
+    state: &Shared,
+    scope: &TenantScope,
+    device_id: &Id,
+    version: u32,
+) -> ProtocolVersionUpdate {
+    if scope.is_read_only() {
+        return ProtocolVersionUpdate::TenantArchived;
+    }
+    let Ok(mut tx) = scope.begin(&state.db).await else {
+        return ProtocolVersionUpdate::DbError;
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return ProtocolVersionUpdate::TenantArchived;
+        }
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return ProtocolVersionUpdate::DbError;
+        }
+    }
+    if tx.record_protocol_version(device_id, version).await.is_err() {
+        let _ = tx.rollback().await;
+        return ProtocolVersionUpdate::DbError;
+    }
+    match tx.commit().await {
+        Ok(()) => ProtocolVersionUpdate::Updated,
+        Err(_) => ProtocolVersionUpdate::DbError,
+    }
+}
+
+/// PR-127, PR-161, MT-105: audits `device.handshake_failed` at most once per hour for a known device in an
+/// active tenant. Uses the read-only lookup's timestamp to skip opening a write transaction during cooldown.
+async fn audit_handshake_failure(
+    state: &Shared,
+    scope: &TenantScope,
+    device: &HandshakeDevice,
+    reason: HandshakeFailureReason,
+    client: ClientKey,
+) {
+    if device.tenant_archived || scope.is_read_only() {
+        note_unaudited_handshake_failure(state, UnauditedHandshakeFailure::ArchivedTenant);
+        return;
+    }
+    let now_ms = state.wall.now_ms();
+    let due = device
+        .last_handshake_failure_audit_ms
+        .is_none_or(|last| last.checked_add(HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS).is_some_and(|at| now_ms >= at));
+    if !due {
+        note_unaudited_handshake_failure(state, UnauditedHandshakeFailure::CooldownSuppressed);
+        return;
+    }
+    let Ok(mut tx) = scope.begin(&state.db).await else {
+        return;
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            note_unaudited_handshake_failure(state, UnauditedHandshakeFailure::ArchivedTenant);
+            return;
+        }
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return;
+        }
+    }
+    let committed_now = state.wall.now_ms();
+    match tx.record_handshake_failure_audit(&device.id, reason, &client.short(), committed_now).await {
+        Ok(true) => {
+            let _ = tx.commit().await;
+        }
+        Ok(false) => {
+            let _ = tx.rollback().await;
+            note_unaudited_handshake_failure(state, UnauditedHandshakeFailure::CooldownSuppressed);
+        }
+        Err(_) => {
+            let _ = tx.rollback().await;
+        }
+    }
+}
+
+/// PR-51, PR-160, MT-105: durably upserts the `duplicate_identity` alert and writes its audit entry when due.
+async fn persist_duplicate_identity(
+    state: &Shared,
+    scope: &TenantScope,
+    device_id: &Id,
+    trigger: DuplicateTrigger,
+    replacements_in_window: u32,
+    new_session_id: &Id,
+    previous_session_id: &Id,
+) {
+    if scope.is_read_only() {
+        return;
+    }
+    let Ok(alert_id) = new_id() else {
+        return;
+    };
+    let Ok(mut tx) = scope.begin(&state.db).await else {
+        return;
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        _ => {
+            let _ = tx.rollback().await;
+            return;
+        }
+    }
+    let event = DuplicateIdentityEvent {
+        alert_id,
+        device_id: device_id.clone(),
+        trigger,
+        replacements_in_window,
+        new_session_id: new_session_id.clone(),
+        previous_session_id: previous_session_id.clone(),
+        now_ms: state.wall.now_ms(),
+    };
+    match tx.record_duplicate_identity(&event).await {
+        Ok(Some(_)) => {
+            let _ = tx.commit().await;
+        }
+        Ok(None) | Err(_) => {
+            let _ = tx.rollback().await;
+        }
+    }
+}
+
+/// Encodes and sends one server frame on an established connection.
+async fn send_server_frame(
+    ws: &mut ServerWs<Stream>,
+    limits: &EffectiveLimits,
+    send_seq: &mut u64,
+    re: Option<u64>,
+    frame: ServerFrame,
+    timeout: Duration,
+) -> Result<(), WsError> {
+    let seq = *send_seq;
+    let Ok(encoded) = Framed { seq, re, frame }.encode(limits) else {
+        return Err(WsError::ProtocolError);
+    };
+    ws.send_text(&encoded, timeout).await?;
+    *send_seq = send_seq.saturating_add(1);
+    Ok(())
+}
+
+/// Sends `bye` (PR-106) and then the matching WebSocket Close frame (PR-118).
+async fn send_bye_and_close(
+    ws: &mut ServerWs<Stream>,
+    limits: &EffectiveLimits,
+    send_seq: &mut u64,
+    reason: ByeReason,
+    retry_after_s: u32,
+    code: u16,
+    close_reason: &str,
+) {
+    if send_server_frame(
+        ws,
+        limits,
+        send_seq,
+        None,
+        ServerFrame::Bye(Bye { reason, retry_after_s }),
+        CLOSE_WRITE_TIMEOUT,
+    )
+    .await
+    .is_ok()
+    {
+        close_with(ws, code, close_reason).await;
+    }
+}
+
+/// Runs the established authenticated session loop (`PR-54` to `PR-69`, `PR-106`, `PR-115` to `PR-122`,
+/// `PR-149`, `PR-160`).
+async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mut ServerWs<Stream>, pending: &Pending) {
+    let mut send_seq: u64 = 1;
+    let mut recv_seq = SeqCheck::new();
+    let mut frame_rate = FrameRateLimiter::new(
+        state.bounds.channel_frames_per_second,
+        state.bounds.channel_frames_burst,
+        state.clock.monotonic_ms(),
+    );
+    let mut errors_sent: VecDeque<u64> = VecDeque::new();
+    let mut hello_received = false;
+    let mut negotiated_features: BTreeSet<String> = BTreeSet::new();
+    let mut last_hello_mono_ms: Option<u64> = None;
+    let mut last_heartbeat_mono_ms: Option<u64> = None;
+
+    let half_heartbeat_ms = u64::from(state.bounds.channel_heartbeat_interval_s).saturating_mul(500);
+    let hello_min_interval_ms = u64::try_from(state.bounds.channel_hello_min_interval.as_millis()).unwrap_or(u64::MAX);
+    let max_errors_per_minute = usize::try_from(state.bounds.channel_errors_per_minute).unwrap_or(10);
+
+    let hello_deadline = Instant::now() + state.bounds.channel_hello_timeout;
+    let mut silence_deadline = Instant::now() + state.bounds.channel_silence_timeout;
+
+    loop {
+        let active_deadline = if hello_received { silence_deadline } else { hello_deadline.min(silence_deadline) };
+        let timer = tokio::time::sleep_until(active_deadline);
+        tokio::pin!(timer);
+
+        tokio::select! {
+            biased;
+            signal = ctx.signal.wait_any() => match signal {
+                ControlSignal::Revoked => {
+                    close_with(ws, close::REVOKED, "revoked").await;
+                    return;
+                }
+                ControlSignal::Displaced { new_session_id, replacements_in_window, rapid_replace_reported } => {
+                    run_displaced_probe(
+                        state,
+                        &ctx,
+                        ws,
+                        pending,
+                        &mut send_seq,
+                        &new_session_id,
+                        replacements_in_window,
+                        rapid_replace_reported,
+                    )
+                    .await;
+                    return;
+                }
+                ControlSignal::QueueOverflow => {
+                    // PR-115: outbound queue full -> send `bye(rate_limited)` and close `4429`.
+                    send_bye_and_close(
+                        ws,
+                        &ctx.effective_limits,
+                        &mut send_seq,
+                        ByeReason::RateLimited,
+                        RATE_LIMIT_BYE_RETRY_S,
+                        close::RATE_LIMITED,
+                        "rate limited",
+                    )
+                    .await;
+                    return;
+                }
+            },
+            () = pending.closing() => {
+                // PR-106, PR-118: graceful shutdown sends `bye(restart)` + close code `1012`.
+                send_bye_and_close(
+                    ws,
+                    &ctx.effective_limits,
+                    &mut send_seq,
+                    ByeReason::Restart,
+                    0,
+                    close::SERVICE_RESTART,
+                    "service restart",
+                )
+                .await;
+                return;
+            }
+            outbound = ctx.outbound_rx.recv() => {
+                if let Some(queued) = outbound
+                    && send_server_frame(
+                        ws,
+                        &ctx.effective_limits,
+                        &mut send_seq,
+                        queued.re,
+                        queued.frame,
+                        state.bounds.channel_write_timeout,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            () = &mut timer => {
+                // PR-58 (missing hello) or PR-63 (connection silent for 2.5 heartbeat intervals).
+                close_with(ws, close::TIMEOUT, "timeout").await;
+                return;
+            }
+            event = ws.recv() => match event {
+                Ok(WsEvent::Ping(payload)) => {
+                    // PR-64: answer Ping with Pong; does NOT reset `hello_deadline` or `silence_deadline`.
+                    if ws.send_pong(&payload, state.bounds.channel_write_timeout).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(WsEvent::Pong(_)) => {
+                    // PR-64: Pong does not count as a frame for PR-63.
+                }
+                Ok(WsEvent::Closed { code, .. }) => {
+                    if let Some(c) = code {
+                        let _ = ws.send_close(c, "", CLOSE_WRITE_TIMEOUT).await;
+                    } else {
+                        let _ = ws.send_empty_close(CLOSE_WRITE_TIMEOUT).await;
+                    }
+                    return;
+                }
+                Ok(WsEvent::Text(bytes)) => {
+                    // PR-63: any received protocol frame resets the silence timer.
+                    silence_deadline = Instant::now() + state.bounds.channel_silence_timeout;
+                    let now_mono = state.clock.monotonic_ms();
+
+                    // Protocol section 16: per-connection frame rate limit (20/s sustained, 64 burst -> 4429).
+                    if !frame_rate.admit(now_mono) {
+                        send_bye_and_close(
+                            ws,
+                            &ctx.effective_limits,
+                            &mut send_seq,
+                            ByeReason::RateLimited,
+                            RATE_LIMIT_BYE_RETRY_S,
+                            close::RATE_LIMITED,
+                            "rate limited",
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let framed = match decode_agent_frame(&bytes, &ctx.effective_limits) {
+                        Ok(framed) => {
+                            if recv_seq.accept(framed.seq).is_err() {
+                                close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+                                return;
+                            }
+                            framed
+                        }
+                        Err(FrameError::TooLarge) => {
+                            close_with(ws, close::TOO_LARGE, "too large").await;
+                            return;
+                        }
+                        Err(FrameError::Protocol | FrameError::OfferRefused { .. }) => {
+                            close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+                            return;
+                        }
+                        Err(FrameError::UnknownType { seq }) => {
+                            if recv_seq.accept(seq).is_err() {
+                                close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+                                return;
+                            }
+                            if !send_error_bounded(
+                                ws,
+                                &ctx.effective_limits,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                seq,
+                                ErrorFrame::UNKNOWN_TYPE,
+                                "unknown frame type",
+                                state.bounds.channel_write_timeout,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(FrameError::Invalid { seq }) => {
+                            if recv_seq.accept(seq).is_err() {
+                                close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+                                return;
+                            }
+                            if !send_error_bounded(
+                                ws,
+                                &ctx.effective_limits,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                seq,
+                                ErrorFrame::INVALID,
+                                "invalid frame",
+                                state.bounds.channel_write_timeout,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+
+                    let now_wall = state.wall.now_ms();
+                    state.channels.touch_seen(&ctx.device_id, &ctx.session_id, now_wall);
+
+                    // PR-117: an `error` frame is never answered with an `error` frame.
+                    if matches!(framed.frame, AgentFrame::Error(_)) {
+                        continue;
+                    }
+
+                    // PR-58: the first frame after `welcome` must be `hello`.
+                    if !hello_received {
+                        if let AgentFrame::Hello(hello) = framed.frame {
+                            negotiated_features = intersect_features(state.bounds.channel_features, &hello.features);
+                            state.channels.mark_hello(
+                                &ctx.device_id,
+                                &ctx.session_id,
+                                negotiated_features.clone(),
+                                now_wall,
+                            );
+                            hello_received = true;
+                            last_hello_mono_ms = Some(now_mono);
+                        } else if !send_error_bounded(
+                            ws,
+                            &ctx.effective_limits,
+                            &mut send_seq,
+                            &mut errors_sent,
+                            max_errors_per_minute,
+                            now_mono,
+                            framed.seq,
+                            ErrorFrame::NOT_ALLOWED,
+                            "hello must arrive first",
+                            state.bounds.channel_write_timeout,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // PR-122, PR-149, PR-167: refuse any frame belonging to a feature not negotiated by both sides.
+                    if let Some(feature) = framed.frame.feature()
+                        && !negotiated_features.contains(feature)
+                    {
+                        if !send_error_bounded(
+                            ws,
+                            &ctx.effective_limits,
+                            &mut send_seq,
+                            &mut errors_sent,
+                            max_errors_per_minute,
+                            now_mono,
+                            framed.seq,
+                            ErrorFrame::NOT_ALLOWED,
+                            "feature not negotiated",
+                            state.bounds.channel_write_timeout,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+
+                    match framed.frame {
+                        AgentFrame::Hello(hello) => {
+                            // PR-69: subsequent `hello` frames allowed at most once per minute.
+                            if last_hello_mono_ms
+                                .is_some_and(|prev| now_mono.saturating_sub(prev) < hello_min_interval_ms)
+                            {
+                                if !send_error_bounded(
+                                    ws,
+                                    &ctx.effective_limits,
+                                    &mut send_seq,
+                                    &mut errors_sent,
+                                    max_errors_per_minute,
+                                    now_mono,
+                                    framed.seq,
+                                    ErrorFrame::INVALID,
+                                    "hello too frequent",
+                                    state.bounds.channel_write_timeout,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            } else {
+                                negotiated_features =
+                                    intersect_features(state.bounds.channel_features, &hello.features);
+                                state.channels.mark_hello(
+                                    &ctx.device_id,
+                                    &ctx.session_id,
+                                    negotiated_features.clone(),
+                                    now_wall,
+                                );
+                                last_hello_mono_ms = Some(now_mono);
+                            }
+                        }
+                        AgentFrame::Heartbeat(_hb) => {
+                            // PR-59: a heartbeat less than half an interval after the previous one is invalid.
+                            if last_heartbeat_mono_ms
+                                .is_some_and(|prev| now_mono.saturating_sub(prev) < half_heartbeat_ms)
+                            {
+                                if !send_error_bounded(
+                                    ws,
+                                    &ctx.effective_limits,
+                                    &mut send_seq,
+                                    &mut errors_sent,
+                                    max_errors_per_minute,
+                                    now_mono,
+                                    framed.seq,
+                                    ErrorFrame::INVALID,
+                                    "heartbeat too frequent",
+                                    state.bounds.channel_write_timeout,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            } else {
+                                last_heartbeat_mono_ms = Some(now_mono);
+                                // PR-61: reply with `heartbeat.ack` carrying `re` and `server_time_ms`.
+                                if send_server_frame(
+                                    ws,
+                                    &ctx.effective_limits,
+                                    &mut send_seq,
+                                    Some(framed.seq),
+                                    ServerFrame::HeartbeatAck(HeartbeatAck {
+                                        server_time_ms: state.wall.now_ms(),
+                                    }),
+                                    state.bounds.channel_write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        AgentFrame::JobAck(_)
+                        | AgentFrame::JobStatus(_)
+                        | AgentFrame::JobOutput(_)
+                        | AgentFrame::JobResult(_)
+                        | AgentFrame::JobStartRequest(_)
+                        | AgentFrame::InventoryChunk(_)
+                        | AgentFrame::PolicyAck(_)
+                        | AgentFrame::UpdateStatus(_) => {
+                            // PR-116: valid frame type not permitted for this connection yet (no job/policy/update held).
+                            if !send_error_bounded(
+                                ws,
+                                &ctx.effective_limits,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                framed.seq,
+                                ErrorFrame::NOT_ALLOWED,
+                                "frame not permitted",
+                                state.bounds.channel_write_timeout,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                        AgentFrame::Error(_) => {}
+                    }
+                }
+                Err(WsError::MessageTooLarge) => {
+                    close_with(ws, close::TOO_LARGE, "too large").await;
+                    return;
+                }
+                Err(WsError::BinaryNotAllowed | WsError::ProtocolError | WsError::InvalidUtf8) => {
+                    close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+                    return;
+                }
+                Err(WsError::UnexpectedEof | WsError::Io(_) | WsError::WriteTimeout) => return,
+            }
+        }
+    }
+}
+
+/// Sends an `error` frame unless the server has already sent `max_errors_per_minute` (10) within 60 seconds,
+/// in which case it closes the connection with `4400` and returns `false` (protocol section 16).
+#[expect(clippy::too_many_arguments, reason = "bounded error-frame sender keeps state explicit in the session loop")]
+async fn send_error_bounded(
+    ws: &mut ServerWs<Stream>,
+    limits: &EffectiveLimits,
+    send_seq: &mut u64,
+    errors_sent: &mut VecDeque<u64>,
+    max_errors_per_minute: usize,
+    now_mono_ms: u64,
+    re_seq: u64,
+    code: &str,
+    message: &str,
+    write_timeout: Duration,
+) -> bool {
+    while let Some(&oldest) = errors_sent.front() {
+        if now_mono_ms.saturating_sub(oldest) >= ERROR_WINDOW_MS {
+            let _ = errors_sent.pop_front();
+        } else {
+            break;
+        }
+    }
+    if errors_sent.len() >= max_errors_per_minute {
+        close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+        return false;
+    }
+    errors_sent.push_back(now_mono_ms);
+    let err = ErrorFrame { code: code.to_owned(), message: message.to_owned() };
+    send_server_frame(ws, limits, send_seq, Some(re_seq), ServerFrame::Error(err), write_timeout).await.is_ok()
+}
+
+fn intersect_features(server: &[&str], agent: &[String]) -> BTreeSet<String> {
+    server.iter().filter(|s| agent.iter().any(|a| a == *s)).map(|s| (*s).to_owned()).collect()
+}
+
+/// PR-51, PR-160: bounded 5-second WebSocket Ping probe on a displaced connection `C1`.
+///
+/// `C1` immediately stops handling protocol frames and sending outbound frames, awaiting only the matching
+/// WebSocket Pong, the 5-second timeout, a `Revoked` signal (`4403`), or shutdown.
+#[expect(clippy::too_many_arguments, reason = "keeps displaced connection probe state explicit")]
+async fn run_displaced_probe(
+    state: &Shared,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    pending: &Pending,
+    send_seq: &mut u64,
+    new_session_id: &Id,
+    replacements_in_window: u32,
+    rapid_replace_reported: bool,
+) {
+    // Keep the established `max_recv_bytes` limit during the bounded 5-second displaced probe so a legitimate
+    // in-flight `hello` or `job.output` frame from C1 does not abort the Ping/Pong check (`PR-51`, `PR-160`).
+    let ping_payload = random_bytes::<8>().unwrap_or([0x50, 0x52, 0x35, 0x31, 0, 0, 0, 1]);
+    if ws.send_ping(&ping_payload, CLOSE_WRITE_TIMEOUT).await.is_err() {
+        return;
+    }
+
+    let deadline = Instant::now() + state.bounds.channel_duplicate_ping_timeout;
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+
+    let mut answered = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.signal.wait_revoked() => {
+                // PR-160: revocation or archive during the 5-second probe closes C1 with `4403`.
+                close_with(ws, close::REVOKED, "revoked").await;
+                return;
+            }
+            () = pending.closing() => {
+                send_bye_and_close(
+                    ws,
+                    &ctx.effective_limits,
+                    send_seq,
+                    ByeReason::Replaced,
+                    0,
+                    close::REPLACED,
+                    "replaced",
+                )
+                .await;
+                return;
+            }
+            () = &mut timer => break,
+            event = ws.recv() => match event {
+                Ok(WsEvent::Pong(payload)) if payload == ping_payload => {
+                    answered = true;
+                    break;
+                }
+                Ok(WsEvent::Pong(_)) => {}
+                Ok(WsEvent::Ping(payload)) => {
+                    let pong_timeout = deadline.saturating_duration_since(Instant::now()).min(CLOSE_WRITE_TIMEOUT);
+                    if pong_timeout.is_zero() || ws.send_pong(&payload, pong_timeout).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(WsEvent::Text(_)) => {
+                    // PR-160: displaced connection stops handling protocol frames immediately.
+                }
+                Ok(WsEvent::Closed { code, .. }) => {
+                    if let Some(c) = code {
+                        let _ = ws.send_close(c, "", CLOSE_WRITE_TIMEOUT).await;
+                    } else {
+                        let _ = ws.send_empty_close(CLOSE_WRITE_TIMEOUT).await;
+                    }
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    if answered && !rapid_replace_reported {
+        persist_duplicate_identity(
+            state,
+            &ctx.scope,
+            &ctx.device_id,
+            DuplicateTrigger::LivePong,
+            replacements_in_window,
+            new_session_id,
+            &ctx.session_id,
+        )
+        .await;
+    }
+
+    if ctx.signal.is_revoked() {
+        close_with(ws, close::REVOKED, "revoked").await;
+        return;
+    }
+
+    send_bye_and_close(ws, &ctx.effective_limits, send_seq, ByeReason::Replaced, 0, close::REPLACED, "replaced").await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr_42_subprotocol_negotiation_picks_newest_common_and_rejects_unknown() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(negotiate_subprotocol(&headers), None);
+
+        headers.insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("ownrmm.agent.v2, ownrmm.agent.v1"));
+        assert_eq!(negotiate_subprotocol(&headers), Some((SUBPROTOCOL_V1, PROTOCOL_V1)));
+
+        let mut unsupported = HeaderMap::new();
+        unsupported.insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("ownrmm.agent.v2, other"));
+        assert_eq!(negotiate_subprotocol(&unsupported), None);
+    }
+
+    #[test]
+    fn pr_122_feature_intersection_keeps_only_shared_features() {
+        let server = &["job.start-grant"];
+        let none = intersect_features(server, &[]);
+        assert!(none.is_empty());
+        let both = intersect_features(server, &["job.start-grant".to_owned(), "inventory.v1".to_owned()]);
+        assert_eq!(both, BTreeSet::from(["job.start-grant".to_owned()]));
+    }
+}

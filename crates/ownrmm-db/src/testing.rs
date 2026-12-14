@@ -332,6 +332,43 @@ impl TestDatabase {
         let _ = connection.close().await;
     }
 
+    /// Reads every `duplicate_identity` alert row for one device, ordered by `opened_at ASC`:
+    /// `(alert_id, severity, occurrences, detail_json)`. Test-only inspection helper.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn duplicate_identity_alerts(
+        &self,
+        tenant: &ownrmm_proto::encoding::Id,
+        device: &ownrmm_proto::encoding::Id,
+    ) -> Vec<(ownrmm_proto::encoding::Id, String, i32, String)> {
+        let mut connection = self.connect_as_superuser(true).await;
+        let tenant_uuid = match crate::convert::uuid(tenant) {
+            Ok(uuid) => uuid,
+            Err(error) => panic!("invalid tenant id in test helper: {error}"),
+        };
+        let device_uuid = match crate::convert::uuid(device) {
+            Ok(uuid) => uuid,
+            Err(error) => panic!("invalid device id in test helper: {error}"),
+        };
+        let rows: Result<Vec<(sqlx::types::Uuid, String, i32, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT id, severity, occurrences, detail::text
+             FROM app.alerts
+             WHERE tenant_id = $1 AND device_id = $2 AND kind = 'duplicate_identity'
+             ORDER BY opened_at ASC",
+        )
+        .bind(tenant_uuid)
+        .bind(device_uuid)
+        .fetch_all(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match rows {
+            Ok(rows) => rows.into_iter().map(|(id, sev, occ, det)| (crate::convert::id(id), sev, occ, det)).collect(),
+            Err(error) => panic!("querying duplicate_identity alerts failed: {}", crate::Error::from(error)),
+        }
+    }
+
     /// A pool as a role that has the web role's grants and `BYPASSRLS`, so that only a statement's own tenant
     /// condition holds it (MT-27, MT-75). The role exists in tests alone.
     #[cfg(test)]

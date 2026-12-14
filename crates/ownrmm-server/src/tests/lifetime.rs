@@ -476,7 +476,7 @@ fn only_so_many_bodies_arrive_at_once_and_the_one_that_has_taken_longest_gives_w
 fn an_upgrade_that_is_not_completed_in_time_is_closed() {
     ownrmm_db::testing::run(async {
         let timeout = Duration::from_millis(400);
-        let bounds = Bounds { upgrade_timeout: timeout, ..quick_bounds() };
+        let bounds = Bounds { upgrade_timeout: timeout, agent_upgrade_timeout: timeout, ..quick_bounds() };
         let (agent, operator) = test_routes();
         let server = TestServer::start_on_both(bounds, NO_DATABASE, agent, operator).await;
         for listener in BOTH {
@@ -521,6 +521,7 @@ fn only_so_many_upgrades_are_in_progress_at_once_and_the_one_that_has_taken_long
             agent_upgrades: 2,
             operator_upgrades: 2,
             upgrade_timeout: Duration::from_secs(60),
+            agent_upgrade_timeout: Duration::from_secs(60),
             ..quick_bounds()
         };
         let (agent, operator) = test_routes();
@@ -695,6 +696,7 @@ fn a_health_request_succeeds_while_every_stage_is_held_to_its_bound_and_every_pa
             operator_upgrades: 2,
             body_timeout: minute,
             upgrade_timeout: minute,
+            agent_upgrade_timeout: minute,
             password_checks_at_once: 2,
             password_params: SLOW,
             // What is proved here is that nothing that is held keeps the health request from being served.

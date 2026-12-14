@@ -224,7 +224,7 @@ Every license here is MIT or Apache-2.0 at the taker's choice.
 | `cipher` | `0.5.2` | MIT OR Apache-2.0 | Brought in by `chacha20`, `chacha20poly1305` |
 | `inout` | `0.2.6` | MIT OR Apache-2.0 | Brought in by `aead`, `cipher` |
 | `poly1305` | `0.9.1` | Apache-2.0 OR MIT | Brought in by `chacha20poly1305` |
-| `sha1` | `0.11.0` | MIT OR Apache-2.0 | HMAC-SHA-1 for a TOTP code (RFC 6238) in `ownrmm-db`, and RFC 6455 `Sec-WebSocket-Accept` in `ownrmm-agent-core` (`P1.5b`) |
+| `sha1` | `0.11.0` | MIT OR Apache-2.0 | HMAC-SHA-1 for a TOTP code (RFC 6238) in `ownrmm-db`, and RFC 6455 `Sec-WebSocket-Accept` in `ownrmm-agent-core` (`P1.5b`) and `ownrmm-server` (`P1.3e`) |
 | `universal-hash` | `0.6.1` | MIT OR Apache-2.0 | Brought in by `poly1305` |
 
 `argon2` and `blake2` are compiled optimised in every profile (`[profile.dev.package.*]` in the root `Cargo.toml`), because an unoptimised Argon2 takes seconds for one hash.

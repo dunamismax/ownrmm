@@ -15,13 +15,16 @@ use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
     ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX,
 };
-use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, KIB};
+use ownrmm_proto::job::START_GRANT_FEATURE;
+use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
+use ownrmm_proto::sign::PublicKey;
 
 use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
-use crate::ratelimit::{Limiter, LockoutLimiter, LockoutRule, Rule};
+use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
+use crate::registry::ChannelRegistry;
 use crate::room::{Room, Stage};
 use crate::turns::Turns;
 
@@ -56,6 +59,14 @@ pub struct Bounds {
     /// Refused enrollments from one client address: 10 in 10 minutes, then locked out for 10 full minutes
     /// from the tenth refusal (PR-32, PR-159).
     pub enroll_refusals: LockoutRule,
+    /// Channel upgrades from one client address: 600 a minute (protocol section 16).
+    pub channel_upgrades: Rule,
+    /// Failed handshakes from one client address: 30 in 1 minute, slowing that address for 1 full minute
+    /// without refusing honest machines with `429` (protocol section 16).
+    pub handshake_failures: LockoutRule,
+    /// Concurrent handshakes permitted for one client address while it is slowed by `handshake_failures`
+    /// (protocol section 16: 2 at a time).
+    pub handshake_failure_slow_concurrency: usize,
     /// Handshakes and enrollments allowed in their database step at once, server-wide (protocol section 16,
     /// MT-104).
     pub agent_db_concurrency: usize,
@@ -88,9 +99,51 @@ pub struct Bounds {
     pub agent_bodies: usize,
     /// The same, on the operator listener.
     pub operator_bodies: usize,
-    /// How long an upgraded connection may take to complete what it was upgraded for: the agent channel's
-    /// handshake time (`docs/spec/protocol.md`, section 16).
+    /// How long an upgraded connection on the operator listener may take to complete what it was upgraded for.
     pub upgrade_timeout: Duration,
+    /// Listener backstop deadline for an incomplete upgrade on the agent listener: 12 seconds, giving a
+    /// 2-second margin above `channel_handshake_timeout` so `4408` is sent reliably before the listener drops
+    /// the socket (PR-43, PR-161).
+    pub agent_upgrade_timeout: Duration,
+    /// How long an agent channel handshake has from `101` before closing with `4408` (PR-43: 10 seconds).
+    pub channel_handshake_timeout: Duration,
+    /// How long an authenticated agent has after `welcome` to send `hello` before closing with `4408` (PR-58:
+    /// 10 seconds).
+    pub channel_hello_timeout: Duration,
+    /// Heartbeat interval advertised in `welcome.heartbeat_interval_s` (PR-50: 30..=300, default 60).
+    pub channel_heartbeat_interval_s: u32,
+    /// Silence timer on an established agent channel: 2.5 heartbeat intervals (150 s by default, PR-63).
+    pub channel_silence_timeout: Duration,
+    /// How long a displaced live connection waits for a WebSocket pong before closing with `4409` (PR-51,
+    /// PR-160: 5 seconds).
+    pub channel_duplicate_ping_timeout: Duration,
+    /// Connection replacements within `channel_rapid_replace_window` that raise a `duplicate_identity` alert
+    /// regardless of pong (PR-51, PR-160: 3).
+    pub channel_rapid_replace_limit: u32,
+    /// Sliding monotonic window for `channel_rapid_replace_limit` (PR-51, PR-160: 10 minutes).
+    pub channel_rapid_replace_window: Duration,
+    /// Maximum devices remembered in the in-memory rapid-replacement tracker (PR-160: 65,536).
+    pub channel_rapid_replace_entries: usize,
+    /// Outbound server frames buffered per connection before closing with `bye` + `4429` (PR-115, protocol
+    /// section 16: 64).
+    pub channel_outbound_queue: usize,
+    /// Sustained inbound agent frames per second per connection (protocol section 16: 20).
+    pub channel_frames_per_second: u32,
+    /// Burst inbound agent frames per connection before `bye` + `4429` (protocol section 16: 64).
+    pub channel_frames_burst: u32,
+    /// `error` frames the server will send on one connection within 60 seconds before closing `4400`
+    /// (protocol section 16: 10).
+    pub channel_errors_per_minute: u32,
+    /// Minimum interval between subsequent `hello` frames on one connection (PR-69, protocol section 16: 60 s).
+    pub channel_hello_min_interval: Duration,
+    /// Bounded write timeout for flushing a WebSocket frame on an established connection.
+    pub channel_write_timeout: Duration,
+    /// Maximum inbound frame size from agent to server after `welcome` (protocol section 16: 256 KiB).
+    pub channel_frame_bytes_to_server: usize,
+    /// Maximum outbound frame size from server to agent after `welcome` (protocol section 16: 1 MiB).
+    pub channel_frame_bytes_to_agent: usize,
+    /// Optional v1 features advertised by this server in `welcome.features` (PR-122, PR-149).
+    pub channel_features: &'static [&'static str],
     /// The most upgraded connections on the agent listener that may be short of that at once. When one more
     /// is upgraded, the one that has taken longest is closed.
     pub agent_upgrades: usize,
@@ -185,6 +238,17 @@ impl Bounds {
             cleanup: self.ceremony_cleanup,
         }
     }
+
+    /// The `welcome.limits` object advertised to connecting agents (PR-140).
+    #[must_use]
+    pub fn welcome_limits(&self) -> Limits {
+        Limits {
+            frame_bytes_to_server: Some(u64::try_from(self.channel_frame_bytes_to_server).unwrap_or(u64::MAX)),
+            frame_bytes_to_agent: Some(u64::try_from(self.channel_frame_bytes_to_agent).unwrap_or(u64::MAX)),
+            frames_per_second_to_server: Some(u64::from(self.channel_frames_per_second)),
+            ..Limits::defaults()
+        }
+    }
 }
 
 impl Default for Bounds {
@@ -193,6 +257,9 @@ impl Default for Bounds {
             operator_requests: Rule::OPERATOR_REQUESTS,
             enroll_requests: Rule::ENROLL_REQUESTS,
             enroll_refusals: LockoutRule::ENROLL_REFUSALS,
+            channel_upgrades: Rule::CHANNEL_UPGRADES,
+            handshake_failures: LockoutRule::HANDSHAKE_FAILURES,
+            handshake_failure_slow_concurrency: 2,
             agent_db_concurrency: 4,
             agent_db_wait: Duration::from_secs(10),
             limiter_keys: 65_536,
@@ -209,6 +276,24 @@ impl Default for Bounds {
             agent_bodies: 256,
             operator_bodies: 64,
             upgrade_timeout: Duration::from_secs(10),
+            agent_upgrade_timeout: Duration::from_secs(12),
+            channel_handshake_timeout: Duration::from_secs(10),
+            channel_hello_timeout: Duration::from_secs(10),
+            channel_heartbeat_interval_s: 60,
+            channel_silence_timeout: Duration::from_secs(150),
+            channel_duplicate_ping_timeout: Duration::from_secs(5),
+            channel_rapid_replace_limit: 3,
+            channel_rapid_replace_window: Duration::from_secs(600),
+            channel_rapid_replace_entries: 65_536,
+            channel_outbound_queue: 64,
+            channel_frames_per_second: 20,
+            channel_frames_burst: 64,
+            channel_errors_per_minute: 10,
+            channel_hello_min_interval: Duration::from_secs(60),
+            channel_write_timeout: Duration::from_secs(5),
+            channel_frame_bytes_to_server: FRAME_BYTES_TO_SERVER,
+            channel_frame_bytes_to_agent: FRAME_BYTES_TO_AGENT,
+            channel_features: &[START_GRANT_FEATURE],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
@@ -303,6 +388,22 @@ pub(crate) struct Shared {
     pub(crate) enroll_requests: Limiter,
     /// Refused enrollments from one client address, locking out for 10 full minutes from the tenth (PR-159).
     pub(crate) enroll_refusals: LockoutLimiter,
+    /// Channel upgrades from one client address: 600 a minute (protocol section 16).
+    pub(crate) channel_upgrades: Limiter,
+    /// Failed handshakes from one client address: slows to 2 concurrent for 1 minute after 30 failures.
+    pub(crate) handshake_failures: HandshakeThrottle,
+    /// Fixed dummy Ed25519 public key used to verify handshakes claiming an unknown device (PR-48).
+    pub(crate) handshake_dummy_key: PublicKey,
+    /// Unaudited handshake failures since the last periodic PR-125/PR-127 log line: `[unknown_device,
+    /// archived_tenant, cooldown_suppressed]`.
+    pub(crate) handshake_failures_unaudited: [AtomicU64; 3],
+    /// When the last periodic unaudited handshake failure summary was logged, on the monotonic clock.
+    pub(crate) handshake_failures_logged_ms: AtomicU64,
+    /// Live and displaced authenticated agent channels, keyed by device and tenant.
+    pub(crate) channels: Arc<ChannelRegistry>,
+    /// Test-only deterministic synchronization hook for proving `PR-134` revocation races.
+    #[cfg(test)]
+    pub(crate) handshake_hook: std::sync::Mutex<Option<crate::channel::HandshakeHook>>,
     /// Server-wide concurrency bound on enrollments and handshakes in their database step (protocol section 16).
     pub(crate) agent_db_slots: Arc<tokio::sync::Semaphore>,
     /// Unaudited enrollment refusals since the last periodic PR-125 log line: `[malformed_proof,
@@ -358,6 +459,10 @@ impl AppState {
     /// the hash of random bytes that were then thrown away, and `passkey_decoy` a key made from random bytes
     /// that were thrown away too.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructed once at server start with explicit cryptographic inputs"
+    )]
     pub fn new(
         config: &Config,
         bounds: Bounds,
@@ -366,6 +471,7 @@ impl AppState {
         salt: Salt,
         decoy_hash: PasswordHash,
         passkey_decoy: Decoy,
+        handshake_dummy_key: PublicKey,
     ) -> Self {
         let relying_party = RelyingParty::of_origin(&config.operator_origin);
         if relying_party.is_none() {
@@ -406,6 +512,23 @@ impl AppState {
             operator_requests: Limiter::new(bounds.operator_requests, bounds.limiter_keys),
             enroll_requests: Limiter::new(bounds.enroll_requests, bounds.limiter_keys),
             enroll_refusals: LockoutLimiter::new(bounds.enroll_refusals, bounds.limiter_keys),
+            channel_upgrades: Limiter::new(bounds.channel_upgrades, bounds.limiter_keys),
+            handshake_failures: HandshakeThrottle::new(
+                bounds.handshake_failures,
+                bounds.handshake_failure_slow_concurrency,
+                bounds.limiter_keys,
+            ),
+            handshake_dummy_key,
+            handshake_failures_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            handshake_failures_logged_ms: AtomicU64::new(0),
+            channels: ChannelRegistry::new(
+                bounds.channel_outbound_queue,
+                u64::try_from(bounds.channel_rapid_replace_window.as_millis()).unwrap_or(600_000),
+                bounds.channel_rapid_replace_limit,
+                bounds.channel_rapid_replace_entries,
+            ),
+            #[cfg(test)]
+            handshake_hook: std::sync::Mutex::new(None),
             agent_db_slots: Arc::new(tokio::sync::Semaphore::new(bounds.agent_db_concurrency.max(1))),
             enroll_refusals_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             enroll_refusals_logged_ms: AtomicU64::new(0),
@@ -480,7 +603,38 @@ mod tests {
         assert_eq!(bounds.operator_requests, Rule { limit: 600, window_ms: 60_000 });
         assert_eq!(bounds.enroll_requests, Rule { limit: 30, window_ms: 300_000 });
         assert_eq!(bounds.enroll_refusals, LockoutRule { limit: 10, window_ms: 600_000, lockout_ms: 600_000 });
+        assert_eq!(bounds.channel_upgrades, Rule { limit: 600, window_ms: 60_000 });
+        assert_eq!(bounds.handshake_failures, LockoutRule { limit: 30, window_ms: 60_000, lockout_ms: 60_000 });
+        assert_eq!(bounds.handshake_failure_slow_concurrency, 2);
         assert_eq!((bounds.agent_db_concurrency, bounds.agent_db_wait), (4, Duration::from_secs(10)));
+        assert_eq!(bounds.channel_handshake_timeout, Duration::from_secs(10));
+        assert_eq!(bounds.agent_upgrade_timeout, Duration::from_secs(12));
+        assert!(bounds.agent_upgrade_timeout > bounds.channel_handshake_timeout);
+        assert_eq!(bounds.channel_hello_timeout, Duration::from_secs(10));
+        assert_eq!(bounds.channel_heartbeat_interval_s, 60);
+        assert_eq!(
+            bounds.channel_silence_timeout,
+            Duration::from_millis(u64::from(bounds.channel_heartbeat_interval_s) * 2_500)
+        );
+        assert_eq!(bounds.channel_duplicate_ping_timeout, Duration::from_secs(5));
+        assert_eq!(
+            (
+                bounds.channel_rapid_replace_limit,
+                bounds.channel_rapid_replace_window,
+                bounds.channel_rapid_replace_entries
+            ),
+            (3, Duration::from_secs(600), 65_536)
+        );
+        assert_eq!(bounds.channel_outbound_queue, 64);
+        assert_eq!((bounds.channel_frames_per_second, bounds.channel_frames_burst), (20, 64));
+        assert_eq!(bounds.channel_errors_per_minute, 10);
+        assert_eq!(bounds.channel_hello_min_interval, Duration::from_secs(60));
+        assert_eq!(bounds.channel_write_timeout, Duration::from_secs(5));
+        assert_eq!(
+            (bounds.channel_frame_bytes_to_server, bounds.channel_frame_bytes_to_agent),
+            (256 * 1024, 1024 * 1024)
+        );
+        assert_eq!(bounds.channel_features, &[START_GRANT_FEATURE]);
         assert_eq!(bounds.agent_body_bytes, 8 * 1024);
         assert_eq!(bounds.operator_body_bytes, 512 * 1024);
         assert_eq!(bounds.route_body_bytes, 64 * 1024);
@@ -530,8 +684,11 @@ mod tests {
         // `docs/security.md`, section 6.
         assert_eq!(bounds.header_timeout, Duration::from_secs(60));
         assert_eq!(bounds.body_timeout, Duration::from_secs(10));
-        // The agent channel's handshake time (`docs/spec/protocol.md`, section 16).
+        // Operator listener upgrade deadline (10 s) and agent listener backstop deadline (12 s, 2 s margin
+        // above PR-43's 10 s `4408` handshake timeout per PR-161).
         assert_eq!(bounds.upgrade_timeout, Duration::from_secs(10));
+        assert_eq!(bounds.agent_upgrade_timeout, Duration::from_secs(12));
+        assert!(bounds.agent_upgrade_timeout > bounds.channel_handshake_timeout);
         assert_eq!((bounds.agent_connections, bounds.operator_connections), (8_192, 512));
         assert_eq!((bounds.agent_waiting, bounds.agent_bodies, bounds.agent_upgrades), (1_024, 256, 4_096));
         assert_eq!((bounds.operator_waiting, bounds.operator_bodies, bounds.operator_upgrades), (128, 64, 32));

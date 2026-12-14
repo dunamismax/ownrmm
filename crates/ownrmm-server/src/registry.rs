@@ -1,0 +1,742 @@
+//! In-memory registry of authenticated agent channels (`PR-51`, `PR-58`, `PR-110`, `PR-115`, `PR-122`,
+//! `PR-134`, `PR-145`, `PR-149`, `PR-160`, `MT-97`).
+//!
+//! Each device holds at most one active connection (`active`). When a newer connection `C2` authenticates
+//! for a device that already holds `C1`, `C1` is moved to `superseded` and signalled to enter its bounded
+//! 5-second ping probe (`PR-51`, `PR-160`). Teardown removes a device's live mapping if and only if the
+//! mapping still names that connection's `session_id`, so a late close of `C1` never disturbs `C2`.
+//!
+//! Device revocation (`PR-110`) and tenant archiving (`MT-97`) signal **both** the active connection and any
+//! superseded connections in their 5-second probe window with `Revoked` (`4403`, `PR-160`), preempting any
+//! lower-priority signal (`Displaced` or `QueueOverflow`) without ever blocking on a connection's outbound
+//! frame queue.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ownrmm_proto::channel::ServerFrame;
+use ownrmm_proto::encoding::Id;
+use ownrmm_proto::job::{JobOffer, START_GRANT_FEATURE};
+use tokio::sync::{mpsc, watch};
+
+/// Out-of-band control signal for one live or displaced channel connection.
+///
+/// Priority order: [`Self::Revoked`] > [`Self::Displaced`] > [`Self::QueueOverflow`]. A higher-priority
+/// signal always overwrites a lower-priority one and wakes the connection immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlSignal {
+    /// Device was revoked or its tenant was archived: close immediately with `4403` (`PR-110`, `MT-97`).
+    Revoked,
+    /// Displaced by a newer authenticated connection: stop protocol frames, ping for up to 5 seconds,
+    /// record `duplicate_identity` (`live_pong`) if answered and not already reported, then close `4409`
+    /// (`PR-51`, `PR-160`).
+    Displaced {
+        /// The replacing connection's `session_id`.
+        new_session_id: Id,
+        /// Replacement count in the 10-minute window when this displacement happened.
+        replacements_in_window: u32,
+        /// `true` when `rapid_replace` already fired for this exact replacement pair (`PR-160` dedup).
+        rapid_replace_reported: bool,
+    },
+    /// The per-connection outbound queue was full when a server frame was offered: send `bye`
+    /// (`rate_limited`) and close `4429` (`PR-115`).
+    QueueOverflow,
+}
+
+impl ControlSignal {
+    const fn priority(&self) -> u8 {
+        match self {
+            Self::QueueOverflow => 1,
+            Self::Displaced { .. } => 2,
+            Self::Revoked => 3,
+        }
+    }
+}
+
+/// Thread-safe, prioritized control channel for one connection. Never blocks a sender and cannot lose
+/// wakeups across `tokio::select!` (`watch::Sender::send_if_modified`).
+pub struct ChannelSignal {
+    tx: watch::Sender<Option<ControlSignal>>,
+}
+
+impl fmt::Debug for ChannelSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let current = self.tx.borrow().clone();
+        f.debug_struct("ChannelSignal").field("current", &current).finish()
+    }
+}
+
+impl ChannelSignal {
+    /// Creates an empty signal handle.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        let (tx, _rx) = watch::channel(None);
+        Arc::new(Self { tx })
+    }
+
+    /// Sets `signal` if its priority strictly exceeds any signal already stored, and wakes every waiter.
+    pub fn trigger(&self, signal: ControlSignal) {
+        let _ = self.tx.send_if_modified(|current| {
+            if current.as_ref().is_none_or(|existing| signal.priority() > existing.priority()) {
+                *current = Some(signal);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Returns the current signal, if any.
+    #[must_use]
+    pub fn current(&self) -> Option<ControlSignal> {
+        self.tx.borrow().clone()
+    }
+
+    /// Whether [`ControlSignal::Revoked`] is set.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        matches!(*self.tx.borrow(), Some(ControlSignal::Revoked))
+    }
+
+    /// Waits until any signal is set (returning immediately if one is already set).
+    pub async fn wait_any(&self) -> ControlSignal {
+        let mut rx = self.tx.subscribe();
+        loop {
+            if let Some(signal) = rx.borrow_and_update().clone() {
+                return signal;
+            }
+            if rx.changed().await.is_err() {
+                return ControlSignal::Revoked;
+            }
+        }
+    }
+
+    /// Waits specifically until [`ControlSignal::Revoked`] is set (returning immediately if already set).
+    pub async fn wait_revoked(&self) {
+        let mut rx = self.tx.subscribe();
+        loop {
+            if matches!(*rx.borrow_and_update(), Some(ControlSignal::Revoked)) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Snapshot of a device's currently registered live connection (`PR-149`, `P1.3`, `P1.4e`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveConnectionInfo {
+    /// This connection's session identifier (`PR-50`).
+    pub session_id: Id,
+    /// The device's tenant identifier.
+    pub tenant_id: Id,
+    /// Negotiated protocol version (e.g. `1`, `PR-42`, `PR-149`).
+    pub protocol_version: u32,
+    /// Whether `hello` has been received (`PR-58`).
+    pub hello_received: bool,
+    /// Intersection of server and agent features (`PR-122`, `PR-149`).
+    pub negotiated_features: BTreeSet<String>,
+    /// Server wall-clock timestamp (ms) when the connection last sent a frame or connected.
+    pub last_seen_ms: u64,
+}
+
+/// Outcome of registering a newly authenticated connection in [`ChannelRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredChannel {
+    /// If a previous live connection was displaced, its `session_id` and replacement count in window.
+    pub displaced: Option<DisplacedInfo>,
+}
+
+/// Details returned when a newly authenticated connection displaced an existing live connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplacedInfo {
+    /// The displaced connection's `session_id`.
+    pub previous_session_id: Id,
+    /// How many replacements occurred for this device inside the 10-minute monotonic window.
+    pub replacements_in_window: u32,
+    /// `true` when this replacement reached or exceeded the `rapid_replace` threshold (`PR-51`, `PR-160`).
+    pub rapid_replace_triggered: bool,
+}
+
+/// One outbound server frame queued for transmission over a live channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedFrame {
+    /// Optional request sequence number this frame replies to (`Some` for reply frames, `None` for
+    /// unsolicited server frames, `PR-56`).
+    pub re: Option<u64>,
+    /// The server frame payload.
+    pub frame: ServerFrame,
+}
+
+/// Failure returned by [`ChannelRegistry::send_frame`] or [`ChannelRegistry::send_reply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelSendError {
+    /// Device has no active authenticated connection.
+    NotConnected,
+    /// Connection has not sent `hello` yet (`PR-58`).
+    AwaitingHello,
+    /// Frame requires an optional feature not negotiated on this connection (`PR-122`, `PR-149`).
+    FeatureNotNegotiated,
+    /// Frame's `is_reply()` requirement disagreed with the caller's `re` parameter (`PR-56`).
+    InvalidFrame,
+    /// Connection's bounded outbound queue was full; connection was signalled to close `4429` (`PR-115`).
+    QueueFull,
+}
+
+struct LiveEntry {
+    session_id: Id,
+    tenant_id: Id,
+    protocol_version: u32,
+    hello_received: bool,
+    negotiated_features: BTreeSet<String>,
+    last_seen_ms: u64,
+    outbound: mpsc::Sender<QueuedFrame>,
+    signal: Arc<ChannelSignal>,
+}
+
+struct SupersededEntry {
+    session_id: Id,
+    tenant_id: Id,
+    signal: Arc<ChannelSignal>,
+}
+
+/// Bounded per-device sliding-window counter of connection replacements (`PR-51`, `PR-160`).
+struct ReplacementTracker {
+    window_ms: u64,
+    limit: u32,
+    capacity: usize,
+    entries: HashMap<Id, VecDeque<u64>>,
+}
+
+impl ReplacementTracker {
+    fn new(window_ms: u64, limit: u32, capacity: usize) -> Self {
+        Self { window_ms, limit: limit.max(1), capacity: capacity.max(1), entries: HashMap::new() }
+    }
+
+    fn prune_queue(queue: &mut VecDeque<u64>, window_ms: u64, now_ms: u64) {
+        while let Some(&oldest) = queue.front() {
+            if now_ms.saturating_sub(oldest) >= window_ms {
+                let _ = queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, device_id: &Id, now_ms: u64) -> (u32, bool) {
+        let max_per_device = usize::try_from(self.limit).unwrap_or(3).max(64);
+        if let Some(queue) = self.entries.get_mut(device_id) {
+            Self::prune_queue(queue, self.window_ms, now_ms);
+            if queue.len() >= max_per_device {
+                let _ = queue.pop_front();
+            }
+            queue.push_back(now_ms);
+            let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
+            return (count, count >= self.limit);
+        }
+
+        if self.entries.len() >= self.capacity {
+            let window_ms = self.window_ms;
+            self.entries.retain(|_, queue| {
+                Self::prune_queue(queue, window_ms, now_ms);
+                !queue.is_empty()
+            });
+        }
+        if self.entries.len() >= self.capacity {
+            // Still at capacity with all entries active: evict the device whose newest replacement is oldest.
+            if let Some(evict_key) =
+                self.entries.iter().min_by_key(|(_, queue)| queue.back().copied().unwrap_or(0)).map(|(k, _)| k.clone())
+            {
+                let _ = self.entries.remove(&evict_key);
+            }
+        }
+
+        let mut queue = VecDeque::with_capacity(usize::try_from(self.limit).unwrap_or(4));
+        queue.push_back(now_ms);
+        self.entries.insert(device_id.clone(), queue);
+        (1, 1 >= self.limit)
+    }
+}
+
+struct RegistryInner {
+    active: HashMap<Id, LiveEntry>,
+    superseded: HashMap<Id, Vec<SupersededEntry>>,
+    by_tenant: HashMap<Id, HashSet<Id>>,
+    replacements: ReplacementTracker,
+}
+
+/// Process-wide in-memory registry of live and displaced agent channels.
+pub struct ChannelRegistry {
+    outbound_capacity: usize,
+    inner: Mutex<RegistryInner>,
+}
+
+impl fmt::Debug for ChannelRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("ChannelRegistry")
+            .field("active", &inner.active.len())
+            .field("superseded_devices", &inner.superseded.len())
+            .field("outbound_capacity", &self.outbound_capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChannelRegistry {
+    /// Creates an empty registry with the given per-connection outbound queue capacity and `PR-160`
+    /// rapid-replacement bounds.
+    #[must_use]
+    pub fn new(
+        outbound_capacity: usize,
+        rapid_replace_window_ms: u64,
+        rapid_replace_limit: u32,
+        rapid_replace_entries: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            outbound_capacity: outbound_capacity.max(1),
+            inner: Mutex::new(RegistryInner {
+                active: HashMap::new(),
+                superseded: HashMap::new(),
+                by_tenant: HashMap::new(),
+                replacements: ReplacementTracker::new(
+                    rapid_replace_window_ms,
+                    rapid_replace_limit,
+                    rapid_replace_entries,
+                ),
+            }),
+        })
+    }
+
+    /// Registers a newly verified connection before its `PR-134` second read and `welcome`.
+    ///
+    /// Returns the connection's bounded outbound receiver, its prioritized [`ChannelSignal`], and any
+    /// displaced connection details (`PR-51`, `PR-160`). If an older connection `C1` was active for
+    /// `device_id`, `C1` is moved into `superseded` and immediately signalled [`ControlSignal::Displaced`].
+    #[must_use]
+    pub fn register(
+        &self,
+        tenant_id: Id,
+        device_id: Id,
+        session_id: Id,
+        protocol_version: u32,
+        now_wall_ms: u64,
+        now_mono_ms: u64,
+    ) -> (mpsc::Receiver<QueuedFrame>, Arc<ChannelSignal>, RegisteredChannel) {
+        let (outbound_tx, outbound_rx) = mpsc::channel(self.outbound_capacity);
+        let signal = ChannelSignal::new();
+
+        let entry = LiveEntry {
+            session_id: session_id.clone(),
+            tenant_id: tenant_id.clone(),
+            protocol_version,
+            hello_received: false,
+            negotiated_features: BTreeSet::new(),
+            last_seen_ms: now_wall_ms,
+            outbound: outbound_tx,
+            signal: signal.clone(),
+        };
+
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = inner.active.insert(device_id.clone(), entry);
+        inner.by_tenant.entry(tenant_id).or_default().insert(device_id.clone());
+
+        let displaced = previous.map(|old| {
+            let (replacements_in_window, rapid_replace_triggered) = inner.replacements.record(&device_id, now_mono_ms);
+            let old_session_id = old.session_id.clone();
+            let old_signal = old.signal.clone();
+            inner.superseded.entry(device_id).or_default().push(SupersededEntry {
+                session_id: old.session_id,
+                tenant_id: old.tenant_id,
+                signal: old.signal,
+            });
+            old_signal.trigger(ControlSignal::Displaced {
+                new_session_id: session_id,
+                replacements_in_window,
+                rapid_replace_reported: rapid_replace_triggered,
+            });
+            DisplacedInfo { previous_session_id: old_session_id, replacements_in_window, rapid_replace_triggered }
+        });
+
+        drop(inner);
+        (outbound_rx, signal, RegisteredChannel { displaced })
+    }
+
+    /// Marks `hello` as received and stores the negotiated feature intersection on the active connection
+    /// matching `(device_id, session_id)` (`PR-58`, `PR-122`, `PR-149`).
+    pub fn mark_hello(&self, device_id: &Id, session_id: &Id, negotiated_features: BTreeSet<String>, now_wall_ms: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.active.get_mut(device_id)
+            && entry.session_id == *session_id
+        {
+            entry.hello_received = true;
+            entry.negotiated_features = negotiated_features;
+            entry.last_seen_ms = now_wall_ms;
+        }
+    }
+
+    /// Updates the in-memory `last_seen_ms` timestamp for the active connection matching `(device_id,
+    /// session_id)` (`PR-63`, `MT-40`).
+    pub fn touch_seen(&self, device_id: &Id, session_id: &Id, now_wall_ms: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.active.get_mut(device_id)
+            && entry.session_id == *session_id
+        {
+            entry.last_seen_ms = now_wall_ms;
+        }
+    }
+
+    /// Removes a connection on teardown.
+    ///
+    /// Removes the device's active mapping **if and only if** it still points to `session_id`, and removes
+    /// any matching `superseded` entry (`PR-145`, `PR-160`). A displaced connection closing late therefore
+    /// never clears a newer live connection.
+    pub fn unregister(&self, tenant_id: &Id, device_id: &Id, session_id: &Id) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed_active = inner.active.get(device_id).is_some_and(|entry| entry.session_id == *session_id);
+        if removed_active {
+            let _ = inner.active.remove(device_id);
+        }
+        if let Some(list) = inner.superseded.get_mut(device_id) {
+            list.retain(|entry| entry.session_id != *session_id);
+            if list.is_empty() {
+                let _ = inner.superseded.remove(device_id);
+            }
+        }
+        let still_present = inner.active.contains_key(device_id) || inner.superseded.contains_key(device_id);
+        if !still_present && let Some(devices) = inner.by_tenant.get_mut(tenant_id) {
+            let _ = devices.remove(device_id);
+            if devices.is_empty() {
+                let _ = inner.by_tenant.remove(tenant_id);
+            }
+        }
+    }
+
+    /// Signals `Revoked` (`4403`) on both the active connection and any superseded connection still in its
+    /// 5-second ping window for `device_id` inside `tenant_id` (`PR-110`, `PR-134`, `PR-160`).
+    ///
+    /// Returns the number of connections signalled. Never blocks.
+    pub fn revoke_device(&self, tenant_id: &Id, device_id: &Id) -> usize {
+        let signals = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut out = Vec::new();
+            if let Some(entry) = inner.active.get(device_id)
+                && entry.tenant_id == *tenant_id
+            {
+                out.push(entry.signal.clone());
+            }
+            if let Some(list) = inner.superseded.get(device_id) {
+                for entry in list {
+                    if entry.tenant_id == *tenant_id {
+                        out.push(entry.signal.clone());
+                    }
+                }
+            }
+            out
+        };
+        let count = signals.len();
+        for signal in signals {
+            signal.trigger(ControlSignal::Revoked);
+        }
+        count
+    }
+
+    /// Signals `Revoked` (`4403`) on every active and superseded connection belonging to `tenant_id`
+    /// (`MT-97`, `PR-160`). Returns the number of connections signalled. Never blocks.
+    pub fn revoke_tenant(&self, tenant_id: &Id) -> usize {
+        let signals = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut out = Vec::new();
+            if let Some(devices) = inner.by_tenant.get(tenant_id) {
+                for device_id in devices {
+                    if let Some(entry) = inner.active.get(device_id)
+                        && entry.tenant_id == *tenant_id
+                    {
+                        out.push(entry.signal.clone());
+                    }
+                    if let Some(list) = inner.superseded.get(device_id) {
+                        for entry in list {
+                            if entry.tenant_id == *tenant_id {
+                                out.push(entry.signal.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let count = signals.len();
+        for signal in signals {
+            signal.trigger(ControlSignal::Revoked);
+        }
+        count
+    }
+
+    /// Enqueues an unsolicited [`ServerFrame`] (`re: None`) onto a connected device's bounded outbound queue
+    /// without blocking.
+    ///
+    /// Enforces `PR-56` (rejects reply frames with [`ChannelSendError::InvalidFrame`]), `PR-58` (no server
+    /// work before `hello`), `PR-122` / `PR-149` (no unnegotiated feature frames and no full `job.offer`
+    /// without `job.start-grant`), and `PR-115` (if the bounded queue of 64 frames is full, signals
+    /// [`ControlSignal::QueueOverflow`] so the connection closes with `bye` + `4429`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelSendError`] without blocking the caller or disturbing any other connection.
+    pub fn send_frame(&self, device_id: &Id, frame: ServerFrame) -> Result<(), ChannelSendError> {
+        self.enqueue(device_id, None, frame)
+    }
+
+    /// Enqueues a reply [`ServerFrame`] (`re: Some(re_seq)`) onto a connected device's bounded outbound queue
+    /// without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelSendError`] without blocking the caller or disturbing any other connection.
+    pub fn send_reply(&self, device_id: &Id, re_seq: u64, frame: ServerFrame) -> Result<(), ChannelSendError> {
+        self.enqueue(device_id, Some(re_seq), frame)
+    }
+
+    fn enqueue(&self, device_id: &Id, re: Option<u64>, frame: ServerFrame) -> Result<(), ChannelSendError> {
+        if is_reply_frame(&frame) != re.is_some() {
+            return Err(ChannelSendError::InvalidFrame);
+        }
+        let (outbound, signal) = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = inner.active.get(device_id) else {
+                return Err(ChannelSendError::NotConnected);
+            };
+            if !entry.hello_received {
+                return Err(ChannelSendError::AwaitingHello);
+            }
+            if let Some(feature) = frame.feature()
+                && !entry.negotiated_features.contains(feature)
+            {
+                return Err(ChannelSendError::FeatureNotNegotiated);
+            }
+            // PR-145, PR-149: never send a full executable job offer unless `job.start-grant` is in force.
+            if matches!(frame, ServerFrame::JobOffer(JobOffer::Full(_)))
+                && !entry.negotiated_features.contains(START_GRANT_FEATURE)
+            {
+                return Err(ChannelSendError::FeatureNotNegotiated);
+            }
+            (entry.outbound.clone(), entry.signal.clone())
+        };
+
+        match outbound.try_send(QueuedFrame { re, frame }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                signal.trigger(ControlSignal::QueueOverflow);
+                Err(ChannelSendError::QueueFull)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ChannelSendError::NotConnected),
+        }
+    }
+
+    /// Returns a snapshot of the active connection for `device_id`, if any.
+    #[must_use]
+    pub fn connection_info(&self, device_id: &Id) -> Option<LiveConnectionInfo> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.active.get(device_id).map(|entry| LiveConnectionInfo {
+            session_id: entry.session_id.clone(),
+            tenant_id: entry.tenant_id.clone(),
+            protocol_version: entry.protocol_version,
+            hello_received: entry.hello_received,
+            negotiated_features: entry.negotiated_features.clone(),
+            last_seen_ms: entry.last_seen_ms,
+        })
+    }
+
+    /// Number of currently registered active device connections.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).active.len()
+    }
+
+    /// Number of currently tracked superseded connections in their 5-second probe window.
+    #[must_use]
+    pub fn superseded_count(&self) -> usize {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).superseded.values().map(Vec::len).sum()
+    }
+}
+
+/// Exhaustively classifies whether a [`ServerFrame`] is a reply (`PR-56`, `PR-61`, `PR-116`, `PR-153`, `PR-164`).
+const fn is_reply_frame(frame: &ServerFrame) -> bool {
+    match frame {
+        ServerFrame::HeartbeatAck(_)
+        | ServerFrame::Error(_)
+        | ServerFrame::JobStartGrant(_)
+        | ServerFrame::JobStartRefusal(_)
+        | ServerFrame::InventoryAck(_) => true,
+        ServerFrame::JobOffer(_)
+        | ServerFrame::JobOutputAck(_)
+        | ServerFrame::JobResultAck(_)
+        | ServerFrame::JobCancel(_)
+        | ServerFrame::PolicySet(_)
+        | ServerFrame::UpdateOffer(_)
+        | ServerFrame::Bye(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ownrmm_proto::channel::{HeartbeatAck, ServerFrame};
+    use ownrmm_proto::encoding::FixedBytes;
+    use ownrmm_proto::job::{JobRef, StartGrant, StartNonce};
+
+    use super::*;
+
+    fn id(n: u8) -> Id {
+        Id::from_bytes([n; 16])
+    }
+
+    #[test]
+    fn pr_51_pr_160_late_unregister_of_displaced_connection_preserves_new_live_mapping() {
+        let reg = ChannelRegistry::new(64, 600_000, 3, 16);
+        let (tenant, device) = (id(1), id(2));
+        let (s1, s2) = (id(10), id(11));
+
+        let (_rx1, sig1, r1) = reg.register(tenant.clone(), device.clone(), s1.clone(), 1, 1000, 100);
+        assert!(r1.displaced.is_none());
+        assert_eq!((reg.active_count(), reg.superseded_count()), (1, 0));
+
+        let (_rx2, sig2, r2) = reg.register(tenant.clone(), device.clone(), s2.clone(), 1, 2000, 200);
+        let disp = r2.displaced.expect("displaced");
+        assert_eq!(disp.previous_session_id, s1);
+        assert_eq!((disp.replacements_in_window, disp.rapid_replace_triggered), (1, false));
+        assert_eq!((reg.active_count(), reg.superseded_count()), (1, 1));
+        assert!(matches!(sig1.current(), Some(ControlSignal::Displaced { .. })));
+        assert_eq!(sig2.current(), None);
+
+        // Late close of C1 removes only superseded C1 and keeps C2 active.
+        reg.unregister(&tenant, &device, &s1);
+        assert_eq!((reg.active_count(), reg.superseded_count()), (1, 0));
+        assert_eq!(reg.connection_info(&device).expect("C2 live").session_id, s2);
+    }
+
+    #[test]
+    fn pr_110_pr_160_revoke_signals_both_active_and_superseded_and_preempts_displaced() {
+        let reg = ChannelRegistry::new(64, 600_000, 3, 16);
+        let (tenant, device) = (id(1), id(2));
+        let (s1, s2) = (id(10), id(11));
+
+        let (_rx1, sig1, _) = reg.register(tenant.clone(), device.clone(), s1.clone(), 1, 1000, 100);
+        let (_rx2, sig2, _) = reg.register(tenant.clone(), device.clone(), s2.clone(), 1, 2000, 200);
+        assert!(matches!(sig1.current(), Some(ControlSignal::Displaced { .. })));
+
+        // Wrong tenant cannot revoke.
+        assert_eq!(reg.revoke_device(&id(99), &device), 0);
+        assert!(!sig1.is_revoked() && !sig2.is_revoked());
+
+        // Right tenant revokes BOTH active C2 and superseded C1.
+        assert_eq!(reg.revoke_device(&tenant, &device), 2);
+        assert!(sig1.is_revoked());
+        assert!(sig2.is_revoked());
+    }
+
+    #[test]
+    fn pr_51_pr_160_rapid_replace_triggers_at_third_in_window_and_tracker_is_bounded() {
+        let reg = ChannelRegistry::new(64, 600_000, 3, 2);
+        let tenant = id(1);
+        let device = id(2);
+        let _ = reg.register(tenant.clone(), device.clone(), id(10), 1, 1000, 0);
+        let (_, _, r1) = reg.register(tenant.clone(), device.clone(), id(11), 1, 1000, 1_000);
+        assert_eq!(
+            r1.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
+            Some((1, false))
+        );
+        let (_, _, r2) = reg.register(tenant.clone(), device.clone(), id(12), 1, 1000, 2_000);
+        assert_eq!(
+            r2.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
+            Some((2, false))
+        );
+        let (_, _, r3) = reg.register(tenant.clone(), device.clone(), id(13), 1, 1000, 599_999);
+        assert_eq!(
+            r3.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
+            Some((3, true))
+        );
+
+        // After 10 minutes pass since all three replacements, the window resets cleanly.
+        let (_, _, r4) = reg.register(tenant.clone(), device.clone(), id(14), 1, 1000, 1_200_000);
+        assert_eq!(
+            r4.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
+            Some((1, false))
+        );
+
+        // Capacity bound (2 devices) never grows past 2.
+        for dev in [id(3), id(4), id(5)] {
+            let _ = reg.register(tenant.clone(), dev.clone(), id(20), 1, 1000, 1_200_001);
+            let _ = reg.register(tenant.clone(), dev, id(21), 1, 1000, 1_200_002);
+        }
+        assert!(reg.inner.lock().unwrap_or_else(PoisonError::into_inner).replacements.entries.len() <= 2);
+    }
+
+    #[test]
+    fn pr_58_pr_115_pr_122_pr_149_send_frame_checks_hello_features_and_queue_overflow() {
+        let reg = ChannelRegistry::new(2, 600_000, 3, 16);
+        let (tenant, device, session) = (id(1), id(2), id(10));
+        let (_rx, sig, _) = reg.register(tenant, device.clone(), session.clone(), 1, 1000, 100);
+
+        // PR-56: reply frames must use `send_reply`, not `send_frame`.
+        assert_eq!(
+            reg.send_frame(&device, ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: 1 })),
+            Err(ChannelSendError::InvalidFrame)
+        );
+        assert_eq!(
+            reg.send_reply(&device, 1, ServerFrame::JobCancel(JobRef { job_id: id(8) })),
+            Err(ChannelSendError::InvalidFrame)
+        );
+
+        // PR-58: before hello, send_frame refuses.
+        assert_eq!(
+            reg.send_frame(&device, ServerFrame::JobCancel(JobRef { job_id: id(8) })),
+            Err(ChannelSendError::AwaitingHello)
+        );
+
+        // After hello without `job.start-grant`, feature frames are refused (PR-122, PR-149).
+        reg.mark_hello(&device, &session, BTreeSet::new(), 1100);
+        assert_eq!(
+            reg.send_reply(
+                &device,
+                2,
+                ServerFrame::JobStartGrant(StartGrant { job_id: id(9), nonce: StartNonce(FixedBytes([1; 32])) })
+            ),
+            Err(ChannelSendError::FeatureNotNegotiated)
+        );
+
+        // Fill outbound queue (capacity 2); third send returns QueueFull and triggers QueueOverflow (PR-115).
+        assert_eq!(reg.send_frame(&device, ServerFrame::JobCancel(JobRef { job_id: id(1) })), Ok(()));
+        assert_eq!(reg.send_reply(&device, 1, ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: 2 })), Ok(()));
+        assert_eq!(
+            reg.send_frame(&device, ServerFrame::JobCancel(JobRef { job_id: id(3) })),
+            Err(ChannelSendError::QueueFull)
+        );
+        assert_eq!(sig.current(), Some(ControlSignal::QueueOverflow));
+    }
+
+    #[test]
+    fn pr_160_replacement_tracker_bounds_per_device_queue_length() {
+        let reg = ChannelRegistry::new(64, 600_000, 3, 16);
+        let (tenant, device) = (id(1), id(2));
+        let _ = reg.register(tenant.clone(), device.clone(), id(10), 1, 1000, 0);
+        for i in 1u64..=200 {
+            let sid = Id::from_bytes(u128::from(i).to_be_bytes());
+            let (_, _, r) = reg.register(tenant.clone(), device.clone(), sid, 1, 1000, i);
+            if i >= 3 {
+                assert!(r.displaced.expect("disp").rapid_replace_triggered);
+            }
+        }
+        let len = reg
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replacements
+            .entries
+            .get(&device)
+            .expect("entry")
+            .len();
+        assert!(len <= 64, "per-device queue must stay bounded, got {len}");
+    }
+}

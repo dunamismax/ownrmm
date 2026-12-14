@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use ownrmm_db::Db;
 use ownrmm_db::credentials::{Decoy, PasswordHash};
+use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -125,7 +126,11 @@ pub(crate) async fn start_with_routes(
     // An assertion whose checks end before its signature costs one verification all the same, against a key
     // that is nobody's (OA-42).
     let passkey_decoy = Decoy::new(&random_bytes().map_err(StartError::Entropy)?);
-    let state = AppState::new(config, bounds, db.clone(), log.clone(), salt, decoy_hash, passkey_decoy);
+    // An agent channel handshake claiming an unknown device still verifies against a fixed dummy key (PR-48).
+    let handshake_dummy_key =
+        SigningKey::from_seed(KeyFamily::Device, &random_bytes().map_err(StartError::Entropy)?).public_key();
+    let state =
+        AppState::new(config, bounds, db.clone(), log.clone(), salt, decoy_hash, passkey_decoy, handshake_dummy_key);
 
     // Both addresses are bound before either is served, so a port that is taken stops the start whole.
     let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
@@ -138,12 +143,16 @@ pub(crate) async fn start_with_routes(
         (Listener::Operator, operator_socket, operator, operator_routes, bounds.operator_connections),
     ] {
         let app = guard::app(routes, listener, state.clone());
+        let upgrade_timeout = match listener {
+            Listener::Agent => bounds.agent_upgrade_timeout,
+            Listener::Operator => bounds.upgrade_timeout,
+        };
         let serving = Serving {
             listener,
             max_connections,
             header_timeout: bounds.header_timeout,
             waiting: state.room(Stage::Headers, listener).clone(),
-            upgrade_timeout: bounds.upgrade_timeout,
+            upgrade_timeout,
             upgrades: state.room(Stage::Upgrade, listener).clone(),
             closing: closing_seen.clone(),
             log: log.clone(),

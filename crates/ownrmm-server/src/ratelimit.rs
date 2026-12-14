@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::sync::Semaphore;
 
 use crate::client::ClientKey;
 
@@ -204,6 +206,9 @@ impl LockoutRule {
     /// Refused enrollments from one client address: 10 in 10 minutes, then `429` for 10 full minutes
     /// (600,000 ms) from the tenth refusal (`docs/spec/protocol.md`, section 16 and PR-159).
     pub const ENROLL_REFUSALS: Self = Self { limit: 10, window_ms: 10 * MINUTE_MS, lockout_ms: 10 * MINUTE_MS };
+    /// Failed handshakes from one client address: 30 in 1 minute, after which handshakes from that address
+    /// are slowed to two at a time for 1 full minute (`docs/spec/protocol.md`, section 16).
+    pub const HANDSHAKE_FAILURES: Self = Self { limit: 30, window_ms: MINUTE_MS, lockout_ms: MINUTE_MS };
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -371,6 +376,130 @@ impl LockoutLimiter {
     #[must_use]
     pub fn remembered(&self) -> usize {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).entries.len()
+    }
+}
+
+/// Per-address slowdown for failed handshakes (`docs/spec/protocol.md`, section 16).
+///
+/// Once an address records 30 failed handshakes in a minute, handshakes from that address are taken at most
+/// `slow_concurrency` (2) at a time for 1 full minute rather than refused with `429`, so one broken machine
+/// cannot lock out every honest machine behind the same NAT.
+pub struct HandshakeThrottle {
+    failures: LockoutLimiter,
+    slow_concurrency: usize,
+    capacity: usize,
+    gates: Mutex<HashMap<ClientKey, Arc<Semaphore>>>,
+    strangers_gate: Arc<Semaphore>,
+}
+
+impl fmt::Debug for HandshakeThrottle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandshakeThrottle")
+            .field("rule", &self.failures.rule())
+            .field("slow_concurrency", &self.slow_concurrency)
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HandshakeThrottle {
+    /// Creates a throttle enforcing `rule`, slowing triggered addresses to `slow_concurrency` (at least 1).
+    #[must_use]
+    pub fn new(rule: LockoutRule, slow_concurrency: usize, capacity: usize) -> Self {
+        let slow_concurrency = slow_concurrency.max(1);
+        Self {
+            failures: LockoutLimiter::new(rule, capacity),
+            slow_concurrency,
+            capacity: capacity.max(1),
+            gates: Mutex::new(HashMap::new()),
+            strangers_gate: Arc::new(Semaphore::new(slow_concurrency)),
+        }
+    }
+
+    /// Records one failed handshake for `key` at monotonic time `now_ms`.
+    pub fn record_failure(&self, key: ClientKey, now_ms: u64) {
+        self.failures.record(key, now_ms);
+    }
+
+    /// Returns a concurrency gate if `key` is currently slowed at `now_ms`, or `None` if it is within its
+    /// failure budget.
+    #[must_use]
+    pub fn slow_gate(&self, key: ClientKey, now_ms: u64) -> Option<Arc<Semaphore>> {
+        if matches!(self.failures.peek(key, now_ms), Decision::Allowed) {
+            return None;
+        }
+        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(gate) = gates.get(&key) {
+            return Some(gate.clone());
+        }
+        if gates.len() >= self.capacity {
+            let max_permits = self.slow_concurrency;
+            gates.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() < max_permits);
+        }
+        if gates.len() >= self.capacity {
+            return Some(self.strangers_gate.clone());
+        }
+        let sem = Arc::new(Semaphore::new(self.slow_concurrency));
+        gates.insert(key, sem.clone());
+        Some(sem)
+    }
+
+    /// Removes idle gate entries for `key` once no handshake holds or awaits them.
+    pub fn release_if_idle(&self, key: ClientKey) {
+        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sem) = gates.get(&key)
+            && Arc::strong_count(sem) == 1
+            && sem.available_permits() == self.slow_concurrency
+        {
+            let _ = gates.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_gates(&self) -> usize {
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+}
+
+/// Exact integer token bucket for per-connection frame rate limits (`docs/spec/protocol.md`, section 16).
+///
+/// Tracks millitokens (`1 frame = 1,000 millitokens`), refilling `elapsed_ms * sustained_per_sec` up to
+/// `burst * 1,000`, so `20/s` sustained refills 1 frame every 50 ms with zero rounding drift.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameRateLimiter {
+    sustained_per_sec: u64,
+    capacity_milli: u64,
+    tokens_milli: u64,
+    last_ms: u64,
+}
+
+impl FrameRateLimiter {
+    /// Creates a full bucket with `sustained_per_sec` refill rate and `burst` capacity at `now_ms`.
+    #[must_use]
+    pub fn new(sustained_per_sec: u32, burst: u32, now_ms: u64) -> Self {
+        let capacity_milli = u64::from(burst.max(1)).saturating_mul(1_000);
+        Self {
+            sustained_per_sec: u64::from(sustained_per_sec.max(1)),
+            capacity_milli,
+            tokens_milli: capacity_milli,
+            last_ms: now_ms,
+        }
+    }
+
+    /// Consumes one frame token at monotonic time `now_ms`. Returns `true` if allowed, `false` if exceeded.
+    pub fn admit(&mut self, now_ms: u64) -> bool {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        if elapsed > 0 {
+            let refill = elapsed.saturating_mul(self.sustained_per_sec);
+            self.tokens_milli = self.tokens_milli.saturating_add(refill).min(self.capacity_milli);
+            self.last_ms = now_ms;
+        }
+        if self.tokens_milli >= 1_000 {
+            self.tokens_milli -= 1_000;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -595,5 +724,46 @@ mod tests {
         let zero = LockoutLimiter::new(LockoutRule { limit: 1, window_ms: 1_000, lockout_ms: 0 }, 4);
         zero.record(key(1), 100);
         assert_eq!(zero.peek(key(1), 100), Decision::Allowed);
+    }
+
+    #[test]
+    fn pr_114_handshake_throttle_slows_without_refusing_and_stays_bounded() {
+        let throttle = HandshakeThrottle::new(LockoutRule { limit: 2, window_ms: 60_000, lockout_ms: 60_000 }, 2, 2);
+        assert!(throttle.slow_gate(key(1), 0).is_none());
+        throttle.record_failure(key(1), 0);
+        assert!(throttle.slow_gate(key(1), 100).is_none());
+        throttle.record_failure(key(1), 1_000);
+
+        let gate = throttle.slow_gate(key(1), 1_000).expect("slowed after limit");
+        let p1 = gate.clone().try_acquire_owned().expect("first permit");
+        let p2 = gate.clone().try_acquire_owned().expect("second permit");
+        assert!(gate.clone().try_acquire_owned().is_err(), "third waits behind the two");
+        drop((p1, p2, gate));
+        throttle.release_if_idle(key(1));
+
+        // After 60 full seconds from the triggering failure, the address is no longer slowed.
+        assert!(throttle.slow_gate(key(1), 61_000).is_none());
+        // Another address is unaffected.
+        assert!(throttle.slow_gate(key(2), 1_000).is_none());
+    }
+
+    #[test]
+    fn frame_rate_limiter_enforces_exact_burst_and_sustained_rate() {
+        let mut rl = FrameRateLimiter::new(20, 64, 1_000);
+        // Full 64-frame burst succeeds at t = 1_000.
+        for _ in 0..64 {
+            assert!(rl.admit(1_000));
+        }
+        assert!(!rl.admit(1_000), "65th frame in burst is rate limited");
+        // 49 ms later: 980 millitokens < 1_000 -> still limited.
+        assert!(!rl.admit(1_049));
+        // 50 ms later: 1_000 millitokens -> exactly 1 frame allowed.
+        assert!(rl.admit(1_050));
+        assert!(!rl.admit(1_050));
+        // 1 full second later: exactly 20 frames allowed.
+        for _ in 0..20 {
+            assert!(rl.admit(2_050));
+        }
+        assert!(!rl.admit(2_050));
     }
 }

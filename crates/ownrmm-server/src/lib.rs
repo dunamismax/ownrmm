@@ -30,7 +30,8 @@
 //! credentials with; and [`ceremony`], the cookie and the options a ceremony's two requests share.
 //!
 //! `P1.3c` built the tenant list, site and enrollment-token APIs: [`tenants::list`], [`sites`] and
-//! [`enrollment_tokens`]. `P1.3d` added device enrollment on the agent listener: [`enroll`].
+//! [`enrollment_tokens`]. `P1.3d` added device enrollment on the agent listener: [`enroll`]. `P1.3e` added
+//! the authenticated agent WebSocket channel: [`ws`], [`registry`] and [`channel`].
 //!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
@@ -40,6 +41,7 @@ pub mod account;
 pub mod audit_log;
 pub mod authz;
 pub mod ceremony;
+pub mod channel;
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -54,6 +56,7 @@ pub mod log;
 pub mod operators;
 pub mod password;
 pub mod ratelimit;
+pub mod registry;
 pub mod respond;
 pub mod room;
 pub mod routes;
@@ -65,6 +68,7 @@ pub mod sites;
 pub mod state;
 pub mod tenants;
 pub(crate) mod turns;
+pub mod ws;
 
 #[cfg(test)]
 mod tests;

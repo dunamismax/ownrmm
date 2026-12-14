@@ -929,7 +929,8 @@ mod integration {
             assert_eq!(actual_open, EXPECTED_OPEN, "open allowlist must match OA-70 exactly");
 
             // MT-101 / PR-162: exact agent-listener open allowlist; never present on the operator listener.
-            const EXPECTED_AGENT_OPEN: [(Verb, &str); 1] = [(Verb::Post, "/v1/agent/enroll")];
+            const EXPECTED_AGENT_OPEN: [(Verb, &str); 2] =
+                [(Verb::Post, "/v1/agent/enroll"), (Verb::Get, "/v1/agent/channel")];
             let actual_agent_open: Vec<(Verb, &str)> =
                 crate::routes::agent_routes().iter().map(|r| (r.verb, r.path)).collect();
             assert_eq!(actual_agent_open, EXPECTED_AGENT_OPEN, "agent routes must match MT-101 / PR-162 allowlist");

@@ -18,7 +18,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
-use crate::{account, audit_log, enroll, enrollment_tokens, health, operators, setup, signin, sites, tenants};
+use crate::{account, audit_log, channel, enroll, enrollment_tokens, health, operators, setup, signin, sites, tenants};
 
 /// The methods a route may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,11 +92,14 @@ where
     Route { verb, path, access, handler: gated }
 }
 
-/// The agent API's routes (MT-101, PR-162). Enrollment is `P1.3d`, the channel arrives with `P1.3e`, and
-/// release downloads with `P4.5`.
+/// The agent API's routes (MT-101, PR-162). Enrollment is `P1.3d`, the channel is `P1.3e`, and release
+/// downloads arrive with `P4.5`.
 #[must_use]
 pub fn agent_routes() -> Vec<Route> {
-    vec![route(Verb::Post, "/v1/agent/enroll", Access::Open, enroll::enroll)]
+    vec![
+        route(Verb::Post, "/v1/agent/enroll", Access::Open, enroll::enroll),
+        route(Verb::Get, "/v1/agent/channel", Access::Open, channel::upgrade),
+    ]
 }
 
 /// The operator API's routes.
@@ -266,7 +269,7 @@ mod tests {
 
         // An agent authenticates as a device, in its route's own way: no agent route asks for an operator,
         // and the agent allowlist is exact (MT-101, PR-162).
-        const AGENT_OPEN: [(Verb, &str); 1] = [(Verb::Post, "/v1/agent/enroll")];
+        const AGENT_OPEN: [(Verb, &str); 2] = [(Verb::Post, "/v1/agent/enroll"), (Verb::Get, "/v1/agent/channel")];
         let agent = agent_routes();
         assert!(agent.iter().all(|route| route.access == Access::Open));
         let agent_listed: Vec<_> = agent.iter().map(|route| (route.verb, route.path)).collect();
