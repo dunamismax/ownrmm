@@ -47,6 +47,8 @@ impl Rule {
     pub const HANDSHAKE_FAILURES: Self = Self { limit: 30, window_ms: MINUTE_MS };
     /// Sign-in attempts from one client address, whatever accounts they name: 10 in 5 minutes (TM-25).
     pub const SIGN_IN_CLIENT: Self = Self { limit: 10, window_ms: 5 * MINUTE_MS };
+    /// Sign-in ceremonies begun from one client address: 30 in 5 minutes (OA-74).
+    pub const SIGN_IN_CEREMONIES: Self = Self { limit: 30, window_ms: 5 * MINUTE_MS };
     /// Sign-in attempts that name one account, whatever addresses they come from: 10 in 15 minutes (TM-25).
     pub const SIGN_IN_ACCOUNT: Self = Self { limit: 10, window_ms: 15 * MINUTE_MS };
     /// Step-up attempts by one operator, across their sessions: 10 in 5 minutes.

@@ -107,10 +107,14 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Get, "/healthz", Open, health::healthz),
         // Signing in, and the operator's own session.
         route(Verb::Post, "/api/v1/session", Open, signin::sign_in),
+        route(Verb::Post, "/api/v1/session/passkey/options", Open, signin::passkey_options),
+        route(Verb::Post, "/api/v1/session/passkey", Open, signin::passkey_sign_in),
         route(Verb::Get, "/api/v1/session", Session, signin::show),
         route(Verb::Delete, "/api/v1/session", Session, signin::sign_out),
         route(Verb::Post, "/api/v1/session/activity", Session, signin::activity),
         route(Verb::Post, "/api/v1/session/step-up", Session, signin::step_up),
+        route(Verb::Post, "/api/v1/session/step-up/passkey/options", Session, signin::step_up_passkey_options),
+        route(Verb::Post, "/api/v1/session/step-up/passkey", Session, signin::step_up_passkey),
         // The operator's own credentials and factors (OA-36 to OA-40, OA-70).
         route(Verb::Get, "/api/v1/account/factors", Session, account::factors),
         route(Verb::Put, "/api/v1/account/password", action(Action::ChangeOwnCredentials), account::change_password),
@@ -201,9 +205,11 @@ mod tests {
         use crate::authz::Section;
 
         /// Every open route of the operator API, and nothing else is open (OA-70, OA-87).
-        const OPEN: [(Verb, &str); 7] = [
+        const OPEN: [(Verb, &str); 9] = [
             (Verb::Get, "/healthz"),
             (Verb::Post, "/api/v1/session"),
+            (Verb::Post, "/api/v1/session/passkey/options"),
+            (Verb::Post, "/api/v1/session/passkey"),
             (Verb::Post, "/api/v1/setup/passkey/options"),
             (Verb::Post, "/api/v1/setup/passkey"),
             (Verb::Post, "/api/v1/setup/passkey/confirm"),

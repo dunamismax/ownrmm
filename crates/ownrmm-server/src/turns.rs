@@ -507,6 +507,23 @@ impl<T: Ends> Kept<T> {
         });
         let _ = ending.await;
     }
+
+    /// Gives the transaction up and returns when its rollback has returned, keeping the turn this was begun
+    /// under: for a request that must record a refusal in a fresh transaction after rolling back its first,
+    /// without releasing its turn or asking for a second (MT-95). Until the rollback returns, the pool is
+    /// asked for nothing; if the caller is cancelled while waiting, the rollback task still drops the turn
+    /// once the database has answered.
+    pub(crate) async fn rolled_back_keeping_turn(mut self) -> Option<Turn> {
+        let Some(tx) = self.tx.take() else { return self.turn.take() };
+        let turn = self.turn.take();
+        let counted = turn.as_ref().map(|turn| Counted::begin(&turn.turns, |seen| &seen.ending));
+        let ending = tokio::spawn(async move {
+            let _ = tx.abandon().await;
+            drop(counted);
+            turn
+        });
+        ending.await.ok().flatten()
+    }
 }
 
 impl<T: Ends> Deref for Kept<T> {

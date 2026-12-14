@@ -14,6 +14,7 @@ mod health;
 mod lifecycle;
 mod lifetime;
 mod operators;
+mod passkeys;
 mod permissions;
 mod signin;
 mod turns;
@@ -82,7 +83,13 @@ pub(crate) fn quick_bounds() -> Bounds {
 /// sign-in and step-up have a test of their own.
 pub(crate) fn roomy_bounds() -> Bounds {
     let roomy = crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 };
-    Bounds { sign_in_client: roomy, sign_in_account: roomy, step_up_attempts: roomy, ..quick_bounds() }
+    Bounds {
+        sign_in_client: roomy,
+        sign_in_ceremonies: roomy,
+        sign_in_account: roomy,
+        step_up_attempts: roomy,
+        ..quick_bounds()
+    }
 }
 
 /// A server a test started, and everything it logged.

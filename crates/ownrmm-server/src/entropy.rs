@@ -88,6 +88,12 @@ impl Wall {
         self.stopped_ms.store(now, Ordering::Relaxed);
         now
     }
+
+    /// Stops this clock at a specific timestamp, for a test that replays dated fixtures (OA-83).
+    #[cfg(test)]
+    pub(crate) fn set_ms(&self, now_ms: u64) {
+        self.stopped_ms.store(now_ms, Ordering::Relaxed);
+    }
 }
 
 /// Time as the server reads it.

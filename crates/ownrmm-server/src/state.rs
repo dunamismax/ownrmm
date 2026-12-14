@@ -84,6 +84,8 @@ pub struct Bounds {
     pub drain_timeout: Duration,
     /// Sign-in attempts from one client address (TM-25).
     pub sign_in_client: Rule,
+    /// Sign-in ceremonies begun from one client address (OA-74).
+    pub sign_in_ceremonies: Rule,
     /// Sign-in attempts that name one account (TM-25).
     pub sign_in_account: Rule,
     /// Step-up attempts by one operator.
@@ -168,6 +170,7 @@ impl Default for Bounds {
             health_timeout: Duration::from_secs(2),
             drain_timeout: Duration::from_secs(10),
             sign_in_client: Rule::SIGN_IN_CLIENT,
+            sign_in_ceremonies: Rule::SIGN_IN_CEREMONIES,
             sign_in_account: Rule::SIGN_IN_ACCOUNT,
             step_up_attempts: Rule::STEP_UP_ATTEMPTS,
             session_lifetime: Duration::from_secs(12 * 60 * 60),
@@ -244,6 +247,7 @@ pub(crate) struct Shared {
     pub(crate) wall: Wall,
     pub(crate) sealing_keys: SealingKeys,
     pub(crate) sign_in_client: Limiter,
+    pub(crate) sign_in_ceremonies: Limiter,
     pub(crate) sign_in_account: Limiter,
     pub(crate) step_up_attempts: Limiter,
     /// Bounds the password hashes computed at once, and so the memory they take together.
@@ -261,6 +265,9 @@ pub(crate) struct Shared {
     /// A key that is nobody's, for the one verification an assertion costs when its checks end before the
     /// signature (OA-42).
     pub(crate) passkey_decoy: Decoy,
+    /// How many passkey sign-in and step-up assertion verifications (real or decoy) the server has computed
+    /// since it started: what the tests of OA-42 and OA-90 count.
+    pub(crate) passkey_verifications: AtomicU64,
     /// Requests that carry a setup token, by client address (OA-74).
     pub(crate) setup_requests: Limiter,
     /// Requests without the proxy's mark since the last log line about them, for each listener.
@@ -327,12 +334,14 @@ impl AppState {
             wall: Wall::default(),
             sealing_keys: config.sealing_keys.clone(),
             sign_in_client: Limiter::new(bounds.sign_in_client, bounds.limiter_keys),
+            sign_in_ceremonies: Limiter::new(bounds.sign_in_ceremonies, bounds.limiter_keys),
             sign_in_account: Limiter::new(bounds.sign_in_account, bounds.limiter_keys),
             step_up_attempts: Limiter::new(bounds.step_up_attempts, bounds.limiter_keys),
             password_turns: crate::password::Turns::new(bounds.password_checks_at_once),
             decoy_hash,
             relying_party,
             passkey_decoy,
+            passkey_verifications: AtomicU64::new(0),
             setup_requests: Limiter::new(bounds.setup_requests, bounds.limiter_keys),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
@@ -405,6 +414,7 @@ mod tests {
         assert_eq!(bounds.password_params, PasswordParams { memory_kib: 65_536, passes: 3, lanes: 4 });
         assert_eq!(bounds.password_checks_at_once, 2);
         // `docs/spec/operator-accounts.md`, OA-73 and OA-74.
+        assert_eq!(bounds.sign_in_ceremonies, Rule { limit: 30, window_ms: 300_000 });
         assert_eq!(bounds.setup_requests, Rule { limit: 10, window_ms: 300_000 });
         assert_eq!(
             (bounds.setup_token_lifetime, bounds.setup_token_lifetime_least, bounds.setup_token_lifetime_most),

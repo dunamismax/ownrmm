@@ -6,16 +6,18 @@
 //! and in `ownrmm-proto`, and by nothing here (OA-8).
 
 use std::fmt;
+use std::sync::atomic::Ordering;
 
 use axum::http::header::{HeaderValue, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use ownrmm_db::PlatformTx;
-use ownrmm_db::credentials::{PasskeyRoom, RelyingParty};
+use ownrmm_db::credentials::{AssertionCheck, PasskeyRoom, RelyingParty, VerifiedAssertion, verify_assertion};
 use ownrmm_db::platform::{Operator, Passkey};
 use ownrmm_proto::api::{
-    AttestationPreference, PasskeyAlgorithm, PasskeyAuthenticatorSelection, PasskeyCreationOptions, PasskeyDescriptor,
-    PasskeyParameters, PasskeyRelyingParty, PasskeyRequestOptions, PasskeyUser, PublicKeyType, Requirement,
+    AttestationPreference, CredentialJson, PasskeyAlgorithm, PasskeyAuthenticatorSelection, PasskeyCreationOptions,
+    PasskeyDescriptor, PasskeyParameters, PasskeyRelyingParty, PasskeyRequestOptions, PasskeyUser, PublicKeyType,
+    Requirement,
 };
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode, sha256};
 use ownrmm_proto::webauthn::Reason;
@@ -109,6 +111,28 @@ pub(crate) fn browser_for_beginning(headers: &HeaderMap) -> Result<Browser, Refu
 /// The relying party, or `404` where the operator origin has none (OA-3).
 pub(crate) fn relying_party(state: &Shared) -> Result<&RelyingParty, Refusal> {
     state.relying_party.as_ref().ok_or(Refusal::NotFound)
+}
+
+/// Verifies an assertion and counts the one signature verification `verify_assertion` always computes (OA-42).
+pub(crate) fn verify_passkey_assertion(
+    state: &Shared,
+    check: &AssertionCheck<'_>,
+    credential: &CredentialJson,
+) -> Result<VerifiedAssertion, Reason> {
+    state.passkey_verifications.fetch_add(1, Ordering::AcqRel);
+    verify_assertion(check, credential)
+}
+
+/// Spends the decoy verification for an attempt judged without `verify_assertion` (OA-42).
+pub(crate) fn spend_passkey_decoy(state: &Shared) {
+    state.passkey_verifications.fetch_add(1, Ordering::AcqRel);
+    state.passkey_decoy.spend();
+}
+
+/// Decodes a 16-byte WebAuthn user handle into an operator identifier (OA-4). Any other length names nobody.
+#[must_use]
+pub(crate) fn id_from_handle(handle: Option<&[u8]>) -> Option<Id> {
+    handle.and_then(|bytes| <[u8; 16]>::try_from(bytes).ok()).map(Id::from_bytes)
 }
 
 /// How a refused registration or confirmation is answered: `400 passkey_refused` without the reason, and

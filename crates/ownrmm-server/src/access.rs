@@ -58,7 +58,7 @@ use crate::client::ClientKey;
 use crate::respond::Refusal;
 use crate::session::{Limits, Signed, authenticate, database_refusal, renew};
 use crate::state::{AppState, Listener, Shared};
-use crate::turns::{Ends, Kept};
+use crate::turns::{Ends, Kept, Turn};
 
 /// The name of the path parameter that names a route's tenant.
 pub const TENANT_PARAMETER: &str = "tenant_id";
@@ -158,6 +158,16 @@ pub(crate) struct Change<T: Ends> {
     standing: Standing,
 }
 
+/// The outcome of [`Change::commit_ceremony_or_keep_turn`].
+pub(crate) enum CeremonyCommit {
+    /// The ceremony was still in its lifetime after the audit head lock and the change committed.
+    Committed,
+    /// The ceremony was outside `[begun_ms, expires_ms)` after the audit head lock; the transaction was
+    /// rolled back and its operator's turn is returned so the caller can record a refusal without taking a
+    /// second turn (MT-95).
+    Expired(Turn),
+}
+
 impl<T: Ends> Change<T> {
     /// Commits the change, if its authority still holds when nothing is left to wait for (MT-95, "Before
     /// the commit"). The audit chain heads are locked, the clock is read again, and the session's limits
@@ -190,6 +200,30 @@ impl<T: Ends> Change<T> {
         self.commit_checked(state, Some((begun_ms, expires_ms, refusal))).await
     }
 
+    /// [`Change::commit_ceremony`], returning the held [`Turn`] after rolling back when the ceremony is
+    /// outside `[begun_ms, expires_ms)` at the last lock, so a caller that records a refusal in a fresh
+    /// transaction does not take a second turn (MT-95, OA-13, OA-77).
+    ///
+    /// # Errors
+    ///
+    /// As [`Change::commit`] when the session ended, the proof went stale, or the database failed.
+    pub(crate) async fn commit_ceremony_or_keep_turn(
+        mut self,
+        state: &Shared,
+        begun_ms: u64,
+        expires_ms: u64,
+    ) -> Result<CeremonyCommit, Refusal> {
+        self.tx.lock_heads().await.map_err(|error| database_refusal(state, &error))?;
+        let now_ms = state.wall.now_ms();
+        self.standing.at(now_ms)?;
+        if now_ms < begun_ms || now_ms >= expires_ms {
+            let turn = self.tx.rolled_back_keeping_turn().await.ok_or(Refusal::Internal)?;
+            return Ok(CeremonyCommit::Expired(turn));
+        }
+        self.tx.commit(state).await?;
+        Ok(CeremonyCommit::Committed)
+    }
+
     async fn commit_checked(mut self, state: &Shared, ceremony: Option<(u64, u64, Refusal)>) -> Result<(), Refusal> {
         self.tx.lock_heads().await.map_err(|error| database_refusal(state, &error))?;
         let now_ms = state.wall.now_ms();
@@ -197,6 +231,9 @@ impl<T: Ends> Change<T> {
         if let Some((begun_ms, expires_ms, refusal)) = ceremony
             && (now_ms < begun_ms || now_ms >= expires_ms)
         {
+            // Finish the rollback before returning so a caller that records a refusal asks the pool for
+            // nothing while holding an operator's row or turn (MT-95, OA-77).
+            self.tx.rolled_back().await;
             return Err(refusal);
         }
         // From here the request's end cannot stop the commit or free the turn before its answer.
@@ -227,8 +264,16 @@ impl Signed {
     ///
     /// [`Refusal::Unauthenticated`] when the session has ended, by any cause, or a database failure.
     pub(crate) async fn change(&self, state: &Shared) -> Result<Change<PlatformTx>, Refusal> {
+        let turn = state.turns.take(&self.session.operator.id).await?;
+        self.change_with_turn(state, turn).await
+    }
+
+    /// As [`Signed::change`], reusing the operator's turn this request already holds after rolling back its
+    /// first transaction (MT-95: a request takes one turn at most).
+    pub(crate) async fn change_with_turn(&self, state: &Shared, turn: Turn) -> Result<Change<PlatformTx>, Refusal> {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
-        let mut tx = platform_transaction(state, &self.session.operator.id).await?;
+        let raw = PlatformTx::begin(&state.db).await.map_err(failed)?;
+        let mut tx = Kept::new(raw, Some(turn));
         let session = tx
             .lock_actor(&self.session.operator.id, &self.session.id)
             .await

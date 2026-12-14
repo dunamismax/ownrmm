@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-14 (after `P1.2i` server side landed)
+
+**2026-12-14 · `P1.3a` closed: tenant lifecycle, site, enrollment and fleet contracts frozen.**
+
+- `docs/spec/multi-tenancy.md` gained `MT-100` to `MT-106` (paths, permissions, Q-46 secret-return rules for enrollment tokens, pagination and cursors for sites, tokens, devices and the fleet view, per-tenant storage bounds, lock orders including exclusive tenant lock on site create/rename/delete and token create, and every audit delta), and `docs/spec/protocol.md` gained `PR-159` to `PR-162` (exact open-route allowlists for both listeners, enrollment and handshake failure/lockout accounting including 10 full minutes after the tenth refusal, the durable `duplicate_identity` alert written atomically with `device.duplicate_identity`, and channel/revocation audit deltas). Section 10's permission table stayed untouched.
+- `crates/ownrmm-proto/src/api.rs` and `channel.rs` gained all site, enrollment token, device, tenant-summary, archive and fleet wire types (`CreateSiteRequest`, `RenameSiteRequest`, `SiteInfo`, `CreateEnrollmentTokenRequest`, `EnrollmentTokenInfo`, `CreatedEnrollmentToken` with secret-free manual `Debug`, `DeviceRing`, `DeviceSummary`, `DeviceInfo`, `TenantSummary`, `ArchivedTenant`, `FleetDeviceInfo`, `Capability` TS export), and `web/src/lib/api/types.ts` was regenerated.
+- A fresh-context second reader (Q-87) walked ten adversarial cases against both specs; all 7 holes and 6 precision items were applied and recorded in both specs, and the schema/storage handoff items are noted under `P1.3b`. Two non-blocking defaults were recorded as `Q-95` (`409 conflict` for a non-`super_admin` fleet view over 50 active tenants) and `Q-96` (MT-104 per-tenant storage bounds).
+- **Evidence** (owner's Mac, PostgreSQL 18.7, database required): `cargo fmt --check`, workspace + `ownrmm-proto --all-features` clippy, `cargo test --workspace --locked` (`ownrmm-proto` 121, `ownrmm-db` 99, `ownrmm-server` 154+7, `ownrmm-cli` 13, `ownrmm-agent-core` 2), `cargo test -p ownrmm-proto --all-features --locked` (121), `./scripts/check-workspace.sh`, and `web/` `pnpm check && pnpm lint && pnpm test && pnpm build && pnpm e2e --project chromium` (75 unit, 12 Chromium passed, 3 `@server` skipped). **Next:** `P1.3b` (Tracks P and D), `P1.4b` (Tracks P and D), or `P1.6a` (Track P).
+
 ## Step moved from `BUILD.md` on 2026-12-14 (`P1.6a` closed)
 
 - [x] **P1.6a · Define inventory** · Track P · Depends on: P1.3a (closed)

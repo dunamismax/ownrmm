@@ -45,6 +45,9 @@ pub enum NameKind {
     Account = 0xa1,
     /// An operator's identifier.
     Operator = 0xa2,
+    /// A passkey assertion's user handle bytes when nothing names an operator (OA-74). Kept apart from
+    /// [`Self::Account`] so raw handle bytes cannot collide with an operator's e-mail address.
+    UserHandle = 0xa3,
 }
 
 /// A client address as a rate limit knows it: the first 16 bytes of SHA-256 over the salt and the address.
@@ -224,5 +227,17 @@ mod tests {
         assert!(!mark.matches(&salt, secret.to_uppercase().as_bytes()));
         assert!(!mark.matches(&salt, &[b'a'; 4096]));
         assert!(!format!("{mark:?}").contains("proxy-mark"));
+    }
+
+    #[test]
+    fn oa_74_name_kinds_keep_accounts_operators_and_user_handles_apart() {
+        let salt = Salt::new([5; 32]);
+        let bytes = b"ada@example.test";
+        let account = ClientKey::of_name(&salt, NameKind::Account, bytes);
+        let operator = ClientKey::of_name(&salt, NameKind::Operator, bytes);
+        let handle = ClientKey::of_name(&salt, NameKind::UserHandle, bytes);
+        assert_ne!(account, operator);
+        assert_ne!(account, handle);
+        assert_ne!(operator, handle);
     }
 }
