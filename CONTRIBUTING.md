@@ -122,6 +122,7 @@ cargo test -p ownrmm-db --locked
 | `OWNRMM_AGENT_LISTEN`, `OWNRMM_OPERATOR_LISTEN` | Where each API listens: a loopback address and a port, such as `127.0.0.1:4431`. Anything but loopback is refused. |
 | `OWNRMM_AGENT_PROXY_SECRET`, `OWNRMM_OPERATOR_PROXY_SECRET` | The mark the reverse proxy adds to each listener's requests: 32 to 128 visible ASCII characters, and two different values. Secrets. |
 | `OWNRMM_OPERATOR_ORIGIN` | The console's origin, exactly as a browser writes it in `Origin`: `https://rmm.example.com`. `http` is accepted for `localhost` and `127.0.0.1` alone. |
+| `OWNRMM_AGENT_ORIGIN` | The agent origin's lowercase DNS hostname, matched against signed `audience` claims (PR-31, PR-33, PR-47), such as `rmm-agent.example.com` or `agent.localhost`. Must differ from `OWNRMM_OPERATOR_ORIGIN`'s host (D-16). |
 | `OWNRMM_SEALING_KEYS` | The keys that seal what the database must give back, such as a TOTP seed: `version:key` entries separated by commas, each key 32 bytes as 64 lower-case hexadecimal characters. A secret. `ownrmm-cli bootstrap` reads it too. Losing it loses every sealed value ([docs/security.md](docs/security.md#15-secrets-at-rest)). |
 
 To run it on your own machine, against a throwaway database that is provisioned and migrated as the host's would be:
@@ -134,6 +135,7 @@ unset DATABASE_URL                                       # or the next build che
 export OWNRMM_AGENT_LISTEN=127.0.0.1:4431 OWNRMM_OPERATOR_LISTEN=127.0.0.1:4432
 export OWNRMM_AGENT_PROXY_SECRET="$(openssl rand -hex 24)" OWNRMM_OPERATOR_PROXY_SECRET="$(openssl rand -hex 24)"
 export OWNRMM_OPERATOR_ORIGIN=http://localhost:4197
+export OWNRMM_AGENT_ORIGIN=agent.localhost
 export OWNRMM_SEALING_KEYS="1:$(openssl rand -hex 32)"
 
 cargo run -p ownrmm-server --locked -- migrate           # applies pending migrations, as the migration role

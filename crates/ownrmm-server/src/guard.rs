@@ -20,6 +20,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
@@ -38,7 +39,7 @@ use crate::headers;
 use crate::log::{Level, Value};
 use crate::ratelimit::Decision;
 use crate::respond::Refusal;
-use crate::room::{Place, Stage};
+use crate::room::{Place, Room, Stage};
 use crate::routes::Route;
 use crate::state::{AppState, Listener, Shared};
 
@@ -220,14 +221,16 @@ impl std::error::Error for Cut {}
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A request's body while it arrives: the body itself, a place among the listener's arriving bodies, and
+/// A request's body while it arrives: the body itself, a lazy place among the listener's arriving bodies, and
 /// the time by which its last byte must have come.
 ///
 /// The guard puts this around the body of every request it lets through, so the two bounds hold whatever
 /// reads the body: a handler cannot wait on a client past the deadline, and a client cannot hold a place past
-/// it. The place is given back when the body has been read to its end or is dropped unread.
+/// it. The place is acquired on the first poll of the body, so a pre-body `429`, `404` or `405` never enters
+/// `Stage::Body` or displaces a legitimate arriving body, and is given back when the body ends or is dropped.
 struct Held {
     inner: Body,
+    room: Option<Arc<Room>>,
     place: Option<Place>,
     deadline: Pin<Box<Sleep>>,
 }
@@ -241,6 +244,11 @@ impl HttpBody for Held {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = &mut *self;
+        if this.place.is_none()
+            && let Some(room) = this.room.take()
+        {
+            this.place = Some(room.enter());
+        }
         match Pin::new(&mut this.inner).poll_frame(context) {
             Poll::Ready(None) => {
                 this.place = None;
@@ -272,14 +280,16 @@ impl HttpBody for Held {
     }
 }
 
-/// Gives a request that has a body its place and its deadline. A request with no body takes neither.
+/// Gives a request that has a body its deadline and lazy body-room membership. A request with no body takes
+/// neither, and a request refused before reading its body (such as pre-body `429` or `404`) never enters the
+/// body room.
 fn hold_body(gate: &Gate, request: Request) -> Request {
     if request.body().is_end_stream() {
         return request;
     }
-    let place = gate.state.room(Stage::Body, gate.listener).enter();
+    let room = gate.state.room(Stage::Body, gate.listener).clone();
     let deadline = Box::pin(tokio::time::sleep(gate.state.0.bounds.body_timeout));
-    request.map(|inner| Body::new(Held { inner, place: Some(place), deadline }))
+    request.map(|inner| Body::new(Held { inner, room: Some(room), place: None, deadline }))
 }
 
 /// Reads a request's body, up to `limit` bytes.

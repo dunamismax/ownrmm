@@ -276,6 +276,7 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 			OWNRMM_AGENT_PROXY_SECRET: randomBytes(24).toString('hex'),
 			OWNRMM_OPERATOR_PROXY_SECRET: operatorSecret,
 			OWNRMM_OPERATOR_ORIGIN: origin,
+			OWNRMM_AGENT_ORIGIN: 'agent.localhost',
 			OWNRMM_SEALING_KEYS: `1:${randomBytes(32).toString('hex')}`
 		};
 

@@ -140,7 +140,8 @@ fn tm_12_every_operator_route_is_a_404_on_the_agent_listener() {
 
         // And the other way round: nothing of the agent's is on the operator listener.
         let mut paths: Vec<String> = routes::agent_routes().iter().map(|route| sample(route.path)).collect();
-        paths.extend(["/v1/agent/enroll", "/v1/agent/channel", "/v1/agent/releases/sample"].map(String::from));
+        assert!(paths.contains(&"/v1/agent/enroll".to_owned()), "the agent table has the enrollment route");
+        paths.extend(["/v1/agent/channel", "/v1/agent/releases/sample"].map(String::from));
         for path in &paths {
             for method in METHODS {
                 let reply = server.via_proxy(Listener::Operator, request(method, path).origin(ORIGIN)).await;
@@ -149,6 +150,12 @@ fn tm_12_every_operator_route_is_a_404_on_the_agent_listener() {
                     assert_eq!(error_code(&reply), "not_found");
                 }
             }
+        }
+        // The control: every agent route exists on the agent listener.
+        for route in routes::agent_routes() {
+            let reply =
+                server.via_proxy(Listener::Agent, request(route.verb.method().as_str(), &sample(route.path))).await;
+            assert_ne!(reply.status, 404, "{:?} {} on the agent listener", route.verb, route.path);
         }
         assert!(server.stop().await);
     });
@@ -204,8 +211,11 @@ fn tm_27_an_unsafe_method_needs_the_operator_origin() {
         }
         let reply = server.via_proxy(Listener::Operator, upgrade().origin(ORIGIN)).await;
         assert_eq!((reply.status, error_code(&reply).as_str()), (404, "not_found"));
-        // An agent is not a browser and sends no `Origin` (PR-7): the agent listener asks for none.
+        // An agent is not a browser and sends no `Origin` (PR-7): the agent listener asks for none, whether
+        // the path matches a real agent route or falls through to `404`.
         let reply = server.via_proxy(Listener::Agent, request("POST", "/v1/agent/enroll")).await;
+        assert_eq!((reply.status, error_code(&reply).as_str()), (400, "bad_request"));
+        let reply = server.via_proxy(Listener::Agent, request("POST", "/v1/agent/nothing")).await;
         assert_eq!((reply.status, error_code(&reply).as_str()), (404, "not_found"));
         assert!(server.stop().await);
     });
@@ -298,10 +308,24 @@ fn a_body_over_the_limit_is_413_whether_or_not_it_declared_its_length() {
         // The agent listener's ceiling is an enrollment's size, 8 KiB (protocol.md, section 16).
         for (length, status) in [(8 * 1024, 404), (8 * 1024 + 1, 413)] {
             let reply = server
-                .via_proxy(Listener::Agent, request("POST", "/v1/agent/enroll").payload(Payload::DeclaredOnly(length)))
+                .via_proxy(Listener::Agent, request("POST", "/v1/agent/nothing").payload(Payload::DeclaredOnly(length)))
                 .await;
             assert_eq!(reply.status, status, "{length} bytes on the agent listener");
         }
+        let reply = server
+            .via_proxy(
+                Listener::Agent,
+                request("POST", "/v1/agent/enroll").payload(Payload::DeclaredOnly(8 * 1024 + 1)),
+            )
+            .await;
+        assert_eq!((reply.status, error_code(&reply).as_str()), (413, "too_large"));
+        let reply = server
+            .via_proxy(
+                Listener::Agent,
+                request("POST", "/v1/agent/enroll").payload(Payload::Sized(vec![b' '; 8 * 1024])),
+            )
+            .await;
+        assert_eq!((reply.status, error_code(&reply).as_str()), (400, "bad_request"));
 
         // The route's limit, for a body that says how long it is and for one that comes in pieces and does not.
         let reply = operator(Payload::Sized(vec![b'x'; 1024])).await;

@@ -26,6 +26,8 @@ pub const AGENT_PROXY_SECRET: &str = "OWNRMM_AGENT_PROXY_SECRET";
 pub const OPERATOR_PROXY_SECRET: &str = "OWNRMM_OPERATOR_PROXY_SECRET";
 /// The operator origin, as a browser writes it in `Origin`: `https://host` or `https://host:port` (TM-27).
 pub const OPERATOR_ORIGIN: &str = "OWNRMM_OPERATOR_ORIGIN";
+/// The agent origin's lowercase DNS hostname, as agents sign in `audience` (PR-1, PR-31, PR-33, PR-47, D-16).
+pub const AGENT_ORIGIN: &str = "OWNRMM_AGENT_ORIGIN";
 
 /// The keys that seal what the database must give back (a TOTP seed): `version:key` entries separated by
 /// commas, each key 32 bytes as 64 lower-case hexadecimal characters. A secret.
@@ -92,6 +94,8 @@ pub struct Config {
     pub operator_proxy_secret: Secret,
     /// The one `Origin` an unsafe request to the operator API may carry.
     pub operator_origin: String,
+    /// The agent origin's lowercase DNS hostname, matched against signed `audience` claims (PR-33, PR-47).
+    pub agent_origin: String,
     /// The keys of the sealed columns. Their `Debug` shows versions and no key.
     pub sealing_keys: SealingKeys,
 }
@@ -154,6 +158,37 @@ pub fn is_origin(origin: &str) -> bool {
     host_is_valid && port_is_valid && (secure || host == "localhost" || host == "127.0.0.1")
 }
 
+/// Extracts the host portion of a validated operator origin (`https://host[:port]` or `http://host[:port]`).
+fn operator_origin_host(origin: &str) -> Option<&str> {
+    let rest = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"))?;
+    Some(rest.split_once(':').map_or(rest, |(host, _)| host))
+}
+
+/// Whether `host` is a valid agent origin hostname: 1 to 253 bytes of lowercase ASCII DNS labels, with no
+/// scheme, port, path, trailing dot, IP literal, or numeric/hex final label (PR-1, PR-31, PR-33; matches
+/// `ownrmm-agent-core`'s `AgentOrigin` / `rustls-pki-types` `DnsName` check).
+#[must_use]
+pub fn is_agent_origin(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let Some(last) = host.rsplit('.').next() else {
+        return false;
+    };
+    if last.bytes().all(|byte| byte.is_ascii_digit())
+        || last.strip_prefix("0x").is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
+}
+
 impl Config {
     /// Reads the settings through `lookup`, which answers for one variable's name as `std::env::var` does.
     ///
@@ -192,6 +227,20 @@ impl Config {
                 problem: "must be an origin in lower case, such as https://rmm.example.com, with no path",
             });
         }
+        let agent_origin = required(&lookup, AGENT_ORIGIN)?;
+        if !is_agent_origin(&agent_origin) {
+            return Err(ConfigError {
+                variable: AGENT_ORIGIN,
+                problem: "must be a lowercase DNS hostname, such as rmm-agent.example.com, with no scheme or port",
+            });
+        }
+        if operator_origin_host(&operator_origin) == Some(agent_origin.as_str()) {
+            // D-16: agents and operators reach separate hostnames.
+            return Err(ConfigError {
+                variable: AGENT_ORIGIN,
+                problem: "must differ from OWNRMM_OPERATOR_ORIGIN's host",
+            });
+        }
         let sealing_keys = SealingKeys::parse(&required(&lookup, SEALING_KEYS)?).map_err(|_| ConfigError {
             variable: SEALING_KEYS,
             problem: "must be version:key entries separated by commas: a number from 1, a colon, and 32 bytes \
@@ -205,6 +254,7 @@ impl Config {
             agent_proxy_secret,
             operator_proxy_secret,
             operator_origin,
+            agent_origin,
             sealing_keys,
         })
     }
@@ -228,6 +278,7 @@ mod tests {
             (AGENT_PROXY_SECRET, AGENT_MARK.to_owned()),
             (OPERATOR_PROXY_SECRET, OPERATOR_MARK.to_owned()),
             (OPERATOR_ORIGIN, "https://rmm.example.com".to_owned()),
+            (AGENT_ORIGIN, "rmm-agent.example.com".to_owned()),
             (SEALING_KEYS, format!("1:{}", "5a".repeat(32))),
         ])
     }
@@ -249,6 +300,7 @@ mod tests {
         assert_eq!(config.agent_listen.port(), 4331);
         assert_eq!(config.operator_listen.port(), 4332);
         assert_eq!(config.operator_origin, "https://rmm.example.com");
+        assert_eq!(config.agent_origin, "rmm-agent.example.com");
         assert_eq!(config.database_url.expose(), URL);
     }
 
@@ -261,6 +313,7 @@ mod tests {
             AGENT_PROXY_SECRET,
             OPERATOR_PROXY_SECRET,
             OPERATOR_ORIGIN,
+            AGENT_ORIGIN,
             SEALING_KEYS,
         ] {
             let mut settings = complete();
@@ -358,6 +411,46 @@ mod tests {
             assert!(!is_origin(bad), "{bad}");
         }
         assert_eq!(with(OPERATOR_ORIGIN, "http://rmm.example.com").expect_err("refused").variable, OPERATOR_ORIGIN);
+    }
+
+    #[test]
+    fn pr_31_d_16_the_agent_origin_is_a_lowercase_hostname_distinct_from_the_operator_origin() {
+        for good in ["rmm-agent.example.com", "agent.localhost", "localhost", "a1.b2-c3.example"] {
+            assert!(is_agent_origin(good), "{good}");
+        }
+        let too_long = format!("{}.example", "a".repeat(250));
+        let label_too_long = format!("{}.example", "a".repeat(64));
+        for bad in [
+            "",
+            "https://rmm-agent.example.com",
+            "rmm-agent.example.com:443",
+            "rmm-agent.example.com/",
+            "RMM-AGENT.example.com",
+            "127.0.0.1",
+            "127.1",
+            "0177.0.0.1",
+            "0x7f000001",
+            "example.123",
+            "123",
+            "999.999.999.999",
+            "10.0.0.5",
+            "[::1]",
+            ".example.com",
+            "example.com.",
+            "a..b",
+            "-a.example.com",
+            "a-.example.com",
+            "a b.example.com",
+            &too_long,
+            &label_too_long,
+        ] {
+            assert!(!is_agent_origin(bad), "{bad}");
+            assert_eq!(with(AGENT_ORIGIN, bad).expect_err("refused").variable, AGENT_ORIGIN, "{bad}");
+        }
+        // D-16: the agent hostname cannot be the operator hostname.
+        let same = with(AGENT_ORIGIN, "rmm.example.com").expect_err("refused");
+        assert_eq!(same.variable, AGENT_ORIGIN);
+        assert!(same.problem.contains("must differ"), "{same}");
     }
 
     #[test]

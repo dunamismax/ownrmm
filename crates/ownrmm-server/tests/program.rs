@@ -19,7 +19,7 @@ const AGENT_MARK: &str = "program-agent-mark-0123456789abcdef0123456";
 const OPERATOR_MARK: &str = "program-operator-mark-0123456789abcdef012";
 const NO_DATABASE: &str = "postgres://nobody:not-a-real-password@127.0.0.1:1/ownrmm";
 const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
-const VARIABLES: [&str; 9] = [
+const VARIABLES: [&str; 10] = [
     "OWNRMM_DATABASE_URL",
     "OWNRMM_MIGRATION_DATABASE_URL",
     "OWNRMM_DATABASE_POOL",
@@ -28,6 +28,7 @@ const VARIABLES: [&str; 9] = [
     "OWNRMM_AGENT_PROXY_SECRET",
     "OWNRMM_OPERATOR_PROXY_SECRET",
     "OWNRMM_OPERATOR_ORIGIN",
+    "OWNRMM_AGENT_ORIGIN",
     "OWNRMM_SEALING_KEYS",
 ];
 
@@ -50,6 +51,7 @@ fn serve_command(database_url: &str) -> Command {
         .env("OWNRMM_AGENT_PROXY_SECRET", AGENT_MARK)
         .env("OWNRMM_OPERATOR_PROXY_SECRET", OPERATOR_MARK)
         .env("OWNRMM_OPERATOR_ORIGIN", "https://rmm.example.test")
+        .env("OWNRMM_AGENT_ORIGIN", "rmm-agent.example.test")
         .env("OWNRMM_SEALING_KEYS", SEALING_KEYS);
     command
 }
@@ -90,6 +92,7 @@ fn serve_names_the_setting_it_lacks_and_never_prints_a_secret() {
         ("OWNRMM_AGENT_LISTEN", "0.0.0.0:4331", "loopback"),
         ("OWNRMM_OPERATOR_PROXY_SECRET", "a-mark-that-is-too-short", "32 to 128"),
         ("OWNRMM_OPERATOR_ORIGIN", "https://rmm.example.test/console", "origin"),
+        ("OWNRMM_AGENT_ORIGIN", "https://rmm-agent.example.test", "hostname"),
         ("OWNRMM_DATABASE_POOL", "64", "1 to 10"),
     ] {
         let output = serve_command(NO_DATABASE).env(variable, value).output().expect("the program runs");

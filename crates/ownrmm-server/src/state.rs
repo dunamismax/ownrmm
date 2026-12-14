@@ -8,7 +8,9 @@ use std::time::Duration;
 use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParams, RelyingParty, SealingKeys};
 use ownrmm_db::cross_tenant::TENANTS_PAGE;
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
-use ownrmm_db::{Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, SITES_PAGE, SITES_PER_TENANT};
+use ownrmm_db::{
+    DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, SITES_PAGE, SITES_PER_TENANT,
+};
 use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
     ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX,
@@ -19,7 +21,7 @@ use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
-use crate::ratelimit::{Limiter, Rule};
+use crate::ratelimit::{Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::room::{Room, Stage};
 use crate::turns::Turns;
 
@@ -49,6 +51,17 @@ impl Listener {
 pub struct Bounds {
     /// Requests to the operator API from one client address.
     pub operator_requests: Rule,
+    /// Enrollment requests from one client address (PR-32, protocol section 16).
+    pub enroll_requests: Rule,
+    /// Refused enrollments from one client address: 10 in 10 minutes, then locked out for 10 full minutes
+    /// from the tenth refusal (PR-32, PR-159).
+    pub enroll_refusals: LockoutRule,
+    /// Handshakes and enrollments allowed in their database step at once, server-wide (protocol section 16,
+    /// MT-104).
+    pub agent_db_concurrency: usize,
+    /// How long an enrollment or handshake waits for a database admission slot before failing (protocol
+    /// section 16).
+    pub agent_db_wait: Duration,
     /// The most keys one rate limit remembers.
     pub limiter_keys: usize,
     /// The largest body any request to the agent listener may declare.
@@ -148,6 +161,8 @@ pub struct Bounds {
     pub sites_per_tenant: u32,
     /// The most enrollment tokens (active, spent, expired and revoked together) one tenant may hold (MT-104, Q-96).
     pub enrollment_tokens_per_tenant: u32,
+    /// The most devices (active and revoked together) one tenant may hold (MT-104, Q-96).
+    pub devices_per_tenant: u32,
     /// How long an enrollment token lives when the request names no time (PR-28, MT-104).
     pub enrollment_token_lifetime: Duration,
     /// The shortest life a request may ask for an enrollment token (MT-104).
@@ -176,6 +191,10 @@ impl Default for Bounds {
     fn default() -> Self {
         Self {
             operator_requests: Rule::OPERATOR_REQUESTS,
+            enroll_requests: Rule::ENROLL_REQUESTS,
+            enroll_refusals: LockoutRule::ENROLL_REFUSALS,
+            agent_db_concurrency: 4,
+            agent_db_wait: Duration::from_secs(10),
             limiter_keys: 65_536,
             // The only body an agent sends outside the channel is an enrollment (PR-7, section 16).
             agent_body_bytes: ENROLL_REQUEST_BYTES,
@@ -225,6 +244,7 @@ impl Default for Bounds {
             enrollment_tokens_page: ENROLLMENT_TOKENS_PAGE,
             sites_per_tenant: SITES_PER_TENANT,
             enrollment_tokens_per_tenant: ENROLLMENT_TOKENS_PER_TENANT,
+            devices_per_tenant: DEVICES_PER_TENANT,
             enrollment_token_lifetime: Duration::from_secs(ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S),
             enrollment_token_lifetime_least: Duration::from_secs(ENROLLMENT_TOKEN_LIFETIME_MIN_S),
             enrollment_token_lifetime_most: Duration::from_secs(ENROLLMENT_TOKEN_LIFETIME_MAX_S),
@@ -275,9 +295,21 @@ pub(crate) struct Shared {
     pub(crate) bounds: Bounds,
     pub(crate) revision: &'static str,
     pub(crate) operator_origin: String,
+    pub(crate) agent_origin: String,
     pub(crate) agent_mark: ProxyMark,
     pub(crate) operator_mark: ProxyMark,
     pub(crate) operator_requests: Limiter,
+    /// Enrollment requests from one client address, checked before the body is read (PR-32).
+    pub(crate) enroll_requests: Limiter,
+    /// Refused enrollments from one client address, locking out for 10 full minutes from the tenth (PR-159).
+    pub(crate) enroll_refusals: LockoutLimiter,
+    /// Server-wide concurrency bound on enrollments and handshakes in their database step (protocol section 16).
+    pub(crate) agent_db_slots: Arc<tokio::sync::Semaphore>,
+    /// Unaudited enrollment refusals since the last periodic PR-125 log line: `[malformed_proof,
+    /// unknown_or_archived, cooldown_suppressed]`.
+    pub(crate) enroll_refusals_unaudited: [AtomicU64; 3],
+    /// When the last PR-125 unaudited enrollment refusal summary was logged, on the monotonic clock.
+    pub(crate) enroll_refusals_logged_ms: AtomicU64,
     /// The wall clock: what an expiry, a step-up's age and a TOTP code's step are read against.
     pub(crate) wall: Wall,
     pub(crate) sealing_keys: SealingKeys,
@@ -345,11 +377,16 @@ impl AppState {
         }
         let clock = Clock::start();
         let pair = |stage, agent, operator| Pair {
-            agent: Room::new(stage, Listener::Agent, agent, log.clone(), clock),
-            operator: Room::new(stage, Listener::Operator, operator, log.clone(), clock),
+            agent: Room::new(stage, Listener::Agent, agent, log.clone(), clock.clone()),
+            operator: Room::new(stage, Listener::Operator, operator, log.clone(), clock.clone()),
         };
-        let turns =
-            Turns::new(bounds.turn_wait, bounds.turn_waiting_per_operator, bounds.turn_waiting, log.clone(), clock);
+        let turns = Turns::new(
+            bounds.turn_wait,
+            bounds.turn_waiting_per_operator,
+            bounds.turn_waiting,
+            log.clone(),
+            clock.clone(),
+        );
         Self(Arc::new(Shared {
             turns,
             rooms: Rooms {
@@ -363,9 +400,15 @@ impl AppState {
             bounds,
             revision: build_revision(),
             operator_origin: config.operator_origin.clone(),
+            agent_origin: config.agent_origin.clone(),
             agent_mark: ProxyMark::new(&salt, config.agent_proxy_secret.expose()),
             operator_mark: ProxyMark::new(&salt, config.operator_proxy_secret.expose()),
             operator_requests: Limiter::new(bounds.operator_requests, bounds.limiter_keys),
+            enroll_requests: Limiter::new(bounds.enroll_requests, bounds.limiter_keys),
+            enroll_refusals: LockoutLimiter::new(bounds.enroll_refusals, bounds.limiter_keys),
+            agent_db_slots: Arc::new(tokio::sync::Semaphore::new(bounds.agent_db_concurrency.max(1))),
+            enroll_refusals_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            enroll_refusals_logged_ms: AtomicU64::new(0),
             wall: Wall::default(),
             sealing_keys: config.sealing_keys.clone(),
             sign_in_client: Limiter::new(bounds.sign_in_client, bounds.limiter_keys),
@@ -435,6 +478,9 @@ mod tests {
     fn the_default_bounds_are_the_documented_ones() {
         let bounds = Bounds::default();
         assert_eq!(bounds.operator_requests, Rule { limit: 600, window_ms: 60_000 });
+        assert_eq!(bounds.enroll_requests, Rule { limit: 30, window_ms: 300_000 });
+        assert_eq!(bounds.enroll_refusals, LockoutRule { limit: 10, window_ms: 600_000, lockout_ms: 600_000 });
+        assert_eq!((bounds.agent_db_concurrency, bounds.agent_db_wait), (4, Duration::from_secs(10)));
         assert_eq!(bounds.agent_body_bytes, 8 * 1024);
         assert_eq!(bounds.operator_body_bytes, 512 * 1024);
         assert_eq!(bounds.route_body_bytes, 64 * 1024);
@@ -463,7 +509,10 @@ mod tests {
         assert_eq!((bounds.passkeys_per_operator, bounds.operators_page), (10, 100));
         // `docs/spec/multi-tenancy.md`, MT-104.
         assert_eq!((bounds.tenants_page, bounds.sites_page, bounds.enrollment_tokens_page), (100, 100, 100));
-        assert_eq!((bounds.sites_per_tenant, bounds.enrollment_tokens_per_tenant), (500, 1_000));
+        assert_eq!(
+            (bounds.sites_per_tenant, bounds.enrollment_tokens_per_tenant, bounds.devices_per_tenant),
+            (500, 1_000, 10_000)
+        );
         assert_eq!(
             (
                 bounds.enrollment_token_lifetime,

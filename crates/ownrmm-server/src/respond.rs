@@ -50,6 +50,8 @@ pub enum Refusal {
     SetupRefused,
     /// A WebAuthn response that was not accepted. One answer for every reason (OA-69).
     PasskeyRefused,
+    /// An enrollment that the token or key did not allow. One answer for every reason (PR-39, PR-159).
+    EnrollmentRefused,
     /// The request is well formed and cannot be carried out as things stand.
     Conflict,
     /// Something the server depends on did not answer.
@@ -67,7 +69,8 @@ impl Refusal {
             | Self::OriginRefused
             | Self::PermissionDenied
             | Self::StepUpRequired
-            | Self::StepUpFailed => StatusCode::FORBIDDEN,
+            | Self::StepUpFailed
+            | Self::EnrollmentRefused => StatusCode::FORBIDDEN,
             Self::Unauthenticated | Self::SignInFailed | Self::SetupRefused => StatusCode::UNAUTHORIZED,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -100,6 +103,7 @@ impl Refusal {
             Self::StepUpFailed => "step_up_failed",
             Self::SetupRefused => "setup_refused",
             Self::PasskeyRefused => "passkey_refused",
+            Self::EnrollmentRefused => ErrorBody::ENROLLMENT_REFUSED,
             Self::Conflict => "conflict",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
@@ -123,6 +127,7 @@ impl Refusal {
             Self::StepUpFailed => "That code was not accepted.",
             Self::SetupRefused => "That setup token cannot be used. Ask for a new one.",
             Self::PasskeyRefused => "That passkey was not accepted.",
+            Self::EnrollmentRefused => "Enrollment was refused.",
             Self::Conflict => "This cannot be done as things stand.",
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
@@ -183,7 +188,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 18] = [
+    const ALL: [Refusal; 19] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
@@ -199,6 +204,7 @@ mod tests {
         Refusal::StepUpFailed,
         Refusal::SetupRefused,
         Refusal::PasskeyRefused,
+        Refusal::EnrollmentRefused,
         Refusal::Conflict,
         Refusal::Unavailable,
         Refusal::Internal,
@@ -221,6 +227,11 @@ mod tests {
         assert_eq!(
             (Refusal::PasskeyRefused.status(), Refusal::PasskeyRefused.code()),
             (StatusCode::BAD_REQUEST, "passkey_refused")
+        );
+        // PR-39: every token- or key-dependent enrollment refusal is 403 `enrollment_refused`.
+        assert_eq!(
+            (Refusal::EnrollmentRefused.status(), Refusal::EnrollmentRefused.code()),
+            (StatusCode::FORBIDDEN, "enrollment_refused")
         );
     }
 

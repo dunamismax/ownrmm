@@ -9,6 +9,7 @@ pub(crate) mod authenticator;
 mod authority;
 mod baseline;
 pub(crate) mod client;
+mod enroll;
 mod factors;
 mod health;
 mod lifecycle;
@@ -36,6 +37,7 @@ use client::{Reply, Request, request};
 pub(crate) const AGENT_MARK: &str = "test-agent-mark-0123456789abcdef0123456789";
 pub(crate) const OPERATOR_MARK: &str = "test-operator-mark-0123456789abcdef01234567";
 pub(crate) const ORIGIN: &str = "https://rmm.example.test";
+pub(crate) const AGENT_ORIGIN: &str = "rmm-agent.example.test";
 /// One sealing key, version 1: 32 bytes of 0x5a.
 pub(crate) const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 /// A client address from a range reserved for documentation.
@@ -64,6 +66,7 @@ pub(crate) fn config_at(origin: &str, database_url: &str, pool_size: u32) -> Con
         agent_proxy_secret: Secret::new(AGENT_MARK.to_owned()),
         operator_proxy_secret: Secret::new(OPERATOR_MARK.to_owned()),
         operator_origin: origin.to_owned(),
+        agent_origin: AGENT_ORIGIN.to_owned(),
         sealing_keys: ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("sealing keys"),
     }
 }

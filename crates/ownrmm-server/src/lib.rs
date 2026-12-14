@@ -30,7 +30,7 @@
 //! credentials with; and [`ceremony`], the cookie and the options a ceremony's two requests share.
 //!
 //! `P1.3c` built the tenant list, site and enrollment-token APIs: [`tenants::list`], [`sites`] and
-//! [`enrollment_tokens`].
+//! [`enrollment_tokens`]. `P1.3d` added device enrollment on the agent listener: [`enroll`].
 //!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
@@ -43,6 +43,7 @@ pub mod ceremony;
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod enroll;
 pub mod enrollment_tokens;
 pub mod entropy;
 pub mod guard;

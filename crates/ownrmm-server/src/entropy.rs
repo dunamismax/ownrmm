@@ -101,22 +101,62 @@ impl Wall {
 /// Two clocks, for two jobs. A rate limit's window and a request's duration are measured on the monotonic
 /// clock, which a change to the system's time cannot move. A time that is stored or logged is the wall clock,
 /// in milliseconds since the Unix epoch (PR-15).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Clock {
     started: Instant,
+    #[cfg(test)]
+    ahead_ms: Arc<AtomicU64>,
+    /// Zero when running; `stopped + 1` when stopped by a test so `0` ms is representable.
+    #[cfg(test)]
+    stopped_plus_one: Arc<AtomicU64>,
 }
 
 impl Clock {
     /// A clock whose monotonic time starts at zero now.
     #[must_use]
     pub fn start() -> Self {
-        Self { started: Instant::now() }
+        Self {
+            started: Instant::now(),
+            #[cfg(test)]
+            ahead_ms: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            stopped_plus_one: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Milliseconds since this clock was started. It never goes backwards.
     #[must_use]
     pub fn monotonic_ms(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        {
+            match self.stopped_plus_one.load(Ordering::Relaxed) {
+                0 => elapsed.saturating_add(self.ahead_ms.load(Ordering::Relaxed)),
+                stopped => stopped - 1,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            elapsed
+        }
+    }
+
+    /// Moves this monotonic clock forward, for a test of rate-limit and lockout windows.
+    #[cfg(test)]
+    pub(crate) fn advance_ms(&self, by_ms: u64) {
+        if self.stopped_plus_one.load(Ordering::Relaxed) == 0 {
+            self.ahead_ms.fetch_add(by_ms, Ordering::Relaxed);
+        } else {
+            self.stopped_plus_one.fetch_add(by_ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Stops this monotonic clock at the time it shows, for a test that judges a window to the millisecond.
+    #[cfg(test)]
+    pub(crate) fn stop(&self) -> u64 {
+        let now = self.monotonic_ms();
+        self.stopped_plus_one.store(now.saturating_add(1), Ordering::Relaxed);
+        now
     }
 
     /// Milliseconds since the Unix epoch, by the system's clock; zero if that clock is set before 1970.
@@ -178,5 +218,11 @@ mod tests {
         assert!(second >= first);
         // 2026-01-01T00:00:00Z, in milliseconds: the wall clock is a real one.
         assert!(Clock::unix_ms() > 1_767_225_600_000);
+        // Stopped and advanced, every clone reads the exact same monotonic time.
+        let stopped = clock.stop();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert_eq!(clock.monotonic_ms(), stopped);
+        clock.advance_ms(600_000);
+        assert_eq!(clock.clone().monotonic_ms(), stopped + 600_000);
     }
 }

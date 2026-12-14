@@ -38,7 +38,8 @@ impl Rule {
     pub const OPERATOR_REQUESTS: Self = Self { limit: 600, window_ms: MINUTE_MS };
     /// Enrollment requests from one client address: 30 in 5 minutes (`docs/spec/protocol.md`, section 16).
     pub const ENROLL_REQUESTS: Self = Self { limit: 30, window_ms: 5 * MINUTE_MS };
-    /// Refused enrollments from one client address: 10 in 10 minutes, then `429` until the window closes.
+    /// Refused enrollments from one client address: 10 in 10 minutes (counting window; see
+    /// [`LockoutRule::ENROLL_REFUSALS`] for PR-159's 10-full-minute lockout from the tenth refusal).
     pub const ENROLL_REFUSALS: Self = Self { limit: 10, window_ms: 10 * MINUTE_MS };
     /// Channel upgrades from one client address: 600 a minute.
     pub const CHANNEL_UPGRADES: Self = Self { limit: 600, window_ms: MINUTE_MS };
@@ -184,6 +185,195 @@ impl Limiter {
     }
 }
 
+/// A failure-counting rule with a full lockout duration from the triggering failure (PR-159).
+///
+/// Failures for one key are counted in a fixed window of `window_ms` opened by the first failure. When the
+/// `limit`-th failure occurs inside that window, the key is locked out for `lockout_ms` full milliseconds
+/// from the moment of that `limit`-th failure, rather than only until the counting window closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockoutRule {
+    /// How many failures inside `window_ms` trigger the lockout (at least 1).
+    pub limit: u32,
+    /// How long the counting window lasts from the first failure in it.
+    pub window_ms: u64,
+    /// How long the lockout lasts from the `limit`-th failure.
+    pub lockout_ms: u64,
+}
+
+impl LockoutRule {
+    /// Refused enrollments from one client address: 10 in 10 minutes, then `429` for 10 full minutes
+    /// (600,000 ms) from the tenth refusal (`docs/spec/protocol.md`, section 16 and PR-159).
+    pub const ENROLL_REFUSALS: Self = Self { limit: 10, window_ms: 10 * MINUTE_MS, lockout_ms: 10 * MINUTE_MS };
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LockoutEntry {
+    opened_ms: u64,
+    count: u32,
+    locked_until_ms: Option<u64>,
+}
+
+impl LockoutEntry {
+    fn expires_at_ms(&self, rule: LockoutRule) -> u64 {
+        match self.locked_until_ms {
+            Some(until) => until,
+            None if self.count == 0 => 0,
+            None => self.opened_ms.saturating_add(rule.window_ms),
+        }
+    }
+
+    fn is_expired(&self, rule: LockoutRule, now_ms: u64) -> bool {
+        match self.locked_until_ms {
+            Some(until) => now_ms >= until,
+            None => self.count == 0 || now_ms.saturating_sub(self.opened_ms) >= rule.window_ms,
+        }
+    }
+
+    fn peek(&self, now_ms: u64) -> Decision {
+        if let Some(until) = self.locked_until_ms
+            && now_ms < until
+        {
+            let retry_after_s = until.saturating_sub(now_ms).div_ceil(1000).max(1);
+            return Decision::Limited { retry_after_s };
+        }
+        Decision::Allowed
+    }
+
+    fn record(&mut self, rule: LockoutRule, now_ms: u64) {
+        let limit = rule.limit.max(1);
+        if let Some(until) = self.locked_until_ms {
+            if now_ms < until {
+                // PR-159: concurrent refusals already in flight when the tenth hits do not extend `locked_until`.
+                return;
+            }
+            // The previous lockout has ended; start a fresh counting window with this refusal.
+            *self = Self {
+                opened_ms: now_ms,
+                count: 1,
+                locked_until_ms: (limit <= 1).then(|| now_ms.saturating_add(rule.lockout_ms)),
+            };
+            return;
+        }
+        if self.count == 0 || now_ms.saturating_sub(self.opened_ms) >= rule.window_ms {
+            self.opened_ms = now_ms;
+            self.count = 0;
+        }
+        self.count = self.count.saturating_add(1);
+        if self.count >= limit {
+            self.locked_until_ms = Some(now_ms.saturating_add(rule.lockout_ms));
+        }
+    }
+}
+
+struct LockoutState {
+    entries: HashMap<ClientKey, LockoutEntry>,
+    /// Conservative lower bound on the earliest expiry among `entries`, keeping `peek` O(1) while all entries
+    /// are active and unblocking honest strangers as soon as any entry expires.
+    next_expiry_ms: u64,
+    /// Bounded strangers fallback shared by unknown keys once `entries` is full of active windows/lockouts.
+    strangers: LockoutEntry,
+}
+
+impl LockoutState {
+    fn prune_expired(&mut self, rule: LockoutRule, now_ms: u64) {
+        self.entries.retain(|_, entry| !entry.is_expired(rule, now_ms));
+        self.next_expiry_ms = self.entries.values().map(|entry| entry.expires_at_ms(rule)).min().unwrap_or(u64::MAX);
+    }
+}
+
+/// Bounded failure-lockout tracker keyed by client hash (PR-159).
+pub struct LockoutLimiter {
+    rule: LockoutRule,
+    capacity: usize,
+    state: Mutex<LockoutState>,
+}
+
+impl fmt::Debug for LockoutLimiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockoutLimiter")
+            .field("rule", &self.rule)
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LockoutLimiter {
+    /// A lockout tracker for `rule` remembering at most `capacity` keys (at least 1).
+    #[must_use]
+    pub fn new(rule: LockoutRule, capacity: usize) -> Self {
+        Self {
+            rule,
+            capacity: capacity.max(1),
+            state: Mutex::new(LockoutState {
+                entries: HashMap::new(),
+                next_expiry_ms: u64::MAX,
+                strangers: LockoutEntry::default(),
+            }),
+        }
+    }
+
+    /// The lockout rule this tracker applies.
+    #[must_use]
+    pub fn rule(&self) -> LockoutRule {
+        self.rule
+    }
+
+    /// Whether `key` is currently locked out, counting nothing (PR-159).
+    ///
+    /// When the table is at capacity and `strangers` is locked out, expired entries are evicted once
+    /// `now_ms >= next_expiry_ms` so honest new clients are never trapped behind expired entries.
+    #[must_use]
+    pub fn peek(&self, key: ClientKey, now_ms: u64) -> Decision {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.entries.get(&key) {
+            return entry.peek(now_ms);
+        }
+        if state.entries.len() < self.capacity {
+            return Decision::Allowed;
+        }
+        let strangers = state.strangers.peek(now_ms);
+        if matches!(strangers, Decision::Allowed) {
+            return Decision::Allowed;
+        }
+        if now_ms >= state.next_expiry_ms {
+            state.prune_expired(self.rule, now_ms);
+            if state.entries.len() < self.capacity {
+                return Decision::Allowed;
+            }
+        }
+        strangers
+    }
+
+    /// Records one counted failure for `key` at monotonic time `now_ms`.
+    pub fn record(&self, key: ClientKey, now_ms: u64) {
+        let rule = self.rule;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.entries.get_mut(&key) {
+            entry.record(rule, now_ms);
+            let expires = entry.expires_at_ms(rule);
+            state.next_expiry_ms = state.next_expiry_ms.min(expires);
+            return;
+        }
+        if state.entries.len() >= self.capacity {
+            state.prune_expired(rule, now_ms);
+        }
+        if state.entries.len() >= self.capacity {
+            state.strangers.record(rule, now_ms);
+            return;
+        }
+        let mut entry = LockoutEntry::default();
+        entry.record(rule, now_ms);
+        state.next_expiry_ms = state.next_expiry_ms.min(entry.expires_at_ms(rule));
+        state.entries.insert(key, entry);
+    }
+
+    /// How many keys the tracker remembers now.
+    #[must_use]
+    pub fn remembered(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).entries.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +502,98 @@ mod tests {
         assert_eq!(limiter.check(key(1), u64::MAX), limited(1));
         // A limiter asked for no room at all still has room for one key.
         assert_eq!(Limiter::new(Rule { limit: 1, window_ms: 1 }, 0).check(key(1), 0), Decision::Allowed);
+    }
+
+    #[test]
+    fn pr_159_tenth_refusal_near_window_edge_locks_out_for_ten_full_minutes() {
+        let limiter = LockoutLimiter::new(LockoutRule::ENROLL_REFUSALS, 16);
+        assert_eq!(limiter.rule(), LockoutRule { limit: 10, window_ms: 600_000, lockout_ms: 600_000 });
+        let start = 10_000;
+        // First refusal opens the 10-minute counting window [10_000, 610_000).
+        limiter.record(key(1), start);
+        for n in 1..9 {
+            limiter.record(key(1), start + 590_000 + n);
+            assert_eq!(limiter.peek(key(1), start + 590_000 + n), Decision::Allowed);
+        }
+        // Tenth refusal arrives 500 ms before the counting window would have closed.
+        let tenth_at = start + 599_500;
+        limiter.record(key(1), tenth_at);
+        let locked_until = tenth_at + 600_000;
+
+        // Locked for ten FULL minutes from `tenth_at`, well past the old counting window edge (start + 600_000).
+        assert_eq!(limiter.peek(key(1), tenth_at), limited(600));
+        assert_eq!(limiter.peek(key(1), start + 600_000), limited(600));
+        assert_eq!(limiter.peek(key(1), start + 600_500), limited(599));
+        // Concurrent in-flight refusals arriving during lockout must NOT extend `locked_until`.
+        limiter.record(key(1), tenth_at + 5_000);
+        limiter.record(key(1), tenth_at + 100_000);
+        assert_eq!(limiter.peek(key(1), locked_until - 1), limited(1));
+        assert_eq!(limiter.peek(key(1), locked_until), Decision::Allowed);
+        // Another key is unaffected.
+        assert_eq!(limiter.peek(key(2), tenth_at), Decision::Allowed);
+
+        // After the lockout ends, a fresh counting window opens and needs 10 new refusals.
+        for n in 0..9 {
+            limiter.record(key(1), locked_until + n);
+            assert_eq!(limiter.peek(key(1), locked_until + n), Decision::Allowed);
+        }
+        limiter.record(key(1), locked_until + 9);
+        assert_eq!(limiter.peek(key(1), locked_until + 9), limited(600));
+    }
+
+    #[test]
+    fn pr_159_lockout_table_is_bounded_preserves_active_lockouts_and_shares_strangers() {
+        let rule = LockoutRule { limit: 2, window_ms: 10_000, lockout_ms: 60_000 };
+        let limiter = LockoutLimiter::new(rule, 2);
+        // Key 1 hits lockout at t = 9_000 -> locked until 69_000 (past its counting window end 10_000!).
+        limiter.record(key(1), 0);
+        limiter.record(key(1), 9_000);
+        // Key 2 opens a counting window at t = 1_000 -> expires at 11_000.
+        limiter.record(key(2), 1_000);
+        assert_eq!(limiter.remembered(), 2);
+
+        // At t = 10_500 both keys are still active (key 1 locked, key 2 in window), so strangers share one entry.
+        limiter.record(key(100), 10_500);
+        assert_eq!(limiter.peek(key(101), 10_500), Decision::Allowed);
+        limiter.record(key(101), 10_500);
+        assert_eq!(limiter.peek(key(102), 10_500), limited(60));
+        assert_eq!(limiter.remembered(), 2);
+
+        // At t = 12_000 key 2's counting window expired, while key 1's lockout is STILL active until 69_000!
+        // `peek` alone MUST prune key 2 (before any `record`) so honest new client key 3 is NOT trapped in
+        // `strangers`' active lockout, while key 1 remains locked.
+        assert_eq!(limiter.peek(key(3), 12_000), Decision::Allowed);
+        assert_eq!(limiter.remembered(), 1);
+        assert_eq!(limiter.peek(key(1), 12_000), limited(57));
+        limiter.record(key(3), 12_000);
+        assert_eq!(limiter.remembered(), 2);
+        assert_eq!(limiter.peek(key(1), 12_000), limited(57));
+        assert_eq!(limiter.peek(key(3), 12_000), Decision::Allowed);
+    }
+
+    #[test]
+    fn pr_159_lockout_edge_cases_never_panic_or_overflow() {
+        // limit == 0 clamps to 1 and locks out on the first failure, then re-locks after expiry.
+        let one = LockoutLimiter::new(LockoutRule { limit: 0, window_ms: 1_000, lockout_ms: 5_000 }, 0);
+        one.record(key(1), 0);
+        assert_eq!(one.peek(key(1), 0), limited(5));
+        assert_eq!(one.peek(key(1), 4_999), limited(1));
+        assert_eq!(one.peek(key(1), 5_000), Decision::Allowed);
+        one.record(key(1), 5_000);
+        assert_eq!(one.peek(key(1), 5_000), limited(5));
+
+        // Backwards clock and u64::MAX saturation never panic or unlock early.
+        let lim = LockoutLimiter::new(LockoutRule { limit: 2, window_ms: 1_000, lockout_ms: 10_000 }, 4);
+        lim.record(key(1), 500);
+        lim.record(key(1), 0);
+        assert_eq!(lim.peek(key(1), 0), limited(10));
+        lim.record(key(2), u64::MAX);
+        lim.record(key(2), u64::MAX);
+        assert_eq!(lim.peek(key(2), u64::MAX), Decision::Allowed); // saturating_add(u64::MAX) == u64::MAX, not <
+
+        // lockout_ms == 0 never locks out.
+        let zero = LockoutLimiter::new(LockoutRule { limit: 1, window_ms: 1_000, lockout_ms: 0 }, 4);
+        zero.record(key(1), 100);
+        assert_eq!(zero.peek(key(1), 100), Decision::Allowed);
     }
 }

@@ -18,7 +18,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
-use crate::{account, audit_log, enrollment_tokens, health, operators, setup, signin, sites, tenants};
+use crate::{account, audit_log, enroll, enrollment_tokens, health, operators, setup, signin, sites, tenants};
 
 /// The methods a route may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,10 +92,11 @@ where
     Route { verb, path, access, handler: gated }
 }
 
-/// The agent API's routes. Enrollment and the channel arrive with `P1.3`, and release downloads with `P4.5`.
+/// The agent API's routes (MT-101, PR-162). Enrollment is `P1.3d`, the channel arrives with `P1.3e`, and
+/// release downloads with `P4.5`.
 #[must_use]
 pub fn agent_routes() -> Vec<Route> {
-    Vec::new()
+    vec![route(Verb::Post, "/v1/agent/enroll", Access::Open, enroll::enroll)]
 }
 
 /// The operator API's routes.
@@ -263,8 +264,13 @@ mod tests {
             .collect();
         assert_eq!(open, OPEN, "the open routes are exactly OA-70's, in the table's order");
 
-        // An agent authenticates as a device, in its route's own way: no agent route asks for an operator.
-        assert!(agent_routes().iter().all(|route| route.access == Access::Open));
+        // An agent authenticates as a device, in its route's own way: no agent route asks for an operator,
+        // and the agent allowlist is exact (MT-101, PR-162).
+        const AGENT_OPEN: [(Verb, &str); 1] = [(Verb::Post, "/v1/agent/enroll")];
+        let agent = agent_routes();
+        assert!(agent.iter().all(|route| route.access == Access::Open));
+        let agent_listed: Vec<_> = agent.iter().map(|route| (route.verb, route.path)).collect();
+        assert_eq!(agent_listed, AGENT_OPEN, "agent routes must match MT-101 / PR-162 allowlist exactly");
         let tenant_segment = format!("/{{{TENANT_PARAMETER}}}");
         for route in operator_routes() {
             let names_a_tenant = route.path.contains(&tenant_segment);
