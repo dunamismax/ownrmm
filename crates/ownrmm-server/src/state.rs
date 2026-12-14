@@ -5,9 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use ownrmm_db::Db;
 use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParams, RelyingParty, SealingKeys};
+use ownrmm_db::cross_tenant::TENANTS_PAGE;
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
+use ownrmm_db::{Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, SITES_PAGE, SITES_PER_TENANT};
+use ownrmm_proto::api::{
+    ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
+    ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX,
+};
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, KIB};
 
 use crate::client::{ProxyMark, Salt};
@@ -133,6 +138,26 @@ pub struct Bounds {
     pub passkeys_per_operator: u32,
     /// The operators in one page of the list (OA-24).
     pub operators_page: u32,
+    /// The tenants in one page of `GET /api/v1/tenants` (MT-103, MT-104).
+    pub tenants_page: u32,
+    /// The sites in one page of `GET /api/v1/tenants/{tenant_id}/sites` (MT-103, MT-104).
+    pub sites_page: u32,
+    /// The enrollment tokens in one page of `GET /api/v1/tenants/{tenant_id}/enrollment-tokens` (MT-103, MT-104).
+    pub enrollment_tokens_page: u32,
+    /// The most sites one tenant may hold (MT-104, Q-96).
+    pub sites_per_tenant: u32,
+    /// The most enrollment tokens (active, spent, expired and revoked together) one tenant may hold (MT-104, Q-96).
+    pub enrollment_tokens_per_tenant: u32,
+    /// How long an enrollment token lives when the request names no time (PR-28, MT-104).
+    pub enrollment_token_lifetime: Duration,
+    /// The shortest life a request may ask for an enrollment token (MT-104).
+    pub enrollment_token_lifetime_least: Duration,
+    /// The longest life a request may ask for an enrollment token (PR-28, MT-104).
+    pub enrollment_token_lifetime_most: Duration,
+    /// How many devices may enroll with a token when the request names no count (PR-28, MT-104).
+    pub enrollment_token_uses_default: u32,
+    /// The most uses a request may ask for an enrollment token (PR-28, MT-104).
+    pub enrollment_token_uses_most: u32,
 }
 
 impl Bounds {
@@ -195,6 +220,16 @@ impl Default for Bounds {
             ceremony_cleanup: CeremonyBounds::OA_16.cleanup,
             passkeys_per_operator: 10,
             operators_page: OPERATORS_PAGE,
+            tenants_page: TENANTS_PAGE,
+            sites_page: SITES_PAGE,
+            enrollment_tokens_page: ENROLLMENT_TOKENS_PAGE,
+            sites_per_tenant: SITES_PER_TENANT,
+            enrollment_tokens_per_tenant: ENROLLMENT_TOKENS_PER_TENANT,
+            enrollment_token_lifetime: Duration::from_secs(ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S),
+            enrollment_token_lifetime_least: Duration::from_secs(ENROLLMENT_TOKEN_LIFETIME_MIN_S),
+            enrollment_token_lifetime_most: Duration::from_secs(ENROLLMENT_TOKEN_LIFETIME_MAX_S),
+            enrollment_token_uses_default: ENROLLMENT_TOKEN_USES_DEFAULT,
+            enrollment_token_uses_most: ENROLLMENT_TOKEN_USES_MAX,
         }
     }
 }
@@ -426,6 +461,18 @@ mod tests {
         );
         assert_eq!(bounds.ceremonies(), CeremonyBounds { open: 4, without_session: 4_096, cleanup: 64 });
         assert_eq!((bounds.passkeys_per_operator, bounds.operators_page), (10, 100));
+        // `docs/spec/multi-tenancy.md`, MT-104.
+        assert_eq!((bounds.tenants_page, bounds.sites_page, bounds.enrollment_tokens_page), (100, 100, 100));
+        assert_eq!((bounds.sites_per_tenant, bounds.enrollment_tokens_per_tenant), (500, 1_000));
+        assert_eq!(
+            (
+                bounds.enrollment_token_lifetime,
+                bounds.enrollment_token_lifetime_least,
+                bounds.enrollment_token_lifetime_most,
+            ),
+            (Duration::from_secs(86_400), Duration::from_secs(60), Duration::from_secs(2_592_000))
+        );
+        assert_eq!((bounds.enrollment_token_uses_default, bounds.enrollment_token_uses_most), (1, 10_000));
     }
 
     #[test]

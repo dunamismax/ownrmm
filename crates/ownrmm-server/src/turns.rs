@@ -413,7 +413,7 @@ pub(crate) trait Ends: Send + 'static {
 
 impl Ends for PlatformTx {
     fn lock_heads(&mut self) -> impl Future<Output = Result<(), ownrmm_db::Error>> + Send {
-        self.lock_audit_chain()
+        self.lock_pending_audit_chain()
     }
 
     fn finish(self) -> impl Future<Output = Result<(), ownrmm_db::Error>> + Send {

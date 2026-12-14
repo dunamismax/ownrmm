@@ -2,13 +2,16 @@
 
 use axum::Extension;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::platform::normalize_email;
 use ownrmm_db::{AuditRecord, ErrorKind, Hold, Role, SuperAdminView, TenantScope};
-use ownrmm_proto::api::{self, CreateTenantRequest, SMALL_REQUEST_BYTES, SetTenantRoleRequest, TenantInfo};
+use ownrmm_proto::api::{
+    self, CreateTenantRequest, Page, SMALL_REQUEST_BYTES, SetTenantRoleRequest, TenantInfo, TenantSummary,
+};
 use ownrmm_proto::audit::AuditActor;
+use ownrmm_proto::encoding::Id;
 
 use crate::access::Granted;
 use crate::authz::Facts;
@@ -42,9 +45,57 @@ fn answer(result: Result<Response, Refusal>) -> Response {
     result.unwrap_or_else(|refusal| refusal.response(Listener::Operator))
 }
 
-/// A tenant's name: 1 to 128 bytes, with no control character and no space at either end.
-fn is_tenant_name(name: &str) -> bool {
+/// A tenant's or site's name: 1 to 128 UTF-8 bytes, with no control character and no whitespace at either
+/// end (MT-102).
+pub(crate) fn is_entity_name(name: &str) -> bool {
     (1..=128).contains(&name.len()) && name.trim() == name && !name.chars().any(char::is_control)
+}
+
+/// The tenant a page starts after: `?after=<tenant_id>`, or `None` for the start (MT-103).
+fn after_of(query: Option<&str>) -> Result<Option<Id>, Refusal> {
+    let Some(query) = query.filter(|query| !query.is_empty()) else {
+        return Ok(None);
+    };
+    let cursor = query.strip_prefix("after=").ok_or(Refusal::BadRequest)?;
+    Id::parse(cursor).map(Some).map_err(|_| Refusal::BadRequest)
+}
+
+/// `GET /api/v1/tenants`: a `super_admin`'s paginated list of all tenants, ordered `(name ASC, id ASC)`
+/// (MT-44, MT-100, MT-102, MT-103, MT-105, MT-106).
+///
+/// May record `sa_view_uses` and one `super_admin.view` entry per UTC hour per session, so it takes the
+/// actor's turn and locked operator and session rows while never renewing the session (Q-45, MT-95).
+pub async fn list(State(state): State<AppState>, Extension(granted): Extension<Granted>, request: Request) -> Response {
+    answer(try_list(&state.0, granted, request.uri().query()).await)
+}
+
+async fn try_list(state: &Shared, granted: Granted, query: Option<&str>) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let after = after_of(query)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let page = state.bounds.tenants_page;
+    let mut change = cleared.platform_change(state).await?;
+    let view = SuperAdminView::from_locked_session(change.session()).ok_or(Refusal::PermissionDenied)?;
+    let now_ms = change.now_ms;
+    let found = match change.tx.sa_tenants(&view, after.as_ref(), page, now_ms).await {
+        Ok(found) => found,
+        Err(error) if error.kind() == ErrorKind::Denied => return Err(Refusal::PermissionDenied),
+        Err(error) => return Err(failed(error)),
+    };
+    change.commit(state).await?;
+    let full = found.len() >= usize::try_from(page).unwrap_or(usize::MAX);
+    let next_cursor = found.last().filter(|_| full).map(|last| last.tenant.as_str().to_owned());
+    let items: Vec<TenantSummary> = found
+        .into_iter()
+        .map(|row| TenantSummary {
+            id: row.tenant,
+            name: row.name,
+            archived: row.archived,
+            sites: row.sites,
+            devices: row.devices,
+        })
+        .collect();
+    Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
 }
 
 /// `POST /api/v1/tenants`: a `super_admin` creates a tenant (MT-43).
@@ -59,7 +110,7 @@ pub async fn create(
 async fn try_create(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none())?;
     let request: CreateTenantRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
-    if !is_tenant_name(&request.name) {
+    if !is_entity_name(&request.name) {
         return Err(Refusal::BadRequest);
     }
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
@@ -169,10 +220,28 @@ mod tests {
     #[test]
     fn a_tenants_name_is_bounded_plain_text() {
         for good in ["Clinic", "Ærø Tandklinik", "a", &"n".repeat(128)] {
-            assert!(is_tenant_name(good), "{good:?}");
+            assert!(is_entity_name(good), "{good:?}");
         }
         for bad in ["", " Clinic", "Clinic ", "Cli\nnic", "Cli\u{0}nic", "\t", &"n".repeat(129)] {
-            assert!(!is_tenant_name(bad), "{bad:?}");
+            assert!(!is_entity_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mt_103_tenants_page_cursor_is_strictly_one_canonical_uuid() {
+        let id = "0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9";
+        assert_eq!(after_of(None), Ok(None));
+        assert_eq!(after_of(Some("")), Ok(None));
+        assert_eq!(after_of(Some(&format!("after={id}"))), Ok(Some(Id::parse(id).expect("a UUID"))));
+        for bad in [
+            "after=",
+            "after=not-a-uuid",
+            "after=0A1B2C3D-4E5F-4071-8293-A4B5C6D7E8F9",
+            "before=0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9",
+            "after=0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9&extra=1",
+            "after=0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9&after=0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9",
+        ] {
+            assert_eq!(after_of(Some(bad)), Err(Refusal::BadRequest), "{bad}");
         }
     }
 

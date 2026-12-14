@@ -29,6 +29,9 @@
 //! disables and recovers an operator with; [`setup`], the open routes a setup token's holder sets their own
 //! credentials with; and [`ceremony`], the cookie and the options a ceremony's two requests share.
 //!
+//! `P1.3c` built the tenant list, site and enrollment-token APIs: [`tenants::list`], [`sites`] and
+//! [`enrollment_tokens`].
+//!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
 
@@ -40,6 +43,7 @@ pub mod ceremony;
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod enrollment_tokens;
 pub mod entropy;
 pub mod guard;
 pub mod headers;
@@ -56,6 +60,7 @@ pub mod serve;
 pub mod session;
 pub mod setup;
 pub mod signin;
+pub mod sites;
 pub mod state;
 pub mod tenants;
 pub(crate) mod turns;

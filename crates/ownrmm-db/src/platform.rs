@@ -450,6 +450,20 @@ impl PlatformTx {
         audit::lock_platform_head(&mut self.tx).await.map(|_| ())
     }
 
+    /// Locks the platform's audit chain head only if this transaction has at least one audit entry queued,
+    /// matching [`crate::TenantTx::lock_audit_chains`] (MT-95, MT-105). A transaction with nothing to record
+    /// locks nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a lock below place 15 is already held, or a database error.
+    pub async fn lock_pending_audit_chain(&mut self) -> Result<(), Error> {
+        if self.audit.is_empty() {
+            return Ok(());
+        }
+        self.lock_audit_chain().await
+    }
+
     /// Takes an operator's row exclusively unless this transaction holds it so already: the guard of that
     /// operator's factors and of their sessions as a set (MT-95, "Rows of one kind").
     async fn guard_operator(&mut self, operator: Uuid) -> Result<(), Error> {

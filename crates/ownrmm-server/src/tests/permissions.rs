@@ -6,9 +6,9 @@
 //! through its socket.
 
 use axum::http::HeaderMap;
-use ownrmm_db::Role;
 use ownrmm_db::maintenance::verify_audit_chains;
 use ownrmm_db::platform::{NewSession, PlatformTx};
+use ownrmm_db::{Hold, NewEnrollmentToken, Role, TenantScope};
 use ownrmm_proto::api::{AuditEvent, Page, SessionInfo, TenantInfo};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
@@ -212,9 +212,46 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let parameter = format!("{{{TENANT_PARAMETER}}}");
         // A route that names an operator names one who exists, so that its handler's answer is its own and
         // not the `404` of nobody. A passkey deletion names no passkey, so it changes nothing when allowed;
-        // the gate of an own-account route never answers `not_found` itself.
+        // the gate of an own-account route never answers `not_found` itself. A site and an already-revoked
+        // enrollment token referencing it exist in tenant A without adding tenant audit entries, so site
+        // reads return `200`, `DELETE .../sites/{site_id}` returns `409` (in use) without deleting it, and
+        // `POST .../revoke` is a `200` no-op that writes no audit entry.
+        let fixture_site = new_id().expect("a site id");
+        let fixture_token = new_id().expect("a token id");
+        {
+            let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
+                .await
+                .expect("lookup")
+                .expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+            let now_ms = world.now_ms();
+            tx.create_site(&fixture_site, "Walk Fixture Site", now_ms, 500).await.expect("fixture site");
+            tx.commit().await.expect("commit fixture site");
+
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+            tx.create_enrollment_token(
+                &NewEnrollmentToken {
+                    id: fixture_token.clone(),
+                    site: fixture_site.clone(),
+                    token_sha256: [0x33; 32],
+                    max_uses: 1,
+                    created_by: cast.admin.id.clone(),
+                    created_ms: now_ms,
+                    expires_ms: now_ms + 86_400_000,
+                },
+                1_000,
+            )
+            .await
+            .expect("fixture token");
+            tx.revoke_enrollment_token(&fixture_token, now_ms).await.expect("revoke fixture token");
+            tx.commit().await.expect("commit fixture token");
+        }
         let operator = format!("{{{}}}", crate::operators::OPERATOR_PARAMETER);
         let passkey = format!("{{{}}}", crate::account::PASSKEY_PARAMETER);
+        let site = format!("{{{}}}", crate::sites::SITE_PARAMETER);
+        let token = format!("{{{}}}", crate::enrollment_tokens::TOKEN_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -223,7 +260,9 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .path
                     .replace(&parameter, cast.tenant_a.as_str())
                     .replace(&operator, cast.auditor.id.as_str())
-                    .replace(&passkey, "00000000-0000-4000-8000-000000000000");
+                    .replace(&passkey, "00000000-0000-4000-8000-000000000000")
+                    .replace(&site, fixture_site.as_str())
+                    .replace(&token, fixture_token.as_str());
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -271,7 +310,11 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     };
                     match row.grant(role) {
                         Grant::No => assert_eq!((status, code.as_str()), (403, "permission_denied"), "{who}"),
-                        Grant::Yes if stale && row.step_up == StepUp::Always => {
+                        Grant::Yes
+                            if stale
+                                && (row.step_up == StepUp::Always
+                                    || (*method == "POST" && path.ends_with("/enrollment-tokens"))) =>
+                        {
                             assert_eq!((status, code.as_str()), (403, "step_up_required"), "{who}");
                         }
                         // Allowed by the gate: the handler answers, and its answer is not the gate's. Only
@@ -298,11 +341,16 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         assert_eq!(ask("GET", "/api/v1/tenants/not-a-uuid".to_owned(), Some(cookie)).await.0, 404);
 
         // Nothing the walk did changed anything: beside the fixtures' two tenants, the platform's chain holds
-        // sign-ins and the ten sign-outs that ended each walk, and tenant A's holds its first entry alone.
+        // sign-ins, the ten sign-outs that ended each walk, and the two `super_admin.view` entries from
+        // `GET /api/v1/tenants` (once per `super_admin` session), and tenant A's holds its first entry alone.
         let platform = world.platform_audit().await;
         let platform = actions(&platform);
-        let other: Vec<_> = platform.iter().filter(|action| !action.starts_with("operator.sign_")).collect();
+        let other: Vec<_> = platform
+            .iter()
+            .filter(|action| !action.starts_with("operator.sign_") && **action != "super_admin.view")
+            .collect();
         assert_eq!(other, [&"tenant.create", &"tenant.create"]);
+        assert_eq!(platform.iter().filter(|action| **action == "super_admin.view").count(), 2);
         assert_eq!(platform.iter().filter(|action| **action == "operator.sign_out").count(), 10);
         assert_eq!(actions(&world.tenant_audit(&cast.tenant_a, &cast.admin).await), ["tenant.create"]);
         owned.stop().await;
@@ -541,8 +589,9 @@ mod integration {
     use ownrmm_db::platform::{NewSession, NewSetupToken, PlatformTx};
     use ownrmm_db::{Role, TenantScope};
     use ownrmm_proto::api::{
-        AccountFactors, AuditEvent, CreatedOperator, IssuedSetupToken, OperatorInfo, Page, PasskeyAlgorithm,
-        PasskeyInfo, PendingTotp, SessionInfo, TenantInfo,
+        AccountFactors, AuditEvent, CreatedEnrollmentToken, CreatedOperator, EnrollmentTokenInfo, IssuedSetupToken,
+        OperatorInfo, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp, SessionInfo, SiteInfo, TenantInfo,
+        TenantSummary,
     };
     use ownrmm_proto::audit::{AuditActor, StoredEntry};
     use ownrmm_proto::encoding::{Id, b64_encode, sha256};
@@ -1662,7 +1711,7 @@ mod integration {
         ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 24] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 34] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1682,9 +1731,19 @@ mod integration {
                 (Verb::Get, "/api/v1/operators/{operator_id}"),
                 (Verb::Put, "/api/v1/operators/{operator_id}"),
                 (Verb::Post, "/api/v1/operators/{operator_id}/setup-token"),
+                (Verb::Get, "/api/v1/tenants"),
                 (Verb::Post, "/api/v1/tenants"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/roles"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/sites"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/sites"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/sites/{site_id}"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/sites/{site_id}"),
+                (Verb::Delete, "/api/v1/tenants/{tenant_id}/sites/{site_id}"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/enrollment-tokens"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}/revoke"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -3190,7 +3249,422 @@ mod integration {
                 }
             }
 
-            // Assert we actually executed every single one of the 24 non-open routes.
+            // =========================================================================
+            // 5. Tenant list, site and enrollment-token routes (P1.3c: 10 routes)
+            // =========================================================================
+
+            // --- Route: GET /api/v1/tenants ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/tenants");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", tmpl, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let page: Page<TenantSummary> = serde_json::from_slice(&r.body).expect("tenants page");
+                                assert!(page.items.iter().any(|item| item.id == cast.tenant_a));
+                                assert_eq!(actions(&p), ["super_admin.view"]);
+                                assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert!(matches!(
+                                    &p[0].entry.target,
+                                    Some((kind, Some(_))) if kind == "session"
+                                ));
+                                assert_eq!(detail_str(&p[0], "view"), Some("tenants"));
+                                // Second call in the same session & UTC hour writes 0 entries (MT-94, MT-106).
+                                assert_eq!(world.call("GET", tmpl, Some(&s), None).await.status, 200);
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty());
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(p.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: POST /api/v1/tenants/{tenant_id}/sites ---
+            let mut walked_site: Option<SiteInfo> = None;
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/sites");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let path = format!("/api/v1/tenants/{}/sites", cast.tenant_a);
+                assert_unauth(&world.call("POST", &path, None, Some(r#"{"name":"Unauth Site"}"#)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut seq = 0_u32;
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        seq += 1;
+                        let name = format!("Walk Site {seq}");
+                        let body = json!({ "name": name }).to_string();
+                        let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let created: SiteInfo = serde_json::from_slice(&r.body).expect("SiteInfo");
+                                assert_eq!(created.name, name);
+                                assert_eq!(actions(&t), ["site.create"]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(t[0].entry.target, Some(("site".to_owned(), Some(created.id.clone()))));
+                                assert_eq!(detail_str(&t[0], "name"), Some(name.as_str()));
+                                if walked_site.is_none() {
+                                    walked_site = Some(created);
+                                }
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+            let primary_site = walked_site.expect("primary site created");
+
+            // --- Routes: GET .../sites and GET .../sites/{site_id} ---
+            for (verb, tmpl, path) in [
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/sites", format!("/api/v1/tenants/{}/sites", cast.tenant_a)),
+                (
+                    Verb::Get,
+                    "/api/v1/tenants/{tenant_id}/sites/{site_id}",
+                    format!("/api/v1/tenants/{}/sites/{}", cast.tenant_a, primary_site.id),
+                ),
+            ] {
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", &path, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                            }
+                            other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                        }
+                    }
+                }
+            }
+
+            // --- Route: PUT /api/v1/tenants/{tenant_id}/sites/{site_id} ---
+            {
+                let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/sites/{site_id}");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let path = format!("/api/v1/tenants/{}/sites/{}", cast.tenant_a, primary_site.id);
+                assert_unauth(&world.call("PUT", &path, None, Some(r#"{"name":"Renamed"}"#)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut current_name = primary_site.name.clone();
+                let mut rev = 0_u32;
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        rev += 1;
+                        let next_name = format!("Primary Renamed {rev}");
+                        let body = json!({ "name": next_name }).to_string();
+                        let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let renamed: SiteInfo = serde_json::from_slice(&r.body).expect("SiteInfo");
+                                assert_eq!(renamed.name, next_name);
+                                assert_eq!(actions(&t), ["site.rename"]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(t[0].entry.target, Some(("site".to_owned(), Some(primary_site.id.clone()))));
+                                assert_eq!(detail_str(&t[0], "name"), Some(next_name.as_str()));
+                                assert_eq!(detail_str(&t[0], "previous_name"), Some(current_name.as_str()));
+                                current_name = next_name;
+                                // No-op rename to same name -> 200, 0 audit (MT-72, MT-102).
+                                assert_eq!(world.call("PUT", &path, Some(&s), Some(&body)).await.status, 200);
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty());
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: POST /api/v1/tenants/{tenant_id}/enrollment-tokens ---
+            // `StepUp::When(CreatesToken)` holds here, so `Never`/`Stale`/`WrongSession` MUST be 403 step_up_required.
+            let mut issued_tokens: Vec<Id> = Vec::new();
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let path = format!("/api/v1/tenants/{}/enrollment-tokens", cast.tenant_a);
+                let body =
+                    json!({ "site_id": primary_site.id.as_str(), "lifetime_s": null, "max_uses": null }).to_string();
+                assert_unauth(&world.call("POST", &path, None, Some(&body)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in all_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                        let expect = match gate_expect(access, m, proof) {
+                            GateExpect::Allow if !proof.is_fresh() => GateExpect::StepUpRequired,
+                            other => other,
+                        };
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let created: CreatedEnrollmentToken =
+                                    serde_json::from_slice(&r.body).expect("CreatedEnrollmentToken");
+                                assert!(created.token.starts_with(ownrmm_proto::enroll::TOKEN_PREFIX));
+                                assert_eq!(created.enrollment_token.site_id, primary_site.id);
+                                assert_eq!(actions(&t), ["enrollment_token.create"]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    t[0].entry.target,
+                                    Some(("enrollment_token".to_owned(), Some(created.enrollment_token.id.clone())))
+                                );
+                                assert_eq!(detail_str(&t[0], "site_id"), Some(primary_site.id.as_str()));
+                                assert_eq!(detail_int(&t[0], "max_uses"), Some(1));
+                                assert_eq!(
+                                    detail_int(&t[0], "expires_ms"),
+                                    i64::try_from(created.enrollment_token.expires_ms).ok()
+                                );
+                                assert_eq!(t[0].entry.detail.len(), 3);
+                                assert_no_secret_leaked(&t, &[&created.token]);
+                                issued_tokens.push(created.enrollment_token.id);
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+            let primary_token_id = issued_tokens[0].clone();
+
+            // --- Routes: GET .../enrollment-tokens and GET .../enrollment-tokens/{token_id} ---
+            for (verb, tmpl, path) in [
+                (
+                    Verb::Get,
+                    "/api/v1/tenants/{tenant_id}/enrollment-tokens",
+                    format!("/api/v1/tenants/{}/enrollment-tokens", cast.tenant_a),
+                ),
+                (
+                    Verb::Get,
+                    "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}",
+                    format!("/api/v1/tenants/{}/enrollment-tokens/{}", cast.tenant_a, primary_token_id),
+                ),
+            ] {
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", &path, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                            }
+                            other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                        }
+                    }
+                }
+            }
+
+            // --- Route: POST /api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}/revoke ---
+            // Rules out `CreatesToken` -> NO step-up required even with `Never`/`Stale`/`WrongSession`.
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}/revoke");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let unauth_path =
+                    format!("/api/v1/tenants/{}/enrollment-tokens/{}/revoke", cast.tenant_a, primary_token_id);
+                assert_unauth(&world.call("POST", &unauth_path, None, Some("{}")).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // Create one fresh unrevoked token per allowed `(member, proof)` pair (2 admins * 4 basic proofs = 8).
+                let admin_fresh = world.session(&admin_account).await;
+                let mut fresh_tokens = Vec::new();
+                for _ in 0..8 {
+                    let body = json!({ "site_id": primary_site.id.as_str(), "lifetime_s": null, "max_uses": null })
+                        .to_string();
+                    let r = world
+                        .call(
+                            "POST",
+                            &format!("/api/v1/tenants/{}/enrollment-tokens", cast.tenant_a),
+                            Some(&admin_fresh),
+                            Some(&body),
+                        )
+                        .await;
+                    assert_eq!(r.status, 201);
+                    let created: CreatedEnrollmentToken =
+                        serde_json::from_slice(&r.body).expect("CreatedEnrollmentToken");
+                    fresh_tokens.push(created.enrollment_token.id);
+                }
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+
+                let mut next_tok = fresh_tokens.into_iter();
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let expect = gate_expect(access, m, proof);
+                        let target_id = if expect == GateExpect::Allow {
+                            next_tok.next().expect("a fresh token")
+                        } else {
+                            primary_token_id.clone()
+                        };
+                        let path = format!("/api/v1/tenants/{}/enrollment-tokens/{}/revoke", cast.tenant_a, target_id);
+                        let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let revoked: EnrollmentTokenInfo =
+                                    serde_json::from_slice(&r.body).expect("EnrollmentTokenInfo");
+                                assert!(revoked.revoked_ms.is_some());
+                                assert_eq!(actions(&t), ["enrollment_token.revoke"]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    t[0].entry.target,
+                                    Some(("enrollment_token".to_owned(), Some(target_id.clone())))
+                                );
+                                assert_eq!(detail_str(&t[0], "site_id"), Some(primary_site.id.as_str()));
+                                assert_eq!(detail_int(&t[0], "uses"), Some(0));
+                                assert_eq!(detail_int(&t[0], "max_uses"), Some(1));
+                                // Repeat revoke -> 200, 0 audit (MT-72, MT-102).
+                                let repeat = world.call("POST", &path, Some(&s), Some("{}")).await;
+                                assert_eq!(repeat.status, 200);
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty());
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: DELETE /api/v1/tenants/{tenant_id}/sites/{site_id} ---
+            {
+                let (verb, tmpl) = (Verb::Delete, "/api/v1/tenants/{tenant_id}/sites/{site_id}");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let in_use_path = format!("/api/v1/tenants/{}/sites/{}", cast.tenant_a, primary_site.id);
+                assert_unauth(&world.call("DELETE", &in_use_path, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // In-use site (referenced by tokens) -> 409 conflict, 0 audit (MT-16, MT-102).
+                let admin_s = world.session(&admin_account).await;
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let conflict = world.call("DELETE", &in_use_path, Some(&admin_s), None).await;
+                assert_eq!((conflict.status, error_code(&conflict).as_str()), (409, "conflict"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // Create one unreferenced site per allowed `(member, proof)` pair (2 admins * 4 basic proofs = 8).
+                let mut disposable_sites = Vec::new();
+                for idx in 0..8 {
+                    let name = format!("Delete Walk Site {idx}");
+                    let r = world
+                        .call(
+                            "POST",
+                            &format!("/api/v1/tenants/{}/sites", cast.tenant_a),
+                            Some(&admin_s),
+                            Some(&json!({ "name": name }).to_string()),
+                        )
+                        .await;
+                    assert_eq!(r.status, 201);
+                    disposable_sites.push(serde_json::from_slice::<SiteInfo>(&r.body).expect("SiteInfo"));
+                }
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+
+                let mut next_site = disposable_sites.into_iter();
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let expect = gate_expect(access, m, proof);
+                        let target = if expect == GateExpect::Allow {
+                            next_site.next().expect("a disposable site")
+                        } else {
+                            primary_site.clone()
+                        };
+                        let path = format!("/api/v1/tenants/{}/sites/{}", cast.tenant_a, target.id);
+                        let r = world.call("DELETE", &path, Some(&s), None).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 204, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                assert_eq!(actions(&t), ["site.delete"]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(t[0].entry.target, Some(("site".to_owned(), Some(target.id.clone()))));
+                                assert_eq!(detail_str(&t[0], "name"), Some(target.name.as_str()));
+                                assert_eq!(world.call("GET", &path, Some(&s), None).await.status, 404);
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Assert we actually executed every single one of the 34 non-open routes.
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).

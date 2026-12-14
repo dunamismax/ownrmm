@@ -17,6 +17,7 @@ mod operators;
 mod passkeys;
 mod permissions;
 mod signin;
+mod sites_tokens;
 mod turns;
 pub(crate) mod world;
 

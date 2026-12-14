@@ -18,7 +18,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
-use crate::{account, audit_log, health, operators, setup, signin, tenants};
+use crate::{account, audit_log, enrollment_tokens, health, operators, setup, signin, sites, tenants};
 
 /// The methods a route may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -157,10 +157,50 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Post, "/api/v1/setup/passkey/confirm", Open, setup::passkey_confirm),
         route(Verb::Post, "/api/v1/setup/password", Open, setup::password),
         route(Verb::Post, "/api/v1/setup/password/confirm", Open, setup::password_confirm),
-        // Tenants and who may open them.
+        // Tenants, sites, enrollment tokens and who may open them (MT-100).
+        route(Verb::Get, "/api/v1/tenants", action(Action::ReadAcrossTenants), tenants::list),
         route(Verb::Post, "/api/v1/tenants", action(Action::CreateTenant), tenants::create),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}", action(Action::SeeDevices), tenants::show),
         route(Verb::Put, "/api/v1/tenants/{tenant_id}/roles", action(Action::ManageTenantRoles), tenants::set_role),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/sites", action(Action::SeeDevices), sites::list),
+        route(Verb::Post, "/api/v1/tenants/{tenant_id}/sites", action(Action::ManageTenantObjects), sites::create),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/sites/{site_id}", action(Action::SeeDevices), sites::show),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/sites/{site_id}",
+            action(Action::ManageTenantObjects),
+            sites::rename,
+        ),
+        route(
+            Verb::Delete,
+            "/api/v1/tenants/{tenant_id}/sites/{site_id}",
+            action(Action::ManageTenantObjects),
+            sites::delete,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/enrollment-tokens",
+            action(Action::ManageEnrollmentTokens),
+            enrollment_tokens::list,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/enrollment-tokens",
+            action(Action::ManageEnrollmentTokens),
+            enrollment_tokens::create,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}",
+            action(Action::ManageEnrollmentTokens),
+            enrollment_tokens::show,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}/revoke",
+            action(Action::ManageEnrollmentTokens),
+            enrollment_tokens::revoke,
+        ),
         // The audit chains.
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/audit", action(Action::ReadTenantAudit), audit_log::tenant),
         route(Verb::Get, "/api/v1/audit", action(Action::ReadAcrossTenants), audit_log::platform),
