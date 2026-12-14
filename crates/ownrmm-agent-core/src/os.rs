@@ -1,0 +1,701 @@
+//! Operating-system abstraction traits and portable filesystem storage (`D-9`, `TM-1`, `TM-16`, `TM-19`,
+//! `TM-40`, `PR-8`, `PR-60`, `PR-65`, `PR-67`, `PR-109`, `PR-133`, `PR-144`).
+//!
+//! Every operating-system interaction in `ownrmm-agent-core` crosses these traits. Platform-specific
+//! backends live exclusively in `ownrmm-agent/src/os/`, while [`crate::sim::SimulatedDriver`] implements
+//! every trait in memory so the entire agent loop and fault-injection suite run on any host without
+//! privilege.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone};
+use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::job::Interpreter;
+
+use crate::clock::{MonotonicClock, RandomSource, WallClock};
+use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
+use crate::store::VerifiedPolicy;
+use crate::tls::TlsFailureCause;
+
+/// Typed error returned by [`Storage`] and [`KeyCustody`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageError {
+    /// Target file or directory does not exist.
+    NotFound,
+    /// Storage device or quota is full (`ENOSPC` / `ERROR_DISK_FULL`).
+    NoSpace,
+    /// Write terminated before all bytes were written.
+    ShortWrite {
+        /// Total bytes expected to be written.
+        expected: usize,
+        /// Bytes actually accepted before failure or EOF.
+        written: usize,
+    },
+    /// Atomic replace failed or was interrupted before completing.
+    InterruptedReplace,
+    /// File or directory durability sync failed.
+    SyncFailed,
+    /// Access denied by the operating system.
+    PermissionDenied,
+    /// Relative logical path violated safety rules (traversal, absolute path, invalid characters).
+    InvalidPath,
+    /// File size exceeded the caller's bounded read limit.
+    TooLarge,
+    /// Other underlying I/O error.
+    Io(io::ErrorKind),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::NotFound => f.write_str("storage entry not found"),
+            Self::NoSpace => f.write_str("storage is full"),
+            Self::ShortWrite { expected, written } => {
+                write!(f, "short write: wrote {written} of {expected} bytes")
+            }
+            Self::InterruptedReplace => f.write_str("atomic file replace was interrupted"),
+            Self::SyncFailed => f.write_str("durable sync failed"),
+            Self::PermissionDenied => f.write_str("storage permission denied"),
+            Self::InvalidPath => f.write_str("invalid relative storage path"),
+            Self::TooLarge => f.write_str("storage entry exceeded maximum read size"),
+            Self::Io(kind) => write!(f, "storage I/O error ({kind:?})"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+fn map_std_io_error(err: &io::Error) -> StorageError {
+    match err.kind() {
+        io::ErrorKind::NotFound => StorageError::NotFound,
+        io::ErrorKind::PermissionDenied => StorageError::PermissionDenied,
+        io::ErrorKind::StorageFull => StorageError::NoSpace,
+        kind => StorageError::Io(kind),
+    }
+}
+
+/// Validates a relative logical path inside the agent's protected state directory.
+///
+/// Refuses empty paths, absolute paths, traversal segments (`.` or `..`), backslashes, drive-letter colons,
+/// NUL bytes, whitespace/control characters, or segments longer than 128 bytes.
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] if `path` violates any safety check.
+pub fn validate_relative_path(path: &str) -> Result<Vec<&str>, StorageError> {
+    if path.is_empty() || path.len() > 512 {
+        return Err(StorageError::InvalidPath);
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() > 8 {
+        return Err(StorageError::InvalidPath);
+    }
+    for &seg in &segments {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.len() > 128 {
+            return Err(StorageError::InvalidPath);
+        }
+        if !seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+            return Err(StorageError::InvalidPath);
+        }
+    }
+    Ok(segments)
+}
+
+/// Validates a relative directory path (allowing `""` for the storage root).
+///
+/// # Errors
+///
+/// Returns [`StorageError::InvalidPath`] if `dir` is non-empty and invalid.
+pub fn validate_relative_dir(dir: &str) -> Result<Vec<&str>, StorageError> {
+    if dir.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_relative_path(dir)
+}
+
+/// Open handle to a temporary file being written before an atomic replace (`TM-40`).
+///
+/// Keeping chunked writes and explicit durability syncs as separate methods allows tests to inject short
+/// writes, full-disk failures, and power cuts at every boundary of an atomic cache write.
+pub trait TempWriteHandle: fmt::Debug {
+    /// Writes some or all of `data` to the temporary file and returns how many bytes were written.
+    ///
+    /// Returning `Ok(0)` for a non-empty `data` slice signals a short write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on full disk, short write, or I/O failure.
+    fn write_chunk(&mut self, data: &[u8]) -> Result<usize, StorageError>;
+
+    /// Flushes data and metadata of the temporary file to durable media before [`Storage::replace_file`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if syncing fails.
+    fn sync_data(&mut self) -> Result<(), StorageError>;
+}
+
+/// Protected local storage abstraction for the agent's cache, spool, and metadata (`TM-39`, `TM-40`).
+///
+/// All paths are relative logical paths within the agent's protected state directory.
+pub trait Storage: fmt::Debug + Send + Sync {
+    /// Ensures relative directory `dir` (`""` for root) exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on invalid path, full disk, or I/O failure.
+    fn ensure_dir(&self, dir: &str) -> Result<(), StorageError>;
+
+    /// Reads the entire file at `path` if its length is at most `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`], [`StorageError::TooLarge`], or another [`StorageError`].
+    fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, StorageError>;
+
+    /// Creates a new temporary file at `temp_path` for an atomic write sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on invalid path, full disk, or I/O failure.
+    fn create_temp(&self, temp_path: &str) -> Result<Box<dyn TempWriteHandle>, StorageError>;
+
+    /// Atomically replaces `target_path` with the already-synced file at `temp_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InterruptedReplace`] or another [`StorageError`] if the replace fails.
+    fn replace_file(&self, temp_path: &str, target_path: &str) -> Result<(), StorageError>;
+
+    /// Syncs directory `dir` (`""` for root) so a preceding replace or removal is durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::SyncFailed`] or another [`StorageError`] on failure.
+    fn sync_dir(&self, dir: &str) -> Result<(), StorageError>;
+
+    /// Removes the file at `path`. Returns `Ok(())` if the file was removed or [`StorageError::NotFound`]
+    /// if it did not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if removal fails.
+    fn remove_file(&self, path: &str) -> Result<(), StorageError>;
+
+    /// Lists direct file entry names (not nested paths) inside relative directory `dir` (`""` for root).
+    ///
+    /// Returns an empty list if the directory does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on invalid path or I/O failure.
+    fn list_dir(&self, dir: &str) -> Result<Vec<String>, StorageError>;
+}
+
+/// Portable [`std::fs`]-backed implementation of [`Storage`] rooted at a single directory.
+///
+/// Platform backends in `ownrmm-agent/src/os/` (`P1.6c`) verify ACLs/permissions and handle OS-specific
+/// directory flushing; `FsStorage` provides a portable, zero-`cfg`, zero-privilege implementation for
+/// local development and filesystem persistence tests.
+#[derive(Debug, Clone)]
+pub struct FsStorage {
+    root: PathBuf,
+}
+
+impl FsStorage {
+    /// Creates a storage rooted at `root`.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Root directory of this storage.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn resolve_path(&self, path: &str) -> Result<PathBuf, StorageError> {
+        let segments = validate_relative_path(path)?;
+        let mut full = self.root.clone();
+        for seg in segments {
+            full.push(seg);
+        }
+        Ok(full)
+    }
+
+    fn resolve_dir(&self, dir: &str) -> Result<PathBuf, StorageError> {
+        let segments = validate_relative_dir(dir)?;
+        let mut full = self.root.clone();
+        for seg in segments {
+            full.push(seg);
+        }
+        Ok(full)
+    }
+}
+
+#[derive(Debug)]
+struct FsTempHandle {
+    file: File,
+}
+
+impl TempWriteHandle for FsTempHandle {
+    fn write_chunk(&mut self, data: &[u8]) -> Result<usize, StorageError> {
+        loop {
+            match self.file.write(data) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_std_io_error(&err)),
+            }
+        }
+    }
+
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        self.file.sync_all().map_err(|e| match map_std_io_error(&e) {
+            StorageError::NoSpace => StorageError::NoSpace,
+            _ => StorageError::SyncFailed,
+        })
+    }
+}
+
+impl Storage for FsStorage {
+    fn ensure_dir(&self, dir: &str) -> Result<(), StorageError> {
+        let full = self.resolve_dir(dir)?;
+        fs::create_dir_all(&full).map_err(|e| map_std_io_error(&e))
+    }
+
+    fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+        let full = self.resolve_path(path)?;
+        let file = File::open(&full).map_err(|e| map_std_io_error(&e))?;
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+        let mut out = Vec::new();
+        file.take(limit).read_to_end(&mut out).map_err(|e| map_std_io_error(&e))?;
+        if out.len() > max_bytes {
+            return Err(StorageError::TooLarge);
+        }
+        Ok(out)
+    }
+
+    fn create_temp(&self, temp_path: &str) -> Result<Box<dyn TempWriteHandle>, StorageError> {
+        let full = self.resolve_path(temp_path)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(&full).map_err(|e| map_std_io_error(&e))?;
+        Ok(Box::new(FsTempHandle { file }))
+    }
+
+    fn replace_file(&self, temp_path: &str, target_path: &str) -> Result<(), StorageError> {
+        let src = self.resolve_path(temp_path)?;
+        let dst = self.resolve_path(target_path)?;
+        fs::rename(&src, &dst).map_err(|e| match map_std_io_error(&e) {
+            StorageError::NoSpace => StorageError::NoSpace,
+            StorageError::PermissionDenied => StorageError::PermissionDenied,
+            _ => StorageError::InterruptedReplace,
+        })
+    }
+
+    fn sync_dir(&self, dir: &str) -> Result<(), StorageError> {
+        let full = self.resolve_dir(dir)?;
+        match File::open(&full) {
+            Ok(dir_file) => match dir_file.sync_all() {
+                Ok(()) => Ok(()),
+                // Some platforms disallow fsync on directory handles via std::fs; OS backends override this.
+                Err(err) if matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput) => {
+                    Ok(())
+                }
+                Err(_) => Err(StorageError::SyncFailed),
+            },
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(err) => Err(map_std_io_error(&err)),
+        }
+    }
+
+    fn remove_file(&self, path: &str) -> Result<(), StorageError> {
+        let full = self.resolve_path(path)?;
+        fs::remove_file(&full).map_err(|e| map_std_io_error(&e))
+    }
+
+    fn list_dir(&self, dir: &str) -> Result<Vec<String>, StorageError> {
+        let full = self.resolve_dir(dir)?;
+        let entries = match fs::read_dir(&full) {
+            Ok(iter) => iter,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(map_std_io_error(&err)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| map_std_io_error(&e))?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+}
+
+/// Which Ed25519 device key slot is being accessed (`PR-29`, `PR-41`, `PR-133`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeySlot {
+    /// Enrolled active device identity key.
+    Active,
+    /// In-flight pending enrollment key (`PR-133`), promoted to `Active` only after `device_id` is stored.
+    Pending,
+}
+
+/// Protected custody for the device's Ed25519 private key seeds (`D-11`, `TM-1`, `PR-29`, `PR-133`).
+///
+/// On Windows (`P1.6c`) this wraps DPAPI under `SYSTEM`; in tests and developer runs it lives in
+/// [`crate::sim::SimulatedKeyCustody`]. Implementations must never log or expose key material in `Debug`.
+pub trait KeyCustody: fmt::Debug + Send + Sync {
+    /// Loads the 32-byte Ed25519 seed from `slot`, or `Ok(None)` if no key is stored there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if reading or unprotecting the key fails.
+    fn load_seed(&self, slot: KeySlot) -> Result<Option<[u8; 32]>, StorageError>;
+
+    /// Durably stores a 32-byte Ed25519 seed in `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if protecting or persisting the key fails.
+    fn store_seed(&self, slot: KeySlot, seed: &[u8; 32]) -> Result<(), StorageError>;
+
+    /// Permanently erases the key seed in `slot` (no-op if absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if erasure fails.
+    fn erase_seed(&self, slot: KeySlot) -> Result<(), StorageError>;
+}
+
+/// Live machine telemetry reported in `heartbeat` frames (`PR-60`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostTelemetry {
+    /// Seconds since the machine booted.
+    pub uptime_s: u64,
+    /// Processor usage since the last heartbeat, `0..=1000` (per mille).
+    pub cpu_permille: u16,
+    /// Total physical memory in KiB.
+    pub mem_total_kib: u64,
+    /// Used physical memory in KiB.
+    pub mem_used_kib: u64,
+    /// Mounted disks (at most 16).
+    pub disks: Vec<Disk>,
+    /// Whether the operating system reports a pending reboot.
+    pub pending_reboot: bool,
+}
+
+/// Result of running one local enforcement pass of a verified policy (`PR-94`, `PR-96`, `PR-108`, `TM-19`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcementReport {
+    /// Hash of the verified policy that was enforced.
+    pub policy_sha256: Sha256Hex,
+    /// Monotonic timestamp (ms) when the pass ran.
+    pub enforced_at_mono_ms: u64,
+    /// Settings applied or verified compliant.
+    pub applied_count: u32,
+    /// Settings marked not applicable on this machine (`D-9`, `PR-96`).
+    pub not_applicable_count: u32,
+    /// Drifted settings repaired during this pass (`D-17`).
+    pub drift_repaired_count: u32,
+}
+
+/// Specification for launching a contained child process (`PR-72`, `PR-135`, `PR-138`, `PR-141`, `PR-144`).
+///
+/// `Debug` omits all script bodies, arguments, environment values, and stdin bytes (`PR-144`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProcessSpec {
+    /// Job identifier that owns this child process.
+    pub job_id: Id,
+    /// Interpreter to invoke from its fixed absolute path (`PR-138`).
+    pub interpreter: Interpreter,
+    /// Relative path to the script file written inside the agent's protected job directory (`PR-72`).
+    pub script_rel_path: String,
+    /// Positional arguments (empty for `powershell`/`cmd` on Windows, `PR-135`).
+    pub args: Vec<String>,
+    /// Environment variables to overlay onto the backend's fixed base environment (`PR-138`, `PR-150`).
+    pub env: BTreeMap<String, String>,
+    /// Optional standard input bytes.
+    pub stdin: Option<Vec<u8>>,
+    /// Maximum execution time in seconds (`PR-70`, `PR-146`).
+    pub timeout_s: u32,
+    /// Maximum bytes of combined stdout/stderr kept (`PR-85`).
+    pub output_cap_bytes: u64,
+}
+
+impl fmt::Debug for ProcessSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessSpec")
+            .field("job_id", &self.job_id)
+            .field("interpreter", &self.interpreter)
+            .field("script_rel_path", &self.script_rel_path)
+            .field("args_count", &self.args.len())
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
+            .field("timeout_s", &self.timeout_s)
+            .field("output_cap_bytes", &self.output_cap_bytes)
+            .finish()
+    }
+}
+
+/// Opaque handle to a running contained child process tree (`TM-16`, `PR-141`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProcessHandle(pub u64);
+
+/// Terminal status of a contained child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessExit {
+    /// Process exited normally with an operating-system exit code.
+    Exited(i64),
+    /// Process tree was terminated because it exceeded `timeout_s`.
+    TimedOut,
+    /// Process tree was terminated on explicit cancellation or revocation.
+    Killed,
+}
+
+/// Failure starting or managing a contained child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessError {
+    /// Interpreter is not present or its path is not safely owned (`PR-138`).
+    InterpreterUnavailable,
+    /// Parameter or script file could not be read (`PR-144`).
+    MissingInputFile,
+    /// Operating system failed to spawn the contained process.
+    SpawnFailed,
+    /// Process handle is unknown or already reaped.
+    UnknownHandle,
+}
+
+impl fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InterpreterUnavailable => "interpreter is unavailable or untrusted",
+            Self::MissingInputFile => "job script or parameter file is missing",
+            Self::SpawnFailed => "failed to start contained child process",
+            Self::UnknownHandle => "unknown process handle",
+        })
+    }
+}
+
+impl std::error::Error for ProcessError {}
+
+/// Trait for launching and containing child process trees (`TM-15`, `TM-16`, `PR-138`, `PR-141`).
+///
+/// Every process tree created through this trait must terminate automatically if the agent stops (`PR-141`).
+pub trait ProcessRunner: fmt::Debug + Send + Sync {
+    /// Starts a contained child process tree for `spec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if the interpreter is unavailable or process creation fails.
+    fn spawn(&mut self, spec: ProcessSpec) -> Result<ProcessHandle, ProcessError>;
+
+    /// Non-blocking check for whether `handle` has finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError::UnknownHandle`] if `handle` is unknown.
+    fn try_wait(&mut self, handle: ProcessHandle) -> Result<Option<ProcessExit>, ProcessError>;
+
+    /// Terminates the entire process tree associated with `handle` (`TM-16`, `PR-82`, `PR-112`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError::UnknownHandle`] if `handle` is unknown.
+    fn kill_tree(&mut self, handle: ProcessHandle) -> Result<(), ProcessError>;
+
+    /// Terminates every running child process tree (called on `4403` revocation or shutdown, `PR-112`, `PR-141`).
+    fn kill_all(&mut self);
+}
+
+/// Fixed-vocabulary, secret-free diagnostic events recorded by the agent (`PR-8`, `PR-109`, `PR-133`, `R-7`).
+///
+/// No enrollment token, private key, script body, argument, environment value, or stdin ever appears here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEvent {
+    /// Store loaded at startup with diagnostics.
+    StoreLoaded {
+        /// Whether a verified cached policy was loaded.
+        has_policy: bool,
+        /// Number of unacknowledged results loaded from the spool.
+        spooled_results: usize,
+        /// Number of stale temporary files cleaned up from interrupted writes.
+        stale_temps_removed: usize,
+        /// Whether the policy cache failed integrity or validation on open.
+        policy_corrupt: bool,
+        /// Whether the result spool failed integrity or validation on open.
+        spool_corrupt: bool,
+    },
+    /// Storage write or durability operation failed; previous verified state was preserved.
+    StoreFailure {
+        /// Fixed logical area (`"policy"`, `"spool"`, `"identity"`, `"journal"`).
+        area: &'static str,
+        /// Typed storage error.
+        error: StorageError,
+    },
+    /// Enrollment completed and `device_id` was stored atomically (`PR-40`, `PR-133`).
+    Enrolled {
+        /// Assigned device identifier.
+        device_id: Id,
+    },
+    /// Enrollment was permanently refused for the current token (`403 enrollment_refused`, `PR-40`).
+    EnrollmentRefused,
+    /// TLS 1.3 connection failed with its classified cause (`PR-109`, `R-7`, `TM-8`).
+    TlsFailure(TlsFailureCause),
+    /// Channel authenticated and received `welcome` (`PR-50`).
+    ChannelAuthenticated {
+        /// Server session identifier.
+        session_id: Id,
+        /// Heartbeat interval in seconds.
+        heartbeat_interval_s: u32,
+    },
+    /// Channel attempt or session ended and backoff was scheduled (`PR-104` to `PR-107`).
+    ChannelEnded {
+        /// How the attempt or session ended.
+        ending: ConnectionEnding,
+        /// Scheduled backoff delay in milliseconds.
+        wait_ms: u64,
+    },
+    /// Server reported a backward clock jump exceeding `PR-146` tolerance; reconnecting to resync.
+    ClockBackwardJump {
+        /// Lag behind the agent's estimate in milliseconds.
+        delta_ms: u64,
+    },
+    /// Machine resumed on a platform whose monotonic clock does not count sleep (`PR-53`, `PR-146`).
+    UncertainResume,
+    /// Server sent `4403` revoked (`PR-112`); keeping last verified policy and retrying hourly.
+    DeviceRevoked,
+    /// Previously revoked device was welcomed again (`PR-112`) and returned to normal service.
+    RevocationCleared,
+    /// Verified policy was stored atomically (`PR-94`).
+    PolicyAccepted {
+        /// Policy SHA-256.
+        sha256: Sha256Hex,
+        /// Policy version counter.
+        version: u64,
+    },
+    /// Policy update was refused (`PR-93`, `TM-19`); previous verified policy kept intact.
+    PolicyRefused {
+        /// Rejected policy SHA-256.
+        sha256: Sha256Hex,
+        /// Protocol refusal reason.
+        reason: PolicyRefusal,
+    },
+    /// Local policy enforcement cycle ran (`PR-94`, `PR-108`).
+    PolicyEnforced {
+        /// Enforced policy SHA-256.
+        sha256: Sha256Hex,
+        /// Whether the agent was connected when enforcing.
+        online: bool,
+    },
+    /// Result spool is full; new work was rejected without discarding unacknowledged results.
+    SpoolFull {
+        /// Current spooled entry count.
+        entries: usize,
+        /// Current spooled byte total.
+        bytes: usize,
+    },
+    /// Activity was deferred by policy (e.g., metered network, `Q-47`).
+    ActivityDeferred(DeferralReason),
+    /// Server sent an `error` frame (`PR-116`, `PR-117`); never answered with another `error`.
+    ServerError {
+        /// Fixed/bounded error code string.
+        code: String,
+        /// Sequence number referenced by `re`, if present.
+        re: Option<u64>,
+    },
+}
+
+/// Sink for secret-free structured agent diagnostics.
+pub trait EventLog: fmt::Debug + Send + Sync {
+    /// Records one diagnostic event.
+    fn record(&self, event: LogEvent);
+}
+
+/// Complete operating-system interface required by [`crate::agent::AgentLoop`].
+///
+/// Every call into the host operating system — clocks, randomness, protected storage, key custody,
+/// host facts, telemetry, policy enforcement, process containment, metered state, power/resume events,
+/// sleep, and shutdown — goes through this trait.
+pub trait AgentDriver: fmt::Debug {
+    /// Protected local storage for the offline cache and result spool.
+    fn storage(&self) -> &dyn Storage;
+
+    /// Protected custody for the device's Ed25519 private key seeds.
+    fn keys(&self) -> &dyn KeyCustody;
+
+    /// Monotonic clock for server-time estimation and timers (`PR-53`).
+    fn mono_clock(&self) -> &dyn MonotonicClock;
+
+    /// Wall clock for TLS certificate validity and diagnostic timestamps only.
+    fn wall_clock(&self) -> &dyn WallClock;
+
+    /// Cryptographic random source for keys, nonces, masking, and jittered backoff.
+    fn rng(&self) -> &dyn RandomSource;
+
+    /// Secret-free diagnostic event log.
+    fn log(&self) -> &dyn EventLog;
+
+    /// Contained child-process runner (`TM-16`, `PR-141`).
+    fn processes(&mut self) -> &mut dyn ProcessRunner;
+
+    /// Current hostname reported in enrollment and `hello` (`PR-31`, `PR-65`).
+    fn hostname(&self) -> String;
+
+    /// Operating-system metadata reported in `hello` (`PR-65`).
+    fn os_info(&self) -> OsInfo;
+
+    /// Target triple the agent was built for (e.g., `x86_64-pc-windows-msvc`, `PR-65`, `PR-100`).
+    fn agent_target(&self) -> String;
+
+    /// Current timezone reported in `hello` (`PR-65`).
+    fn timezone(&self) -> Timezone;
+
+    /// Machine boot timestamp (ms since Unix epoch) computed once at agent startup (`PR-65`).
+    fn boot_time_ms(&self) -> u64;
+
+    /// Capabilities reported in `hello` (`D-9`, `PR-67`).
+    fn capabilities(&self) -> BTreeMap<String, Capability>;
+
+    /// Policy families and highest major schema versions enforced by this agent (`PR-65`, `MT-61`).
+    fn policy_schemas(&self) -> BTreeMap<String, u16>;
+
+    /// Live telemetry snapshot for `heartbeat` frames (`PR-60`).
+    fn telemetry(&self) -> HostTelemetry;
+
+    /// Whether the active network connection is metered (`Q-47`).
+    fn metered_state(&self) -> MeteredState;
+
+    /// Whether `interpreter` is present and trusted on this machine (`PR-74`, `PR-138`).
+    fn supports_interpreter(&self, interpreter: Interpreter) -> bool;
+
+    /// Environment variable names reserved by this operating-system backend (`PR-150`).
+    fn reserved_env_names(&self) -> &[&str];
+
+    /// Enforces a locally verified policy (`PR-94`, `PR-96`, `PR-108`, `TM-19`).
+    ///
+    /// Called only with a policy that has already passed hash, JSON, device, and schema verification.
+    fn enforce_policy(&mut self, policy: &VerifiedPolicy) -> EnforcementReport;
+
+    /// Returns a configured enrollment token, if one is currently waiting on disk/config (`PR-133`).
+    fn pending_enrollment_token(&self) -> Option<EnrollmentToken>;
+
+    /// Erases any stored enrollment token after `device_id` is durably saved or `403` is received (`PR-133`).
+    fn erase_enrollment_token(&mut self);
+
+    /// Returns `true` once when the machine has resumed from sleep or hibernate (`PR-53`, `PR-146`).
+    fn take_resume_event(&mut self) -> bool;
+
+    /// Returns `true` when the service manager or test harness has requested a clean shutdown.
+    fn is_shutdown_requested(&self) -> bool;
+
+    /// Waits for up to `duration_ms` milliseconds (returning early if shutdown or a wake event occurs).
+    ///
+    /// Simulated drivers advance their virtual monotonic clock without real wall-clock sleep.
+    fn wait_ms(&mut self, duration_ms: u64);
+}

@@ -1,5 +1,6 @@
-//! Unit and real-socket tests for `P1.5b` (transport, TLS diagnostics, clock estimator, retry, metered
-//! policy, proxy/middlebox handling, and PR-146 clock-lag measurements).
+//! Unit, fault-injection, and real-socket tests for `ownrmm-agent-core` (`P1.5b` transport/clock/retry and
+//! `P1.5c` agent loop, OS traits, simulated driver, atomic offline cache, and bounded result spool).
 
+mod cache_and_loop;
 mod pki;
 mod transport;
