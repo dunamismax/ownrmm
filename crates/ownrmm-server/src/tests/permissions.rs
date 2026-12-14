@@ -208,7 +208,11 @@ fn method_of(verb: Verb) -> &'static str {
 #[test]
 fn mt_80_every_route_is_behind_the_row_it_names() {
     ownrmm_db::testing::run(async {
-        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let bounds = Bounds {
+            operator_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
+            ..roomy_bounds()
+        };
+        let Some(owned) = World::start(bounds).await else { return };
         let world = &owned;
         let cast = Cast::assemble(world).await;
         let parameter = format!("{{{TENANT_PARAMETER}}}");
@@ -339,6 +343,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let script = format!("{{{}}}", crate::library::SCRIPT_PARAMETER);
         let version = format!("{{{}}}", crate::library::VERSION_PARAMETER);
         let job = format!("{{{}}}", crate::jobs::JOB_PARAMETER);
+        let section = format!("{{{}}}", crate::inventory::SECTION_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -353,7 +358,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&device, fixture_device.as_str())
                     .replace(&script, fixture_script.as_str())
                     .replace(&version, fixture_version.as_str())
-                    .replace(&job, fixture_job.as_str());
+                    .replace(&job, fixture_job.as_str())
+                    .replace(&section, "hardware");
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -1839,7 +1845,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 52] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 56] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1876,6 +1882,10 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}/history"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/inventory/software"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts/{script_id}"),
@@ -3858,6 +3868,29 @@ mod integration {
                         Verb::Get,
                         "/api/v1/tenants/{tenant_id}/devices/{device_id}",
                         format!("/api/v1/tenants/{}/devices/{}", cast.tenant_a, fallback_device),
+                    ),
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory",
+                        format!("/api/v1/tenants/{}/devices/{}/inventory", cast.tenant_a, fallback_device),
+                    ),
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}",
+                        format!("/api/v1/tenants/{}/devices/{}/inventory/hardware", cast.tenant_a, fallback_device),
+                    ),
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}/history",
+                        format!(
+                            "/api/v1/tenants/{}/devices/{}/inventory/hardware/history",
+                            cast.tenant_a, fallback_device
+                        ),
+                    ),
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/inventory/software",
+                        format!("/api/v1/tenants/{}/inventory/software", cast.tenant_a),
                     ),
                 ] {
                     let raccess = access_of(rverb, rtmpl);

@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT generation, section_sha256\n               FROM app.device_inventory_current\n               WHERE tenant_id = $1 AND device_id = $2 AND section = $3\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "section_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "section_sha256"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f351f727312abdbb73bdd0c94e6f461fb3a6a12a043295b2b89bdadb0b4862b1"
+}

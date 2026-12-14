@@ -9,6 +9,7 @@ mod audit_chain;
 mod authority;
 mod catalog;
 mod ceremonies;
+mod inventory;
 mod isolation;
 mod job_transitions;
 mod operators;
@@ -32,6 +33,9 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "audit_events",
     "compiled_policies",
     "compliance",
+    "device_installed_software",
+    "device_inventory_current",
+    "device_inventory_history",
     "device_keys",
     "device_tags",
     "devices",
@@ -239,6 +243,22 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
              VALUES ('{key}', '{tenant}', '{device}', decode(repeat('{n}7', 32), 'hex'), now());
          INSERT INTO app.device_tags (id, tenant_id, device_id, tag_id)
              VALUES ('{device_tag}', '{tenant}', '{device}', '{tag}');
+         INSERT INTO app.device_inventory_current
+                 (id, tenant_id, device_id, section, generation, section_sha256, payload, collected_at, time_source,
+                  received_at)
+             VALUES ('{inv_current}', '{tenant}', '{device}', 'software', 1, decode(repeat('{n}b', 32), 'hex'),
+                     '{{\"packages\":{{\"status\":\"ok\",\"value\":[]}},\"unloaded_profiles\":{{\"failed_count\":0,\"scanned_count\":0,\"status\":\"not_applicable\"}}}}',
+                     now(), 'server_estimate', now());
+         INSERT INTO app.device_inventory_history
+                 (id, tenant_id, device_id, section, generation, section_sha256, payload, collected_at, time_source,
+                  received_at)
+             VALUES ('{inv_history}', '{tenant}', '{device}', 'software', 1, decode(repeat('{n}b', 32), 'hex'),
+                     '{{\"packages\":{{\"status\":\"ok\",\"value\":[]}},\"unloaded_profiles\":{{\"failed_count\":0,\"scanned_count\":0,\"status\":\"not_applicable\"}}}}',
+                     now(), 'server_estimate', now());
+         INSERT INTO app.device_installed_software
+                 (id, tenant_id, device_id, name, name_lower, version, version_lower, scope, arch, source)
+             VALUES ('{inv_software}', '{tenant}', '{device}', 'OwnRMM Fixture App', 'ownrmm fixture app', '1.0.0',
+                     '1.0.0', 'machine', 'x86_64', 'msi');
          INSERT INTO app.tenant_scripts (id, tenant_id, name, created_by, created_at)
              VALUES ('{script}', '{tenant}', 'restart spooler', '{ADMIN}', now());
          INSERT INTO app.tenant_script_versions
@@ -315,6 +335,9 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         rollup = t(0x13),
         alert = t(0x14),
         route = t(0x15),
+        inv_current = t(0x16),
+        inv_history = t(0x17),
+        inv_software = t(0x18),
     );
     must(admin, &sql).await;
 }

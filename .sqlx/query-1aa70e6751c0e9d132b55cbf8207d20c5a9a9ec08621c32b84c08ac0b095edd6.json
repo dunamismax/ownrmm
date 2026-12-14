@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_installed_software\n                           (id, tenant_id, device_id, name, name_lower, version, version_lower, publisher,\n                            install_date_ms, scope, arch, source, account_name, account_sid)\n                       SELECT u.id, $1, $2, u.name, lower(u.name), u.version, lower(u.version), u.publisher,\n                              u.install_date_ms, u.scope, u.arch, u.source, u.account_name, u.account_sid\n                       FROM unnest(\n                           $3::uuid[],\n                           $4::text[],\n                           $5::text[],\n                           $6::text[],\n                           $7::bigint[],\n                           $8::text[],\n                           $9::text[],\n                           $10::text[],\n                           $11::text[],\n                           $12::text[]\n                       ) AS u (id, name, version, publisher, install_date_ms, scope, arch, source, account_name,\n                               account_sid)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1aa70e6751c0e9d132b55cbf8207d20c5a9a9ec08621c32b84c08ac0b095edd6"
+}

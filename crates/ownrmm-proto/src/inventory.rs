@@ -160,6 +160,27 @@ pub enum InventoryTimeSource {
     DeviceWallClock,
 }
 
+impl InventoryTimeSource {
+    /// The wire and database name of this time source.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerEstimate => "server_estimate",
+            Self::DeviceWallClock => "device_wall_clock",
+        }
+    }
+
+    /// Parses a wire or stored time source name.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "server_estimate" => Some(Self::ServerEstimate),
+            "device_wall_clock" => Some(Self::DeviceWallClock),
+            _ => None,
+        }
+    }
+}
+
 /// How an inventory collector obtained a field group (IN-3, D-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -1044,6 +1065,29 @@ pub enum SoftwareScope {
     User,
 }
 
+impl SoftwareScope {
+    /// The wire and database name of this installation scope.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Unknown => "unknown",
+            Self::User => "user",
+        }
+    }
+
+    /// Parses a wire or stored software scope name.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "machine" => Some(Self::Machine),
+            "unknown" => Some(Self::Unknown),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+}
+
 /// Target architecture of a software package (variants ordered in ascending UTF-8 wire order, IN-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -1061,6 +1105,33 @@ pub enum SoftwareArch {
     X86_64,
 }
 
+impl SoftwareArch {
+    /// The wire and database name of this package architecture.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64",
+            Self::Neutral => "neutral",
+            Self::Unknown => "unknown",
+            Self::X86 => "x86",
+            Self::X86_64 => "x86_64",
+        }
+    }
+
+    /// Parses a wire or stored package architecture name.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "aarch64" => Some(Self::Aarch64),
+            "neutral" => Some(Self::Neutral),
+            "unknown" => Some(Self::Unknown),
+            "x86" => Some(Self::X86),
+            "x86_64" => Some(Self::X86_64),
+            _ => None,
+        }
+    }
+}
+
 /// Where the software entry was discovered (variants ordered in ascending UTF-8 wire order, IN-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -1076,6 +1147,33 @@ pub enum SoftwareSource {
     RegistryUninstall,
     /// WinGet package.
     Winget,
+}
+
+impl SoftwareSource {
+    /// The wire and database name of this software discovery source.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Msi => "msi",
+            Self::Msix => "msix",
+            Self::Other => "other",
+            Self::RegistryUninstall => "registry_uninstall",
+            Self::Winget => "winget",
+        }
+    }
+
+    /// Parses a wire or stored software discovery source name.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "msi" => Some(Self::Msi),
+            "msix" => Some(Self::Msix),
+            "other" => Some(Self::Other),
+            "registry_uninstall" => Some(Self::RegistryUninstall),
+            "winget" => Some(Self::Winget),
+            _ => None,
+        }
+    }
 }
 
 /// One installed software entry (`software.packages`).
@@ -1889,15 +1987,7 @@ pub fn decode_canonical_section(section: InventorySection, bytes: &[u8]) -> Resu
     if json::to_canonical(&value) != bytes {
         return Err(DecodeError::Invalid);
     }
-    let parsed = match section {
-        InventorySection::Hardware => InventorySectionData::Hardware(Box::new(json::from_value(value)?)),
-        InventorySection::Os => InventorySectionData::Os(Box::new(json::from_value(value)?)),
-        InventorySection::Network => InventorySectionData::Network(Box::new(json::from_value(value)?)),
-        InventorySection::Software => InventorySectionData::Software(Box::new(json::from_value(value)?)),
-        InventorySection::Services => InventorySectionData::Services(Box::new(json::from_value(value)?)),
-        InventorySection::Accounts => InventorySectionData::Accounts(Box::new(json::from_value(value)?)),
-        InventorySection::Readiness => InventorySectionData::Readiness(Box::new(json::from_value(value)?)),
-    };
+    let parsed = section_from_value(section, value)?;
     parsed.validate()?;
     // Verify canonical list ordering and no unknown/dropped members by comparing against a freshly
     // canonicalised copy and exact canonical bytes.
@@ -1910,6 +2000,37 @@ pub fn decode_canonical_section(section: InventorySection, bytes: &[u8]) -> Resu
     if reencoded != bytes {
         return Err(DecodeError::Invalid);
     }
+    Ok(parsed)
+}
+
+fn section_from_value(section: InventorySection, value: json::Value) -> Result<InventorySectionData, DecodeError> {
+    match section {
+        InventorySection::Hardware => Ok(InventorySectionData::Hardware(Box::new(json::from_value(value)?))),
+        InventorySection::Os => Ok(InventorySectionData::Os(Box::new(json::from_value(value)?))),
+        InventorySection::Network => Ok(InventorySectionData::Network(Box::new(json::from_value(value)?))),
+        InventorySection::Software => Ok(InventorySectionData::Software(Box::new(json::from_value(value)?))),
+        InventorySection::Services => Ok(InventorySectionData::Services(Box::new(json::from_value(value)?))),
+        InventorySection::Accounts => Ok(InventorySectionData::Accounts(Box::new(json::from_value(value)?))),
+        InventorySection::Readiness => Ok(InventorySectionData::Readiness(Box::new(json::from_value(value)?))),
+    }
+}
+
+/// Parses and validates a stored JSON section payload (such as PostgreSQL `jsonb::text`, which inserts
+/// whitespace and orders object keys by key length rather than UTF-8 byte order).
+///
+/// Allows up to `2 * INVENTORY_MAX_SECTION_BYTES` bytes for `jsonb::text` spacing while still enforcing
+/// `ownrmm_proto::json`'s strict parser rules and every field bound of IN-1, IN-3 and IN-14.
+///
+/// # Errors
+///
+/// [`DecodeError`] when the stored bytes are malformed, oversized or fail schema validation.
+pub fn decode_stored_section(section: InventorySection, bytes: &[u8]) -> Result<InventorySectionData, DecodeError> {
+    if bytes.is_empty() {
+        return Err(DecodeError::Invalid);
+    }
+    let value = json::parse(bytes, INVENTORY_MAX_SECTION_BYTES.saturating_mul(2))?;
+    let parsed = section_from_value(section, value)?;
+    parsed.validate()?;
     Ok(parsed)
 }
 
@@ -2669,5 +2790,44 @@ mod tests {
             SessionState::Locked,
             SessionState::Unknown,
         ]);
+    }
+
+    #[test]
+    fn stored_section_decodes_jsonb_style_whitespace_and_reordered_keys() {
+        for ts in [InventoryTimeSource::ServerEstimate, InventoryTimeSource::DeviceWallClock] {
+            assert_eq!(InventoryTimeSource::parse(ts.as_str()), Some(ts));
+        }
+        assert_eq!(InventoryTimeSource::parse("other"), None);
+        for scope in [SoftwareScope::Machine, SoftwareScope::Unknown, SoftwareScope::User] {
+            assert_eq!(SoftwareScope::parse(scope.as_str()), Some(scope));
+        }
+        for arch in [
+            SoftwareArch::Aarch64,
+            SoftwareArch::Neutral,
+            SoftwareArch::Unknown,
+            SoftwareArch::X86,
+            SoftwareArch::X86_64,
+        ] {
+            assert_eq!(SoftwareArch::parse(arch.as_str()), Some(arch));
+        }
+        for source in [
+            SoftwareSource::Msi,
+            SoftwareSource::Msix,
+            SoftwareSource::Other,
+            SoftwareSource::RegistryUninstall,
+            SoftwareSource::Winget,
+        ] {
+            assert_eq!(SoftwareSource::parse(source.as_str()), Some(source));
+        }
+
+        // PostgreSQL `jsonb::text` orders keys by length and inserts spaces after `:` and `,`.
+        let jsonb_text = br#"{ "unloaded_profiles" : { "status" : "ok" , "failed_count" : 0 , "scanned_count" : 2 } , "packages" : { "value" : [] , "status" : "ok" } }"#;
+        assert!(decode_canonical_section(InventorySection::Software, jsonb_text).is_err());
+        let decoded = decode_stored_section(InventorySection::Software, jsonb_text).expect("stored section decodes");
+        assert_eq!(decoded.section(), InventorySection::Software);
+
+        // Invalid payload still rejected (failed_count > 0 with status == ok).
+        let bad = br#"{"packages": {"status": "ok", "value": []}, "unloaded_profiles": {"status": "ok", "scanned_count": 0, "failed_count": 1}}"#;
+        assert!(decode_stored_section(InventorySection::Software, bad).is_err());
     }
 }

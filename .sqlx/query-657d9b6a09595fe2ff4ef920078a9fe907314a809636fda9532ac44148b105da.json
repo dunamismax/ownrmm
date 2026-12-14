@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT section,\n                      generation,\n                      section_sha256,\n                      payload::text AS \"payload_json!\",\n                      round(extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                      time_source,\n                      round(extract(epoch FROM received_at) * 1000)::bigint AS \"received_at_ms!\"\n               FROM app.device_inventory_current\n               WHERE tenant_id = $1 AND device_id = $2\n               ORDER BY section ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "section",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "section"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "section_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "section_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "payload_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "collected_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "time_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "received_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "657d9b6a09595fe2ff4ef920078a9fe907314a809636fda9532ac44148b105da"
+}

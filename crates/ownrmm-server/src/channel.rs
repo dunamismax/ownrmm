@@ -18,8 +18,8 @@ use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
-    DuplicateIdentityEvent, DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
-    HandshakeFailureReason, Hold, TenantScope,
+    CommitInventoryInput, CommitInventoryOutcome, DuplicateIdentityEvent, DuplicateTrigger,
+    HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, SectionCheck, TenantScope,
 };
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
@@ -27,6 +27,10 @@ use ownrmm_proto::channel::{
 };
 use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::enroll::ErrorBody;
+use ownrmm_proto::inventory::{
+    AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
+    InventoryRejectReason, InventorySection, InventorySectionData, SectionAssembler,
+};
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
 use ownrmm_proto::sign::{KeyFamily, PublicKey};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
@@ -953,16 +957,25 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     let mut negotiated_features: BTreeSet<String> = BTreeSet::new();
     let mut last_hello_mono_ms: Option<u64> = None;
     let mut last_heartbeat_mono_ms: Option<u64> = None;
+    let mut assembler = SectionAssembler::new();
+    let mut assembly_permit: Option<OwnedSemaphorePermit> = None;
+    let mut assembly_active_key: Option<(InventorySection, u64)> = None;
+    let mut assembly_deadline: Option<Instant> = None;
 
     let half_heartbeat_ms = u64::from(state.bounds.channel_heartbeat_interval_s).saturating_mul(500);
     let hello_min_interval_ms = u64::try_from(state.bounds.channel_hello_min_interval.as_millis()).unwrap_or(u64::MAX);
     let max_errors_per_minute = usize::try_from(state.bounds.channel_errors_per_minute).unwrap_or(10);
+    let assembly_timeout_ms = u64::try_from(state.bounds.inventory_assembly_timeout.as_millis()).unwrap_or(u64::MAX);
 
     let hello_deadline = Instant::now() + state.bounds.channel_hello_timeout;
     let mut silence_deadline = Instant::now() + state.bounds.channel_silence_timeout;
 
     loop {
-        let active_deadline = if hello_received { silence_deadline } else { hello_deadline.min(silence_deadline) };
+        let base_deadline = if hello_received { silence_deadline } else { hello_deadline.min(silence_deadline) };
+        let active_deadline = match assembly_deadline {
+            Some(ad) => base_deadline.min(ad),
+            None => base_deadline,
+        };
         let timer = tokio::time::sleep_until(active_deadline);
         tokio::pin!(timer);
 
@@ -974,6 +987,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     return;
                 }
                 ControlSignal::Displaced { new_session_id, replacements_in_window, rapid_replace_reported } => {
+                    assembler.clear();
+                    drop(assembly_permit.take());
                     run_displaced_probe(
                         state,
                         &ctx,
@@ -1033,9 +1048,21 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                 }
             }
             () = &mut timer => {
-                // PR-58 (missing hello) or PR-63 (connection silent for 2.5 heartbeat intervals).
-                close_with(ws, close::TIMEOUT, "timeout").await;
-                return;
+                let now_inst = Instant::now();
+                if now_inst >= base_deadline {
+                    // PR-58 (missing hello) or PR-63 (connection silent for 2.5 heartbeat intervals).
+                    close_with(ws, close::TIMEOUT, "timeout").await;
+                    return;
+                }
+                // IN-9, PR-165: fixed 30-second assembly deadline expired; drop partial buffer and release
+                // the global assembly slot even if the agent went silent.
+                if assembly_deadline.is_some_and(|ad| now_inst >= ad) {
+                    assembler.clear();
+                    assembly_permit = None;
+                    assembly_active_key = None;
+                    assembly_deadline = None;
+                }
+                continue;
             }
             event = ws.recv() => match event {
                 Ok(WsEvent::Ping(payload)) => {
@@ -1227,6 +1254,12 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                             } else {
                                 negotiated_features =
                                     intersect_features(state.bounds.channel_features, &hello.features);
+                                if !negotiated_features.contains(INVENTORY_FEATURE) {
+                                    assembler.clear();
+                                    assembly_permit = None;
+                                    assembly_active_key = None;
+                                    assembly_deadline = None;
+                                }
                                 state.channels.mark_hello(
                                     &ctx.device_id,
                                     &ctx.session_id,
@@ -1277,12 +1310,50 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
+                        AgentFrame::InventoryChunk(chunk) => {
+                            let step = handle_inventory_chunk(
+                                state,
+                                &ctx,
+                                chunk,
+                                &mut assembler,
+                                &mut assembly_permit,
+                                &mut assembly_active_key,
+                                &mut assembly_deadline,
+                                now_mono,
+                                assembly_timeout_ms,
+                            )
+                            .await;
+                            match step {
+                                InventoryStep::Reply(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::InventoryAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                InventoryStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                InventoryStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            }
+                        }
                         AgentFrame::JobAck(_)
                         | AgentFrame::JobStatus(_)
                         | AgentFrame::JobOutput(_)
                         | AgentFrame::JobResult(_)
                         | AgentFrame::JobStartRequest(_)
-                        | AgentFrame::InventoryChunk(_)
                         | AgentFrame::PolicyAck(_)
                         | AgentFrame::UpdateStatus(_) => {
                             // PR-116: valid frame type not permitted for this connection yet (no job/policy/update held).
@@ -1316,6 +1387,274 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                 }
                 Err(WsError::UnexpectedEof | WsError::Io(_) | WsError::WriteTimeout) => return,
             }
+        }
+    }
+}
+
+/// Outcome of processing one `inventory.chunk` frame on an established connection (`IN-9`, `PR-163` to
+/// `PR-165`, `MT-109`).
+enum InventoryStep {
+    Reply(InventoryAck),
+    CloseRevoked,
+    CloseGoingAway,
+}
+
+fn rejected_inventory_ack(
+    section: InventorySection,
+    generation: u64,
+    section_sha256: ownrmm_proto::encoding::Sha256Hex,
+    reason: InventoryRejectReason,
+) -> InventoryAck {
+    InventoryAck {
+        section,
+        generation,
+        section_sha256,
+        status: InventoryAckStatus::Rejected,
+        missing_chunks: Vec::new(),
+        accepted_generation: None,
+        accepted_sha256: None,
+        reason: Some(reason),
+    }
+}
+
+async fn lookup_inventory_section_state(
+    state: &Shared,
+    scope: &TenantScope,
+    device_id: &Id,
+    section: InventorySection,
+) -> Result<Option<SectionCheck>, ()> {
+    let mut tx = scope.begin_read(&state.db).await.map_err(|err| {
+        state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+    })?;
+    let res = tx.inventory_section_state(device_id, section).await;
+    let _ = tx.rollback().await;
+    res.map_err(|err| {
+        state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+    })
+}
+
+async fn commit_inventory_db(
+    state: &Shared,
+    scope: &TenantScope,
+    device_id: &Id,
+    completed: &CompletedSection,
+) -> InventoryStep {
+    if scope.is_read_only() {
+        return InventoryStep::Reply(rejected_inventory_ack(
+            completed.section,
+            completed.generation,
+            completed.section_sha256,
+            InventoryRejectReason::ArchivedTenant,
+        ));
+    }
+    let Ok(current_row_id) = new_id() else {
+        return InventoryStep::CloseGoingAway;
+    };
+    let Ok(history_row_id) = new_id() else {
+        return InventoryStep::CloseGoingAway;
+    };
+    let software_pkg_count = match &completed.data {
+        InventorySectionData::Software(sw) => sw.packages.value.as_ref().map_or(0, Vec::len),
+        _ => 0,
+    };
+    let mut software_row_ids = Vec::with_capacity(software_pkg_count);
+    for _ in 0..software_pkg_count {
+        let Ok(row_id) = new_id() else {
+            return InventoryStep::CloseGoingAway;
+        };
+        software_row_ids.push(row_id);
+    }
+
+    let mut tx = match scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return InventoryStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return InventoryStep::Reply(rejected_inventory_ack(
+                completed.section,
+                completed.generation,
+                completed.section_sha256,
+                InventoryRejectReason::ArchivedTenant,
+            ));
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return InventoryStep::CloseGoingAway;
+        }
+    }
+
+    let received_at_ms = state.wall.now_ms();
+    let outcome = match tx
+        .commit_inventory_section(&CommitInventoryInput {
+            current_row_id,
+            history_row_id,
+            device_id: device_id.clone(),
+            completed,
+            software_row_ids: &software_row_ids,
+            received_at_ms,
+            history_limit: state.bounds.inventory_history_per_section,
+        })
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return InventoryStep::CloseGoingAway;
+        }
+    };
+
+    match outcome {
+        CommitInventoryOutcome::DeviceRevoked => {
+            let _ = tx.rollback().await;
+            InventoryStep::CloseRevoked
+        }
+        CommitInventoryOutcome::Stale(stored) => {
+            let _ = tx.rollback().await;
+            InventoryStep::Reply(InventoryAck {
+                section: completed.section,
+                generation: completed.generation,
+                section_sha256: completed.section_sha256,
+                status: InventoryAckStatus::Stale,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(stored.generation),
+                accepted_sha256: Some(stored.section_sha256),
+                reason: None,
+            })
+        }
+        CommitInventoryOutcome::Unchanged => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return InventoryStep::CloseGoingAway;
+            }
+            InventoryStep::Reply(InventoryAck {
+                section: completed.section,
+                generation: completed.generation,
+                section_sha256: completed.section_sha256,
+                status: InventoryAckStatus::Unchanged,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(completed.generation),
+                accepted_sha256: None,
+                reason: None,
+            })
+        }
+        CommitInventoryOutcome::Accepted => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return InventoryStep::CloseGoingAway;
+            }
+            InventoryStep::Reply(InventoryAck {
+                section: completed.section,
+                generation: completed.generation,
+                section_sha256: completed.section_sha256,
+                status: InventoryAckStatus::Accepted,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(completed.generation),
+                accepted_sha256: None,
+                reason: None,
+            })
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection assembly state explicit")]
+async fn handle_inventory_chunk(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    chunk: InventoryChunk,
+    assembler: &mut SectionAssembler,
+    assembly_permit: &mut Option<OwnedSemaphorePermit>,
+    assembly_active_key: &mut Option<(InventorySection, u64)>,
+    assembly_deadline: &mut Option<Instant>,
+    now_mono: u64,
+    assembly_timeout_ms: u64,
+) -> InventoryStep {
+    if assembler.expire(now_mono, assembly_timeout_ms) {
+        *assembly_permit = None;
+        *assembly_active_key = None;
+        *assembly_deadline = None;
+    }
+
+    let check = match lookup_inventory_section_state(state, &ctx.scope, &ctx.device_id, chunk.section).await {
+        Ok(Some(check)) => check,
+        Ok(None) => {
+            assembler.clear();
+            *assembly_permit = None;
+            *assembly_active_key = None;
+            *assembly_deadline = None;
+            return InventoryStep::CloseRevoked;
+        }
+        Err(()) => {
+            assembler.clear();
+            *assembly_permit = None;
+            *assembly_active_key = None;
+            *assembly_deadline = None;
+            return InventoryStep::CloseGoingAway;
+        }
+    };
+
+    if check.tenant_archived {
+        assembler.clear();
+        *assembly_permit = None;
+        *assembly_active_key = None;
+        *assembly_deadline = None;
+        return InventoryStep::Reply(rejected_inventory_ack(
+            chunk.section,
+            chunk.generation,
+            chunk.section_sha256,
+            InventoryRejectReason::ArchivedTenant,
+        ));
+    }
+    if check.device_revoked {
+        assembler.clear();
+        *assembly_permit = None;
+        *assembly_active_key = None;
+        *assembly_deadline = None;
+        return InventoryStep::CloseRevoked;
+    }
+
+    // Re-read the monotonic clock after the DB lookup so `SectionAssembler`'s `started_at_ms` stays aligned
+    // with `assembly_deadline`, and gate global assembly-slot acquisition on actually needing a new multi-chunk
+    // buffer so single-chunk and stale/unchanged frames never touch the 64-slot semaphore (IN-9, PR-165).
+    let now_mono = state.clock.monotonic_ms();
+    let may_start_assembly = assembly_permit.is_none()
+        && chunk.chunk_count > 1
+        && check.stored.is_none_or(|stored| chunk.generation > stored.generation);
+    let candidate_permit =
+        if may_start_assembly { state.inventory_assemblies.clone().try_acquire_owned().ok() } else { None };
+    let allow_new_assembly = assembly_permit.is_some() || candidate_permit.is_some();
+    let chunk_section = chunk.section;
+    let chunk_generation = chunk.generation;
+    let outcome = assembler.accept_chunk(chunk, check.stored, now_mono, assembly_timeout_ms, allow_new_assembly);
+
+    if assembler.has_in_flight() {
+        if assembly_permit.is_none() {
+            *assembly_permit = candidate_permit;
+        }
+        if matches!(&outcome, AssemblyOutcome::Ack(ack) if ack.status == InventoryAckStatus::ChunkReceived)
+            && *assembly_active_key != Some((chunk_section, chunk_generation))
+        {
+            *assembly_active_key = Some((chunk_section, chunk_generation));
+            *assembly_deadline = Some(Instant::now() + state.bounds.inventory_assembly_timeout);
+        }
+    } else {
+        drop(candidate_permit);
+        *assembly_permit = None;
+        *assembly_active_key = None;
+        *assembly_deadline = None;
+    }
+
+    match outcome {
+        AssemblyOutcome::Ack(ack) => InventoryStep::Reply(ack),
+        AssemblyOutcome::Complete(completed) => {
+            commit_inventory_db(state, &ctx.scope, &ctx.device_id, &completed).await
         }
     }
 }

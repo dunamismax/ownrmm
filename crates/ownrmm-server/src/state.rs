@@ -9,14 +9,16 @@ use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParam
 use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
-    DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, JOB_OUTPUT_PAGE,
-    JOBS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITES_PAGE, SITES_PER_TENANT,
+    DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE,
+    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITES_PAGE,
+    SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE,
 };
 use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
     ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX, JOB_DEVICES_MAX, JOB_EXPIRY_DEFAULT_S, JOB_EXPIRY_MAX_S,
     JOB_EXPIRY_MIN_S,
 };
+use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
 use ownrmm_proto::sign::PublicKey;
@@ -259,6 +261,16 @@ pub struct Bounds {
     pub job_expiry_least: Duration,
     /// Longest allowed job lifetime (30 days, PR-70 / PR-146).
     pub job_expiry_most: Duration,
+    /// Maximum concurrent incomplete multi-chunk inventory assemblies server-wide (IN-9, IN-14, PR-165, MT-109).
+    pub inventory_assemblies_in_flight: usize,
+    /// Fixed deadline from the first chunk of an incomplete multi-chunk inventory assembly (IN-9, PR-165: 30 s).
+    pub inventory_assembly_timeout: Duration,
+    /// Historical revisions retained per `(device_id, section)` (MT-109, Q-97: 100).
+    pub inventory_history_per_section: u32,
+    /// History entries in one page of `GET .../inventory/{section}/history` (MT-107, MT-109: 100).
+    pub inventory_history_page: u32,
+    /// Software hits in one page of `GET .../inventory/software` (MT-107, MT-109: 100).
+    pub software_search_page: u32,
 }
 
 impl Bounds {
@@ -326,7 +338,7 @@ impl Default for Bounds {
             channel_write_timeout: Duration::from_secs(5),
             channel_frame_bytes_to_server: FRAME_BYTES_TO_SERVER,
             channel_frame_bytes_to_agent: FRAME_BYTES_TO_AGENT,
-            channel_features: &[START_GRANT_FEATURE],
+            channel_features: &[START_GRANT_FEATURE, INVENTORY_FEATURE],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
@@ -382,6 +394,11 @@ impl Default for Bounds {
             job_expiry_default: Duration::from_secs(JOB_EXPIRY_DEFAULT_S),
             job_expiry_least: Duration::from_secs(JOB_EXPIRY_MIN_S),
             job_expiry_most: Duration::from_secs(JOB_EXPIRY_MAX_S),
+            inventory_assemblies_in_flight: INVENTORY_ASSEMBLIES_IN_FLIGHT,
+            inventory_assembly_timeout: Duration::from_millis(INVENTORY_ASSEMBLY_TIMEOUT_MS),
+            inventory_history_per_section: INVENTORY_HISTORY_PER_SECTION,
+            inventory_history_page: INVENTORY_HISTORY_PAGE,
+            software_search_page: SOFTWARE_SEARCH_PAGE,
         }
     }
 }
@@ -463,6 +480,8 @@ pub(crate) struct Shared {
     pub(crate) commit_hook: std::sync::Mutex<Option<crate::turns::CommitHook>>,
     /// Server-wide concurrency bound on enrollments and handshakes in their database step (protocol section 16).
     pub(crate) agent_db_slots: Arc<tokio::sync::Semaphore>,
+    /// Server-wide cap on concurrent incomplete multi-chunk inventory assemblies (IN-9, PR-165, MT-109: 64).
+    pub(crate) inventory_assemblies: Arc<tokio::sync::Semaphore>,
     /// Unaudited enrollment refusals since the last periodic PR-125 log line: `[malformed_proof,
     /// unknown_or_archived, cooldown_suppressed]`.
     pub(crate) enroll_refusals_unaudited: [AtomicU64; 3],
@@ -592,6 +611,7 @@ impl AppState {
             #[cfg(test)]
             commit_hook: std::sync::Mutex::new(None),
             agent_db_slots: Arc::new(tokio::sync::Semaphore::new(bounds.agent_db_concurrency.max(1))),
+            inventory_assemblies: Arc::new(tokio::sync::Semaphore::new(bounds.inventory_assemblies_in_flight)),
             enroll_refusals_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             enroll_refusals_logged_ms: AtomicU64::new(0),
             wall: Wall::default(),
@@ -696,7 +716,7 @@ mod tests {
             (bounds.channel_frame_bytes_to_server, bounds.channel_frame_bytes_to_agent),
             (256 * 1024, 1024 * 1024)
         );
-        assert_eq!(bounds.channel_features, &[START_GRANT_FEATURE]);
+        assert_eq!(bounds.channel_features, &[START_GRANT_FEATURE, INVENTORY_FEATURE]);
         assert_eq!(bounds.agent_body_bytes, 8 * 1024);
         assert_eq!(bounds.operator_body_bytes, 512 * 1024);
         assert_eq!(bounds.route_body_bytes, 64 * 1024);
@@ -760,6 +780,13 @@ mod tests {
         assert_eq!(
             (bounds.job_expiry_default, bounds.job_expiry_least, bounds.job_expiry_most),
             (Duration::from_secs(86_400), Duration::from_secs(60), Duration::from_secs(2_592_000))
+        );
+        // `docs/spec/inventory.md`, IN-9 / IN-14; `docs/spec/multi-tenancy.md`, MT-109.
+        assert_eq!(bounds.inventory_assemblies_in_flight, 64);
+        assert_eq!(bounds.inventory_assembly_timeout, Duration::from_secs(30));
+        assert_eq!(
+            (bounds.inventory_history_per_section, bounds.inventory_history_page, bounds.software_search_page),
+            (100, 100, 100)
         );
     }
 

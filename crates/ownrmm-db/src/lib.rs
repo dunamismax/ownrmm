@@ -20,6 +20,7 @@ mod db;
 mod devices;
 mod enrollment;
 mod error;
+mod inventory;
 mod jobs;
 mod library;
 pub mod maintenance;
@@ -49,6 +50,11 @@ pub use enrollment::{
     EnrollmentTokenRecord, LockedEnrollmentToken, NewEnrollmentToken, RevokedEnrollmentToken,
 };
 pub use error::{Error, ErrorKind};
+pub use inventory::{
+    CommitInventoryInput, CommitInventoryOutcome, DeviceInventoryHeader, INVENTORY_HISTORY_PAGE,
+    INVENTORY_HISTORY_PER_SECTION, InventoryHistoryRow, SOFTWARE_SEARCH_PAGE, SectionCheck, SoftwareSearchFilter,
+    SoftwareSearchRow, StoredInventorySnapshot,
+};
 pub use jobs::{
     CancelJobOutcome, ClaimedJobs, ClaimedOffer, DEVICE_MAX_ACTIVE_JOBS, EnqueueRequestOutcome, JOB_OUTPUT_PAGE,
     JOBS_PAGE, Job, JobAckOutcome, JobOutputChunk, JobOutputOutcome, JobRecord, JobResultOutcome, JobState,

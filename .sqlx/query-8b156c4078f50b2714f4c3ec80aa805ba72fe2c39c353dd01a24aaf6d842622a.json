@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_inventory_current\n                       SET generation = $4,\n                           collected_at = timezone(\n                               'UTC',\n                               'epoch'::timestamp\n                                   + make_interval(days => ($5::bigint / 86400000)::integer)\n                                   + ($5::bigint % 86400000) * interval '1 millisecond'\n                           ),\n                           time_source = $6,\n                           received_at = timezone(\n                               'UTC',\n                               'epoch'::timestamp\n                                   + make_interval(days => ($7::bigint / 86400000)::integer)\n                                   + ($7::bigint % 86400000) * interval '1 millisecond'\n                           )\n                       WHERE tenant_id = $1 AND device_id = $2 AND section = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8b156c4078f50b2714f4c3ec80aa805ba72fe2c39c353dd01a24aaf6d842622a"
+}

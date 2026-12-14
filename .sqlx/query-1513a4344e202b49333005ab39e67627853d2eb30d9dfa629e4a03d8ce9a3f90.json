@@ -1,0 +1,226 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH matched AS MATERIALIZED (\n                       SELECT s.id,\n                              s.name_lower AS sort_name,\n                              s.version_lower AS sort_version,\n                              s.device_id\n                       FROM app.device_installed_software s\n                       JOIN app.devices d\n                         ON d.tenant_id = s.tenant_id AND d.id = s.device_id\n                       WHERE s.tenant_id = $1\n                         AND ($2::text IS NULL OR s.name_lower LIKE lower($2) ESCAPE '\\')\n                         AND ($3::text IS NULL OR s.version_lower LIKE lower($3) ESCAPE '\\')\n                         AND ($4::uuid IS NULL OR d.site_id = $4)\n                         AND ($5::boolean OR d.revoked_at IS NULL)\n                         AND (s.name_lower, s.version_lower, s.device_id, s.id) > ($6::text, $7::text, $8::uuid, $9::uuid)\n                       ORDER BY s.name_lower ASC, s.version_lower ASC, s.device_id ASC, s.id ASC\n                       LIMIT $10\n                   )\n                   SELECT s.id,\n                          s.device_id,\n                          d.hostname,\n                          d.site_id,\n                          site.name AS \"site_name!\",\n                          (d.connected AND d.presence_epoch = ps.presence_epoch) AS \"connected!\",\n                          s.name,\n                          s.version,\n                          s.publisher,\n                          s.install_date_ms,\n                          s.scope,\n                          s.arch,\n                          s.source,\n                          s.account_name,\n                          s.account_sid,\n                          round(extract(epoch FROM c.collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                          c.time_source AS \"time_source!\",\n                          round(extract(epoch FROM c.received_at) * 1000)::bigint AS \"received_at_ms!\"\n                   FROM matched m\n                   JOIN app.device_installed_software s\n                     ON s.tenant_id = $1 AND s.id = m.id\n                   JOIN app.devices d\n                     ON d.tenant_id = $1 AND d.id = s.device_id\n                   JOIN app.sites site\n                     ON site.tenant_id = $1 AND site.id = d.site_id\n                   JOIN app.device_inventory_current c\n                     ON c.tenant_id = $1 AND c.device_id = s.device_id AND c.section = 'software'\n                   CROSS JOIN app.platform_state ps\n                   ORDER BY m.sort_name ASC, m.sort_version ASC, m.device_id ASC, m.id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "site_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "publisher",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "publisher"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "install_date_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "install_date_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "scope",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "scope"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "account_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "account_name"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "account_sid",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "account_sid"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "collected_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "time_source!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "received_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Bool",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "1513a4344e202b49333005ab39e67627853d2eb30d9dfa629e4a03d8ce9a3f90"
+}

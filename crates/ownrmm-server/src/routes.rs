@@ -19,8 +19,8 @@ use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
-    account, audit_log, channel, devices, enroll, enrollment_tokens, fleet, health, jobs, library, operators, setup,
-    signin, sites, tenants,
+    account, audit_log, channel, devices, enroll, enrollment_tokens, fleet, health, inventory, jobs, library,
+    operators, setup, signin, sites, tenants,
 };
 
 /// The methods a route may take.
@@ -216,6 +216,31 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke",
             action(Action::RevokeDevice),
             devices::revoke,
+        ),
+        // Endpoint inventory and tenant-scoped software search (MT-107 to MT-110, IN-1 to IN-15).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory",
+            action(Action::SeeDevices),
+            inventory::device,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}",
+            action(Action::SeeDevices),
+            inventory::section,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}/history",
+            action(Action::SeeDevices),
+            inventory::history,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/inventory/software",
+            action(Action::SeeDevices),
+            inventory::software_search,
         ),
         // Tenant script library (MT-70, MT-71, PR-150).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/scripts", action(Action::ReadScriptText), library::list),

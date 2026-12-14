@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.archived_at IS NOT NULL AS \"tenant_archived!\",\n                      d.revoked_at IS NOT NULL AS \"device_revoked!\",\n                      c.generation AS \"generation?\",\n                      c.section_sha256 AS \"section_sha256?\"\n               FROM app.tenants t\n               JOIN app.devices d ON d.tenant_id = t.id AND d.id = $2\n               LEFT JOIN app.device_inventory_current c\n                      ON c.tenant_id = d.tenant_id AND c.device_id = d.id AND c.section = $3\n               WHERE t.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_archived!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "device_revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "generation?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "section_sha256?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "section_sha256"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "a915cb1eea3b897223e22809a2136f56d4b0d78b320983b458fa8e6e70848457"
+}

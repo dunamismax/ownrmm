@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_inventory_history\n                   (id, tenant_id, device_id, section, generation, section_sha256, payload, collected_at,\n                    time_source, received_at)\n               VALUES (\n                   $1, $2, $3, $4, $5, $6, $7::text::jsonb,\n                   timezone(\n                       'UTC',\n                       'epoch'::timestamp\n                           + make_interval(days => ($8::bigint / 86400000)::integer)\n                           + ($8::bigint % 86400000) * interval '1 millisecond'\n                   ),\n                   $9,\n                   timezone(\n                       'UTC',\n                       'epoch'::timestamp\n                           + make_interval(days => ($10::bigint / 86400000)::integer)\n                           + ($10::bigint % 86400000) * interval '1 millisecond'\n                   )\n               )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Bytea",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9360e0c8a713ff1bc470df64f835a45f8e2515b37a2be2ed4833bc51293d75e1"
+}

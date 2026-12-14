@@ -88,6 +88,9 @@ pub(crate) enum Place {
     GlobalScript,
     /// 13: a version of a global library script (MT-95, MT-99).
     GlobalScriptVersion,
+    /// 13: a device's inventory rows (`device_inventory_current`, `device_inventory_history`,
+    /// `device_installed_software`), always taken after `Device` at place 11 (MT-95, MT-109).
+    DeviceInventory,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
     /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
@@ -146,7 +149,8 @@ impl Held {
             | Place::Site
             | Place::Alert
             | Place::TenantScript
-            | Place::TenantScriptVersion => !self.has_exclusive_tenant(),
+            | Place::TenantScriptVersion
+            | Place::DeviceInventory => !self.has_exclusive_tenant(),
             _ => false,
         }
     }

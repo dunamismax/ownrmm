@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name_lower, version_lower, device_id, id\n                   FROM app.device_installed_software\n                   WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name_lower",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "name_lower"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version_lower",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "version_lower"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_installed_software",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "98b097a2a3bf1c2074cd15b1ab422f186f8bd88471272f86b92a8cc30d8e547b"
+}

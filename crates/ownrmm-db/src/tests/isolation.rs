@@ -11,7 +11,7 @@ use crate::testing::run;
 use crate::{CreatedSite, Db, ErrorKind, Hold, NewDevice, NewJob, SITES_PER_TENANT, TenantScope};
 
 /// The tables on which the web role lacks UPDATE, or DELETE (MT-20): there the attempt is refused outright.
-const NO_UPDATE: &[&str] = &["audit_events", "job_output"];
+const NO_UPDATE: &[&str] = &["audit_events", "device_inventory_history", "job_output"];
 const NO_DELETE: &[&str] = &[
     "audit_chain_heads",
     "audit_events",
@@ -314,6 +314,101 @@ async fn the_api_reaches_only_its_own_tenant(db: &Db, admin: &mut PgConnection) 
         None
     );
     tx.commit().await.expect("commit");
+
+    // Tenant 1's inventory rows are invisible and untouchable through tenant 2's scope even with RLS
+    // bypassed (MT-27, MT-75, MT-107 to MT-109).
+    let mut tx = scope.begin_read(db).await.expect("read tx");
+    assert_eq!(
+        tx.inventory_section_state(&id(&fixture_id(1, 6)), ownrmm_proto::inventory::InventorySection::Software)
+            .await
+            .expect("foreign state"),
+        None
+    );
+    assert!(
+        tx.inventory_section_state(&id(&fixture_id(2, 6)), ownrmm_proto::inventory::InventorySection::Software)
+            .await
+            .expect("own state")
+            .is_some()
+    );
+    assert_eq!(tx.device_inventory(&id(&fixture_id(1, 6))).await.expect("foreign inv"), None);
+    assert!(tx.device_inventory(&id(&fixture_id(2, 6))).await.expect("own inv").is_some());
+    assert_eq!(
+        tx.device_inventory_section(&id(&fixture_id(1, 6)), ownrmm_proto::inventory::InventorySection::Software)
+            .await
+            .expect("foreign section"),
+        None
+    );
+    assert_eq!(
+        tx.device_inventory_history_page(
+            &id(&fixture_id(1, 6)),
+            ownrmm_proto::inventory::InventorySection::Software,
+            None,
+            100
+        )
+        .await
+        .expect("foreign history"),
+        None
+    );
+    let own_history = tx
+        .device_inventory_history_page(
+            &id(&fixture_id(2, 6)),
+            ownrmm_proto::inventory::InventorySection::Software,
+            None,
+            100,
+        )
+        .await
+        .expect("own history")
+        .expect("own device");
+    assert_eq!(own_history.len(), 1);
+    let foreign_cursor = tx
+        .device_inventory_history_page(
+            &id(&fixture_id(2, 6)),
+            ownrmm_proto::inventory::InventorySection::Software,
+            Some(&id(&fixture_id(1, 0x17))),
+            100,
+        )
+        .await
+        .expect("foreign history cursor")
+        .expect("own device");
+    assert!(foreign_cursor.is_empty());
+    let own_sw = tx
+        .search_installed_software(&crate::SoftwareSearchFilter {
+            name: Some("Fixture".to_owned()),
+            version: None,
+            site_id: None,
+            include_revoked: true,
+            after: None,
+            limit: 100,
+        })
+        .await
+        .expect("own sw");
+    assert_eq!(own_sw.len(), 1);
+    assert_eq!(own_sw.first().map(|r| r.device_id.clone()), Some(id(&fixture_id(2, 6))));
+    let foreign_site_sw = tx
+        .search_installed_software(&crate::SoftwareSearchFilter {
+            name: None,
+            version: None,
+            site_id: Some(id(&fixture_id(1, 2))),
+            include_revoked: true,
+            after: None,
+            limit: 100,
+        })
+        .await
+        .expect("foreign site sw");
+    assert!(foreign_site_sw.is_empty());
+    let foreign_sw_cursor = tx
+        .search_installed_software(&crate::SoftwareSearchFilter {
+            name: None,
+            version: None,
+            site_id: None,
+            include_revoked: true,
+            after: Some(id(&fixture_id(1, 0x18))),
+            limit: 100,
+        })
+        .await
+        .expect("foreign sw cursor");
+    assert!(foreign_sw_cursor.is_empty());
+    let _ = tx.rollback().await;
 
     // A device in tenant 1's site, or a job for tenant 1's device: the composite keys refuse both (MT-13).
     let mut tx = scope.begin(db).await.expect("a transaction");
