@@ -1,35 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds the agent in release mode with one TLS crypto provider and records what
-# P1.5a compares the two providers by (R-2): how long the build took, how large
-# the executable is, which build tools the runner had, and on Windows which DLLs
-# the executable imports. CI runs it for each provider on every runner.
+# Builds the agent in release mode as CI's agent jobs do, and checks what was
+# built (R-2). P1.5a wrote it to compare two TLS crypto providers; the agent has
+# one now, and this is how each Windows build of it is judged.
 #
-#   scripts/ci-agent-build.sh PROVIDER [TARGET]     PROVIDER is aws-lc-rs or ring
+#   scripts/ci-agent-build.sh [TARGET]
 #   scripts/ci-agent-build.sh --dynamic-crt [TARGET]
 #
 # With TARGET the build is for that target triple, else for the machine it runs
-# on. Each provider is built in a directory of its own under target/p1-5a/, so
-# that neither build starts from what the other compiled and the two times can
-# be compared. A build that finds its directory already there says so: its time
-# is not a measurement.
+# on.
 #
-# The executable is run where the runner's processor can run it: it has each
-# provider it was built with make the first bytes of a TLS 1.3 connection, and
-# exits 0 if that worked (crates/ownrmm-agent/src/main.rs).
+# The executable is run where the runner's processor can run it: it has its TLS
+# crypto provider make the first bytes of a TLS 1.3 connection, and exits 0 if
+# that worked (crates/ownrmm-agent/src/main.rs).
 #
 # A Windows executable is checked twice: it is built for the target's processor
 # (scripts/pe-machine.sh), and it imports no C runtime DLL
 # (scripts/pe-imports.sh --no-c-runtime), because .cargo/config.toml links the
 # runtime statically.
 #
-# --dynamic-crt builds the fixture that check must fail on: the agent with no
-# provider, linked against the runtime's DLLs as Rust does without +crt-static.
-# It fails unless the check refuses that executable and names vcruntime.
+# --dynamic-crt builds the fixture that check must fail on: the same agent,
+# linked against the runtime's DLLs as Rust does without +crt-static, in a
+# directory of its own. It fails unless the check refuses that executable and
+# names vcruntime.
 #
-# The last line of a run is one record, `P1.5a key=value ...`, which is what the
-# step's evidence is read from.
+# The last line of a run is one record, `agent-build key=value ...`: the time
+# the build took (a measurement only when `cold=yes`, which is when the build
+# found no directory from an earlier one), the executable's size, the build
+# tools the runner had, and on Windows the DLLs the executable imports.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -39,23 +38,21 @@ fail() {
   exit 1
 }
 
-[[ $# -ge 1 && $# -le 2 ]] || fail "usage: $0 PROVIDER|--dynamic-crt [TARGET]"
-what="$1"
-target="${2:-}"
+fixture=no
+if [[ "${1:-}" == --dynamic-crt ]]; then
+  fixture=yes
+  shift
+fi
+[[ $# -le 1 ]] || fail "usage: $0 [--dynamic-crt] [TARGET]"
+target="${1:-}"
+[[ "$target" != -* ]] || fail "usage: $0 [--dynamic-crt] [TARGET]"
 
 host="$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')"
 [[ -n "$host" ]] || fail "rustc did not name its host"
 built_for="${target:-$host}"
 
-case "$what" in
-  aws-lc-rs | ring) name="$what" ;;
-  --dynamic-crt) name=dynamic-crt ;;
-  *) fail "unknown provider '$what': aws-lc-rs or ring" ;;
-esac
-
-target_dir="target/p1-5a/$name"
-cold=yes
-[[ ! -d "$target_dir" ]] || cold=no
+target_dir=target
+[[ "$fixture" == no ]] || target_dir=target/dynamic-crt
 
 build=(cargo build --release --locked -p ownrmm-agent --target-dir "$target_dir")
 out="$target_dir/release"
@@ -63,6 +60,8 @@ if [[ -n "$target" ]]; then
   build+=(--target "$target")
   out="$target_dir/$target/release"
 fi
+cold=yes
+[[ ! -d "$out" ]] || cold=no
 exe="$out/ownrmm-agent"
 windows=no
 if [[ "$built_for" == *-windows-* ]]; then
@@ -84,7 +83,7 @@ tool() {
   fi
 }
 
-if [[ "$what" == --dynamic-crt ]]; then
+if [[ "$fixture" == yes ]]; then
   [[ "$windows" == yes ]] || fail "--dynamic-crt is for a Windows target, and this build is for $built_for"
   echo "Building ownrmm-agent for $built_for against the C runtime's DLLs..."
   # RUSTFLAGS replaces the flags of .cargo/config.toml, which link it statically.
@@ -98,7 +97,7 @@ if [[ "$what" == --dynamic-crt ]]; then
     || fail "the import check failed on that executable, but not for importing vcruntime"
   refused="$(sed -n 's/.*imports the C runtime from a DLL: \(.*\)\. The agent.*/\1/p' <<< "$output" | tr ' ' ',')"
   echo "The import check refused it, as it must."
-  echo "P1.5a fixture=dynamic-crt target=$built_for host=$host check=refused runtime_imports=$refused"
+  echo "agent-build fixture=dynamic-crt target=$built_for host=$host check=refused runtime_imports=$refused"
   exit 0
 fi
 
@@ -111,9 +110,9 @@ printf '  cmake: %s\n  nasm:  %s\n  clang: %s\n' "$cmake" "$nasm" "$clang"
 # Downloading is not building: fetch first, so that the time below is the compiler's.
 cargo fetch --locked
 
-echo "Building ownrmm-agent for $built_for with $name (cold: $cold)..."
+echo "Building ownrmm-agent for $built_for (cold: $cold)..."
 SECONDS=0
-"${build[@]}" --features "tls-$name"
+"${build[@]}"
 seconds="$SECONDS"
 
 [[ -f "$exe" ]] || fail "the build left no $exe"
@@ -121,7 +120,7 @@ size="$(wc -c < "$exe" | tr -d ' ')"
 
 run="not-run"
 if [[ "$built_for" == "$host" ]]; then
-  "$exe" || fail "$exe did not make a TLS 1.3 ClientHello with $name on this runner"
+  "$exe" || fail "$exe could not make a TLS 1.3 ClientHello on this runner"
   run=ok
 else
   echo "Not run: built for $built_for, and this runner is $host."
@@ -138,4 +137,4 @@ if [[ "$windows" == yes ]]; then
   imports="${imports%,}"
 fi
 
-echo "P1.5a provider=$name target=$built_for host=$host cold=$cold build_seconds=$seconds size_bytes=$size run=$run cmake=$cmake nasm=$nasm clang=$clang imports=$imports"
+echo "agent-build target=$built_for host=$host cold=$cold build_seconds=$seconds size_bytes=$size run=$run cmake=$cmake nasm=$nasm clang=$clang imports=$imports"

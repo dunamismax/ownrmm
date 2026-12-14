@@ -184,26 +184,6 @@ jobs:
           cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings
           cargo test -p ownrmm-proto --all-features --locked
 
-      # P1.5a compares the two TLS crypto providers R-2 names. Neither is a
-      # default feature, so the steps above built the agent with no TLS at all.
-      # Here each provider is linted and tested by itself: the tests have it make
-      # the first bytes of a TLS 1.3 connection on this runner.
-      - name: The agent with each TLS provider (clippy and tests)
-        run: |
-          for provider in aws-lc-rs ring; do
-            cargo clippy -p ownrmm-agent-core -p ownrmm-agent --all-targets --features "tls-$provider" --locked -- -D warnings
-            cargo test -p ownrmm-agent-core -p ownrmm-agent --features "tls-$provider" --locked
-          done
-
-      # A release build with each, timed, measured and run. On Windows the script
-      # also reads the executable's import table and fails on a C runtime DLL.
-      # Its last line is the record the step's evidence is read from.
-      - name: The agent's release build with aws-lc-rs
-        run: ./scripts/ci-agent-build.sh aws-lc-rs
-
-      - name: The agent's release build with ring
-        run: ./scripts/ci-agent-build.sh ring
-
       # The query macros build from .sqlx/ and never from a database. This applies
       # the migrations to a throwaway database, as the owner role, and fails if
       # .sqlx/ is not exactly what the queries and the schema give today.
@@ -257,36 +237,18 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
 
-      # P1.5a compares the two TLS crypto providers R-2 names. Neither is a
-      # default feature, so the steps above built the agent with no TLS at all.
-      # Here each provider is linted and tested by itself: the tests have it make
-      # the first bytes of a TLS 1.3 connection on this runner.
-      - name: The agent with each TLS provider (clippy and tests)
-        run: |
-          for provider in aws-lc-rs ring; do
-            cargo clippy -p ownrmm-agent-core -p ownrmm-agent --all-targets --features "tls-$provider" --locked -- -D warnings
-            cargo test -p ownrmm-agent-core -p ownrmm-agent --features "tls-$provider" --locked
-          done
-
-      # A release build with each, timed, measured and run. On Windows the script
-      # also reads the executable's import table and fails on a C runtime DLL.
-      # Its last line is the record the step's evidence is read from.
-      - name: The agent's release build with aws-lc-rs
-        run: ./scripts/ci-agent-build.sh aws-lc-rs
-
-      - name: The agent's release build with ring
-        run: ./scripts/ci-agent-build.sh ring
-
-  # The Windows agent, for both processors (D-26), once with each TLS crypto
-  # provider that P1.5a compares (R-2). scripts/ci-agent-build.sh builds it,
-  # runs it where this runner's processor can, and checks the executable's own
-  # header and import table: the right processor, and no C runtime DLL. Then it
-  # builds the executable that last check must fail on, and fails unless it does.
+  # The Windows agent, for both processors (D-26). scripts/ci-agent-build.sh
+  # builds it, runs it where this runner's processor can, and checks the
+  # executable's own header and import table: the right processor, and no C
+  # runtime DLL (R-2). Then it builds the executable that last check must fail
+  # on, and fails unless it does.
   #
   # The ARM64 agent is built twice: on the x86-64 runner, which cannot run it,
-  # and on GitHub's Windows 11 ARM64 runner, which builds it natively and runs it.
+  # and on GitHub's Windows 11 ARM64 runner, which builds it natively and runs
+  # it. The x86-64 build needs the NASM assembler, which the runner's image has:
+  # .cargo/config.toml refuses the assembled objects the crate would fall back to.
   agent-windows:
-    name: Agent build (${{ matrix.target }}, ${{ matrix.provider }}, on ${{ matrix.os }})
+    name: Agent build (${{ matrix.target }}, on ${{ matrix.os }})
     needs: filter
     if: needs.filter.outputs.rust == 'true'
     strategy:
@@ -294,28 +256,15 @@ jobs:
       matrix:
         include:
           - target: x86_64-pc-windows-msvc
-            provider: aws-lc-rs
-            os: windows-latest
-          - target: x86_64-pc-windows-msvc
-            provider: ring
             os: windows-latest
           - target: aarch64-pc-windows-msvc
-            provider: aws-lc-rs
             os: windows-latest
           - target: aarch64-pc-windows-msvc
-            provider: ring
-            os: windows-latest
-          - target: aarch64-pc-windows-msvc
-            provider: aws-lc-rs
-            os: windows-11-arm
-          - target: aarch64-pc-windows-msvc
-            provider: ring
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       TARGET: ${{ matrix.target }}
-      PROVIDER: ${{ matrix.provider }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -333,10 +282,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ github.job }}-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.provider }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.cargo/config.toml') }}
+          key: cargo-${{ github.job }}-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.cargo/config.toml') }}
 
-      - name: Build ownrmm-agent with the provider, run it, and check its header and imports
-        run: ./scripts/ci-agent-build.sh "$PROVIDER" "$TARGET"
+      - name: Build ownrmm-agent, run it, and check its header and imports
+        run: ./scripts/ci-agent-build.sh "$TARGET"
 
       - name: Build the executable the import check must fail on, and see it fail
         run: ./scripts/ci-agent-build.sh --dynamic-crt "$TARGET"

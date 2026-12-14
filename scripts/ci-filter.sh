@@ -75,8 +75,7 @@ classify() {
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh) echo "rust ops" ;;
     scripts/ci-rust-toolchain.sh | scripts/pe-machine.sh) echo "rust ops" ;;
-    # The agent's build with each TLS provider, in the Rust gates and the agent
-    # builds, and the two readers of a Windows executable it runs.
+    # The agent builds' script, and the two readers of a Windows executable it runs.
     scripts/ci-agent-build.sh | scripts/pe-imports.sh) echo "rust ops" ;;
     # Run by the Rust gate and by the console's real-server tests, wherever a job
     # has the PostgreSQL service. Those tests start on rust or on web, so a rule
