@@ -14,11 +14,23 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
-# aws-lc-sys looks for an AWS-LC already installed on the machine it is built
-# on (OPENSSL_DIR, pkg-config) and links that one in place of its own source,
-# unless it is told not to (aws-lc-sys 0.48.0, builder/system_detect.rs). The
-# agent's cryptography is the source that Cargo.lock names, and nothing a
-# build machine happens to hold (D-10), so the search is off. It matters only
-# while a build has the aws-lc-rs provider (P1.5a).
+# Two settings for aws-lc-sys, the C and assembly under the agent's TLS crypto
+# provider (aws-lc-sys 0.48.0; licenses/agent-dependencies.md). Each makes a
+# build fail where it would otherwise quietly link something that is not the
+# source Cargo.lock names (D-10).
+#
+# AWS_LC_SYS_USE_SYSTEM: it looks for an AWS-LC already installed on the machine
+# it is built on (OPENSSL_DIR, pkg-config) and links that one in place of its
+# own source, unless this is 0 (builder/system_detect.rs).
+#
+# AWS_LC_SYS_PREBUILT_NASM: for x86_64-pc-windows-msvc its assembly needs the
+# NASM assembler. Where the build machine has none, it links 26 object files
+# that ship already assembled inside the crate, because rustls turns that
+# fallback on. With this at 0 a Windows x86-64 build without NASM fails instead
+# (builder/main.rs, use_prebuilt_nasm). It changes nothing on any other target.
+# It is the default of an open question that P1.5a raised in BUILD.md (may a
+# build link assembler objects that ship inside a crate?), until the owner
+# decides otherwise.
 [env]
 AWS_LC_SYS_USE_SYSTEM = "0"
+AWS_LC_SYS_PREBUILT_NASM = "0"

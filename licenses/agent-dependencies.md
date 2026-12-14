@@ -6,22 +6,46 @@ Add the row in the commit that adds the dependency. A dependency with no row her
 
 ## Direct dependencies
 
-One, since `P1.5a` (2026-12-13), and optional while that step compares the two TLS crypto providers: a build of the agent that names neither `tls-aws-lc-rs` nor `tls-ring` links none of it.
+One, since `P1.5a` (2026-12-13).
 
 | Crate | Used by | Why the agent needs it | What it brings in | Considered instead |
 | --- | --- | --- | --- | --- |
-| `rustls` | `ownrmm-agent-core` | The agent's TLS (D-10): one TLS 1.3 client that is the same on every operating system, verifies the server against roots the agent is given, and never reads a machine's trust store. Taken with `std` alone: without `tls12` nothing older than TLS 1.3 is compiled in (PR-2), and no provider comes unless a feature below names it | `rustls-pki-types`, `rustls-webpki`, `untrusted`, `once_cell`, and `subtle` and `zeroize`, which were here already | The operating system's TLS (Schannel, Secure Transport, OpenSSL): D-10 rules it out, and `scripts/check-workspace.sh` refuses each crate that reaches one. Writing TLS here: not something to write at all |
+| `rustls` | `ownrmm-agent-core` | The agent's TLS (D-10): one TLS 1.3 client that is the same on every operating system, verifies the server against roots the agent is given, and never reads a machine's trust store. Taken with `std` and `aws_lc_rs` alone: without `tls12` nothing older than TLS 1.3 is compiled in (PR-2) | `rustls-pki-types`, `rustls-webpki`, `untrusted`, `once_cell`, the provider below, and `subtle` and `zeroize`, which were here already | The operating system's TLS (Schannel, Secure Transport, OpenSSL): D-10 rules it out, and `scripts/check-workspace.sh` refuses each crate that reaches one. Writing TLS here: not something to write at all |
 
-## The two TLS crypto providers being compared
+## The TLS crypto provider
 
-`rustls` does no cryptography itself: a provider does. R-2 names two, and `P1.5a` builds the agent with each on every target to choose one. Neither is a direct dependency: each comes through a feature of `rustls`, turned on by a feature of `ownrmm-agent-core`. **The step ends with one of these rows moved into the table above and the other deleted, with its feature.** [rust-crates.md](rust-crates.md) lists every crate each brings.
+`rustls` does no cryptography itself: a provider does. The agent's is `aws-lc-rs` `1.20.0`, through `rustls`'s `aws_lc_rs` feature. It is not a direct dependency, and it is held to the same bar. [rust-crates.md](rust-crates.md) lists every crate it brings.
 
-| Provider | Feature | Why the agent would need it | What it brings in | What it asks of a build |
-| --- | --- | --- | --- | --- |
-| `aws-lc-rs` `1.20.0` | `tls-aws-lc-rs` | Every primitive of a TLS 1.3 connection, with the post-quantum hybrid key exchange X25519MLKEM768 offered first. It is the provider `rustls` builds with by default | Linked: `aws-lc-rs` and `aws-lc-sys`, which is AWS-LC's C and assembly source (a 9.8 MB crate). At build time: `cc`, `cmake`, `dunce`, `find-msvc-tools`, `jobserver`, `pkg-config`, `shlex` | A C compiler on every target, which its own guide says must be clang-cl for `aarch64-pc-windows-msvc`. On `x86_64-pc-windows-msvc`, NASM, or else the 26 object files that ship assembled inside the crate. `AWS_LC_SYS_USE_SYSTEM=0`, or it links an AWS-LC it finds installed (`.cargo/config.toml` sets it) |
-| `ring` `0.17.14` | `tls-ring` | Every primitive of a TLS 1.3 connection with classical key exchange (X25519, P-256, P-384). No post-quantum key exchange: `rustls` `0.23.48` deprecated this provider for that reason | Linked: `ring` (Rust, C and assembly, a 1.5 MB crate), `getrandom` `0.2.17`, and on Windows `windows-sys` `0.52.0` with one import library. At build time: `cc`, `find-msvc-tools`, `shlex` | A C compiler on every target, which must be clang for `aarch64-pc-windows-msvc`. On `x86_64-pc-windows-msvc` it always links the 12 object files that ship assembled inside the crate: a build from the registry cannot assemble their source instead |
+| Provider | Why the agent needs it | What it brings in | What it asks of a build |
+| --- | --- | --- | --- |
+| `aws-lc-rs` | Every primitive of a TLS 1.3 connection, with the post-quantum hybrid key exchange X25519MLKEM768 offered first. It is the provider `rustls` builds with by default | Linked: `aws-lc-rs` and `aws-lc-sys`, which is AWS-LC's C and assembly source (a 9.8 MB crate). At build time: `cc`, `cmake`, `dunce`, `find-msvc-tools`, `jobserver`, `pkg-config`, `shlex` | A C compiler on every target (clang, for `aarch64-pc-windows-msvc`, by its own guide). For `x86_64-pc-windows-msvc`, the NASM assembler: [.cargo/config.toml](../.cargo/config.toml) refuses the 26 object files that ship assembled inside the crate, and its search for an AWS-LC installed on the build machine |
 
-What CI measured for each (build time, executable size, the tools each runner had, and the DLLs each Windows executable imports) is in the step's evidence in `BUILD.md`.
+### How it was chosen
+
+R-2 named two providers, `aws-lc-rs` and `ring` (`0.17.14`). `P1.5a` built the agent with each, under `rustls` `0.23.49`, for every target in CI, and the owner chose `aws-lc-rs` on 2026-12-13. Each row is a release build of `ownrmm-agent` that started from nothing, after the crates were downloaded, with the C runtime linked statically on Windows. "Ran" means the executable had the provider make a TLS 1.3 ClientHello on that runner and exited 0. Rows on `windows-11-arm` are CI run `49182047438` (commit `f7dd7be`); the others are run `49181147711` (commit `5d6c2cf`).
+
+| Target | Built on | Provider | Build | Size, bytes | Ran | DLLs imported |
+| --- | --- | --- | --- | --- | --- | --- |
+| `x86_64-pc-windows-msvc` | `windows-latest` | `aws-lc-rs` | 53 s | 2,272,256 | Yes | `api-ms-win-core-synch-l1-2-0`, `bcryptprimitives`, `kernel32`, `ntdll` |
+| `x86_64-pc-windows-msvc` | `windows-latest` | `ring` | 25 s | 1,304,576 | Yes | Those four, and `advapi32`, `bcrypt` |
+| `aarch64-pc-windows-msvc` | `windows-latest`, an x86-64 machine | `aws-lc-rs` | 85 s | 2,180,096 | It cannot run there | The four |
+| `aarch64-pc-windows-msvc` | `windows-latest`, an x86-64 machine | `ring` | 36 s | 1,138,176 | It cannot run there | The six |
+| `aarch64-pc-windows-msvc` | `windows-11-arm` | `aws-lc-rs` | 47 s | 2,224,128 | Yes | The four |
+| `aarch64-pc-windows-msvc` | `windows-11-arm` | `ring` | 38 s | 1,139,712 | Yes | The six |
+| `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `aws-lc-rs` | 45 s | 4,006,424 | Yes | |
+| `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `ring` | 23 s | 1,738,424 | Yes | |
+| `aarch64-apple-darwin` | `macos-latest` | `aws-lc-rs` | 55 s | 2,982,048 | Yes | |
+| `aarch64-apple-darwin` | `macos-latest` | `ring` | 32 s | 1,444,096 | Yes | |
+
+Nothing failed, and no build needed a tool its runner lacked. The runners' tools come from GitHub's images and are not pinned: `windows-latest` had CMake 4.5.0, NASM 2.16.01 and clang 20.1.8; `windows-11-arm` had CMake 4.5.1, clang 22.1.8 and no NASM; the Linux and macOS runners had CMake 4.5.1, clang and no NASM. No Windows executable imported a C runtime DLL. The ClientHello was 285 bytes with `ring` and 1,515 bytes with `aws-lc-rs`, whose first key share is the post-quantum hybrid.
+
+Why `aws-lc-rs`, though it is about 1 MB larger on Windows and takes about twice as long to build:
+
+- **It is the maintained path.** `rustls` builds with it by default. `rustls` `0.23.48` and later mark the function that returns the `ring` provider as deprecated, with the note "no support for post-quantum algorithms" (`src/crypto/ring/mod.rs`), and `ring`'s last release was on 2025-03-11. An installed agent changes its provider only by an update.
+- **It has post-quantum key exchange,** and `ring` has none.
+- **On Windows x86-64 it is assembled from source.** A build of `ring` from the registry always links 12 object files that ship already assembled inside the crate (`pregenerated/*-x86_64-nasm.o`), and its `build.rs` has no switch that assembles their source instead. `aws-lc-sys` assembles its own with NASM, as it did in CI.
+
+What it costs, and what a later step watches: the size and the build time above; seven build-time crates against three; the two build settings; and a first message that no longer fits one packet, which some inspecting middleboxes mishandle (an open question that `P1.5a` raised in `BUILD.md`, for `P1.5b` to test).
 
 ## Reaching the agent through `ownrmm-proto`
 

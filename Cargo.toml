@@ -89,12 +89,13 @@ rsa = { version = "=0.10.0", default-features = false, features = ["pkcs1v15"] }
 
 # The agent's TLS (P1.5a, D-10), in ownrmm-agent-core alone. rustls is taken
 # without its default features: no `tls12`, so the agent cannot speak anything
-# older than TLS 1.3 (PR-2), no `logging`, and no provider. The two providers
-# R-2 names are features of ownrmm-agent-core for as long as the comparison
-# lasts: `tls-aws-lc-rs` turns on rustls's `aws_lc_rs`, and `tls-ring` its
-# `ring`. Neither is a default. The step ends with one of them selected here
-# and the other gone.
-rustls = { version = "=0.23.49", default-features = false, features = ["std"] }
+# older than TLS 1.3 (PR-2), and no `logging`. `aws_lc_rs` is the crypto
+# provider: aws-lc-rs, which is AWS-LC's C and assembly behind a Rust interface.
+# The owner chose it over ring on 2026-12-13, from CI builds of both on every
+# target (licenses/agent-dependencies.md has the measurements). The feature
+# also turns on aws-lc-rs's `prebuilt-nasm`; .cargo/config.toml refuses the
+# objects that would allow, and the search for an installed AWS-LC.
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"

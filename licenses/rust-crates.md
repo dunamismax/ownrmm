@@ -6,7 +6,7 @@ A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in t
 
 ## Built with
 
-Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls and the two TLS crypto providers that `P1.5a` compares were added on 2026-12-13.
+Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls and its crypto provider, aws-lc-rs, were added on 2026-12-13 (`P1.5a`).
 
 Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice, except where a section names another permissive license; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
 
@@ -264,66 +264,41 @@ Every license here is MIT or Apache-2.0 at the taker's choice; none is copyleft.
 | `sec1` | `0.8.1` | Apache-2.0 OR MIT | Brought in by `elliptic-curve` |
 | `wnaf` | `0.14.1` | Apache-2.0 OR MIT | Brought in by `primeorder` |
 
-### The agent's TLS, and the two providers being compared
+### The agent's TLS
 
-Added on 2026-12-13 (`P1.5a`). Each version and license was read that day from the registry (`cargo info`, and crates.io's record of each release for its date and that it is not yanked), then from `cargo metadata --locked --all-features`; what each provider brings was read from `cargo tree -p ownrmm-agent -e no-dev --target all` with no feature, with `tls-ring` and with `tls-aws-lc-rs`, and the three compared. `rustls` is a direct dependency of `ownrmm-agent-core` alone, and an optional one for as long as the comparison lasts: a build that names neither feature links none of this section. Nothing here is in the server, the operator tool or a pure crate. No version already in `Cargo.lock` moved.
+Added on 2026-12-13 (`P1.5a`). Each version and license was read that day from the registry (`cargo info`, and crates.io's record of each release for its date and that it is not yanked), then from `cargo metadata --locked --all-features`; what ships was read from `cargo tree -p ownrmm-agent -e no-dev --target all`, taken before the pin and after it and compared. `rustls` is a direct dependency of `ownrmm-agent-core` alone, so these are in the agent and in nothing else: not the server, not the operator tool, and not a pure crate. No version already in `Cargo.lock` moved.
 
-**This section holds both providers because `P1.5a` has to build both to choose one (R-2). The step ends with one selected, and the other's rows leave this file in that commit.**
+- `rustls` (released 2026-12-11) is taken without its defaults, with two features: `std`, and `aws_lc_rs` for its crypto provider. There is no `tls12`, so the agent cannot speak anything older than TLS 1.3 (PR-2), and no `logging`.
+- `aws-lc-rs` (released 2026-12-12) is the provider: a Rust interface to AWS-LC, a C library with assembly that `aws-lc-sys` (released 2026-12-12) carries as source and compiles with the build machine's C compiler. The owner chose it over `ring` on 2026-12-13, from CI builds of both on every target; [agent-dependencies.md](agent-dependencies.md) has the measurements and the reasons.
+- `aws-lc-sys` has two habits that [.cargo/config.toml](../.cargo/config.toml) turns off for every build. It looks for an AWS-LC installed on the build machine and links that in place of its own source (`AWS_LC_SYS_USE_SYSTEM=0` stops the search). And `rustls`'s `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`: for `x86_64-pc-windows-msvc`, on a build machine with no NASM assembler, it would link 26 object files that ship already assembled inside the crate (`AWS_LC_SYS_PREBUILT_NASM=0` makes that build fail instead; whether such objects may ever be linked is an open question that `P1.5a` raised in `BUILD.md`).
+- The licenses new to this ledger are ISC (`rustls-webpki`, `untrusted`, and part of AWS-LC), which is permissive and close to MIT in its terms, and CC0-1.0 and MIT-0 as choices beside Apache-2.0. `aws-lc-sys`'s license field names the licenses of the code AWS-LC is made of: ISC, Apache-2.0, MIT, MIT-0 and BSD-3-Clause. It names neither the OpenSSL license nor a copyleft one. Where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. All of it is compatible with MIT. A release of the agent carries `aws-lc-sys`'s `LICENSE` with its notices.
+- `Cargo.lock` also names `ring`, a second `getrandom` (`0.2.17`), `windows-sys` `0.52.0` and the `windows-targets` crates under it. They entered the lockfile with the comparison, and stay because Cargo resolves an optional dependency of `rustls-webpki`. No OwnRMM build compiles them, so they have no row here: `cargo tree` is what says a crate is built.
 
-- `rustls` (released 2026-12-11) is taken without its defaults, with `std` alone: no `tls12`, so the agent cannot speak anything older than TLS 1.3 (PR-2); no `logging`; and no provider. `tls-aws-lc-rs` turns on its `aws_lc_rs` feature and `tls-ring` its `ring` feature.
-- `ring` (`0.17.14`, released 2025-03-11) is Rust with C and assembly that its build script compiles with the C compiler. For `x86_64-pc-windows-msvc` the published crate carries its assembly already assembled, as 12 object files (`pregenerated/*-x86_64-nasm.o`), and a build from the registry always links those: it has no switch that assembles their source instead (`build.rs`). For `aarch64-pc-windows-msvc` its C code must be compiled by clang. Its own description on the registry is "An experiment." `rustls` `0.23.48` and later mark the function that returns the ring provider as deprecated, with the note "no support for post-quantum algorithms" (`src/crypto/ring/mod.rs`, read from the pinned source).
-- `aws-lc-rs` (`1.20.0`, released 2026-12-12) is a Rust interface to AWS-LC, a C library with assembly that `aws-lc-sys` (`0.48.0`, released 2026-12-12) carries as source and compiles. `rustls`'s `aws_lc_rs` feature also turns on `aws-lc-rs/prebuilt-nasm`: on `x86_64-pc-windows-msvc`, when the build machine has no NASM assembler, `aws-lc-sys` links 26 object files that ship already assembled inside the crate, in place of assembling their source (`builder/nasm_builder.rs`). `AWS_LC_SYS_PREBUILT_NASM=0` refuses them and then needs NASM. `aws-lc-sys` also looks for an AWS-LC installed on the build machine and links that in place of its own source unless `AWS_LC_SYS_USE_SYSTEM=0`, which `.cargo/config.toml` sets for every build.
-- The licenses new to this ledger are ISC (`ring`, `rustls-webpki`, `untrusted`, and part of AWS-LC), which is permissive and close to MIT in its terms, and CC0-1.0 and MIT-0 as choices beside Apache-2.0. `aws-lc-sys`'s license field names the licenses of the code AWS-LC is made of: ISC, Apache-2.0, MIT, MIT-0 and BSD-3-Clause. It names neither the OpenSSL license nor a copyleft one. Where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. All of it is compatible with MIT. A release that ships either provider carries its notices: `ring`'s `LICENSE` and the files it names, or `aws-lc-sys`'s `LICENSE`.
-
-Linked into an agent built with either provider:
+Linked into the agent:
 
 | Crate | Version | License | Purpose |
 | --- | --- | --- | --- |
+| `aws-lc-rs` | `1.20.0` | ISC AND (Apache-2.0 OR ISC) | The TLS crypto provider: key exchange (the post-quantum hybrid X25519MLKEM768 among them), AEAD, hashing, signature verification and random bytes |
+| `aws-lc-sys` | `0.48.0` | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | Brought in by `aws-lc-rs`: AWS-LC's C and assembly source, and its build |
 | `once_cell` | `1.21.4` | MIT OR Apache-2.0 | Brought in by `rustls`. Listed under the database layer already; this is where it first reaches the agent |
 | `rustls` | `0.23.49` | Apache-2.0 OR ISC OR MIT | The agent's TLS 1.3 client (D-10, PR-2) |
 | `rustls-pki-types` | `1.16.0` | MIT OR Apache-2.0 | Brought in by `rustls`, `rustls-webpki`: the types of a certificate, a key and a server name |
 | `rustls-webpki` | `0.103.17` | ISC | Brought in by `rustls`: verifies a server's certificate against the roots it is given |
-| `untrusted` | `0.9.0` | ISC | Brought in by `ring`, `rustls-webpki`: a reader for bytes that are not trusted yet |
+| `untrusted` | `0.9.0` | ISC | Brought in by `rustls-webpki`: a reader for bytes that are not trusted yet |
 
-Linked only with `tls-ring`:
-
-| Crate | Version | License | Purpose |
-| --- | --- | --- | --- |
-| `getrandom` | `0.2.17` | MIT OR Apache-2.0 | Brought in by `ring`: the operating system's random source on Linux and macOS. A second version beside the server's `0.4.4` |
-| `ring` | `0.17.14` | Apache-2.0 AND ISC | The provider: key exchange, AEAD, hashing, signature verification and random bytes |
-| `windows-sys` | `0.52.0` | MIT OR Apache-2.0 | Brought in by `ring`, on Windows: the declaration of the system's random source |
-| `windows-targets` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-sys` |
-| `windows_aarch64_gnullvm` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-| `windows_aarch64_msvc` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-| `windows_i686_gnu` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-| `windows_i686_gnullvm` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-| `windows_i686_msvc` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-| `windows_x86_64_gnu` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-| `windows_x86_64_gnullvm` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-| `windows_x86_64_msvc` | `0.52.6` | MIT OR Apache-2.0 | Brought in by `windows-targets` |
-
-Of the eight `windows_*` crates, a build links the one for its own target and compiles none of the others: each is an import library and holds no code. `wasi` (listed under the database layer) is a dependency of `getrandom` `0.2.17` on a target OwnRMM does not build for.
-
-Linked only with `tls-aws-lc-rs`:
+Run while the agent is compiled, by `aws-lc-sys`'s build script, with no byte in the executable:
 
 | Crate | Version | License | Purpose |
 | --- | --- | --- | --- |
-| `aws-lc-rs` | `1.20.0` | ISC AND (Apache-2.0 OR ISC) | The provider: key exchange (the post-quantum hybrid X25519MLKEM768 among them), AEAD, hashing, signature verification and random bytes |
-| `aws-lc-sys` | `0.48.0` | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | Brought in by `aws-lc-rs`: AWS-LC's C and assembly source, and its build |
-
-Run while the agent is compiled, by a provider's build script, with no byte in the executable:
-
-| Crate | Version | License | Purpose |
-| --- | --- | --- | --- |
-| `cc` | `1.14.0` | MIT OR Apache-2.0 | Brought in by `ring`, `aws-lc-sys`, `cmake`: finds and runs the C compiler |
+| `cc` | `1.14.0` | MIT OR Apache-2.0 | Brought in by `aws-lc-sys`, `cmake`: finds and runs the C compiler |
 | `cmake` | `0.1.58` | MIT OR Apache-2.0 | Brought in by `aws-lc-sys`: runs CMake, for the builds that use it |
 | `dunce` | `1.0.5` | CC0-1.0 OR MIT-0 OR Apache-2.0 | Brought in by `aws-lc-sys`: Windows paths without the `\\?\` prefix |
 | `find-msvc-tools` | `0.1.18` | MIT OR Apache-2.0 | Brought in by `cc`: finds Microsoft's compiler and linker |
-| `jobserver` | `0.1.35` | MIT OR Apache-2.0 | Brought in by `cc`, with `aws-lc-sys` alone (its `parallel` feature). Listed under the fuzz harness already |
+| `jobserver` | `0.1.35` | MIT OR Apache-2.0 | Brought in by `cc`. Listed under the fuzz harness already |
 | `pkg-config` | `0.3.34` | MIT OR Apache-2.0 | Brought in by `aws-lc-sys`: the search for an installed AWS-LC, which `.cargo/config.toml` turns off |
 | `shlex` | `2.0.1` | MIT OR Apache-2.0 | Brought in by `cc`. Listed under the fuzz harness already |
 
-With `tls-aws-lc-rs`, `jobserver` also brings `getrandom` `0.4.4` and `r-efi` (both listed above) into the build script's tree, on some targets: neither is linked into the agent by it.
+`jobserver` also brings `getrandom` `0.4.4` and `r-efi` (both listed above) into the build script's tree, on some targets: neither is linked into the agent by it.
 
 ### Tests and code generation only
 
