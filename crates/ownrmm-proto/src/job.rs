@@ -5,10 +5,24 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::encoding::{Bytes, Id, OsFamily, Sha256Hex, is_name, require};
+use crate::encoding::{Bytes, FixedBytes, Id, OsFamily, Sha256Hex, is_name, require};
 use crate::error::DecodeError;
 use crate::json::{self, Value};
-use crate::limits::{JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
+use crate::limits::{
+    JOB_LIFE_LAG_MS, JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES,
+    START_ANSWER_MS,
+};
+
+/// Whether a job that expires at `expires_ms` is expired at `now_ms` (PR-146). At `expires_ms` itself it is,
+/// on both sides: the last instant of a job's life is the millisecond before.
+///
+/// `now_ms` is the server's own clock on the server and the estimate of PR-53 on the agent, never a
+/// machine's wall clock. Every decision that compares a time with a job's expiry goes through this function:
+/// dispatch, acceptance, a start grant, a start, and the removal of a journal entry (PR-81).
+#[must_use]
+pub const fn expired_at(expires_ms: u64, now_ms: u64) -> bool {
+    now_ms >= expires_ms
+}
 
 /// The interpreters of v1 (PR-71). Which program each one is on a machine is PR-138.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -136,7 +150,7 @@ pub struct FullOffer {
     pub job_id: Id,
     /// When the server created it.
     pub created_ms: u64,
-    /// When it expires. A job lives at most 30 days.
+    /// When it expires: after `created_ms`, and at most 30 days after it (PR-146).
     pub expires_ms: u64,
     /// 1 to 86,400 seconds.
     pub timeout_s: u32,
@@ -203,7 +217,7 @@ struct ReminderWire<'a> {
 const KIND_SCRIPT: &str = "script";
 
 impl FullOffer {
-    /// Checks the limits of PR-70, PR-71 and PR-144 that need no clock and no machine.
+    /// Checks the limits of PR-70, PR-71, PR-144 and PR-146 that need no clock and no machine.
     ///
     /// # Errors
     ///
@@ -211,21 +225,35 @@ impl FullOffer {
     pub fn validate(&self) -> Result<(), DecodeError> {
         require((1..=86_400).contains(&self.timeout_s))?;
         require(self.output_cap_bytes <= OUTPUT_CAP_BYTES)?;
-        require(self.expires_ms > self.created_ms)?;
+        require(self.life_is_valid())?;
         self.script.validate()
     }
 
-    /// The checks of PR-74, rule 3, that need the server's time, which the caller passes in (PR-53).
+    /// PR-146: `0 < expires_ms - created_ms <= 2,592,000,000`, without overflow. The life a job was given
+    /// is judged whatever is left of it, so an offer that arrives late is refused as it would have been on
+    /// the day it was made.
+    const fn life_is_valid(&self) -> bool {
+        match self.expires_ms.checked_sub(self.created_ms) {
+            Some(life) => life >= 1 && life <= JOB_LIFE_MS,
+            None => false,
+        }
+    }
+
+    /// The checks of PR-74, rule 3, and PR-146 that need the server's time, which the caller passes in
+    /// (PR-53).
     ///
     /// # Errors
     ///
-    /// [`AckReason::Expired`] when the server's time is past `expires_ms`, and [`AckReason::Invalid`] when
-    /// `expires_ms` is more than 30 days after it.
-    pub fn check_times(&self, server_now_ms: u64) -> Result<(), AckReason> {
-        if server_now_ms > self.expires_ms {
+    /// [`AckReason::Expired`] when the server's time is at or past `expires_ms`. [`AckReason::Invalid`] when
+    /// the job was given a life of more than 30 days, or `expires_ms` is more than 30 days and 60 seconds
+    /// after the server's time: the 60 seconds are for an estimate that lags the server's clock, and the
+    /// life a job was given has no such allowance, because both of its times are the server's.
+    pub const fn check_times(&self, server_now_ms: u64) -> Result<(), AckReason> {
+        if expired_at(self.expires_ms, server_now_ms) {
             return Err(AckReason::Expired);
         }
-        if self.expires_ms - server_now_ms > JOB_LIFE_MS {
+        // `expires_ms` is above `server_now_ms` here, so the difference cannot wrap.
+        if !self.life_is_valid() || self.expires_ms - server_now_ms > JOB_LIFE_MS + JOB_LIFE_LAG_MS {
             return Err(AckReason::Invalid);
         }
         Ok(())
@@ -323,9 +351,10 @@ impl JobOffer {
 pub enum AckReason {
     /// A reminder for a job that is not in the journal.
     Unknown,
-    /// The server's time is past `expires_ms`.
+    /// The server's time is at or past `expires_ms`.
     Expired,
-    /// The kind or the interpreter is not available on this machine.
+    /// The kind or the interpreter is not available on this machine, or the connection does not carry the
+    /// start grant (PR-149).
     Unsupported,
     /// A limit is broken.
     Invalid,
@@ -347,13 +376,15 @@ pub enum AgentJobState {
     Finished,
     /// It ran past `timeout_s`.
     TimedOut,
-    /// The server sent `job.cancel`.
+    /// The server withdrew it: by `job.cancel`, by closing with `4403` (PR-112), or by refusing its start as
+    /// cancelled or ended (PR-154).
     Cancelled,
     /// The interpreter could not be started.
     FailedToStart,
-    /// The agent or the machine stopped while it ran.
+    /// The agent or the machine stopped while it ran, or its one start grant is spent and this journal
+    /// cannot say what became of it (PR-154). Nobody knows how far it got.
     Interrupted,
-    /// It was accepted, and `expires_ms` passed before it could start.
+    /// It was accepted, and `expires_ms` was reached before it could start.
     Expired,
 }
 
@@ -520,4 +551,167 @@ impl JobResult {
 pub struct JobRef {
     /// The job.
     pub job_id: Id,
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The start grant (PR-147, PR-153 to PR-155)
+// ---------------------------------------------------------------------------------------------------------
+
+/// The feature that carries the start grant (PR-153). An agent lists it in `hello` and a server in
+/// `welcome`; its three frames travel only on a connection where both did (PR-122).
+pub const START_GRANT_FEATURE: &str = "job.start-grant";
+
+/// Whether a connection carries the start grant: both sides announced [`START_GRANT_FEATURE`] (PR-122,
+/// PR-149). Without it a server sends no full offer and an agent answers one with `unsupported`.
+#[must_use]
+pub fn start_grant_negotiated(agent_features: &[String], server_features: &[String]) -> bool {
+    let listed = |features: &[String]| features.iter().any(|name| name == START_GRANT_FEATURE);
+    listed(agent_features) && listed(server_features)
+}
+
+/// Whether an answer read at `now_ms` is in time for the `job.start_request` sent at `sent_ms`, both on the
+/// clock of PR-53 (PR-153). An answer exactly 30 seconds old is too late, as every limit of time denies at
+/// equality, and so is one that the clock says came before its request.
+#[must_use]
+pub const fn start_answer_in_time(sent_ms: u64, now_ms: u64) -> bool {
+    match now_ms.checked_sub(sent_ms) {
+        Some(waited) => waited < START_ANSWER_MS,
+        None => false,
+    }
+}
+
+/// The nonce of one attempt to start one job: 32 bytes from a cryptographic random source, made by the
+/// agent for that job in that process and kept in memory alone (PR-147, PR-153).
+///
+/// Whoever holds it can resume the job's one grant, so `Debug` never shows it (PR-144), and the server
+/// stores [`StartNonce::sha256`] and not the nonce.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StartNonce(pub FixedBytes<32>);
+
+impl StartNonce {
+    /// SHA-256 of the 32 bytes: what the server's durable record of a grant holds, and what it compares a
+    /// later request with.
+    #[must_use]
+    pub fn sha256(&self) -> Sha256Hex {
+        Sha256Hex::of(&self.0.0)
+    }
+}
+
+impl fmt::Debug for StartNonce {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StartNonce(32 bytes)")
+    }
+}
+
+/// `job.start_request`: the agent asks to start a job it holds as `accepted` and could start at once, or
+/// asks again with the same nonce after a reconnect or an answer that did not come in time (PR-153).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRequest {
+    /// The job.
+    pub job_id: Id,
+    /// This attempt's nonce.
+    pub nonce: StartNonce,
+}
+
+/// `job.start_grant`: the job's one grant, for the attempt that holds this nonce (PR-153). It travels with
+/// `re`, and is used only on the connection and for the request it answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartGrant {
+    /// The job.
+    pub job_id: Id,
+    /// The request's nonce, unchanged.
+    pub nonce: StartNonce,
+}
+
+/// Why the server refused a start (PR-154), by the first that applies in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartRefusalReason {
+    /// A grant is recorded for the job under another nonce, or the server has seen the job start, under any
+    /// nonce or none.
+    AlreadyGranted,
+    /// A cancellation is recorded for the job.
+    Cancelled,
+    /// The server's clock is at or past `expires_ms`.
+    Expired,
+    /// The job has another final state on the server, or a result.
+    Ended,
+}
+
+impl StartRefusalReason {
+    /// The final state of a job whose start was refused for this reason (PR-154). The agent never starts
+    /// it, and reports this state with no `started_ms`.
+    #[must_use]
+    pub const fn outcome(self) -> AgentJobState {
+        match self {
+            Self::AlreadyGranted => AgentJobState::Interrupted,
+            Self::Cancelled | Self::Ended => AgentJobState::Cancelled,
+            Self::Expired => AgentJobState::Expired,
+        }
+    }
+}
+
+/// `job.start_refusal`: the job must not start (PR-154). It travels with `re`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRefusal {
+    /// The job.
+    pub job_id: Id,
+    /// Why.
+    pub reason: StartRefusalReason,
+}
+
+/// What the server holds about a job when it judges a `job.start_request` for it, read under the locks of
+/// PR-153, item 3. The job is one the server offered to this device and does not hold as `queued`; any other
+/// is answered with `error` and `not_allowed` before this is asked (PR-128).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFacts {
+    /// The SHA-256 of the nonce the job's grant is recorded under, if a grant is recorded.
+    pub granted_under: Option<Sha256Hex>,
+    /// Whether the server has seen the job start: it accepted a `job.status` or a `job.output` for it, or
+    /// holds a result of it whose `started_ms` is not `null`. A `job.ack` marked `duplicate` is no such
+    /// sight (PR-83).
+    pub start_seen: bool,
+    /// Whether a cancellation is recorded for the job, before its grant or after it (PR-156).
+    pub cancel_recorded: bool,
+    /// Whether the job's state is `expired`.
+    pub expired_recorded: bool,
+    /// The job's `expires_ms`.
+    pub expires_ms: u64,
+    /// Whether the job has any final state other than `cancelled` and `expired`, or holds a result.
+    pub ended: bool,
+}
+
+/// The server's answer to a `job.start_request` (PR-153, PR-154).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartVerdict {
+    /// No grant is recorded: record this one, with the rest of PR-153, item 3, and send `job.start_grant`
+    /// once that has committed.
+    Grant,
+    /// A grant is recorded under this nonce: record nothing, and send the same `job.start_grant` again.
+    GrantAgain,
+    /// Send `job.start_refusal` with this reason, and record nothing.
+    Refuse(StartRefusalReason),
+}
+
+/// Judges a `job.start_request` by the first reason of PR-154 that applies, in that rule's order.
+///
+/// `server_now_ms` is the server's own clock, read after the job's row is locked (PR-146).
+#[must_use]
+pub fn judge_start(facts: &StartFacts, nonce: &StartNonce, server_now_ms: u64) -> StartVerdict {
+    let asked_under = nonce.sha256();
+    let under_another = facts.granted_under.as_ref().is_some_and(|recorded| *recorded != asked_under);
+    if under_another || facts.start_seen {
+        return StartVerdict::Refuse(StartRefusalReason::AlreadyGranted);
+    }
+    if facts.cancel_recorded {
+        return StartVerdict::Refuse(StartRefusalReason::Cancelled);
+    }
+    if facts.expired_recorded || expired_at(facts.expires_ms, server_now_ms) {
+        return StartVerdict::Refuse(StartRefusalReason::Expired);
+    }
+    if facts.ended {
+        return StartVerdict::Refuse(StartRefusalReason::Ended);
+    }
+    if facts.granted_under.is_some() { StartVerdict::GrantAgain } else { StartVerdict::Grant }
 }

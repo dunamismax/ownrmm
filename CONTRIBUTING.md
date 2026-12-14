@@ -67,7 +67,7 @@ The workspace is seven crates under [crates/](crates/), and the compiler and `sc
   cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=180 -max_len=8192
   ```
 
-  `fuzz/seeds/` holds one valid example of every message, so the fuzzer starts from real frames. After adding a message type, add it to `print_the_fuzz_seed_corpus` in `crates/ownrmm-proto/tests/protocol.rs` and write the files again, from the repository root:
+  `fuzz/seeds/` holds one valid example of every message, so the fuzzer starts from real frames. After adding a message type, add it to `print_the_fuzz_seed_corpus` in `crates/ownrmm-proto/tests/protocol.rs`, below the marked line there, and write the files again, from the repository root. Adding below the line keeps the files of earlier messages at their numbers: a test reads the first 22 as the bytes an earlier build wrote.
 
   ```sh
   set -o pipefail

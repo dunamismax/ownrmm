@@ -14,6 +14,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-13 (`P1.4a` closed)
+
+- [x] **P1.4a · Freeze the job contract** · Track P · Depends on: P1.2r (closed)
+  - Spec: TM-15, TM-35, TM-50; PR-69 to PR-90, PR-129, PR-139, PR-144 to PR-150; MT-23, MT-88, MT-91, MT-93, MT-95. Touches: protocol, api, job, fixtures.
+  - [x] Write in the spec, and have it reviewed: PR-147's wire states, deadlines and the order of cancellation. First write tests that fail today: one for a time exactly equal to a job's expiry, and one for a delayed job whose original lifetime is over 30 days. Replace the existing expectation that accepts equality with one that rejects it. Keep success at the last instant, and test overflow.
+  - Evidence: the commit "Freeze the job contract (P1.4a)". `docs/spec/protocol.md` gained PR-153 to PR-158 (the feature `job.start-grant` and its three frames, four refusal reasons, the server's state `granted`, the order of cancel, grant, expiry and result, every deadline, and `request_id`) and `multi-tenancy.md` MT-99; a fresh-context reader walked fourteen cases, found no double or offline start, and its five holes are closed in the rules. Three tests failed first on the owner's Mac (a time equal to the expiry, a life of 30 days and 1 ms read late, and overflow); after the fix the Rust gate with the database required passed with none skipped (`ownrmm-proto` 78 and 35, `ownrmm-db` 99, `ownrmm-server` 146 and 7), and the fuzz target ran 6,516,997 inputs in 241 s with no crash (load 3 to 4.7).
+  - Note (from `P1.2r`): the reading left these for this step to write into the spec and have read: the frames of PR-147's grant (request, grant, refusal and its reasons), how long a grant may wait, the feature's name and PR-122's last sentence, and a final state for "granted and never started" if `interrupted` is not wanted. PR-145 now defines *eligible*, PR-148 says a reminder after `job.cancel` is what resolves a cancel, and a name PR-150 reserves makes an offer `invalid`. Also decide whether an operator's request to run a script carries a key that makes a repeated request the same job: a lost reply otherwise makes two jobs.
+  - Note (from `P1.2m`): say how a job's creation establishes that its script's version is approved. MT-95's list shares the rows of places 7 and 13 with nobody, so the version cannot change in that respect, or changes in it only under the tenant's row held exclusively (MT-95, "Under the locks").
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.4a` closed)
+
+**2026-12-13 · `P1.2x`, first session: the readers of a WebAuthn response.**
+
+- `ownrmm_proto::webauthn` reads everything a WebAuthn response is made of: the request's `credential`, client data through the one JSON parser, authenticator data and what its flags call for, the attestation object and the shape of its statement, CBOR as strictly as OA-64, a COSE key's shape, and an ES256 signature's DER. Each gives a typed value or one reason of OA-44; no error carries input and no `Debug` shows more than sizes.
+- Which reasons a reader decides was this session's to settle: every one the response's own bytes settle, with the RP ID. It is written at the end of operator-accounts.md ("Read"), with the reasons both sides share. No rule's text changed and no case did.
+- One reader is not in the criterion's list: the DER of an ES256 signature. It is bytes from a browser, it is fuzzed here, and with it no library's reading of DER decides what the server accepts (OA-86).
+- A key the server accepts, and an ES256 signature, have exactly one encoding; the readers write it back and the fuzz target compares. Thirteen seeds from the fixtures are under `fuzz/seeds/`.
+- **Evidence** (owner's Mac, load 4.6): the readers over all 207 cases (34 read whole, 96 refused for the case's reason, 77 the verifier's); the fuzz target 4,796,035 runs in 201 s with no crash; the Rust gate with the database required, the contracts gate with every feature, the workspace check and the three `node` fixture checks. **Next:** the second session, the verifier.
+
 ## Step moved from `BUILD.md` on 2026-12-13 (`P1.2x` closed)
 
 - [x] **P1.2x · Read and verify a WebAuthn response** · Track P, D · Depends on: P1.2c (closed), P1.2v (closed), P1.2d (closed), P1.2n (closed)

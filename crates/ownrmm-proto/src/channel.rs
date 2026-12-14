@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version, is_name, require, text_within};
 use crate::error::{DecodeError, EncodeError};
-use crate::job::{AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus};
+use crate::job::{
+    AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, START_GRANT_FEATURE,
+    StartGrant, StartRefusal, StartRequest,
+};
 use crate::json::{self, MAX_INT, Value};
 use crate::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES, Limits, POLICY_BYTES};
 use crate::sign::{Envelope, PublicKey, Purpose, SignatureError, SigningKey};
@@ -574,6 +577,8 @@ pub enum AgentFrame {
     JobOutput(JobOutput),
     /// `job.result`.
     JobResult(JobResult),
+    /// `job.start_request`, of the feature `job.start-grant` (PR-153).
+    JobStartRequest(StartRequest),
     /// `policy.ack`.
     PolicyAck(PolicyAck),
     /// `update.status`.
@@ -595,6 +600,10 @@ pub enum ServerFrame {
     JobResultAck(JobRef),
     /// `job.cancel`.
     JobCancel(JobRef),
+    /// `job.start_grant`, of the feature `job.start-grant` (PR-153).
+    JobStartGrant(StartGrant),
+    /// `job.start_refusal`, of the feature `job.start-grant` (PR-154).
+    JobStartRefusal(StartRefusal),
     /// `policy.set`.
     PolicySet(PolicySet),
     /// `update.offer`.
@@ -660,9 +669,21 @@ impl AgentFrame {
             Self::JobStatus(_) => "job.status",
             Self::JobOutput(_) => "job.output",
             Self::JobResult(_) => "job.result",
+            Self::JobStartRequest(_) => "job.start_request",
             Self::PolicyAck(_) => "policy.ack",
             Self::UpdateStatus(_) => "update.status",
             Self::Error(_) => "error",
+        }
+    }
+
+    /// The feature this frame belongs to, if it is not a frame of v1 itself (PR-122). A side sends it, and
+    /// acts on it, only on a connection where both sides announced that feature; on any other the receiver
+    /// answers `error` with `not_allowed`.
+    #[must_use]
+    pub const fn feature(&self) -> Option<&'static str> {
+        match self {
+            Self::JobStartRequest(_) => Some(START_GRANT_FEATURE),
+            _ => None,
         }
     }
 
@@ -670,7 +691,7 @@ impl AgentFrame {
         match self {
             Self::Hello(hello) => hello.validate(),
             Self::Heartbeat(heartbeat) => heartbeat.validate(),
-            Self::JobAck(_) => Ok(()),
+            Self::JobAck(_) | Self::JobStartRequest(_) => Ok(()),
             Self::JobStatus(status) => status.validate(),
             Self::JobOutput(output) => output.validate(),
             Self::JobResult(result) => result.validate(),
@@ -688,6 +709,7 @@ impl AgentFrame {
             Self::JobStatus(status) => to_object(status),
             Self::JobOutput(output) => to_object(output),
             Self::JobResult(result) => to_object(result),
+            Self::JobStartRequest(request) => to_object(request),
             Self::PolicyAck(ack) => to_object(ack),
             Self::UpdateStatus(status) => to_object(status),
             Self::Error(error) => to_object(error),
@@ -712,6 +734,7 @@ impl AgentFrame {
             "job.status" => json::from_value(value).map(Self::JobStatus),
             "job.output" => json::from_value(value).map(Self::JobOutput),
             "job.result" => json::from_value(value).map(Self::JobResult),
+            "job.start_request" => json::from_value(value).map(Self::JobStartRequest),
             "policy.ack" => json::from_value(value).map(Self::PolicyAck),
             "update.status" => json::from_value(value).map(Self::UpdateStatus),
             "error" => json::from_value(value).map(Self::Error),
@@ -730,11 +753,28 @@ impl ServerFrame {
             Self::JobOutputAck(_) => "job.output_ack",
             Self::JobResultAck(_) => "job.result_ack",
             Self::JobCancel(_) => "job.cancel",
+            Self::JobStartGrant(_) => "job.start_grant",
+            Self::JobStartRefusal(_) => "job.start_refusal",
             Self::PolicySet(_) => "policy.set",
             Self::UpdateOffer(_) => "update.offer",
             Self::Bye(_) => "bye",
             Self::Error(_) => "error",
         }
+    }
+
+    /// The feature this frame belongs to, if it is not a frame of v1 itself (PR-122). A side sends it, and
+    /// acts on it, only on a connection where both sides announced that feature.
+    #[must_use]
+    pub const fn feature(&self) -> Option<&'static str> {
+        match self {
+            Self::JobStartGrant(_) | Self::JobStartRefusal(_) => Some(START_GRANT_FEATURE),
+            _ => None,
+        }
+    }
+
+    /// Whether this frame is a reply, which names the frame it answers in `re` (PR-61, PR-116, PR-153).
+    const fn is_reply(&self) -> bool {
+        matches!(self, Self::HeartbeatAck(_) | Self::Error(_) | Self::JobStartGrant(_) | Self::JobStartRefusal(_))
     }
 
     fn validate(&self) -> Result<(), DecodeError> {
@@ -747,6 +787,8 @@ impl ServerFrame {
             | Self::JobOutputAck(_)
             | Self::JobResultAck(_)
             | Self::JobCancel(_)
+            | Self::JobStartGrant(_)
+            | Self::JobStartRefusal(_)
             | Self::UpdateOffer(_) => Ok(()),
         }
     }
@@ -757,6 +799,8 @@ impl ServerFrame {
             Self::JobOffer(offer) => offer.to_json(),
             Self::JobOutputAck(ack) => to_object(ack),
             Self::JobResultAck(job) | Self::JobCancel(job) => to_object(job),
+            Self::JobStartGrant(grant) => to_object(grant),
+            Self::JobStartRefusal(refusal) => to_object(refusal),
             Self::PolicySet(policy) => to_object(policy),
             Self::UpdateOffer(offer) => to_object(offer),
             Self::Bye(bye) => to_object(bye),
@@ -844,6 +888,8 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "job.output_ack" => json::from_value(head.value).map(ServerFrame::JobOutputAck),
         "job.result_ack" => json::from_value(head.value).map(ServerFrame::JobResultAck),
         "job.cancel" => json::from_value(head.value).map(ServerFrame::JobCancel),
+        "job.start_grant" => json::from_value(head.value).map(ServerFrame::JobStartGrant),
+        "job.start_refusal" => json::from_value(head.value).map(ServerFrame::JobStartRefusal),
         "policy.set" => json::from_value(head.value).map(ServerFrame::PolicySet),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),
         "bye" => json::from_value(head.value).map(ServerFrame::Bye),
@@ -852,8 +898,8 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
     };
     let frame = decoded.map_err(|_| invalid.clone())?;
     frame.validate().map_err(|_| invalid.clone())?;
-    // A reply names what it answers (PR-61, PR-116).
-    if matches!(frame, ServerFrame::HeartbeatAck(_) | ServerFrame::Error(_)) && head.re.is_none() {
+    // A reply names what it answers (PR-61, PR-116, PR-153).
+    if frame.is_reply() && head.re.is_none() {
         return Err(invalid);
     }
     Ok(Framed { seq, re: head.re, frame })
@@ -900,7 +946,7 @@ impl Framed<ServerFrame> {
     /// [`EncodeError`].
     pub fn encode(&self, limits: &EffectiveLimits) -> Result<Vec<u8>, EncodeError> {
         self.frame.validate()?;
-        require(!matches!(self.frame, ServerFrame::HeartbeatAck(_) | ServerFrame::Error(_)) || self.re.is_some())?;
+        require(!self.frame.is_reply() || self.re.is_some())?;
         encode_frame(self.frame.type_name(), self.seq, self.re, self.frame.to_json(), limits.frame_bytes_to_agent)
     }
 }

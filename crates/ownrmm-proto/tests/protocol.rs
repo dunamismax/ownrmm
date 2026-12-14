@@ -22,7 +22,9 @@ use ownrmm_proto::enroll::{
 };
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, Interpreter, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult,
-    JobStatus, Reminder, Script, Stream,
+    JobStatus, Reminder, START_GRANT_FEATURE, Script, StartFacts, StartGrant, StartNonce, StartRefusal,
+    StartRefusalReason, StartRequest, StartVerdict, Stream, expired_at, judge_start, start_answer_in_time,
+    start_grant_negotiated,
 };
 use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::sign::{Envelope, KeyFamily, Purpose, SignatureError, SigningKey};
@@ -441,10 +443,34 @@ fn every_server_frame() -> Vec<Framed<ServerFrame>> {
     frames.into_iter().zip(1..).map(|((re, frame), seq)| Framed { seq, re, frame }).collect()
 }
 
+fn start_nonce() -> StartNonce {
+    StartNonce(FixedBytes([0xA7; 32]))
+}
+
+/// The frames of the feature `job.start-grant` (PR-153, PR-154). They are kept apart from the frames of v1
+/// so that the seed files written before the feature existed keep their numbers.
+fn start_grant_frames() -> (Vec<Framed<AgentFrame>>, Vec<Framed<ServerFrame>>) {
+    let request = AgentFrame::JobStartRequest(StartRequest { job_id: id(5), nonce: start_nonce() });
+    let grant = ServerFrame::JobStartGrant(StartGrant { job_id: id(5), nonce: start_nonce() });
+    let refusals = [
+        StartRefusalReason::AlreadyGranted,
+        StartRefusalReason::Cancelled,
+        StartRefusalReason::Expired,
+        StartRefusalReason::Ended,
+    ]
+    .map(|reason| ServerFrame::JobStartRefusal(StartRefusal { job_id: id(5), reason }));
+    let from_server = std::iter::once(grant).chain(refusals);
+    (
+        vec![Framed { seq: 13, re: None, frame: request }],
+        from_server.zip(11..).map(|(frame, seq)| Framed { seq, re: Some(13), frame }).collect(),
+    )
+}
+
 #[test]
 fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_direction() {
+    let (feature_from_agent, feature_from_server) = start_grant_frames();
     let mut names = Vec::new();
-    for framed in every_agent_frame() {
+    for framed in every_agent_frame().into_iter().chain(feature_from_agent) {
         let bytes = framed.encode(&LIMITS).expect("encodes");
         assert_eq!(decode_agent_frame(&bytes, &LIMITS), Ok(framed.clone()), "{}", framed.frame.type_name());
         // Only `error` travels both ways; everything else an agent sends is unknown to an agent.
@@ -453,7 +479,7 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
         }
         names.push(framed.frame.type_name());
     }
-    for framed in every_server_frame() {
+    for framed in every_server_frame().into_iter().chain(feature_from_server) {
         let bytes = framed.encode(&LIMITS).expect("encodes");
         assert_eq!(decode_server_frame(&bytes, &LIMITS), Ok(framed.clone()), "{}", framed.frame.type_name());
         if framed.frame.type_name() != "error" {
@@ -463,7 +489,7 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
     }
     names.sort_unstable();
     names.dedup();
-    // The table of PR-56, with `error` once.
+    // The table of PR-56, with `error` once, and the three frames of the feature `job.start-grant`.
     assert_eq!(
         names,
         [
@@ -479,6 +505,9 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
             "job.output_ack",
             "job.result",
             "job.result_ack",
+            "job.start_grant",
+            "job.start_refusal",
+            "job.start_request",
             "job.status",
             "policy.ack",
             "policy.set",
@@ -753,19 +782,358 @@ fn pr_135_on_windows_powershell_and_cmd_take_no_arguments_and_no_two_names_diffe
     assert_eq!(cased.check_for(OsFamily::Macos), Ok(()));
 }
 
+const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 #[test]
-fn pr_74_an_offer_is_judged_against_the_servers_time_which_is_passed_in() {
+fn pr_146_a_job_is_expired_at_its_expiry_and_alive_one_millisecond_before() {
     let offer = full_offer();
     assert_eq!(offer.check_times(offer.created_ms), Ok(()));
-    assert_eq!(offer.check_times(offer.expires_ms), Ok(()));
+    // The last instant of its life.
+    assert_eq!(offer.check_times(offer.expires_ms - 1), Ok(()));
+    // At `expires_ms` itself a job is expired, on both sides (PR-146, PR-74 rule 3).
+    assert_eq!(offer.check_times(offer.expires_ms), Err(AckReason::Expired));
     assert_eq!(offer.check_times(offer.expires_ms + 1), Err(AckReason::Expired));
-    let thirty_days = 30 * 24 * 60 * 60 * 1000;
-    let long = FullOffer { expires_ms: offer.created_ms + thirty_days + 1, ..offer.clone() };
-    assert_eq!(long.check_times(offer.created_ms), Err(AckReason::Invalid));
+    assert_eq!(offer.check_times(u64::MAX), Err(AckReason::Expired));
+}
+
+#[test]
+fn pr_146_a_job_made_to_live_longer_than_30_days_is_invalid_however_little_of_its_life_is_left() {
+    let offer = full_offer();
+    // Exactly 30 days from creation is the longest life there is.
+    let longest = FullOffer { expires_ms: offer.created_ms + THIRTY_DAYS_MS, ..offer.clone() };
+    assert_eq!(longest.validate(), Ok(()));
+    assert_eq!(longest.check_times(longest.created_ms), Ok(()));
+    assert!(offer_bytes(|offer| offer.expires_ms = offer.created_ms + THIRTY_DAYS_MS).is_ok());
+    // One millisecond more is not a job, on the day it is made or on any later day. A delayed offer of it,
+    // read when only ten days of its life are left, passes PR-74's check of the life that remains: it is
+    // the life it was given that refuses it.
+    let long = FullOffer { expires_ms: offer.created_ms + THIRTY_DAYS_MS + 1, ..offer.clone() };
+    let twenty_days_later = long.created_ms + 20 * 24 * 60 * 60 * 1000;
+    assert!(long.expires_ms - twenty_days_later <= THIRTY_DAYS_MS, "the fixture is a delayed offer");
+    assert!(long.validate().is_err());
+    assert_eq!(long.check_times(twenty_days_later), Err(AckReason::Invalid));
+    assert_eq!(long.check_times(long.created_ms), Err(AckReason::Invalid));
+    // The encoder refuses what the decoder would, and the decoder refuses it by its job (PR-12).
+    assert!(offer_bytes(|offer| offer.expires_ms = offer.created_ms + THIRTY_DAYS_MS + 1).is_err());
+    let good = offer_bytes(|_| {}).expect("encodes");
+    let delayed = with_member(&good, &["expires_ms"], serde_json::json!(full_offer().created_ms + THIRTY_DAYS_MS + 1));
+    assert_eq!(decode_server_frame(&delayed, &LIMITS), refused(AckReason::Invalid));
+}
+
+/// PR-146: what the agent's estimate may lag the server's clock by, when it judges the life an offer has left.
+const LAG_MS: u64 = 60_000;
+
+#[test]
+fn pr_74_an_offer_with_more_than_30_days_and_60_seconds_left_by_the_servers_time_is_invalid() {
+    // PR-146 keeps PR-74's check of the life that remains: a server whose clock is behind the time it wrote
+    // into the offer has made a job that would outlive 30 days from now.
+    let offer = full_offer();
+    let early = offer.expires_ms - THIRTY_DAYS_MS - LAG_MS - 1;
+    assert_eq!(offer.check_times(early), Err(AckReason::Invalid));
+    assert_eq!(offer.check_times(early + 1), Ok(()));
+    // A job given the whole 30 days and offered at once is judged by an estimate that is a little behind the
+    // server's clock. It is not refused for the time its own offer took to arrive.
+    let longest = FullOffer { expires_ms: offer.created_ms + THIRTY_DAYS_MS, ..offer };
+    assert_eq!(longest.check_times(longest.created_ms - 1), Ok(()));
+    assert_eq!(longest.check_times(longest.created_ms - LAG_MS), Ok(()));
+    assert_eq!(longest.check_times(longest.created_ms - LAG_MS - 1), Err(AckReason::Invalid));
+    // The life a job was given has no such allowance: both of its times are the server's.
+    let long = FullOffer { expires_ms: longest.expires_ms + 1, ..longest.clone() };
+    assert_eq!(long.check_times(long.created_ms + LAG_MS), Err(AckReason::Invalid));
+}
+
+#[test]
+fn pr_146_the_checks_of_time_never_overflow() {
+    let offer = full_offer();
+    for (created_ms, expires_ms) in
+        [(0, u64::MAX), (1, u64::MAX), (u64::MAX, 0), (u64::MAX, u64::MAX), (u64::MAX - 1, u64::MAX), (0, 0)]
+    {
+        let extreme = FullOffer { created_ms, expires_ms, ..offer.clone() };
+        let valid = extreme.validate().is_ok();
+        assert_eq!(valid, (created_ms, expires_ms) == (u64::MAX - 1, u64::MAX), "{created_ms} to {expires_ms}");
+        for now in [0, 1, created_ms, expires_ms, expires_ms.wrapping_sub(1), u64::MAX] {
+            let judged = extreme.check_times(now);
+            if now >= expires_ms {
+                assert_eq!(judged, Err(AckReason::Expired), "{created_ms} to {expires_ms} at {now}");
+            } else if !valid || expires_ms - now > THIRTY_DAYS_MS + LAG_MS {
+                assert_eq!(judged, Err(AckReason::Invalid), "{created_ms} to {expires_ms} at {now}");
+            } else {
+                assert_eq!(judged, Ok(()), "{created_ms} to {expires_ms} at {now}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pr_146_expiry_is_one_comparison_for_every_decision_and_denies_at_equality() {
+    assert!(!expired_at(1_000, 999));
+    assert!(expired_at(1_000, 1_000));
+    assert!(expired_at(1_000, 1_001));
+    assert!(expired_at(0, 0));
+    assert!(!expired_at(u64::MAX, u64::MAX - 1));
+    assert!(expired_at(u64::MAX, u64::MAX));
+}
+
+#[test]
+fn pr_153_the_start_frames_carry_the_job_and_a_nonce_of_exactly_32_bytes() {
+    let (from_agent, from_server) = start_grant_frames();
+    let request = from_agent[0].encode(&LIMITS).expect("encodes");
+    let grant = from_server[0].encode(&LIMITS).expect("encodes");
     assert_eq!(
-        FullOffer { expires_ms: offer.created_ms + thirty_days, ..offer.clone() }.check_times(offer.created_ms),
-        Ok(())
+        String::from_utf8(request.clone()).expect("utf-8"),
+        format!(
+            "{{\"job_id\":\"{}\",\"nonce\":\"{}\",\"seq\":13,\"t\":\"job.start_request\"}}",
+            id(5),
+            ownrmm_proto::encoding::b64_encode(&[0xA7; 32])
+        ),
+        "the members of PR-153 and no other"
     );
+    for (bytes, is_request) in [(&request, true), (&grant, false)] {
+        let decode = |changed: &[u8]| {
+            if is_request {
+                decode_agent_frame(changed, &LIMITS).map(|_| ())
+            } else {
+                decode_server_frame(changed, &LIMITS).map(|_| ())
+            }
+        };
+        let seq = if is_request { 13 } else { 11 };
+        assert_eq!(decode(bytes), Ok(()));
+        for nonce in [
+            serde_json::json!(ownrmm_proto::encoding::b64_encode(&[0xA7; 31])),
+            serde_json::json!(ownrmm_proto::encoding::b64_encode(&[0xA7; 33])),
+            serde_json::json!(""),
+            serde_json::json!("not base64!"),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(
+                decode(&with_member(bytes, &["nonce"], nonce.clone())),
+                Err(FrameError::Invalid { seq }),
+                "{nonce}"
+            );
+        }
+        assert_eq!(decode(&with_member(bytes, &["-nonce"], serde_json::Value::Null)), Err(FrameError::Invalid { seq }));
+        assert_eq!(decode(&with_member(bytes, &["job_id"], "5".into())), Err(FrameError::Invalid { seq }));
+        // PR-12: a member this version does not know is ignored.
+        assert_eq!(decode(&with_member(bytes, &["a_member_from_the_future"], 1.into())), Ok(()));
+    }
+    // A grant and a refusal are replies: each names the request it answers, or it is not a frame of PR-153.
+    for framed in &from_server {
+        let bytes = framed.encode(&LIMITS).expect("encodes");
+        assert_eq!(
+            decode_server_frame(&with_member(&bytes, &["-re"], serde_json::Value::Null), &LIMITS),
+            Err(FrameError::Invalid { seq: framed.seq }),
+            "{}",
+            framed.frame.type_name()
+        );
+        assert!(Framed { re: None, ..framed.clone() }.encode(&LIMITS).is_err(), "the encoder refuses it too");
+    }
+    // PR-144: whoever holds the nonce can resume the grant, so no `Debug` shows it. The server keeps its hash.
+    let shown = format!("{:?} {:?}", from_agent[0], from_server[0]);
+    assert!(!shown.contains(&ownrmm_proto::encoding::b64_encode(&[0xA7; 32])), "{shown}");
+    assert!(shown.contains("StartNonce(32 bytes)"), "{shown}");
+    assert_eq!(start_nonce().sha256(), Sha256Hex::of(&[0xA7; 32]));
+    assert_ne!(start_nonce().sha256(), StartNonce(FixedBytes([0xA8; 32])).sha256());
+}
+
+#[test]
+fn pr_153_an_answer_is_good_for_less_than_30_seconds_from_its_request() {
+    let sent = 1_800_000_000_000;
+    assert!(start_answer_in_time(sent, sent));
+    assert!(start_answer_in_time(sent, sent + 29_999));
+    assert!(!start_answer_in_time(sent, sent + 30_000), "a limit of time denies at equality");
+    assert!(!start_answer_in_time(sent, sent + 30_001));
+    assert!(!start_answer_in_time(sent, sent - 1), "an answer cannot come before its request");
+    assert!(!start_answer_in_time(0, u64::MAX));
+    assert!(!start_answer_in_time(u64::MAX, 0));
+    assert!(start_answer_in_time(u64::MAX, u64::MAX));
+}
+
+#[test]
+fn pr_154_a_refusal_names_one_of_four_reasons_and_each_has_one_outcome() {
+    let (_, from_server) = start_grant_frames();
+    let refusal = from_server[1].encode(&LIMITS).expect("encodes");
+    let reason = |name: &str| {
+        decode_server_frame(&with_member(&refusal, &["reason"], name.into()), &LIMITS).map(|framed| framed.frame)
+    };
+    for (name, expected, outcome) in [
+        ("already_granted", StartRefusalReason::AlreadyGranted, AgentJobState::Interrupted),
+        ("cancelled", StartRefusalReason::Cancelled, AgentJobState::Cancelled),
+        ("expired", StartRefusalReason::Expired, AgentJobState::Expired),
+        ("ended", StartRefusalReason::Ended, AgentJobState::Cancelled),
+    ] {
+        assert_eq!(
+            reason(name),
+            Ok(ServerFrame::JobStartRefusal(StartRefusal { job_id: id(5), reason: expected })),
+            "{name}"
+        );
+        assert_eq!(expected.outcome(), outcome, "{name}");
+        // No refusal ends in a state that says the job ran to an end, or that it may still start.
+        assert!(outcome.is_final());
+        assert!(!matches!(outcome, AgentJobState::Finished | AgentJobState::TimedOut));
+    }
+    // PR-12: a reason this version does not know makes the frame invalid. The agent's request then has no
+    // answer, and a request with no answer never starts anything.
+    for unknown in ["busy", "revoked", "", "Cancelled"] {
+        assert_eq!(reason(unknown), Err(FrameError::Invalid { seq: 12 }), "{unknown}");
+    }
+    assert_eq!(
+        decode_server_frame(&with_member(&refusal, &["-reason"], serde_json::Value::Null), &LIMITS),
+        Err(FrameError::Invalid { seq: 12 })
+    );
+}
+
+#[test]
+fn pr_154_a_start_is_judged_by_the_first_reason_that_applies_for_every_combination_of_facts() {
+    let now = 1_800_000_300_000;
+    let asking = start_nonce();
+    let other = StartNonce(FixedBytes([0xA8; 32]));
+    let mut seen = std::collections::BTreeSet::new();
+    for bits in 0u32..(1 << 6) {
+        let flag = |bit: u32| bits & (1 << bit) != 0;
+        // No grant, a grant under the asking nonce, or a grant under another.
+        for granted_under in [None, Some(asking.sha256()), Some(other.sha256())] {
+            let facts = StartFacts {
+                granted_under,
+                start_seen: flag(0),
+                cancel_recorded: flag(1),
+                expired_recorded: flag(2),
+                // Before its expiry, at it, or past it.
+                expires_ms: match (flag(3), flag(4)) {
+                    (false, _) => now + 1,
+                    (true, false) => now,
+                    (true, true) => now - 1,
+                },
+                ended: flag(5),
+            };
+            let verdict = judge_start(&facts, &asking, now);
+            let under_another = facts.granted_under.as_ref().is_some_and(|recorded| *recorded != asking.sha256());
+            // PR-154's table, row by row, in its order.
+            let expected = if under_another || facts.start_seen {
+                StartVerdict::Refuse(StartRefusalReason::AlreadyGranted)
+            } else if facts.cancel_recorded {
+                StartVerdict::Refuse(StartRefusalReason::Cancelled)
+            } else if facts.expired_recorded || now >= facts.expires_ms {
+                StartVerdict::Refuse(StartRefusalReason::Expired)
+            } else if facts.ended {
+                StartVerdict::Refuse(StartRefusalReason::Ended)
+            } else if facts.granted_under.is_some() {
+                StartVerdict::GrantAgain
+            } else {
+                StartVerdict::Grant
+            };
+            assert_eq!(verdict, expected, "{facts:?}");
+            // What must never happen, said without the table: no start is granted after another nonce's
+            // grant, after a start was seen, after a cancel, at or past the expiry, or after the job ended.
+            if matches!(verdict, StartVerdict::Grant | StartVerdict::GrantAgain) {
+                assert!(!under_another && !facts.start_seen && !facts.cancel_recorded && !facts.ended);
+                assert!(!facts.expired_recorded && now < facts.expires_ms);
+                // A second record is never made: a new grant only where there is none.
+                assert_eq!(verdict == StartVerdict::Grant, facts.granted_under.is_none());
+            }
+            seen.insert(format!("{verdict:?}"));
+        }
+    }
+    assert_eq!(seen.len(), 6, "every verdict was reached: {seen:?}");
+    // The cases the rule names. A resume at the last instant, and at the expiry itself.
+    let granted = StartFacts {
+        granted_under: Some(asking.sha256()),
+        start_seen: false,
+        cancel_recorded: false,
+        expired_recorded: false,
+        expires_ms: now + 1,
+        ended: false,
+    };
+    assert_eq!(judge_start(&granted, &asking, now), StartVerdict::GrantAgain);
+    assert_eq!(judge_start(&granted, &asking, now + 1), StartVerdict::Refuse(StartRefusalReason::Expired));
+    // A new process, or an earlier copy of the journal, asks under a nonce of its own: never a second grant,
+    // and `interrupted` even after the expiry or a cancel, because nobody knows what the first attempt did.
+    assert_eq!(judge_start(&granted, &other, now), StartVerdict::Refuse(StartRefusalReason::AlreadyGranted));
+    let cancelled_late = StartFacts { cancel_recorded: true, ..granted.clone() };
+    assert_eq!(judge_start(&cancelled_late, &other, now + 9), StartVerdict::Refuse(StartRefusalReason::AlreadyGranted));
+    assert_eq!(judge_start(&cancelled_late, &asking, now), StartVerdict::Refuse(StartRefusalReason::Cancelled));
+    // The same nonce after its process was seen to start: a copy of a running agent's memory.
+    let started = StartFacts { start_seen: true, ..granted };
+    assert_eq!(judge_start(&started, &asking, now), StartVerdict::Refuse(StartRefusalReason::AlreadyGranted));
+}
+
+#[test]
+fn pr_149_the_start_grant_is_in_force_only_where_both_sides_announced_it() {
+    let with = vec!["a.later-feature".to_owned(), START_GRANT_FEATURE.to_owned()];
+    let without = vec!["a.later-feature".to_owned()];
+    assert!(start_grant_negotiated(&with, &with));
+    // An agent from before the feature against this server, and this agent against a server from before it.
+    assert!(!start_grant_negotiated(&without, &with));
+    assert!(!start_grant_negotiated(&with, &without));
+    assert!(!start_grant_negotiated(&[], &[]));
+    assert!(!start_grant_negotiated(&["job.start-grant.v2".to_owned()], &with), "a name is compared whole");
+    // The name is one PR-122 allows, so `hello` and `welcome` carry it.
+    let hello = hello_frame(|hello| hello.features = with.clone());
+    let read = decode_agent_frame(&hello.encode(&LIMITS).expect("encodes"), &LIMITS).expect("decodes");
+    let AgentFrame::Hello(read) = read.frame else { panic!("a hello") };
+    let welcome = Welcome {
+        session_id: id(3),
+        server_time_ms: 9,
+        heartbeat_interval_s: 60,
+        limits: Limits::defaults(),
+        features: with.clone(),
+    };
+    let welcome = Welcome::decode(&welcome.encode().expect("encodes")).expect("decodes");
+    assert!(start_grant_negotiated(&read.features, &welcome.features));
+    // Each frame says which feature it belongs to, and only the three frames of PR-153 and PR-154 name one.
+    let (from_agent, from_server) = start_grant_frames();
+    assert!(from_agent.iter().all(|framed| framed.frame.feature() == Some(START_GRANT_FEATURE)));
+    assert!(from_server.iter().all(|framed| framed.frame.feature() == Some(START_GRANT_FEATURE)));
+    assert!(every_agent_frame().iter().all(|framed| framed.frame.feature().is_none()));
+    assert!(every_server_frame().iter().all(|framed| framed.frame.feature().is_none()));
+}
+
+/// The frames an earlier build wrote, as they were committed under `fuzz/seeds/` before the start grant
+/// existed (`P0.5`): `hello` to `error` from an agent, then `heartbeat.ack` to `error` from the server.
+const FRAMES_OF_AN_EARLIER_BUILD: [&str; 22] = [
+    include_str!("../fuzz/seeds/01.json"),
+    include_str!("../fuzz/seeds/02.json"),
+    include_str!("../fuzz/seeds/03.json"),
+    include_str!("../fuzz/seeds/04.json"),
+    include_str!("../fuzz/seeds/05.json"),
+    include_str!("../fuzz/seeds/06.json"),
+    include_str!("../fuzz/seeds/07.json"),
+    include_str!("../fuzz/seeds/08.json"),
+    include_str!("../fuzz/seeds/09.json"),
+    include_str!("../fuzz/seeds/10.json"),
+    include_str!("../fuzz/seeds/11.json"),
+    include_str!("../fuzz/seeds/12.json"),
+    include_str!("../fuzz/seeds/13.json"),
+    include_str!("../fuzz/seeds/14.json"),
+    include_str!("../fuzz/seeds/15.json"),
+    include_str!("../fuzz/seeds/16.json"),
+    include_str!("../fuzz/seeds/17.json"),
+    include_str!("../fuzz/seeds/18.json"),
+    include_str!("../fuzz/seeds/19.json"),
+    include_str!("../fuzz/seeds/20.json"),
+    include_str!("../fuzz/seeds/21.json"),
+    include_str!("../fuzz/seeds/22.json"),
+];
+
+#[test]
+fn pr_149_a_frame_of_v1_is_the_same_bytes_with_the_feature_and_without_it() {
+    // From the older peer to this one: every frame an earlier build wrote is read as the frame it was.
+    // From this peer to the older one: this build writes each of those frames as the same bytes, so a peer
+    // that has never heard of the start grant reads what it always read. The feature adds frame types and
+    // changes none.
+    let agent = every_agent_frame();
+    let server = every_server_frame();
+    assert_eq!(agent.len() + server.len(), FRAMES_OF_AN_EARLIER_BUILD.len());
+    for (index, earlier) in FRAMES_OF_AN_EARLIER_BUILD.iter().enumerate() {
+        if let Some(framed) = agent.get(index) {
+            assert_eq!(decode_agent_frame(earlier.as_bytes(), &LIMITS).as_ref(), Ok(framed), "seed {}", index + 1);
+            assert_eq!(framed.encode(&LIMITS).as_deref(), Ok(earlier.as_bytes()), "seed {}", index + 1);
+        } else {
+            let framed = &server[index - agent.len()];
+            assert_eq!(decode_server_frame(earlier.as_bytes(), &LIMITS).as_ref(), Ok(framed), "seed {}", index + 1);
+            assert_eq!(framed.encode(&LIMITS).as_deref(), Ok(earlier.as_bytes()), "seed {}", index + 1);
+        }
+    }
 }
 
 #[test]
@@ -883,6 +1251,21 @@ fn print_the_fuzz_seed_corpus() {
     seeds.push(welcome.encode().expect("encodes"));
     seeds.push(EnrollResponse { device_id: id(7), server_time_ms: 5 }.encode().expect("encodes"));
     seeds.push(token.expose().as_bytes().to_vec());
+    // A message type that is added later goes below this line, so that no earlier file changes its number:
+    // `pr_149_a_frame_of_v1_is_the_same_bytes_with_the_feature_and_without_it` reads the first 22.
+    let (from_agent, from_server) = start_grant_frames();
+    seeds.extend(from_agent.iter().map(|framed| framed.encode(&LIMITS).expect("encodes")));
+    seeds.extend(from_server.iter().map(|framed| framed.encode(&LIMITS).expect("encodes")));
+    let with_the_feature = Welcome {
+        session_id: id(3),
+        server_time_ms: 9,
+        heartbeat_interval_s: 60,
+        limits: Limits::defaults(),
+        features: vec![START_GRANT_FEATURE.to_owned()],
+    };
+    seeds.push(with_the_feature.encode().expect("encodes"));
+    let hello = hello_frame(|hello| hello.features = vec![START_GRANT_FEATURE.to_owned()]);
+    seeds.push(hello.encode(&LIMITS).expect("encodes"));
     for seed in seeds {
         println!("SEED {}", String::from_utf8(seed).expect("every message is UTF-8"));
     }
@@ -1104,6 +1487,10 @@ fn any_agent_frame() -> impl Strategy<Value = AgentFrame> {
         })),
         output.prop_map(AgentFrame::JobOutput),
         result.prop_map(AgentFrame::JobResult),
+        (any_id(), any::<[u8; 32]>()).prop_map(|(job_id, nonce)| AgentFrame::JobStartRequest(StartRequest {
+            job_id,
+            nonce: StartNonce(FixedBytes(nonce))
+        })),
         policy_ack.prop_map(AgentFrame::PolicyAck),
         update.prop_map(AgentFrame::UpdateStatus),
     ]
@@ -1140,7 +1527,7 @@ fn any_script() -> impl Strategy<Value = Script> {
 }
 
 fn any_server_frame() -> impl Strategy<Value = ServerFrame> {
-    let offer = (any_id(), 0..=(1u64 << 52), 1..=(1u64 << 40), 1..=86_400u32, 0..=262_144u64, any_script()).prop_map(
+    let offer = (any_id(), 0..=(1u64 << 52), 1..=THIRTY_DAYS_MS, 1..=86_400u32, 0..=262_144u64, any_script()).prop_map(
         |(job_id, created_ms, life, timeout_s, output_cap_bytes, script)| {
             JobOffer::Full(Box::new(FullOffer {
                 job_id,
@@ -1208,9 +1595,27 @@ proptest! {
     }
 
     #[test]
-    fn the_reply_frames_round_trip(seq in 1..=1_000_000u64, re in 1..=1_000_000u64, time in any_int(), code in any_name("_", 32), message in any_text(60)) {
+    fn the_reply_frames_round_trip(
+        seq in 1..=1_000_000u64, re in 1..=1_000_000u64, time in any_int(), code in any_name("_", 32), message in any_text(60),
+        job_id in any_id(), nonce in any::<[u8; 32]>(), reason in 0..4usize,
+    ) {
         let ack = Framed { seq, re: Some(re), frame: ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: time }) };
         prop_assert_eq!(decode_server_frame(&ack.encode(&LIMITS).expect("encodes"), &LIMITS), Ok(ack));
+        let grant = StartGrant { job_id: job_id.clone(), nonce: StartNonce(FixedBytes(nonce)) };
+        let grant = Framed { seq, re: Some(re), frame: ServerFrame::JobStartGrant(grant) };
+        let bytes = grant.encode(&LIMITS).expect("encodes");
+        prop_assert_eq!(decode_server_frame(&bytes, &LIMITS), Ok(grant));
+        ownrmm_proto::fuzz::decode_everything(&bytes);
+        let reason = [
+            StartRefusalReason::AlreadyGranted,
+            StartRefusalReason::Cancelled,
+            StartRefusalReason::Expired,
+            StartRefusalReason::Ended,
+        ][reason];
+        let refusal = Framed { seq, re: Some(re), frame: ServerFrame::JobStartRefusal(StartRefusal { job_id, reason }) };
+        let bytes = refusal.encode(&LIMITS).expect("encodes");
+        prop_assert_eq!(decode_server_frame(&bytes, &LIMITS), Ok(refusal));
+        ownrmm_proto::fuzz::decode_everything(&bytes);
         let error = ErrorFrame { code, message };
         let to_agent = Framed { seq, re: Some(re), frame: ServerFrame::Error(error.clone()) };
         prop_assert_eq!(decode_server_frame(&to_agent.encode(&LIMITS).expect("encodes"), &LIMITS), Ok(to_agent));

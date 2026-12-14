@@ -46,8 +46,15 @@ pub const POLICY_BYTES: usize = 262_144;
 pub const MANIFEST_PAYLOAD_BYTES: usize = 4 * KIB;
 /// A release file (PR-97).
 pub const RELEASE_FILE_BYTES: u64 = 67_108_864;
-/// The longest life of a job, in milliseconds: 30 days (PR-70).
+/// The longest life of a job, in milliseconds: 30 days (PR-70, PR-146).
 pub const JOB_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// What the agent's estimate of the server's time may lag by when it judges the life an offer has left, in
+/// milliseconds: 60 seconds (PR-74, PR-146). A job given the whole 30 days and offered at once has, by an
+/// estimate that is a little behind, a little more than 30 days left.
+pub const JOB_LIFE_LAG_MS: u64 = 60_000;
+/// How long an answer to a `job.start_request` is good for, in milliseconds, from when the request was
+/// sent: 30 seconds (PR-153). After it the agent asks again and uses no answer to the older request.
+pub const START_ANSWER_MS: u64 = 30_000;
 
 /// `welcome.limits` (PR-140): the limits a server applies, each optional because a server may omit one and
 /// an agent ignores a name it does not know.
