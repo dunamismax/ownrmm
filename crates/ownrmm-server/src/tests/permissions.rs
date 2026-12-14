@@ -377,8 +377,9 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         assert_eq!(ask("GET", "/api/v1/tenants/not-a-uuid".to_owned(), Some(cookie)).await.0, 404);
 
         // Nothing the walk did changed anything: beside the fixtures' two tenants, the platform's chain holds
-        // sign-ins, the ten sign-outs that ended each walk, and the two `super_admin.view` entries from
-        // `GET /api/v1/tenants` (once per `super_admin` session), and tenant A's holds its first entry alone.
+        // sign-ins, the ten sign-outs that ended each walk, and the four `super_admin.view` entries from
+        // `GET /api/v1/tenants` and `GET /api/v1/fleet/devices` (once each per `super_admin` session), and
+        // tenant A's holds its first entry alone.
         let platform = world.platform_audit().await;
         let platform = actions(&platform);
         let other: Vec<_> = platform
@@ -386,7 +387,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             .filter(|action| !action.starts_with("operator.sign_") && **action != "super_admin.view")
             .collect();
         assert_eq!(other, [&"tenant.create", &"tenant.create"]);
-        assert_eq!(platform.iter().filter(|action| **action == "super_admin.view").count(), 2);
+        assert_eq!(platform.iter().filter(|action| **action == "super_admin.view").count(), 4);
         assert_eq!(platform.iter().filter(|action| **action == "operator.sign_out").count(), 10);
         assert_eq!(actions(&world.tenant_audit(&cast.tenant_a, &cast.admin).await), ["tenant.create"]);
         owned.stop().await;
@@ -1756,7 +1757,7 @@ mod integration {
         ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 36] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 39] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1790,7 +1791,10 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}/revoke"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke"),
+                (Verb::Get, "/api/v1/fleet/devices"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -3747,6 +3751,82 @@ mod integration {
                     fresh_devices.push(dev_id);
                 }
                 let fallback_device = fresh_devices.pop().expect("fallback device");
+
+                // --- Routes: GET /api/v1/tenants/{tenant_id}/devices and /{device_id} ---
+                for (rverb, rtmpl, rpath) in [
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/devices",
+                        format!("/api/v1/tenants/{}/devices", cast.tenant_a),
+                    ),
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/devices/{device_id}",
+                        format!("/api/v1/tenants/{}/devices/{}", cast.tenant_a, fallback_device),
+                    ),
+                ] {
+                    let raccess = access_of(rverb, rtmpl);
+                    walked_seen.insert((rverb, rtmpl));
+                    assert_unauth(&world.call("GET", &rpath, None, None).await, rverb, rtmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", &rpath, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(p.is_empty() && t.is_empty(), "{rtmpl} read never audits");
+                            match gate_expect(raccess, m, proof) {
+                                GateExpect::Allow => {
+                                    assert_eq!(r.status, 200, "{rtmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                }
+                                other => {
+                                    assert_gate_refusal(&r, other, &format!("{rtmpl} {} {proof:?}", m.account.email));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- Route: GET /api/v1/fleet/devices (Access::Session; MT-44, MT-94, MT-100) ---
+                {
+                    let (fverb, ftmpl) = (Verb::Get, "/api/v1/fleet/devices");
+                    let _ = access_of(fverb, ftmpl);
+                    walked_seen.insert((fverb, ftmpl));
+                    assert_unauth(&world.call("GET", ftmpl, None, None).await, fverb, ftmpl);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+
+                    for m in &mut members {
+                        for proof in basic_proofs {
+                            let (s, _) =
+                                session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                            let r = world.call("GET", ftmpl, Some(&s), None).await;
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(t.is_empty(), "fleet devices never audits in tenant chain");
+                            assert_eq!(r.status, 200, "{ftmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let page: Page<ownrmm_proto::api::FleetDeviceInfo> =
+                                serde_json::from_slice(&r.body).expect("Page<FleetDeviceInfo>");
+                            if m.is_super_admin {
+                                assert!(page.items.iter().any(|d| d.device_id == fallback_device));
+                                if !p.is_empty() {
+                                    assert_eq!(actions(&p), ["super_admin.view"]);
+                                    assert_eq!(detail_str(&p[0], "view"), Some("devices"));
+                                }
+                            } else {
+                                assert!(p.is_empty(), "non-super_admin fleet read writes 0 platform audit entries");
+                                if m.role_in_a.is_some() {
+                                    assert!(page.items.iter().any(|d| d.device_id == fallback_device));
+                                } else {
+                                    assert!(page.items.is_empty());
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let unauth_path = format!("/api/v1/tenants/{}/devices/{}/revoke", cast.tenant_a, fallback_device);
                 assert_unauth(&world.call("POST", &unauth_path, None, Some("{}")).await, verb, tmpl);
                 let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;

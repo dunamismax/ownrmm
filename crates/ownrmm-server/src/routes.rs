@@ -19,7 +19,8 @@ use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
-    account, audit_log, channel, devices, enroll, enrollment_tokens, health, operators, setup, signin, sites, tenants,
+    account, audit_log, channel, devices, enroll, enrollment_tokens, fleet, health, operators, setup, signin, sites,
+    tenants,
 };
 
 /// The methods a route may take.
@@ -208,12 +209,17 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::ManageEnrollmentTokens),
             enrollment_tokens::revoke,
         ),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/devices", action(Action::SeeDevices), devices::list),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}", action(Action::SeeDevices), devices::show),
         route(
             Verb::Post,
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke",
             action(Action::RevokeDevice),
             devices::revoke,
         ),
+        // Fleet view across active tenants (MT-44, MT-100: super_admin uses x_sa_devices; others merge
+        // sequentially over assigned active tenants under SeeDevices).
+        route(Verb::Get, "/api/v1/fleet/devices", Session, fleet::devices),
         // The audit chains.
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/audit", action(Action::ReadTenantAudit), audit_log::tenant),
         route(Verb::Get, "/api/v1/audit", action(Action::ReadAcrossTenants), audit_log::platform),
@@ -291,7 +297,9 @@ mod tests {
                 // setup token authenticates (OA-70, MT-98). The list is exact.
                 Access::Open => assert!(OPEN.contains(&(route.verb, route.path)), "{route:?} is open"),
                 Access::Session => assert!(
-                    route.path.starts_with("/api/v1/session") || route.path == "/api/v1/account/factors",
+                    route.path.starts_with("/api/v1/session")
+                        || route.path == "/api/v1/account/factors"
+                        || route.path == "/api/v1/fleet/devices",
                     "{route:?}"
                 ),
                 // A row of the tenant's part of the table acts in the tenant its path names, and a row of the

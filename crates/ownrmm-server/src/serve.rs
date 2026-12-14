@@ -9,8 +9,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ownrmm_db::Db;
 use ownrmm_db::credentials::{Decoy, PasswordHash};
+use ownrmm_db::{Db, cross_tenant};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -21,6 +21,7 @@ use crate::entropy::{EntropyError, random_bytes};
 use crate::guard;
 use crate::listener::{self, Serving};
 use crate::log::{Log, Value};
+use crate::presence;
 use crate::room::Stage;
 use crate::routes;
 use crate::state::{AppState, Bounds, Listener, build_revision};
@@ -70,6 +71,8 @@ pub struct Running {
     pub operator: SocketAddr,
     closing: watch::Sender<bool>,
     listeners: Vec<JoinHandle<()>>,
+    presence_stop: watch::Sender<bool>,
+    presence_flusher: JoinHandle<()>,
     db: Db,
     log: Log,
     drain_timeout: Duration,
@@ -136,6 +139,30 @@ pub(crate) async fn start_with_routes(
     let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
     let (operator_socket, operator) = bound(Listener::Operator, config.operator_listen).await?;
 
+    // Acquire a fresh presence epoch BEFORE spawning listeners so devices left connected by a crashed prior
+    // process never appear connected during startup (MT-40).
+    match tokio::time::timeout(bounds.health_timeout, db.ping()).await {
+        Ok(Ok(())) => {
+            log.info("database_ready", &[("pool", Value::Number(u64::from(config.pool_size)))]);
+            match tokio::time::timeout(bounds.health_timeout, cross_tenant::take_presence_epoch(&db)).await {
+                Ok(Ok(epoch)) => {
+                    state.0.presence.set_epoch(epoch);
+                    log.info("presence_epoch", &[("epoch", Value::Number(epoch))]);
+                }
+                Ok(Err(error)) => {
+                    log.warn("presence_epoch_deferred", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+                }
+                Err(_) => {
+                    log.warn("presence_epoch_deferred", &[("kind", Value::Text("Timeout"))]);
+                }
+            }
+        }
+        Ok(Err(error)) => {
+            log.error("database_unavailable_at_start", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+        }
+        Err(_) => log.error("database_unavailable_at_start", &[("kind", Value::Text("Timeout"))]),
+    }
+
     let (closing, closing_seen) = watch::channel(false);
     let mut listeners = Vec::with_capacity(2);
     for (listener, socket, local, routes, max_connections) in [
@@ -168,13 +195,8 @@ pub(crate) async fn start_with_routes(
         );
     }
 
-    match tokio::time::timeout(bounds.health_timeout, db.ping()).await {
-        Ok(Ok(())) => log.info("database_ready", &[("pool", Value::Number(u64::from(config.pool_size)))]),
-        Ok(Err(error)) => {
-            log.error("database_unavailable_at_start", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
-        }
-        Err(_) => log.error("database_unavailable_at_start", &[("kind", Value::Text("Timeout"))]),
-    }
+    let (presence_stop, presence_stop_seen) = watch::channel(false);
+    let presence_flusher = tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen));
     log.info("started", &[("revision", Value::Text(build_revision()))]);
 
     Ok(Running {
@@ -182,6 +204,8 @@ pub(crate) async fn start_with_routes(
         operator,
         closing,
         listeners,
+        presence_stop,
+        presence_flusher,
         db,
         log,
         drain_timeout: bounds.drain_timeout,
@@ -192,11 +216,11 @@ pub(crate) async fn start_with_routes(
 }
 
 impl Running {
-    /// Stops the server: no new connection is accepted, every request in flight is answered, and the pool is
-    /// closed. Returns `true` when every connection finished inside the drain timeout, and `false` when the
-    /// wait ran out and the rest were cut off.
+    /// Stops the server: no new connection is accepted, every request in flight is answered, pending presence
+    /// disconnects are flushed, and the pool is closed. Returns `true` when every connection finished inside
+    /// the drain timeout, and `false` when the wait ran out and the rest were cut off.
     pub async fn stop(self) -> bool {
-        let Self { closing, listeners, db, log, drain_timeout, turns, .. } = self;
+        let Self { closing, listeners, presence_stop, presence_flusher, db, log, drain_timeout, turns, .. } = self;
         let _ = closing.send(true);
         // A request that waits for its operator's turn is answered now: a drain is for what is in flight.
         turns.stop();
@@ -211,6 +235,12 @@ impl Running {
             for abort in aborts {
                 abort.abort();
             }
+        }
+        // Stop the presence flusher after listeners drain so clean disconnects flush before the pool closes.
+        let _ = presence_stop.send(true);
+        let flusher_abort = presence_flusher.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(5), presence_flusher).await.is_err() {
+            flusher_abort.abort();
         }
         // Closing the pool waits for connections that are in use, so it is bounded too.
         let _ = tokio::time::timeout(Duration::from_secs(5), db.close()).await;

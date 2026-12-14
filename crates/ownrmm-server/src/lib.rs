@@ -32,7 +32,9 @@
 //! `P1.3c` built the tenant list, site and enrollment-token APIs: [`tenants::list`], [`sites`] and
 //! [`enrollment_tokens`]. `P1.3d` added device enrollment on the agent listener: [`enroll`]. `P1.3e` added
 //! the authenticated agent WebSocket channel: [`ws`], [`registry`] and [`channel`]. `P1.3f` added device
-//! revocation and tenant archive: [`devices::revoke`] and [`tenants::archive`].
+//! revocation and tenant archive: [`devices::revoke`] and [`tenants::archive`]. `P1.3` added device listing
+//! and detail ([`devices::list`], [`devices::show`]), the fleet view ([`fleet`]), and batched presence
+//! flushing ([`presence`]).
 //!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
@@ -50,6 +52,7 @@ pub mod devices;
 pub mod enroll;
 pub mod enrollment_tokens;
 pub mod entropy;
+pub mod fleet;
 pub mod guard;
 pub mod headers;
 pub mod health;
@@ -57,6 +60,7 @@ pub mod listener;
 pub mod log;
 pub mod operators;
 pub mod password;
+pub mod presence;
 pub mod ratelimit;
 pub mod registry;
 pub mod respond;

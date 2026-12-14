@@ -6,10 +6,11 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParams, RelyingParty, SealingKeys};
-use ownrmm_db::cross_tenant::TENANTS_PAGE;
+use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
-    DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, SITES_PAGE, SITES_PER_TENANT,
+    DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, SITES_PAGE,
+    SITES_PER_TENANT,
 };
 use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
@@ -23,6 +24,7 @@ use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
+use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::registry::ChannelRegistry;
 use crate::room::{Room, Stage};
@@ -210,6 +212,20 @@ pub struct Bounds {
     pub sites_page: u32,
     /// The enrollment tokens in one page of `GET /api/v1/tenants/{tenant_id}/enrollment-tokens` (MT-103, MT-104).
     pub enrollment_tokens_page: u32,
+    /// The devices in one page of `GET /api/v1/tenants/{tenant_id}/devices` (MT-103, MT-104).
+    pub devices_page: u32,
+    /// The devices in one page of `GET /api/v1/fleet/devices` (MT-103, MT-104).
+    pub fleet_page: u32,
+    /// Maximum active tenants merged in a non-`super_admin` `GET /api/v1/fleet/devices` request (MT-44,
+    /// MT-100, MT-104, Q-95). More than this returns `409 conflict`.
+    pub fleet_max_tenants: usize,
+    /// Minimum steady-state interval between `last_seen_at` database writes for one connected device
+    /// (MT-40, MT-104: 60 seconds). Connects and disconnects flush in the next batch immediately.
+    pub presence_flush_interval: Duration,
+    /// Background batch tick cadence for draining changed device presence to PostgreSQL (MT-40: 1 second).
+    pub presence_batch_interval: Duration,
+    /// Maximum devices written in one `app.x_presence_flush` statement (MT-40, MT-104: 5,000).
+    pub presence_batch_max: usize,
     /// The most sites one tenant may hold (MT-104, Q-96).
     pub sites_per_tenant: u32,
     /// The most enrollment tokens (active, spent, expired and revoked together) one tenant may hold (MT-104, Q-96).
@@ -327,6 +343,12 @@ impl Default for Bounds {
             tenants_page: TENANTS_PAGE,
             sites_page: SITES_PAGE,
             enrollment_tokens_page: ENROLLMENT_TOKENS_PAGE,
+            devices_page: DEVICES_PAGE,
+            fleet_page: FLEET_PAGE,
+            fleet_max_tenants: 50,
+            presence_flush_interval: Duration::from_secs(60),
+            presence_batch_interval: Duration::from_secs(1),
+            presence_batch_max: MAX_PRESENCE_BATCH,
             sites_per_tenant: SITES_PER_TENANT,
             enrollment_tokens_per_tenant: ENROLLMENT_TOKENS_PER_TENANT,
             devices_per_tenant: DEVICES_PER_TENANT,
@@ -401,6 +423,8 @@ pub(crate) struct Shared {
     pub(crate) handshake_failures_logged_ms: AtomicU64,
     /// Live and displaced authenticated agent channels, keyed by device and tenant.
     pub(crate) channels: Arc<ChannelRegistry>,
+    /// In-memory device presence table flushed to PostgreSQL in batches (MT-40, MT-104).
+    pub(crate) presence: Arc<PresenceTracker>,
     /// Test-only deterministic synchronization hook for proving `PR-134` revocation races.
     #[cfg(test)]
     pub(crate) handshake_hook: std::sync::Mutex<Option<crate::channel::HandshakeHook>>,
@@ -535,6 +559,7 @@ impl AppState {
                 bounds.channel_rapid_replace_limit,
                 bounds.channel_rapid_replace_entries,
             ),
+            presence: PresenceTracker::new(bounds.presence_flush_interval, bounds.presence_batch_max),
             #[cfg(test)]
             handshake_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -674,7 +699,21 @@ mod tests {
         assert_eq!(bounds.ceremonies(), CeremonyBounds { open: 4, without_session: 4_096, cleanup: 64 });
         assert_eq!((bounds.passkeys_per_operator, bounds.operators_page), (10, 100));
         // `docs/spec/multi-tenancy.md`, MT-104.
-        assert_eq!((bounds.tenants_page, bounds.sites_page, bounds.enrollment_tokens_page), (100, 100, 100));
+        assert_eq!(
+            (
+                bounds.tenants_page,
+                bounds.sites_page,
+                bounds.enrollment_tokens_page,
+                bounds.devices_page,
+                bounds.fleet_page,
+            ),
+            (100, 100, 100, 100, 100)
+        );
+        assert_eq!(bounds.fleet_max_tenants, 50);
+        assert_eq!(
+            (bounds.presence_flush_interval, bounds.presence_batch_interval, bounds.presence_batch_max),
+            (Duration::from_secs(60), Duration::from_secs(1), 5_000)
+        );
         assert_eq!(
             (bounds.sites_per_tenant, bounds.enrollment_tokens_per_tenant, bounds.devices_per_tenant),
             (500, 1_000, 10_000)

@@ -146,6 +146,9 @@ pub struct LiveConnectionInfo {
 /// Outcome of registering a newly authenticated connection in [`ChannelRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredChannel {
+    /// Strictly monotonic registration generation assigned under the registry lock, so out-of-order
+    /// handshake completions can never overwrite a newer connection's presence (`MT-40`).
+    pub generation: u64,
     /// If a previous live connection was displaced, its `session_id` and replacement count in window.
     pub displaced: Option<DisplacedInfo>,
 }
@@ -262,6 +265,7 @@ impl ReplacementTracker {
 }
 
 struct RegistryInner {
+    next_generation: u64,
     active: HashMap<Id, LiveEntry>,
     superseded: HashMap<Id, Vec<SupersededEntry>>,
     by_tenant: HashMap<Id, HashSet<Id>>,
@@ -298,6 +302,7 @@ impl ChannelRegistry {
         Arc::new(Self {
             outbound_capacity: outbound_capacity.max(1),
             inner: Mutex::new(RegistryInner {
+                next_generation: 0,
                 active: HashMap::new(),
                 superseded: HashMap::new(),
                 by_tenant: HashMap::new(),
@@ -340,6 +345,8 @@ impl ChannelRegistry {
         };
 
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.next_generation = inner.next_generation.saturating_add(1);
+        let generation = inner.next_generation;
         let previous = inner.active.insert(device_id.clone(), entry);
         inner.by_tenant.entry(tenant_id).or_default().insert(device_id.clone());
 
@@ -361,7 +368,7 @@ impl ChannelRegistry {
         });
 
         drop(inner);
-        (outbound_rx, signal, RegisteredChannel { displaced })
+        (outbound_rx, signal, RegisteredChannel { generation, displaced })
     }
 
     /// Marks `hello` as received and stores the negotiated feature intersection on the active connection

@@ -213,6 +213,20 @@ impl Drop for RegistrationGuard {
     }
 }
 
+/// RAII guard guaranteeing an established connection records its disconnect in [`crate::presence::PresenceTracker`]
+/// on any exit, cancellation, or drop (`MT-40`).
+struct PresenceGuard {
+    state: Arc<Shared>,
+    device_id: Id,
+    session_id: Id,
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        self.state.presence.note_disconnected(&self.device_id, &self.session_id, self.state.wall.now_ms());
+    }
+}
+
 /// RAII guard for a per-address handshake slowdown permit (`HANDSHAKE_FAILURES`), dropping the permit BEFORE
 /// checking whether the gate entry is idle.
 struct SlowPermit {
@@ -281,6 +295,7 @@ struct AuthenticatedCtx {
     scope: TenantScope,
     device_id: Id,
     session_id: Id,
+    generation: u64,
     outbound_rx: mpsc::Receiver<QueuedFrame>,
     signal: Arc<ChannelSignal>,
     effective_limits: EffectiveLimits,
@@ -664,6 +679,7 @@ async fn run_handshake(
         scope,
         device_id: device.id,
         session_id,
+        generation: registered.generation,
         outbound_rx,
         signal,
         effective_limits,
@@ -905,6 +921,26 @@ async fn send_bye_and_close(
 /// Runs the established authenticated session loop (`PR-54` to `PR-69`, `PR-106`, `PR-115` to `PR-122`,
 /// `PR-149`, `PR-160`).
 async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mut ServerWs<Stream>, pending: &Pending) {
+    // MT-40: record connected presence only if this connection has not already been displaced or revoked during
+    // handshake, and declare `_presence` inside `run_established` so it drops strictly BEFORE `ctx._registration`
+    // (`note_disconnected` always completes before `channels.unregister`).
+    let _presence = if ctx.signal.current().is_none() {
+        state.presence.note_connected(
+            ctx.scope.tenant().clone(),
+            ctx.device_id.clone(),
+            ctx.session_id.clone(),
+            ctx.generation,
+            state.wall.now_ms(),
+        );
+        Some(PresenceGuard {
+            state: state.clone(),
+            device_id: ctx.device_id.clone(),
+            session_id: ctx.session_id.clone(),
+        })
+    } else {
+        None
+    };
+
     let mut send_seq: u64 = 1;
     let mut recv_seq = SeqCheck::new();
     let mut frame_rate = FrameRateLimiter::new(
@@ -1105,6 +1141,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
 
                     let now_wall = state.wall.now_ms();
                     state.channels.touch_seen(&ctx.device_id, &ctx.session_id, now_wall);
+                    state.presence.note_seen(&ctx.device_id, &ctx.session_id, now_wall);
 
                     // PR-117: an `error` frame is never answered with an `error` frame.
                     if matches!(framed.frame, AgentFrame::Error(_)) {

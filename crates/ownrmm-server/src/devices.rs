@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 
 use axum::Extension;
 use axum::body::Body;
-use axum::extract::{RawPathParams, State};
+use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use ownrmm_db::{AuditRecord, DeviceDetail, Hold, RevokedDevice};
-use ownrmm_proto::api::{DeviceInfo, DeviceRing, EmptyRequest, SMALL_REQUEST_BYTES};
+use ownrmm_db::{AuditRecord, DeviceDetail, DeviceSummaryRow, Hold, RevokedDevice};
+use ownrmm_proto::api::{DeviceInfo, DeviceRing, DeviceSummary, EmptyRequest, Page, SMALL_REQUEST_BYTES};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::channel::Capability;
 use ownrmm_proto::encoding::{Id, hex_encode};
@@ -46,13 +46,88 @@ fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
         .ok_or(Refusal::NotFound)
 }
 
-fn parse_ring(ring: &str) -> Result<DeviceRing, Refusal> {
+pub(crate) fn parse_ring(ring: &str) -> Result<DeviceRing, Refusal> {
     match ring {
         "canary" => Ok(DeviceRing::Canary),
         "standard" => Ok(DeviceRing::Standard),
         "critical" => Ok(DeviceRing::Critical),
         _ => Err(Refusal::Internal),
     }
+}
+
+/// Strict query boolean parser: accepts only `"true"` or `"false"` (MT-103).
+pub(crate) fn parse_bool(value: &str) -> Result<bool, Refusal> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(Refusal::BadRequest),
+    }
+}
+
+/// Parsed query parameters of `GET /api/v1/tenants/{tenant_id}/devices` (MT-103).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ListQuery {
+    site_id: Option<Id>,
+    include_revoked: bool,
+    after: Option<Id>,
+}
+
+/// Strict query parser: accepts any subset of `site_id=<uuid>`, `include_revoked=true|false` and
+/// `after=<uuid>`, in any order, rejecting unknown, repeated, empty or malformed parameters with `400`
+/// (MT-103).
+fn parse_list_query(query: Option<&str>) -> Result<ListQuery, Refusal> {
+    let Some(query) = query.filter(|query| !query.is_empty()) else {
+        return Ok(ListQuery::default());
+    };
+    let mut parsed = ListQuery::default();
+    let mut saw_include_revoked = false;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').ok_or(Refusal::BadRequest)?;
+        if value.is_empty() {
+            return Err(Refusal::BadRequest);
+        }
+        match key {
+            "site_id" => {
+                if parsed.site_id.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                parsed.site_id = Some(Id::parse(value).map_err(|_| Refusal::BadRequest)?);
+            }
+            "include_revoked" => {
+                if saw_include_revoked {
+                    return Err(Refusal::BadRequest);
+                }
+                saw_include_revoked = true;
+                parsed.include_revoked = parse_bool(value)?;
+            }
+            "after" => {
+                if parsed.after.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                parsed.after = Some(Id::parse(value).map_err(|_| Refusal::BadRequest)?);
+            }
+            _ => return Err(Refusal::BadRequest),
+        }
+    }
+    Ok(parsed)
+}
+
+fn device_summary(row: DeviceSummaryRow) -> Result<DeviceSummary, Refusal> {
+    let ring = parse_ring(&row.ring)?;
+    Ok(DeviceSummary {
+        id: row.id,
+        site_id: row.site,
+        hostname: row.hostname,
+        os_family: row.os_family,
+        os_version: row.os_version,
+        arch: row.arch,
+        agent_version: row.agent_version,
+        ring,
+        connected: row.connected,
+        enrolled_ms: row.enrolled_ms,
+        last_seen_ms: row.last_seen_ms,
+        revoked_ms: row.revoked_ms,
+    })
 }
 
 pub(crate) fn device_info(detail: DeviceDetail) -> Result<DeviceInfo, Refusal> {
@@ -78,6 +153,51 @@ pub(crate) fn device_info(detail: DeviceDetail) -> Result<DeviceInfo, Refusal> {
         reported_policy_sha256,
         last_protocol_version: detail.last_protocol_version,
     })
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/devices`: paginated list of a tenant's devices ordered
+/// `(hostname ASC NULLS LAST, id ASC)`, optionally filtered by `site_id` and `include_revoked` (MT-100,
+/// MT-102, MT-103, MT-104). Reads on one `REPEATABLE READ, READ ONLY` snapshot and never renews the session
+/// (Q-45).
+pub async fn list(State(state): State<AppState>, Extension(granted): Extension<Granted>, request: Request) -> Response {
+    answer(try_list(&state.0, granted, request.uri().query()).await)
+}
+
+async fn try_list(state: &Shared, granted: Granted, query: Option<&str>) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let query = parse_list_query(query)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let page = state.bounds.devices_page;
+    let mut reading = cleared.tenant_read(state).await?;
+    let found = reading
+        .tx
+        .devices_page(query.site_id.as_ref(), query.include_revoked, query.after.as_ref(), page)
+        .await
+        .map_err(failed)?;
+    let full = found.len() >= usize::try_from(page).unwrap_or(usize::MAX);
+    let next_cursor = found.last().filter(|_| full).map(|last| last.id.as_str().to_owned());
+    let items: Vec<DeviceSummary> = found.into_iter().map(device_summary).collect::<Result<_, _>>()?;
+    Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/devices/{device_id}`: full metadata for one device of this tenant
+/// (MT-100, MT-102). Reads on one `REPEATABLE READ, READ ONLY` snapshot and never renews the session (Q-45).
+pub async fn show(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+) -> Response {
+    answer(try_show(&state.0, granted, &parameters).await)
+}
+
+async fn try_show(state: &Shared, granted: Granted, parameters: &RawPathParams) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let device_id = named(parameters)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut reading = cleared.tenant_read(state).await?;
+    let found = reading.tx.device_detail(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let info = device_info(found)?;
+    Ok(respond::body(StatusCode::OK, &info))
 }
 
 /// `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/revoke`: permanently revokes a device, ends its
@@ -203,5 +323,45 @@ mod tests {
 
         assert_eq!(device_info(sample_detail("standard", "not-json", None)), Err(Refusal::Internal));
         assert_eq!(device_info(sample_detail("unknown", "{}", None)), Err(Refusal::Internal));
+    }
+
+    #[test]
+    fn mt_103_devices_query_accepts_only_valid_non_repeating_site_id_include_revoked_and_after() {
+        let site = "0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9";
+        let after = "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f0";
+        let site_id = Id::parse(site).expect("site id");
+        let after_id = Id::parse(after).expect("after id");
+
+        assert_eq!(parse_list_query(None), Ok(ListQuery::default()));
+        assert_eq!(parse_list_query(Some("")), Ok(ListQuery::default()));
+        assert_eq!(
+            parse_list_query(Some(&format!("site_id={site}&include_revoked=true&after={after}"))),
+            Ok(ListQuery { site_id: Some(site_id.clone()), include_revoked: true, after: Some(after_id.clone()) })
+        );
+        assert_eq!(
+            parse_list_query(Some(&format!("after={after}&include_revoked=false&site_id={site}"))),
+            Ok(ListQuery { site_id: Some(site_id), include_revoked: false, after: Some(after_id) })
+        );
+
+        for bad in [
+            "site_id=".to_owned(),
+            "include_revoked=".to_owned(),
+            "include_revoked=1".to_owned(),
+            "include_revoked=TRUE".to_owned(),
+            "include_revoked=yes".to_owned(),
+            "after=".to_owned(),
+            "site_id=not-a-uuid".to_owned(),
+            format!("site_id={}", site.to_uppercase()),
+            format!("after={}", after.to_uppercase()),
+            "include_revoked=true&include_revoked=false".to_owned(),
+            format!("site_id={site}&site_id={site}"),
+            format!("after={after}&after={after}"),
+            format!("site_id={site}&extra=1"),
+            format!("&site_id={site}"),
+            format!("site_id={site}&"),
+            "bare".to_owned(),
+        ] {
+            assert_eq!(parse_list_query(Some(&bad)), Err(Refusal::BadRequest), "{bad}");
+        }
     }
 }

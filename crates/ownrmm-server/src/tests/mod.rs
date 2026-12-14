@@ -10,6 +10,7 @@ mod authority;
 mod baseline;
 mod channel;
 pub(crate) mod client;
+mod devices_fleet_presence;
 mod enroll;
 mod factors;
 mod health;

@@ -313,6 +313,12 @@ impl Signed {
     ///
     /// [`Refusal::Unauthenticated`] when the session has ended on the snapshot, or a database failure.
     pub(crate) async fn read(&self, state: &Shared) -> Result<PlatformTx, Refusal> {
+        self.read_session(state).await.map(|(tx, _)| tx)
+    }
+
+    /// As [`Signed::read`], also returning the session as read on that snapshot so a caller that branches on
+    /// `is_super_admin` (`GET /api/v1/fleet/devices`, MT-66, MT-95) can re-dispatch on a concurrent role change.
+    pub(crate) async fn read_session(&self, state: &Shared) -> Result<(PlatformTx, Session), Refusal> {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
         let mut tx = PlatformTx::begin_read(&state.db).await.map_err(failed)?;
         let session = tx
@@ -320,9 +326,9 @@ impl Signed {
             .await
             .map_err(failed)?
             .ok_or(Refusal::Unauthenticated)?;
-        let standing = Standing { session, needs_step_up: false, limits: self.limits() };
+        let standing = Standing { session: session.clone(), needs_step_up: false, limits: self.limits() };
         standing.at(state.wall.now_ms())?;
-        Ok(tx)
+        Ok((tx, session))
     }
 }
 
