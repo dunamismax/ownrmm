@@ -20,6 +20,10 @@ use ownrmm_proto::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, V
 use ownrmm_proto::enroll::{
     EnrollError, EnrollFacts, EnrollResponse, EnrollmentToken, ErrorBody, build_enroll_request, verify_enroll_request,
 };
+use ownrmm_proto::inventory::{
+    INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk, InventoryRejectReason, InventorySection,
+    InventoryTimeSource, section_hash,
+};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, Interpreter, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult,
     JobStatus, Reminder, START_GRANT_FEATURE, Script, StartFacts, StartGrant, StartNonce, StartRefusal,
@@ -469,8 +473,9 @@ fn start_grant_frames() -> (Vec<Framed<AgentFrame>>, Vec<Framed<ServerFrame>>) {
 #[test]
 fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_direction() {
     let (feature_from_agent, feature_from_server) = start_grant_frames();
+    let (inv_from_agent, inv_from_server) = inventory_frames();
     let mut names = Vec::new();
-    for framed in every_agent_frame().into_iter().chain(feature_from_agent) {
+    for framed in every_agent_frame().into_iter().chain(feature_from_agent).chain(inv_from_agent) {
         let bytes = framed.encode(&LIMITS).expect("encodes");
         assert_eq!(decode_agent_frame(&bytes, &LIMITS), Ok(framed.clone()), "{}", framed.frame.type_name());
         // Only `error` travels both ways; everything else an agent sends is unknown to an agent.
@@ -479,7 +484,7 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
         }
         names.push(framed.frame.type_name());
     }
-    for framed in every_server_frame().into_iter().chain(feature_from_server) {
+    for framed in every_server_frame().into_iter().chain(feature_from_server).chain(inv_from_server) {
         let bytes = framed.encode(&LIMITS).expect("encodes");
         assert_eq!(decode_server_frame(&bytes, &LIMITS), Ok(framed.clone()), "{}", framed.frame.type_name());
         if framed.frame.type_name() != "error" {
@@ -489,7 +494,7 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
     }
     names.sort_unstable();
     names.dedup();
-    // The table of PR-56, with `error` once, and the three frames of the feature `job.start-grant`.
+    // The table of PR-56, with `error` once, plus the feature frames (`job.start-grant`, `inventory.v1`).
     assert_eq!(
         names,
         [
@@ -498,6 +503,8 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
             "heartbeat",
             "heartbeat.ack",
             "hello",
+            "inventory.ack",
+            "inventory.chunk",
             "job.ack",
             "job.cancel",
             "job.offer",
@@ -1266,9 +1273,99 @@ fn print_the_fuzz_seed_corpus() {
     seeds.push(with_the_feature.encode().expect("encodes"));
     let hello = hello_frame(|hello| hello.features = vec![START_GRANT_FEATURE.to_owned()]);
     seeds.push(hello.encode(&LIMITS).expect("encodes"));
+    let (inv_agent, inv_server) = inventory_frames();
+    seeds.extend(inv_agent.iter().map(|framed| framed.encode(&LIMITS).expect("encodes")));
+    seeds.extend(inv_server.iter().map(|framed| framed.encode(&LIMITS).expect("encodes")));
+    let with_inventory = Welcome {
+        session_id: id(3),
+        server_time_ms: 9,
+        heartbeat_interval_s: 60,
+        limits: Limits::defaults(),
+        features: vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()],
+    };
+    seeds.push(with_inventory.encode().expect("encodes"));
+    let hello_inv =
+        hello_frame(|hello| hello.features = vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()]);
+    seeds.push(hello_inv.encode(&LIMITS).expect("encodes"));
     for seed in seeds {
         println!("SEED {}", String::from_utf8(seed).expect("every message is UTF-8"));
     }
+}
+
+fn inventory_frames() -> (Vec<Framed<AgentFrame>>, Vec<Framed<ServerFrame>>) {
+    let payload = b"{\"adapters\":{\"status\":\"unavailable\"}}".to_vec();
+    let digest = section_hash(InventorySection::Network, &payload);
+    let chunk = InventoryChunk {
+        section: InventorySection::Network,
+        generation: 1,
+        section_sha256: digest,
+        total_bytes: payload.len() as u32,
+        chunk_count: 1,
+        chunk_index: 0,
+        collected_at_ms: 1_797_200_000_000,
+        time_source: InventoryTimeSource::ServerEstimate,
+        data: Bytes(payload),
+    };
+    let agent = vec![Framed { seq: 1, re: None, frame: AgentFrame::InventoryChunk(chunk) }];
+    let server = vec![
+        Framed {
+            seq: 1,
+            re: Some(1),
+            frame: ServerFrame::InventoryAck(InventoryAck {
+                section: InventorySection::Network,
+                generation: 1,
+                section_sha256: digest,
+                status: InventoryAckStatus::ChunkReceived,
+                missing_chunks: vec![1, 2],
+                accepted_generation: None,
+                accepted_sha256: None,
+                reason: None,
+            }),
+        },
+        Framed {
+            seq: 2,
+            re: Some(2),
+            frame: ServerFrame::InventoryAck(InventoryAck {
+                section: InventorySection::Network,
+                generation: 1,
+                section_sha256: digest,
+                status: InventoryAckStatus::Accepted,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(1),
+                accepted_sha256: None,
+                reason: None,
+            }),
+        },
+        Framed {
+            seq: 3,
+            re: Some(3),
+            frame: ServerFrame::InventoryAck(InventoryAck {
+                section: InventorySection::Network,
+                generation: 1,
+                section_sha256: digest,
+                status: InventoryAckStatus::Stale,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(2),
+                accepted_sha256: Some(Sha256Hex::of(b"newer")),
+                reason: None,
+            }),
+        },
+        Framed {
+            seq: 4,
+            re: Some(4),
+            frame: ServerFrame::InventoryAck(InventoryAck {
+                section: InventorySection::Network,
+                generation: 1,
+                section_sha256: digest,
+                status: InventoryAckStatus::Rejected,
+                missing_chunks: Vec::new(),
+                accepted_generation: None,
+                accepted_sha256: None,
+                reason: Some(InventoryRejectReason::HashMismatch),
+            }),
+        },
+    ];
+    (agent, server)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1476,6 +1573,45 @@ fn any_agent_frame() -> impl Strategy<Value = AgentFrame> {
     ];
     let update = (any_version(), prop::sample::select(states), prop::option::of(any_text(16)))
         .prop_map(|(version, state, reason)| UpdateStatus { version, state, reason });
+    let inv_chunk = (
+        prop::sample::select(InventorySection::ALL.to_vec()),
+        1..=10_000u64,
+        any_sha(),
+        1..=8u16,
+        0..8u16,
+        any_int(),
+        any::<bool>(),
+        prop::collection::vec(any::<u8>(), 1..256),
+        0..=1024u32,
+    )
+        .prop_map(
+            |(section, generation, section_sha256, chunk_count, raw_index, collected_at_ms, synced, data, extra)| {
+                let data_len = data.len() as u32;
+                let total_bytes = if chunk_count == 1 {
+                    data_len
+                } else {
+                    // Ensure total_bytes >= data_len + (chunk_count - 1) and <= chunk_count * INVENTORY_CHUNK_BYTES.
+                    let min_total = data_len + u32::from(chunk_count - 1);
+                    let max_total = u32::from(chunk_count) * (ownrmm_proto::inventory::INVENTORY_CHUNK_BYTES as u32);
+                    min_total.saturating_add(extra).min(max_total)
+                };
+                InventoryChunk {
+                    section,
+                    generation,
+                    section_sha256,
+                    total_bytes,
+                    chunk_count,
+                    chunk_index: raw_index % chunk_count,
+                    collected_at_ms,
+                    time_source: if synced {
+                        InventoryTimeSource::ServerEstimate
+                    } else {
+                        InventoryTimeSource::DeviceWallClock
+                    },
+                    data: Bytes(data),
+                }
+            },
+        );
     prop_oneof![
         any_hello().prop_map(|hello| AgentFrame::Hello(Box::new(hello))),
         any_heartbeat().prop_map(AgentFrame::Heartbeat),
@@ -1491,6 +1627,7 @@ fn any_agent_frame() -> impl Strategy<Value = AgentFrame> {
             job_id,
             nonce: StartNonce(FixedBytes(nonce))
         })),
+        inv_chunk.prop_map(AgentFrame::InventoryChunk),
         policy_ack.prop_map(AgentFrame::PolicyAck),
         update.prop_map(AgentFrame::UpdateStatus),
     ]
@@ -1615,6 +1752,73 @@ proptest! {
         let refusal = Framed { seq, re: Some(re), frame: ServerFrame::JobStartRefusal(StartRefusal { job_id, reason }) };
         let bytes = refusal.encode(&LIMITS).expect("encodes");
         prop_assert_eq!(decode_server_frame(&bytes, &LIMITS), Ok(refusal));
+        ownrmm_proto::fuzz::decode_everything(&bytes);
+        let inv_section = InventorySection::ALL[usize::from(nonce[0]) % InventorySection::ALL.len()];
+        let inv_gen = u64::from(nonce[1]) + 1;
+        let inv_sha = Sha256Hex(nonce);
+        let inv_reason = [
+            InventoryRejectReason::HashMismatch,
+            InventoryRejectReason::SizeMismatch,
+            InventoryRejectReason::InvalidPayload,
+            InventoryRejectReason::InconsistentChunk,
+            InventoryRejectReason::AssemblyBusy,
+            InventoryRejectReason::ArchivedTenant,
+        ][usize::from(nonce[2]) % 6];
+        let inv_ack_body = match usize::from(nonce[3]) % 5 {
+            0 => InventoryAck {
+                section: inv_section,
+                generation: inv_gen,
+                section_sha256: inv_sha,
+                status: InventoryAckStatus::ChunkReceived,
+                missing_chunks: vec![1, 3],
+                accepted_generation: None,
+                accepted_sha256: None,
+                reason: None,
+            },
+            1 => InventoryAck {
+                section: inv_section,
+                generation: inv_gen,
+                section_sha256: inv_sha,
+                status: InventoryAckStatus::Accepted,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(inv_gen),
+                accepted_sha256: None,
+                reason: None,
+            },
+            2 => InventoryAck {
+                section: inv_section,
+                generation: inv_gen,
+                section_sha256: inv_sha,
+                status: InventoryAckStatus::Unchanged,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(inv_gen),
+                accepted_sha256: None,
+                reason: None,
+            },
+            3 => InventoryAck {
+                section: inv_section,
+                generation: inv_gen,
+                section_sha256: inv_sha,
+                status: InventoryAckStatus::Stale,
+                missing_chunks: Vec::new(),
+                accepted_generation: Some(inv_gen + 1),
+                accepted_sha256: Some(Sha256Hex::of(&nonce)),
+                reason: None,
+            },
+            _ => InventoryAck {
+                section: inv_section,
+                generation: inv_gen,
+                section_sha256: inv_sha,
+                status: InventoryAckStatus::Rejected,
+                missing_chunks: Vec::new(),
+                accepted_generation: None,
+                accepted_sha256: None,
+                reason: Some(inv_reason),
+            },
+        };
+        let inv_ack = Framed { seq, re: Some(re), frame: ServerFrame::InventoryAck(inv_ack_body) };
+        let bytes = inv_ack.encode(&LIMITS).expect("encodes");
+        prop_assert_eq!(decode_server_frame(&bytes, &LIMITS), Ok(inv_ack));
         ownrmm_proto::fuzz::decode_everything(&bytes);
         let error = ErrorFrame { code, message };
         let to_agent = Framed { seq, re: Some(re), frame: ServerFrame::Error(error.clone()) };

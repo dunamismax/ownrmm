@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version, is_name, require, text_within};
 use crate::error::{DecodeError, EncodeError};
+use crate::inventory::{INVENTORY_FEATURE, InventoryAck, InventoryChunk};
 use crate::job::{
     AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, START_GRANT_FEATURE,
     StartGrant, StartRefusal, StartRequest,
@@ -302,8 +303,9 @@ pub struct AgentInfo {
     pub target: String,
 }
 
-/// The `timezone` member of `hello`.
+/// The `timezone` member of `hello` and `os` inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct Timezone {
     /// The zone's IANA name: at most 64 bytes.
     pub iana: Option<String>,
@@ -582,6 +584,8 @@ pub enum AgentFrame {
     JobResult(JobResult),
     /// `job.start_request`, of the feature `job.start-grant` (PR-153).
     JobStartRequest(StartRequest),
+    /// `inventory.chunk`, of the feature `inventory.v1` (PR-163).
+    InventoryChunk(InventoryChunk),
     /// `policy.ack`.
     PolicyAck(PolicyAck),
     /// `update.status`.
@@ -607,6 +611,8 @@ pub enum ServerFrame {
     JobStartGrant(StartGrant),
     /// `job.start_refusal`, of the feature `job.start-grant` (PR-154).
     JobStartRefusal(StartRefusal),
+    /// `inventory.ack`, of the feature `inventory.v1` (PR-164).
+    InventoryAck(InventoryAck),
     /// `policy.set`.
     PolicySet(PolicySet),
     /// `update.offer`.
@@ -673,6 +679,7 @@ impl AgentFrame {
             Self::JobOutput(_) => "job.output",
             Self::JobResult(_) => "job.result",
             Self::JobStartRequest(_) => "job.start_request",
+            Self::InventoryChunk(_) => "inventory.chunk",
             Self::PolicyAck(_) => "policy.ack",
             Self::UpdateStatus(_) => "update.status",
             Self::Error(_) => "error",
@@ -686,6 +693,7 @@ impl AgentFrame {
     pub const fn feature(&self) -> Option<&'static str> {
         match self {
             Self::JobStartRequest(_) => Some(START_GRANT_FEATURE),
+            Self::InventoryChunk(_) => Some(INVENTORY_FEATURE),
             _ => None,
         }
     }
@@ -698,6 +706,7 @@ impl AgentFrame {
             Self::JobStatus(status) => status.validate(),
             Self::JobOutput(output) => output.validate(),
             Self::JobResult(result) => result.validate(),
+            Self::InventoryChunk(chunk) => chunk.validate(),
             Self::PolicyAck(ack) => ack.validate(),
             Self::UpdateStatus(status) => text_within(status.reason.as_deref().unwrap_or_default(), 64),
             Self::Error(error) => error.validate(),
@@ -713,6 +722,7 @@ impl AgentFrame {
             Self::JobOutput(output) => to_object(output),
             Self::JobResult(result) => to_object(result),
             Self::JobStartRequest(request) => to_object(request),
+            Self::InventoryChunk(chunk) => to_object(chunk),
             Self::PolicyAck(ack) => to_object(ack),
             Self::UpdateStatus(status) => to_object(status),
             Self::Error(error) => to_object(error),
@@ -738,6 +748,7 @@ impl AgentFrame {
             "job.output" => json::from_value(value).map(Self::JobOutput),
             "job.result" => json::from_value(value).map(Self::JobResult),
             "job.start_request" => json::from_value(value).map(Self::JobStartRequest),
+            "inventory.chunk" => json::from_value(value).map(Self::InventoryChunk),
             "policy.ack" => json::from_value(value).map(Self::PolicyAck),
             "update.status" => json::from_value(value).map(Self::UpdateStatus),
             "error" => json::from_value(value).map(Self::Error),
@@ -758,6 +769,7 @@ impl ServerFrame {
             Self::JobCancel(_) => "job.cancel",
             Self::JobStartGrant(_) => "job.start_grant",
             Self::JobStartRefusal(_) => "job.start_refusal",
+            Self::InventoryAck(_) => "inventory.ack",
             Self::PolicySet(_) => "policy.set",
             Self::UpdateOffer(_) => "update.offer",
             Self::Bye(_) => "bye",
@@ -771,18 +783,27 @@ impl ServerFrame {
     pub const fn feature(&self) -> Option<&'static str> {
         match self {
             Self::JobStartGrant(_) | Self::JobStartRefusal(_) => Some(START_GRANT_FEATURE),
+            Self::InventoryAck(_) => Some(INVENTORY_FEATURE),
             _ => None,
         }
     }
 
-    /// Whether this frame is a reply, which names the frame it answers in `re` (PR-61, PR-116, PR-153).
+    /// Whether this frame is a reply, which names the frame it answers in `re` (PR-61, PR-116, PR-153, PR-164).
     const fn is_reply(&self) -> bool {
-        matches!(self, Self::HeartbeatAck(_) | Self::Error(_) | Self::JobStartGrant(_) | Self::JobStartRefusal(_))
+        matches!(
+            self,
+            Self::HeartbeatAck(_)
+                | Self::Error(_)
+                | Self::JobStartGrant(_)
+                | Self::JobStartRefusal(_)
+                | Self::InventoryAck(_)
+        )
     }
 
     fn validate(&self) -> Result<(), DecodeError> {
         match self {
             Self::JobOffer(offer) => offer.validate(),
+            Self::InventoryAck(ack) => ack.validate(),
             Self::PolicySet(policy) => policy.validate(),
             Self::Bye(bye) => require(bye.retry_after_s <= 3600),
             Self::Error(error) => error.validate(),
@@ -804,6 +825,7 @@ impl ServerFrame {
             Self::JobResultAck(job) | Self::JobCancel(job) => to_object(job),
             Self::JobStartGrant(grant) => to_object(grant),
             Self::JobStartRefusal(refusal) => to_object(refusal),
+            Self::InventoryAck(ack) => to_object(ack),
             Self::PolicySet(policy) => to_object(policy),
             Self::UpdateOffer(offer) => to_object(offer),
             Self::Bye(bye) => to_object(bye),
@@ -893,6 +915,7 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "job.cancel" => json::from_value(head.value).map(ServerFrame::JobCancel),
         "job.start_grant" => json::from_value(head.value).map(ServerFrame::JobStartGrant),
         "job.start_refusal" => json::from_value(head.value).map(ServerFrame::JobStartRefusal),
+        "inventory.ack" => json::from_value(head.value).map(ServerFrame::InventoryAck),
         "policy.set" => json::from_value(head.value).map(ServerFrame::PolicySet),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),
         "bye" => json::from_value(head.value).map(ServerFrame::Bye),

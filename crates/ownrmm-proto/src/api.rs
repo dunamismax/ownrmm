@@ -15,9 +15,21 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::channel::Capability;
-use crate::encoding::Id;
+pub use crate::channel::{Capability, Timezone};
 pub use crate::encoding::{Arch, OsFamily};
+use crate::encoding::{Id, Sha256Hex};
+pub use crate::inventory::{
+    AccountSource, AccountsInventory, ActivationStatus, AdapterKind, AdapterStatus, BiosInfo,
+    BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo, DirectoryJoin,
+    DiskMediaType, EsuReadiness, EsuStatus, FirmwareInfo, FirmwareKind, HardwareInventory, InventorySection,
+    InventorySectionData, InventoryTimeSource, JoinKind, LastSignedInRecord, LastSignedInUser, LicenseChannel,
+    LocalAdmin, MemoryInfo, NetworkAdapter, NetworkInventory, ObservationStatus, Observed, OsActivation, OsDetail,
+    OsInventory, PendingReboot, PendingRebootReason, PhysicalDisk, PrincipalType, ReadinessCheck, ReadinessCheckStatus,
+    ReadinessInventory, SecureBoot2023Readiness, SecureBootServicingStatus, ServiceInfo, ServiceStartType,
+    ServiceState, ServicesInventory, SessionKind, SessionState, SignedInUser, SmartStatus, SoftwareArch,
+    SoftwareInventory, SoftwarePackage, SoftwareScope, SoftwareSource, TpmInfo, TriState, UnloadedProfilesSummary,
+    VolumeInfo, Windows11Checks, Windows11Readiness,
+};
 use crate::limits::KIB;
 
 /// The largest body of a request that signs in, proves a second factor or changes a credential. The server
@@ -1083,6 +1095,148 @@ pub struct FleetDeviceInfo {
     pub revoked: bool,
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Inventory API (MT-107, P1.6a)
+// ---------------------------------------------------------------------------------------------------------
+
+/// One stored inventory section with its source and receipt timestamps (`GET .../inventory`, MT-107).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct InventorySectionSnapshot<T> {
+    /// Monotonic per-device, per-section generation.
+    pub generation: u64,
+    /// Domain-separated SHA-256 of the canonical section bytes (IN-6).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub section_sha256: Sha256Hex,
+    /// Endpoint collection time in Unix milliseconds (IN-10).
+    pub collected_at_ms: u64,
+    /// Whether `collected_at_ms` came from the PR-53 server estimate or the device's wall clock (IN-10).
+    pub time_source: InventoryTimeSource,
+    /// Server receipt time in Unix milliseconds (IN-10).
+    pub received_at_ms: u64,
+    /// The section's typed inventory payload.
+    pub data: T,
+}
+
+/// Complete latest inventory for one device (`GET /api/v1/tenants/{tenant_id}/devices/{device_id}/inventory`,
+/// MT-107). Each section is `null` until that device has reported it; offline devices keep their last
+/// observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceInventory {
+    /// The device's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Its site.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Whether the device holds an active channel on the server's current presence epoch (MT-40).
+    pub connected: bool,
+    /// When the server last heard from the device, or `null`.
+    pub last_seen_ms: Option<u64>,
+    /// Latest `hardware` section, or `null`.
+    pub hardware: Option<InventorySectionSnapshot<HardwareInventory>>,
+    /// Latest `os` section, or `null`.
+    pub os: Option<InventorySectionSnapshot<OsInventory>>,
+    /// Latest `network` section, or `null`.
+    pub network: Option<InventorySectionSnapshot<NetworkInventory>>,
+    /// Latest `software` section, or `null`.
+    pub software: Option<InventorySectionSnapshot<SoftwareInventory>>,
+    /// Latest `services` section, or `null`.
+    pub services: Option<InventorySectionSnapshot<ServicesInventory>>,
+    /// Latest `accounts` section, or `null`.
+    pub accounts: Option<InventorySectionSnapshot<AccountsInventory>>,
+    /// Latest `readiness` section, or `null`.
+    pub readiness: Option<InventorySectionSnapshot<ReadinessInventory>>,
+}
+
+/// Tagged snapshot of any single inventory section (`GET .../devices/{device_id}/inventory/{section}`, MT-107).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct InventorySnapshot {
+    /// Monotonic per-device, per-section generation.
+    pub generation: u64,
+    /// Domain-separated SHA-256 of the canonical section bytes (IN-6).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub section_sha256: Sha256Hex,
+    /// Endpoint collection time in Unix milliseconds (IN-10).
+    pub collected_at_ms: u64,
+    /// Source clock classification (IN-10).
+    pub time_source: InventoryTimeSource,
+    /// Server receipt time in Unix milliseconds (IN-10).
+    pub received_at_ms: u64,
+    /// Tagged section payload.
+    pub payload: InventorySectionData,
+}
+
+/// Response of `GET /api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}` (MT-107).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceInventorySection {
+    /// The device's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Which section was requested.
+    pub section: InventorySection,
+    /// Latest stored snapshot for this section, or `null` if never reported.
+    pub snapshot: Option<InventorySnapshot>,
+}
+
+/// One historical change entry (`GET .../devices/{device_id}/inventory/{section}/history`, MT-107).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct InventoryHistoryEntry {
+    /// Opaque history entry identifier (also the pagination cursor).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Which section changed.
+    pub section: InventorySection,
+    /// Generation at which this change was recorded.
+    pub generation: u64,
+    /// Domain-separated SHA-256 of the canonical section bytes (IN-6).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub section_sha256: Sha256Hex,
+    /// Endpoint collection time in Unix milliseconds (IN-10).
+    pub collected_at_ms: u64,
+    /// Source clock classification (IN-10).
+    pub time_source: InventoryTimeSource,
+    /// Server receipt time in Unix milliseconds (IN-10).
+    pub received_at_ms: u64,
+    /// Tagged section payload recorded at this revision.
+    pub payload: InventorySectionData,
+}
+
+/// One hit in `GET /api/v1/tenants/{tenant_id}/inventory/software` (MT-107, P1.6b, P1.8c).
+///
+/// Endpoint-supplied text (`hostname`, `package.*`) is untrusted display data, never markup (PR-66, TM-26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SoftwareSearchHit {
+    /// Opaque row identifier (used as pagination cursor `after`, never endpoint text, IN-13).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// The device that reported this package.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Endpoint-reported hostname, or `null`.
+    pub hostname: Option<String>,
+    /// The device's site.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// The site's name.
+    pub site_name: String,
+    /// Whether the device is currently connected (MT-40).
+    pub connected: bool,
+    /// The matched installed software package.
+    pub package: SoftwarePackage,
+    /// Endpoint collection time of the `software` section in Unix milliseconds (IN-10).
+    pub collected_at_ms: u64,
+    /// Source clock classification (IN-10).
+    pub time_source: InventoryTimeSource,
+    /// Server receipt time of the `software` section in Unix milliseconds (IN-10).
+    pub received_at_ms: u64,
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -1141,6 +1295,7 @@ pub fn typescript() -> String {
         CreatedOperator::decl(&config),
         IssuedSetupToken::decl(&config),
         Capability::decl(&config),
+        Timezone::decl(&config),
         DeviceRing::decl(&config),
         CreateSiteRequest::decl(&config),
         RenameSiteRequest::decl(&config),
@@ -1153,6 +1308,74 @@ pub fn typescript() -> String {
         TenantSummary::decl(&config),
         ArchivedTenant::decl(&config),
         FleetDeviceInfo::decl(&config),
+        InventorySection::decl(&config),
+        InventoryTimeSource::decl(&config),
+        ObservationStatus::decl(&config),
+        Observed::<ts_rs::Dummy>::decl(&config),
+        TriState::decl(&config),
+        BiosInfo::decl(&config),
+        CpuInfo::decl(&config),
+        MemoryInfo::decl(&config),
+        DiskMediaType::decl(&config),
+        SmartStatus::decl(&config),
+        PhysicalDisk::decl(&config),
+        BitLockerConversionStatus::decl(&config),
+        BitLockerProtectionStatus::decl(&config),
+        BitLockerLockStatus::decl(&config),
+        BitLockerVolume::decl(&config),
+        VolumeInfo::decl(&config),
+        TpmInfo::decl(&config),
+        FirmwareKind::decl(&config),
+        FirmwareInfo::decl(&config),
+        HardwareInventory::decl(&config),
+        OsDetail::decl(&config),
+        ActivationStatus::decl(&config),
+        LicenseChannel::decl(&config),
+        OsActivation::decl(&config),
+        JoinKind::decl(&config),
+        DirectoryJoin::decl(&config),
+        PendingRebootReason::decl(&config),
+        PendingReboot::decl(&config),
+        OsInventory::decl(&config),
+        AdapterKind::decl(&config),
+        AdapterStatus::decl(&config),
+        NetworkAdapter::decl(&config),
+        NetworkInventory::decl(&config),
+        SoftwareScope::decl(&config),
+        SoftwareArch::decl(&config),
+        SoftwareSource::decl(&config),
+        SoftwarePackage::decl(&config),
+        UnloadedProfilesSummary::decl(&config),
+        SoftwareInventory::decl(&config),
+        ServiceState::decl(&config),
+        ServiceStartType::decl(&config),
+        ServiceInfo::decl(&config),
+        ServicesInventory::decl(&config),
+        PrincipalType::decl(&config),
+        AccountSource::decl(&config),
+        LocalAdmin::decl(&config),
+        SessionKind::decl(&config),
+        SessionState::decl(&config),
+        SignedInUser::decl(&config),
+        LastSignedInUser::decl(&config),
+        LastSignedInRecord::decl(&config),
+        AccountsInventory::decl(&config),
+        ReadinessCheckStatus::decl(&config),
+        ReadinessCheck::decl(&config),
+        Windows11Checks::decl(&config),
+        Windows11Readiness::decl(&config),
+        EsuStatus::decl(&config),
+        EsuReadiness::decl(&config),
+        SecureBootServicingStatus::decl(&config),
+        SecureBoot2023Readiness::decl(&config),
+        ReadinessInventory::decl(&config),
+        InventorySectionData::decl(&config),
+        InventorySectionSnapshot::<ts_rs::Dummy>::decl(&config),
+        DeviceInventory::decl(&config),
+        InventorySnapshot::decl(&config),
+        DeviceInventorySection::decl(&config),
+        InventoryHistoryEntry::decl(&config),
+        SoftwareSearchHit::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
@@ -1555,6 +1778,33 @@ mod tests {
             "export type FleetDeviceInfo =",
         ] {
             assert!(typescript.contains(needle), "{needle} is missing from:\n{typescript}");
+        }
+    }
+
+    #[test]
+    fn mt_107_inventory_typescript_declarations_are_exported() {
+        let ts = typescript();
+        for needle in [
+            "export type InventorySection =",
+            "export type InventoryTimeSource = \"server_estimate\" | \"device_wall_clock\"",
+            "export type ObservationStatus =",
+            "export type Observed<T> =",
+            "export type TriState =",
+            "export type HardwareInventory =",
+            "export type OsInventory =",
+            "export type NetworkInventory =",
+            "export type SoftwareInventory =",
+            "export type ServicesInventory =",
+            "export type AccountsInventory =",
+            "export type ReadinessInventory =",
+            "export type InventorySectionData =",
+            "export type InventorySectionSnapshot<T> =",
+            "export type DeviceInventory =",
+            "export type DeviceInventorySection =",
+            "export type InventoryHistoryEntry =",
+            "export type SoftwareSearchHit =",
+        ] {
+            assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
         }
     }
 }

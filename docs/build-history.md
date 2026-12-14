@@ -14,6 +14,23 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-14 (`P1.6a` closed)
+
+- [x] **P1.6a · Define inventory** · Track P · Depends on: P1.3a (closed)
+  - Spec: TM-9, TM-16, TM-39 to TM-41, TM-45, TM-49; PR-65 to PR-81, PR-133 to PR-141, PR-150, PR-163 to PR-167; MT-13, MT-95, MT-107 to MT-110; IN-1 to IN-15. Touches: protocol, api, inventory fixtures.
+  - [x] Specify, for every inventory field the steps below collect (`P1.6d` and `P1.6e`): its section, how a section is split into bounded chunks, how chunks are acknowledged, the section's canonical hash, the time at the source, its privacy handling, and its capability and unknown states. Write tests that replay missing and out-of-order changes against peers of every protocol version PR-149 says must be tested.
+  - Evidence: the commit "Define inventory protocol, section schemas and API types (P1.6a)". Specified `IN-1` to `IN-15` (`docs/spec/inventory.md`), `PR-163` to `PR-167` (`docs/spec/protocol.md`) and `MT-107` to `MT-110` (`docs/spec/multi-tenancy.md`), with dated Microsoft readiness sources (`2026-12-14`) and an independent fresh-context reading (`Q-87`); implemented `ownrmm_proto::inventory` (`inventory.v1`, 7 sections, `Observed<T>`, canonical hashing, 32 KiB / 1 MiB chunking, bounded `SectionAssembler`), API/TypeScript contracts (`web/src/lib/api/types.ts`) and fuzz seeds `37.json`–`43.json` (`01.json`–`36.json` untouched). Owner's Mac, PostgreSQL 18.7, database required: `cargo fmt --check`, workspace + `ownrmm-proto --all-features` clippy, `cargo test --workspace --locked` (`ownrmm-proto` 133, `ownrmm-db` 99, `ownrmm-cli` 13, `ownrmm-agent-core` 2, `ownrmm-server` 163+7 with 1 ignored), `cargo test -p ownrmm-proto --all-features --locked` (133), 43/43 fuzz seeds exact match, `./scripts/check-workspace.sh`, and `web/` `pnpm check && pnpm lint && pnpm test && pnpm build && pnpm e2e --project chromium` (75 unit, 12 Chromium passed, 3 `@server` skipped).
+  - Note (from `P1.4a`): a new message type goes into `print_the_fuzz_seed_corpus` below its marked line, so that seeds 01 to 22 keep their numbers. `pr_149_a_frame_of_v1_is_the_same_bytes_with_the_feature_and_without_it` reads them as the bytes an earlier build wrote; a feature's frames are kept out of `every_agent_frame` and `every_server_frame` for the same reason.
+
+## Handoff moved from `BUILD.md` on 2026-12-14 (after `P1.6a` closed)
+
+**2026-12-13 · `P1.5a` closed after CI: the agent's TLS provider is chosen, and its imports are checked.**
+
+- The owner chose `aws-lc-rs` (D-28) from CI builds of the agent with it and with `ring` on every target; `licenses/agent-dependencies.md` has the ten measured rows and the reasons. rustls `0.23.49` is a dependency of `ownrmm-agent-core` alone, with no TLS 1.2 compiled in, and `crates/ownrmm-agent-core/src/tls.rs` holds the client configuration `P1.5b` builds on.
+- `.cargo/config.toml` is new: it links the C runtime statically on both Windows targets for every build, and sets two switches of `aws-lc-sys` so that a build fails where it would have linked something that is not the source `Cargo.lock` names.
+- CI's agent builds are three (x86-64 and ARM64 on `windows-latest`, ARM64 natively on `windows-11-arm`, which runs it). Each goes through `scripts/ci-agent-build.sh`: build, run where it can, the processor, the import table (`scripts/pe-imports.sh --no-c-runtime`), then the dynamically linked agent, which the check must refuse. Run `49183860938` passed in all ten jobs.
+- Q-92, Q-93 and Q-94 are new, each with a default, and none blocks a step. The step is in `docs/build-history.md`. **Next:** `P1.5b` (Track A), which waits for nothing.
+
 ## Step moved from `BUILD.md` on 2026-12-14 (`P1.2k` closed)
 
 - [x] **P1.2k · Register and rotate factors** · Track S · Depends on: P1.2o (closed), P1.2x (closed)

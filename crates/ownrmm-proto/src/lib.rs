@@ -26,6 +26,7 @@ pub mod enroll;
 pub mod error;
 #[doc(hidden)]
 pub mod fuzz;
+pub mod inventory;
 pub mod job;
 pub mod json;
 pub mod limits;

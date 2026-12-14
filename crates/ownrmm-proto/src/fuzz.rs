@@ -8,6 +8,7 @@ use crate::api::{CredentialJson, PASSKEY_REQUEST_BYTES, PasskeyAlgorithm};
 use crate::channel::{Auth, Challenge, Welcome, decode_agent_frame, decode_server_frame};
 use crate::encoding::{Id, Sha256Hex, Version, b64_decode, b64_encode};
 use crate::enroll::{EnrollResponse, EnrollmentToken, ErrorBody, verify_enroll_request};
+use crate::inventory::{InventorySection, decode_canonical_section};
 use crate::json;
 use crate::limits::{ENROLL_REQUEST_BYTES, EffectiveLimits, FRAME_BYTES_TO_AGENT};
 use crate::manifest::verify_manifest;
@@ -103,6 +104,13 @@ pub fn decode_everything(data: &[u8]) {
     }
 
     webauthn(data);
+
+    for section in InventorySection::ALL {
+        if let Ok(parsed) = decode_canonical_section(section, data) {
+            let encoded = parsed.canonical_bytes();
+            assert_eq!(encoded.as_deref(), Ok(data), "a canonical inventory section round-trips");
+        }
+    }
 }
 
 /// Hands `data` to every reader of a WebAuthn response (OA-8): as each binary part by itself, and as the

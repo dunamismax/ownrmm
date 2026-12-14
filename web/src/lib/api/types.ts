@@ -615,6 +615,16 @@ value?: string,
  */
 detail?: string, };
 
+export type Timezone = { 
+/**
+ * The zone's IANA name: at most 64 bytes.
+ */
+iana: string | null, 
+/**
+ * The offset from UTC in force now, in seconds: within a day either way.
+ */
+utc_offset_s: number, };
+
 export type DeviceRing = "canary" | "standard" | "critical";
 
 export type CreateSiteRequest = { 
@@ -897,3 +907,955 @@ last_seen_ms: number | null,
  * Whether the device is revoked.
  */
 revoked: boolean, };
+
+export type InventorySection = "hardware" | "os" | "network" | "software" | "services" | "accounts" | "readiness";
+
+export type InventoryTimeSource = "server_estimate" | "device_wall_clock";
+
+export type ObservationStatus = "ok" | "partial" | "not_applicable" | "access_denied" | "unavailable";
+
+export type Observed<T> = { 
+/**
+ * Whether collection succeeded, was partial, did not apply, was denied or was unavailable.
+ */
+status: ObservationStatus, 
+/**
+ * Present for `ok` and `partial`; absent for `not_applicable`, `access_denied` and `unavailable`.
+ */
+value?: T, 
+/**
+ * Optional diagnostic explanation (at most 256 bytes, no NUL, never secrets).
+ */
+detail?: string, };
+
+export type TriState = "yes" | "no" | "unknown" | "not_applicable";
+
+export type BiosInfo = { 
+/**
+ * Firmware vendor (at most 128 bytes).
+ */
+vendor: string, 
+/**
+ * Firmware version string (at most 128 bytes).
+ */
+version: string, 
+/**
+ * UTC midnight of the BIOS release date in Unix milliseconds; omitted when absent or unparseable (PR-15).
+ */
+release_date_ms?: number, };
+
+export type CpuInfo = { 
+/**
+ * Processor brand string (at most 256 bytes).
+ */
+name: string, 
+/**
+ * Processor vendor string (at most 128 bytes).
+ */
+manufacturer: string, 
+/**
+ * Processor architecture.
+ */
+arch: Arch, 
+/**
+ * Number of physical cores.
+ */
+physical_cores: number, 
+/**
+ * Number of logical processors.
+ */
+logical_cores: number, 
+/**
+ * Maximum rated clock speed in MHz, when reported.
+ */
+max_clock_mhz?: number, 
+/**
+ * CPUID family identifier, when reported.
+ */
+family?: number, 
+/**
+ * CPUID model identifier, when reported.
+ */
+model_id?: number, 
+/**
+ * CPUID stepping identifier, when reported.
+ */
+stepping?: number, };
+
+export type MemoryInfo = { 
+/**
+ * Installed physical memory in KiB.
+ */
+total_kib: number, 
+/**
+ * Total DIMM slots on the board, when reported by SMBIOS.
+ */
+slots_total?: number, 
+/**
+ * Populated DIMM slots, when reported by SMBIOS.
+ */
+slots_used?: number, };
+
+export type DiskMediaType = "hdd" | "nvme" | "removable" | "ssd" | "unknown" | "virtual";
+
+export type SmartStatus = "degraded" | "failing" | "healthy" | "unknown" | "unsupported";
+
+export type PhysicalDisk = { 
+/**
+ * OS disk index.
+ */
+disk_index: number, 
+/**
+ * OS device identifier (at most 128 bytes).
+ */
+device_id: string, 
+/**
+ * Drive model string (at most 128 bytes).
+ */
+model: string, 
+/**
+ * Drive serial number (at most 128 bytes), when exposed.
+ */
+serial_number?: string, 
+/**
+ * Bus/interface type such as `NVMe`, `SATA`, `SCSI`, `USB` (at most 64 bytes).
+ */
+interface_type: string, 
+/**
+ * Drive media type.
+ */
+media_type: DiskMediaType, 
+/**
+ * Total disk capacity in KiB.
+ */
+size_kib: number, 
+/**
+ * SMART health classification.
+ */
+smart_status: SmartStatus, 
+/**
+ * Optional stable SMART warning/status text (at most 256 bytes; never monotonic counters).
+ */
+smart_detail?: string, 
+/**
+ * SSD/NVMe wear percentage (0..=100), when reported.
+ */
+wear_percent?: number, };
+
+export type BitLockerConversionStatus = "fully_decrypted" | "fully_encrypted" | "encryption_in_progress" | "decryption_in_progress" | "encryption_paused" | "decryption_paused" | "unknown";
+
+export type BitLockerProtectionStatus = "off" | "on" | "unknown";
+
+export type BitLockerLockStatus = "unlocked" | "locked" | "unknown";
+
+export type BitLockerVolume = { 
+/**
+ * Encryption conversion state.
+ */
+conversion_status: BitLockerConversionStatus, 
+/**
+ * Whether key protection is on or suspended.
+ */
+protection_status: BitLockerProtectionStatus, 
+/**
+ * Cipher method name such as `XtsAes256` (at most 64 bytes), when reported.
+ */
+encryption_method?: string, 
+/**
+ * Percentage encrypted (0..=100), when reported.
+ */
+encryption_percentage?: number, 
+/**
+ * Lock status.
+ */
+lock_status: BitLockerLockStatus, };
+
+export type VolumeInfo = { 
+/**
+ * Mount point such as `C:\` or `/` (1..=128 bytes).
+ */
+mount: string, 
+/**
+ * Filesystem name such as `NTFS` or `ReFS` (at most 64 bytes).
+ */
+filesystem?: string, 
+/**
+ * Total volume capacity in KiB.
+ */
+total_kib: number, 
+/**
+ * BitLocker state for this volume, or `not_applicable` / `access_denied` / `unavailable`.
+ */
+bitlocker: Observed<BitLockerVolume>, };
+
+export type TpmInfo = { 
+/**
+ * Whether a TPM device is present.
+ */
+present: boolean, 
+/**
+ * Whether the TPM is enabled.
+ */
+enabled: TriState, 
+/**
+ * Whether the TPM is activated.
+ */
+activated: TriState, 
+/**
+ * Whether the TPM is owned.
+ */
+owned: TriState, 
+/**
+ * Specification version such as `2.0` (at most 64 bytes).
+ */
+spec_version?: string, 
+/**
+ * Manufacturer identifier text (at most 64 bytes).
+ */
+manufacturer_id?: string, 
+/**
+ * Firmware version text (at most 64 bytes).
+ */
+firmware_version?: string, };
+
+export type FirmwareKind = "uefi" | "bios" | "unknown";
+
+export type FirmwareInfo = { 
+/**
+ * UEFI or legacy BIOS.
+ */
+kind: FirmwareKind, 
+/**
+ * Whether the firmware supports Secure Boot.
+ */
+secure_boot_capable: TriState, 
+/**
+ * Whether Secure Boot is currently enabled.
+ */
+secure_boot_enabled: TriState, };
+
+export type HardwareInventory = { 
+/**
+ * System manufacturer (at most 128 bytes).
+ */
+manufacturer: Observed<string>, 
+/**
+ * System model (at most 128 bytes).
+ */
+model: Observed<string>, 
+/**
+ * System serial number (at most 128 bytes).
+ */
+serial_number: Observed<string>, 
+/**
+ * BIOS / UEFI release info.
+ */
+bios: Observed<BiosInfo>, 
+/**
+ * Processor details.
+ */
+cpu: Observed<CpuInfo>, 
+/**
+ * Physical memory summary.
+ */
+memory: Observed<MemoryInfo>, 
+/**
+ * Physical disks with SMART health (at most 64, sorted).
+ */
+disks: Observed<Array<PhysicalDisk>>, 
+/**
+ * Logical volumes with BitLocker state (at most 64, sorted).
+ */
+volumes: Observed<Array<VolumeInfo>>, 
+/**
+ * TPM state.
+ */
+tpm: Observed<TpmInfo>, 
+/**
+ * Firmware and Secure Boot state.
+ */
+firmware: Observed<FirmwareInfo>, };
+
+export type OsDetail = { 
+/**
+ * OS family (`windows`, `macos`, `linux`).
+ */
+family: OsFamily, 
+/**
+ * Product name (at most 128 bytes).
+ */
+name: string, 
+/**
+ * Version string (at most 128 bytes).
+ */
+version: string, 
+/**
+ * Feature release display version such as `24H2` or `22H2` (at most 64 bytes).
+ */
+display_version?: string, 
+/**
+ * Build number text such as `26100` or `19045` (at most 128 bytes).
+ */
+build: string, 
+/**
+ * Update Build Revision (UBR) integer, when reported on Windows.
+ */
+ubr?: number, 
+/**
+ * Edition name such as `Pro`, `Enterprise`, `IoT Enterprise LTSC` (at most 128 bytes).
+ */
+edition: string, 
+/**
+ * Processor architecture.
+ */
+arch: Arch, };
+
+export type ActivationStatus = "licensed" | "unlicensed" | "grace" | "notification" | "extended_grace" | "unknown";
+
+export type LicenseChannel = "oem" | "retail" | "volume_kms" | "volume_mak" | "subscription" | "unknown";
+
+export type OsActivation = { 
+/**
+ * Activation status.
+ */
+status: ActivationStatus, 
+/**
+ * Licensing channel.
+ */
+license_channel: LicenseChannel, 
+/**
+ * Non-secret licensing description (at most 128 bytes).
+ */
+description?: string, };
+
+export type JoinKind = "workgroup" | "active_directory" | "entra_id" | "hybrid_entra_id" | "unknown";
+
+export type DirectoryJoin = { 
+/**
+ * Workgroup, Active Directory, Entra ID or hybrid.
+ */
+kind: JoinKind, 
+/**
+ * Active Directory DNS domain name (at most 255 bytes), when domain-joined.
+ */
+domain_name?: string, 
+/**
+ * Microsoft Entra tenant UUID, when Entra-joined.
+ */
+entra_tenant_id?: string, 
+/**
+ * Workgroup name (at most 128 bytes), when in a workgroup.
+ */
+workgroup_name?: string, };
+
+export type PendingRebootReason = "cbs" | "computer_rename" | "domain_join" | "file_rename" | "other" | "windows_update";
+
+export type PendingReboot = { 
+/**
+ * Whether a reboot is pending.
+ */
+required: boolean, 
+/**
+ * Sorted, deduplicated reasons (empty when `required == false`).
+ */
+reasons: Array<PendingRebootReason>, };
+
+export type OsInventory = { 
+/**
+ * Machine hostname (at most 255 bytes; untrusted display data, PR-66).
+ */
+hostname: string, 
+/**
+ * Operating system identity and build.
+ */
+os: OsDetail, 
+/**
+ * Activation status.
+ */
+activation: Observed<OsActivation>, 
+/**
+ * Domain, Entra or workgroup join state.
+ */
+join: Observed<DirectoryJoin>, 
+/**
+ * Boot timestamp in Unix milliseconds (constant for the boot session, PR-15).
+ */
+boot_time_ms: Observed<number>, 
+/**
+ * Pending reboot state and reasons.
+ */
+pending_reboot: Observed<PendingReboot>, 
+/**
+ * Machine timezone (same shape as `hello.timezone`, PR-65).
+ */
+timezone: Timezone, 
+/**
+ * D-9 / PR-67 capability flags (at most 64).
+ */
+capabilities: Record<string, Capability>, };
+
+export type AdapterKind = "ethernet" | "loopback" | "other" | "tunnel" | "virtual" | "wifi";
+
+export type AdapterStatus = "disconnected" | "down" | "unknown" | "up";
+
+export type NetworkAdapter = { 
+/**
+ * Interface name (1..=128 bytes).
+ */
+name: string, 
+/**
+ * Adapter description / hardware name (at most 256 bytes).
+ */
+description?: string, 
+/**
+ * Canonical lowercase colon-separated MAC address (`xx:xx:xx:xx:xx:xx`), when present.
+ */
+mac_address?: string, 
+/**
+ * Interface kind.
+ */
+kind: AdapterKind, 
+/**
+ * Link status.
+ */
+status: AdapterStatus, 
+/**
+ * Whether DHCP is enabled, when known.
+ */
+dhcp_enabled?: boolean, 
+/**
+ * Sorted, deduplicated IPv4 addresses or CIDRs (at most 32, each 1..=64 bytes).
+ */
+ipv4_addresses: Array<string>, 
+/**
+ * Sorted, deduplicated IPv6 addresses or CIDRs (at most 32, each 1..=64 bytes).
+ */
+ipv6_addresses: Array<string>, 
+/**
+ * Sorted, deduplicated default gateways (at most 16, each 1..=64 bytes).
+ */
+gateways: Array<string>, 
+/**
+ * Sorted, deduplicated DNS servers (at most 16, each 1..=64 bytes).
+ */
+dns_servers: Array<string>, 
+/**
+ * Whether the network is metered, when reported.
+ */
+metered?: boolean, };
+
+export type NetworkInventory = { 
+/**
+ * Network adapters (at most 64, sorted).
+ */
+adapters: Observed<Array<NetworkAdapter>>, };
+
+export type SoftwareScope = "machine" | "unknown" | "user";
+
+export type SoftwareArch = "aarch64" | "neutral" | "unknown" | "x86" | "x86_64";
+
+export type SoftwareSource = "msi" | "msix" | "other" | "registry_uninstall" | "winget";
+
+export type SoftwarePackage = { 
+/**
+ * Product display name (1..=256 bytes).
+ */
+name: string, 
+/**
+ * Installed version text (0..=128 bytes; empty when the installer recorded none).
+ */
+version: string, 
+/**
+ * Publisher / vendor name (at most 256 bytes).
+ */
+publisher?: string, 
+/**
+ * UTC midnight of install date in Unix milliseconds (PR-15), when reported.
+ */
+install_date_ms?: number, 
+/**
+ * Machine-wide or per-user scope.
+ */
+scope: SoftwareScope, 
+/**
+ * Package architecture.
+ */
+arch: SoftwareArch, 
+/**
+ * Discovery source.
+ */
+source: SoftwareSource, 
+/**
+ * Account name for `scope == user` installs (at most 128 bytes; always absent for `machine`).
+ */
+account_name?: string, 
+/**
+ * Account SID for `scope == user` installs (at most 128 bytes; always absent for `machine`).
+ */
+account_sid?: string, };
+
+export type UnloadedProfilesSummary = { 
+/**
+ * Whether unloaded user hives were scanned cleanly, partially, denied or unavailable.
+ */
+status: ObservationStatus, 
+/**
+ * Number of unloaded user profiles successfully inspected.
+ */
+scanned_count: number, 
+/**
+ * Number of unloaded user profiles that could not be loaded or read.
+ */
+failed_count: number, 
+/**
+ * Diagnostic explanation when partial, denied, unavailable or not applicable (at most 256 bytes).
+ */
+detail?: string, };
+
+export type SoftwareInventory = { 
+/**
+ * Installed software packages (at most 4,096, sorted).
+ */
+packages: Observed<Array<SoftwarePackage>>, 
+/**
+ * Status of unloaded user profile inspection.
+ */
+unloaded_profiles: UnloadedProfilesSummary, };
+
+export type ServiceState = "running" | "stopped" | "start_pending" | "stop_pending" | "paused" | "unknown";
+
+export type ServiceStartType = "auto" | "auto_delayed" | "manual" | "disabled" | "boot" | "system" | "unknown";
+
+export type ServiceInfo = { 
+/**
+ * Internal service name (1..=256 bytes).
+ */
+name: string, 
+/**
+ * Human-readable display name (0..=256 bytes).
+ */
+display_name: string, 
+/**
+ * Current service state.
+ */
+state: ServiceState, 
+/**
+ * Configured start type.
+ */
+start_type: ServiceStartType, 
+/**
+ * Service logon account name (at most 128 bytes; never a password, IN-12).
+ */
+account?: string, 
+/**
+ * Executable path only, with command-line arguments stripped (at most 512 bytes, IN-12).
+ */
+executable_path?: string, };
+
+export type ServicesInventory = { 
+/**
+ * OS services (at most 2,048, sorted by `name`).
+ */
+services: Observed<Array<ServiceInfo>>, };
+
+export type PrincipalType = "domain_user" | "entra_user" | "group" | "local_user" | "unknown" | "well_known";
+
+export type AccountSource = "active_directory" | "entra_id" | "local_sam" | "unknown";
+
+export type LocalAdmin = { 
+/**
+ * Account name (1..=256 bytes).
+ */
+name: string, 
+/**
+ * Security Identifier (at most 128 bytes), when resolved.
+ */
+sid?: string, 
+/**
+ * Principal kind.
+ */
+principal_type: PrincipalType, 
+/**
+ * Whether the account is enabled, when applicable and readable.
+ */
+enabled?: boolean, 
+/**
+ * Account authority.
+ */
+source: AccountSource, };
+
+export type SessionKind = "console" | "other" | "rdp";
+
+export type SessionState = "active" | "disconnected" | "locked" | "unknown";
+
+export type SignedInUser = { 
+/**
+ * Username (1..=128 bytes).
+ */
+username: string, 
+/**
+ * Domain or machine name (at most 128 bytes).
+ */
+domain?: string, 
+/**
+ * Security Identifier (at most 128 bytes).
+ */
+sid?: string, 
+/**
+ * Console, RDP or other session kind.
+ */
+session_kind: SessionKind, 
+/**
+ * Session state.
+ */
+session_state: SessionState, 
+/**
+ * Session logon time in Unix milliseconds (PR-15), when reported.
+ */
+logon_time_ms?: number, };
+
+export type LastSignedInUser = { 
+/**
+ * Username (1..=128 bytes).
+ */
+username: string, 
+/**
+ * Domain or machine name (at most 128 bytes).
+ */
+domain?: string, 
+/**
+ * Security Identifier (at most 128 bytes).
+ */
+sid?: string, 
+/**
+ * Last logon time in Unix milliseconds (PR-15), when reported.
+ */
+last_logon_ms?: number, };
+
+export type LastSignedInRecord = { 
+/**
+ * The last signed-in user, or `null` if no user logon record exists on the machine.
+ */
+user: LastSignedInUser | null, };
+
+export type AccountsInventory = { 
+/**
+ * Local Administrators group members (at most 256, sorted).
+ */
+local_administrators: Observed<Array<LocalAdmin>>, 
+/**
+ * Currently signed-in sessions (at most 128, sorted).
+ */
+signed_in_users: Observed<Array<SignedInUser>>, 
+/**
+ * Last signed-in user record.
+ */
+last_signed_in_user: Observed<LastSignedInRecord>, };
+
+export type ReadinessCheckStatus = "pass" | "fail" | "unknown" | "not_applicable";
+
+export type ReadinessCheck = { 
+/**
+ * Pass, fail, unknown or not applicable.
+ */
+status: ReadinessCheckStatus, 
+/**
+ * Concise observed hardware value such as `TPM 2.0` or `16384 MiB` (at most 128 bytes).
+ */
+observed?: string, 
+/**
+ * Additional context or failure reason (at most 256 bytes).
+ */
+detail?: string, };
+
+export type Windows11Checks = { 
+/**
+ * TPM 2.0 present and enabled.
+ */
+tpm_2_0: ReadinessCheck, 
+/**
+ * UEFI firmware capable of Secure Boot.
+ */
+uefi_secure_boot: ReadinessCheck, 
+/**
+ * Supported 64-bit processor (≥ 1 GHz, ≥ 2 cores, supported model).
+ */
+cpu_supported: ReadinessCheck, 
+/**
+ * Physical RAM ≥ 4 GiB.
+ */
+memory_4gib: ReadinessCheck, 
+/**
+ * System storage ≥ 64 GB.
+ */
+storage_64gb: ReadinessCheck, };
+
+export type Windows11Readiness = { 
+/**
+ * `true` on Windows 10; `false` on Windows 11, Windows Server, macOS and Linux.
+ */
+applicable: boolean, 
+/**
+ * Overall hardware eligibility (`not_applicable` when `applicable == false`).
+ */
+eligible: TriState, 
+/**
+ * Individual check outcomes.
+ */
+checks: Windows11Checks, 
+/**
+ * Optional explanation (e.g. `already_windows_11` or `windows_server`; at most 256 bytes).
+ */
+detail?: string, };
+
+export type EsuStatus = "activated" | "expired" | "absent" | "unknown" | "not_applicable";
+
+export type EsuReadiness = { 
+/**
+ * `true` on Windows 10 editions where ESU applies; `false` elsewhere.
+ */
+applicable: boolean, 
+/**
+ * Explicit licence status.
+ */
+status: EsuStatus, 
+/**
+ * ESU year (`1`, `2` or `3`) when `status` is `activated` or `expired`; absent otherwise.
+ */
+licensed_year?: number, 
+/**
+ * Observed public Windows Software Licensing Activation ID UUID, when present.
+ */
+activation_id?: string, 
+/**
+ * Optional diagnostic explanation (at most 256 bytes).
+ */
+detail?: string, };
+
+export type SecureBootServicingStatus = "not_started" | "in_progress" | "updated" | "unknown" | "not_applicable";
+
+export type SecureBoot2023Readiness = { 
+/**
+ * Whether the machine's UEFI firmware supports Secure Boot / 2023 CA updates.
+ */
+firmware_capable: TriState, 
+/**
+ * Whether `Windows UEFI CA 2023` is actually present in the UEFI `db`.
+ */
+certificates_present: TriState, 
+/**
+ * Windows Secure Boot servicing status (`UEFICA2023Status`).
+ */
+servicing_status: SecureBootServicingStatus, 
+/**
+ * Non-zero `UEFICA2023Error` code, when reported.
+ */
+error_code?: number, 
+/**
+ * Optional diagnostic detail (at most 256 bytes).
+ */
+detail?: string, };
+
+export type ReadinessInventory = { 
+/**
+ * Windows 11 hardware eligibility.
+ */
+windows_11: Windows11Readiness, 
+/**
+ * Windows 10 ESU licence entitlement.
+ */
+esu: EsuReadiness, 
+/**
+ * 2023 Secure Boot certificate readiness.
+ */
+secure_boot_2023: SecureBoot2023Readiness, };
+
+export type InventorySectionData = { "section": "hardware", "data": HardwareInventory } | { "section": "os", "data": OsInventory } | { "section": "network", "data": NetworkInventory } | { "section": "software", "data": SoftwareInventory } | { "section": "services", "data": ServicesInventory } | { "section": "accounts", "data": AccountsInventory } | { "section": "readiness", "data": ReadinessInventory };
+
+export type InventorySectionSnapshot<T> = { 
+/**
+ * Monotonic per-device, per-section generation.
+ */
+generation: number, 
+/**
+ * Domain-separated SHA-256 of the canonical section bytes (IN-6).
+ */
+section_sha256: string, 
+/**
+ * Endpoint collection time in Unix milliseconds (IN-10).
+ */
+collected_at_ms: number, 
+/**
+ * Whether `collected_at_ms` came from the PR-53 server estimate or the device's wall clock (IN-10).
+ */
+time_source: InventoryTimeSource, 
+/**
+ * Server receipt time in Unix milliseconds (IN-10).
+ */
+received_at_ms: number, 
+/**
+ * The section's typed inventory payload.
+ */
+data: T, };
+
+export type DeviceInventory = { 
+/**
+ * The device's identifier.
+ */
+device_id: string, 
+/**
+ * Its site.
+ */
+site_id: string, 
+/**
+ * Whether the device holds an active channel on the server's current presence epoch (MT-40).
+ */
+connected: boolean, 
+/**
+ * When the server last heard from the device, or `null`.
+ */
+last_seen_ms: number | null, 
+/**
+ * Latest `hardware` section, or `null`.
+ */
+hardware: InventorySectionSnapshot<HardwareInventory> | null, 
+/**
+ * Latest `os` section, or `null`.
+ */
+os: InventorySectionSnapshot<OsInventory> | null, 
+/**
+ * Latest `network` section, or `null`.
+ */
+network: InventorySectionSnapshot<NetworkInventory> | null, 
+/**
+ * Latest `software` section, or `null`.
+ */
+software: InventorySectionSnapshot<SoftwareInventory> | null, 
+/**
+ * Latest `services` section, or `null`.
+ */
+services: InventorySectionSnapshot<ServicesInventory> | null, 
+/**
+ * Latest `accounts` section, or `null`.
+ */
+accounts: InventorySectionSnapshot<AccountsInventory> | null, 
+/**
+ * Latest `readiness` section, or `null`.
+ */
+readiness: InventorySectionSnapshot<ReadinessInventory> | null, };
+
+export type InventorySnapshot = { 
+/**
+ * Monotonic per-device, per-section generation.
+ */
+generation: number, 
+/**
+ * Domain-separated SHA-256 of the canonical section bytes (IN-6).
+ */
+section_sha256: string, 
+/**
+ * Endpoint collection time in Unix milliseconds (IN-10).
+ */
+collected_at_ms: number, 
+/**
+ * Source clock classification (IN-10).
+ */
+time_source: InventoryTimeSource, 
+/**
+ * Server receipt time in Unix milliseconds (IN-10).
+ */
+received_at_ms: number, 
+/**
+ * Tagged section payload.
+ */
+payload: InventorySectionData, };
+
+export type DeviceInventorySection = { 
+/**
+ * The device's identifier.
+ */
+device_id: string, 
+/**
+ * Which section was requested.
+ */
+section: InventorySection, 
+/**
+ * Latest stored snapshot for this section, or `null` if never reported.
+ */
+snapshot: InventorySnapshot | null, };
+
+export type InventoryHistoryEntry = { 
+/**
+ * Opaque history entry identifier (also the pagination cursor).
+ */
+id: string, 
+/**
+ * Which section changed.
+ */
+section: InventorySection, 
+/**
+ * Generation at which this change was recorded.
+ */
+generation: number, 
+/**
+ * Domain-separated SHA-256 of the canonical section bytes (IN-6).
+ */
+section_sha256: string, 
+/**
+ * Endpoint collection time in Unix milliseconds (IN-10).
+ */
+collected_at_ms: number, 
+/**
+ * Source clock classification (IN-10).
+ */
+time_source: InventoryTimeSource, 
+/**
+ * Server receipt time in Unix milliseconds (IN-10).
+ */
+received_at_ms: number, 
+/**
+ * Tagged section payload recorded at this revision.
+ */
+payload: InventorySectionData, };
+
+export type SoftwareSearchHit = { 
+/**
+ * Opaque row identifier (used as pagination cursor `after`, never endpoint text, IN-13).
+ */
+id: string, 
+/**
+ * The device that reported this package.
+ */
+device_id: string, 
+/**
+ * Endpoint-reported hostname, or `null`.
+ */
+hostname: string | null, 
+/**
+ * The device's site.
+ */
+site_id: string, 
+/**
+ * The site's name.
+ */
+site_name: string, 
+/**
+ * Whether the device is currently connected (MT-40).
+ */
+connected: boolean, 
+/**
+ * The matched installed software package.
+ */
+package: SoftwarePackage, 
+/**
+ * Endpoint collection time of the `software` section in Unix milliseconds (IN-10).
+ */
+collected_at_ms: number, 
+/**
+ * Source clock classification (IN-10).
+ */
+time_source: InventoryTimeSource, 
+/**
+ * Server receipt time of the `software` section in Unix milliseconds (IN-10).
+ */
+received_at_ms: number, };

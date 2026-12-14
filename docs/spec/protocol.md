@@ -2,7 +2,7 @@
 
 How an OwnRMM agent talks to the server: enrollment, the authenticated channel, every message on it, the limits on each, and the release manifest an agent accepts updates from. `ownrmm-proto` (`P0.5`) is built from this document, then the server's agent channel (`P1.3`, `P1.4`) and the agent (`P1.5`).
 
-**Status:** written 2026-12-10 for `P0.4`. `ownrmm-proto` implements wire types and checks, not either peer. PR-145 to PR-152 were added on 2026-12-12 and read independently on 2026-12-13 (`P1.2r`). The frames they needed, the job's states on the server, the order of cancellation and the deadlines are PR-153 to PR-158, written and read on 2026-12-13 (`P1.4a`); `ownrmm-proto` holds the frames, and neither peer is built yet. The original second pass is done; its corrections are listed [at the end](#second-pass), followed by [what was added after it](#after-the-second-pass), by [the amendments of 2026-12-12 with their reading](#review-amendments--2026-12-12), by [the job contract with its reading](#the-job-contract--2026-12-13-p14a) and by [the tenant lifecycle and enrollment contracts](#tenant-lifecycle-and-enrollment-contracts--2026-12-14-p13a) (`P1.3a`, PR-159 to PR-162).
+**Status:** written 2026-12-10 for `P0.4`. `ownrmm-proto` implements wire types and checks, not either peer. PR-145 to PR-152 were added on 2026-12-12 and read independently on 2026-12-13 (`P1.2r`). The frames they needed, the job's states on the server, the order of cancellation and the deadlines are PR-153 to PR-158, written and read on 2026-12-13 (`P1.4a`); `ownrmm-proto` holds the frames, and neither peer is built yet. The original second pass is done; its corrections are listed [at the end](#second-pass), followed by [what was added after it](#after-the-second-pass), by [the amendments of 2026-12-12 with their reading](#review-amendments--2026-12-12), by [the job contract with its reading](#the-job-contract--2026-12-13-p14a), by [the tenant lifecycle and enrollment contracts](#tenant-lifecycle-and-enrollment-contracts--2026-12-14-p13a) (`P1.3a`, PR-159 to PR-162), and by [the inventory contract](#inventory--2026-12-14-p16a) (`P1.6a`, PR-163 to PR-167, paired with [inventory.md](inventory.md)).
 
 **How to read it.** Every rule has an identifier (`PR-1`, `PR-2`, ...). An identifier never changes and is never reused: a new rule takes the next free number wherever it is placed, and a withdrawn rule keeps its number with the word *withdrawn*. A test that proves a rule names it. "Must" and "never" are requirements on an implementation; a peer that breaks one is handled as the rule says, not trusted.
 
@@ -20,7 +20,7 @@ How an OwnRMM agent talks to the server: enrollment, the authenticated channel, 
 
 The other specs this one meets: [threat-model.md](threat-model.md) says what each control here is for, and [multi-tenancy.md](multi-tenancy.md) says how the server looks up a token or a device key before it knows the tenant.
 
-Contents: [1. Roles and words](#1-roles-and-words) · [2. Transport](#2-transport) · [3. Encoding](#3-encoding) · [4. Signatures](#4-signatures) · [5. Enrollment](#5-enrollment) · [6. The channel and its handshake](#6-the-channel-and-its-handshake) · [7. Frames](#7-frames) · [8. Liveness](#8-liveness) · [9. Capabilities](#9-capabilities) · [10. Jobs](#10-jobs) · [11. Output](#11-output) · [12. Policy delivery](#12-policy-delivery) · [13. Updates and the release manifest](#13-updates-and-the-release-manifest) · [14. Reconnection](#14-reconnection) · [15. Revocation](#15-revocation) · [16. Limits](#16-limits) · [17. Errors and close codes](#17-errors-and-close-codes) · [18. Versions and compatibility](#18-versions-and-compatibility) · [19. Reserved for later phases](#19-reserved-for-later-phases) · [Second pass](#second-pass) · [After the second pass](#after-the-second-pass) · [Review amendments](#review-amendments--2026-12-12) · [The job contract](#the-job-contract--2026-12-13-p14a) · [Tenant lifecycle and enrollment contracts](#tenant-lifecycle-and-enrollment-contracts--2026-12-14-p13a)
+Contents: [1. Roles and words](#1-roles-and-words) · [2. Transport](#2-transport) · [3. Encoding](#3-encoding) · [4. Signatures](#4-signatures) · [5. Enrollment](#5-enrollment) · [6. The channel and its handshake](#6-the-channel-and-its-handshake) · [7. Frames](#7-frames) · [8. Liveness](#8-liveness) · [9. Capabilities](#9-capabilities) · [10. Jobs](#10-jobs) · [11. Output](#11-output) · [12. Policy delivery](#12-policy-delivery) · [13. Updates and the release manifest](#13-updates-and-the-release-manifest) · [14. Reconnection](#14-reconnection) · [15. Revocation](#15-revocation) · [16. Limits](#16-limits) · [17. Errors and close codes](#17-errors-and-close-codes) · [18. Versions and compatibility](#18-versions-and-compatibility) · [19. Reserved for later phases](#19-reserved-for-later-phases) · [Second pass](#second-pass) · [After the second pass](#after-the-second-pass) · [Review amendments](#review-amendments--2026-12-12) · [The job contract](#the-job-contract--2026-12-13-p14a) · [Tenant lifecycle and enrollment contracts](#tenant-lifecycle-and-enrollment-contracts--2026-12-14-p13a) · [Inventory](#inventory--2026-12-14-p16a)
 
 ---
 
@@ -205,6 +205,8 @@ Enrollment turns a short-lived token into a device record that holds the agent's
   | `job.start_request` | agent → server | ask for a job's one start grant (PR-153). Feature `job.start-grant` |
   | `job.start_grant` | server → agent | the grant (PR-153). Feature `job.start-grant` |
   | `job.start_refusal` | server → agent | the job must not start (PR-154). Feature `job.start-grant` |
+  | `inventory.chunk` | agent → server | one bounded chunk of an inventory section (PR-163). Feature `inventory.v1` |
+  | `inventory.ack` | server → agent | acknowledgment of a chunk or completed section (PR-164). Feature `inventory.v1` |
   | `policy.set` | server → agent | the device's compiled policy ([section 12](#12-policy-delivery)) |
   | `policy.ack` | agent → server | reply to `policy.set` |
   | `update.offer` | server → agent | a signed release manifest ([section 13](#13-updates-and-the-release-manifest)) |
@@ -570,6 +572,8 @@ Only the fields of PR-140 travel in `welcome.limits`. Other limits below apply i
 | Output kept for one job | `output_cap_bytes`, at most 262,144 (Q-11) | the agent discards the rest |
 | Output piece; unacknowledged output for one job | 16,384 bytes; 65,536 bytes | the frame is invalid; the agent waits |
 | Compiled policy document | 256 KiB | `invalid` |
+| Inventory section (assembled canonical JSON) | 1 MiB (1,048,576 bytes), at most 32 chunks of 1..=32,768 raw bytes | `inventory.ack` `rejected` (`size_mismatch` / `invalid_payload`) or `error` `invalid` (PR-163) |
+| Incomplete multi-chunk inventory assemblies | 1 per connection, 64 server-wide, 30 s assembly timeout from first chunk | `inventory.ack` `rejected` (`assembly_busy`) or partial buffer dropped (PR-165) |
 | Release manifest payload; release file | 4 KiB; 64 MiB | the offer is refused |
 | `error` frames a side has had to send to one peer | 10 a minute | that side closes with `4400` |
 | `policy.set` to one device | 1 a minute | the server waits |
@@ -614,7 +618,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines one feature, `job.start-grant` (PR-153).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines two features: `job.start-grant` (PR-153) and `inventory.v1` (PR-163).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -624,7 +628,7 @@ These are named here so that v1 leaves room for them. Each is specified, as a fe
 
 | Area | Step | What v1 already fixes |
 | --- | --- | --- |
-| Inventory | `P1.6` | sent by the agent in frames of type `inventory.*`, in sections small enough for the frame limit |
+| Inventory | `P1.6` | specified in `P1.6a` as feature `inventory.v1` (`inventory.chunk`, `inventory.ack`; PR-163 to PR-167 and [inventory.md](inventory.md)) |
 | Compliance and drift reports | `P2.1`, `P2.2` | frames of type `policy.report`; the policy document's own format |
 | Metrics beyond the heartbeat | `P2.6` | nothing |
 | Interactive terminal | `P4.3` | frames of type `terminal.*`; a session is a job-like object with an author and an audit entry; no transcript is kept (Q-11) |
@@ -896,3 +900,46 @@ Paired with [multi-tenancy.md](multi-tenancy.md#tenant-lifecycle-sites-devices-a
 ### Independent reading · 2026-12-14 (`P1.3a`)
 
 Read together with [multi-tenancy.md](multi-tenancy.md#independent-reading--2026-12-14-p13a) by the same fresh-context reader (Q-87). Corrections applied here: moved the two orphaned `P1.4a` bullets back above this section; fixed PR-160 so a displaced connection in its 5-second ping window stops handling frames immediately and is closed with `4403` on revocation, archive or PR-134 failure; made PR-159's refusal check order, `EnrollPayload` persistence and lockout window/ordering explicit; made PR-160's `last_duplicate_audit_at` update on alert open, dual-trigger deduplication, saturating `occurrences` and bounded memory map explicit; and noted PR-161's read-only fast path that skips a write transaction when less than an hour has elapsed since the last failed-handshake audit entry.
+
+## Inventory · 2026-12-14 (`P1.6a`)
+
+Paired with [inventory.md](inventory.md) (`IN-1` to `IN-15`) and [multi-tenancy.md](multi-tenancy.md#inventory-storage-and-routes--2026-12-14-p16a) (`MT-107` to `MT-110`). No existing frame of version 1 changed: inventory is negotiated as an optional v1 feature (`inventory.v1`, PR-122) adding two frame types (`inventory.chunk` and `inventory.ack`).
+
+- **PR-163.** *Feature `inventory.v1` and `inventory.chunk` (IN-1, IN-5 to IN-8, PR-122).* Both peers announce `inventory.v1` in `hello.features` and `welcome.features` when they support it. On a connection where `inventory.v1` is in force, the agent sends each changed (or daily full-refresh) inventory section split into 1 to 32 `inventory.chunk` frames:
+
+  | Member | Value |
+  | --- | --- |
+  | `section` | one of `hardware`, `os`, `network`, `software`, `services`, `accounts`, `readiness` (IN-1) |
+  | `generation` | strictly monotonic per-device, per-section integer ≥ 1 (IN-9) |
+  | `section_sha256` | SHA-256 of `ownrmm.v1.inventory.<section>\0<canonical_bytes>` (IN-6) |
+  | `total_bytes` | complete canonical section length in bytes: 1 to 1,048,576 (1 MiB) |
+  | `chunk_count` | total chunks for this section: 1 to 32 |
+  | `chunk_index` | 0-based index of this chunk (`0..chunk_count`) |
+  | `collected_at_ms` | endpoint collection time in Unix milliseconds (PR-15, IN-10) |
+  | `time_source` | `server_estimate` (PR-53) or `device_wall_clock` (IN-10) |
+  | `data` | base64url bytes (PR-13): 1 to 32,768 raw bytes |
+
+  A chunk whose `chunk_count == 1` must have `data.len() == total_bytes`; a multi-chunk frame must satisfy `chunk_count <= total_bytes <= chunk_count * 32,768` and `data.len() <= total_bytes - (chunk_count - 1)`. Any violation makes the frame `invalid` (PR-57).
+
+- **PR-164.** *`inventory.ack` (IN-9).* The server answers every valid `inventory.chunk` with `inventory.ack`, setting `re` to the chunk's `seq`:
+
+  | Member | Value |
+  | --- | --- |
+  | `section` | the chunk's section |
+  | `generation` | the chunk's generation |
+  | `section_sha256` | the chunk's section hash |
+  | `status` | `chunk_received`, `accepted`, `unchanged`, `stale`, or `rejected` |
+  | `missing_chunks` | required (non-empty, sorted ascending, unique, each `< 32`) when `status == chunk_received`; absent otherwise |
+  | `accepted_generation` | equal to `generation` on `accepted` and `unchanged`, and optionally present on `stale` (the server's currently stored generation) |
+  | `accepted_sha256` | present on `stale` when the server holds a committed section; absent otherwise |
+  | `reason` | required on `rejected` (`hash_mismatch`, `size_mismatch`, `invalid_payload`, `inconsistent_chunk`, `assembly_busy`, `archived_tenant`); absent otherwise |
+
+- **PR-165.** *Bounded reassembly and idempotency (IN-7, IN-9, TM-10).* The server buffers at most one incomplete multi-chunk section per connection (and at most 64 server-wide), dropping an incomplete buffer 30 seconds after its first chunk arrived (not refreshed by subsequent chunks). Single-chunk sections require no buffer; if a multi-chunk assembly is active for the same section, a lower-generation single chunk replies `stale`, an equal-generation one drops the buffer and replies `inconsistent_chunk`, and a higher-generation one supersedes the buffer. Out-of-order chunks within the same `(section, generation)` reassemble cleanly; identical duplicate chunks are idempotent; conflicting metadata or differing duplicate chunk bytes discard the buffer and reply `rejected` (`inconsistent_chunk`); impossible running byte totals fail fast with `size_mismatch`. On completion the server verifies `total_bytes`, `section_sha256` (IN-6), typed schema bounds (IN-14) and canonical round-trip (IN-7) before committing. A section arriving with `generation == stored_generation` and `section_sha256 == stored_sha256` writes nothing and replies `unchanged`; a newer generation whose `section_sha256` equals `stored_sha256` updates `generation` and timestamps without appending a duplicate history entry and replies `unchanged`; an older generation (or equal generation with a different hash) writes nothing and replies `stale`.
+
+- **PR-166.** *Time at the source (IN-10, PR-53, PR-146).* The server stores `collected_at_ms` and `time_source` beside its own `received_at_ms` and never trusts `collected_at_ms` to accept, reject or order inventory. Neither timestamp enters the canonical bytes or `section_sha256`.
+
+- **PR-167.** *Compatibility (PR-122, PR-149, IN-15).* Neither peer sends `inventory.chunk` or `inventory.ack` unless both announced `inventory.v1`. A receiver that reads either frame when `inventory.v1` is not in force answers `error` with `not_allowed` and keeps the connection open. `inventory.v1` is independent of `job.start-grant`; base v1 frames (`01.json` to `22.json`) are unchanged byte-for-byte.
+
+### Independent reading · 2026-12-14 (`P1.6a`)
+
+Read together with [inventory.md](inventory.md#independent-reading--2026-12-14-p16a) and [multi-tenancy.md](multi-tenancy.md#inventory-storage-and-routes--2026-12-14-p16a) by the same fresh-context reader (Q-87). Corrections applied here: fixed the single-chunk vs. active multi-chunk generation comparison in PR-165, tightened multi-chunk `data.len()` and running byte-count checks in PR-163/PR-165, tightened `accepted_generation == generation` on `accepted`/`unchanged` in PR-164, and aligned the 30-second timeout wording to "assembly timeout from first chunk".
