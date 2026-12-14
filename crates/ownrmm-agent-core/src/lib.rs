@@ -3,4 +3,11 @@
 //!
 //! This crate holds no operating-system code. The backends live in `ownrmm-agent`, under `src/os/`.
 
+pub mod clock;
+pub mod retry;
 pub mod tls;
+pub mod transport;
+pub mod ws;
+
+#[cfg(test)]
+mod tests;

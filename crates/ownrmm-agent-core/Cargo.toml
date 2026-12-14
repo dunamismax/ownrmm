@@ -8,10 +8,21 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Allows tests and lab builds to pass a development certificate authority root
+# explicitly (PR-3). No release build enables it.
+dev-ca = []
+
 [dependencies]
 ownrmm-proto.workspace = true
 ownrmm-policy.workspace = true
 rustls.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
 
 [lints]
 workspace = true

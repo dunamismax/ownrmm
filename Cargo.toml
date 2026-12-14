@@ -62,13 +62,14 @@ getrandom = "=0.4.4"
 hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", default-features = false, features = ["service", "tokio"] }
 
-# Operators' credentials (P1.2), in ownrmm-db alone, so that the server and the
-# operator tool keep them the same way. Server side only, as above. Each is taken
-# without its random-source feature: a salt, a nonce and a seed are bytes the
-# caller draws and passes in. argon2 hashes a password (Argon2id, RFC 9106);
-# chacha20poly1305 seals what must be read back (XChaCha20-Poly1305); hmac and
-# sha1 compute a TOTP code (RFC 6238), and are in the tree already through sqlx;
-# subtle compares a code or a hash in constant time.
+# Operators' credentials (P1.2), in ownrmm-db, so that the server and the
+# operator tool keep them the same way (`sha1` is also used by ownrmm-agent-core
+# for RFC 6455 Sec-WebSocket-Accept since P1.5b; the rest are server side only).
+# Each is taken without its random-source feature: a salt, a nonce and a seed
+# are bytes the caller draws and passes in. argon2 hashes a password (Argon2id,
+# RFC 9106); chacha20poly1305 seals what must be read back (XChaCha20-Poly1305);
+# hmac and sha1 compute a TOTP code (RFC 6238), and are in the tree already
+# through sqlx; subtle compares a code or a hash in constant time.
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 hmac = "=0.13.0"
@@ -96,6 +97,10 @@ rsa = { version = "=0.10.0", default-features = false, features = ["pkcs1v15"] }
 # also turns on aws-lc-rs's `prebuilt-nasm`; .cargo/config.toml refuses the
 # objects that would allow, and the search for an installed AWS-LC.
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+# Mozilla's CA root certificates compiled into the agent (P1.5b, PR-3, D-10), in
+# ownrmm-agent-core alone. Adds only rustls-pki-types (already in the agent's
+# tree) and zero C code. License is CDLA-Permissive-2.0.
+webpki-roots = "=1.0.12"
 
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"

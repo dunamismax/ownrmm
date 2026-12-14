@@ -6,11 +6,14 @@ Add the row in the commit that adds the dependency. A dependency with no row her
 
 ## Direct dependencies
 
-One, since `P1.5a` (2026-12-13).
+Four, since `P1.5b` (2026-12-14).
 
 | Crate | Used by | Why the agent needs it | What it brings in | Considered instead |
 | --- | --- | --- | --- | --- |
 | `rustls` | `ownrmm-agent-core` | The agent's TLS (D-10): one TLS 1.3 client that is the same on every operating system, verifies the server against roots the agent is given, and never reads a machine's trust store. Taken with `std` and `aws_lc_rs` alone: without `tls12` nothing older than TLS 1.3 is compiled in (PR-2) | `rustls-pki-types`, `rustls-webpki`, `untrusted`, `once_cell`, the provider below, and `subtle` and `zeroize`, which were here already | The operating system's TLS (Schannel, Secure Transport, OpenSSL): D-10 rules it out, and `scripts/check-workspace.sh` refuses each crate that reaches one. Writing TLS here: not something to write at all |
+| `webpki-roots` | `ownrmm-agent-core` | The compiled-in Mozilla CA root program (PR-3, D-10), pinned at build time so every endpoint verifies server certificates against the same root set without touching the machine's trust store | Nothing new (`rustls-pki-types`, already in the tree through `rustls`) | Hand-maintaining a PEM bundle in the repository: drifts silently from Mozilla's root program and adds parser code. OS trust store crates (`rustls-native-certs`, `rustls-platform-verifier`): forbidden by D-10 |
+| `sha1` | `ownrmm-agent-core` | Computes RFC 6455's `Sec-WebSocket-Accept` handshake digest (`SHA-1(key || GUID)`) for the agent's WebSocket channel (PR-42). Used for nothing else in the agent | Nothing new (`cfg-if`, `cpufeatures`, `digest`, already in the tree through `ownrmm-proto`) | Hand-written SHA-1: unnecessary duplication when the exact crate (`sha1` `0.11.0`, pure Rust, no default features) is already pinned in `Cargo.lock`. Full WebSocket crates (`tungstenite`): pull 30+ crates including `url`/`idna`/`icu_*` |
+| `sha2` | `ownrmm-agent-core` | Streaming SHA-256 verification of release downloads (PR-101) without buffering up to 64 MiB in memory | Nothing new (already in the tree through `ownrmm-proto`) | Buffering the entire release in RAM to hash via `ownrmm_proto::encoding::sha256` |
 
 ## The TLS crypto provider
 

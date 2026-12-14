@@ -6,7 +6,7 @@ A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in t
 
 ## Built with
 
-Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls and its crypto provider, aws-lc-rs, were added on 2026-12-13 (`P1.5a`).
+Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls and its crypto provider, aws-lc-rs, were added on 2026-12-13 (`P1.5a`), and `webpki-roots` (plus `sha1` reaching the agent) on 2026-12-14 (`P1.5b`).
 
 Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice, except where a section names another permissive license; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
 
@@ -205,7 +205,7 @@ Every license here is MIT or Apache-2.0, or offers one of them. `matchit` is MIT
 
 ### Operators' credentials
 
-Added on 2026-12-10 (`P1.2a`), read from `cargo metadata --locked` and `cargo tree -e no-dev --target all` for `ownrmm-db`, `ownrmm-server` and `ownrmm-cli`. `argon2`, `chacha20poly1305`, `hmac`, `sha1` and `subtle` are direct dependencies of `ownrmm-db` alone, in its module `credentials`, so these are in the server and the operator tool and never in the agent: `scripts/check-workspace.sh` refuses `ownrmm-db` anywhere in an agent crate's tree. All are RustCrypto crates in pure Rust, with no C code and no build script that compiles any.
+Added on 2026-12-10 (`P1.2a`), read from `cargo metadata --locked` and `cargo tree -e no-dev --target all` for `ownrmm-db`, `ownrmm-server` and `ownrmm-cli`. `argon2`, `chacha20poly1305`, `hmac`, `sha1` and `subtle` are direct dependencies of `ownrmm-db` in its module `credentials` (`sha1` was also added to `ownrmm-agent-core` in `P1.5b` solely for RFC 6455's `Sec-WebSocket-Accept` digest, and `subtle` is already in the agent through `ownrmm-proto` and `rustls`; the rest stay on the server side alone, since `scripts/check-workspace.sh` refuses `ownrmm-db` anywhere in an agent crate's tree). All are RustCrypto crates in pure Rust, with no C code and no build script that compiles any.
 
 - `argon2` is taken with `alloc` and `zeroize` and without `password-hash`, `getrandom` or `rand_core`: OwnRMM writes and reads the PHC string itself, strictly, and a salt is bytes the caller draws. `chacha20poly1305` is taken with `alloc` and `zeroize` and without `getrandom`: a nonce is bytes the caller draws.
 - `hmac`, `subtle`, `chacha20` and `zeroize` were linked already, through `sqlx` and `ed25519-dalek`, and have rows above; `hmac` and `subtle` are now direct dependencies of `ownrmm-db` as well. `sha1` was named in `Cargo.lock` before and built by nothing.
@@ -224,7 +224,7 @@ Every license here is MIT or Apache-2.0 at the taker's choice.
 | `cipher` | `0.5.2` | MIT OR Apache-2.0 | Brought in by `chacha20`, `chacha20poly1305` |
 | `inout` | `0.2.6` | MIT OR Apache-2.0 | Brought in by `aead`, `cipher` |
 | `poly1305` | `0.9.1` | Apache-2.0 OR MIT | Brought in by `chacha20poly1305` |
-| `sha1` | `0.11.0` | MIT OR Apache-2.0 | HMAC-SHA-1 for a TOTP code (RFC 6238), which is what authenticator apps implement. Used for nothing else |
+| `sha1` | `0.11.0` | MIT OR Apache-2.0 | HMAC-SHA-1 for a TOTP code (RFC 6238) in `ownrmm-db`, and RFC 6455 `Sec-WebSocket-Accept` in `ownrmm-agent-core` (`P1.5b`) |
 | `universal-hash` | `0.6.1` | MIT OR Apache-2.0 | Brought in by `poly1305` |
 
 `argon2` and `blake2` are compiled optimised in every profile (`[profile.dev.package.*]` in the root `Cargo.toml`), because an unoptimised Argon2 takes seconds for one hash.
@@ -274,6 +274,9 @@ Added on 2026-12-13 (`P1.5a`). Each version and license was read that day from t
 - The licenses new to this ledger are ISC (`rustls-webpki`, `untrusted`, and part of AWS-LC), which is permissive and close to MIT in its terms, and CC0-1.0 and MIT-0 as choices beside Apache-2.0. `aws-lc-sys`'s license field names the licenses of the code AWS-LC is made of: ISC, Apache-2.0, MIT, MIT-0 and BSD-3-Clause. It names neither the OpenSSL license nor a copyleft one. Where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. All of it is compatible with MIT. A release of the agent carries `aws-lc-sys`'s `LICENSE` with its notices.
 - `Cargo.lock` also names `ring`, a second `getrandom` (`0.2.17`), `windows-sys` `0.52.0` and the `windows-targets` crates under it. They entered the lockfile with the comparison, and stay because Cargo resolves an optional dependency of `rustls-webpki`. No OwnRMM build compiles them, so they have no row here: `cargo tree` is what says a crate is built.
 
+- `webpki-roots` `1.0.12` (released 2026-11-10, not yanked, added 2026-12-14 in `P1.5b`) carries Mozilla's CA root certificates compiled into the agent (PR-3, D-10). Its license is `CDLA-Permissive-2.0` (Community Data License Agreement Permissive 2.0), a permissive data license compatible with MIT. It adds no transitive crate beyond `rustls-pki-types`, which was already linked.
+- `sha1` `0.11.0` (already pinned in `Cargo.lock` for TOTP in `ownrmm-db`, listed under Operators' credentials above) was also added as a direct dependency of `ownrmm-agent-core` on 2026-12-14 (`P1.5b`) solely to compute RFC 6455's `Sec-WebSocket-Accept` handshake digest. It adds no transitive crate beyond `cfg-if`, `cpufeatures` and `digest`, which were already linked through `ownrmm-proto`.
+
 Linked into the agent:
 
 | Crate | Version | License | Purpose |
@@ -282,9 +285,11 @@ Linked into the agent:
 | `aws-lc-sys` | `0.48.0` | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | Brought in by `aws-lc-rs`: AWS-LC's C and assembly source, and its build |
 | `once_cell` | `1.21.4` | MIT OR Apache-2.0 | Brought in by `rustls`. Listed under the database layer already; this is where it first reaches the agent |
 | `rustls` | `0.23.49` | Apache-2.0 OR ISC OR MIT | The agent's TLS 1.3 client (D-10, PR-2) |
-| `rustls-pki-types` | `1.16.0` | MIT OR Apache-2.0 | Brought in by `rustls`, `rustls-webpki`: the types of a certificate, a key and a server name |
+| `rustls-pki-types` | `1.16.0` | MIT OR Apache-2.0 | Brought in by `rustls`, `rustls-webpki`, `webpki-roots`: the types of a certificate, a key and a server name |
 | `rustls-webpki` | `0.103.17` | ISC | Brought in by `rustls`: verifies a server's certificate against the roots it is given |
+| `sha1` | `0.11.0` | MIT OR Apache-2.0 | RFC 6455 `Sec-WebSocket-Accept` digest in `ownrmm-agent-core` (`P1.5b`). Listed under Operators' credentials already; this is where it first reaches the agent |
 | `untrusted` | `0.9.0` | ISC | Brought in by `rustls-webpki`: a reader for bytes that are not trusted yet |
+| `webpki-roots` | `1.0.12` | CDLA-Permissive-2.0 | Mozilla's CA root certificates compiled into the agent (PR-3, D-10) |
 
 Run while the agent is compiled, by `aws-lc-sys`'s build script, with no byte in the executable:
 
