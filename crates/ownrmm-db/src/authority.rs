@@ -80,6 +80,14 @@ pub(crate) enum Place {
     Site,
     /// 13: an alert of a tenant (PR-160, MT-105).
     Alert,
+    /// 13: a script in a tenant's library (MT-95, MT-99).
+    TenantScript,
+    /// 13: a version of a tenant's library script (MT-95, MT-99).
+    TenantScriptVersion,
+    /// 13: a script in the global library (MT-95, MT-99).
+    GlobalScript,
+    /// 13: a version of a global library script (MT-95, MT-99).
+    GlobalScriptVersion,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
     /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
@@ -124,13 +132,21 @@ impl Held {
     }
 
     /// Whether multiple rows at `place` must be locked in ascending order of identifier (MT-95, "Rows of
-    /// one kind"). Operators, platform rows at place 7, and devices are always ordered — devices because
-    /// `x_presence_flush` holds no tenant row. Tenant-owned places 10, 12 and 13 are ordered unless the
+    /// one kind"). Operators, platform rows at place 7, devices, and global library rows at place 13 are
+    /// always ordered — devices because `x_presence_flush` holds no tenant row, and global library rows
+    /// because no tenant's row serializes them. Tenant-owned places 10, 12 and 13 are ordered unless the
     /// tenant's row is held exclusively.
     fn ordered_by_key(&self, place: Place) -> bool {
         match place {
-            Place::Operator | Place::SaViewUse | Place::Device => true,
-            Place::EnrollmentToken | Place::Job | Place::Site | Place::Alert => !self.has_exclusive_tenant(),
+            Place::Operator | Place::SaViewUse | Place::Device | Place::GlobalScript | Place::GlobalScriptVersion => {
+                true
+            }
+            Place::EnrollmentToken
+            | Place::Job
+            | Place::Site
+            | Place::Alert
+            | Place::TenantScript
+            | Place::TenantScriptVersion => !self.has_exclusive_tenant(),
             _ => false,
         }
     }
@@ -263,6 +279,19 @@ impl Held {
             return Err(out_of_order("an address would be changed after a head is held"));
         }
         self.take(Place::OperatorAddress, operator, Hold::Exclusive)
+    }
+
+    /// Checks that no audit chain head (places 14–15) is held before inserting a new row that has no lock
+    /// turn of its own (MT-95, MT-99).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when a tenant or platform audit chain head is already held.
+    pub(crate) fn check_before_heads(&self) -> Result<(), Error> {
+        if self.rows.iter().any(|(at, _, _)| *at >= Place::TenantHead) {
+            return Err(out_of_order("an insert cannot follow a lock on an audit chain head"));
+        }
+        Ok(())
     }
 
     /// Takes back the note of a lock that the statement did not get: one that asked without waiting and
@@ -620,6 +649,10 @@ mod tests {
             Place::Job,
             Place::Site,
             Place::Alert,
+            Place::TenantScript,
+            Place::TenantScriptVersion,
+            Place::GlobalScript,
+            Place::GlobalScriptVersion,
             Place::OperatorAddress,
             Place::TenantHead,
             Place::PlatformHead,
@@ -838,8 +871,16 @@ mod tests {
         assert!(refused(held.take(Place::SaViewUse, id(3), Hold::Exclusive)));
         held.take(Place::SaViewUse, id(7), Hold::Exclusive).expect("ascending");
 
-        // Places 10 (EnrollmentToken), 12 (Job) and 13 (Site, Alert): ascending under shared tenant lock.
-        for place in [Place::EnrollmentToken, Place::Job, Place::Site, Place::Alert] {
+        // Places 10 (EnrollmentToken), 12 (Job) and 13 (Site, Alert, TenantScript, TenantScriptVersion):
+        // ascending under shared tenant lock.
+        for place in [
+            Place::EnrollmentToken,
+            Place::Job,
+            Place::Site,
+            Place::Alert,
+            Place::TenantScript,
+            Place::TenantScriptVersion,
+        ] {
             let mut held = Held::default();
             held.take(Place::Tenant, id(1), Hold::Shared).expect("shared tenant");
             held.take(place, id(5), Hold::Exclusive).expect("first");
@@ -850,12 +891,32 @@ mod tests {
             held.take(place, id(7), Hold::Exclusive).expect("ascending");
         }
 
-        // Under exclusive tenant lock, places 10, 12 and 13 are serialized by the tenant row, so any order works.
-        for place in [Place::EnrollmentToken, Place::Job, Place::Site, Place::Alert] {
+        // Under exclusive tenant lock, tenant-owned places 10, 12 and 13 are serialized by the tenant row,
+        // so any order works.
+        for place in [
+            Place::EnrollmentToken,
+            Place::Job,
+            Place::Site,
+            Place::Alert,
+            Place::TenantScript,
+            Place::TenantScriptVersion,
+        ] {
             let mut held = Held::default();
             held.take(Place::Tenant, id(1), Hold::Exclusive).expect("exclusive tenant");
             held.take(place, id(7), Hold::Exclusive).expect("first");
             held.take(place, id(2), Hold::Exclusive).expect("descending allowed under exclusive tenant");
+        }
+
+        // Global library rows at place 13 are ALWAYS ordered by key, even under exclusive tenant lock,
+        // because no tenant's row serializes them (MT-95, MT-99).
+        for place in [Place::GlobalScript, Place::GlobalScriptVersion] {
+            for mode in [Hold::Shared, Hold::Exclusive] {
+                let mut held = Held::default();
+                held.take(Place::Tenant, id(1), mode).expect("tenant");
+                held.take(place, id(5), Hold::Exclusive).expect("first global");
+                assert!(refused(held.take(place, id(3), Hold::Exclusive)), "{place:?} descending under {mode:?}");
+                held.take(place, id(8), Hold::Exclusive).expect("ascending global");
+            }
         }
 
         // Place 11 (Device) is ALWAYS ordered, even under exclusive tenant lock (x_presence_flush holds no

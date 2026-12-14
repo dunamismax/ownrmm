@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.tenant_script_versions\n                 (id, tenant_id, script_id, version, interpreter, body, body_sha256, parameters, os_families,\n                  timeout_s, output_cap_bytes, approved_for_technicians, created_by, created_at)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::jsonb, $9, $10, $11, false, $12,\n                     'epoch'::timestamptz + $13::bigint * interval '1 millisecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text",
+        "Bytea",
+        "Text",
+        "TextArray",
+        "Int4",
+        "Int4",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ed8e48b932deb25b6323b813a00735cc12eda834839845cfd6e635f0bd778f54"
+}

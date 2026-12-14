@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n                             SET secret_env_sealed = NULL,\n                                 secret_key_version = NULL,\n                                 cancel_resolved_at = CASE\n                                     WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')\n                                     ELSE NULL\n                                 END,\n                                 restore_reconcile_needed = false\n                             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "154496afb7bdb35d129a8eb7d1c314b3028a2317fb22702e268509de761a1863"
+}

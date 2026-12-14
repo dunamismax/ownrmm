@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT offset_bytes, data\n             FROM app.job_output\n             WHERE tenant_id = $1 AND job_id = $2\n             ORDER BY offset_bytes ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "offset_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "job_output",
+            "name": "offset_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "data",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "job_output",
+            "name": "data"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "26681633f58fa313e920ba2a105e94cd01147b1dbd1f0d9e6f77425a35c65b7c"
+}

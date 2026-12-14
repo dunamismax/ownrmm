@@ -174,11 +174,146 @@ async fn the_api_reaches_only_its_own_tenant(db: &Db, admin: &mut PgConnection) 
     assert_eq!(tx.audit_head().await.expect("the head").expect("exists").seq, 0);
 
     // Tenant 1's queued job is not claimed, and not expired, through tenant 2's scope.
-    assert_eq!(tx.claim_queued_jobs(&id(&fixture_id(1, 6)), 4, T0).await.expect("a claim"), []);
+    let keys = crate::credentials::SealingKeys::parse(&format!("1:{}", "11".repeat(32))).expect("keys");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    let claimed = tx.claim_queued_jobs(&id(&fixture_id(1, 6)), 4, T0, &keys).await.expect("a claim");
+    assert!(claimed.claimed.is_empty() && claimed.unreadable.is_empty());
+    tx.commit().await.expect("a commit");
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
     assert!(!tx.expire_job(&id(&fixture_id(1, 0x0b)), u64::MAX >> 12).await.expect("an expiry"));
     tx.commit().await.expect("a commit");
     let state = text(admin, &format!("SELECT state FROM app.jobs WHERE id = '{}'", fixture_id(1, 0x0b))).await;
     assert_eq!(state, "queued");
+
+    // Tenant 1's job transitions and tenant library rows are invisible and untouchable through tenant 2's
+    // scope even when RLS is bypassed (MT-27, MT-75).
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert_eq!(tx.job_record(&id(&fixture_id(1, 0x0b))).await.expect("job_record"), None);
+    let reconnect = tx.device_reconnect_work(&id(&fixture_id(1, 6)), T0, &keys).await.expect("reconnect");
+    assert!(reconnect.owed_cancels.is_empty() && reconnect.reminders.is_empty() && reconnect.sent_offers.is_empty());
+    assert_eq!(
+        tx.cancel_job(&id(&fixture_id(1, 0x0b)), &id(ADMIN), T0).await.expect("cancel"),
+        crate::CancelJobOutcome::NotFound
+    );
+    tx.commit().await.expect("commit");
+
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert!(!tx.erase_job_secret(&id(&fixture_id(1, 0x0b))).await.expect("erase foreign"));
+    tx.commit().await.expect("commit");
+
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert_eq!(
+        tx.record_job_ack(
+            &id(&fixture_id(1, 6)),
+            &ownrmm_proto::job::JobAck::Accepted { job_id: id(&fixture_id(1, 0x0b)) },
+            T0,
+        )
+        .await
+        .expect("ack foreign"),
+        crate::JobAckOutcome::DeviceRevoked
+    );
+    tx.commit().await.expect("commit");
+
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert_eq!(
+        tx.request_job_start(
+            &id(&fixture_id(2, 6)),
+            &ownrmm_proto::job::StartRequest {
+                job_id: id(&fixture_id(1, 0x0b)),
+                nonce: ownrmm_proto::job::StartNonce(ownrmm_proto::encoding::FixedBytes([7; 32])),
+            },
+            T0,
+        )
+        .await
+        .expect("start foreign job on own dev"),
+        crate::StartGrantOutcome::NotAllowed
+    );
+    tx.commit().await.expect("commit");
+
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert_eq!(
+        tx.record_job_status(
+            &id(&fixture_id(2, 6)),
+            &ownrmm_proto::job::JobStatus {
+                job_id: id(&fixture_id(1, 0x0b)),
+                state: ownrmm_proto::job::AgentJobState::Running,
+                started_ms: T0,
+            },
+            T0,
+        )
+        .await
+        .expect("status foreign"),
+        crate::JobStatusOutcome::NotAllowed
+    );
+    tx.commit().await.expect("commit");
+
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert_eq!(
+        tx.append_job_output(
+            &id(&fixture_id(2, 6)),
+            &new_id(999),
+            &ownrmm_proto::job::JobOutput {
+                job_id: id(&fixture_id(1, 0x0b)),
+                offset: 0,
+                stream: ownrmm_proto::job::Stream::Stdout,
+                data: ownrmm_proto::encoding::Bytes(b"x".to_vec()),
+            },
+            T0,
+        )
+        .await
+        .expect("output foreign"),
+        crate::JobOutputOutcome::NotAllowed
+    );
+    tx.commit().await.expect("commit");
+
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert_eq!(
+        tx.record_job_result(
+            &id(&fixture_id(2, 6)),
+            &ownrmm_proto::job::JobResult {
+                job_id: id(&fixture_id(1, 0x0b)),
+                state: ownrmm_proto::job::AgentJobState::Finished,
+                exit_code: Some(0),
+                started_ms: Some(T0),
+                finished_ms: T0 + 1,
+                output_bytes: 0,
+                output_kept_bytes: 0,
+                output_sha256: ownrmm_proto::encoding::Sha256Hex::of(&[]),
+            },
+            T0 + 1,
+        )
+        .await
+        .expect("result foreign"),
+        crate::JobResultOutcome::IgnoredForeign
+    );
+    tx.commit().await.expect("commit");
+
+    // Tenant library isolation across tenants (MT-27, MT-70, MT-75).
+    let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
+    assert_eq!(tx.tenant_script(&id(&fixture_id(1, 9))).await.expect("script"), None);
+    assert!(tx.tenant_script(&id(&fixture_id(2, 9))).await.expect("own script").is_some());
+    assert_eq!(tx.tenant_script_version(&id(&fixture_id(1, 0x0a))).await.expect("ver"), None);
+    assert!(tx.tenant_script_version(&id(&fixture_id(2, 0x0a))).await.expect("own ver").is_some());
+    assert!(tx.tenant_script_versions(&id(&fixture_id(1, 9))).await.expect("vers").is_empty());
+    assert_eq!(tx.tenant_scripts_page(None, 50).await.expect("page").len(), 1);
+    assert_eq!(tx.archive_tenant_script(&id(&fixture_id(1, 9)), T0).await.expect("archive foreign"), None);
+    assert_eq!(tx.lock_tenant_script_version(&id(&fixture_id(1, 0x0a))).await.expect("lock ver"), None);
+    assert_eq!(
+        tx.set_tenant_script_version_approval(&id(&fixture_id(1, 0x0a)), true, &id(ADMIN), T0)
+            .await
+            .expect("approve foreign"),
+        None
+    );
+    tx.commit().await.expect("commit");
 
     // A device in tenant 1's site, or a job for tenant 1's device: the composite keys refuse both (MT-13).
     let mut tx = scope.begin(db).await.expect("a transaction");
@@ -197,6 +332,7 @@ async fn the_api_reaches_only_its_own_tenant(db: &Db, admin: &mut PgConnection) 
     assert_eq!(tx.insert_device(&device).await.expect_err("another tenant's site").kind(), ErrorKind::ForeignKey);
     drop(tx);
     let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
     let job = NewJob {
         id: new_id(2),
         device: id(&fixture_id(1, 6)),
@@ -207,15 +343,21 @@ async fn the_api_reaches_only_its_own_tenant(db: &Db, admin: &mut PgConnection) 
         body: "true".to_owned(),
         args: Vec::new(),
         env: std::collections::BTreeMap::new(),
+        stdin: None,
+        secret_env: Vec::new(),
+        secret_env_sealed: None,
         timeout_s: 60,
         output_cap_bytes: 0,
         created_ms: T0,
         expires_ms: T0 + 60_000,
+        request_id: None,
+        request_fingerprint: None,
     };
     assert_eq!(tx.enqueue_job(&job).await.expect_err("another tenant's device").kind(), ErrorKind::ForeignKey);
     drop(tx);
     // A job from tenant 1's script version, for tenant 2's own device.
     let mut tx = scope.begin(db).await.expect("a transaction");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
     let job = NewJob { device: id(&fixture_id(2, 6)), tenant_script_version: Some(id(&fixture_id(1, 0x0a))), ..job };
     assert_eq!(tx.enqueue_job(&job).await.expect_err("another tenant's script").kind(), ErrorKind::ForeignKey);
 }

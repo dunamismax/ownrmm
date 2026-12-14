@@ -465,7 +465,7 @@ impl TenantTx {
                  SELECT j.id
                  FROM app.jobs AS j
                  WHERE j.tenant_id = $1
-                   AND j.state IN ('queued', 'sent', 'acknowledged', 'running')
+                   AND j.state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')
                  ORDER BY j.id
                  FOR NO KEY UPDATE OF j
              )
@@ -474,7 +474,12 @@ impl TenantTx {
                  finished_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
                  secret_env_sealed = NULL,
                  secret_key_version = NULL,
-                 lease_until = NULL
+                 lease_until = NULL,
+                 cancel_resolved_at = CASE
+                     WHEN j.cancelled_at IS NOT NULL THEN coalesce(j.cancel_resolved_at, 'epoch'::timestamptz + $2::bigint * interval '1 millisecond')
+                     ELSE NULL
+                 END,
+                 restore_reconcile_needed = false
              FROM targets
              WHERE j.tenant_id = $1 AND j.id = targets.id",
             self.tenant,

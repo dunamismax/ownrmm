@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.global_script_versions\n                 (id, script_id, version, interpreter, body, body_sha256, parameters, os_families,\n                  timeout_s, output_cap_bytes, approved_for_technicians, created_by, created_at)\n             VALUES ($1, $2, 1, $3, $4, $5, $6::text::jsonb, $7, $8, $9, false, $10,\n                     'epoch'::timestamptz + $11::bigint * interval '1 millisecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea",
+        "Text",
+        "TextArray",
+        "Int4",
+        "Int4",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3bd7c57487d3c4cbc49b78a830f81a34aa463a04a6cba7210729a73fd13225f3"
+}

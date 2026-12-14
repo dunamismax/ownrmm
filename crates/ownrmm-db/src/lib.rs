@@ -21,6 +21,7 @@ mod devices;
 mod enrollment;
 mod error;
 mod jobs;
+mod library;
 pub mod maintenance;
 mod migrate;
 pub mod platform;
@@ -48,7 +49,13 @@ pub use enrollment::{
     EnrollmentTokenRecord, LockedEnrollmentToken, NewEnrollmentToken, RevokedEnrollmentToken,
 };
 pub use error::{Error, ErrorKind};
-pub use jobs::{JOB_OUTPUT_PAGE, Job, JobOutputChunk, JobState, NewJob};
+pub use jobs::{
+    CancelJobOutcome, ClaimedJobs, ClaimedOffer, DEVICE_MAX_ACTIVE_JOBS, EnqueueRequestOutcome, JOB_OUTPUT_PAGE, Job,
+    JobAckOutcome, JobOutputChunk, JobOutputOutcome, JobRecord, JobResultOutcome, JobState, JobStatusOutcome,
+    JobSweepOutcome, JournalIdOutcome, MAX_JOB_AUDIT_PARAMS_BYTES, NewJob, ReconnectWork, StartGrantOutcome,
+    open_job_secret_env, seal_job_secret_env,
+};
+pub use library::{ApprovalChange, NewScript, NewScriptVersion, SCRIPTS_PAGE, ScriptRecord, ScriptVersionRecord};
 pub use migrate::migrate;
 pub use platform::PlatformTx;
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};

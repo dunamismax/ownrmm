@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n                 SET secret_env_sealed = NULL, secret_key_version = NULL\n                 WHERE tenant_id = $1 AND id = $2 AND secret_env_sealed IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d94ccf1ae27185bae73df0572feace8c52a17d50ab317e6a94dfb68b2ade323a"
+}

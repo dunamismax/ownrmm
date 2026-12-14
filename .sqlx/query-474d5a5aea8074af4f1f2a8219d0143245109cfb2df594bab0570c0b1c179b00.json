@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n                         SET acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),\n                             secret_env_sealed = NULL,\n                             secret_key_version = NULL\n                         WHERE tenant_id = $1 AND id = $2\n                           AND (acknowledged_at IS NULL OR secret_env_sealed IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "474d5a5aea8074af4f1f2a8219d0143245109cfb2df594bab0570c0b1c179b00"
+}

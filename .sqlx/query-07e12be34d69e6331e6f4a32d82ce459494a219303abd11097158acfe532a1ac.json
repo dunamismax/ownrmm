@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n                 SET cancelled_by = $3,\n                     cancelled_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',\n                     secret_env_sealed = NULL,\n                     secret_key_version = NULL\n                 WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07e12be34d69e6331e6f4a32d82ce459494a219303abd11097158acfe532a1ac"
+}

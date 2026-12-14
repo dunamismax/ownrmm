@@ -287,6 +287,7 @@ fn mt_41_a_sweep_claims_with_a_lease_that_expires_and_skips_archived_tenants() {
         // Nothing is due while the fixture's jobs have a day to run.
         assert_eq!(cross_tenant::due_job_expiry(&db, 500).await.expect("a sweep"), []);
         // All three expire; tenant 3 is archived, so its job is left alone (MT-7).
+        must(&mut admin, "DELETE FROM app.audit_events").await;
         must(
             &mut admin,
             "UPDATE app.jobs SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'",
@@ -318,6 +319,7 @@ fn mt_41_a_sweep_claims_with_a_lease_that_expires_and_skips_archived_tenants() {
         for claimed in again.iter().chain(&again) {
             let scope = TenantScope::for_claimed(claimed).expect("a scope");
             let mut tx = scope.begin(&db).await.expect("a transaction");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
             let first_time =
                 tx.job(&claimed.id).await.expect("a read").expect("the job").state == crate::JobState::Queued;
             assert_eq!(tx.expire_job(&claimed.id, now_ms).await.expect("an expiry"), first_time);
@@ -331,6 +333,7 @@ fn mt_41_a_sweep_claims_with_a_lease_that_expires_and_skips_archived_tenants() {
         must(&mut admin, "UPDATE app.jobs SET state = 'queued', finished_at = NULL").await;
         let scope = TenantScope::for_claimed(again.first().expect("a pair")).expect("a scope");
         let mut tx = scope.begin(&db).await.expect("a transaction");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant lock"), Some(false));
         assert!(!tx.expire_job(&again.first().expect("a pair").id, 1).await.expect("an expiry"));
         drop(tx);
 

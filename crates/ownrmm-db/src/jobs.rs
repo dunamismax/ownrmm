@@ -1,26 +1,51 @@
-//! Jobs, and the jobs table as a queue (MT-42).
+//! Jobs, the jobs table as a queue (MT-42), start grants (PR-147, PR-153 to PR-156), secret custody
+//! (PR-144, TM-50), output storage (PR-86, PR-87, PR-129) and restore reconciliation (PR-148, Q-56).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ownrmm_proto::encoding::{Id, sha256};
-use ownrmm_proto::job::{Interpreter, Stream};
+use ownrmm_proto::audit::AuditActor;
+use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, hex_encode, sha256};
+use ownrmm_proto::job::{
+    AckReason, AgentJobState, FullOffer, Interpreter, JobAck, JobOutput, JobResult, JobStatus, Reminder, Script,
+    StartFacts, StartGrant, StartRefusal, StartRequest, StartVerdict, Stream, expired_at, judge_start,
+};
 use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::limits::{JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
+use sqlx::types::Uuid;
 
-use crate::authority::{Hold, ONE, Place};
+use crate::audit::AuditRecord;
+use crate::authority::{Hold, Place};
 use crate::convert;
+use crate::credentials::{CredentialError, Sealed, SealedPlace, SealingKeys};
 use crate::error::{Error, ErrorKind};
 use crate::scope::TenantTx;
 
-/// Where a job is (PR-77, PR-139).
+/// Maximum jobs one device may hold across `sent`, `acknowledged`, `granted` and `running` (PR-76, PR-145, MT-42).
+pub const DEVICE_MAX_ACTIVE_JOBS: u32 = 4;
+
+/// Maximum `job_output` chunks returned by one call to [`TenantTx::job_output`] (PR-90).
+pub const JOB_OUTPUT_PAGE: u32 = 1_000;
+
+/// Maximum combined canonical JSON size of a job's audited parameters (`args`, public `env`, and
+/// `secret_env` names) so both `job.create` and `job.result` / `job.result_corrected` audit entries stay
+/// strictly within MT-91's 65,536-byte limit with >4 KiB of headroom for envelope and result metadata.
+pub const MAX_JOB_AUDIT_PARAMS_BYTES: usize = 60 * 1024;
+
+/// Maximum sealed secret envelope size enforced by `jobs_secret_sealed`.
+const MAX_SEALED_SECRET_BYTES: usize = 524_288;
+
+/// Where a job is (PR-77, PR-139, PR-155).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobState {
     /// Waiting for its device.
     Queued,
     /// Offered to its device, and not yet acknowledged.
     Sent,
-    /// The agent accepted it (PR-75).
+    /// The agent accepted it (PR-75), with no start grant recorded.
     Acknowledged,
-    /// The agent says its process started.
+    /// A single-use start grant is recorded (PR-153, PR-155).
+    Granted,
+    /// The agent says its process started (or sent output).
     Running,
     /// The process exited.
     Finished,
@@ -30,15 +55,15 @@ pub enum JobState {
     Cancelled,
     /// The interpreter could not be started.
     FailedToStart,
-    /// The agent or the machine stopped while it ran.
+    /// The agent or the machine stopped while it ran, or its grant was spent on an older journal.
     Interrupted,
-    /// Nobody acknowledged it in time, or it could not start in time.
+    /// No grant was recorded by its expiry, or it could not start in time.
     Expired,
     /// The agent refused it as unsupported or invalid.
     Refused,
-    /// It was offered and the agent no longer knows of it.
+    /// It was offered and the agent no longer knows of it, 30 days passed after expiry, or a restore ended it.
     Lost,
-    /// Its device was revoked before it had a result.
+    /// Its device was revoked (or tenant archived) before it had a result.
     Revoked,
 }
 
@@ -50,6 +75,7 @@ impl JobState {
             Self::Queued => "queued",
             Self::Sent => "sent",
             Self::Acknowledged => "acknowledged",
+            Self::Granted => "granted",
             Self::Running => "running",
             Self::Finished => "finished",
             Self::TimedOut => "timed_out",
@@ -63,11 +89,38 @@ impl JobState {
         }
     }
 
-    fn parse(text: &str) -> Result<Self, Error> {
+    /// Whether this state is final (PR-77, PR-139, PR-155).
+    #[must_use]
+    pub const fn is_final(self) -> bool {
+        !matches!(self, Self::Queued | Self::Sent | Self::Acknowledged | Self::Granted | Self::Running)
+    }
+
+    /// Whether a job in this state occupies one of its device's four slots (MT-42, PR-145, PR-155).
+    #[must_use]
+    pub const fn holds_slot(self) -> bool {
+        matches!(self, Self::Sent | Self::Acknowledged | Self::Granted | Self::Running)
+    }
+
+    /// Maps an agent's final state (PR-77) to the server's [`JobState`], returning `None` for non-final states.
+    #[must_use]
+    pub const fn from_agent_final(state: AgentJobState) -> Option<Self> {
+        match state {
+            AgentJobState::Accepted | AgentJobState::Running => None,
+            AgentJobState::Finished => Some(Self::Finished),
+            AgentJobState::TimedOut => Some(Self::TimedOut),
+            AgentJobState::Cancelled => Some(Self::Cancelled),
+            AgentJobState::FailedToStart => Some(Self::FailedToStart),
+            AgentJobState::Interrupted => Some(Self::Interrupted),
+            AgentJobState::Expired => Some(Self::Expired),
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Result<Self, Error> {
         Ok(match text {
             "queued" => Self::Queued,
             "sent" => Self::Sent,
             "acknowledged" => Self::Acknowledged,
+            "granted" => Self::Granted,
             "running" => Self::Running,
             "finished" => Self::Finished,
             "timed_out" => Self::TimedOut,
@@ -83,7 +136,7 @@ impl JobState {
     }
 }
 
-const fn interpreter_name(interpreter: Interpreter) -> &'static str {
+pub(crate) const fn interpreter_name(interpreter: Interpreter) -> &'static str {
     match interpreter {
         Interpreter::Powershell => "powershell",
         Interpreter::Cmd => "cmd",
@@ -95,6 +148,19 @@ const fn interpreter_name(interpreter: Interpreter) -> &'static str {
     }
 }
 
+pub(crate) fn parse_interpreter(text: &str) -> Result<Interpreter, Error> {
+    match text {
+        "powershell" => Ok(Interpreter::Powershell),
+        "cmd" => Ok(Interpreter::Cmd),
+        "bash" => Ok(Interpreter::Bash),
+        "sh" => Ok(Interpreter::Sh),
+        "zsh" => Ok(Interpreter::Zsh),
+        "python3" => Ok(Interpreter::Python3),
+        "osascript" => Ok(Interpreter::Osascript),
+        _ => Err(Error::new(ErrorKind::Invalid, "a stored interpreter is not known")),
+    }
+}
+
 fn parse_stream(text: &str) -> Result<Stream, Error> {
     match text {
         "stdout" => Ok(Stream::Stdout),
@@ -103,8 +169,82 @@ fn parse_stream(text: &str) -> Result<Stream, Error> {
     }
 }
 
-/// Maximum `job_output` chunks returned by one call to [`TenantTx::job_output`] (PR-90).
-pub const JOB_OUTPUT_PAGE: u32 = 1_000;
+const fn stream_name(stream: Stream) -> &'static str {
+    match stream {
+        Stream::Stdout => "stdout",
+        Stream::Stderr => "stderr",
+    }
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with(|first: char| first.is_ascii_digit())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Seals a job's secret environment parameter values bound to `jobs.secret_env_sealed` and `job_id`
+/// (PR-144, TM-50). The plaintext is encoded as canonical JSON and encrypted with XChaCha20-Poly1305.
+///
+/// # Errors
+///
+/// [`CredentialError::Sealed`] when `secret_env` is empty, has an invalid name or value, exceeds the sealed
+/// envelope bound, or the cipher refuses.
+pub fn seal_job_secret_env(
+    keys: &SealingKeys,
+    job_id: &Id,
+    nonce: [u8; 24],
+    secret_env: &BTreeMap<String, String>,
+) -> Result<Sealed, CredentialError> {
+    if secret_env.is_empty() || secret_env.len() > 64 {
+        return Err(CredentialError::Sealed);
+    }
+    let mut object = BTreeMap::new();
+    for (name, value) in secret_env {
+        if !is_valid_env_name(name) || value.len() > 4096 || value.contains('\0') {
+            return Err(CredentialError::Sealed);
+        }
+        object.insert(name.clone(), Value::Str(value.clone()));
+    }
+    let plaintext = json::to_canonical(&Value::Object(object));
+    let sealed = keys.seal(SealedPlace::JobSecretEnv, job_id, nonce, &plaintext)?;
+    if sealed.bytes.len() > MAX_SEALED_SECRET_BYTES {
+        return Err(CredentialError::Sealed);
+    }
+    Ok(sealed)
+}
+
+/// Opens a job's sealed secret environment parameter values (PR-144, TM-50), verifying the AEAD binding to
+/// `jobs.secret_env_sealed` and `job_id` and parsing the payload with `ownrmm_proto::json`.
+///
+/// # Errors
+///
+/// [`CredentialError::Sealed`] when the key version is absent, the tag fails, or the payload is malformed.
+pub fn open_job_secret_env(
+    keys: &SealingKeys,
+    job_id: &Id,
+    sealed: &Sealed,
+) -> Result<BTreeMap<String, String>, CredentialError> {
+    let plaintext = keys.open(SealedPlace::JobSecretEnv, job_id, sealed)?;
+    let value = json::parse(&plaintext, MAX_SEALED_SECRET_BYTES).map_err(|_| CredentialError::Sealed)?;
+    let Value::Object(members) = value else {
+        return Err(CredentialError::Sealed);
+    };
+    if members.is_empty() || members.len() > 64 {
+        return Err(CredentialError::Sealed);
+    }
+    let mut out = BTreeMap::new();
+    for (name, val) in members {
+        let Value::Str(text) = val else {
+            return Err(CredentialError::Sealed);
+        };
+        if !is_valid_env_name(&name) || text.len() > 4096 || text.contains('\0') {
+            return Err(CredentialError::Sealed);
+        }
+        out.insert(name, text);
+    }
+    Ok(out)
+}
 
 /// One stored piece of a job's output (PR-86, PR-87).
 ///
@@ -137,8 +277,8 @@ impl std::fmt::Debug for JobOutputChunk {
 
 /// A job to queue. Its script is copied into the job, so a later edit of a library changes nothing here.
 ///
-/// `Debug` shows names and sizes only: a script's text, arguments and environment can hold what must not reach
-/// a log (PR-144).
+/// `Debug` shows names and sizes only: a script's text, arguments, environment, stdin and sealed secret
+/// values can hold what must not reach a log (PR-144).
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewJob {
     /// Its identifier, which the server has just made.
@@ -157,8 +297,14 @@ pub struct NewJob {
     pub body: String,
     /// Its arguments.
     pub args: Vec<String>,
-    /// Its environment. No secret value goes here: P1.4 seals those separately (PR-144).
+    /// Its public environment. No secret value goes here (PR-144).
     pub env: BTreeMap<String, String>,
+    /// Optional standard input bytes (at most 65,536, PR-71).
+    pub stdin: Option<Vec<u8>>,
+    /// Sorted names of secret environment parameters whose values are in `secret_env_sealed` (PR-144).
+    pub secret_env: Vec<String>,
+    /// Sealed values of `secret_env`, present if and only if `secret_env` is non-empty (PR-144, TM-50).
+    pub secret_env_sealed: Option<Sealed>,
     /// How long it may run.
     pub timeout_s: u32,
     /// How much output is kept.
@@ -167,6 +313,10 @@ pub struct NewJob {
     pub created_ms: u64,
     /// When it stops being offered.
     pub expires_ms: u64,
+    /// Operator request idempotency key (PR-158). Present if and only if `request_fingerprint` is present.
+    pub request_id: Option<Id>,
+    /// SHA-256 of canonical non-secret request fields (PR-158; never includes secret values, TM-50).
+    pub request_fingerprint: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for NewJob {
@@ -179,6 +329,10 @@ impl std::fmt::Debug for NewJob {
             .field("body_bytes", &self.body.len())
             .field("args", &self.args.len())
             .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
+            .field("secret_env", &self.secret_env)
+            .field("has_secret_env_sealed", &self.secret_env_sealed.is_some())
+            .field("request_id", &self.request_id)
             .finish_non_exhaustive()
     }
 }
@@ -198,30 +352,623 @@ pub struct Job {
     pub expires_ms: u64,
 }
 
+/// Full non-secret persisted metadata of one job row (PR-139, PR-153 to PR-158).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    /// Its identifier.
+    pub id: Id,
+    /// Its device.
+    pub device: Id,
+    /// Author operator.
+    pub author: Id,
+    /// Tenant library version, if any.
+    pub tenant_script_version: Option<Id>,
+    /// Global library version, if any.
+    pub global_script_version: Option<Id>,
+    /// Request idempotency key, if any (PR-158).
+    pub request_id: Option<Id>,
+    /// Current state.
+    pub state: JobState,
+    /// Interpreter.
+    pub interpreter: Interpreter,
+    /// SHA-256 of the script body.
+    pub body_sha256: [u8; 32],
+    /// Declared secret parameter names (PR-144).
+    pub secret_env: Vec<String>,
+    /// Whether `secret_env_sealed` is currently non-null (never exposes bytes, TM-50).
+    pub has_sealed_secret: bool,
+    /// Key version of `secret_env_sealed`, if present.
+    pub secret_key_version: Option<u32>,
+    /// Timeout in seconds.
+    pub timeout_s: u32,
+    /// Output cap in bytes.
+    pub output_cap_bytes: u32,
+    /// Creation timestamp (ms).
+    pub created_ms: u64,
+    /// Expiry timestamp (ms).
+    pub expires_ms: u64,
+    /// When offered, if sent.
+    pub sent_ms: Option<u64>,
+    /// When acknowledged (PR-75).
+    pub acknowledged_ms: Option<u64>,
+    /// When the start grant was durably recorded (PR-153).
+    pub granted_ms: Option<u64>,
+    /// SHA-256 of the start grant nonce (PR-153).
+    pub start_nonce_sha256: Option<[u8; 32]>,
+    /// When the process started (never erased by a later null `started_ms`, PR-154).
+    pub started_ms: Option<u64>,
+    /// When the job reached a final state on the server.
+    pub finished_ms: Option<u64>,
+    /// Operator who requested cancellation, if any (PR-156).
+    pub cancelled_by: Option<Id>,
+    /// When cancellation was requested (PR-156).
+    pub cancelled_ms: Option<u64>,
+    /// When cancellation was resolved (PR-148, PR-156).
+    pub cancel_resolved_ms: Option<u64>,
+    /// When the agent's `job.result` was recorded (PR-80, PR-83).
+    pub result_received_ms: Option<u64>,
+    /// When restore quarantine ended this job as `lost` (PR-148, Q-56).
+    pub restore_lost_ms: Option<u64>,
+    /// Whether a reminder is still owed after a restore (PR-148).
+    pub restore_reconcile_needed: bool,
+    /// Exit code reported by the agent.
+    pub exit_code: Option<i64>,
+    /// Refusal reason when `state == JobState::Refused`.
+    pub refusal_reason: Option<String>,
+    /// Total output bytes produced by the job.
+    pub output_bytes: Option<u64>,
+    /// Stored output bytes on the server.
+    pub output_kept_bytes: u64,
+    /// Server-computed SHA-256 of stored output bytes (PR-129).
+    pub output_sha256: Option<[u8; 32]>,
+    /// Agent-reported SHA-256 of kept output bytes.
+    pub agent_output_sha256: Option<[u8; 32]>,
+    /// Whether the server's stored output count or hash disagreed with the agent's (PR-129).
+    pub output_mismatch: bool,
+}
+
+/// Result of [`TenantTx::enqueue_job_request`] (PR-158).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueRequestOutcome {
+    /// New jobs created for this `request_id`.
+    Created(Vec<Id>),
+    /// Exact repeat of an earlier request by the same operator in this tenant: no jobs created, no audit entry.
+    Duplicate(Vec<Id>),
+    /// Same `request_id` reused with a different request payload (`409 conflict`).
+    Conflict,
+}
+
+/// One claimed job assembled into a wire [`FullOffer`] ready to send after commit (PR-70, PR-155).
+///
+/// `Script`'s `Debug` redacts `body`, `args`, `env` and `stdin`, so `ClaimedOffer`'s `Debug` never leaks
+/// secret values (PR-144).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedOffer {
+    /// The job identifier.
+    pub job_id: Id,
+    /// The full wire offer (including opened secret values in `script.env` and their names in `script.secret_env`).
+    pub offer: FullOffer,
+}
+
+/// Result of [`TenantTx::claim_queued_jobs`] (MT-42, PR-145, PR-148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedJobs {
+    /// Jobs durably transitioned from `queued` to `sent` and ready to send once the transaction commits.
+    pub claimed: Vec<ClaimedOffer>,
+    /// Jobs whose sealed secret values could not be opened: left `queued`, never offered, never consuming a
+    /// slot, so the caller can raise an alert and let them expire under PR-84 (PR-148).
+    pub unreadable: Vec<Id>,
+}
+
+/// Work to deliver to a device immediately after `hello`, in PR-156 item 4 order:
+/// owed cancels first, then reminders, then re-offers of still-unacknowledged `sent` jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectWork {
+    /// Jobs with an unresolved cancellation (`job.cancel` owed before reminders, PR-82, PR-156).
+    pub owed_cancels: Vec<Id>,
+    /// Active jobs, unresolved cancels, and unresolved restore-lost jobs (PR-136, PR-148, PR-156).
+    pub reminders: Vec<Reminder>,
+    /// Unexpired, uncancelled `sent` jobs ready to re-offer in full (PR-75, PR-145).
+    pub sent_offers: Vec<ClaimedOffer>,
+    /// `sent` jobs whose sealed secret values could not be opened and are withheld (PR-148).
+    pub unreadable_sent: Vec<Id>,
+}
+
+/// Result of [`TenantTx::record_job_ack`] (PR-74, PR-75, PR-83, PR-128, PR-136, PR-139, PR-148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobAckOutcome {
+    /// The device is missing or revoked (`4403`).
+    DeviceRevoked,
+    /// The job does not belong to this device or was never offered (`not_allowed`, PR-128).
+    NotAllowed,
+    /// `sent` moved to `acknowledged`.
+    Acknowledged,
+    /// Already acknowledged or beyond (no backward movement, PR-83, PR-155).
+    Unchanged,
+    /// `sent` returned to `queued` on `busy` or `journal_full` with secrets preserved (PR-76, PR-144).
+    Requeued,
+    /// `sent` ended as `expired`.
+    Expired,
+    /// `sent` ended as `refused` (`unsupported` or `invalid`).
+    Refused {
+        /// Why the agent refused it.
+        reason: AckReason,
+    },
+    /// Non-final job ended as `lost` on reminder `unknown` (PR-136).
+    Lost,
+    /// Already-final job had its pending cancel or restore reconciliation resolved by `unknown`.
+    Resolved,
+    /// Agent reported a final state in a `duplicate` ack (PR-83).
+    Finalized {
+        /// The resulting final state.
+        state: JobState,
+        /// Previous server-side final state replaced by the agent's account, if any.
+        replaced_server_state: Option<JobState>,
+    },
+}
+
+/// Result of [`TenantTx::request_job_start`] (PR-147, PR-153, PR-154).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartGrantOutcome {
+    /// The device is missing or revoked (`4403`).
+    DeviceRevoked,
+    /// The job does not belong to this device or is `queued` / never offered (`not_allowed`, PR-128, PR-154).
+    NotAllowed,
+    /// A new single-use grant was durably recorded; send after commit.
+    Granted(StartGrant),
+    /// Existing grant matched the same nonce; nothing new written; send after commit.
+    GrantedAgain(StartGrant),
+    /// Refused per `judge_start`; nothing changed in the database.
+    Refused(StartRefusal),
+}
+
+/// Result of [`TenantTx::record_job_status`] (PR-79, PR-154, PR-155).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatusOutcome {
+    /// The device is missing or revoked (`4403`).
+    DeviceRevoked,
+    /// The job does not belong to this device or was never offered (`not_allowed`, PR-128).
+    NotAllowed,
+    /// The status was accepted.
+    Accepted {
+        /// `true` when no start grant was recorded for this job (PR-154).
+        without_grant: bool,
+    },
+}
+
+/// Result of [`TenantTx::append_job_output`] (PR-86, PR-87, PR-128, PR-129).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOutputOutcome {
+    /// The device is missing or revoked (`4403`).
+    DeviceRevoked,
+    /// Job is unknown, foreign, never offered, revoked, or already holds a result (`not_allowed`, PR-128, PR-129).
+    NotAllowed,
+    /// Offset is ahead of stored bytes, piece length is out of range, or piece exceeds `output_cap_bytes` (PR-87).
+    Invalid,
+    /// Offset is below stored bytes: nothing stored; answer `job.output_ack` with `received` (PR-87).
+    Duplicate {
+        /// Total kept bytes stored so far.
+        received: u64,
+    },
+    /// Piece stored contiguously at `offset`; answer `job.output_ack` with `received`.
+    Stored {
+        /// New total kept bytes stored.
+        received: u64,
+        /// `true` when no start grant was recorded for this job (PR-154).
+        without_grant: bool,
+    },
+}
+
+/// Result of [`TenantTx::record_job_result`] (PR-79, PR-80, PR-83, PR-129, PR-148, PR-154).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobResultOutcome {
+    /// The device is missing or revoked (`4403`).
+    DeviceRevoked,
+    /// Job does not exist or belongs to another device (PR-80: send `job.result_ack`, count error limit).
+    IgnoredForeign,
+    /// Job was never offered to this device (PR-148: send `job.result_ack`, no change).
+    IgnoredNeverOffered,
+    /// Job already holds a result from the agent (PR-80, PR-83: send `job.result_ack`, no change).
+    IgnoredAlreadyHasResult,
+    /// Job is in a state that cannot be replaced (`revoked` or `refused`, PR-148).
+    IgnoredNotEligible {
+        /// The unchanged state.
+        state: JobState,
+    },
+    /// Agent result durably stored and audited in the same transaction.
+    Recorded {
+        /// Final state recorded.
+        state: JobState,
+        /// Previous server-side final state replaced by the agent's account, if any (PR-83).
+        replaced_server_state: Option<JobState>,
+        /// Server-computed SHA-256 of the stored output bytes (PR-129).
+        output_sha256: [u8; 32],
+        /// Whether stored output count or hash disagreed with the agent's report (PR-129).
+        output_mismatch: bool,
+        /// Whether the job started with no recorded grant (PR-154).
+        started_without_grant: bool,
+        /// Whether the result carried `started_ms: None` despite an earlier observed start (PR-154).
+        result_omitted_observed_start: bool,
+    },
+}
+
+/// Result of [`TenantTx::cancel_job`] (PR-82, PR-148, PR-156).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelJobOutcome {
+    /// No such job in this tenant.
+    NotFound,
+    /// Job already has a final state or a recorded result (PR-156 item 3: no change, no audit entry).
+    AlreadyFinal {
+        /// The existing final state.
+        state: JobState,
+        /// Whether a cancellation was already recorded.
+        cancel_already_recorded: bool,
+    },
+    /// Cancellation was already recorded on this granted/running job (idempotent no-op).
+    AlreadyRequested {
+        /// Current non-final state (`granted` or `running`).
+        state: JobState,
+        /// Whether `job.cancel` is still owed.
+        cancel_owed: bool,
+    },
+    /// Cancelled immediately before any grant (PR-156 item 1: final `cancelled`, slot freed, secrets erased).
+    CancelledBeforeGrant {
+        /// The job's device.
+        device_id: Id,
+        /// `true` if the job had been `sent` or `acknowledged` so `job.cancel` + reminder is owed.
+        cancel_owed: bool,
+    },
+    /// Cancellation recorded after grant (PR-156 item 2: state stays `granted` or `running`, `job.cancel` owed).
+    CancelRequestedAfterGrant {
+        /// The job's device.
+        device_id: Id,
+        /// Current state (`granted` or `running`).
+        state: JobState,
+    },
+}
+
+/// Result of [`TenantTx::reconcile_due_job`] (PR-84, PR-139, PR-148, PR-156 item 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobSweepOutcome {
+    /// Not due under the job's lock at `now_ms` (already granted <30d, not yet expired, or already final).
+    NotDue,
+    /// Ungranted job reached `expires_ms`: ended as `expired` and secrets erased (PR-84, PR-156).
+    Expired,
+    /// Granted/running job reached 30 days past `expires_ms` with no result: ended as `lost` (PR-139, PR-148).
+    LostAfterThirtyDays,
+}
+
+/// Result of [`TenantTx::record_journal_id`] (PR-137, PR-139).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalIdOutcome {
+    /// The device is missing or revoked (`4403`).
+    DeviceRevoked,
+    /// First `journal_id` stored for this device.
+    Initialized,
+    /// Reported `journal_id` matches the stored one.
+    Unchanged,
+    /// Reported `journal_id` changed; all offered unfinished jobs of this device were ended as `lost`.
+    Changed {
+        /// Previously stored `journal_id`.
+        previous: Id,
+        /// Number of offered jobs ended as `lost`.
+        jobs_lost: u64,
+    },
+}
+
+/// Internal locked row read for single-job transitions.
+struct LockedJobRow {
+    state: JobState,
+    body_sha256: [u8; 32],
+    args_json: String,
+    env_json: String,
+    secret_env: Vec<String>,
+    output_cap_bytes: u64,
+    expires_ms: u64,
+    sent_ms: Option<u64>,
+    start_nonce_sha256: Option<[u8; 32]>,
+    started_ms: Option<u64>,
+    cancelled_ms: Option<u64>,
+    cancel_resolved_ms: Option<u64>,
+    result_received_ms: Option<u64>,
+    restore_lost_ms: Option<u64>,
+    output_kept_bytes: u64,
+}
+
+impl LockedJobRow {
+    fn was_offered(&self) -> bool {
+        self.state != JobState::Queued && (self.sent_ms.is_some() || self.restore_lost_ms.is_some())
+    }
+
+    fn start_seen(&self) -> bool {
+        self.started_ms.is_some() || self.output_kept_bytes > 0 || self.state == JobState::Running
+    }
+}
+
+fn bytes32(bytes: Option<Vec<u8>>, label: &'static str) -> Result<Option<[u8; 32]>, Error> {
+    bytes.map(|raw| <[u8; 32]>::try_from(raw).map_err(|_| Error::new(ErrorKind::Invalid, label))).transpose()
+}
+
+fn bytes32_req(raw: Vec<u8>, label: &'static str) -> Result<[u8; 32], Error> {
+    <[u8; 32]>::try_from(raw).map_err(|_| Error::new(ErrorKind::Invalid, label))
+}
+
+fn parse_args_json_value(text: &str) -> Result<Value, Error> {
+    let wrapped = format!("{{\"v\":{text}}}");
+    let val = json::parse(wrapped.as_bytes(), 65_536 + 16)
+        .map_err(|_| Error::new(ErrorKind::Invalid, "stored job args are not valid JSON"))?;
+    let Value::Object(mut members) = val else {
+        return Err(Error::new(ErrorKind::Invalid, "stored job args wrapper is not an object"));
+    };
+    let Some(args @ Value::Array(_)) = members.remove("v") else {
+        return Err(Error::new(ErrorKind::Invalid, "stored job args are not an array"));
+    };
+    Ok(args)
+}
+
+fn parse_args_json(text: &str) -> Result<Vec<String>, Error> {
+    let Value::Array(items) = parse_args_json_value(text)? else {
+        return Err(Error::new(ErrorKind::Invalid, "stored job args are not an array"));
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::Str(s) => Ok(s),
+            _ => Err(Error::new(ErrorKind::Invalid, "stored job arg is not a string")),
+        })
+        .collect()
+}
+
+fn parse_env_json(text: &str) -> Result<BTreeMap<String, String>, Error> {
+    let val = json::parse(text.as_bytes(), 524_288)
+        .map_err(|_| Error::new(ErrorKind::Invalid, "stored job env is not valid JSON"))?;
+    let Value::Object(members) = val else {
+        return Err(Error::new(ErrorKind::Invalid, "stored job env is not an object"));
+    };
+    members
+        .into_iter()
+        .map(|(k, v)| match v {
+            Value::Str(s) => Ok((k, s)),
+            _ => Err(Error::new(ErrorKind::Invalid, "stored job env value is not a string")),
+        })
+        .collect()
+}
+
+struct OfferRow {
+    id: Id,
+    interpreter: String,
+    body: String,
+    body_sha256: Vec<u8>,
+    args_json: String,
+    env_json: String,
+    stdin: Option<Vec<u8>>,
+    secret_env: Vec<String>,
+    secret_env_sealed: Option<Vec<u8>>,
+    secret_key_version: Option<i32>,
+    timeout_s: i32,
+    output_cap_bytes: i32,
+    created_ms: i64,
+    expires_ms: i64,
+}
+
+fn assemble_offer(row: OfferRow, keys: &SealingKeys) -> Result<Option<ClaimedOffer>, Error> {
+    let mut env = parse_env_json(&row.env_json)?;
+    if !row.secret_env.is_empty() {
+        let (Some(bytes), Some(version)) = (row.secret_env_sealed, row.secret_key_version) else {
+            return Ok(None);
+        };
+        let Ok(key_version) = u32::try_from(version) else {
+            return Ok(None);
+        };
+        let sealed = Sealed { key_version, bytes };
+        let Ok(opened) = open_job_secret_env(keys, &row.id, &sealed) else {
+            return Ok(None);
+        };
+        // Every declared secret name must match the opened secret map exactly and never collide with public env.
+        if opened.len() != row.secret_env.len()
+            || !row.secret_env.iter().all(|name| opened.contains_key(name) && !env.contains_key(name))
+        {
+            return Ok(None);
+        }
+        env.extend(opened);
+    } else if row.secret_env_sealed.is_some() {
+        return Ok(None);
+    }
+
+    let script = Script {
+        interpreter: parse_interpreter(&row.interpreter)?,
+        body: row.body,
+        body_sha256: Sha256Hex(bytes32_req(row.body_sha256, "a stored body_sha256 is not 32 bytes")?),
+        args: parse_args_json(&row.args_json)?,
+        env,
+        stdin: row.stdin.map(Bytes),
+        secret_env: row.secret_env,
+    };
+    let timeout_s =
+        u32::try_from(row.timeout_s).map_err(|_| Error::new(ErrorKind::Invalid, "a stored timeout is negative"))?;
+    let output_cap_bytes = convert::unsigned(i64::from(row.output_cap_bytes))?;
+    let offer = FullOffer {
+        job_id: row.id.clone(),
+        created_ms: convert::unsigned(row.created_ms)?,
+        expires_ms: convert::unsigned(row.expires_ms)?,
+        timeout_s,
+        output_cap_bytes,
+        script,
+    };
+    Ok(Some(ClaimedOffer { job_id: row.id, offer }))
+}
+
+struct ValidatedNewJob<'a> {
+    args: String,
+    env: String,
+    secret_key_version: Option<i32>,
+    secret_env_sealed: Option<&'a [u8]>,
+}
+
+fn validate_new_job(job: &NewJob) -> Result<ValidatedNewJob<'_>, Error> {
+    if job.body.len() > SCRIPT_BODY_BYTES || job.body.contains('\0') {
+        return Err(Error::new(ErrorKind::Invalid, "a job body is too large or holds a NUL"));
+    }
+    if job.args.len() > 64
+        || job.args.iter().any(|arg| arg.len() > 4096 || arg.contains('\0'))
+        || job.args.iter().map(String::len).sum::<usize>() > 16_384
+    {
+        return Err(Error::new(ErrorKind::Invalid, "a job's arguments break PR-71 limits"));
+    }
+    if job.env.len() + job.secret_env.len() > 64 {
+        return Err(Error::new(ErrorKind::Invalid, "a job has more than 64 environment entries"));
+    }
+    for (name, value) in &job.env {
+        if !is_valid_env_name(name) || value.len() > 4096 || value.contains('\0') {
+            return Err(Error::new(ErrorKind::Invalid, "a job's environment entry breaks PR-71 limits"));
+        }
+    }
+    if job.stdin.as_ref().is_some_and(|s| s.len() > SCRIPT_STDIN_BYTES) {
+        return Err(Error::new(ErrorKind::Invalid, "a job's stdin exceeds 65,536 bytes"));
+    }
+    if job.secret_env.len() > 64
+        || !job.secret_env.windows(2).all(|pair| matches!(pair, [a, b] if a < b))
+        || !job.secret_env.iter().all(|name| is_valid_env_name(name) && !job.env.contains_key(name))
+    {
+        return Err(Error::new(ErrorKind::Invalid, "a job's secret_env breaks PR-144 rules"));
+    }
+    if job.secret_env.is_empty() != job.secret_env_sealed.is_none() {
+        return Err(Error::new(ErrorKind::Invalid, "secret_env and secret_env_sealed must appear together"));
+    }
+    if job.request_id.is_some() != job.request_fingerprint.is_some() {
+        return Err(Error::new(ErrorKind::Invalid, "request_id and request_fingerprint must appear together"));
+    }
+    let Some(life) = job.expires_ms.checked_sub(job.created_ms) else {
+        return Err(Error::new(ErrorKind::Check, "a job's expiry must be after its creation"));
+    };
+    if life == 0 || life > JOB_LIFE_MS {
+        return Err(Error::new(ErrorKind::Check, "a job's life must be between 1 ms and 30 days"));
+    }
+
+    let text = |value: Value| {
+        String::from_utf8(json::to_canonical(&value))
+            .map_err(|_| Error::new(ErrorKind::Invalid, "a job's parameters are not text"))
+    };
+    let args = text(Value::Array(job.args.iter().cloned().map(Value::Str).collect()))?;
+    let env =
+        text(Value::Object(job.env.iter().map(|(name, value)| (name.clone(), Value::Str(value.clone()))).collect()))?;
+    let secret_env_json = text(Value::Array(job.secret_env.iter().cloned().map(Value::Str).collect()))?;
+    if args.len().saturating_add(env.len()).saturating_add(secret_env_json.len()) > MAX_JOB_AUDIT_PARAMS_BYTES {
+        return Err(Error::new(
+            ErrorKind::Invalid,
+            "a job's audited parameters exceed MT-91 headroom for job.create and job.result",
+        ));
+    }
+    let (key_version, sealed_bytes) = match &job.secret_env_sealed {
+        Some(sealed) => {
+            if sealed.bytes.len() > MAX_SEALED_SECRET_BYTES {
+                return Err(Error::new(ErrorKind::Invalid, "a sealed secret exceeds 524,288 bytes"));
+            }
+            let version = i32::try_from(sealed.key_version)
+                .ok()
+                .filter(|v| *v >= 1)
+                .ok_or_else(|| Error::new(ErrorKind::Invalid, "a sealing key version is out of range"))?;
+            (Some(version), Some(sealed.bytes.as_slice()))
+        }
+        None => (None, None),
+    };
+    Ok(ValidatedNewJob { args, env, secret_key_version: key_version, secret_env_sealed: sealed_bytes })
+}
+
 impl TenantTx {
-    /// Queues a job. The caller records it with [`TenantTx::audit`].
+    /// Locks one device row exclusively at place 11 and reports whether it exists and is active (not revoked).
+    async fn lock_active_device(&mut self, device_uuid: Uuid) -> Result<bool, Error> {
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            r#"SELECT revoked_at IS NOT NULL AS "revoked!"
+               FROM app.devices
+               WHERE tenant_id = $1 AND id = $2
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(row.is_some_and(|r| !r.revoked))
+    }
+
+    /// Locks one job row exclusively at place 12 for a known `device_uuid` (after place 8 and place 11).
+    async fn lock_job_for_device(&mut self, device_uuid: Uuid, job_uuid: Uuid) -> Result<Option<LockedJobRow>, Error> {
+        self.held.take(Place::Job, job_uuid, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            r#"SELECT state, body_sha256,
+                      args::text AS "args_json!",
+                      env::text AS "env_json!",
+                      secret_env,
+                      output_cap_bytes,
+                      (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                      (extract(epoch FROM sent_at) * 1000)::bigint AS "sent_ms?",
+                      start_nonce_sha256,
+                      (extract(epoch FROM started_at) * 1000)::bigint AS "started_ms?",
+                      (extract(epoch FROM cancelled_at) * 1000)::bigint AS "cancelled_ms?",
+                      (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS "cancel_resolved_ms?",
+                      (extract(epoch FROM result_received_at) * 1000)::bigint AS "result_received_ms?",
+                      (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
+                      output_kept_bytes
+               FROM app.jobs
+               WHERE tenant_id = $1 AND id = $2 AND device_id = $3
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            job_uuid,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|r| {
+            Ok(LockedJobRow {
+                state: JobState::parse(&r.state)?,
+                body_sha256: bytes32_req(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
+                args_json: r.args_json,
+                env_json: r.env_json,
+                secret_env: r.secret_env,
+                output_cap_bytes: convert::unsigned(i64::from(r.output_cap_bytes))?,
+                expires_ms: convert::unsigned(r.expires_ms)?,
+                sent_ms: r.sent_ms.map(convert::unsigned).transpose()?,
+                start_nonce_sha256: bytes32(r.start_nonce_sha256, "a stored start_nonce_sha256 is not 32 bytes")?,
+                started_ms: r.started_ms.map(convert::unsigned).transpose()?,
+                cancelled_ms: r.cancelled_ms.map(convert::unsigned).transpose()?,
+                cancel_resolved_ms: r.cancel_resolved_ms.map(convert::unsigned).transpose()?,
+                result_received_ms: r.result_received_ms.map(convert::unsigned).transpose()?,
+                restore_lost_ms: r.restore_lost_ms.map(convert::unsigned).transpose()?,
+                output_kept_bytes: convert::unsigned(r.output_kept_bytes)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Queues one job. The caller records it with [`TenantTx::audit`].
+    ///
+    /// Requires the tenant row held at least shared (place 8) and no audit chain head held yet (MT-95,
+    /// MT-97). A job's insert is the transaction's own row and has no turn in [`crate::authority::Held`]
+    /// (MT-99), so it may run after locking a script version at place 13.
     ///
     /// # Errors
     ///
+    /// [`ErrorKind::LockOrder`] when the tenant row is not held or an audit head is already held,
     /// [`ErrorKind::ForeignKey`] when the device or the script version is not this tenant's,
-    /// [`ErrorKind::Check`] when a value breaks one of the table's limits, [`ErrorKind::Invalid`] when an
-    /// argument or an environment value holds a NUL character (PR-72), or another database error.
+    /// [`ErrorKind::Check`] when a value breaks one of the table's limits, [`ErrorKind::Unique`] when
+    /// `(tenant_id, author_operator_id, request_id, device_id)` collides, [`ErrorKind::Invalid`] when a
+    /// parameter breaks PR-71/PR-72/PR-144 or MT-91 audit headroom, or another database error.
     pub async fn enqueue_job(&mut self, job: &NewJob) -> Result<(), Error> {
-        let text = |value: Value| {
-            String::from_utf8(json::to_canonical(&value))
-                .map_err(|_| Error::new(ErrorKind::Invalid, "a job's parameters are not text"))
-        };
-        let args = text(Value::Array(job.args.iter().cloned().map(Value::Str).collect()))?;
-        let env = text(Value::Object(
-            job.env.iter().map(|(name, value)| (name.clone(), Value::Str(value.clone()))).collect(),
-        ))?;
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_before_heads()?;
+        let ValidatedNewJob { args, env, secret_key_version, secret_env_sealed } = validate_new_job(job)?;
         sqlx::query!(
             "INSERT INTO app.jobs
                  (id, tenant_id, device_id, tenant_script_version_id, global_script_version_id, author_operator_id,
-                  interpreter, body, body_sha256, args, env, timeout_s, output_cap_bytes, created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11::text::jsonb, $12, $13,
-                     'epoch'::timestamptz + $14::bigint * interval '1 millisecond',
-                     'epoch'::timestamptz + $15::bigint * interval '1 millisecond')",
+                  interpreter, body, body_sha256, args, env, stdin, secret_env, secret_env_sealed,
+                  secret_key_version, timeout_s, output_cap_bytes, created_at, expires_at,
+                  request_id, request_fingerprint)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11::text::jsonb, $12, $13, $14, $15,
+                     $16, $17,
+                     'epoch'::timestamptz + $18::bigint * interval '1 millisecond',
+                     'epoch'::timestamptz + $19::bigint * interval '1 millisecond',
+                     $20, $21)",
             convert::uuid(&job.id)?,
             self.tenant,
             convert::uuid(&job.device)?,
@@ -233,84 +980,1606 @@ impl TenantTx {
             &sha256(job.body.as_bytes())[..],
             args,
             env,
+            job.stdin.as_deref(),
+            &job.secret_env[..],
+            secret_env_sealed,
+            secret_key_version,
             i32::try_from(job.timeout_s).map_err(|_| Error::new(ErrorKind::Invalid, "a timeout is out of range"))?,
             i32::try_from(job.output_cap_bytes)
                 .map_err(|_| Error::new(ErrorKind::Invalid, "an output cap is out of range"))?,
             convert::ms(job.created_ms)?,
             convert::ms(job.expires_ms)?,
+            job.request_id.as_ref().map(convert::uuid).transpose()?,
+            job.request_fingerprint.as_ref().map(|fp| &fp[..]),
         )
         .execute(&mut *self.tx)
         .await?;
         Ok(())
     }
 
-    /// Takes up to `limit` (at most 4, PR-76) of one device's queued jobs that have not expired, oldest first,
-    /// and marks them sent, in one statement (MT-42). Rows another transaction is taking are skipped, not
-    /// waited for, so two connections of one device can never both take a job.
+    /// Idempotently queues one operator request's batch of jobs keyed by `(tenant_id, author, request_id)`
+    /// (PR-158, MT-99).
+    ///
+    /// Requires `author`'s operator row held exclusively (place 2, via [`TenantTx::lock_actor`]) and the
+    /// tenant's row held at least shared (place 8), with no audit head held yet, so two copies of the same
+    /// request never race on `(tenant_id, author, request_id)` — even for disjoint device sets (PR-158, MT-99).
+    ///
+    /// - If `(tenant_id, author, request_id)` already exists with the same `request_fingerprint` and exact
+    ///   target device set: creates nothing, writes no audit entry, returns [`EnqueueRequestOutcome::Duplicate`].
+    /// - If it exists with a different fingerprint or device set: returns [`EnqueueRequestOutcome::Conflict`].
+    /// - Otherwise inserts every job and returns [`EnqueueRequestOutcome::Created`].
     ///
     /// # Errors
     ///
-    /// A database error.
-    pub async fn claim_queued_jobs(&mut self, device: &Id, limit: u32, now_ms: u64) -> Result<Vec<Id>, Error> {
-        // The claim skips a locked job and so waits for none, but the jobs it takes stay locked until this
-        // transaction ends: they have their place in the order all the same (MT-95).
-        self.held.take(Place::Job, ONE, Hold::Exclusive)?;
-        // The claim is a materialized CTE, never a subquery in FROM: a subquery that locks rows can be run again
-        // for each row of the join, and each run skips the rows this statement has already taken, so a LIMIT
-        // inside it would bound nothing.
-        let rows = sqlx::query!(
-            r#"WITH claimed AS MATERIALIZED (
-                   SELECT q.id
-                   FROM app.jobs AS q
-                   WHERE q.tenant_id = $1 AND q.device_id = $2 AND q.state = 'queued'
-                     AND q.expires_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
-                   ORDER BY q.created_at, q.id
-                   LIMIT $3
-                   FOR UPDATE SKIP LOCKED
-               )
-               UPDATE app.jobs AS j
-               SET state = 'sent', sent_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
-               FROM claimed
-               WHERE j.tenant_id = $1 AND j.id = claimed.id
-               RETURNING j.id, (extract(epoch FROM j.created_at) * 1000000)::bigint AS "created_us!""#,
+    /// [`ErrorKind::LockOrder`] when the operator or tenant row is not held properly or an audit head is
+    /// already held, [`ErrorKind::Invalid`] for an empty or inconsistent batch, or a database error.
+    pub async fn enqueue_job_request(
+        &mut self,
+        author: &Id,
+        request_id: &Id,
+        request_fingerprint: [u8; 32],
+        jobs: &[NewJob],
+    ) -> Result<EnqueueRequestOutcome, Error> {
+        let author_uuid = convert::uuid(author)?;
+        self.held.require_exclusive(Place::Operator, author_uuid)?;
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_before_heads()?;
+        if jobs.is_empty() {
+            return Err(Error::new(ErrorKind::Invalid, "a job request must target at least one device"));
+        }
+        let request_uuid = convert::uuid(request_id)?;
+
+        let mut target_devices = BTreeSet::new();
+        for job in jobs {
+            if job.author != *author
+                || job.request_id.as_ref() != Some(request_id)
+                || job.request_fingerprint != Some(request_fingerprint)
+            {
+                return Err(Error::new(ErrorKind::Invalid, "a batch job disagrees with the request key"));
+            }
+            if !target_devices.insert(convert::uuid(&job.device)?) {
+                return Err(Error::new(ErrorKind::Invalid, "a job request names one device twice"));
+            }
+        }
+
+        let existing = sqlx::query!(
+            "SELECT id, device_id, request_fingerprint
+             FROM app.jobs
+             WHERE tenant_id = $1 AND author_operator_id = $2 AND request_id = $3
+             ORDER BY device_id, id",
             self.tenant,
-            convert::uuid(device)?,
-            i64::from(limit.min(4)),
-            convert::ms(now_ms)?,
+            author_uuid,
+            request_uuid,
         )
         .fetch_all(&mut *self.tx)
         .await?;
-        let mut rows: Vec<_> = rows.into_iter().map(|row| (row.created_us, row.id)).collect();
-        rows.sort_unstable();
-        Ok(rows.into_iter().map(|(_, id)| convert::id(id)).collect())
+
+        if !existing.is_empty() {
+            let existing_devices: BTreeSet<Uuid> = existing.iter().map(|row| row.device_id).collect();
+            let fingerprints_match =
+                existing.iter().all(|row| row.request_fingerprint.as_deref() == Some(&request_fingerprint[..]));
+            if fingerprints_match && existing_devices == target_devices {
+                let ids = existing.into_iter().map(|row| convert::id(row.id)).collect();
+                return Ok(EnqueueRequestOutcome::Duplicate(ids));
+            }
+            return Ok(EnqueueRequestOutcome::Conflict);
+        }
+
+        let mut created = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            self.enqueue_job(job).await?;
+            created.push(job.id.clone());
+        }
+        Ok(EnqueueRequestOutcome::Created(created))
     }
 
-    /// Ends a job that nobody acknowledged by its expiry (PR-84): it becomes `expired`, and any sealed secret
-    /// value it held is erased in the same statement (PR-144). Returns `false`, and changes nothing, for a job
-    /// that is not this tenant's, is already acknowledged or final, or has not expired at `now_ms`: handling
-    /// a claimed pair twice is therefore harmless (MT-41). The caller records it with [`TenantTx::audit`].
+    /// Takes up to `limit` queued jobs of one device that have not expired, bounded so total active slots
+    /// across `sent`, `acknowledged`, `granted` and `running` never exceed 4 (MT-42, MT-93, MT-95, PR-76,
+    /// PR-145, PR-148, PR-155).
+    ///
+    /// Requires the tenant row held at least shared (place 8). Locks the device row exclusively (place 11)
+    /// to serialize claims for that device across transactions, locks claimed jobs `FOR NO KEY UPDATE SKIP
+    /// LOCKED` in a materialized CTE (place 12), and opens any sealed secret parameters with `keys`. Any job
+    /// whose sealed secret cannot be opened is reverted to `queued` inside this same transaction, never
+    /// offered, never consumes a slot, and is returned in [`ClaimedJobs::unreadable`].
+    ///
+    /// The caller MUST commit this transaction before writing any returned full offer to the wire (PR-155).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the tenant row is not held or locks are out of order, or a database error.
+    pub async fn claim_queued_jobs(
+        &mut self,
+        device: &Id,
+        limit: u32,
+        now_ms: u64,
+        keys: &SealingKeys,
+    ) -> Result<ClaimedJobs, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device)?;
+        self.held.check_batch(Place::Job)?;
+        if limit == 0 {
+            return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
+        }
+        if !self.lock_active_device(device_uuid).await? {
+            return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
+        }
+
+        let occupied = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!"
+               FROM app.jobs
+               WHERE tenant_id = $1 AND device_id = $2
+                 AND state IN ('sent', 'acknowledged', 'granted', 'running')"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        let occupied = u32::try_from(occupied).unwrap_or(DEVICE_MAX_ACTIVE_JOBS);
+        let target = DEVICE_MAX_ACTIVE_JOBS.saturating_sub(occupied).min(limit);
+        if target == 0 {
+            return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
+        }
+
+        self.held.take_batch(Place::Job, Hold::Exclusive)?;
+        let now = convert::ms(now_ms)?;
+
+        let mut claimed_offers: Vec<(i64, Uuid, ClaimedOffer)> = Vec::new();
+        let mut unreadable: Vec<Id> = Vec::new();
+        let mut skip_ids: Vec<Uuid> = Vec::new();
+
+        // In the normal case (every secret opens) this runs once. If a queued job holds an unreadable sealed
+        // secret (PR-148), we revert it to `queued` inside this transaction and continue filling remaining
+        // slots so an unreadable job never starves eligible jobs behind it.
+        const MAX_PASSES: usize = 64;
+        for _ in 0..MAX_PASSES {
+            let remaining = target.saturating_sub(u32::try_from(claimed_offers.len()).unwrap_or(target));
+            if remaining == 0 {
+                break;
+            }
+            let rows = sqlx::query!(
+                r#"WITH claimed AS MATERIALIZED (
+                       SELECT q.id
+                       FROM app.jobs AS q
+                       WHERE q.tenant_id = $1
+                         AND q.device_id = $2
+                         AND q.state = 'queued'
+                         AND q.cancelled_at IS NULL
+                         AND q.expires_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+                         AND NOT (q.id = ANY($5))
+                       ORDER BY q.created_at, q.id
+                       LIMIT $3
+                       FOR NO KEY UPDATE SKIP LOCKED
+                   )
+                   UPDATE app.jobs AS j
+                   SET state = 'sent',
+                       sent_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+                   FROM claimed
+                   WHERE j.tenant_id = $1 AND j.id = claimed.id
+                   RETURNING j.id,
+                             j.interpreter,
+                             j.body,
+                             j.body_sha256,
+                             j.args::text AS "args_json!",
+                             j.env::text AS "env_json!",
+                             j.stdin,
+                             j.secret_env,
+                             j.secret_env_sealed,
+                             j.secret_key_version,
+                             j.timeout_s,
+                             j.output_cap_bytes,
+                             (extract(epoch FROM j.created_at) * 1000)::bigint AS "created_ms!",
+                             (extract(epoch FROM j.created_at) * 1000000)::bigint AS "created_us!",
+                             (extract(epoch FROM j.expires_at) * 1000)::bigint AS "expires_ms!""#,
+                self.tenant,
+                device_uuid,
+                i64::from(remaining),
+                now,
+                &skip_ids,
+            )
+            .fetch_all(&mut *self.tx)
+            .await?;
+
+            if rows.is_empty() {
+                break;
+            }
+
+            let mut reverted_any = false;
+            for row in rows {
+                let job_id = convert::id(row.id);
+                let assembled = assemble_offer(
+                    OfferRow {
+                        id: job_id.clone(),
+                        interpreter: row.interpreter,
+                        body: row.body,
+                        body_sha256: row.body_sha256,
+                        args_json: row.args_json,
+                        env_json: row.env_json,
+                        stdin: row.stdin,
+                        secret_env: row.secret_env,
+                        secret_env_sealed: row.secret_env_sealed,
+                        secret_key_version: row.secret_key_version,
+                        timeout_s: row.timeout_s,
+                        output_cap_bytes: row.output_cap_bytes,
+                        created_ms: row.created_ms,
+                        expires_ms: row.expires_ms,
+                    },
+                    keys,
+                )?;
+                match assembled {
+                    Some(offer) => claimed_offers.push((row.created_us, row.id, offer)),
+                    None => {
+                        // PR-148: never offer a job whose sealed secret cannot be opened; revert to queued
+                        // inside this transaction so it consumes no slot and expires under PR-84.
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET state = 'queued', sent_at = NULL
+                             WHERE tenant_id = $1 AND id = $2",
+                            self.tenant,
+                            row.id,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        skip_ids.push(row.id);
+                        unreadable.push(job_id);
+                        reverted_any = true;
+                    }
+                }
+            }
+            if !reverted_any {
+                break;
+            }
+        }
+
+        claimed_offers.sort_by_key(|(created_us, id, _)| (*created_us, *id));
+        Ok(ClaimedJobs { claimed: claimed_offers.into_iter().map(|(_, _, offer)| offer).collect(), unreadable })
+    }
+
+    /// Records a deduplicated high-severity `job_secret_unreadable` alert for a job whose sealed secret
+    /// cannot be opened (PR-148). Takes `Place::Alert` at place 13 by `dedup_key` (so it may run right
+    /// after [`TenantTx::claim_queued_jobs`] at place 12 in the same transaction; if a claim surfaces
+    /// multiple unreadable jobs, record one alert per transaction so `Place::Alert` key ordering holds).
+    ///
+    /// Returns `true` when a new open alert was created, `false` when an open alert already existed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the tenant row is not held or locks are out of order, or a database error.
+    pub async fn record_unreadable_secret_alert(
+        &mut self,
+        alert_id: &Id,
+        device: &Id,
+        job: &Id,
+        now_ms: u64,
+    ) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Alert)?;
+        let alert_uuid = convert::uuid(alert_id)?;
+        let device_uuid = convert::uuid(device)?;
+        let dedup_key = format!("job_secret_unreadable:{job}");
+        let detail = String::from_utf8(json::to_canonical(&Value::Object(BTreeMap::from([(
+            "job_id".to_owned(),
+            Value::Str(job.as_str().to_owned()),
+        )]))))
+        .map_err(|_| Error::new(ErrorKind::Invalid, "an alert detail is not UTF-8"))?;
+        let now = convert::ms(now_ms)?;
+
+        let row = sqlx::query!(
+            r#"INSERT INTO app.alerts
+                   (id, tenant_id, device_id, kind, severity, dedup_key, state, title, detail,
+                    occurrences, opened_at, last_seen_at, notify_due_at)
+               VALUES ($1, $2, $3, 'job_secret_unreadable', 'high', $4, 'open',
+                       'Job sealed secret could not be opened', $5::text::jsonb,
+                       1,
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond')
+               ON CONFLICT (tenant_id, dedup_key) WHERE state <> 'resolved'
+               DO UPDATE SET
+                   occurrences = CASE
+                       WHEN app.alerts.occurrences < 2147483647 THEN app.alerts.occurrences + 1
+                       ELSE 2147483647
+                   END,
+                   last_seen_at = EXCLUDED.last_seen_at
+               RETURNING id, (xmax = 0) AS "opened!""#,
+            alert_uuid,
+            self.tenant,
+            device_uuid,
+            dedup_key,
+            detail,
+            now,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        Ok(row.opened)
+    }
+
+    /// Reads the work owed to one device after `hello` in PR-156 item 4 order: owed `job.cancel` frames
+    /// first, then reminders (PR-136, PR-148), then unexpired uncancelled `sent` full offers (PR-75).
+    ///
+    /// Designed for `begin_read` (takes no locks). Any `sent` job whose sealed secret cannot be opened is
+    /// withheld and listed in [`ReconnectWork::unreadable_sent`] (PR-148).
     ///
     /// # Errors
     ///
     /// A database error.
-    pub async fn expire_job(&mut self, job: &Id, now_ms: u64) -> Result<bool, Error> {
-        self.held.take(Place::Job, convert::uuid(job)?, Hold::Exclusive)?;
-        let done = sqlx::query!(
+    pub async fn device_reconnect_work(
+        &mut self,
+        device: &Id,
+        now_ms: u64,
+        keys: &SealingKeys,
+    ) -> Result<ReconnectWork, Error> {
+        let device_uuid = convert::uuid(device)?;
+        let rows = sqlx::query!(
+            r#"SELECT id, state, interpreter, body, body_sha256,
+                      args::text AS "args_json!",
+                      env::text AS "env_json!",
+                      stdin, secret_env, secret_env_sealed, secret_key_version,
+                      timeout_s, output_cap_bytes,
+                      (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                      cancelled_at IS NOT NULL AS "cancelled!",
+                      cancel_resolved_at IS NOT NULL AS "cancel_resolved!",
+                      restore_reconcile_needed,
+                      output_kept_bytes
+               FROM app.jobs
+               WHERE tenant_id = $1 AND device_id = $2
+                 AND (
+                     state IN ('sent', 'acknowledged', 'granted', 'running')
+                     OR (cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL)
+                     OR restore_reconcile_needed
+                 )
+               ORDER BY created_at, id"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let mut owed_cancels = Vec::new();
+        let mut reminders = Vec::new();
+        let mut sent_offers = Vec::new();
+        let mut unreadable_sent = Vec::new();
+
+        for row in rows {
+            let job_id = convert::id(row.id);
+            let state = JobState::parse(&row.state)?;
+            let expires_ms = convert::unsigned(row.expires_ms)?;
+            let received = convert::unsigned(row.output_kept_bytes)?;
+            let cancel_owed = row.cancelled && !row.cancel_resolved;
+
+            if cancel_owed {
+                owed_cancels.push(job_id.clone());
+            }
+            if matches!(state, JobState::Acknowledged | JobState::Granted | JobState::Running)
+                || cancel_owed
+                || row.restore_reconcile_needed
+            {
+                reminders.push(Reminder { job_id: job_id.clone(), expires_ms, received });
+            }
+            if state == JobState::Sent && !row.cancelled && !expired_at(expires_ms, now_ms) {
+                match assemble_offer(
+                    OfferRow {
+                        id: job_id.clone(),
+                        interpreter: row.interpreter,
+                        body: row.body,
+                        body_sha256: row.body_sha256,
+                        args_json: row.args_json,
+                        env_json: row.env_json,
+                        stdin: row.stdin,
+                        secret_env: row.secret_env,
+                        secret_env_sealed: row.secret_env_sealed,
+                        secret_key_version: row.secret_key_version,
+                        timeout_s: row.timeout_s,
+                        output_cap_bytes: row.output_cap_bytes,
+                        created_ms: row.created_ms,
+                        expires_ms: row.expires_ms,
+                    },
+                    keys,
+                )? {
+                    Some(offer) => sent_offers.push(offer),
+                    None => unreadable_sent.push(job_id),
+                }
+            }
+        }
+
+        Ok(ReconnectWork { owed_cancels, reminders, sent_offers, unreadable_sent })
+    }
+
+    /// Records a `job.ack` from `device` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
+    /// (PR-74, PR-75, PR-83, PR-128, PR-136, PR-139, PR-144, PR-148, PR-155, PR-156).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing or out of order, or a database error.
+    pub async fn record_job_ack(&mut self, device: &Id, ack: &JobAck, now_ms: u64) -> Result<JobAckOutcome, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device)?;
+        if !self.lock_active_device(device_uuid).await? {
+            return Ok(JobAckOutcome::DeviceRevoked);
+        }
+        let job_id = match ack {
+            JobAck::Accepted { job_id } | JobAck::Duplicate { job_id, .. } | JobAck::Refused { job_id, .. } => job_id,
+        };
+        let job_uuid = convert::uuid(job_id)?;
+        let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
+            return Ok(JobAckOutcome::NotAllowed);
+        };
+        if !row.was_offered() {
+            return Ok(JobAckOutcome::NotAllowed);
+        }
+        let now = convert::ms(now_ms)?;
+
+        match ack {
+            JobAck::Accepted { .. } => {
+                // PR-75, PR-144 item 3: acknowledge and erase secrets; never move backward from granted/running/final.
+                if row.state == JobState::Sent {
+                    sqlx::query!(
+                        "UPDATE app.jobs
+                         SET state = 'acknowledged',
+                             acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
+                             secret_env_sealed = NULL,
+                             secret_key_version = NULL
+                         WHERE tenant_id = $1 AND id = $2",
+                        self.tenant,
+                        job_uuid,
+                        now,
+                    )
+                    .execute(&mut *self.tx)
+                    .await?;
+                    Ok(JobAckOutcome::Acknowledged)
+                } else {
+                    sqlx::query!(
+                        "UPDATE app.jobs
+                         SET acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
+                             secret_env_sealed = NULL,
+                             secret_key_version = NULL
+                         WHERE tenant_id = $1 AND id = $2
+                           AND (acknowledged_at IS NULL OR secret_env_sealed IS NOT NULL)",
+                        self.tenant,
+                        job_uuid,
+                        now,
+                    )
+                    .execute(&mut *self.tx)
+                    .await?;
+                    Ok(JobAckOutcome::Unchanged)
+                }
+            }
+            JobAck::Duplicate { state: agent_state, .. } => {
+                if !agent_state.is_final() {
+                    // PR-83: non-final duplicate (`accepted` or `running`) acknowledges `sent` and changes
+                    // nothing else (never moves backward, never moves out of final, never resolves cancel/restore).
+                    if row.state == JobState::Sent {
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET state = 'acknowledged',
+                                 acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
+                                 secret_env_sealed = NULL,
+                                 secret_key_version = NULL
+                             WHERE tenant_id = $1 AND id = $2",
+                            self.tenant,
+                            job_uuid,
+                            now,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        Ok(JobAckOutcome::Acknowledged)
+                    } else {
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET secret_env_sealed = NULL,
+                                 secret_key_version = NULL
+                             WHERE tenant_id = $1 AND id = $2 AND secret_env_sealed IS NOT NULL",
+                            self.tenant,
+                            job_uuid,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        Ok(JobAckOutcome::Unchanged)
+                    }
+                } else {
+                    // PR-83, PR-148: final duplicate ack. Eligible for offered non-final jobs and server
+                    // final states (`lost`, `expired`, `cancelled`), never for `revoked`, `refused`, or a
+                    // job that already holds an agent result.
+                    let Some(new_state) = JobState::from_agent_final(*agent_state) else {
+                        return Ok(JobAckOutcome::Unchanged);
+                    };
+                    if row.result_received_ms.is_some()
+                        || matches!(row.state, JobState::Revoked | JobState::Refused | JobState::Queued)
+                    {
+                        return Ok(JobAckOutcome::Unchanged);
+                    }
+                    let replaced = if matches!(row.state, JobState::Lost | JobState::Expired | JobState::Cancelled)
+                        && row.state != new_state
+                    {
+                        Some(row.state)
+                    } else {
+                        None
+                    };
+                    sqlx::query!(
+                        "UPDATE app.jobs
+                         SET state = $3,
+                             acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
+                             finished_at = coalesce(finished_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
+                             secret_env_sealed = NULL,
+                             secret_key_version = NULL,
+                             lease_until = NULL,
+                             cancel_resolved_at = CASE
+                                 WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')
+                                 ELSE NULL
+                             END,
+                             restore_reconcile_needed = false
+                         WHERE tenant_id = $1 AND id = $2",
+                        self.tenant,
+                        job_uuid,
+                        new_state.as_str(),
+                        now,
+                    )
+                    .execute(&mut *self.tx)
+                    .await?;
+                    if let Some(prev) = replaced {
+                        self.audit(AuditRecord {
+                            time_ms: now_ms,
+                            actor: AuditActor::Device(device.clone()),
+                            action: "job.state_corrected".to_owned(),
+                            target: Some(("job".to_owned(), Some(job_id.clone()))),
+                            detail: BTreeMap::from([
+                                ("agent_state".to_owned(), Value::Str(new_state.as_str().to_owned())),
+                                ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
+                                ("previous_state".to_owned(), Value::Str(prev.as_str().to_owned())),
+                                ("source".to_owned(), Value::Str("job.ack".to_owned())),
+                            ]),
+                        });
+                    }
+                    Ok(JobAckOutcome::Finalized { state: new_state, replaced_server_state: replaced })
+                }
+            }
+            JobAck::Refused { reason, .. } => match reason {
+                AckReason::Unknown => {
+                    // PR-74 rule 2, PR-136, PR-148: reminder for a job not in the agent's journal.
+                    if !row.state.is_final() {
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET state = 'lost',
+                                 finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                                 secret_env_sealed = NULL,
+                                 secret_key_version = NULL,
+                                 lease_until = NULL,
+                                 cancel_resolved_at = CASE
+                                     WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+                                     ELSE NULL
+                                 END,
+                                 restore_reconcile_needed = false
+                             WHERE tenant_id = $1 AND id = $2",
+                            self.tenant,
+                            job_uuid,
+                            now,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        self.audit(AuditRecord {
+                            time_ms: now_ms,
+                            actor: AuditActor::Device(device.clone()),
+                            action: "job.lost".to_owned(),
+                            target: Some(("job".to_owned(), Some(job_id.clone()))),
+                            detail: BTreeMap::from([
+                                ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
+                                ("previous_state".to_owned(), Value::Str(row.state.as_str().to_owned())),
+                                ("reason".to_owned(), Value::Str("unknown".to_owned())),
+                            ]),
+                        });
+                        Ok(JobAckOutcome::Lost)
+                    } else {
+                        // Already final (e.g. cancelled before grant, or restore-lost): keep state, resolve cancel/restore.
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET secret_env_sealed = NULL,
+                                 secret_key_version = NULL,
+                                 cancel_resolved_at = CASE
+                                     WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+                                     ELSE NULL
+                                 END,
+                                 restore_reconcile_needed = false
+                             WHERE tenant_id = $1 AND id = $2",
+                            self.tenant,
+                            job_uuid,
+                            now,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        Ok(JobAckOutcome::Resolved)
+                    }
+                }
+                AckReason::Busy | AckReason::JournalFull => {
+                    // PR-76, PR-139, PR-144, PR-155: return `sent` to `queued` and erase NOTHING.
+                    if row.state == JobState::Sent && row.cancelled_ms.is_none() {
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET state = 'queued', sent_at = NULL
+                             WHERE tenant_id = $1 AND id = $2",
+                            self.tenant,
+                            job_uuid,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        Ok(JobAckOutcome::Requeued)
+                    } else {
+                        Ok(JobAckOutcome::Unchanged)
+                    }
+                }
+                AckReason::Expired => {
+                    if row.state == JobState::Sent {
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET state = 'expired',
+                                 finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                                 secret_env_sealed = NULL,
+                                 secret_key_version = NULL,
+                                 lease_until = NULL,
+                                 cancel_resolved_at = CASE
+                                     WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+                                     ELSE NULL
+                                 END
+                             WHERE tenant_id = $1 AND id = $2",
+                            self.tenant,
+                            job_uuid,
+                            now,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        self.audit(AuditRecord {
+                            time_ms: now_ms,
+                            actor: AuditActor::Device(device.clone()),
+                            action: "job.expired".to_owned(),
+                            target: Some(("job".to_owned(), Some(job_id.clone()))),
+                            detail: BTreeMap::from([
+                                ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
+                                ("previous_state".to_owned(), Value::Str("sent".to_owned())),
+                                ("reason".to_owned(), Value::Str("agent_refused_expired".to_owned())),
+                            ]),
+                        });
+                        Ok(JobAckOutcome::Expired)
+                    } else {
+                        Ok(JobAckOutcome::Unchanged)
+                    }
+                }
+                AckReason::Unsupported | AckReason::Invalid => {
+                    if row.state == JobState::Sent {
+                        let reason_str =
+                            if matches!(reason, AckReason::Unsupported) { "unsupported" } else { "invalid" };
+                        sqlx::query!(
+                            "UPDATE app.jobs
+                             SET state = 'refused',
+                                 refusal_reason = $3,
+                                 finished_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                                 secret_env_sealed = NULL,
+                                 secret_key_version = NULL,
+                                 lease_until = NULL,
+                                 cancel_resolved_at = CASE
+                                     WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')
+                                     ELSE NULL
+                                 END
+                             WHERE tenant_id = $1 AND id = $2",
+                            self.tenant,
+                            job_uuid,
+                            reason_str,
+                            now,
+                        )
+                        .execute(&mut *self.tx)
+                        .await?;
+                        self.audit(AuditRecord {
+                            time_ms: now_ms,
+                            actor: AuditActor::Device(device.clone()),
+                            action: "job.refused".to_owned(),
+                            target: Some(("job".to_owned(), Some(job_id.clone()))),
+                            detail: BTreeMap::from([
+                                ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
+                                ("reason".to_owned(), Value::Str(reason_str.to_owned())),
+                            ]),
+                        });
+                        Ok(JobAckOutcome::Refused { reason: *reason })
+                    } else {
+                        Ok(JobAckOutcome::Unchanged)
+                    }
+                }
+            },
+        }
+    }
+
+    /// Judges and durably persists a `job.start_request` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
+    /// using [`ownrmm_proto::job::judge_start`] (PR-147, PR-153, PR-154, PR-155, PR-156).
+    ///
+    /// The caller MUST commit this transaction before sending [`StartGrant`] on the wire (PR-153 item 3).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing or out of order, or a database error.
+    pub async fn request_job_start(
+        &mut self,
+        device: &Id,
+        request: &StartRequest,
+        now_ms: u64,
+    ) -> Result<StartGrantOutcome, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device)?;
+        if !self.lock_active_device(device_uuid).await? {
+            return Ok(StartGrantOutcome::DeviceRevoked);
+        }
+        let job_uuid = convert::uuid(&request.job_id)?;
+        let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
+            return Ok(StartGrantOutcome::NotAllowed);
+        };
+        if row.state == JobState::Queued || !row.was_offered() {
+            return Ok(StartGrantOutcome::NotAllowed);
+        }
+
+        let facts = StartFacts {
+            granted_under: row.start_nonce_sha256.map(Sha256Hex),
+            start_seen: row.start_seen(),
+            cancel_recorded: row.cancelled_ms.is_some() || row.state == JobState::Cancelled,
+            expired_recorded: row.state == JobState::Expired,
+            expires_ms: row.expires_ms,
+            ended: (row.state.is_final() && !matches!(row.state, JobState::Cancelled | JobState::Expired))
+                || row.result_received_ms.is_some(),
+        };
+
+        match judge_start(&facts, &request.nonce, now_ms) {
+            StartVerdict::Grant => {
+                let nonce_hash = request.nonce.sha256();
+                let now = convert::ms(now_ms)?;
+                sqlx::query!(
+                    "UPDATE app.jobs
+                     SET state = 'granted',
+                         start_nonce_sha256 = $3,
+                         granted_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                         acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
+                         secret_env_sealed = NULL,
+                         secret_key_version = NULL,
+                         lease_until = NULL
+                     WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    job_uuid,
+                    &nonce_hash.0[..],
+                    now,
+                )
+                .execute(&mut *self.tx)
+                .await?;
+                Ok(StartGrantOutcome::Granted(StartGrant { job_id: request.job_id.clone(), nonce: request.nonce }))
+            }
+            StartVerdict::GrantAgain => {
+                Ok(StartGrantOutcome::GrantedAgain(StartGrant { job_id: request.job_id.clone(), nonce: request.nonce }))
+            }
+            StartVerdict::Refuse(reason) => {
+                // PR-154: a refusal changes nothing in the job's record.
+                Ok(StartGrantOutcome::Refused(StartRefusal { job_id: request.job_id.clone(), reason }))
+            }
+        }
+    }
+
+    /// Records a `job.status` (`running`) frame from `device` (PR-75, PR-79, PR-128, PR-144, PR-154, PR-155).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Invalid`] if `status.state != AgentJobState::Running`, [`ErrorKind::LockOrder`] when locks
+    /// are missing or out of order, or a database error.
+    pub async fn record_job_status(
+        &mut self,
+        device: &Id,
+        status: &JobStatus,
+        now_ms: u64,
+    ) -> Result<JobStatusOutcome, Error> {
+        if status.state != AgentJobState::Running {
+            return Err(Error::new(ErrorKind::Invalid, "job.status must carry state running"));
+        }
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device)?;
+        if !self.lock_active_device(device_uuid).await? {
+            return Ok(JobStatusOutcome::DeviceRevoked);
+        }
+        let job_uuid = convert::uuid(&status.job_id)?;
+        let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
+            return Ok(JobStatusOutcome::NotAllowed);
+        };
+        if !row.was_offered() || matches!(row.state, JobState::Revoked | JobState::Refused) {
+            return Ok(JobStatusOutcome::NotAllowed);
+        }
+        let now = convert::ms(now_ms)?;
+        let started = convert::ms(status.started_ms)?;
+        let without_grant = row.start_nonce_sha256.is_none();
+
+        if !row.state.is_final() {
+            sqlx::query!(
+                "UPDATE app.jobs
+                 SET state = 'running',
+                     acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
+                     started_at = coalesce(started_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
+                     secret_env_sealed = NULL,
+                     secret_key_version = NULL,
+                     lease_until = NULL
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                job_uuid,
+                now,
+                started,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        } else if row.result_received_ms.is_none() {
+            // Never move out of a final state (PR-155), but still record observed start and erase any secret
+            // so `start_seen` holds for PR-154 and `started_at` is kept when a late result arrives.
+            sqlx::query!(
+                "UPDATE app.jobs
+                 SET acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
+                     started_at = coalesce(started_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
+                     secret_env_sealed = NULL,
+                     secret_key_version = NULL
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                job_uuid,
+                now,
+                started,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
+
+        Ok(JobStatusOutcome::Accepted { without_grant })
+    }
+
+    /// Appends one `job.output` chunk from `device` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
+    /// (PR-75, PR-86, PR-87, PR-128, PR-129, PR-144, PR-154, PR-155).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing or out of order, or a database error.
+    pub async fn append_job_output(
+        &mut self,
+        device: &Id,
+        chunk_id: &Id,
+        output: &JobOutput,
+        now_ms: u64,
+    ) -> Result<JobOutputOutcome, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device)?;
+        if !self.lock_active_device(device_uuid).await? {
+            return Ok(JobOutputOutcome::DeviceRevoked);
+        }
+        let job_uuid = convert::uuid(&output.job_id)?;
+        let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
+            return Ok(JobOutputOutcome::NotAllowed);
+        };
+        if !row.was_offered()
+            || matches!(row.state, JobState::Revoked | JobState::Refused)
+            || row.result_received_ms.is_some()
+        {
+            return Ok(JobOutputOutcome::NotAllowed);
+        }
+
+        let len = output.data.0.len();
+        if len == 0 || len > OUTPUT_PIECE_BYTES {
+            return Ok(JobOutputOutcome::Invalid);
+        }
+        if output.offset < row.output_kept_bytes {
+            // PR-87: lower offset answers with current total and stores nothing; still erase any secret (PR-144).
+            sqlx::query!(
+                "UPDATE app.jobs
+                 SET secret_env_sealed = NULL, secret_key_version = NULL
+                 WHERE tenant_id = $1 AND id = $2 AND secret_env_sealed IS NOT NULL",
+                self.tenant,
+                job_uuid,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+            return Ok(JobOutputOutcome::Duplicate { received: row.output_kept_bytes });
+        }
+        if output.offset > row.output_kept_bytes {
+            return Ok(JobOutputOutcome::Invalid);
+        }
+        let Some(new_total) = output.offset.checked_add(len as u64) else {
+            return Ok(JobOutputOutcome::Invalid);
+        };
+        if new_total > row.output_cap_bytes || new_total > OUTPUT_CAP_BYTES {
+            return Ok(JobOutputOutcome::Invalid);
+        }
+
+        let now = convert::ms(now_ms)?;
+        let offset = convert::ms(output.offset)?;
+        let new_total_i64 = convert::ms(new_total)?;
+
+        sqlx::query!(
+            "INSERT INTO app.job_output (id, tenant_id, job_id, offset_bytes, stream, data, received_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'epoch'::timestamptz + $7::bigint * interval '1 millisecond')",
+            convert::uuid(chunk_id)?,
+            self.tenant,
+            job_uuid,
+            offset,
+            stream_name(output.stream),
+            output.data.0.as_slice(),
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
+        sqlx::query!(
             "UPDATE app.jobs
-             SET state = 'expired',
-                 finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+             SET output_kept_bytes = $3,
+                 state = CASE WHEN state IN ('sent', 'acknowledged', 'granted') THEN 'running' ELSE state END,
+                 acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                  secret_env_sealed = NULL,
                  secret_key_version = NULL,
                  lease_until = NULL
-             WHERE tenant_id = $1 AND id = $2 AND state IN ('queued', 'sent')
-               AND expires_at <= 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'",
+             WHERE tenant_id = $1 AND id = $2",
             self.tenant,
-            convert::uuid(job)?,
-            convert::ms(now_ms)?,
+            job_uuid,
+            new_total_i64,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
+        Ok(JobOutputOutcome::Stored { received: new_total, without_grant: row.start_nonce_sha256.is_none() })
+    }
+
+    /// Stores a `job.result` from `device`, computes the server's own SHA-256 over the stored `job_output`
+    /// chunks (PR-129), erases any sealed secret (PR-144), resolves any pending cancel or restore
+    /// reconciliation (PR-148), and queues the audit entry in the same transaction (D-15, TM-50, PR-80, PR-83,
+    /// PR-154, PR-156).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Invalid`] if `result` breaks PR-79 bounds, [`ErrorKind::LockOrder`] when locks are
+    /// missing or out of order, or a database error.
+    pub async fn record_job_result(
+        &mut self,
+        device: &Id,
+        result: &JobResult,
+        now_ms: u64,
+    ) -> Result<JobResultOutcome, Error> {
+        let Some(new_state) = JobState::from_agent_final(result.state) else {
+            return Err(Error::new(ErrorKind::Invalid, "job.result must carry a final state"));
+        };
+        if result.exit_code.is_some_and(|code| !(-2_147_483_648..=4_294_967_295).contains(&code))
+            || result.output_kept_bytes > result.output_bytes
+            || result.output_kept_bytes > OUTPUT_CAP_BYTES
+        {
+            return Err(Error::new(ErrorKind::Invalid, "job.result breaks PR-79 limits"));
+        }
+
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device)?;
+        if !self.lock_active_device(device_uuid).await? {
+            return Ok(JobResultOutcome::DeviceRevoked);
+        }
+        let job_uuid = convert::uuid(&result.job_id)?;
+        let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
+            return Ok(JobResultOutcome::IgnoredForeign);
+        };
+        if !row.was_offered() {
+            return Ok(JobResultOutcome::IgnoredNeverOffered);
+        }
+        if row.result_received_ms.is_some() {
+            return Ok(JobResultOutcome::IgnoredAlreadyHasResult);
+        }
+        if matches!(row.state, JobState::Revoked | JobState::Refused) {
+            return Ok(JobResultOutcome::IgnoredNotEligible { state: row.state });
+        }
+
+        // PR-129: compute the server's own hash over all stored chunks in offset order.
+        let chunks = sqlx::query!(
+            "SELECT offset_bytes, data
+             FROM app.job_output
+             WHERE tenant_id = $1 AND job_id = $2
+             ORDER BY offset_bytes ASC",
+            self.tenant,
+            job_uuid,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let cap = usize::try_from(row.output_kept_bytes).unwrap_or(0);
+        let mut assembled = Vec::with_capacity(cap);
+        let mut expected_offset = 0u64;
+        let mut contiguous = true;
+        for chunk in chunks {
+            let chunk_offset = convert::unsigned(chunk.offset_bytes)?;
+            if chunk_offset != expected_offset {
+                contiguous = false;
+            }
+            assembled.extend_from_slice(&chunk.data);
+            expected_offset = chunk_offset.saturating_add(chunk.data.len() as u64);
+        }
+        let stored_kept_bytes = assembled.len() as u64;
+        let server_output_sha256 = sha256(&assembled);
+        let agent_output_sha256 = result.output_sha256.0;
+        let output_mismatch = !contiguous
+            || stored_kept_bytes != row.output_kept_bytes
+            || stored_kept_bytes != result.output_kept_bytes
+            || server_output_sha256 != agent_output_sha256
+            || result.output_bytes < row.output_kept_bytes;
+        // Maintain jobs_output_counts CHECK (`output_bytes >= output_kept_bytes`) even if a hostile agent
+        // reports a smaller `output_bytes` than the bytes it already sent.
+        let stored_output_bytes = result.output_bytes.max(row.output_kept_bytes);
+
+        let replaced_server_state = if matches!(row.state, JobState::Lost | JobState::Expired | JobState::Cancelled)
+            && row.state != new_state
+        {
+            Some(row.state)
+        } else {
+            None
+        };
+        let result_omitted_observed_start = row.started_ms.is_some() && result.started_ms.is_none();
+        let started_without_grant =
+            row.start_nonce_sha256.is_none() && (row.start_seen() || result.started_ms.is_some());
+
+        let now = convert::ms(now_ms)?;
+        let result_started = result.started_ms.map(convert::ms).transpose()?;
+        sqlx::query!(
+            "UPDATE app.jobs
+             SET state = $3,
+                 acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
+                 started_at = coalesce(started_at, CASE WHEN $5::bigint IS NOT NULL THEN 'epoch'::timestamptz + $5::bigint * interval '1 millisecond' ELSE NULL END),
+                 finished_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                 exit_code = $6,
+                 output_bytes = $7,
+                 output_sha256 = $8,
+                 agent_output_sha256 = $9,
+                 output_mismatch = $10,
+                 result_received_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                 secret_env_sealed = NULL,
+                 secret_key_version = NULL,
+                 lease_until = NULL,
+                 cancel_resolved_at = CASE
+                     WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')
+                     ELSE NULL
+                 END,
+                 restore_reconcile_needed = false
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            job_uuid,
+            new_state.as_str(),
+            now,
+            result_started,
+            result.exit_code,
+            convert::ms(stored_output_bytes)?,
+            &server_output_sha256[..],
+            &agent_output_sha256[..],
+            output_mismatch,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
+        // Build D-15 / PR-129 / PR-144 item 5 / TM-50 audit entry: public parameters and secret_env NAMES
+        // only (never a secret value or hash of one), server-computed output_sha256, and any correction flags.
+        let args_val = parse_args_json_value(&row.args_json)?;
+        let env_val = json::parse(row.env_json.as_bytes(), 524_288)
+            .map_err(|_| Error::new(ErrorKind::Invalid, "stored job env is not valid JSON"))?;
+        let mut detail = BTreeMap::from([
+            ("args".to_owned(), args_val),
+            ("body_sha256".to_owned(), Value::Str(hex_encode(&row.body_sha256))),
+            ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
+            ("env".to_owned(), env_val),
+            ("exit_code".to_owned(), result.exit_code.map_or(Value::Null, Value::Int)),
+            ("output_bytes".to_owned(), Value::Int(convert::ms(stored_output_bytes)?)),
+            ("output_kept_bytes".to_owned(), Value::Int(convert::ms(stored_kept_bytes)?)),
+            ("output_mismatch".to_owned(), Value::Bool(output_mismatch)),
+            ("output_sha256".to_owned(), Value::Str(hex_encode(&server_output_sha256))),
+            ("secret_env".to_owned(), Value::Array(row.secret_env.iter().cloned().map(Value::Str).collect())),
+            ("state".to_owned(), Value::Str(new_state.as_str().to_owned())),
+        ]);
+        if output_mismatch {
+            if result.output_bytes != stored_output_bytes {
+                detail.insert("agent_output_bytes".to_owned(), Value::Int(convert::ms(result.output_bytes)?));
+            }
+            detail.insert("agent_output_kept_bytes".to_owned(), Value::Int(convert::ms(result.output_kept_bytes)?));
+            detail.insert("agent_output_sha256".to_owned(), Value::Str(hex_encode(&agent_output_sha256)));
+        }
+        if let Some(prev) = replaced_server_state {
+            detail.insert("replaced_server_state".to_owned(), Value::Str(prev.as_str().to_owned()));
+        }
+        if started_without_grant {
+            detail.insert("without_grant".to_owned(), Value::Bool(true));
+        }
+        if result_omitted_observed_start {
+            detail.insert("result_omitted_observed_start".to_owned(), Value::Bool(true));
+        }
+
+        let action = if replaced_server_state.is_some() { "job.result_corrected" } else { "job.result" };
+        self.audit(AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::Device(device.clone()),
+            action: action.to_owned(),
+            target: Some(("job".to_owned(), Some(result.job_id.clone()))),
+            detail,
+        });
+
+        Ok(JobResultOutcome::Recorded {
+            state: new_state,
+            replaced_server_state,
+            output_sha256: server_output_sha256,
+            output_mismatch,
+            started_without_grant,
+            result_omitted_observed_start,
+        })
+    }
+
+    /// Cancels a job on behalf of `by_operator` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
+    /// (PR-82, PR-139, PR-144, PR-148, PR-156).
+    ///
+    /// - Before any grant (`queued`, `sent`, `acknowledged`): moves immediately to final `cancelled`, frees
+    ///   the device slot, erases any sealed secret, and writes `job.cancel`. For `queued`, marks the cancel
+    ///   resolved immediately; for `sent`/`acknowledged`, leaves `cancel_resolved_at` null so `job.cancel` +
+    ///   reminder is owed.
+    /// - After a grant (`granted`, `running`): records `cancelled_by` and `cancelled_at`, leaves `state` and
+    ///   slot untouched until the agent resolves it, and writes `job.cancel`.
+    /// - Already final or holding a result: changes nothing and writes no audit entry (PR-156 item 3).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing or out of order, or a database error.
+    pub async fn cancel_job(&mut self, job: &Id, by_operator: &Id, now_ms: u64) -> Result<CancelJobOutcome, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Device)?;
+        let job_uuid = convert::uuid(job)?;
+        let operator_uuid = convert::uuid(by_operator)?;
+
+        // `jobs.device_id` is immutable: read it unlocked so we can lock Device (place 11) before Job (place 12).
+        let Some(device_uuid) = sqlx::query_scalar!(
+            "SELECT device_id FROM app.jobs WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            job_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(CancelJobOutcome::NotFound);
+        };
+
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+        sqlx::query!(
+            "SELECT id FROM app.devices WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
+        let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
+            return Ok(CancelJobOutcome::NotFound);
+        };
+        let device_id = convert::id(device_uuid);
+
+        if row.state.is_final() || row.result_received_ms.is_some() {
+            return Ok(CancelJobOutcome::AlreadyFinal {
+                state: row.state,
+                cancel_already_recorded: row.cancelled_ms.is_some(),
+            });
+        }
+        if row.cancelled_ms.is_some() {
+            return Ok(CancelJobOutcome::AlreadyRequested {
+                state: row.state,
+                cancel_owed: row.cancel_resolved_ms.is_none(),
+            });
+        }
+
+        let now = convert::ms(now_ms)?;
+        let has_grant_or_start = row.start_nonce_sha256.is_some()
+            || row.start_seen()
+            || matches!(row.state, JobState::Granted | JobState::Running);
+
+        if !has_grant_or_start {
+            // PR-156 item 1: before any grant, end immediately as `cancelled` and erase secrets.
+            let cancel_owed = row.state != JobState::Queued;
+            let resolved_at = if cancel_owed { None } else { Some(now) };
+            sqlx::query!(
+                "UPDATE app.jobs
+                 SET state = 'cancelled',
+                     cancelled_by = $3,
+                     cancelled_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                     cancel_resolved_at = CASE WHEN $5::bigint IS NOT NULL THEN 'epoch'::timestamptz + $5::bigint * interval '1 millisecond' ELSE NULL END,
+                     finished_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                     secret_env_sealed = NULL,
+                     secret_key_version = NULL,
+                     lease_until = NULL
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                job_uuid,
+                operator_uuid,
+                now,
+                resolved_at,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+
+            self.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::Operator(by_operator.clone()),
+                action: "job.cancel".to_owned(),
+                target: Some(("job".to_owned(), Some(job.clone()))),
+                detail: BTreeMap::from([
+                    ("cancel_owed".to_owned(), Value::Bool(cancel_owed)),
+                    ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+                    ("outcome".to_owned(), Value::Str("cancelled".to_owned())),
+                    ("previous_state".to_owned(), Value::Str(row.state.as_str().to_owned())),
+                    ("secret_env".to_owned(), Value::Array(row.secret_env.iter().cloned().map(Value::Str).collect())),
+                ]),
+            });
+
+            Ok(CancelJobOutcome::CancelledBeforeGrant { device_id, cancel_owed })
+        } else {
+            // PR-156 item 2: after a grant, record cancellation intent and keep state until agent resolves.
+            sqlx::query!(
+                "UPDATE app.jobs
+                 SET cancelled_by = $3,
+                     cancelled_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                     secret_env_sealed = NULL,
+                     secret_key_version = NULL
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                job_uuid,
+                operator_uuid,
+                now,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+
+            self.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::Operator(by_operator.clone()),
+                action: "job.cancel".to_owned(),
+                target: Some(("job".to_owned(), Some(job.clone()))),
+                detail: BTreeMap::from([
+                    ("cancel_owed".to_owned(), Value::Bool(true)),
+                    ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+                    ("outcome".to_owned(), Value::Str("cancel_requested".to_owned())),
+                    ("previous_state".to_owned(), Value::Str(row.state.as_str().to_owned())),
+                    ("secret_env".to_owned(), Value::Array(row.secret_env.iter().cloned().map(Value::Str).collect())),
+                ]),
+            });
+
+            Ok(CancelJobOutcome::CancelRequestedAfterGrant { device_id, state: row.state })
+        }
+    }
+
+    /// Reconciles one job claimed by `due_job_expiry` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
+    /// (MT-41, MT-95, PR-84, PR-139, PR-144, PR-146, PR-148, PR-156 item 7).
+    ///
+    /// Judges expiry again under the job's lock using `ownrmm_proto::job::expired_at`:
+    /// - Any ungranted job (`queued`, `sent`, `acknowledged` with no recorded grant and no observed start) at
+    ///   or past `expires_ms` becomes `expired`, erases any sealed secret, and queues `job.expired`.
+    /// - Any granted or running job at or past `expires_ms + 30 days` with no result becomes `lost`, resolves
+    ///   any pending cancel, erases any sealed secret, and queues `job.lost`.
+    /// - Otherwise changes nothing (`JobSweepOutcome::NotDue`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing or out of order, or a database error.
+    pub async fn reconcile_due_job(&mut self, job: &Id, now_ms: u64) -> Result<JobSweepOutcome, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Device)?;
+        let job_uuid = convert::uuid(job)?;
+
+        let Some(device_uuid) = sqlx::query_scalar!(
+            "SELECT device_id FROM app.jobs WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            job_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(JobSweepOutcome::NotDue);
+        };
+
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+        sqlx::query!(
+            "SELECT id FROM app.devices WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
+        let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
+            return Ok(JobSweepOutcome::NotDue);
+        };
+        let device_id = convert::id(device_uuid);
+        let now = convert::ms(now_ms)?;
+
+        if matches!(row.state, JobState::Queued | JobState::Sent | JobState::Acknowledged)
+            && row.start_nonce_sha256.is_none()
+            && !row.start_seen()
+            && expired_at(row.expires_ms, now_ms)
+        {
+            sqlx::query!(
+                "UPDATE app.jobs
+                 SET state = 'expired',
+                     finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                     secret_env_sealed = NULL,
+                     secret_key_version = NULL,
+                     lease_until = NULL
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                job_uuid,
+                now,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+
+            self.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::System,
+                action: "job.expired".to_owned(),
+                target: Some(("job".to_owned(), Some(job.clone()))),
+                detail: BTreeMap::from([
+                    ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+                    ("previous_state".to_owned(), Value::Str(row.state.as_str().to_owned())),
+                    ("secret_env".to_owned(), Value::Array(row.secret_env.iter().cloned().map(Value::Str).collect())),
+                ]),
+            });
+
+            return Ok(JobSweepOutcome::Expired);
+        }
+
+        if matches!(row.state, JobState::Granted | JobState::Running)
+            && row.result_received_ms.is_none()
+            && row.expires_ms.checked_add(JOB_LIFE_MS).is_some_and(|at| now_ms >= at)
+        {
+            sqlx::query!(
+                "UPDATE app.jobs
+                 SET state = 'lost',
+                     finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                     secret_env_sealed = NULL,
+                     secret_key_version = NULL,
+                     lease_until = NULL,
+                     cancel_resolved_at = CASE
+                         WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+                         ELSE NULL
+                     END,
+                     restore_reconcile_needed = false
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                job_uuid,
+                now,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+
+            self.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::System,
+                action: "job.lost".to_owned(),
+                target: Some(("job".to_owned(), Some(job.clone()))),
+                detail: BTreeMap::from([
+                    ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+                    ("previous_state".to_owned(), Value::Str(row.state.as_str().to_owned())),
+                    ("reason".to_owned(), Value::Str("thirty_days_past_expiry".to_owned())),
+                ]),
+            });
+
+            return Ok(JobSweepOutcome::LostAfterThirtyDays);
+        }
+
+        Ok(JobSweepOutcome::NotDue)
+    }
+
+    /// Convenience wrapper over [`TenantTx::reconcile_due_job`] returning `true` when an ungranted job was
+    /// ended as `expired` (PR-84, PR-144, PR-156).
+    ///
+    /// # Errors
+    ///
+    /// What [`TenantTx::reconcile_due_job`] returns.
+    pub async fn expire_job(&mut self, job: &Id, now_ms: u64) -> Result<bool, Error> {
+        Ok(matches!(self.reconcile_due_job(job, now_ms).await?, JobSweepOutcome::Expired))
+    }
+
+    /// Emergency secret-erasure fallback (PR-144, TM-50, PR-156): clears `secret_env_sealed` and
+    /// `secret_key_version` on one job without changing `state` and without writing an audit entry, so a
+    /// caller whose audited transition transaction failed on `commit()` (e.g., audit write failure) can still
+    /// guarantee the sealed secret is erased immediately from `app.jobs`.
+    ///
+    /// Requires the tenant row held at least shared (place 8); locks the device row exclusively (place 11)
+    /// and the job row exclusively (place 12) in MT-95 / PR-156 order.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing or out of order, or a database error.
+    pub async fn erase_job_secret(&mut self, job: &Id) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Device)?;
+        let job_uuid = convert::uuid(job)?;
+        let Some(device_uuid) = sqlx::query_scalar!(
+            "SELECT device_id FROM app.jobs WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            job_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+        sqlx::query_scalar!(
+            "SELECT id FROM app.devices WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        self.held.take(Place::Job, job_uuid, Hold::Exclusive)?;
+        let done = sqlx::query!(
+            "UPDATE app.jobs
+             SET secret_env_sealed = NULL, secret_key_version = NULL
+             WHERE tenant_id = $1 AND id = $2 AND secret_env_sealed IS NOT NULL",
+            self.tenant,
+            job_uuid,
         )
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// Records the `journal_id` reported in `hello` (PR-137, PR-139, PR-144, PR-155).
+    ///
+    /// When the `journal_id` differs from the previously recorded one, marks every offered unfinished job of
+    /// that device (`sent`, `acknowledged`, `granted`, `running`) as `lost` in ascending `id` order, erases
+    /// their sealed secrets, leaves `queued` jobs untouched, and queues `device.journal_changed`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing or out of order, or a database error.
+    pub async fn record_journal_id(
+        &mut self,
+        device: &Id,
+        journal_id: &Id,
+        now_ms: u64,
+    ) -> Result<JournalIdOutcome, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device)?;
+        let journal_uuid = convert::uuid(journal_id)?;
+        self.held.check_batch(Place::Job)?;
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+
+        let row = sqlx::query!(
+            r#"SELECT journal_id, revoked_at IS NOT NULL AS "revoked!"
+               FROM app.devices
+               WHERE tenant_id = $1 AND id = $2
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(JournalIdOutcome::DeviceRevoked);
+        };
+        if row.revoked {
+            return Ok(JournalIdOutcome::DeviceRevoked);
+        }
+
+        match row.journal_id {
+            None => {
+                sqlx::query!(
+                    "UPDATE app.devices SET journal_id = $3 WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    device_uuid,
+                    journal_uuid,
+                )
+                .execute(&mut *self.tx)
+                .await?;
+                Ok(JournalIdOutcome::Initialized)
+            }
+            Some(prev) if prev == journal_uuid => Ok(JournalIdOutcome::Unchanged),
+            Some(prev) => {
+                sqlx::query!(
+                    "UPDATE app.devices SET journal_id = $3 WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    device_uuid,
+                    journal_uuid,
+                )
+                .execute(&mut *self.tx)
+                .await?;
+
+                self.held.take_batch(Place::Job, Hold::Exclusive)?;
+                let now = convert::ms(now_ms)?;
+                let jobs_lost = sqlx::query!(
+                    "WITH targets AS MATERIALIZED (
+                         SELECT j.id
+                         FROM app.jobs AS j
+                         WHERE j.tenant_id = $1 AND j.device_id = $2
+                           AND j.state IN ('sent', 'acknowledged', 'granted', 'running')
+                         ORDER BY j.id
+                         FOR NO KEY UPDATE OF j
+                     )
+                     UPDATE app.jobs AS j
+                     SET state = 'lost',
+                         finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                         secret_env_sealed = NULL,
+                         secret_key_version = NULL,
+                         lease_until = NULL,
+                         cancel_resolved_at = CASE
+                             WHEN j.cancelled_at IS NOT NULL THEN coalesce(j.cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+                             ELSE NULL
+                         END,
+                         restore_reconcile_needed = false
+                     FROM targets
+                     WHERE j.tenant_id = $1 AND j.id = targets.id",
+                    self.tenant,
+                    device_uuid,
+                    now,
+                )
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected();
+
+                let previous = convert::id(prev);
+                self.audit(AuditRecord {
+                    time_ms: now_ms,
+                    actor: AuditActor::Device(device.clone()),
+                    action: "device.journal_changed".to_owned(),
+                    target: Some(("device".to_owned(), Some(device.clone()))),
+                    detail: BTreeMap::from([
+                        ("jobs_lost".to_owned(), Value::Int(convert::ms(jobs_lost)?)),
+                        ("new_journal_id".to_owned(), Value::Str(journal_id.as_str().to_owned())),
+                        ("previous_journal_id".to_owned(), Value::Str(previous.as_str().to_owned())),
+                    ]),
+                });
+
+                Ok(JournalIdOutcome::Changed { previous, jobs_lost })
+            }
+        }
+    }
+
+    /// Ends every unfinished job of this tenant (`queued`, `sent`, `acknowledged`, `granted`, `running`) as
+    /// `lost`, erases every sealed secret, and marks each for reminder reconciliation after a database
+    /// restore (PR-139, PR-148, Q-56, TM-53).
+    ///
+    /// Requires the tenant row held exclusively (place 8). Returns how many jobs were ended.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the tenant row is not held exclusively or locks are out of order, or a
+    /// database error.
+    pub async fn quarantine_restored_jobs(&mut self, now_ms: u64) -> Result<u64, Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        self.held.take_batch(Place::Job, Hold::Exclusive)?;
+        let now = convert::ms(now_ms)?;
+        let ended = sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT j.id
+                 FROM app.jobs AS j
+                 WHERE j.tenant_id = $1
+                   AND j.state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')
+                 ORDER BY j.id
+                 FOR NO KEY UPDATE OF j
+             )
+             UPDATE app.jobs AS j
+             SET state = 'lost',
+                 finished_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 restore_lost_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 restore_reconcile_needed = true,
+                 secret_env_sealed = NULL,
+                 secret_key_version = NULL,
+                 lease_until = NULL
+             FROM targets
+             WHERE j.tenant_id = $1 AND j.id = targets.id",
+            self.tenant,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+
+        if ended > 0 {
+            self.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::System,
+                action: "job.restore_quarantined".to_owned(),
+                target: Some(("tenant".to_owned(), Some(self.tenant_id.clone()))),
+                detail: BTreeMap::from([("jobs_lost".to_owned(), Value::Int(convert::ms(ended)?))]),
+            });
+        }
+
+        Ok(ended)
     }
 
     /// One job of this tenant, or `None`: an identifier of another tenant's job finds nothing.
@@ -337,6 +2606,88 @@ impl TenantTx {
                 state: JobState::parse(&row.state)?,
                 created_ms: convert::unsigned(row.created_ms)?,
                 expires_ms: convert::unsigned(row.expires_ms)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Full non-secret persisted metadata of one job of this tenant, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn job_record(&mut self, id: &Id) -> Result<Option<JobRecord>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
+                      request_id, state, interpreter, body_sha256, secret_env,
+                      secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
+                      secret_key_version,
+                      timeout_s, output_cap_bytes,
+                      (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                      (extract(epoch FROM sent_at) * 1000)::bigint AS "sent_ms?",
+                      (extract(epoch FROM acknowledged_at) * 1000)::bigint AS "acknowledged_ms?",
+                      (extract(epoch FROM granted_at) * 1000)::bigint AS "granted_ms?",
+                      start_nonce_sha256,
+                      (extract(epoch FROM started_at) * 1000)::bigint AS "started_ms?",
+                      (extract(epoch FROM finished_at) * 1000)::bigint AS "finished_ms?",
+                      cancelled_by,
+                      (extract(epoch FROM cancelled_at) * 1000)::bigint AS "cancelled_ms?",
+                      (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS "cancel_resolved_ms?",
+                      (extract(epoch FROM result_received_at) * 1000)::bigint AS "result_received_ms?",
+                      (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
+                      restore_reconcile_needed,
+                      exit_code, refusal_reason, output_bytes, output_kept_bytes,
+                      output_sha256, agent_output_sha256, output_mismatch
+               FROM app.jobs
+               WHERE tenant_id = $1 AND id = $2"#,
+            self.tenant,
+            convert::uuid(id)?,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|r| {
+            Ok(JobRecord {
+                id: id.clone(),
+                device: convert::id(r.device_id),
+                author: convert::id(r.author_operator_id),
+                tenant_script_version: r.tenant_script_version_id.map(convert::id),
+                global_script_version: r.global_script_version_id.map(convert::id),
+                request_id: r.request_id.map(convert::id),
+                state: JobState::parse(&r.state)?,
+                interpreter: parse_interpreter(&r.interpreter)?,
+                body_sha256: bytes32_req(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
+                secret_env: r.secret_env,
+                has_sealed_secret: r.has_sealed_secret,
+                secret_key_version: r
+                    .secret_key_version
+                    .map(|v| u32::try_from(v).map_err(|_| Error::new(ErrorKind::Invalid, "negative key version")))
+                    .transpose()?,
+                timeout_s: u32::try_from(r.timeout_s)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "negative timeout"))?,
+                output_cap_bytes: u32::try_from(r.output_cap_bytes)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "negative output cap"))?,
+                created_ms: convert::unsigned(r.created_ms)?,
+                expires_ms: convert::unsigned(r.expires_ms)?,
+                sent_ms: r.sent_ms.map(convert::unsigned).transpose()?,
+                acknowledged_ms: r.acknowledged_ms.map(convert::unsigned).transpose()?,
+                granted_ms: r.granted_ms.map(convert::unsigned).transpose()?,
+                start_nonce_sha256: bytes32(r.start_nonce_sha256, "a stored start_nonce_sha256 is not 32 bytes")?,
+                started_ms: r.started_ms.map(convert::unsigned).transpose()?,
+                finished_ms: r.finished_ms.map(convert::unsigned).transpose()?,
+                cancelled_by: r.cancelled_by.map(convert::id),
+                cancelled_ms: r.cancelled_ms.map(convert::unsigned).transpose()?,
+                cancel_resolved_ms: r.cancel_resolved_ms.map(convert::unsigned).transpose()?,
+                result_received_ms: r.result_received_ms.map(convert::unsigned).transpose()?,
+                restore_lost_ms: r.restore_lost_ms.map(convert::unsigned).transpose()?,
+                restore_reconcile_needed: r.restore_reconcile_needed,
+                exit_code: r.exit_code,
+                refusal_reason: r.refusal_reason,
+                output_bytes: r.output_bytes.map(convert::unsigned).transpose()?,
+                output_kept_bytes: convert::unsigned(r.output_kept_bytes)?,
+                output_sha256: bytes32(r.output_sha256, "a stored output_sha256 is not 32 bytes")?,
+                agent_output_sha256: bytes32(r.agent_output_sha256, "a stored agent_output_sha256 is not 32 bytes")?,
+                output_mismatch: r.output_mismatch,
             })
         })
         .transpose()

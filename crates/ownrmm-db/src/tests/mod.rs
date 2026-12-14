@@ -10,6 +10,7 @@ mod authority;
 mod catalog;
 mod ceremonies;
 mod isolation;
+mod job_transitions;
 mod operators;
 mod output_retention;
 mod paths;

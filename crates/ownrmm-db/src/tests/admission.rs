@@ -335,6 +335,7 @@ fn pr_35_pr_36_pr_110_race_revoked_device_against_enrollment_repeat() {
             1
         );
         let mut jtx = scope_a.begin(&db).await.expect("tx");
+        assert_eq!(jtx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         jtx.enqueue_job(&NewJob {
             id: new_id(305),
             device: dev_1.clone(),
@@ -345,10 +346,15 @@ fn pr_35_pr_36_pr_110_race_revoked_device_against_enrollment_repeat() {
             body: "echo hi".to_owned(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            stdin: None,
+            secret_env: Vec::new(),
+            secret_env_sealed: None,
             timeout_s: 60,
             output_cap_bytes: 1024,
             created_ms: T0 + 20,
             expires_ms: T0 + 3_600_000,
+            request_id: None,
+            request_fingerprint: None,
         })
         .await
         .expect("enqueue");
@@ -728,10 +734,15 @@ fn mt_97_mt_105_race_archive_against_enrollment_and_presence_flush() {
                 body: "true".to_owned(),
                 args: Vec::new(),
                 env: BTreeMap::new(),
+                stdin: None,
+                secret_env: Vec::new(),
+                secret_env_sealed: None,
                 timeout_s: 60,
                 output_cap_bytes: 1024,
                 created_ms: T0 + 15,
                 expires_ms: T0 + 3_600_000,
+                request_id: None,
+                request_fingerprint: None,
             })
             .await
             .expect("job");

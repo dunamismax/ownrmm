@@ -1,0 +1,153 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, body_sha256,\n                      args::text AS \"args_json!\",\n                      env::text AS \"env_json!\",\n                      secret_env,\n                      output_cap_bytes,\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                      start_nonce_sha256,\n                      (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                      (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                      (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                      (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                      (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                      output_kept_bytes\n               FROM app.jobs\n               WHERE tenant_id = $1 AND id = $2 AND device_id = $3\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "body_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "body_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "args_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "env_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "secret_env",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_env"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "output_cap_bytes",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_cap_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "sent_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "start_nonce_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "start_nonce_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "started_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "cancelled_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "cancel_resolved_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "result_received_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "restore_lost_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "output_kept_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_kept_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "3920bc96685ce6702ae3189fa5e74bee47dbf0b743d080ce1a8429c74ecc5ac6"
+}

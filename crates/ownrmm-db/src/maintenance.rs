@@ -3,14 +3,16 @@
 //! `READ ONLY` snapshot; pre-reopen retention reconciliation after a restore (MT-111, TM-53) delegates to
 //! `crate::cross_tenant` (`app.x_roll_partitions` and `app.x_purge_expired_job_output`).
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use ownrmm_proto::audit::{AuditChain, ChainError, ChainVerifier};
+use ownrmm_proto::audit::{AuditActor, AuditChain, ChainError, ChainVerifier};
+use ownrmm_proto::json::Value;
 use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::types::Uuid;
 
-use crate::audit::{self, Row};
+use crate::audit::{self, AuditRecord, Row};
 use crate::convert;
 use crate::cross_tenant;
 use crate::error::{Error, ErrorKind};
@@ -262,4 +264,104 @@ pub fn purge_expired_job_output_blocking(url: &str, batch_limit: u32) -> Result<
         .build()
         .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
         .block_on(purge_expired_job_output(url, batch_limit))
+}
+
+/// Summary of a restored-database unfinished-job quarantine run (PR-139, PR-148, Q-56, TM-53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreQuarantineReport {
+    /// Number of tenants that had at least one unfinished job ended as `lost`.
+    pub tenants_affected: u64,
+    /// Total unfinished jobs ended as `lost` across all tenants, with all sealed secrets erased.
+    pub jobs_lost: u64,
+}
+
+/// Ends every unfinished job (`queued`, `sent`, `acknowledged`, `granted`, `running`) across every tenant in
+/// a restored database as `lost`, erases every `secret_env_sealed`, marks each ended job for reminder
+/// reconciliation, and appends one `job.restore_quarantined` audit entry to each affected tenant's chain
+/// (MT-22, PR-139, PR-148, Q-56, TM-53).
+///
+/// Runs as the migration role (becoming the owner) before agent or operator listeners reopen.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unavailable`] for a bad URL, [`ErrorKind::Audit`] if a tenant's audit chain head is missing,
+/// or a database error.
+pub async fn quarantine_restored_jobs(url: &str, now_ms: u64) -> Result<RestoreQuarantineReport, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    quarantine_restored_jobs_with(options, now_ms).await
+}
+
+pub(crate) async fn quarantine_restored_jobs_with(
+    options: PgConnectOptions,
+    now_ms: u64,
+) -> Result<RestoreQuarantineReport, Error> {
+    let now = convert::ms(now_ms)?;
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+
+    let tenants =
+        sqlx::query_scalar!("SELECT id FROM app.tenants ORDER BY id FOR NO KEY UPDATE").fetch_all(&mut *tx).await?;
+
+    let mut tenants_affected = 0u64;
+    let mut jobs_lost = 0u64;
+    for tenant in tenants {
+        let ended = sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT j.id
+                 FROM app.jobs AS j
+                 WHERE j.tenant_id = $1
+                   AND j.state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')
+                 ORDER BY j.id
+                 FOR NO KEY UPDATE OF j
+             )
+             UPDATE app.jobs AS j
+             SET state = 'lost',
+                 finished_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 restore_lost_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 restore_reconcile_needed = true,
+                 secret_env_sealed = NULL,
+                 secret_key_version = NULL,
+                 lease_until = NULL
+             FROM targets
+             WHERE j.tenant_id = $1 AND j.id = targets.id",
+            tenant,
+            now,
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        if ended > 0 {
+            let tenant_id = convert::id(tenant);
+            let record = AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::System,
+                action: "job.restore_quarantined".to_owned(),
+                target: Some(("tenant".to_owned(), Some(tenant_id.clone()))),
+                detail: BTreeMap::from([("jobs_lost".to_owned(), Value::Int(convert::ms(ended)?))]),
+            };
+            audit::append_tenant(&mut tx, tenant, &tenant_id, &[record]).await?;
+            tenants_affected = tenants_affected.saturating_add(1);
+            jobs_lost = jobs_lost.saturating_add(ended);
+        }
+    }
+
+    tx.commit().await?;
+    connection.close().await?;
+    Ok(RestoreQuarantineReport { tenants_affected, jobs_lost })
+}
+
+/// [`quarantine_restored_jobs`] for a caller with no async runtime of its own: `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`quarantine_restored_jobs`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn quarantine_restored_jobs_blocking(url: &str, now_ms: u64) -> Result<RestoreQuarantineReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(quarantine_restored_jobs(url, now_ms))
 }

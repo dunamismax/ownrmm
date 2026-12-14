@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (coalesce(max(version), 0) + 1)::integer AS \"next!\"\n               FROM app.global_script_versions\n               WHERE script_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "next!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b6b8dee76748601d72e9a3561499c046e21163b42500aa460790e8c4187966ce"
+}

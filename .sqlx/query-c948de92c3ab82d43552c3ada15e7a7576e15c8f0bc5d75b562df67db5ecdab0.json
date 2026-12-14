@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\n               FROM app.jobs\n               WHERE tenant_id = $1 AND device_id = $2\n                 AND state IN ('sent', 'acknowledged', 'granted', 'running')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c948de92c3ab82d43552c3ada15e7a7576e15c8f0bc5d75b562df67db5ecdab0"
+}
