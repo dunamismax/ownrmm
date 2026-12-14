@@ -2629,3 +2629,111 @@ fn review_library_pagination_archival_parameter_cap_concurrent_versions_and_requ
         database.destroy().await;
     });
 }
+
+#[test]
+fn mt_70_mt_37_global_script_versions_page_and_platform_read_operator_tenants() {
+    run(async {
+        let Some((database, _admin)) = two_tenants().await else { return };
+        let db = database.connect(4).await;
+
+        let mut ptx = PlatformTx::begin(&db).await.expect("ptx");
+        let (gs, gv1) = ptx
+            .create_global_script(
+                &NewScript {
+                    id: new_id(860),
+                    name: "Paged Global".to_owned(),
+                    description: "paged".to_owned(),
+                    created_by: id(ADMIN),
+                    created_ms: T0,
+                },
+                &NewScriptVersion {
+                    id: new_id(861),
+                    interpreter: Interpreter::Sh,
+                    body: "echo v1".to_owned(),
+                    parameters: Vec::new(),
+                    os_families: vec![OsFamily::Linux],
+                    timeout_s: 60,
+                    output_cap_bytes: 1024,
+                    created_by: id(ADMIN),
+                    created_ms: T0,
+                },
+            )
+            .await
+            .expect("gs");
+        let gv2 = ptx
+            .create_global_script_version(
+                &gs.id,
+                &NewScriptVersion {
+                    id: new_id(862),
+                    interpreter: Interpreter::Sh,
+                    body: "echo v2".to_owned(),
+                    parameters: Vec::new(),
+                    os_families: vec![OsFamily::Linux],
+                    timeout_s: 60,
+                    output_cap_bytes: 1024,
+                    created_by: id(ADMIN),
+                    created_ms: T0 + 1,
+                },
+            )
+            .await
+            .expect("gv2")
+            .expect("active");
+        let gv3 = ptx
+            .create_global_script_version(
+                &gs.id,
+                &NewScriptVersion {
+                    id: new_id(863),
+                    interpreter: Interpreter::Sh,
+                    body: "echo v3".to_owned(),
+                    parameters: Vec::new(),
+                    os_families: vec![OsFamily::Linux],
+                    timeout_s: 60,
+                    output_cap_bytes: 1024,
+                    created_by: id(ADMIN),
+                    created_ms: T0 + 2,
+                },
+            )
+            .await
+            .expect("gv3")
+            .expect("active");
+        assert!(
+            ptx.set_global_script_version_approval(&gv1.id, true, &id(ADMIN), T0 + 10)
+                .await
+                .expect("app1")
+                .expect("found")
+                .changed
+        );
+        assert!(
+            ptx.set_global_script_version_approval(&gv3.id, true, &id(ADMIN), T0 + 11)
+                .await
+                .expect("app3")
+                .expect("found")
+                .changed
+        );
+        ptx.commit().await.expect("commit");
+
+        let mut pr = PlatformTx::begin_read(&db).await.expect("pr");
+        assert!(pr.global_script_versions_page(&gs.id, false, None, 0).await.expect("zero").is_empty());
+
+        let all_p1 = pr.global_script_versions_page(&gs.id, false, None, 2).await.expect("all p1");
+        assert_eq!(all_p1.iter().map(|v| v.version).collect::<Vec<_>>(), [3, 2]);
+        let all_p2 = pr.global_script_versions_page(&gs.id, false, Some(2), 2).await.expect("all p2");
+        assert_eq!(all_p2.iter().map(|v| v.version).collect::<Vec<_>>(), [1]);
+
+        let app_p1 = pr.global_script_versions_page(&gs.id, true, None, 1).await.expect("app p1");
+        assert_eq!(app_p1.iter().map(|v| v.version).collect::<Vec<_>>(), [3]);
+        let app_p2 = pr.global_script_versions_page(&gs.id, true, Some(3), 10).await.expect("app p2");
+        assert_eq!(app_p2.iter().map(|v| v.version).collect::<Vec<_>>(), [1]);
+        assert!(app_p2.iter().all(|v| v.approved_for_technicians && v.id != gv2.id));
+
+        // PlatformTx::operator_tenants runs inside the same REPEATABLE READ, READ ONLY snapshot.
+        let tech1 = id(&fixture_id(1, 0x40));
+        let roles = pr.operator_tenants(&tech1).await.expect("roles");
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].role, crate::Role::Technician);
+        let _ = pr.rollback().await;
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

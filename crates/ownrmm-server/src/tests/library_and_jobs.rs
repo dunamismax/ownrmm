@@ -22,11 +22,13 @@ use ownrmm_proto::job::{JobAck, JobOutput, JobResult, StartNonce, StartRequest, 
 use ownrmm_proto::json::{MAX_INT, Value};
 use serde_json::json;
 
-use super::authority::{flight, landed, until_waiting};
-use super::world::{Account, World};
+use super::authority::{flight, landed, operator_request, until, until_waiting};
+use super::client::hold;
+use super::world::{Account, World, actions};
 use super::*;
 use crate::entropy::new_id;
 use crate::ratelimit::Rule;
+use crate::room::Stage;
 
 fn p14d_bounds() -> Bounds {
     let roomy = Rule { limit: 100_000, window_ms: 60_000 };
@@ -1862,6 +1864,1302 @@ fn p14d_review_regressions_cancel_race_versions_pagination_jsonb_roundtrip_and_s
         );
         // Rolled back cleanly: 0 audit entries added.
         assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), before_stepup_audit);
+
+        let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify");
+        assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn p14l_both_libraries_lifecycle_approval_withdrawal_and_q_88() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { scripts_page: 2, script_versions_page: 2, ..p14d_bounds() };
+        let Some(owned) = World::start(bounds).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let tadmin = world.operator("tadmin", false).await;
+        let tech = world.operator("tech", false).await;
+        let admin_s = world.session(&admin).await;
+        let tenant = world.tenant(&admin_s, "Approval Tenant").await;
+        world.give(&tenant, &admin, &tadmin, Role::TenantAdmin).await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let tadmin_s = world.session(&tadmin).await;
+        let tech_s = world.session(&tech).await;
+        let dev = seed_device(world, &admin, &tenant, Some(OsFamily::Linux), 1).await;
+
+        let t_scripts = format!("/api/v1/tenants/{tenant}/scripts");
+        let g_scripts = "/api/v1/scripts".to_owned();
+        let jobs_url = format!("/api/v1/tenants/{tenant}/jobs");
+
+        // 1. Global library validation (PR-150 reserved env, PR-135 Windows case-insensitive collision, duplicate name).
+        let bad_reserved = world
+            .call(
+                "POST",
+                &g_scripts,
+                Some(&admin_s),
+                Some(
+                    &json!({
+                        "name": "Bad Reserved Global",
+                        "description": "",
+                        "interpreter": "bash",
+                        "body": "echo hi",
+                        "parameters": [{ "name": "PATH", "type": "string", "required": true, "secret": false }],
+                        "os_families": ["linux"],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 65_536,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((bad_reserved.status, error_code(&bad_reserved).as_str()), (400, "bad_request"));
+
+        let bad_win_collide = world
+            .call(
+                "POST",
+                &g_scripts,
+                Some(&admin_s),
+                Some(
+                    &json!({
+                        "name": "Bad Win Collide Global",
+                        "description": "",
+                        "interpreter": "powershell",
+                        "body": "Write-Output ok",
+                        "parameters": [
+                            { "name": "Mode", "type": "string", "required": true, "secret": false },
+                            { "name": "MODE", "type": "string", "required": true, "secret": false }
+                        ],
+                        "os_families": ["windows"],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 65_536,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((bad_win_collide.status, error_code(&bad_win_collide).as_str()), (400, "bad_request"));
+
+        // Create 3 global scripts to verify pagination (?after=) and duplicate name (409).
+        let mut globals = Vec::new();
+        for name in ["G-Alpha", "G-Beta", "G-Gamma"] {
+            let r = world
+                .call(
+                    "POST",
+                    &g_scripts,
+                    Some(&admin_s),
+                    Some(
+                        &json!({
+                            "name": name,
+                            "description": format!("Global {name}"),
+                            "interpreter": "bash",
+                            "body": format!("echo global-body-{name}"),
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(r.status, 201, "{}", r.text());
+            let created: CreatedScript = serde_json::from_slice(&r.body).expect("CreatedScript");
+            assert_eq!(created.script.library, ScriptLibrary::Global);
+            assert_eq!(created.version.library, ScriptLibrary::Global);
+            assert_eq!(created.version.version, 1);
+            assert!(!created.version.approved_for_technicians);
+            assert!(created.version.approved_by.is_none());
+            assert!(created.version.approved_ms.is_none());
+            globals.push(created);
+        }
+        let dup_g = world
+            .call(
+                "POST",
+                &g_scripts,
+                Some(&admin_s),
+                Some(
+                    &json!({
+                        "name": "G-Alpha",
+                        "description": "",
+                        "interpreter": "bash",
+                        "body": "echo dup",
+                        "parameters": [],
+                        "os_families": ["linux"],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 65_536,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((dup_g.status, error_code(&dup_g).as_str()), (409, "conflict"));
+
+        let gp1: Page<ScriptInfo> =
+            serde_json::from_slice(&world.call("GET", &g_scripts, Some(&admin_s), None).await.body).expect("gp1");
+        assert_eq!(gp1.items.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["G-Alpha", "G-Beta"]);
+        let gcur = gp1.next_cursor.expect("cursor");
+        let gp2: Page<ScriptInfo> = serde_json::from_slice(
+            &world.call("GET", &format!("{g_scripts}?after={gcur}"), Some(&admin_s), None).await.body,
+        )
+        .expect("gp2");
+        assert_eq!(gp2.items.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["G-Gamma"]);
+        assert!(gp2.next_cursor.is_none());
+        assert_eq!(world.call("GET", &format!("{g_scripts}?bad=1"), Some(&admin_s), None).await.status, 400);
+        assert_eq!(world.call("GET", &format!("{g_scripts}?after=!!!"), Some(&admin_s), None).await.status, 400);
+
+        // Create a tenant script too, and add v2 + v3 in both libraries (every edit starts unapproved).
+        let t_created: CreatedScript = serde_json::from_slice(
+            &world
+                .call(
+                    "POST",
+                    &t_scripts,
+                    Some(&tadmin_s),
+                    Some(
+                        &json!({
+                            "name": "T-Alpha",
+                            "description": "Tenant alpha",
+                            "interpreter": "bash",
+                            "body": "echo tenant-v1",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+                .body,
+        )
+        .expect("t_created");
+        assert!(!t_created.version.approved_for_technicians);
+
+        let g_id = globals[0].script.id.clone();
+        let g_other_id = globals[1].script.id.clone();
+        let g_v1 = globals[0].version.id.clone();
+        let t_id = t_created.script.id.clone();
+        let t_v1 = t_created.version.id.clone();
+
+        let add_version = |base: String, cookie: String, body_text: &'static str| async move {
+            let r = world
+                .call(
+                    "POST",
+                    &format!("{base}/versions"),
+                    Some(&cookie),
+                    Some(
+                        &json!({
+                            "interpreter": "bash",
+                            "body": body_text,
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(r.status, 201, "{}", r.text());
+            let ver: ScriptVersionInfo = serde_json::from_slice(&r.body).expect("ScriptVersionInfo");
+            assert!(!ver.approved_for_technicians, "every edit must start unapproved (MT-70)");
+            ver
+        };
+
+        let g_v2 = add_version(format!("{g_scripts}/{g_id}"), admin_s.clone(), "echo global-v2").await;
+        let g_v3 = add_version(format!("{g_scripts}/{g_id}"), admin_s.clone(), "echo global-v3").await;
+        assert_eq!((g_v2.version, g_v3.version), (2, 3));
+        let t_v2 = add_version(format!("{t_scripts}/{t_id}"), tadmin_s.clone(), "echo tenant-v2").await;
+        assert_eq!(t_v2.version, 2);
+
+        // Version pagination on global script (?before=).
+        let gvp1: Page<ScriptVersionInfo> = serde_json::from_slice(
+            &world.call("GET", &format!("{g_scripts}/{g_id}/versions"), Some(&admin_s), None).await.body,
+        )
+        .expect("gvp1");
+        assert_eq!(gvp1.items.iter().map(|v| v.version).collect::<Vec<_>>(), [3, 2]);
+        let gvp2: Page<ScriptVersionInfo> = serde_json::from_slice(
+            &world
+                .call(
+                    "GET",
+                    &format!("{g_scripts}/{g_id}/versions?before={}", gvp1.next_cursor.expect("before")),
+                    Some(&admin_s),
+                    None,
+                )
+                .await
+                .body,
+        )
+        .expect("gvp2");
+        assert_eq!(gvp2.items.iter().map(|v| v.version).collect::<Vec<_>>(), [1]);
+        assert!(gvp2.next_cursor.is_none());
+        assert_eq!(
+            world.call("GET", &format!("{g_scripts}/{g_id}/versions?before=0"), Some(&admin_s), None).await.status,
+            400
+        );
+        // Cursors above i32::MAX must answer 400 bad_request, never 500 internal_error.
+        assert_eq!(
+            world
+                .call("GET", &format!("{g_scripts}/{g_id}/versions?before=2147483648"), Some(&admin_s), None)
+                .await
+                .status,
+            400
+        );
+        assert_eq!(
+            world
+                .call("GET", &format!("{t_scripts}/{t_id}/versions?before=2147483648"), Some(&tadmin_s), None)
+                .await
+                .status,
+            400
+        );
+
+        // Wrong parent script_id -> 404 on both GET and PUT approval (and leaves version untouched).
+        assert_eq!(
+            world.call("GET", &format!("{g_scripts}/{g_other_id}/versions/{g_v1}"), Some(&admin_s), None).await.status,
+            404
+        );
+        assert_eq!(
+            world
+                .call(
+                    "PUT",
+                    &format!("{g_scripts}/{g_other_id}/versions/{g_v1}/approval"),
+                    Some(&admin_s),
+                    Some(r#"{"approved_for_technicians":true}"#),
+                )
+                .await
+                .status,
+            404
+        );
+        let still_unapp: ScriptVersionInfo = serde_json::from_slice(
+            &world.call("GET", &format!("{g_scripts}/{g_id}/versions/{g_v1}"), Some(&admin_s), None).await.body,
+        )
+        .expect("still_unapp");
+        assert!(!still_unapp.approved_for_technicians);
+
+        // 2. Approve v1 in BOTH tenant and global libraries through the API; verify repeat no-op = 0 audit.
+        let p_before = world.platform_audit().await.len();
+        let t_before = world.tenant_audit(&tenant, &admin).await.len();
+
+        let t_app_url = format!("{t_scripts}/{t_id}/versions/{t_v1}/approval");
+        let g_app_url = format!("{g_scripts}/{g_id}/versions/{g_v1}/approval");
+
+        let t_app_r =
+            world.call("PUT", &t_app_url, Some(&tadmin_s), Some(r#"{"approved_for_technicians":true}"#)).await;
+        assert_eq!(t_app_r.status, 200, "{}", t_app_r.text());
+        let t_app_info: ScriptVersionInfo = serde_json::from_slice(&t_app_r.body).expect("t_app_info");
+        assert!(t_app_info.approved_for_technicians);
+        assert_eq!(t_app_info.approved_by.as_ref(), Some(&tadmin.id));
+        assert!(t_app_info.approved_ms.is_some());
+        assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), t_before + 1);
+        assert_eq!(world.platform_audit().await.len(), p_before);
+        // Repeat approve -> 200 no-op, 0 audit, original approved_ms preserved.
+        world.wall().advance_ms(1_000);
+        let t_app_rep =
+            world.call("PUT", &t_app_url, Some(&tadmin_s), Some(r#"{"approved_for_technicians":true}"#)).await;
+        assert_eq!(t_app_rep.status, 200);
+        let t_app_rep_info: ScriptVersionInfo = serde_json::from_slice(&t_app_rep.body).expect("rep");
+        assert_eq!(t_app_rep_info.approved_ms, t_app_info.approved_ms);
+        assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), t_before + 1);
+
+        let g_app_r = world.call("PUT", &g_app_url, Some(&admin_s), Some(r#"{"approved_for_technicians":true}"#)).await;
+        assert_eq!(g_app_r.status, 200, "{}", g_app_r.text());
+        let g_app_info: ScriptVersionInfo = serde_json::from_slice(&g_app_r.body).expect("g_app_info");
+        assert!(g_app_info.approved_for_technicians);
+        assert_eq!(g_app_info.approved_by.as_ref(), Some(&admin.id));
+        assert!(g_app_info.approved_ms.is_some());
+        assert_eq!(world.platform_audit().await.len(), p_before + 1);
+        assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), t_before + 1);
+        let g_app_rep =
+            world.call("PUT", &g_app_url, Some(&admin_s), Some(r#"{"approved_for_technicians":true}"#)).await;
+        assert_eq!(g_app_rep.status, 200);
+        assert_eq!(world.platform_audit().await.len(), p_before + 1);
+
+        // 3. Technician reads and runs ONLY approved v1 in both libraries; unapproved v2 is refused 403.
+        for (lib_name, base_url, v_ok, v_no) in [
+            ("tenant", format!("{t_scripts}/{t_id}"), &t_v1, &t_v2.id),
+            ("global", format!("{g_scripts}/{g_id}"), &g_v1, &g_v2.id),
+        ] {
+            let list_r = world.call("GET", &format!("{base_url}/versions"), Some(&tech_s), None).await;
+            assert_eq!(list_r.status, 200);
+            let list: Page<ScriptVersionInfo> = serde_json::from_slice(&list_r.body).expect("list");
+            assert_eq!(list.items.len(), 1, "{lib_name} tech sees only approved version");
+            assert_eq!(list.items[0].id, *v_ok);
+
+            assert_eq!(
+                world.call("GET", &format!("{base_url}/versions/{v_ok}"), Some(&tech_s), None).await.status,
+                200,
+                "{lib_name} tech reads approved"
+            );
+            let denied_read = world.call("GET", &format!("{base_url}/versions/{v_no}"), Some(&tech_s), None).await;
+            assert_eq!((denied_read.status, error_code(&denied_read).as_str()), (403, "permission_denied"));
+
+            let run_unapp = world
+                .call(
+                    "POST",
+                    &jobs_url,
+                    Some(&tech_s),
+                    Some(
+                        &json!({
+                            "request_id": new_id().expect("id").as_str(),
+                            "library": lib_name,
+                            "script_version_id": v_no.as_str(),
+                            "device_ids": [dev.as_str()],
+                            "parameters": {},
+                            "timeout_s": null,
+                            "output_cap_bytes": null,
+                            "expires_in_s": null,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!((run_unapp.status, error_code(&run_unapp).as_str()), (403, "permission_denied"));
+        }
+
+        let run_t_ok = world
+            .call(
+                "POST",
+                &jobs_url,
+                Some(&tech_s),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "tenant",
+                        "script_version_id": t_v1.as_str(),
+                        "device_ids": [dev.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(run_t_ok.status, 201, "{}", run_t_ok.text());
+        let t_job = serde_json::from_slice::<CreatedJobs>(&run_t_ok.body).expect("CreatedJobs").jobs[0].id.clone();
+
+        let run_g_ok = world
+            .call(
+                "POST",
+                &jobs_url,
+                Some(&tech_s),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "global",
+                        "script_version_id": g_v1.as_str(),
+                        "device_ids": [dev.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(run_g_ok.status, 201, "{}", run_g_ok.text());
+        let g_job = serde_json::from_slice::<CreatedJobs>(&run_g_ok.body).expect("CreatedJobs").jobs[0].id.clone();
+
+        // 4. Withdraw approval on v1 in BOTH libraries -> existing queued jobs stay queued (Q-88),
+        //    later runs and reads by technician are blocked (403), and admin needs fresh step-up.
+        let t_unapp =
+            world.call("PUT", &t_app_url, Some(&tadmin_s), Some(r#"{"approved_for_technicians":false}"#)).await;
+        assert_eq!(t_unapp.status, 200);
+        let t_unapp_info: ScriptVersionInfo = serde_json::from_slice(&t_unapp.body).expect("unapp");
+        assert!(!t_unapp_info.approved_for_technicians);
+        assert!(t_unapp_info.approved_by.is_none());
+        assert!(t_unapp_info.approved_ms.is_none());
+
+        let g_unapp =
+            world.call("PUT", &g_app_url, Some(&admin_s), Some(r#"{"approved_for_technicians":false}"#)).await;
+        assert_eq!(g_unapp.status, 200);
+        let g_unapp_info: ScriptVersionInfo = serde_json::from_slice(&g_unapp.body).expect("unapp");
+        assert!(!g_unapp_info.approved_for_technicians);
+        assert!(g_unapp_info.approved_by.is_none());
+        assert!(g_unapp_info.approved_ms.is_none());
+
+        // Q-88: previously queued jobs stay queued (not cancelled by approval withdrawal).
+        for jid in [&t_job, &g_job] {
+            let info: JobInfo = serde_json::from_slice(
+                &world.call("GET", &format!("{jobs_url}/{jid}"), Some(&admin_s), None).await.body,
+            )
+            .expect("JobInfo");
+            assert_eq!(info.summary.state, JobState::Queued, "Q-88: withdrawal must not cancel existing jobs");
+        }
+
+        // Later reads and runs by technician are immediately blocked in both libraries.
+        for (lib_name, base_url, ver_id) in
+            [("tenant", format!("{t_scripts}/{t_id}"), &t_v1), ("global", format!("{g_scripts}/{g_id}"), &g_v1)]
+        {
+            let vers: Page<ScriptVersionInfo> = serde_json::from_slice(
+                &world.call("GET", &format!("{base_url}/versions"), Some(&tech_s), None).await.body,
+            )
+            .expect("vers");
+            assert!(vers.items.is_empty(), "{lib_name} withdrawn version disappears from tech version list");
+            let read_r = world.call("GET", &format!("{base_url}/versions/{ver_id}"), Some(&tech_s), None).await;
+            assert_eq!((read_r.status, error_code(&read_r).as_str()), (403, "permission_denied"));
+            let run_r = world
+                .call(
+                    "POST",
+                    &jobs_url,
+                    Some(&tech_s),
+                    Some(
+                        &json!({
+                            "request_id": new_id().expect("id").as_str(),
+                            "library": lib_name,
+                            "script_version_id": ver_id.as_str(),
+                            "device_ids": [dev.as_str()],
+                            "parameters": {},
+                            "timeout_s": null,
+                            "output_cap_bytes": null,
+                            "expires_in_s": null,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!((run_r.status, error_code(&run_r).as_str()), (403, "permission_denied"));
+        }
+
+        // Stale admin is refused (403 step_up_required) running now-unapproved v1; fresh admin succeeds.
+        world.wall().advance_ms(300_000);
+        let stale_run = world
+            .call(
+                "POST",
+                &jobs_url,
+                Some(&tadmin_s),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "global",
+                        "script_version_id": g_v1.as_str(),
+                        "device_ids": [dev.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((stale_run.status, error_code(&stale_run).as_str()), (403, "step_up_required"));
+
+        let admin_fresh = world.session(&admin).await;
+        let tadmin_fresh = world.session(&tadmin).await;
+        let fresh_run = world
+            .call(
+                "POST",
+                &jobs_url,
+                Some(&tadmin_fresh),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "global",
+                        "script_version_id": g_v1.as_str(),
+                        "device_ids": [dev.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(fresh_run.status, 201);
+
+        // 5. Archiving global script: 200 + 1 audit, repeat 200 + 0 audit, new version -> 409,
+        //    approving version of archived script -> 409, withdrawing existing approval -> 200!
+        assert_eq!(
+            world
+                .call("PUT", &g_app_url, Some(&admin_fresh), Some(r#"{"approved_for_technicians":true}"#))
+                .await
+                .status,
+            200
+        );
+        let p_arch_before = world.platform_audit().await.len();
+        let g_arch_url = format!("{g_scripts}/{g_id}/archive");
+        let arch1 = world.call("POST", &g_arch_url, Some(&admin_fresh), Some("{}")).await;
+        assert_eq!(arch1.status, 200);
+        let arch1_info: ScriptInfo = serde_json::from_slice(&arch1.body).expect("ScriptInfo");
+        assert!(arch1_info.archived_ms.is_some());
+        assert_eq!(world.platform_audit().await.len(), p_arch_before + 1);
+        let arch2 = world.call("POST", &g_arch_url, Some(&admin_fresh), Some("{}")).await;
+        assert_eq!(arch2.status, 200);
+        assert_eq!(world.platform_audit().await.len(), p_arch_before + 1);
+
+        // New version on archived global script -> 409 conflict.
+        let new_ver_arch = world
+            .call(
+                "POST",
+                &format!("{g_scripts}/{g_id}/versions"),
+                Some(&admin_fresh),
+                Some(
+                    &json!({
+                        "interpreter": "bash",
+                        "body": "echo v4",
+                        "parameters": [],
+                        "os_families": ["linux"],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 65_536,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((new_ver_arch.status, error_code(&new_ver_arch).as_str()), (409, "conflict"));
+
+        // Approving unapproved v2 of archived global script -> 409 conflict, 0 audit; nonexistent version -> 404.
+        let p_conflict_before = world.platform_audit().await.len();
+        let app_arch = world
+            .call(
+                "PUT",
+                &format!("{g_scripts}/{g_id}/versions/{}/approval", g_v2.id),
+                Some(&admin_fresh),
+                Some(r#"{"approved_for_technicians":true}"#),
+            )
+            .await;
+        assert_eq!((app_arch.status, error_code(&app_arch).as_str()), (409, "conflict"));
+        assert_eq!(
+            world
+                .call(
+                    "PUT",
+                    &format!("{g_scripts}/{g_id}/versions/{}/approval", new_id().expect("missing")),
+                    Some(&admin_fresh),
+                    Some(r#"{"approved_for_technicians":true}"#),
+                )
+                .await
+                .status,
+            404
+        );
+        assert_eq!(world.platform_audit().await.len(), p_conflict_before);
+
+        // Running approved v1 of archived global script -> 409 conflict.
+        let run_arch = world
+            .call(
+                "POST",
+                &jobs_url,
+                Some(&admin_fresh),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "global",
+                        "script_version_id": g_v1.as_str(),
+                        "device_ids": [dev.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((run_arch.status, error_code(&run_arch).as_str()), (409, "conflict"));
+
+        // Withdrawing approval on already-approved v1 of archived global script -> 200 OK (cuts off tech read).
+        let withdraw_arch =
+            world.call("PUT", &g_app_url, Some(&admin_fresh), Some(r#"{"approved_for_technicians":false}"#)).await;
+        assert_eq!(withdraw_arch.status, 200, "{}", withdraw_arch.text());
+        assert_eq!(
+            world.call("GET", &format!("{g_scripts}/{g_id}/versions/{g_v1}"), Some(&tech_s), None).await.status,
+            403
+        );
+
+        // Same archive approval check for tenant script: approving v2 after archive -> 409 conflict.
+        assert_eq!(
+            world.call("POST", &format!("{t_scripts}/{t_id}/archive"), Some(&tadmin_fresh), Some("{}")).await.status,
+            200
+        );
+        let t_app_arch = world
+            .call(
+                "PUT",
+                &format!("{t_scripts}/{t_id}/versions/{}/approval", t_v2.id),
+                Some(&tadmin_fresh),
+                Some(r#"{"approved_for_technicians":true}"#),
+            )
+            .await;
+        assert_eq!((t_app_arch.status, error_code(&t_app_arch).as_str()), (409, "conflict"));
+
+        let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify");
+        assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn p14l_global_scope_tenant_isolation_role_precedence_and_archived_cutoff() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(p14d_bounds()).await else { return };
+        let world = &owned;
+        let super_admin = world.operator("sa", true).await;
+        let tadmin_a = world.operator("tadmin-a", false).await;
+        let tadmin_b = world.operator("tadmin-b", false).await;
+        let mixed = world.operator("mixed", false).await;
+        let tech_only_a = world.operator("tech-only-a", false).await;
+        let auditor_a = world.operator("auditor-a", false).await;
+        let zero_role = world.operator("zero-role", false).await;
+
+        let sa_s = world.session(&super_admin).await;
+        let tenant_a = world.tenant(&sa_s, "Scope A").await;
+        let tenant_b = world.tenant(&sa_s, "Scope B").await;
+        world.give(&tenant_a, &super_admin, &tadmin_a, Role::TenantAdmin).await;
+        world.give(&tenant_b, &super_admin, &tadmin_b, Role::TenantAdmin).await;
+        world.give(&tenant_a, &super_admin, &mixed, Role::Technician).await;
+        world.give(&tenant_b, &super_admin, &mixed, Role::Auditor).await;
+        world.give(&tenant_a, &super_admin, &tech_only_a, Role::Technician).await;
+        world.give(&tenant_a, &super_admin, &auditor_a, Role::Auditor).await;
+        // MT-66: super_admin with an explicit lower role in tenant B still retains super_admin rights everywhere.
+        world.give(&tenant_b, &super_admin, &super_admin, Role::Auditor).await;
+
+        let dev_a = seed_device(world, &super_admin, &tenant_a, Some(OsFamily::Linux), 11).await;
+        let dev_b = seed_device(world, &super_admin, &tenant_b, Some(OsFamily::Linux), 12).await;
+
+        let tadmin_a_s = world.session(&tadmin_a).await;
+        let tadmin_b_s = world.session(&tadmin_b).await;
+        let mixed_s = world.session(&mixed).await;
+        let tech_only_a_s = world.session(&tech_only_a).await;
+        let auditor_a_s = world.session(&auditor_a).await;
+        let zero_s = world.session(&zero_role).await;
+
+        // Create a global script with v1 (approved) and v2 (unapproved), plus a tenant A script with v1 (approved).
+        let g_created: CreatedScript = serde_json::from_slice(
+            &world
+                .call(
+                    "POST",
+                    "/api/v1/scripts",
+                    Some(&sa_s),
+                    Some(
+                        &json!({
+                            "name": "Fleet Health",
+                            "description": "Global diagnostic",
+                            "interpreter": "bash",
+                            "body": "echo global-v1",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+                .body,
+        )
+        .expect("g_created");
+        let g_v2: ScriptVersionInfo = serde_json::from_slice(
+            &world
+                .call(
+                    "POST",
+                    &format!("/api/v1/scripts/{}/versions", g_created.script.id),
+                    Some(&sa_s),
+                    Some(
+                        &json!({
+                            "interpreter": "bash",
+                            "body": "echo global-v2-secret-draft",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+                .body,
+        )
+        .expect("g_v2");
+        assert_eq!(
+            world
+                .call(
+                    "PUT",
+                    &format!("/api/v1/scripts/{}/versions/{}/approval", g_created.script.id, g_created.version.id),
+                    Some(&sa_s),
+                    Some(r#"{"approved_for_technicians":true}"#),
+                )
+                .await
+                .status,
+            200
+        );
+
+        let ta_created: CreatedScript = serde_json::from_slice(
+            &world
+                .call(
+                    "POST",
+                    &format!("/api/v1/tenants/{tenant_a}/scripts"),
+                    Some(&tadmin_a_s),
+                    Some(
+                        &json!({
+                            "name": "Tenant A Private",
+                            "description": "Private to A",
+                            "interpreter": "bash",
+                            "body": "echo private-a",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+                .body,
+        )
+        .expect("ta_created");
+        assert_eq!(
+            world
+                .call(
+                    "PUT",
+                    &format!(
+                        "/api/v1/tenants/{tenant_a}/scripts/{}/versions/{}/approval",
+                        ta_created.script.id, ta_created.version.id
+                    ),
+                    Some(&tadmin_a_s),
+                    Some(r#"{"approved_for_technicians":true}"#),
+                )
+                .await
+                .status,
+            200
+        );
+
+        // 1. Tenant isolation: tenant B admin cannot read, approve, archive or run tenant A's script (404).
+        for (method, path, body) in [
+            ("GET", format!("/api/v1/tenants/{tenant_b}/scripts/{}", ta_created.script.id), None),
+            (
+                "GET",
+                format!(
+                    "/api/v1/tenants/{tenant_b}/scripts/{}/versions/{}",
+                    ta_created.script.id, ta_created.version.id
+                ),
+                None,
+            ),
+            (
+                "PUT",
+                format!(
+                    "/api/v1/tenants/{tenant_b}/scripts/{}/versions/{}/approval",
+                    ta_created.script.id, ta_created.version.id
+                ),
+                Some(r#"{"approved_for_technicians":false}"#),
+            ),
+            (
+                "PUT",
+                format!(
+                    "/api/v1/tenants/{tenant_a}/scripts/{}/versions/{}/approval",
+                    ta_created.script.id, ta_created.version.id
+                ),
+                Some(r#"{"approved_for_technicians":false}"#),
+            ),
+        ] {
+            let r = world.call(method, &path, Some(&tadmin_b_s), body).await;
+            assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"), "{method} {path}");
+        }
+        let cross_run = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant_b}/jobs"),
+                Some(&tadmin_b_s),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "tenant",
+                        "script_version_id": ta_created.version.id.as_str(),
+                        "device_ids": [dev_b.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((cross_run.status, error_code(&cross_run).as_str()), (404, "not_found"));
+
+        // 2. Global library scope: approved global script runs in BOTH Tenant A and Tenant B!
+        for (tenant_id, dev_id, cookie) in [(&tenant_a, &dev_a, &tadmin_a_s), (&tenant_b, &dev_b, &tadmin_b_s)] {
+            let run_g = world
+                .call(
+                    "POST",
+                    &format!("/api/v1/tenants/{tenant_id}/jobs"),
+                    Some(cookie),
+                    Some(
+                        &json!({
+                            "request_id": new_id().expect("id").as_str(),
+                            "library": "global",
+                            "script_version_id": g_created.version.id.as_str(),
+                            "device_ids": [dev_id.as_str()],
+                            "parameters": {},
+                            "timeout_s": null,
+                            "output_cap_bytes": null,
+                            "expires_in_s": null,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(run_g.status, 201, "global script runs in {tenant_id}: {}", run_g.text());
+        }
+
+        // Tenant admin cannot edit/approve/archive global scripts (403 permission_denied), but can read unapproved
+        // global v2 and run it in their own tenant with fresh step-up.
+        assert_eq!(
+            world
+                .call(
+                    "GET",
+                    &format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_v2.id),
+                    Some(&tadmin_a_s),
+                    None,
+                )
+                .await
+                .status,
+            200
+        );
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/v1/scripts".to_owned(),
+                json!({
+                    "name": "Sneak",
+                    "description": "",
+                    "interpreter": "bash",
+                    "body": "echo no",
+                    "parameters": [],
+                    "os_families": ["linux"],
+                    "timeout_s": 60,
+                    "output_cap_bytes": 65_536,
+                })
+                .to_string(),
+            ),
+            (
+                "PUT",
+                format!("/api/v1/scripts/{}/versions/{}/approval", g_created.script.id, g_v2.id),
+                r#"{"approved_for_technicians":true}"#.to_owned(),
+            ),
+            ("POST", format!("/api/v1/scripts/{}/archive", g_created.script.id), "{}".to_owned()),
+        ] {
+            let r = world.call(method, &path, Some(&tadmin_a_s), Some(&body)).await;
+            assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"), "{method} {path}");
+        }
+
+        // 3. Mixed operator (technician in A, auditor in B): reads approved global v1 (403 on v2), runs in A,
+        //    refused 403 in B!
+        assert_eq!(
+            world
+                .call(
+                    "GET",
+                    &format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_created.version.id),
+                    Some(&mixed_s),
+                    None,
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            world
+                .call(
+                    "GET",
+                    &format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_v2.id),
+                    Some(&mixed_s),
+                    None,
+                )
+                .await
+                .status,
+            403
+        );
+        let run_mixed_a = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant_a}/jobs"),
+                Some(&mixed_s),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "global",
+                        "script_version_id": g_created.version.id.as_str(),
+                        "device_ids": [dev_a.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(run_mixed_a.status, 201);
+        let run_mixed_b = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant_b}/jobs"),
+                Some(&mixed_s),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "global",
+                        "script_version_id": g_created.version.id.as_str(),
+                        "device_ids": [dev_b.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((run_mixed_b.status, error_code(&run_mixed_b).as_str()), (403, "permission_denied"));
+
+        // 4. Auditor-only and zero-role operators get 403 on all 4 global GET routes, even with malformed IDs.
+        for cookie in [&auditor_a_s, &zero_s] {
+            for path in [
+                "/api/v1/scripts".to_owned(),
+                format!("/api/v1/scripts/{}", g_created.script.id),
+                "/api/v1/scripts/not-a-uuid".to_owned(),
+                format!("/api/v1/scripts/{}/versions", g_created.script.id),
+                format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_created.version.id),
+                "/api/v1/scripts/not-a-uuid/versions/not-a-uuid".to_owned(),
+            ] {
+                let r = world.call("GET", &path, Some(cookie), None).await;
+                assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"), "{path}");
+            }
+        }
+
+        // 5. Archiving Tenant A immediately cuts off `tech_only_a` (who now holds zero active tenant roles)
+        //    from every global library GET route (MT-7, MT-37, MT-95)!
+        assert_eq!(world.call("GET", "/api/v1/scripts", Some(&tech_only_a_s), None).await.status, 200);
+        assert_eq!(
+            world.call("POST", &format!("/api/v1/tenants/{tenant_a}/archive"), Some(&sa_s), Some("{}")).await.status,
+            200
+        );
+        for path in [
+            "/api/v1/scripts".to_owned(),
+            format!("/api/v1/scripts/{}", g_created.script.id),
+            format!("/api/v1/scripts/{}/versions", g_created.script.id),
+            format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_created.version.id),
+        ] {
+            let r = world.call("GET", &path, Some(&tech_only_a_s), None).await;
+            assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"), "archived cutoff {path}");
+        }
+
+        // MT-66: super_admin (even with an auditor row in tenant B) still reads unapproved global v2.
+        assert_eq!(
+            world
+                .call(
+                    "GET",
+                    &format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_v2.id),
+                    Some(&sa_s),
+                    None
+                )
+                .await
+                .status,
+            200
+        );
+
+        let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify");
+        assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn p14l_step_up_mt_95_authority_recheck_mt_99_http_race_and_audit_chains() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(p14d_bounds()).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let second_admin = world.operator("admin2", true).await;
+        let tadmin = world.operator("tadmin", false).await;
+        let tech = world.operator("tech", false).await;
+        let admin_s = world.session(&admin).await;
+        let tenant = world.tenant(&admin_s, "Race Tenant").await;
+        world.give(&tenant, &admin, &tadmin, Role::TenantAdmin).await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let dev = seed_device(world, &admin, &tenant, Some(OsFamily::Linux), 21).await;
+
+        let tadmin_s = world.session(&tadmin).await;
+        let tech_s = world.session(&tech).await;
+
+        // Create one tenant script and one global script, and record audit baselines.
+        let t_created: CreatedScript = serde_json::from_slice(
+            &world
+                .call(
+                    "POST",
+                    &format!("/api/v1/tenants/{tenant}/scripts"),
+                    Some(&tadmin_s),
+                    Some(
+                        &json!({
+                            "name": "Tenant Race Script",
+                            "description": "",
+                            "interpreter": "bash",
+                            "body": "echo sensitive-tenant-body-do-not-audit",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+                .body,
+        )
+        .expect("t_created");
+        let g_created: CreatedScript = serde_json::from_slice(
+            &world
+                .call(
+                    "POST",
+                    "/api/v1/scripts",
+                    Some(&admin_s),
+                    Some(
+                        &json!({
+                            "name": "Global Race Script",
+                            "description": "",
+                            "interpreter": "bash",
+                            "body": "echo sensitive-global-body-do-not-audit",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 65_536,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+                .body,
+        )
+        .expect("g_created");
+
+        let t_app_path = format!(
+            "/api/v1/tenants/{tenant}/scripts/{}/versions/{}/approval",
+            t_created.script.id, t_created.version.id
+        );
+        let g_app_path = format!("/api/v1/scripts/{}/versions/{}/approval", g_created.script.id, g_created.version.id);
+
+        // 1. MT-95: body held across the 5-minute step-up boundary on tenant approval -> 403 step_up_required,
+        //    0 DB changes, 0 audit entries.
+        let t_audit_before = world.tenant_audit(&tenant, &admin).await.len();
+        let before_bodies = world.state().room(Stage::Body, Listener::Operator).occupied();
+        let req = operator_request("PUT", &t_app_path, Some(&tadmin_s), Some(r#"{"approved_for_technicians":true}"#));
+        let held = hold(world.server.address(Listener::Operator), &[req]).await;
+        until("tenant approval body arriving", || {
+            world.state().room(Stage::Body, Listener::Operator).occupied() == before_bodies + 1
+        })
+        .await;
+        world.wall().advance_ms(300_000);
+        let reply = held.release().await.remove(0);
+        assert_eq!((reply.status, error_code(&reply).as_str()), (403, "step_up_required"), "{}", reply.text());
+        assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), t_audit_before);
+        let v_check: ScriptVersionInfo = serde_json::from_slice(
+            &world
+                .call(
+                    "GET",
+                    &format!(
+                        "/api/v1/tenants/{tenant}/scripts/{}/versions/{}",
+                        t_created.script.id, t_created.version.id
+                    ),
+                    Some(&tadmin_s),
+                    None,
+                )
+                .await
+                .body,
+        )
+        .expect("v_check");
+        assert!(!v_check.approved_for_technicians, "held approval past step-up boundary must not commit");
+
+        // 2. MT-95: body held across super_admin demotion on global approval -> 401 unauthenticated (demotion
+        //    revokes all sessions per OA-22), 0 DB changes, 0 audit entries.
+        let second_s = world.session(&second_admin).await;
+        let admin_fresh = world.session(&admin).await;
+        let before_bodies = world.state().room(Stage::Body, Listener::Operator).occupied();
+        let g_req = operator_request("PUT", &g_app_path, Some(&second_s), Some(r#"{"approved_for_technicians":true}"#));
+        let g_held = hold(world.server.address(Listener::Operator), &[g_req]).await;
+        until("global approval body arriving", || {
+            world.state().room(Stage::Body, Listener::Operator).occupied() == before_bodies + 1
+        })
+        .await;
+        // Demote `second_admin` while their global approval body is held.
+        let demote = world
+            .call(
+                "PUT",
+                &format!("/api/v1/operators/{}", second_admin.id),
+                Some(&admin_fresh),
+                Some(
+                    &json!({
+                        "email": second_admin.email,
+                        "display_name": "Demoted",
+                        "is_super_admin": false,
+                        "disabled": false,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(demote.status, 200, "{}", demote.text());
+        // Demoting a super_admin ends all their sessions (OA-22, MT-95), so the held approval gets 401.
+        let p_after_demote = world.platform_audit().await.len();
+        let g_reply = g_held.release().await.remove(0);
+        assert_eq!((g_reply.status, error_code(&g_reply).as_str()), (401, "unauthenticated"), "{}", g_reply.text());
+        assert_eq!(world.platform_audit().await.len(), p_after_demote);
+        let gv_check: ScriptVersionInfo = serde_json::from_slice(
+            &world
+                .call(
+                    "GET",
+                    &format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_created.version.id),
+                    Some(&admin_fresh),
+                    None,
+                )
+                .await
+                .body,
+        )
+        .expect("gv_check");
+        assert!(!gv_check.approved_for_technicians, "demoted super_admin must not approve global script");
+
+        // 3. MT-99 live HTTP Place-13 lock serialization between `PUT /api/v1/scripts/.../approval` (false)
+        //    and `POST /api/v1/tenants/{tenant}/jobs`:
+        //    First approve both versions through the HTTP API.
+        let tadmin_fresh = world.session(&tadmin).await;
+        assert_eq!(
+            world
+                .call("PUT", &t_app_path, Some(&tadmin_fresh), Some(r#"{"approved_for_technicians":true}"#))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            world
+                .call("PUT", &g_app_path, Some(&admin_fresh), Some(r#"{"approved_for_technicians":true}"#))
+                .await
+                .status,
+            200
+        );
+
+        // Hold Place-13 lock on the global version while real HTTP `PUT /api/v1/scripts/.../approval` (false)
+        // waits on it; releasing the lock lets the HTTP withdrawal commit and immediately blocks a technician run.
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+        let mut hold_tx = scope.begin(&world.db).await.expect("tx");
+        hold_tx.lock_tenant(Hold::Shared).await.expect("tenant shared");
+        let locked = hold_tx
+            .lock_global_script_version(&g_created.version.id)
+            .await
+            .expect("lock global version")
+            .expect("exists");
+        assert!(locked.approved_for_technicians);
+        let withdraw_flight =
+            flight(world, "PUT", &g_app_path, &admin_fresh, Some(r#"{"approved_for_technicians":false}"#));
+        until_waiting(&world.db, 1).await;
+        hold_tx.commit().await.expect("release lock");
+        let withdraw_reply = landed(withdraw_flight).await;
+        assert_eq!(withdraw_reply.status, 200, "{}", withdraw_reply.text());
+
+        let tech_after_withdraw = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant}/jobs"),
+                Some(&tech_s),
+                Some(
+                    &json!({
+                        "request_id": new_id().expect("id").as_str(),
+                        "library": "global",
+                        "script_version_id": g_created.version.id.as_str(),
+                        "device_ids": [dev.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!((tech_after_withdraw.status, error_code(&tech_after_withdraw).as_str()), (403, "permission_denied"));
+
+        // 3b. Concurrent `archive` vs `PUT .../approval(true)` serialization on Place 13 `*Script`:
+        //     holding `archive_global_script` / `archive_tenant_script` blocks `PUT .../approval(true)` and
+        //     once the archive commits, approval returns `409 conflict` with 0 audit entries and no write skew.
+        let g_race_before = world.platform_audit().await.len();
+        let mut g_arch_tx = PlatformTx::begin(&world.db).await.expect("ptx");
+        assert_eq!(
+            g_arch_tx.archive_global_script(&g_created.script.id, world.now_ms()).await.expect("arch"),
+            Some(true)
+        );
+        let g_approve_race =
+            flight(world, "PUT", &g_app_path, &admin_fresh, Some(r#"{"approved_for_technicians":true}"#));
+        until_waiting(&world.db, 1).await;
+        g_arch_tx.commit().await.expect("commit global archive");
+        let g_approve_reply = landed(g_approve_race).await;
+        assert_eq!(
+            (g_approve_reply.status, error_code(&g_approve_reply).as_str()),
+            (409, "conflict"),
+            "{}",
+            g_approve_reply.text()
+        );
+        assert_eq!(world.platform_audit().await.len(), g_race_before);
+        let gv_after_race: ScriptVersionInfo = serde_json::from_slice(
+            &world
+                .call(
+                    "GET",
+                    &format!("/api/v1/scripts/{}/versions/{}", g_created.script.id, g_created.version.id),
+                    Some(&admin_fresh),
+                    None,
+                )
+                .await
+                .body,
+        )
+        .expect("gv_after_race");
+        assert!(!gv_after_race.approved_for_technicians, "no write skew: archived global script stays unapproved");
+
+        // Same race on tenant library (`tenant_script.archive` vs `PUT .../approval(true)`).
+        assert_eq!(
+            world
+                .call("PUT", &t_app_path, Some(&tadmin_fresh), Some(r#"{"approved_for_technicians":false}"#))
+                .await
+                .status,
+            200
+        );
+        let t_race_before = world.tenant_audit(&tenant, &admin).await.len();
+        let mut t_arch_tx = scope.begin(&world.db).await.expect("ttx");
+        t_arch_tx.lock_tenant(Hold::Shared).await.expect("tenant shared");
+        assert_eq!(
+            t_arch_tx.archive_tenant_script(&t_created.script.id, world.now_ms()).await.expect("arch"),
+            Some(true)
+        );
+        let t_approve_race =
+            flight(world, "PUT", &t_app_path, &tadmin_fresh, Some(r#"{"approved_for_technicians":true}"#));
+        until_waiting(&world.db, 1).await;
+        t_arch_tx.commit().await.expect("commit tenant archive");
+        let t_approve_reply = landed(t_approve_race).await;
+        assert_eq!(
+            (t_approve_reply.status, error_code(&t_approve_reply).as_str()),
+            (409, "conflict"),
+            "{}",
+            t_approve_reply.text()
+        );
+        assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), t_race_before);
+
+        // 4. Audit chain placement & content checks: tenant library events only in tenant chain, global library
+        //    events only in platform chain, and zero script body text leaked into any audit detail.
+        let tenant_events = world.tenant_audit(&tenant, &admin).await;
+        let platform_events = world.platform_audit().await;
+        let t_actions = actions(&tenant_events);
+        let p_actions = actions(&platform_events);
+        assert!(t_actions.contains(&"tenant_script.create"));
+        assert!(t_actions.contains(&"tenant_script_version.approve"));
+        assert!(!t_actions.iter().any(|a| a.starts_with("global_script")));
+        assert!(p_actions.contains(&"global_script.create"));
+        assert!(p_actions.contains(&"global_script_version.approve"));
+        assert!(p_actions.contains(&"global_script_version.unapprove"));
+        assert!(!p_actions.iter().any(|a| a.starts_with("tenant_script")));
+
+        for entry in tenant_events.iter().chain(platform_events.iter()) {
+            let serialized =
+                String::from_utf8(ownrmm_proto::json::to_canonical(&Value::Object(entry.entry.detail.clone())))
+                    .expect("detail utf8");
+            assert!(!serialized.contains("sensitive-tenant-body-do-not-audit"));
+            assert!(!serialized.contains("sensitive-global-body-do-not-audit"));
+        }
 
         let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify");
         assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.tenant_script_versions\n             SET approved_for_technicians = $4,\n                 approved_by = $5,\n                 approved_at = CASE WHEN $6::bigint IS NOT NULL THEN 'epoch'::timestamptz + $6::bigint * interval '1 millisecond' ELSE NULL END\n             WHERE tenant_id = $1 AND script_id = $2 AND id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1187f55f4acfb90b3ee46ebb86565fae62c3cca1547ff98254e938f81265315"
+}

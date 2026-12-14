@@ -1,12 +1,19 @@
-//! Tenant script library API: `/api/v1/tenants/{tenant_id}/scripts` (`P1.4d`; MT-70, MT-71, MT-95, MT-99,
+//! Tenant and global script library API (`P1.4d`, `P1.4l`; MT-70, MT-71, MT-88, MT-95, MT-98, MT-99,
 //! PR-71, PR-135, PR-144, PR-150).
 //!
-//! Creating a script, adding a new version and archiving a script sit behind `Action::EditTenantLibrary`
-//! (`super_admin` and `tenant_admin`, always requiring fresh step-up, MT-71). Every new version starts
-//! unapproved for technicians (`MT-70`). Reading script metadata and versions sits behind
-//! `Action::ReadScriptText`: `super_admin` and `tenant_admin` see every version, `technician` sees only
-//! versions approved for technicians (`Condition::ScriptApprovedForTechnicians`), and `auditor` is refused
-//! (`403 permission_denied`).
+//! - Tenant library (`/api/v1/tenants/{tenant_id}/scripts`): creating scripts, adding versions, setting
+//!   technician approval and archiving sit behind `Action::EditTenantLibrary` (`super_admin` and
+//!   `tenant_admin`, step-up always, MT-71) and audit to the tenant chain. Reading sits behind
+//!   `Action::ReadScriptText`: `super_admin` and `tenant_admin` see every version, `technician` sees only
+//!   approved versions (`Condition::ScriptApprovedForTechnicians`), and `auditor` is refused (`403`).
+//! - Global library (`/api/v1/scripts`): creating scripts, adding versions, setting technician approval
+//!   and archiving sit behind `Action::EditGlobalLibraryAndPolicy` with `GlobalScriptOrWeakerPolicy`
+//!   (`super_admin` alone, step-up always, MT-71) and audit to the platform chain (MT-45). Reading sits
+//!   behind `Access::Session` and resolves the operator's effective `Action::ReadScriptText` role on one
+//!   `REPEATABLE READ, READ ONLY` `PlatformTx` snapshot (`super_admin` ignores tenant roles per MT-66;
+//!   non-`super_admin` resolves highest active tenant role via `app.x_operator_tenants`, MT-37):
+//!   `super_admin` and `tenant_admin` see every version, `technician` sees only approved versions, and
+//!   `auditor`-only or zero-active-tenant operators are refused (`403 permission_denied`).
 
 use std::collections::BTreeMap;
 
@@ -15,11 +22,14 @@ use axum::body::Body;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use ownrmm_db::{AuditRecord, ErrorKind, Hold, NewScript, NewScriptVersion, Role, ScriptRecord, ScriptVersionRecord};
+use ownrmm_db::{
+    AuditRecord, ErrorKind, Hold, NewScript, NewScriptVersion, PlatformTx, Role, ScriptApprovalResult, ScriptRecord,
+    ScriptVersionRecord,
+};
 use ownrmm_proto::api::{
     CreateScriptRequest, CreateScriptVersionRequest, CreatedScript, EmptyRequest, Interpreter, OsFamily, Page,
     ParameterType, SCRIPT_REQUEST_BYTES, SMALL_REQUEST_BYTES, ScriptInfo, ScriptLibrary, ScriptParameter,
-    ScriptVersionInfo, validate_script_os_families, validate_script_parameters,
+    ScriptVersionInfo, SetScriptApprovalRequest, validate_script_os_families, validate_script_parameters,
 };
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::channel::{Framed, ServerFrame};
@@ -29,10 +39,10 @@ use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES};
 
 use crate::access::Granted;
-use crate::authz::{Condition, Facts};
+use crate::authz::{Action, Condition, Facts, Grant, Verdict, decide};
 use crate::entropy::new_id;
 use crate::respond::{self, Refusal};
-use crate::session::database_refusal;
+use crate::session::{Signed, database_refusal};
 use crate::state::{AppState, Listener, Shared};
 use crate::tenants::is_entity_name;
 
@@ -92,7 +102,7 @@ fn before_version_of(query: Option<&str>) -> Result<Option<u32>, Refusal> {
         return Err(Refusal::BadRequest);
     }
     let version: u32 = raw.parse().map_err(|_| Refusal::BadRequest)?;
-    if version == 0 {
+    if version == 0 || i32::try_from(version).is_err() {
         return Err(Refusal::BadRequest);
     }
     Ok(Some(version))
@@ -217,6 +227,40 @@ fn check_tenant_audit_fits(tenant_id: &Id, record: &AuditRecord) -> Result<(), R
         detail: record.detail.clone(),
     };
     entry.canonical_bytes().map(|_| ()).map_err(|_| Refusal::BadRequest)
+}
+
+fn check_platform_audit_fits(record: &AuditRecord) -> Result<(), Refusal> {
+    let entry = AuditEntry {
+        chain: AuditChain::Platform,
+        seq: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
+        time_ms: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
+        actor: record.actor.clone(),
+        action: record.action.clone(),
+        target: record.target.clone(),
+        detail: record.detail.clone(),
+    };
+    entry.canonical_bytes().map(|_| ()).map_err(|_| Refusal::BadRequest)
+}
+
+fn approval_audit_record(
+    action: &str,
+    target_kind: &str,
+    actor: Id,
+    now_ms: u64,
+    version: &ScriptVersionRecord,
+) -> AuditRecord {
+    AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::Operator(actor),
+        action: action.to_owned(),
+        target: Some((target_kind.to_owned(), Some(version.id.clone()))),
+        detail: BTreeMap::from([
+            ("approved_for_technicians".to_owned(), Value::Bool(version.approved_for_technicians)),
+            ("body_sha256".to_owned(), Value::Str(hex_encode(&version.body_sha256))),
+            ("script_id".to_owned(), Value::Str(version.script_id.as_str().to_owned())),
+            ("version".to_owned(), Value::Int(i64::from(version.version))),
+        ]),
+    }
 }
 
 pub(crate) fn script_info(library: ScriptLibrary, record: ScriptRecord) -> ScriptInfo {
@@ -585,4 +629,503 @@ async fn try_archive(
     }
     change.commit(state).await?;
     Ok(respond::body(StatusCode::OK, &script_info(ScriptLibrary::Tenant, script_rec)))
+}
+
+/// `PUT /api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}/approval`: approves or
+/// withdraws technician approval on a version of this tenant's library (`Action::EditTenantLibrary`,
+/// step-up always, MT-70, MT-71, MT-72, MT-95, MT-99).
+///
+/// Approving a version of an archived script is refused with `409 conflict`, while withdrawing approval
+/// remains allowed so admins can cut off technician read/output access on historical versions. Repeating the
+/// existing approval state returns `200` with zero audit entries (MT-72). Withdrawing approval does not
+/// cancel jobs already created (Q-88).
+pub async fn set_approval(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_set_approval(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_set_approval(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let script_id = named_script(parameters)?;
+    let version_id = named_version(parameters)?;
+    let request: SetScriptApprovalRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let actor = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.tenant_change(state, Hold::Shared).await?;
+    let now_ms = change.now_ms;
+    let approval = match change
+        .tx
+        .set_tenant_script_version_approval_for_script(
+            &script_id,
+            &version_id,
+            request.approved_for_technicians,
+            &actor,
+            now_ms,
+        )
+        .await
+        .map_err(failed)?
+    {
+        ScriptApprovalResult::NotFound => return Err(Refusal::NotFound),
+        ScriptApprovalResult::ScriptArchived => return Err(Refusal::Conflict),
+        ScriptApprovalResult::Applied(approval) => *approval,
+    };
+    if approval.changed {
+        let action = if request.approved_for_technicians {
+            "tenant_script_version.approve"
+        } else {
+            "tenant_script_version.unapprove"
+        };
+        change.tx.audit(approval_audit_record(action, "tenant_script_version", actor, now_ms, &approval.version));
+    }
+    change.commit(state).await?;
+    let info = script_version_info(ScriptLibrary::Tenant, approval.version)?;
+    Ok(respond::body(StatusCode::OK, &info))
+}
+
+// --------------------------------------------------------------------------------------- Global script library
+
+/// Opens a single `REPEATABLE READ, READ ONLY` `PlatformTx` snapshot and resolves the operator's effective
+/// role for `Action::ReadScriptText` on the global script library (MT-37, MT-66, MT-70, MT-95):
+///
+/// - `super_admin` -> [`Role::SuperAdmin`] (ignoring any tenant roles, MT-66).
+/// - Non-`super_admin` -> highest role across active (non-archived) assigned tenants via
+///   `app.x_operator_tenants` (`TenantAdmin` > `Technician` > `Auditor`; zero active tenants -> `Auditor`).
+async fn begin_global_script_read(state: &Shared, signed: &Signed) -> Result<(PlatformTx, Role), Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let (mut tx, session) = signed.read_session(state).await?;
+    let role = if session.operator.is_super_admin {
+        Role::SuperAdmin
+    } else {
+        let tenants = tx.operator_tenants(&session.operator.id).await.map_err(failed)?;
+        if tenants.iter().any(|t| t.role == Role::TenantAdmin) {
+            Role::TenantAdmin
+        } else if tenants.iter().any(|t| t.role == Role::Technician) {
+            Role::Technician
+        } else {
+            Role::Auditor
+        }
+    };
+    Ok((tx, role))
+}
+
+/// `GET /api/v1/scripts`: paginated list of scripts in the global library ordered by `name ASC`.
+/// Metadata only (never exposes unapproved script text); `auditor`-only and zero-active-tenant operators
+/// are refused (`403 permission_denied`). Never renews the session (`GET`, Q-45).
+pub async fn global_list(
+    State(state): State<AppState>,
+    Extension(signed): Extension<Signed>,
+    request: Request,
+) -> Response {
+    answer(try_global_list(&state.0, signed, request.uri().query()).await)
+}
+
+async fn try_global_list(state: &Shared, signed: Signed, query: Option<&str>) -> Result<Response, Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let (mut tx, role) = begin_global_script_read(state, &signed).await?;
+    if !matches!(
+        decide(Action::ReadScriptText, role, Facts::none().holds(Condition::ScriptApprovedForTechnicians)),
+        Verdict::Allowed { step_up: false }
+    ) {
+        return Err(Refusal::PermissionDenied);
+    }
+    let after = after_of(query)?;
+    let page = state.bounds.scripts_page;
+    let found = tx.global_scripts_page(after.as_deref(), page).await.map_err(failed)?;
+    let full = found.len() >= usize::try_from(page).unwrap_or(usize::MAX);
+    let next_cursor = found.last().filter(|_| full).map(|last| b64_encode(last.name.as_bytes()));
+    let items: Vec<ScriptInfo> = found.into_iter().map(|row| script_info(ScriptLibrary::Global, row)).collect();
+    Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
+}
+
+/// `GET /api/v1/scripts/{script_id}`: metadata for one script in the global library.
+pub async fn global_show(
+    State(state): State<AppState>,
+    Extension(signed): Extension<Signed>,
+    parameters: RawPathParams,
+) -> Response {
+    answer(try_global_show(&state.0, signed, &parameters).await)
+}
+
+async fn try_global_show(state: &Shared, signed: Signed, parameters: &RawPathParams) -> Result<Response, Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let (mut tx, role) = begin_global_script_read(state, &signed).await?;
+    if !matches!(
+        decide(Action::ReadScriptText, role, Facts::none().holds(Condition::ScriptApprovedForTechnicians)),
+        Verdict::Allowed { step_up: false }
+    ) {
+        return Err(Refusal::PermissionDenied);
+    }
+    let script_id = named_script(parameters)?;
+    let found = tx.global_script(&script_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    Ok(respond::body(StatusCode::OK, &script_info(ScriptLibrary::Global, found)))
+}
+
+/// `POST /api/v1/scripts`: creates a global script and its initial unapproved version 1
+/// (`Action::EditGlobalLibraryAndPolicy`, `super_admin` alone, step-up always, MT-45, MT-70, MT-71, PR-150).
+pub async fn global_create(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request_body: Body,
+) -> Response {
+    answer(try_global_create(&state.0, granted, request_body).await)
+}
+
+async fn try_global_create(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none().holds(Condition::GlobalScriptOrWeakerPolicy))?;
+    let request: CreateScriptRequest = respond::read_json(request_body, SCRIPT_REQUEST_BYTES).await?;
+    if !is_entity_name(&request.name) || request.description.len() > 2048 || request.description.contains('\0') {
+        return Err(Refusal::BadRequest);
+    }
+    let stored_params = validate_version_input(
+        request.interpreter,
+        &request.body,
+        &request.parameters,
+        &request.os_families,
+        request.timeout_s,
+        request.output_cap_bytes,
+        state.bounds.channel_frame_bytes_to_agent,
+    )?;
+
+    let script_id = new_id().map_err(|_| Refusal::Internal)?;
+    let version_id = new_id().map_err(|_| Refusal::Internal)?;
+    let actor = cleared.operator().id.clone();
+    let param_names: Vec<Value> = request.parameters.iter().map(|p| Value::Str(p.name.clone())).collect();
+    let os_names: Vec<Value> = request.os_families.iter().map(|&os| Value::Str(os_family_str(os).to_owned())).collect();
+
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.platform_change(state).await?;
+    let now_ms = change.now_ms;
+    let (script_rec, version_rec) = match change
+        .tx
+        .create_global_script(
+            &NewScript {
+                id: script_id.clone(),
+                name: request.name,
+                description: request.description,
+                created_by: actor.clone(),
+                created_ms: now_ms,
+            },
+            &NewScriptVersion {
+                id: version_id.clone(),
+                interpreter: request.interpreter,
+                body: request.body,
+                parameters: stored_params,
+                os_families: request.os_families,
+                timeout_s: request.timeout_s,
+                output_cap_bytes: request.output_cap_bytes,
+                created_by: actor.clone(),
+                created_ms: now_ms,
+            },
+        )
+        .await
+    {
+        Ok(pair) => pair,
+        Err(error) if error.kind() == ErrorKind::Unique => return Err(Refusal::Conflict),
+        Err(error) if matches!(error.kind(), ErrorKind::Invalid | ErrorKind::Check) => return Err(Refusal::BadRequest),
+        Err(error) => return Err(failed(error)),
+    };
+
+    let audit = AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::Operator(actor),
+        action: "global_script.create".to_owned(),
+        target: Some(("global_script".to_owned(), Some(script_rec.id.clone()))),
+        detail: BTreeMap::from([
+            ("body_sha256".to_owned(), Value::Str(hex_encode(&version_rec.body_sha256))),
+            ("interpreter".to_owned(), Value::Str(interpreter_str(version_rec.interpreter).to_owned())),
+            ("name".to_owned(), Value::Str(script_rec.name.clone())),
+            ("os_families".to_owned(), Value::Array(os_names)),
+            ("output_cap_bytes".to_owned(), Value::Int(i64::from(version_rec.output_cap_bytes))),
+            ("parameter_names".to_owned(), Value::Array(param_names)),
+            ("timeout_s".to_owned(), Value::Int(i64::from(version_rec.timeout_s))),
+            ("version".to_owned(), Value::Int(i64::from(version_rec.version))),
+            ("version_id".to_owned(), Value::Str(version_rec.id.as_str().to_owned())),
+        ]),
+    };
+    check_platform_audit_fits(&audit)?;
+    change.tx.audit(audit);
+    change.commit(state).await?;
+
+    let created = CreatedScript {
+        script: script_info(ScriptLibrary::Global, script_rec),
+        version: script_version_info(ScriptLibrary::Global, version_rec)?,
+    };
+    Ok(respond::body(StatusCode::CREATED, &created))
+}
+
+/// `GET /api/v1/scripts/{script_id}/versions`: paginated list of versions of one global script, newest
+/// first (`?before=<version>`). A `technician` sees only versions approved for technicians, filtered in
+/// SQL so unapproved bodies are never loaded (MT-70).
+pub async fn global_list_versions(
+    State(state): State<AppState>,
+    Extension(signed): Extension<Signed>,
+    parameters: RawPathParams,
+    request: Request,
+) -> Response {
+    answer(try_global_list_versions(&state.0, signed, &parameters, request.uri().query()).await)
+}
+
+async fn try_global_list_versions(
+    state: &Shared,
+    signed: Signed,
+    parameters: &RawPathParams,
+    query: Option<&str>,
+) -> Result<Response, Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let (mut tx, role) = begin_global_script_read(state, &signed).await?;
+    if !matches!(
+        decide(Action::ReadScriptText, role, Facts::none().holds(Condition::ScriptApprovedForTechnicians)),
+        Verdict::Allowed { step_up: false }
+    ) {
+        return Err(Refusal::PermissionDenied);
+    }
+    let script_id = named_script(parameters)?;
+    let before = before_version_of(query)?;
+    let page = state.bounds.script_versions_page;
+    let _ = tx.global_script(&script_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let only_approved = role == Role::Technician;
+    let versions = tx.global_script_versions_page(&script_id, only_approved, before, page).await.map_err(failed)?;
+    let full = versions.len() >= usize::try_from(page).unwrap_or(usize::MAX);
+    let next_cursor = versions.last().filter(|_| full).map(|last| last.version.to_string());
+    let items: Vec<ScriptVersionInfo> =
+        versions.into_iter().map(|v| script_version_info(ScriptLibrary::Global, v)).collect::<Result<_, _>>()?;
+    Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
+}
+
+/// `POST /api/v1/scripts/{script_id}/versions`: adds a new unapproved version to an active global script
+/// (`Action::EditGlobalLibraryAndPolicy`, `super_admin` alone, step-up always, MT-45, MT-70, MT-71).
+pub async fn global_create_version(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_global_create_version(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_global_create_version(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none().holds(Condition::GlobalScriptOrWeakerPolicy))?;
+    let script_id = named_script(parameters)?;
+    let request: CreateScriptVersionRequest = respond::read_json(request_body, SCRIPT_REQUEST_BYTES).await?;
+    let stored_params = validate_version_input(
+        request.interpreter,
+        &request.body,
+        &request.parameters,
+        &request.os_families,
+        request.timeout_s,
+        request.output_cap_bytes,
+        state.bounds.channel_frame_bytes_to_agent,
+    )?;
+
+    let version_id = new_id().map_err(|_| Refusal::Internal)?;
+    let actor = cleared.operator().id.clone();
+    let param_names: Vec<Value> = request.parameters.iter().map(|p| Value::Str(p.name.clone())).collect();
+    let os_names: Vec<Value> = request.os_families.iter().map(|&os| Value::Str(os_family_str(os).to_owned())).collect();
+
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.platform_change(state).await?;
+    let now_ms = change.now_ms;
+    let version_rec = match change
+        .tx
+        .create_global_script_version(
+            &script_id,
+            &NewScriptVersion {
+                id: version_id,
+                interpreter: request.interpreter,
+                body: request.body,
+                parameters: stored_params,
+                os_families: request.os_families,
+                timeout_s: request.timeout_s,
+                output_cap_bytes: request.output_cap_bytes,
+                created_by: actor.clone(),
+                created_ms: now_ms,
+            },
+        )
+        .await
+    {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            let parent = change.tx.global_script(&script_id).await.map_err(failed)?;
+            return Err(if parent.is_some_and(|s| s.archived_ms.is_some()) {
+                Refusal::Conflict
+            } else {
+                Refusal::NotFound
+            });
+        }
+        Err(error) if matches!(error.kind(), ErrorKind::Invalid | ErrorKind::Check) => return Err(Refusal::BadRequest),
+        Err(error) => return Err(failed(error)),
+    };
+
+    let audit = AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::Operator(actor),
+        action: "global_script_version.create".to_owned(),
+        target: Some(("global_script_version".to_owned(), Some(version_rec.id.clone()))),
+        detail: BTreeMap::from([
+            ("body_sha256".to_owned(), Value::Str(hex_encode(&version_rec.body_sha256))),
+            ("interpreter".to_owned(), Value::Str(interpreter_str(version_rec.interpreter).to_owned())),
+            ("os_families".to_owned(), Value::Array(os_names)),
+            ("output_cap_bytes".to_owned(), Value::Int(i64::from(version_rec.output_cap_bytes))),
+            ("parameter_names".to_owned(), Value::Array(param_names)),
+            ("script_id".to_owned(), Value::Str(version_rec.script_id.as_str().to_owned())),
+            ("timeout_s".to_owned(), Value::Int(i64::from(version_rec.timeout_s))),
+            ("version".to_owned(), Value::Int(i64::from(version_rec.version))),
+        ]),
+    };
+    check_platform_audit_fits(&audit)?;
+    change.tx.audit(audit);
+    change.commit(state).await?;
+
+    let info = script_version_info(ScriptLibrary::Global, version_rec)?;
+    Ok(respond::body(StatusCode::CREATED, &info))
+}
+
+/// `GET /api/v1/scripts/{script_id}/versions/{version_id}`: reads one global script version's full text
+/// and parameter schema. Enforces `Condition::ScriptApprovedForTechnicians` on the same snapshot so a
+/// `technician` gets `403 permission_denied` for an unapproved version and an `auditor`-only or
+/// zero-active-tenant operator is refused before probing target IDs (MT-70, MT-95).
+pub async fn global_show_version(
+    State(state): State<AppState>,
+    Extension(signed): Extension<Signed>,
+    parameters: RawPathParams,
+) -> Response {
+    answer(try_global_show_version(&state.0, signed, &parameters).await)
+}
+
+async fn try_global_show_version(
+    state: &Shared,
+    signed: Signed,
+    parameters: &RawPathParams,
+) -> Result<Response, Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let (mut tx, role) = begin_global_script_read(state, &signed).await?;
+    if Action::ReadScriptText.row().grant(role) == Grant::No {
+        return Err(Refusal::PermissionDenied);
+    }
+    let script_id = named_script(parameters)?;
+    let version_id = named_version(parameters)?;
+    let version = tx.global_script_version(&version_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    if version.script_id != script_id {
+        return Err(Refusal::NotFound);
+    }
+    let facts = if version.approved_for_technicians {
+        Facts::none().holds(Condition::ScriptApprovedForTechnicians)
+    } else {
+        Facts::none()
+    };
+    if !matches!(decide(Action::ReadScriptText, role, facts), Verdict::Allowed { step_up: false }) {
+        return Err(Refusal::PermissionDenied);
+    }
+    let info = script_version_info(ScriptLibrary::Global, version)?;
+    Ok(respond::body(StatusCode::OK, &info))
+}
+
+/// `PUT /api/v1/scripts/{script_id}/versions/{version_id}/approval`: approves or withdraws technician
+/// approval on a version of the global library (`Action::EditGlobalLibraryAndPolicy`, `super_admin` alone,
+/// step-up always, MT-45, MT-70, MT-71, MT-72, MT-95, MT-99).
+pub async fn global_set_approval(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_global_set_approval(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_global_set_approval(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none().holds(Condition::GlobalScriptOrWeakerPolicy))?;
+    let script_id = named_script(parameters)?;
+    let version_id = named_version(parameters)?;
+    let request: SetScriptApprovalRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let actor = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.platform_change(state).await?;
+    let now_ms = change.now_ms;
+    let approval = match change
+        .tx
+        .set_global_script_version_approval_for_script(
+            &script_id,
+            &version_id,
+            request.approved_for_technicians,
+            &actor,
+            now_ms,
+        )
+        .await
+        .map_err(failed)?
+    {
+        ScriptApprovalResult::NotFound => return Err(Refusal::NotFound),
+        ScriptApprovalResult::ScriptArchived => return Err(Refusal::Conflict),
+        ScriptApprovalResult::Applied(approval) => *approval,
+    };
+    if approval.changed {
+        let action = if request.approved_for_technicians {
+            "global_script_version.approve"
+        } else {
+            "global_script_version.unapprove"
+        };
+        change.tx.audit(approval_audit_record(action, "global_script_version", actor, now_ms, &approval.version));
+    }
+    change.commit(state).await?;
+    let info = script_version_info(ScriptLibrary::Global, approval.version)?;
+    Ok(respond::body(StatusCode::OK, &info))
+}
+
+/// `POST /api/v1/scripts/{script_id}/archive`: archives a script in the global library
+/// (`Action::EditGlobalLibraryAndPolicy`, `super_admin` alone, step-up always, MT-45, MT-71, MT-72).
+/// Repeating on an already-archived script returns `200` with no audit entry.
+pub async fn global_archive(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_global_archive(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_global_archive(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none().holds(Condition::GlobalScriptOrWeakerPolicy))?;
+    let script_id = named_script(parameters)?;
+    let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let actor = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.platform_change(state).await?;
+    let now_ms = change.now_ms;
+    let newly_archived =
+        change.tx.archive_global_script(&script_id, now_ms).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let script_rec = change.tx.global_script(&script_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    if newly_archived {
+        change.tx.audit(AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::Operator(actor),
+            action: "global_script.archive".to_owned(),
+            target: Some(("global_script".to_owned(), Some(script_rec.id.clone()))),
+            detail: BTreeMap::from([("name".to_owned(), Value::Str(script_rec.name.clone()))]),
+        });
+    }
+    change.commit(state).await?;
+    Ok(respond::body(StatusCode::OK, &script_info(ScriptLibrary::Global, script_rec)))
 }

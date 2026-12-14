@@ -614,7 +614,12 @@ fn mt_107_mt_108_software_replacement_search_like_escaping_and_pagination() {
             .await
             .expect("p2");
         assert_eq!(p2.len(), 1);
-        let names: Vec<_> = p1.iter().chain(&p2).map(|r| r.package.name.as_str()).collect();
+        // Pagination returns every row exactly once; both `7-Zip ...` rows precede `Google Chrome` under
+        // every collation while relative order between `100%_test\x` and `1000XtestYx` is locale-dependent
+        // (glibc `en_US.utf8` ignores `%` on primary weight vs macOS/C collation).
+        assert_eq!(p2[0].package.name, "Google Chrome");
+        let mut names: Vec<_> = p1.iter().chain(&p2).map(|r| r.package.name.as_str()).collect();
+        names.sort_unstable();
         assert_eq!(names, vec!["7-Zip 100%_test\\x", "7-Zip 1000XtestYx", "Google Chrome"]);
         let _ = rtx.rollback().await;
 

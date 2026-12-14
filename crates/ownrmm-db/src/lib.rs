@@ -63,7 +63,8 @@ pub use jobs::{
     worst_case_result_audit_bytes,
 };
 pub use library::{
-    ApprovalChange, NewScript, NewScriptVersion, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, ScriptRecord, ScriptVersionRecord,
+    ApprovalChange, NewScript, NewScriptVersion, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, ScriptApprovalResult,
+    ScriptRecord, ScriptVersionRecord,
 };
 pub use migrate::migrate;
 pub use platform::PlatformTx;

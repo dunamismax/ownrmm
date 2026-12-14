@@ -270,10 +270,42 @@ pub fn operator_routes() -> Vec<Route> {
             library::show_version,
         ),
         route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}/approval",
+            action(Action::EditTenantLibrary),
+            library::set_approval,
+        ),
+        route(
             Verb::Post,
             "/api/v1/tenants/{tenant_id}/scripts/{script_id}/archive",
             action(Action::EditTenantLibrary),
             library::archive,
+        ),
+        // Global script library (MT-45, MT-70, MT-71, MT-95, MT-99, PR-150).
+        // Reads resolve the operator's effective `ReadScriptText` role atomically on a `PlatformTx`
+        // snapshot; edits and approval require `super_admin` + fresh step-up (`EditGlobalLibraryAndPolicy`).
+        route(Verb::Get, "/api/v1/scripts", Session, library::global_list),
+        route(Verb::Post, "/api/v1/scripts", action(Action::EditGlobalLibraryAndPolicy), library::global_create),
+        route(Verb::Get, "/api/v1/scripts/{script_id}", Session, library::global_show),
+        route(Verb::Get, "/api/v1/scripts/{script_id}/versions", Session, library::global_list_versions),
+        route(
+            Verb::Post,
+            "/api/v1/scripts/{script_id}/versions",
+            action(Action::EditGlobalLibraryAndPolicy),
+            library::global_create_version,
+        ),
+        route(Verb::Get, "/api/v1/scripts/{script_id}/versions/{version_id}", Session, library::global_show_version),
+        route(
+            Verb::Put,
+            "/api/v1/scripts/{script_id}/versions/{version_id}/approval",
+            action(Action::EditGlobalLibraryAndPolicy),
+            library::global_set_approval,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/scripts/{script_id}/archive",
+            action(Action::EditGlobalLibraryAndPolicy),
+            library::global_archive,
         ),
         // Tenant jobs (MT-70, MT-71, MT-91, MT-99, PR-69 to PR-90, PR-135, PR-144, PR-150, PR-153 to PR-158).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/jobs", action(Action::SeeJobs), jobs::list),
@@ -369,7 +401,9 @@ mod tests {
                 Access::Session => assert!(
                     route.path.starts_with("/api/v1/session")
                         || route.path == "/api/v1/account/factors"
-                        || route.path == "/api/v1/fleet/devices",
+                        || route.path == "/api/v1/fleet/devices"
+                        || (route.verb == Verb::Get
+                            && (route.path == "/api/v1/scripts" || route.path.starts_with("/api/v1/scripts/"))),
                     "{route:?}"
                 ),
                 // A row of the tenant's part of the table acts in the tenant its path names, and a row of the
@@ -397,6 +431,16 @@ mod tests {
                     Access::Session
                 } else {
                     Access::Action(Action::ChangeOwnCredentials)
+                };
+                assert_eq!(route.access, expected, "{route:?}");
+            }
+            // Global script library routes: reads resolve effective `ReadScriptText` role under `Session`;
+            // every write is behind `EditGlobalLibraryAndPolicy` (MT-70, MT-71).
+            if route.path == "/api/v1/scripts" || route.path.starts_with("/api/v1/scripts/") {
+                let expected = if route.verb == Verb::Get {
+                    Access::Session
+                } else {
+                    Access::Action(Action::EditGlobalLibraryAndPolicy)
                 };
                 assert_eq!(route.access, expected, "{route:?}");
             }

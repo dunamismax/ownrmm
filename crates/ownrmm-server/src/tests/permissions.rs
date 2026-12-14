@@ -18,7 +18,7 @@ use ownrmm_proto::encoding::Id;
 use super::world::{Account, World, actions, detail_of};
 use super::*;
 use crate::access::{Access, TENANT_PARAMETER, authorize};
-use crate::authz::{Facts, Grant, Section, StepUp, TABLE, Verdict, decide, role_outside_a_tenant};
+use crate::authz::{Action, Facts, Grant, Section, StepUp, TABLE, Verdict, decide, role_outside_a_tenant};
 use crate::entropy::new_id;
 use crate::respond::Refusal;
 use crate::routes::{Verb, operator_routes};
@@ -227,6 +227,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let fixture_device = new_id().expect("a device id");
         let fixture_script = new_id().expect("a script id");
         let fixture_version = new_id().expect("a version id");
+        let fixture_global_script = new_id().expect("a global script id");
+        let fixture_global_version = new_id().expect("a global version id");
         let fixture_job = new_id().expect("a job id");
         {
             let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
@@ -334,6 +336,31 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
             tx.revoke_device(&fixture_device, now_ms).await.expect("revoke fixture device");
             tx.commit().await.expect("commit revoked fixture device");
+
+            let mut ptx = PlatformTx::begin(&world.db).await.expect("ptx");
+            ptx.create_global_script(
+                &NewScript {
+                    id: fixture_global_script.clone(),
+                    name: "Walk Fixture Global Script".to_owned(),
+                    description: String::new(),
+                    created_by: cast.admin.id.clone(),
+                    created_ms: now_ms,
+                },
+                &NewScriptVersion {
+                    id: fixture_global_version.clone(),
+                    interpreter: Interpreter::Bash,
+                    body: "echo global walk".to_owned(),
+                    parameters: Vec::new(),
+                    os_families: vec![OsFamily::Linux],
+                    timeout_s: 60,
+                    output_cap_bytes: 262_144,
+                    created_by: cast.admin.id.clone(),
+                    created_ms: now_ms,
+                },
+            )
+            .await
+            .expect("fixture global script");
+            ptx.commit().await.expect("commit fixture global script");
         }
         let operator = format!("{{{}}}", crate::operators::OPERATOR_PARAMETER);
         let passkey = format!("{{{}}}", crate::account::PASSKEY_PARAMETER);
@@ -348,6 +375,9 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             .into_iter()
             .filter(|route| route.access != Access::Open)
             .map(|route| {
+                let is_global_script = route.path == "/api/v1/scripts" || route.path.starts_with("/api/v1/scripts/");
+                let script_id = if is_global_script { &fixture_global_script } else { &fixture_script };
+                let version_id = if is_global_script { &fixture_global_version } else { &fixture_version };
                 let path = route
                     .path
                     .replace(&parameter, cast.tenant_a.as_str())
@@ -356,8 +386,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&site, fixture_site.as_str())
                     .replace(&token, fixture_token.as_str())
                     .replace(&device, fixture_device.as_str())
-                    .replace(&script, fixture_script.as_str())
-                    .replace(&version, fixture_version.as_str())
+                    .replace(&script, script_id.as_str())
+                    .replace(&version, version_id.as_str())
                     .replace(&job, fixture_job.as_str())
                     .replace(&section, "hardware");
                 (method_of(route.verb), path, route.access)
@@ -399,6 +429,24 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     let who = format!("{method} {path} as {} (stale proof: {stale})", account.email);
                     let (status, code) = ask(method, path.clone(), Some(cookie.clone())).await;
                     let Access::Action(action) = access else {
+                        // Global script library read routes sit behind `Access::Session` and resolve
+                        // `Action::ReadScriptText` across the operator's active tenant roles (MT-37, MT-70):
+                        // `auditor` is refused on all four, `technician` is refused on the unapproved
+                        // version detail, and `super_admin` / `tenant_admin` (including `outsider`, who is
+                        // `tenant_admin` in tenant B) get `200`.
+                        if path == "/api/v1/scripts" || path.starts_with("/api/v1/scripts/") {
+                            let is_version_detail = path.ends_with(&format!("/versions/{fixture_global_version}"));
+                            match role_in_a {
+                                Some(Role::Auditor) => {
+                                    assert_eq!((status, code.as_str()), (403, "permission_denied"), "{who}");
+                                }
+                                Some(Role::Technician) if is_version_detail => {
+                                    assert_eq!((status, code.as_str()), (403, "permission_denied"), "{who}");
+                                }
+                                _ => assert_eq!(status, 200, "{who}: {status} {code}"),
+                            }
+                            continue;
+                        }
                         // A route of the operator's own session: any signed-in operator reaches its handler.
                         assert!(!GATE_REFUSALS.contains(&code.as_str()), "{who}: {status} {code}");
                         continue;
@@ -418,7 +466,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                         Grant::Yes
                             if stale
                                 && (row.step_up == StepUp::Always
-                                    || (*method == "POST" && path.ends_with("/enrollment-tokens"))) =>
+                                    || (*method == "POST" && path.ends_with("/enrollment-tokens"))
+                                    || *action == Action::EditGlobalLibraryAndPolicy) =>
                         {
                             assert_eq!((status, code.as_str()), (403, "step_up_required"), "{who}");
                         }
@@ -711,7 +760,7 @@ mod integration {
         AccountFactors, ArchivedTenant, AuditEvent, CancelJobResponse, CreatedEnrollmentToken, CreatedJobs,
         CreatedOperator, CreatedScript, DeviceInfo, EnrollmentTokenInfo, IssuedSetupToken, JobInfo, JobOutputPage,
         JobSummary, OperatorInfo, OsFamily, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp, ScriptInfo,
-        ScriptVersionInfo, SessionInfo, SiteInfo, TenantInfo, TenantSummary,
+        ScriptLibrary, ScriptVersionInfo, SessionInfo, SiteInfo, TenantInfo, TenantSummary,
     };
     use ownrmm_proto::audit::{AuditActor, StoredEntry};
     use ownrmm_proto::encoding::{Id, b64_encode, sha256};
@@ -1845,7 +1894,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 56] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 65] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1892,7 +1941,16 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}/approval"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/archive"),
+                (Verb::Get, "/api/v1/scripts"),
+                (Verb::Post, "/api/v1/scripts"),
+                (Verb::Get, "/api/v1/scripts/{script_id}"),
+                (Verb::Get, "/api/v1/scripts/{script_id}/versions"),
+                (Verb::Post, "/api/v1/scripts/{script_id}/versions"),
+                (Verb::Get, "/api/v1/scripts/{script_id}/versions/{version_id}"),
+                (Verb::Put, "/api/v1/scripts/{script_id}/versions/{version_id}/approval"),
+                (Verb::Post, "/api/v1/scripts/{script_id}/archive"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/ad-hoc"),
@@ -4098,7 +4156,7 @@ mod integration {
             }
 
             // =========================================================================
-            // 6. Tenant script library and job routes (P1.4d: 13 routes)
+            // 6. Tenant script library, global script library and job routes (P1.4d + P1.4l: 22 routes)
             // =========================================================================
             Box::pin(walk_library_and_job_routes(
                 world,
@@ -4113,7 +4171,19 @@ mod integration {
             ))
             .await;
 
-            // Assert we actually executed every single one of the 52 non-open routes.
+            Box::pin(walk_global_script_library_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
+                &no_pk_op,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
+            // Assert we actually executed every single one of the 65 non-open routes.
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).
@@ -4321,22 +4391,68 @@ mod integration {
             }
         }
         let approved_version = approved_version.expect("version to approve");
-        // Approve `approved_version` in DB (approval API is P1.4l) so both conditional arms are walked.
+        // --- Route: PUT /api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}/approval ---
         {
-            let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
-                .await
-                .expect("lookup")
-                .expect("scope");
-            let mut tx = scope.begin(&world.db).await.expect("tx");
-            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
-            let changed = tx
-                .set_tenant_script_version_approval(&approved_version, true, &admin_account.id, world.now_ms())
-                .await
-                .expect("approve");
-            assert!(changed.is_some());
-            tx.commit().await.expect("commit approval");
+            let (verb, tmpl) =
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}/approval");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!(
+                "/api/v1/tenants/{}/scripts/{}/versions/{}/approval",
+                cast.tenant_a, primary_script, approved_version
+            );
+            assert_unauth(
+                &world.call("PUT", &path, None, Some(r#"{"approved_for_technicians":true}"#)).await,
+                verb,
+                tmpl,
+            );
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let mut desired = true;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let body = json!({ "approved_for_technicians": desired }).to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: ScriptVersionInfo = serde_json::from_slice(&r.body).expect("ScriptVersionInfo");
+                            assert_eq!(info.approved_for_technicians, desired);
+                            let expected_action = if desired {
+                                "tenant_script_version.approve"
+                            } else {
+                                "tenant_script_version.unapprove"
+                            };
+                            assert_eq!(actions(&t), [expected_action]);
+                            // Repeat same approval state -> 200 no-op with 0 audit entries (MT-72, MT-98).
+                            let repeat = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                            assert_eq!(repeat.status, 200);
+                            let (p2, t2) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                            assert!(p2.is_empty() && t2.is_empty());
+                            desired = !desired;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+            // Leave `approved_version` approved so subsequent GET and job walks exercise both arms.
+            if !desired {
+                // Already left true (desired flipped to false after last approve).
+            } else {
+                let s = world.session(admin_account).await;
+                let r = world.call("PUT", &path, Some(&s), Some(r#"{"approved_for_technicians":true}"#)).await;
+                assert_eq!(r.status, 200);
+            }
+            audit.sync(world, &cast.tenant_a, admin_account).await;
         }
-        audit.sync(world, &cast.tenant_a, admin_account).await;
 
         // --- Routes: GET .../scripts, GET .../scripts/{script_id}, GET .../scripts/{script_id}/versions ---
         for (verb, tmpl, path) in [
@@ -4495,6 +4611,383 @@ mod integration {
         }
 
         (unapproved_version, approved_version)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_global_script_library_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        zero_role_op: &Account,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        let access_of = |verb: Verb, path: &str| -> Access {
+            routes
+                .iter()
+                .find(|r| r.verb == verb && r.path == path)
+                .unwrap_or_else(|| panic!("missing route {verb:?} {path}"))
+                .access
+        };
+        let assert_unauth = |reply: &Reply, verb: Verb, template: &str| {
+            assert_eq!(
+                (reply.status, error_code(reply).as_str()),
+                (401, "unauthenticated"),
+                "unauthenticated {verb:?} {template}: {}",
+                reply.text()
+            );
+        };
+        let global_write_expect = |member: &Member, proof: Proof| -> GateExpect {
+            if !member.is_super_admin {
+                GateExpect::PermissionDenied
+            } else if !proof.is_fresh() {
+                GateExpect::StepUpRequired
+            } else {
+                GateExpect::Allow
+            }
+        };
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let basic_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp];
+
+        // --- Route: POST /api/v1/scripts ---
+        let mut created_globals: Vec<CreatedScript> = Vec::new();
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/scripts");
+            let _ = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let sample_body = json!({
+                "name": "Global Unauth",
+                "description": "",
+                "interpreter": "bash",
+                "body": "echo global",
+                "parameters": [],
+                "os_families": ["linux"],
+                "timeout_s": 60,
+                "output_cap_bytes": 262_144,
+            })
+            .to_string();
+            assert_unauth(&world.call("POST", tmpl, None, Some(&sample_body)).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let mut idx = 0_u32;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    idx += 1;
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "name": format!("Global Walk Script {idx}"),
+                        "description": "Global library walk fixture",
+                        "interpreter": "bash",
+                        "body": format!("echo global {idx}"),
+                        "parameters": [],
+                        "os_families": ["linux"],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 262_144,
+                    })
+                    .to_string();
+                    let r = world.call("POST", tmpl, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(t.is_empty(), "global library writes must never audit to tenant chain");
+                    match global_write_expect(m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let created: CreatedScript = serde_json::from_slice(&r.body).expect("CreatedScript");
+                            assert_eq!(created.script.library, ScriptLibrary::Global);
+                            assert_eq!(created.version.library, ScriptLibrary::Global);
+                            assert!(!created.version.approved_for_technicians);
+                            assert_eq!(actions(&p), ["global_script.create"]);
+                            created_globals.push(created);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(p.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(created_globals.len() >= 2);
+        let primary_global = created_globals[0].script.id.clone();
+        let unapproved_global_ver = created_globals[0].version.id.clone();
+
+        // --- Route: POST /api/v1/scripts/{script_id}/versions ---
+        let mut approved_global_ver: Option<Id> = None;
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/scripts/{script_id}/versions");
+            let _ = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/scripts/{primary_global}/versions");
+            let sample_body = json!({
+                "interpreter": "bash",
+                "body": "echo gv",
+                "parameters": [],
+                "os_families": ["linux"],
+                "timeout_s": 60,
+                "output_cap_bytes": 262_144,
+            })
+            .to_string();
+            assert_unauth(&world.call("POST", &path, None, Some(&sample_body)).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let mut idx = 0_u32;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    idx += 1;
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "interpreter": "bash",
+                        "body": format!("echo global v {idx}"),
+                        "parameters": [],
+                        "os_families": ["linux"],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 262_144,
+                    })
+                    .to_string();
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(t.is_empty());
+                    match global_write_expect(m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let ver: ScriptVersionInfo = serde_json::from_slice(&r.body).expect("ScriptVersionInfo");
+                            assert_eq!(ver.library, ScriptLibrary::Global);
+                            assert!(!ver.approved_for_technicians);
+                            assert_eq!(actions(&p), ["global_script_version.create"]);
+                            if approved_global_ver.is_none() {
+                                approved_global_ver = Some(ver.id);
+                            }
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(p.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        let approved_global_ver = approved_global_ver.expect("global version to approve");
+
+        // --- Route: PUT /api/v1/scripts/{script_id}/versions/{version_id}/approval ---
+        {
+            let (verb, tmpl) = (Verb::Put, "/api/v1/scripts/{script_id}/versions/{version_id}/approval");
+            let _ = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/scripts/{primary_global}/versions/{approved_global_ver}/approval");
+            assert_unauth(
+                &world.call("PUT", &path, None, Some(r#"{"approved_for_technicians":true}"#)).await,
+                verb,
+                tmpl,
+            );
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let mut desired = true;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({ "approved_for_technicians": desired }).to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(t.is_empty());
+                    match global_write_expect(m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: ScriptVersionInfo = serde_json::from_slice(&r.body).expect("ScriptVersionInfo");
+                            assert_eq!(info.library, ScriptLibrary::Global);
+                            assert_eq!(info.approved_for_technicians, desired);
+                            let expected_action = if desired {
+                                "global_script_version.approve"
+                            } else {
+                                "global_script_version.unapprove"
+                            };
+                            assert_eq!(actions(&p), [expected_action]);
+                            // Repeat same state -> 200 with 0 audit entries (MT-72, MT-98).
+                            let repeat = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                            assert_eq!(repeat.status, 200);
+                            let (p2, t2) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                            assert!(p2.is_empty() && t2.is_empty());
+                            desired = !desired;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(p.is_empty());
+                        }
+                    }
+                }
+            }
+            if desired {
+                let s = world.session(admin_account).await;
+                let r = world.call("PUT", &path, Some(&s), Some(r#"{"approved_for_technicians":true}"#)).await;
+                assert_eq!(r.status, 200);
+            }
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+        }
+
+        // --- Routes: GET /api/v1/scripts, GET /api/v1/scripts/{script_id}, GET /api/v1/scripts/{script_id}/versions ---
+        for (verb, tmpl, path) in [
+            (Verb::Get, "/api/v1/scripts", "/api/v1/scripts".to_owned()),
+            (Verb::Get, "/api/v1/scripts/{script_id}", format!("/api/v1/scripts/{primary_global}")),
+            (Verb::Get, "/api/v1/scripts/{script_id}/versions", format!("/api/v1/scripts/{primary_global}/versions")),
+        ] {
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            // Zero-active-tenant operator is refused (403 permission_denied); fresh session per route because
+            // the member loop advances the test wall clock past idle timeout (Q-45).
+            let zero_s = world.session(zero_role_op).await;
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+            assert_gate_refusal(
+                &world.call("GET", &path, Some(&zero_s), None).await,
+                GateExpect::PermissionDenied,
+                tmpl,
+            );
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match m.role_in_a {
+                        Some(Role::Auditor) => assert_gate_refusal(&r, GateExpect::PermissionDenied, tmpl),
+                        Some(Role::Technician) => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            if tmpl.ends_with("/versions") {
+                                let list: Page<ScriptVersionInfo> = serde_json::from_slice(&r.body).expect("versions");
+                                assert!(list.items.iter().all(|v| v.approved_for_technicians));
+                                assert_eq!(list.items.len(), 1);
+                                assert_eq!(list.items[0].id, approved_global_ver);
+                            }
+                        }
+                        // SuperAdmin, TenantAdmin in A, and Outsider (who is TenantAdmin in active tenant B).
+                        Some(Role::SuperAdmin | Role::TenantAdmin) | None => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route: GET /api/v1/scripts/{script_id}/versions/{version_id} ---
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/scripts/{script_id}/versions/{version_id}");
+            walked_seen.insert((verb, tmpl));
+            let unapp_path = format!("/api/v1/scripts/{primary_global}/versions/{unapproved_global_ver}");
+            let app_path = format!("/api/v1/scripts/{primary_global}/versions/{approved_global_ver}");
+            assert_unauth(&world.call("GET", &unapp_path, None, None).await, verb, tmpl);
+            let zero_s = world.session(zero_role_op).await;
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+            assert_gate_refusal(
+                &world.call("GET", &app_path, Some(&zero_s), None).await,
+                GateExpect::PermissionDenied,
+                tmpl,
+            );
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r_unapp = world.call("GET", &unapp_path, Some(&s), None).await;
+                    let r_app = world.call("GET", &app_path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match m.role_in_a {
+                        Some(Role::Auditor) => {
+                            assert_gate_refusal(&r_unapp, GateExpect::PermissionDenied, tmpl);
+                            assert_gate_refusal(&r_app, GateExpect::PermissionDenied, tmpl);
+                        }
+                        Some(Role::Technician) => {
+                            assert_gate_refusal(&r_unapp, GateExpect::PermissionDenied, tmpl);
+                            assert_eq!(r_app.status, 200, "{tmpl} approved tech: {}", r_app.text());
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin) | None => {
+                            assert_eq!(r_unapp.status, 200);
+                            assert_eq!(r_app.status, 200);
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route: POST /api/v1/scripts/{script_id}/archive ---
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/scripts/{script_id}/archive");
+            let _ = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let fallback_global = created_globals[0].script.id.clone();
+            let unauth_path = format!("/api/v1/scripts/{fallback_global}/archive");
+            assert_unauth(&world.call("POST", &unauth_path, None, Some("{}")).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            // Ensure we have enough disposable global scripts for every Allow arm (2: FreshTotp + FreshPasskey).
+            let admin_fresh = world.session(admin_account).await;
+            let extra_r = world
+                .call(
+                    "POST",
+                    "/api/v1/scripts",
+                    Some(&admin_fresh),
+                    Some(
+                        &json!({
+                            "name": "Global Walk Archive Disposable",
+                            "description": "",
+                            "interpreter": "bash",
+                            "body": "echo dispose",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 262_144,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(extra_r.status, 201);
+            let extra_created: CreatedScript = serde_json::from_slice(&extra_r.body).expect("CreatedScript");
+            let mut archivable: Vec<Id> = created_globals[1..].iter().map(|c| c.script.id.clone()).collect();
+            archivable.push(extra_created.script.id);
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+
+            let mut next_script = archivable.into_iter();
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = global_write_expect(m, proof);
+                    let target_id = if expect == GateExpect::Allow {
+                        next_script.next().expect("a disposable global script")
+                    } else {
+                        fallback_global.clone()
+                    };
+                    let path = format!("/api/v1/scripts/{target_id}/archive");
+                    let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(t.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: ScriptInfo = serde_json::from_slice(&r.body).expect("ScriptInfo");
+                            assert_eq!(info.library, ScriptLibrary::Global);
+                            assert!(info.archived_ms.is_some());
+                            assert_eq!(actions(&p), ["global_script.archive"]);
+                            // Repeat archive -> 200 no-op with 0 audit entries (MT-72, MT-98).
+                            assert_eq!(world.call("POST", &path, Some(&s), Some("{}")).await.status, 200);
+                            let (p2, t2) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                            assert!(p2.is_empty() && t2.is_empty());
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(p.is_empty());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

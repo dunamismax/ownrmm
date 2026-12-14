@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.global_script_versions\n             SET approved_for_technicians = $3,\n                 approved_by = $4,\n                 approved_at = CASE WHEN $5::bigint IS NOT NULL THEN 'epoch'::timestamptz + $5::bigint * interval '1 millisecond' ELSE NULL END\n             WHERE script_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fd08286e3c43e5774d325efdd613458ddc1f38401d9fb3b7460a2c97f59255fd"
+}

@@ -433,4 +433,31 @@ impl PlatformTx {
             })
             .collect()
     }
+
+    /// MT-37, MT-95: the active (non-archived) tenants an enabled operator holds a role in, read on this
+    /// transaction's snapshot. Used by global library read routes to resolve the operator's effective
+    /// `ReadScriptText` role atomically on the same `REPEATABLE READ, READ ONLY` snapshot as `read_actor`
+    /// and the global script query.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn operator_tenants(&mut self, operator: &Id) -> Result<Vec<OperatorTenant>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT tenant_id AS "tenant_id!", tenant_name AS "tenant_name!", role AS "role!"
+               FROM app.x_operator_tenants($1)"#,
+            convert::uuid(operator)?,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(OperatorTenant {
+                    tenant: convert::id(row.tenant_id),
+                    name: row.tenant_name,
+                    role: Role::from_tenant_role(&row.role)?,
+                })
+            })
+            .collect()
+    }
 }
