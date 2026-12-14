@@ -18,6 +18,7 @@ mod lifetime;
 mod operators;
 mod passkeys;
 mod permissions;
+mod revoke_archive;
 mod signin;
 mod sites_tokens;
 mod turns;

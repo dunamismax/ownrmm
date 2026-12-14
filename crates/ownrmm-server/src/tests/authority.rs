@@ -637,7 +637,10 @@ fn mt_95_a_change_in_a_tenant_whose_body_is_held_is_judged_again_when_it_commits
         let admin_cookie = world.session(&stage.admin).await;
         let held_tia = held_at_its_body(world, "PUT", &roles_a, &tia_cookie, &demote).await;
         let held_admin = held_at_its_body(world, "PUT", &roles_a, &admin_cookie, &demote).await;
-        world.database.archive_tenant(&stage.tenant_a, world.now_ms()).await;
+        let archived = world
+            .call("POST", &format!("/api/v1/tenants/{}/archive", stage.tenant_a), Some(&admin_cookie), Some("{}"))
+            .await;
+        assert_eq!(archived.status, 200, "{}", archived.text());
         assert_eq!(refusal(&released(held_tia).await), refused(404, "not_found"));
         assert_eq!(refusal(&released(held_admin).await), refused(409, "conflict"));
         stage.untouched(world, &stage.tenant_a).await;
@@ -1047,7 +1050,10 @@ fn mt_95_a_read_is_judged_on_the_snapshot_it_reads_from_and_not_only_at_the_gate
         let admin_cookie = world.session(&stage.admin).await;
         let by_tia = cleared(world, &tia_cookie, Action::SeeDevices, tenant).await;
         let by_admin = cleared(world, &admin_cookie, Action::SeeDevices, tenant).await;
-        world.database.archive_tenant(&stage.tenant_a, world.now_ms()).await;
+        let archived = world
+            .call("POST", &format!("/api/v1/tenants/{}/archive", stage.tenant_a), Some(&admin_cookie), Some("{}"))
+            .await;
+        assert_eq!(archived.status, 200, "{}", archived.text());
         assert_eq!(in_tenant(by_tia).await, Some(Refusal::NotFound));
         assert_eq!(by_admin.tenant_read(state).await.map(|reading| reading.role).ok(), Some(Role::SuperAdmin));
         // A change there is refused for the `super_admin` too, though the scope the gate gave was writable.

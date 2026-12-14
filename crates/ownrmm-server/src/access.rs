@@ -179,7 +179,20 @@ impl<T: Ends> Change<T> {
     /// The gate's answer for a session that has ended or a proof that has gone stale, or a database
     /// failure. In every case the transaction is rolled back.
     pub(crate) async fn commit(self, state: &Shared) -> Result<(), Refusal> {
-        self.commit_checked(state, None).await
+        self.commit_checked(state, None, || {}).await
+    }
+
+    /// As [`Change::commit`], running a non-blocking `on_commit` hook inside the commit task immediately
+    /// after PostgreSQL commits (`PR-110`, `MT-97`, `TM-6`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Change::commit`]. On error, `on_commit` is not called.
+    pub(crate) async fn commit_then<F>(self, state: &Shared, on_commit: F) -> Result<(), Refusal>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.commit_checked(state, None, on_commit).await
     }
 
     /// [`Change::commit`], and also checks that the ceremony this request finished is still within its
@@ -197,7 +210,7 @@ impl<T: Ends> Change<T> {
         expires_ms: u64,
         refusal: Refusal,
     ) -> Result<(), Refusal> {
-        self.commit_checked(state, Some((begun_ms, expires_ms, refusal))).await
+        self.commit_checked(state, Some((begun_ms, expires_ms, refusal)), || {}).await
     }
 
     /// [`Change::commit_ceremony`], returning the held [`Turn`] after rolling back when the ceremony is
@@ -224,7 +237,15 @@ impl<T: Ends> Change<T> {
         Ok(CeremonyCommit::Committed)
     }
 
-    async fn commit_checked(mut self, state: &Shared, ceremony: Option<(u64, u64, Refusal)>) -> Result<(), Refusal> {
+    async fn commit_checked<F>(
+        mut self,
+        state: &Shared,
+        ceremony: Option<(u64, u64, Refusal)>,
+        on_commit: F,
+    ) -> Result<(), Refusal>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         self.tx.lock_heads().await.map_err(|error| database_refusal(state, &error))?;
         let now_ms = state.wall.now_ms();
         self.standing.at(now_ms)?;
@@ -236,8 +257,8 @@ impl<T: Ends> Change<T> {
             self.tx.rolled_back().await;
             return Err(refusal);
         }
-        // From here the request's end cannot stop the commit or free the turn before its answer.
-        self.tx.commit(state).await
+        // From here the request's end cannot stop the commit, its post-commit hook or freeing the turn.
+        self.tx.commit_then(state, on_commit).await
     }
 
     /// The session as its row read under the lock.
@@ -438,9 +459,20 @@ impl Cleared {
         let (operator_id, session_id) = self.ids();
         let mut tx = tenant_transaction(state, scope, operator_id).await?;
         let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
+        let limits = self.signed.limits();
+        if !limits.is_live(session.created_ms, session.last_seen_ms, session.expires_ms, state.wall.now_ms()) {
+            return Err(Refusal::Unauthenticated);
+        }
         let archived = tx.lock_tenant(tenant).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+        let now_ms = state.wall.now_ms();
+        if !limits.is_live(session.created_ms, session.last_seen_ms, session.expires_ms, now_ms) {
+            return Err(Refusal::Unauthenticated);
+        }
         let role = if session.operator.is_super_admin {
             if archived {
+                // Re-judge role and proof before returning `409 conflict` so a stale proof still gets
+                // `403 step_up_required` (MT-95).
+                Standing::decided(session, self.action, Role::SuperAdmin, self.facts, limits)?.at(now_ms)?;
                 return Err(Refusal::Conflict);
             }
             Role::SuperAdmin
@@ -451,8 +483,7 @@ impl Cleared {
             }
             tx.lock_role(operator_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?
         };
-        let now_ms = state.wall.now_ms();
-        let standing = Standing::decided(session, self.action, role, self.facts, self.signed.limits())?;
+        let standing = Standing::decided(session, self.action, role, self.facts, limits)?;
         standing.at(now_ms)?;
         Ok(Change { tx, now_ms, standing })
     }
@@ -477,6 +508,56 @@ impl Cleared {
         let standing = Standing::decided(session, self.action, role, self.facts, self.signed.limits())?;
         standing.at(now_ms)?;
         Ok(Change { tx, now_ms, standing })
+    }
+
+    /// Begins the transaction that archives a tenant (`POST /api/v1/tenants/{tenant_id}/archive`, MT-95,
+    /// MT-97, MT-100, MT-105).
+    ///
+    /// `Archive a tenant` sits in the platform section of the permission table, so the gate checked
+    /// `is_super_admin` and fresh step-up without consulting `{tenant_id}`. Here the server resolves
+    /// `tenant` on the pool before taking the operator's turn (MT-95, "A lookup before a turn is a read on
+    /// the pool"), re-judges the actor's authority first whenever the tenant is missing or already archived
+    /// (so a lost session, demotion or stale proof never returns `404` or `409`), and otherwise takes the
+    /// operator's turn, locks the actor's rows exclusively, re-judges `super_admin` and step-up before
+    /// waiting on place 8, locks the tenant's row exclusively, and re-judges every time limit against the
+    /// clock read after that lock.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unauthenticated`], [`Refusal::PermissionDenied`] or [`Refusal::StepUpRequired`] when the
+    /// actor's authority no longer holds; [`Refusal::NotFound`] when `tenant` does not exist;
+    /// [`Refusal::Conflict`] when `tenant` is already archived; or a database failure.
+    pub(crate) async fn tenant_archive(&self, state: &Shared, tenant: &Id) -> Result<Change<TenantTx>, Refusal> {
+        let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+        let (operator_id, session_id) = self.ids();
+        let scope = TenantScope::for_operator(&state.db, operator_id, tenant).await.map_err(failed)?;
+        let Some(scope) = scope else {
+            // Either the tenant does not exist or the operator lost authority since the gate. Judge the
+            // actor on a read snapshot first so `401`/`403` takes precedence over `404` (MT-95).
+            self.platform_read(state).await?;
+            return Err(Refusal::NotFound);
+        };
+        if scope.is_read_only() {
+            // Already archived, and an archive is irreversible (MT-7). Re-judge authority on a read
+            // snapshot first so a stale proof or ended session gets `401`/`403` rather than `409`.
+            self.platform_read(state).await?;
+            return Err(Refusal::Conflict);
+        }
+        let mut tx = tenant_transaction(state, &scope, operator_id).await?;
+        let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
+        // Judge role and proof before waiting on the tenant's exclusive lock (place 8).
+        let role = role_outside_a_tenant(session.operator.is_super_admin);
+        let standing = Standing::decided(session, self.action, role, self.facts, self.signed.limits())?;
+        standing.at(state.wall.now_ms())?;
+        let archived = tx.lock_tenant(Hold::Exclusive).await.map_err(failed)?;
+        // Read the clock after all waits and judge every time limit again (MT-95).
+        let now_ms = state.wall.now_ms();
+        standing.at(now_ms)?;
+        match archived {
+            None => Err(Refusal::NotFound),
+            Some(true) => Err(Refusal::Conflict),
+            Some(false) => Ok(Change { tx, now_ms, standing }),
+        }
     }
 
     /// Begins a transaction that only reads the platform's rows, on one snapshot, and judges the request

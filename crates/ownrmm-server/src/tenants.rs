@@ -2,18 +2,19 @@
 
 use axum::Extension;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::platform::normalize_email;
-use ownrmm_db::{AuditRecord, ErrorKind, Hold, Role, SuperAdminView, TenantScope};
+use ownrmm_db::{ArchiveOutcome, AuditRecord, ErrorKind, Hold, Role, SuperAdminView, TenantScope};
 use ownrmm_proto::api::{
-    self, CreateTenantRequest, Page, SMALL_REQUEST_BYTES, SetTenantRoleRequest, TenantInfo, TenantSummary,
+    self, ArchivedTenant, CreateTenantRequest, EmptyRequest, Page, SMALL_REQUEST_BYTES, SetTenantRoleRequest,
+    TenantInfo, TenantSummary,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 
-use crate::access::Granted;
+use crate::access::{Granted, TENANT_PARAMETER};
 use crate::authz::Facts;
 use crate::entropy::new_id;
 use crate::respond::{self, Refusal};
@@ -211,6 +212,73 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
     }
     change.commit(state).await?;
     Ok(respond::no_content())
+}
+
+fn named_tenant(parameters: &RawPathParams) -> Result<Id, Refusal> {
+    parameters
+        .iter()
+        .find(|(name, _)| *name == TENANT_PARAMETER)
+        .and_then(|(_, value)| Id::parse(value).ok())
+        .ok_or(Refusal::NotFound)
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/archive`: irreversibly archives a tenant (`super_admin` alone, always
+/// requiring fresh step-up; MT-7, MT-97, MT-100, MT-102, MT-105, MT-106).
+///
+/// In one transaction under the tenant's exclusive lock, revokes every enrollment token and device (clearing
+/// `connected`), ends every unfinished job as `revoked` (erasing sealed secrets and leases), clears pending
+/// alert deliveries, and writes one counting `tenant.archive` audit entry in both the tenant and platform
+/// chains. Immediately after commit, closes every live and superseded agent channel of the tenant with
+/// `4403`.
+pub async fn archive(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_archive(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_archive(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let tenant_id = named_tenant(parameters)?;
+    let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+
+    let actor = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.tenant_archive(state, &tenant_id).await?;
+    let counts = match change.tx.archive_tenant(&actor, change.now_ms).await.map_err(failed)? {
+        ArchiveOutcome::Archived(counts) => counts,
+        ArchiveOutcome::AlreadyArchived => return Err(Refusal::Conflict),
+        ArchiveOutcome::NotFound => return Err(Refusal::NotFound),
+    };
+    let channels = state.channels.clone();
+    let close_tenant = tenant_id.clone();
+    // Run channel closure inside the commit task immediately on COMMIT so an operator disconnect mid-commit
+    // can never archive a tenant while leaving live or superseded agent channels open (MT-97, PR-110, PR-160).
+    change
+        .commit_then(state, move || {
+            let _ = channels.revoke_tenant(&close_tenant);
+        })
+        .await?;
+    let info = TenantInfo {
+        id: counts.tenant.id,
+        name: counts.tenant.name,
+        archived: counts.tenant.archived,
+        role: api::Role::SuperAdmin,
+    };
+    let answer = ArchivedTenant {
+        tenant: info,
+        tokens_revoked: counts.tokens_revoked,
+        devices_revoked: counts.devices_revoked,
+        jobs_revoked: counts.jobs_revoked,
+    };
+    Ok(respond::body(StatusCode::OK, &answer))
 }
 
 #[cfg(test)]

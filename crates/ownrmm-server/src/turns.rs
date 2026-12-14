@@ -448,6 +448,10 @@ impl Ends for TenantTx {
 /// when that returns: answered, with the error of the statement that was in flight, or with a connection
 /// that failed. Each is the end as far as the server can know. Such a task holds one of the pool's
 /// connections, so there are never more of them than the pool has.
+#[cfg(test)]
+pub(crate) type CommitHook =
+    std::sync::Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 pub(crate) struct Kept<T: Ends> {
     tx: Option<T>,
     turn: Option<Turn>,
@@ -469,14 +473,38 @@ impl<T: Ends> Kept<T> {
     ///
     /// A database failure, as [`database_refusal`] answers it, with nothing of the transaction kept; and
     /// [`Refusal::Internal`] when the task did not come back, which is the runtime going away.
-    pub(crate) async fn commit(mut self, state: &Shared) -> Result<(), Refusal> {
+    pub(crate) async fn commit(self, state: &Shared) -> Result<(), Refusal> {
+        self.commit_then(state, || {}).await
+    }
+
+    /// As [`Kept::commit`], running a non-blocking `on_commit` callback inside the spawned commit task as
+    /// soon as the database commits (before releasing the turn). Because the callback lives inside the
+    /// commit task, an operator HTTP disconnect mid-commit can never commit a revocation or tenant archive
+    /// without also closing the affected live agent channels (`PR-110`, `MT-97`, `TM-6`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Kept::commit`]. On error, `on_commit` is not called.
+    pub(crate) async fn commit_then<F>(mut self, state: &Shared, on_commit: F) -> Result<(), Refusal>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let (Some(tx), turn) = (self.tx.take(), self.turn.take()) else {
             return Err(Refusal::Internal);
         };
         let turns = turn.as_ref().map(|turn| turn.turns.clone());
         let counted = turns.as_ref().map(|turns| Counted::begin(turns, |seen| &seen.committing));
+        #[cfg(test)]
+        let hook = state.commit_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let committing = tokio::spawn(async move {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook().await;
+            }
             let committed = tx.finish().await;
+            if committed.is_ok() {
+                on_commit();
+            }
             // The count goes down before the turn is given back.
             drop(counted);
             drop(turn);

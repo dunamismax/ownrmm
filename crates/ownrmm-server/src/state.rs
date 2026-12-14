@@ -404,6 +404,14 @@ pub(crate) struct Shared {
     /// Test-only deterministic synchronization hook for proving `PR-134` revocation races.
     #[cfg(test)]
     pub(crate) handshake_hook: std::sync::Mutex<Option<crate::channel::HandshakeHook>>,
+    /// Test-only deterministic synchronization hook for proving enrollment vs revoke/archive races.
+    #[cfg(test)]
+    pub(crate) enroll_hook: std::sync::Mutex<Option<crate::enroll::EnrollHook>>,
+    /// Test-only synchronization hook fired inside [`Kept::commit_then`] right before `tx.finish().await`
+    /// so tests can drop an operator HTTP request mid-commit and prove post-commit hooks still run (`PR-110`,
+    /// `MT-97`, `TM-6`).
+    #[cfg(test)]
+    pub(crate) commit_hook: std::sync::Mutex<Option<crate::turns::CommitHook>>,
     /// Server-wide concurrency bound on enrollments and handshakes in their database step (protocol section 16).
     pub(crate) agent_db_slots: Arc<tokio::sync::Semaphore>,
     /// Unaudited enrollment refusals since the last periodic PR-125 log line: `[malformed_proof,
@@ -529,6 +537,10 @@ impl AppState {
             ),
             #[cfg(test)]
             handshake_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            enroll_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            commit_hook: std::sync::Mutex::new(None),
             agent_db_slots: Arc::new(tokio::sync::Semaphore::new(bounds.agent_db_concurrency.max(1))),
             enroll_refusals_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             enroll_refusals_logged_ms: AtomicU64::new(0),

@@ -8,7 +8,7 @@
 use axum::http::HeaderMap;
 use ownrmm_db::maintenance::verify_audit_chains;
 use ownrmm_db::platform::{NewSession, PlatformTx};
-use ownrmm_db::{Hold, NewEnrollmentToken, Role, TenantScope};
+use ownrmm_db::{Hold, NewDevice, NewEnrollmentToken, Role, TenantScope};
 use ownrmm_proto::api::{AuditEvent, Page, SessionInfo, TenantInfo};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
@@ -218,6 +218,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         // `POST .../revoke` is a `200` no-op that writes no audit entry.
         let fixture_site = new_id().expect("a site id");
         let fixture_token = new_id().expect("a token id");
+        let fixture_device = new_id().expect("a device id");
         {
             let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
                 .await
@@ -247,11 +248,37 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             .expect("fixture token");
             tx.revoke_enrollment_token(&fixture_token, now_ms).await.expect("revoke fixture token");
             tx.commit().await.expect("commit fixture token");
+
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            assert!(
+                tx.insert_device(&NewDevice {
+                    id: fixture_device.clone(),
+                    site: fixture_site.clone(),
+                    public_key: [0x44; 32],
+                    enrollment_token: Some(fixture_token.clone()),
+                    enrolled_ms: now_ms,
+                    hostname: Some("walk-fixture-device".to_owned()),
+                    os_family: None,
+                    os_version: None,
+                    arch: None,
+                    agent_version: None,
+                })
+                .await
+                .expect("insert fixture device")
+            );
+            tx.commit().await.expect("commit fixture device");
+
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            tx.revoke_device(&fixture_device, now_ms).await.expect("revoke fixture device");
+            tx.commit().await.expect("commit revoked fixture device");
         }
         let operator = format!("{{{}}}", crate::operators::OPERATOR_PARAMETER);
         let passkey = format!("{{{}}}", crate::account::PASSKEY_PARAMETER);
         let site = format!("{{{}}}", crate::sites::SITE_PARAMETER);
         let token = format!("{{{}}}", crate::enrollment_tokens::TOKEN_PARAMETER);
+        let device = format!("{{{}}}", crate::devices::DEVICE_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -262,7 +289,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&operator, cast.auditor.id.as_str())
                     .replace(&passkey, "00000000-0000-4000-8000-000000000000")
                     .replace(&site, fixture_site.as_str())
-                    .replace(&token, fixture_token.as_str());
+                    .replace(&token, fixture_token.as_str())
+                    .replace(&device, fixture_device.as_str());
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -271,9 +299,17 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         gated.sort_by_key(|(method, path, _)| (*method, path.as_str()) == ("DELETE", "/api/v1/session"));
         assert!(gated.len() >= 9, "the routes of P1.2 are in the table");
         let ask = |method: &'static str, path: String, cookie: Option<String>| async move {
-            // A body no credential-mutating handler accepts, so that no credential or audit entry is changed
-            // by a request that gets through the gate (beginning a ceremony accepts `{}` and changes none).
-            let body = (method != "GET").then_some("{}");
+            // A body no credential-mutating or tenant-archiving handler accepts, so that no credential,
+            // tenant or audit entry is changed by a request that gets through the gate (beginning a
+            // ceremony accepts `{}` and changes none; `/archive` takes `EmptyRequest` so an unexpected
+            // member returns `400` after the gate instead of archiving `tenant_a` mid-walk).
+            let body = if method == "GET" {
+                None
+            } else if path.ends_with("/archive") {
+                Some(r#"{"unexpected":true}"#)
+            } else {
+                Some("{}")
+            };
             let reply = world.call(method, &path, cookie.as_deref(), body).await;
             let code = if reply.status >= 400 { error_code(&reply) } else { String::new() };
             (reply.status, code)
@@ -587,11 +623,11 @@ mod integration {
     use ownrmm_db::credentials::TotpSeed;
     use ownrmm_db::maintenance::verify_audit_chains;
     use ownrmm_db::platform::{NewSession, NewSetupToken, PlatformTx};
-    use ownrmm_db::{Role, TenantScope};
+    use ownrmm_db::{Hold, NewDevice, Role, TenantScope};
     use ownrmm_proto::api::{
-        AccountFactors, AuditEvent, CreatedEnrollmentToken, CreatedOperator, EnrollmentTokenInfo, IssuedSetupToken,
-        OperatorInfo, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp, SessionInfo, SiteInfo, TenantInfo,
-        TenantSummary,
+        AccountFactors, ArchivedTenant, AuditEvent, CreatedEnrollmentToken, CreatedOperator, DeviceInfo,
+        EnrollmentTokenInfo, IssuedSetupToken, OperatorInfo, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp,
+        SessionInfo, SiteInfo, TenantInfo, TenantSummary,
     };
     use ownrmm_proto::audit::{AuditActor, StoredEntry};
     use ownrmm_proto::encoding::{Id, b64_encode, sha256};
@@ -1720,7 +1756,7 @@ mod integration {
         ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 34] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 36] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1743,6 +1779,7 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants"),
                 (Verb::Post, "/api/v1/tenants"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/archive"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/roles"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/sites"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/sites"),
@@ -1753,6 +1790,7 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}/revoke"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -3673,13 +3711,191 @@ mod integration {
                 }
             }
 
-            // Assert we actually executed every single one of the 34 non-open routes.
+            // --- Route: POST /api/v1/tenants/{tenant_id}/devices/{device_id}/revoke ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+
+                // Create 4 fresh devices in tenant A (2 admins * 2 fresh proof types) + 1 fallback target.
+                let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
+                    .await
+                    .expect("lookup")
+                    .expect("scope");
+                let mut fresh_devices = Vec::new();
+                for seed in 0..5_u8 {
+                    let dev_id = new_id().expect("device id");
+                    let mut tx = scope.begin(&world.db).await.expect("tx");
+                    tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+                    assert!(
+                        tx.insert_device(&NewDevice {
+                            id: dev_id.clone(),
+                            site: primary_site.id.clone(),
+                            public_key: [0x70 + seed; 32],
+                            enrollment_token: Some(primary_token_id.clone()),
+                            enrolled_ms: world.now_ms(),
+                            hostname: Some(format!("walk-dev-{seed}")),
+                            os_family: None,
+                            os_version: None,
+                            arch: None,
+                            agent_version: None,
+                        })
+                        .await
+                        .expect("insert walk device")
+                    );
+                    tx.commit().await.expect("commit walk device");
+                    fresh_devices.push(dev_id);
+                }
+                let fallback_device = fresh_devices.pop().expect("fallback device");
+                let unauth_path = format!("/api/v1/tenants/{}/devices/{}/revoke", cast.tenant_a, fallback_device);
+                assert_unauth(&world.call("POST", &unauth_path, None, Some("{}")).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // Unknown / malformed device id -> 404, 0 audit (MT-65, MT-102).
+                let admin_fresh = world.session(&admin_account).await;
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                for bad_id in ["not-a-uuid", "00000000-0000-4000-8000-000000000000"] {
+                    let r = world
+                        .call(
+                            "POST",
+                            &format!("/api/v1/tenants/{}/devices/{bad_id}/revoke", cast.tenant_a),
+                            Some(&admin_fresh),
+                            Some("{}"),
+                        )
+                        .await;
+                    assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"), "{bad_id}");
+                }
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut next_dev = fresh_devices.into_iter();
+                for m in &mut members {
+                    for proof in all_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let expect = gate_expect(access, m, proof);
+                        let target_id = if expect == GateExpect::Allow {
+                            next_dev.next().expect("a fresh device")
+                        } else {
+                            fallback_device.clone()
+                        };
+                        let path = format!("/api/v1/tenants/{}/devices/{}/revoke", cast.tenant_a, target_id);
+                        let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let revoked: DeviceInfo = serde_json::from_slice(&r.body).expect("DeviceInfo");
+                                assert_eq!(revoked.id, target_id);
+                                assert!(revoked.revoked_ms.is_some());
+                                assert!(!revoked.connected);
+                                assert_eq!(actions(&t), ["device.revoke"]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(t[0].entry.target, Some(("device".to_owned(), Some(target_id.clone()))));
+                                assert_eq!(detail_str(&t[0], "site_id"), Some(primary_site.id.as_str()));
+                                assert_eq!(detail_int(&t[0], "jobs_revoked"), Some(0));
+                                // Repeat revoke -> 200, 0 audit (MT-72, MT-102).
+                                let repeat = world.call("POST", &path, Some(&s), Some("{}")).await;
+                                assert_eq!(repeat.status, 200);
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty());
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: POST /api/v1/tenants/{tenant_id}/archive ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/archive");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+
+                // Create 2 disposable tenants for the 2 allowed `(super_admin, fresh proof)` pairs so
+                // tenant A stays active throughout the walk.
+                let admin_fresh = world.session(&admin_account).await;
+                let mut disposable_tenants = Vec::new();
+                for idx in 0..2 {
+                    let tid = world.tenant(&admin_fresh, &format!("Archive Walk Tenant {idx}")).await;
+                    disposable_tenants.push(tid);
+                }
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+
+                let fallback_path = format!("/api/v1/tenants/{}/archive", cast.tenant_a);
+                assert_unauth(&world.call("POST", &fallback_path, None, Some("{}")).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // Super-admin with malformed/unknown tenant_id -> 404, 0 audit (MT-100).
+                for bad_tid in ["not-a-uuid", "00000000-0000-4000-8000-000000000000"] {
+                    let r = world
+                        .call("POST", &format!("/api/v1/tenants/{bad_tid}/archive"), Some(&admin_fresh), Some("{}"))
+                        .await;
+                    assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"), "{bad_tid}");
+                }
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut next_tenant = disposable_tenants.into_iter();
+                for m in &mut members {
+                    for proof in all_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let expect = gate_expect(access, m, proof);
+                        let target_tenant = if expect == GateExpect::Allow {
+                            next_tenant.next().expect("a disposable tenant")
+                        } else {
+                            cast.tenant_a.clone()
+                        };
+                        let path = format!("/api/v1/tenants/{target_tenant}/archive");
+                        let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty(), "archiving a disposable tenant never touches tenant A's chain");
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let archived: ArchivedTenant = serde_json::from_slice(&r.body).expect("ArchivedTenant");
+                                assert_eq!(archived.tenant.id, target_tenant);
+                                assert!(archived.tenant.archived);
+                                assert_eq!(archived.tenant.role, ownrmm_proto::api::Role::SuperAdmin);
+                                assert_eq!(
+                                    (archived.tokens_revoked, archived.devices_revoked, archived.jobs_revoked),
+                                    (0, 0, 0)
+                                );
+                                // MT-97, MT-98: +1 in platform chain AND +1 in archived tenant's chain.
+                                assert_eq!(actions(&p), ["tenant.archive"]);
+                                assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(p[0].entry.target, Some(("tenant".to_owned(), Some(target_tenant.clone()))));
+                                let disp_chain = all_tenant_audit(world, &target_tenant, &admin_account).await;
+                                assert_eq!(actions(&disp_chain), ["tenant.create", "tenant.archive"]);
+                                // Repeat archive -> 409 conflict, 0 audit (MT-100, MT-106).
+                                let again = world.call("POST", &path, Some(&s), Some("{}")).await;
+                                assert_eq!((again.status, error_code(&again).as_str()), (409, "conflict"));
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty());
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(p.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Assert we actually executed every single one of the 36 non-open routes.
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).
-            // Exact count: 1 platform + tenant A + tenant B + 4 created tenants = 7 (refused POST /tenants created none).
+            // Exact count: 1 platform + tenant A + tenant B + 4 created tenants + 2 archive-walk tenants = 9.
             let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify chains");
-            assert_eq!(reports.len(), 7, "platform + tenant A + tenant B + 4 created tenants");
+            assert_eq!(reports.len(), 9, "platform + tenant A + tenant B + 6 created tenants");
             assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
             owned.stop().await;
         });

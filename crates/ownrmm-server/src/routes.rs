@@ -18,7 +18,9 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
-use crate::{account, audit_log, channel, enroll, enrollment_tokens, health, operators, setup, signin, sites, tenants};
+use crate::{
+    account, audit_log, channel, devices, enroll, enrollment_tokens, health, operators, setup, signin, sites, tenants,
+};
 
 /// The methods a route may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,6 +167,7 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Get, "/api/v1/tenants", action(Action::ReadAcrossTenants), tenants::list),
         route(Verb::Post, "/api/v1/tenants", action(Action::CreateTenant), tenants::create),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}", action(Action::SeeDevices), tenants::show),
+        route(Verb::Post, "/api/v1/tenants/{tenant_id}/archive", action(Action::ArchiveTenant), tenants::archive),
         route(Verb::Put, "/api/v1/tenants/{tenant_id}/roles", action(Action::ManageTenantRoles), tenants::set_role),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/sites", action(Action::SeeDevices), sites::list),
         route(Verb::Post, "/api/v1/tenants/{tenant_id}/sites", action(Action::ManageTenantObjects), sites::create),
@@ -204,6 +207,12 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/enrollment-tokens/{token_id}/revoke",
             action(Action::ManageEnrollmentTokens),
             enrollment_tokens::revoke,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke",
+            action(Action::RevokeDevice),
+            devices::revoke,
         ),
         // The audit chains.
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/audit", action(Action::ReadTenantAudit), audit_log::tenant),
@@ -286,9 +295,12 @@ mod tests {
                     "{route:?}"
                 ),
                 // A row of the tenant's part of the table acts in the tenant its path names, and a row of the
-                // platform's part or of the operator's own account names none.
+                // platform's part or of the operator's own account names none, with the sole exception of
+                // `Action::ArchiveTenant` (MT-100: a platform action that names `{tenant_id}` so the gate checks
+                // `super_admin` + step-up before `{tenant_id}` is consulted).
                 Access::Action(action) => {
-                    assert_eq!(action.section() == Section::Tenant, names_a_tenant, "{route:?}");
+                    let expects_tenant = action.section() == Section::Tenant || action == Action::ArchiveTenant;
+                    assert_eq!(expects_tenant, names_a_tenant, "{route:?}");
                 }
             }
             if names_a_tenant {

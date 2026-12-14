@@ -41,7 +41,7 @@ use crate::ws::compute_accept_key;
 const CLIENT_WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ClientWsEvent {
+pub(super) enum ClientWsEvent {
     Text(Vec<u8>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
@@ -50,7 +50,7 @@ enum ClientWsEvent {
 }
 
 /// Raw RFC 6455 client for testing every wire detail (masking, fragments, pings, close codes, pipelining).
-struct TestWsClient {
+pub(super) struct TestWsClient {
     stream: TcpStream,
     buf: Vec<u8>,
     pos: usize,
@@ -109,7 +109,7 @@ impl TestWsClient {
         (reply, Self { stream, buf: Vec::new(), pos: 0, mask_seed: 0x1357_9bdf })
     }
 
-    async fn connect(addr: SocketAddr, from: &str, protocols: &str) -> Self {
+    pub(super) async fn connect(addr: SocketAddr, from: &str, protocols: &str) -> Self {
         let (reply, client) = Self::upgrade_raw(
             addr,
             from,
@@ -161,7 +161,7 @@ impl TestWsClient {
         self.stream.flush().await.expect("flush raw");
     }
 
-    async fn send_text(&mut self, payload: &[u8]) {
+    pub(super) async fn send_text(&mut self, payload: &[u8]) {
         let frame = self.encode_masked_frame(true, 0x1, payload);
         self.send_raw(&frame).await;
     }
@@ -171,7 +171,7 @@ impl TestWsClient {
         self.send_raw(&frame).await;
     }
 
-    async fn send_ping(&mut self, payload: &[u8]) {
+    pub(super) async fn send_ping(&mut self, payload: &[u8]) {
         let frame = self.encode_masked_frame(true, 0x9, payload);
         self.send_raw(&frame).await;
     }
@@ -205,7 +205,7 @@ impl TestWsClient {
         true
     }
 
-    async fn recv(&mut self) -> ClientWsEvent {
+    pub(super) async fn recv(&mut self) -> ClientWsEvent {
         let mut header = [0u8; 2];
         if !self.read_exact(&mut header).await {
             return ClientWsEvent::Eof;
@@ -251,14 +251,14 @@ impl TestWsClient {
         }
     }
 
-    async fn expect_text(&mut self) -> Vec<u8> {
+    pub(super) async fn expect_text(&mut self) -> Vec<u8> {
         match self.recv().await {
             ClientWsEvent::Text(bytes) => bytes,
             other => panic!("expected Text frame, got {other:?}"),
         }
     }
 
-    async fn expect_close(&mut self, expected_code: u16) -> String {
+    pub(super) async fn expect_close(&mut self, expected_code: u16) -> String {
         match self.recv().await {
             ClientWsEvent::Closed { code, reason } => {
                 assert_eq!(code, Some(expected_code), "close reason: {reason:?}");
@@ -268,7 +268,7 @@ impl TestWsClient {
         }
     }
 
-    async fn authenticate(&mut self, device_id: &Id, key: &SigningKey, now_ms: u64) -> Welcome {
+    pub(super) async fn authenticate(&mut self, device_id: &Id, key: &SigningKey, now_ms: u64) -> Welcome {
         let challenge_bytes = self.expect_text().await;
         let challenge = Challenge::decode(&challenge_bytes).expect("Challenge");
         let auth_bytes =
@@ -279,18 +279,18 @@ impl TestWsClient {
         Welcome::decode(&welcome_bytes).expect("Welcome")
     }
 
-    async fn send_agent_frame(&mut self, seq: u64, re: Option<u64>, frame: AgentFrame) {
+    pub(super) async fn send_agent_frame(&mut self, seq: u64, re: Option<u64>, frame: AgentFrame) {
         let bytes = Framed { seq, re, frame }.encode(&EffectiveLimits::BUILT_IN).expect("encode agent frame");
         self.send_text(&bytes).await;
     }
 
-    async fn recv_server_frame(&mut self) -> Framed<ServerFrame> {
+    pub(super) async fn recv_server_frame(&mut self) -> Framed<ServerFrame> {
         let bytes = self.expect_text().await;
         decode_server_frame(&bytes, &EffectiveLimits::BUILT_IN).expect("decode server frame")
     }
 }
 
-fn sample_hello(features: &[&str]) -> Hello {
+pub(super) fn sample_hello(features: &[&str]) -> Hello {
     Hello {
         hostname: "lab-win11-01".to_owned(),
         os: OsInfo {
@@ -312,7 +312,7 @@ fn sample_hello(features: &[&str]) -> Hello {
     }
 }
 
-fn sample_heartbeat(now_ms: u64) -> Heartbeat {
+pub(super) fn sample_heartbeat(now_ms: u64) -> Heartbeat {
     Heartbeat {
         time_ms: now_ms,
         uptime_s: 3600,
@@ -326,7 +326,13 @@ fn sample_heartbeat(now_ms: u64) -> Heartbeat {
     }
 }
 
-async fn enroll_device(world: &World, cookie: &str, tenant: &Id, site_name: &str, seed: u8) -> (Id, SigningKey) {
+pub(super) async fn enroll_device(
+    world: &World,
+    cookie: &str,
+    tenant: &Id,
+    site_name: &str,
+    seed: u8,
+) -> (Id, SigningKey) {
     let site_reply = world
         .call(
             "POST",

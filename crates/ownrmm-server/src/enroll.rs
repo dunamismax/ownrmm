@@ -27,6 +27,53 @@ use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
 
+/// Test-only synchronization hook points for proving enrollment races against revocation and archive
+/// (`MT-97`, `PR-35`, `P1.3f`).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnrollHookPoint {
+    /// Immediately after `TenantScope::for_enrollment_token` returns `Some(scope)`, before opening the
+    /// tenant transaction or locking `Tenant(Shared)` (proves an enrollment lookup predating archive).
+    TokenLookup,
+    /// Immediately after `tx.lock_tenant(Hold::Shared)` confirms the tenant is active, before locking the
+    /// enrollment token row.
+    TenantLock,
+    /// Immediately after `tx.lock_enrollment_token_by_hash` locks the token row, before
+    /// `tx.complete_enrollment`.
+    TokenLock,
+}
+
+#[cfg(test)]
+pub(crate) type EnrollHook = std::sync::Arc<
+    dyn Fn(EnrollHookPoint) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+async fn fire_hook(state: &Shared, point: EnrollHookPoint) {
+    let hook = state.enroll_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(hook) = hook {
+        hook(point).await;
+    }
+}
+
+#[cfg(not(test))]
+async fn fire_hook(_state: &Shared, _point: ()) {}
+
+#[cfg(test)]
+const HOOK_AFTER_LOOKUP: EnrollHookPoint = EnrollHookPoint::TokenLookup;
+#[cfg(not(test))]
+const HOOK_AFTER_LOOKUP: () = ();
+
+#[cfg(test)]
+const HOOK_AFTER_TENANT_LOCK: EnrollHookPoint = EnrollHookPoint::TenantLock;
+#[cfg(not(test))]
+const HOOK_AFTER_TENANT_LOCK: () = ();
+
+#[cfg(test)]
+const HOOK_AFTER_TOKEN_LOCK: EnrollHookPoint = EnrollHookPoint::TokenLock;
+#[cfg(not(test))]
+const HOOK_AFTER_TOKEN_LOCK: () = ();
+
 /// How often, at most, the log summarises enrollment refusals that wrote no audit entry (PR-125).
 const REFUSAL_LOG_EVERY_MS: u64 = 10_000;
 
@@ -138,6 +185,7 @@ async fn try_enroll(state: &Shared, client: ClientKey, request_body: Body) -> Re
         record_unaudited_refusal(state, client, UnauditedRefusal::UnknownOrArchived);
         return Err(Refusal::EnrollmentRefused);
     };
+    fire_hook(state, HOOK_AFTER_LOOKUP).await;
 
     // MT-105: tenant (8, shared; recheck active) -> token (10, exclusive) -> complete_enrollment (11, 14).
     let mut tx = scope.begin(&state.db).await.map_err(|error| database_refusal(state, &error))?;
@@ -146,6 +194,7 @@ async fn try_enroll(state: &Shared, client: ClientKey, request_body: Body) -> Re
         record_unaudited_refusal(state, client, UnauditedRefusal::UnknownOrArchived);
         return Err(Refusal::EnrollmentRefused);
     }
+    fire_hook(state, HOOK_AFTER_TENANT_LOCK).await;
     let Some(locked_token) =
         tx.lock_enrollment_token_by_hash(&token_sha256).await.map_err(|error| database_refusal(state, &error))?
     else {
@@ -153,6 +202,7 @@ async fn try_enroll(state: &Shared, client: ClientKey, request_body: Body) -> Re
         record_unaudited_refusal(state, client, UnauditedRefusal::UnknownOrArchived);
         return Err(Refusal::EnrollmentRefused);
     };
+    fire_hook(state, HOOK_AFTER_TOKEN_LOCK).await;
 
     // Read wall clock after locking the tenant and token rows (MT-95, PR-15).
     let now_ms = state.wall.now_ms();
