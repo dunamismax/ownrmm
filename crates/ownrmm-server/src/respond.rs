@@ -46,6 +46,10 @@ pub enum Refusal {
     StepUpRequired,
     /// A proof of a second factor that was not accepted.
     StepUpFailed,
+    /// A setup token that is not good. One answer for every reason (OA-28).
+    SetupRefused,
+    /// A WebAuthn response that was not accepted. One answer for every reason (OA-69).
+    PasskeyRefused,
     /// The request is well formed and cannot be carried out as things stand.
     Conflict,
     /// Something the server depends on did not answer.
@@ -64,11 +68,11 @@ impl Refusal {
             | Self::PermissionDenied
             | Self::StepUpRequired
             | Self::StepUpFailed => StatusCode::FORBIDDEN,
-            Self::Unauthenticated | Self::SignInFailed => StatusCode::UNAUTHORIZED,
+            Self::Unauthenticated | Self::SignInFailed | Self::SetupRefused => StatusCode::UNAUTHORIZED,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::BadRequest => StatusCode::BAD_REQUEST,
+            Self::BadRequest | Self::PasskeyRefused => StatusCode::BAD_REQUEST,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Timeout => StatusCode::REQUEST_TIMEOUT,
@@ -94,6 +98,8 @@ impl Refusal {
             Self::PermissionDenied => "permission_denied",
             Self::StepUpRequired => "step_up_required",
             Self::StepUpFailed => "step_up_failed",
+            Self::SetupRefused => "setup_refused",
+            Self::PasskeyRefused => "passkey_refused",
             Self::Conflict => "conflict",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
@@ -115,6 +121,8 @@ impl Refusal {
             Self::PermissionDenied => "Your role does not allow this.",
             Self::StepUpRequired => "Confirm it is you to continue.",
             Self::StepUpFailed => "That code was not accepted.",
+            Self::SetupRefused => "That setup token cannot be used. Ask for a new one.",
+            Self::PasskeyRefused => "That passkey was not accepted.",
             Self::Conflict => "This cannot be done as things stand.",
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
@@ -175,7 +183,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 16] = [
+    const ALL: [Refusal; 18] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
@@ -189,6 +197,8 @@ mod tests {
         Refusal::PermissionDenied,
         Refusal::StepUpRequired,
         Refusal::StepUpFailed,
+        Refusal::SetupRefused,
+        Refusal::PasskeyRefused,
         Refusal::Conflict,
         Refusal::Unavailable,
         Refusal::Internal,
@@ -203,6 +213,15 @@ mod tests {
         assert_eq!(Refusal::Unauthenticated.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(Refusal::StepUpRequired.status(), StatusCode::FORBIDDEN);
         assert_eq!(Refusal::PermissionDenied.status(), StatusCode::FORBIDDEN);
+        // OA-72: a refused setup token is 401, as a missing session is, and a refused passkey is 400.
+        assert_eq!(
+            (Refusal::SetupRefused.status(), Refusal::SetupRefused.code()),
+            (StatusCode::UNAUTHORIZED, "setup_refused")
+        );
+        assert_eq!(
+            (Refusal::PasskeyRefused.status(), Refusal::PasskeyRefused.code()),
+            (StatusCode::BAD_REQUEST, "passkey_refused")
+        );
     }
 
     async fn body_of(response: Response) -> Vec<u8> {

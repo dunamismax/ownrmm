@@ -219,6 +219,8 @@ pub enum Action {
     ArchiveTenant,
     /// Create, disable or change an operator.
     ManageOperators,
+    /// See operators and which sign-in methods each has (OA-24, OA-76).
+    SeeOperators,
     /// Edit the global script library and the global policy.
     EditGlobalLibraryAndPolicy,
     /// Change server settings.
@@ -280,7 +282,7 @@ const ADMINS: [Grant; 4] = [YES, YES, NO, NO];
 const PLATFORM: [Grant; 4] = [YES, NO, NO, NO];
 
 /// The table, in the document's order.
-pub static TABLE: [Row; 33] = {
+pub static TABLE: [Row; 34] = {
     use Action as A;
     use Condition as C;
     use Section::{OwnAccount, Platform, Tenant};
@@ -381,6 +383,7 @@ pub static TABLE: [Row; 33] = {
             PLATFORM,
             Always,
         ),
+        row(A::SeeOperators, Platform, "See operators and which sign-in methods each has", PLATFORM, Never),
         row(
             A::EditGlobalLibraryAndPolicy,
             Platform,

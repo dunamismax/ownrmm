@@ -203,7 +203,7 @@ why Windows patch evidence, reliable job results and recovery come first.
 | Phase | What | Status |
 | --- | --- | --- |
 | 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
-| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | In progress: the server's security baseline, operator sign-in with a password and TOTP, sessions, step-up and the permission table are in; passkeys are next |
+| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | In progress: the server's security baseline, operator sign-in with a password and TOTP, sessions, step-up and the permission table are in, and an administrator manages operators, who set their own credentials with a single-use setup token; signing in with a passkey is next |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |

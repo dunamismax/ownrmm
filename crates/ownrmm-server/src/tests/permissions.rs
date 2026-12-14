@@ -210,11 +210,18 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let world = &owned;
         let cast = Cast::assemble(world).await;
         let parameter = format!("{{{TENANT_PARAMETER}}}");
+        // A route that names an operator names one who exists, so that its handler's answer is its own and
+        // not the `404` of nobody.
+        let operator = format!("{{{}}}", crate::operators::OPERATOR_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
-            .map(|route| (method_of(route.verb), route.path.replace(&parameter, cast.tenant_a.as_str()), route.access))
+            .map(|route| {
+                let path = route.path.replace(&parameter, cast.tenant_a.as_str());
+                (method_of(route.verb), path.replace(&operator, cast.auditor.id.as_str()), route.access)
+            })
             .collect();
+        assert!(gated.iter().all(|(_, path, _)| !path.contains('{')), "a path parameter the walk does not fill");
         // Signing out ends the session the walk is made with, so it is walked last.
         gated.sort_by_key(|(method, path, _)| (*method, path.as_str()) == ("DELETE", "/api/v1/session"));
         assert!(gated.len() >= 9, "the routes of P1.2 are in the table");

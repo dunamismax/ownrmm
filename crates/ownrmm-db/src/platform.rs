@@ -12,11 +12,13 @@
 //!
 //! Three kinds of row have a file of their own beside this one: ceremonies, setup tokens and passkeys
 //! (`docs/spec/operator-accounts.md`, OA-78). So have the statement that changes an operator's own row and
-//! the ones that list operators (OA-22, OA-24). Their functions are methods of [`PlatformTx`] like the rest.
+//! the ones that list operators (OA-22, OA-24), and the order of a recovery (OA-33, OA-34). Their functions
+//! are methods of [`PlatformTx`] like the rest.
 
 mod ceremonies;
 mod operators;
 mod passkeys;
+mod recovery;
 mod setup;
 
 pub use ceremonies::{
@@ -27,6 +29,9 @@ pub use ceremonies::{
 pub(crate) use operators::PAGE_OF_OPERATORS;
 pub use operators::{ChangedMembers, ListedOperator, OPERATORS_PAGE, OperatorChange};
 pub use passkeys::{NewPasskey, Passkey, SignInMethods, StoredPasskey, passkey_of};
+pub use recovery::{
+    HostRecovery, HostToken, IssuedSetup, recover_from_host, recover_from_host_blocking, setup_issue_record,
+};
 pub use setup::{NewSetupToken, SetupRefusal, SetupToken, judge_setup_token, setup_token_by_hash};
 
 use ownrmm_proto::audit::{AuditChain, StoredEntry};

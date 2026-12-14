@@ -30,6 +30,8 @@ use subtle::ConstantTimeEq;
 
 mod passkey;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use passkey::SoftwareKey;
 pub use passkey::{
     Asserting, AssertionCheck, Decoy, PasskeyOperator, PasskeyRoom, RegistrationCheck, RelyingParty, VerifiedAssertion,
     VerifiedRegistration, verify_assertion, verify_registration,

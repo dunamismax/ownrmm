@@ -18,7 +18,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
-use crate::{account, audit_log, health, signin, tenants};
+use crate::{account, audit_log, health, operators, setup, signin, tenants};
 
 /// The methods a route may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,6 +113,24 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Post, "/api/v1/session/step-up", Session, signin::step_up),
         // The operator's own credentials.
         route(Verb::Put, "/api/v1/account/password", action(Action::ChangeOwnCredentials), account::change_password),
+        // Operators, as a `super_admin` sees and manages them (OA-70). Seeing them is a row of its own, which
+        // asks for no step-up (OA-24, OA-76).
+        route(Verb::Get, "/api/v1/operators", action(Action::SeeOperators), operators::list),
+        route(Verb::Post, "/api/v1/operators", action(Action::ManageOperators), operators::create),
+        route(Verb::Get, "/api/v1/operators/{operator_id}", action(Action::SeeOperators), operators::show),
+        route(Verb::Put, "/api/v1/operators/{operator_id}", action(Action::ManageOperators), operators::change),
+        route(
+            Verb::Post,
+            "/api/v1/operators/{operator_id}/setup-token",
+            action(Action::ManageOperators),
+            operators::issue_setup_token,
+        ),
+        // Setting one's own credentials with a setup token, which is these routes' authentication (OA-29).
+        route(Verb::Post, "/api/v1/setup/passkey/options", Open, setup::passkey_options),
+        route(Verb::Post, "/api/v1/setup/passkey", Open, setup::passkey),
+        route(Verb::Post, "/api/v1/setup/passkey/confirm", Open, setup::passkey_confirm),
+        route(Verb::Post, "/api/v1/setup/password", Open, setup::password),
+        route(Verb::Post, "/api/v1/setup/password/confirm", Open, setup::password_confirm),
         // Tenants and who may open them.
         route(Verb::Post, "/api/v1/tenants", action(Action::CreateTenant), tenants::create),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}", action(Action::SeeDevices), tenants::show),
@@ -160,17 +178,32 @@ mod tests {
         use crate::access::TENANT_PARAMETER;
         use crate::authz::Section;
 
+        /// Every open route of the operator API, and nothing else is open (OA-70, OA-87).
+        const OPEN: [(Verb, &str); 7] = [
+            (Verb::Get, "/healthz"),
+            (Verb::Post, "/api/v1/session"),
+            (Verb::Post, "/api/v1/setup/passkey/options"),
+            (Verb::Post, "/api/v1/setup/passkey"),
+            (Verb::Post, "/api/v1/setup/passkey/confirm"),
+            (Verb::Post, "/api/v1/setup/password"),
+            (Verb::Post, "/api/v1/setup/password/confirm"),
+        ];
+        let open: Vec<_> = operator_routes()
+            .iter()
+            .filter(|route| route.access == Access::Open)
+            .map(|route| (route.verb, route.path))
+            .collect();
+        assert_eq!(open, OPEN, "the open routes are exactly OA-70's, in the table's order");
+
         // An agent authenticates as a device, in its route's own way: no agent route asks for an operator.
         assert!(agent_routes().iter().all(|route| route.access == Access::Open));
         let tenant_segment = format!("/{{{TENANT_PARAMETER}}}");
         for route in operator_routes() {
             let names_a_tenant = route.path.contains(&tenant_segment);
             match route.access {
-                // The only routes that need no session: the health check and the sign-in itself.
-                Access::Open => assert!(
-                    matches!((route.verb, route.path), (Verb::Get, "/healthz") | (Verb::Post, "/api/v1/session")),
-                    "{route:?} is open"
-                ),
+                // The only routes that need no session: the health check, the sign-in itself, and the five a
+                // setup token authenticates (OA-70, MT-98). The list is exact.
+                Access::Open => assert!(OPEN.contains(&(route.verb, route.path)), "{route:?} is open"),
                 Access::Session => assert!(route.path.starts_with("/api/v1/session"), "{route:?}"),
                 // A row of the tenant's part of the table acts in the tenant its path names, and a row of the
                 // platform's part or of the operator's own account names none.
@@ -180,6 +213,12 @@ mod tests {
             }
             if names_a_tenant {
                 assert!(matches!(route.access, Access::Action(_)), "{route:?} names a tenant and checks no role");
+            }
+            // A route about operators is the row's that sees them when it reads, and the row's that manages
+            // them when it changes anything (OA-76).
+            if route.path.starts_with("/api/v1/operators") {
+                let row = if route.verb == Verb::Get { Action::SeeOperators } else { Action::ManageOperators };
+                assert_eq!(route.access, Access::Action(row), "{route:?}");
             }
         }
     }

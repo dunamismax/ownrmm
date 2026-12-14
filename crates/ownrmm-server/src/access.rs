@@ -29,19 +29,32 @@
 //!   by its commit or its rollback, whatever becomes of the request.
 //! - [`Cleared::platform_read`] and [`Cleared::tenant_read`] begin a transaction that only reads, on one
 //!   snapshot: who is asking and what they are shown are read as of one moment, and no lock is taken.
+//! - [`Cleared::platform_change_to`] is [`Cleared::platform_change`] for a change one operator makes to
+//!   another: it takes both operators' rows, and the platform's one row first when the request could leave
+//!   no usable `super_admin` (OA-7). The turn is the actor's alone.
 //!
 //! Whatever is refused there is answered as the gate would answer it at that moment.
+//!
+//! **A setup request has no session** (OA-29). Its token is its authentication, and [`setup_lookup`] and
+//! [`FoundSetup::change`] are to it what the gate and a change's transaction are to a session: the token is
+//! found and judged on the pool, before any turn; a good one takes its operator's turn, then that operator's
+//! row and the token's, and is judged again under them; and [`Setup::commit`] judges it once more after the
+//! last lock. A token that is refused at any of the three is one answer, and one `operator.setup_failed`
+//! entry (OA-27, OA-28, OA-77).
 
 use axum::RequestExt;
 use axum::extract::{RawPathParams, Request};
 use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
-use ownrmm_db::platform::{Operator, Session};
-use ownrmm_db::{Hold, PlatformTx, Role, TenantScope, TenantTx};
+use ownrmm_db::platform::{self, CeremonyBinding, Operator, Session, SetupRefusal, SetupToken, judge_setup_token};
+use ownrmm_db::{AuditRecord, Hold, PlatformTx, Role, TenantScope, TenantTx};
+use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::json::Value;
 
 use crate::authz::{Action, Facts, Grant, Section, StepUp, Verdict, decide, role_outside_a_tenant};
+use crate::client::ClientKey;
 use crate::respond::Refusal;
 use crate::session::{Limits, Signed, authenticate, database_refusal, renew};
 use crate::state::{AppState, Listener, Shared};
@@ -267,6 +280,47 @@ impl Cleared {
         Ok(Change { tx, now_ms, standing })
     }
 
+    /// Begins the transaction of a change this operator makes to another operator, `other`, and judges the
+    /// request again under its locks (MT-95, OA-77). The turn is the actor's alone: a disabling, a demotion
+    /// or a recovery does not queue behind the requests of the operator it is made to, and meets at that
+    /// operator's row the one change that is in flight.
+    ///
+    /// `could_leave_no_super_admin` is decided from the request alone, before any row is read: a change
+    /// whose body says `disabled: true` or `is_super_admin: false`, and an issue whose body says
+    /// `recover: true` (OA-7). Such a request takes the platform's one row first, so that two of them cannot
+    /// both count a `super_admin` the other is about to take away. Then come both operators' rows, in
+    /// ascending order of identifier, and the actor's session's row.
+    ///
+    /// The actor is judged before the other operator is looked at: a request that lost its authority while
+    /// it waited is answered as the gate would answer it now, and only one whose authority stands learns
+    /// whether the operator exists (OA-23). The second of the pair is that operator's row as it reads under
+    /// its lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cleared::platform_change`], and then [`Refusal::NotFound`] when `other` names no operator.
+    pub(crate) async fn platform_change_to(
+        &self,
+        state: &Shared,
+        other: &Id,
+        could_leave_no_super_admin: bool,
+    ) -> Result<(Change<PlatformTx>, Operator), Refusal> {
+        let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+        let (operator_id, session_id) = self.ids();
+        let mut tx = platform_transaction(state, operator_id).await?;
+        if could_leave_no_super_admin {
+            tx.lock_platform_state().await.map_err(failed)?;
+        }
+        let (session, other) = tx.lock_actor_and(operator_id, session_id, other).await.map_err(failed)?;
+        let session = session.ok_or(Refusal::Unauthenticated)?;
+        let now_ms = state.wall.now_ms();
+        let role = role_outside_a_tenant(session.operator.is_super_admin);
+        let standing = Standing::decided(session, self.action, role, self.facts, self.signed.limits())?;
+        standing.at(now_ms)?;
+        let other = other.ok_or(Refusal::NotFound)?;
+        Ok((Change { tx, now_ms, standing }, other))
+    }
+
     /// Begins the transaction of a change inside the tenant the path named, and judges the request again
     /// under its locks (MT-95): the actor's rows, then the tenant's row, then the actor's role. `tenant` is
     /// how the tenant's row is held: shared for an ordinary change, exclusive for one that changes anyone's
@@ -373,6 +427,159 @@ impl Cleared {
         let now_ms = state.wall.now_ms();
         Standing::decided(session, self.action, role, self.facts, self.signed.limits())?.at(now_ms)?;
         Ok(Reading { tx, role })
+    }
+}
+
+/// A setup token that read good on the pool, before any turn: what [`setup_lookup`] found.
+#[derive(Debug, Clone)]
+pub(crate) struct FoundSetup {
+    token: SetupToken,
+    token_sha256: [u8; 32],
+    client: ClientKey,
+}
+
+/// A setup request in flight: its transaction, with its operator's turn, that operator's row and the
+/// token's row held, and both read good under them.
+pub(crate) struct Setup {
+    /// The transaction, with the turn of the token's operator.
+    pub(crate) tx: Kept<PlatformTx>,
+    /// The wall clock, read after the locks were taken: the time everything of this request is judged
+    /// and dated at.
+    pub(crate) now_ms: u64,
+    /// The token, as its row read under its lock.
+    pub(crate) token: SetupToken,
+    /// The token's operator, as their row read under its lock.
+    pub(crate) operator: Operator,
+    client: ClientKey,
+}
+
+/// Records a refused setup token: `operator.setup_failed`, by `system`, naming the operator when the token
+/// names one, with which check failed and eight characters of the client's salted hash, and never the token
+/// (OA-28, OA-75). It is a transaction of its own that holds no operator's row and takes no turn: the
+/// platform's head is its one lock. The limit on setup requests bounds how fast these can be written.
+async fn setup_failed(
+    state: &Shared,
+    operator: Option<&Id>,
+    reason: SetupRefusal,
+    client: &ClientKey,
+) -> Result<(), Refusal> {
+    let mut tx = Kept::new(PlatformTx::begin(&state.db).await.map_err(|error| database_refusal(state, &error))?, None);
+    tx.audit(setup_failure(state.wall.now_ms(), operator, reason, client));
+    tx.commit(state).await
+}
+
+fn setup_failure(now_ms: u64, operator: Option<&Id>, reason: SetupRefusal, client: &ClientKey) -> AuditRecord {
+    AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::System,
+        action: "operator.setup_failed".to_owned(),
+        target: Some(("operator".to_owned(), operator.cloned())),
+        detail: [("reason", reason.as_str().to_owned()), ("client", client.short())]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), Value::Str(value)))
+            .collect(),
+    }
+}
+
+/// Finds the setup token a request carries, with one statement on a connection from the pool, and judges
+/// it there: the lookup a setup request starts with, before it asks for any turn (MT-95, "What takes a
+/// turn, and whose"; OA-77). `token_sha256` is `None` for text that is not a token, which names no row.
+///
+/// A token that does not read good here is refused from this reading, and takes no turn and no operator's
+/// row: a dead token stays dead, so nothing is lost, and whoever once held a token cannot queue for its
+/// operator's turn with it.
+///
+/// # Errors
+///
+/// [`Refusal::SetupRefused`], with the failure recorded, for a token that is unknown, spent, replaced,
+/// expired, dated after the clock, or a disabled operator's: one answer for all (OA-28). Or a database
+/// failure, in which case nothing says whether the token is good.
+pub(crate) async fn setup_lookup(
+    state: &Shared,
+    token_sha256: Option<[u8; 32]>,
+    client: ClientKey,
+) -> Result<FoundSetup, Refusal> {
+    let Some(token_sha256) = token_sha256 else {
+        setup_failed(state, None, SetupRefusal::UnknownToken, &client).await?;
+        return Err(Refusal::SetupRefused);
+    };
+    let found = platform::setup_token_by_hash(&state.db, &token_sha256)
+        .await
+        .map_err(|error| database_refusal(state, &error))?;
+    match (judge_setup_token(found.as_ref(), state.wall.now_ms()), found) {
+        (Ok(()), Some(token)) => Ok(FoundSetup { token, token_sha256, client }),
+        (refused, found) => {
+            let reason = refused.err().unwrap_or(SetupRefusal::UnknownToken);
+            setup_failed(state, found.as_ref().map(|token| &token.operator), reason, &client).await?;
+            Err(Refusal::SetupRefused)
+        }
+    }
+}
+
+impl FoundSetup {
+    /// Begins the transaction a setup request acts in: takes the turn of the token's operator, then that
+    /// operator's row and the token's row, both exclusively, reads both again under the locks and judges
+    /// the token against the clock read after them (OA-27, OA-77). The request holds no connection when
+    /// it asks: what it needed from the pool it read before.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::SetupRefused`] for a token that is no longer good, with the failure recorded in this
+    /// transaction; what a wait for the turn is refused with; or a database failure.
+    pub(crate) async fn change(&self, state: &Shared) -> Result<Setup, Refusal> {
+        let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+        let operator_id = &self.token.operator;
+        let mut tx = platform_transaction(state, operator_id).await?;
+        let operator = tx.lock_operator(operator_id).await.map_err(failed)?;
+        let token = tx.lock_setup_token(&self.token_sha256, operator_id).await.map_err(failed)?;
+        // After both locks, and so after every wait for them.
+        let now_ms = state.wall.now_ms();
+        match (judge_setup_token(token.as_ref(), now_ms), token, operator) {
+            (Ok(()), Some(token), Some(operator)) => Ok(Setup { tx, now_ms, token, operator, client: self.client }),
+            (refused, _, _) => {
+                let reason = refused.err().unwrap_or(SetupRefusal::UnknownToken);
+                tx.audit(setup_failure(now_ms, Some(operator_id), reason, &self.client));
+                tx.commit(state).await?;
+                Err(Refusal::SetupRefused)
+            }
+        }
+    }
+}
+
+impl Setup {
+    /// What a ceremony of this setup is bound to beside the browser: the token and its operator (OA-12).
+    pub(crate) fn binding(&self) -> CeremonyBinding {
+        CeremonyBinding::SetupToken { setup_token: self.token.id.clone(), operator: self.operator.id.clone() }
+    }
+
+    /// Commits, if the token is still good when nothing is left to wait for (MT-95, "Before the commit";
+    /// OA-13): the platform's head is locked, the clock is read again, and the token's life is judged
+    /// against it, and the life of the ceremony this request finished, if it finished one. `ceremony` is
+    /// that ceremony's expiry and the answer of its route for a ceremony that cannot be finished.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::SetupRefused`], with the failure recorded, for a token that passed its expiry while the
+    /// request waited; the ceremony's refusal for a ceremony that did; or a database failure. In every
+    /// case nothing of the transaction is kept.
+    pub(crate) async fn commit(mut self, state: &Shared, ceremony: Option<(u64, Refusal)>) -> Result<(), Refusal> {
+        self.tx.lock_audit_chain().await.map_err(|error| database_refusal(state, &error))?;
+        let now_ms = state.wall.now_ms();
+        if let Some(reason) = self.token.refusal(now_ms) {
+            let Self { tx, token, client, .. } = self;
+            // The transaction is given up first, and its rollback awaited: the entry is written by another,
+            // which asks the pool for a connection and then for the head this one holds. Nothing is asked
+            // of the pool while an operator's row is held (MT-95).
+            tx.rolled_back().await;
+            setup_failed(state, Some(&token.operator), reason, &client).await?;
+            return Err(Refusal::SetupRefused);
+        }
+        if let Some((expires_ms, refusal)) = ceremony
+            && now_ms >= expires_ms
+        {
+            return Err(refusal);
+        }
+        self.tx.commit(state).await
     }
 }
 

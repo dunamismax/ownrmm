@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use ownrmm_db::Db;
-use ownrmm_db::credentials::{PASSWORD_PARAMS, PasswordHash, PasswordParams, SealingKeys};
+use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParams, RelyingParty, SealingKeys};
+use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, KIB};
 
 use crate::client::{ProxyMark, Salt};
@@ -108,6 +109,40 @@ pub struct Bounds {
     pub turn_waiting_per_operator: usize,
     /// The most requests that wait for a turn, all operators together. One more is answered `503`.
     pub turn_waiting: usize,
+    /// Requests that carry a setup token, from one client address (OA-74).
+    pub setup_requests: Rule,
+    /// How long a setup token lives when the request that issues it names no time (OA-25).
+    pub setup_token_lifetime: Duration,
+    /// The shortest life a request may ask for a setup token.
+    pub setup_token_lifetime_least: Duration,
+    /// The longest.
+    pub setup_token_lifetime_most: Duration,
+    /// How long a ceremony lives from when it begins (OA-13).
+    pub ceremony_lifetime: Duration,
+    /// The `timeout` a browser is sent for a WebAuthn ceremony (OA-13).
+    pub ceremony_browser_timeout: Duration,
+    /// The open ceremonies of one purpose that one session, one setup token or one browser may have (OA-16).
+    pub ceremonies_open: u32,
+    /// The ceremonies with no session that the server holds at once (OA-16).
+    pub ceremonies_without_session: u32,
+    /// The ceremonies that are no longer open which one beginning deletes (OA-16).
+    pub ceremony_cleanup: u32,
+    /// The passkeys one operator may have (OA-67).
+    pub passkeys_per_operator: u32,
+    /// The operators in one page of the list (OA-24).
+    pub operators_page: u32,
+}
+
+impl Bounds {
+    /// OA-16's three numbers, as the database layer takes them.
+    #[must_use]
+    pub fn ceremonies(&self) -> CeremonyBounds {
+        CeremonyBounds {
+            open: self.ceremonies_open,
+            without_session: self.ceremonies_without_session,
+            cleanup: self.ceremony_cleanup,
+        }
+    }
 }
 
 impl Default for Bounds {
@@ -146,6 +181,17 @@ impl Default for Bounds {
             // its number at the end of one window and again at the start of the next.
             turn_waiting_per_operator: 24,
             turn_waiting: 128,
+            setup_requests: Rule::SETUP_REQUESTS,
+            setup_token_lifetime: Duration::from_secs(3_600),
+            setup_token_lifetime_least: Duration::from_secs(600),
+            setup_token_lifetime_most: Duration::from_secs(86_400),
+            ceremony_lifetime: Duration::from_secs(600),
+            ceremony_browser_timeout: Duration::from_secs(300),
+            ceremonies_open: CeremonyBounds::OA_16.open,
+            ceremonies_without_session: CeremonyBounds::OA_16.without_session,
+            ceremony_cleanup: CeremonyBounds::OA_16.cleanup,
+            passkeys_per_operator: 10,
+            operators_page: OPERATORS_PAGE,
         }
     }
 }
@@ -209,6 +255,14 @@ pub(crate) struct Shared {
     /// A hash of a password nobody knows, checked when a sign-in names no account that has one, so that
     /// such a sign-in costs what a real one costs (TM-25).
     pub(crate) decoy_hash: PasswordHash,
+    /// The relying party of the operator origin, or `None` for an origin whose host is an IP address, which
+    /// has no valid RP ID: the routes that take a passkey then answer `404` (OA-3).
+    pub(crate) relying_party: Option<RelyingParty>,
+    /// A key that is nobody's, for the one verification an assertion costs when its checks end before the
+    /// signature (OA-42).
+    pub(crate) passkey_decoy: Decoy,
+    /// Requests that carry a setup token, by client address (OA-74).
+    pub(crate) setup_requests: Limiter,
     /// Requests without the proxy's mark since the last log line about them, for each listener.
     pub(crate) unmarked: [AtomicU64; 2],
     /// When the last log line about unmarked requests was written, on the monotonic clock.
@@ -226,10 +280,27 @@ impl fmt::Debug for AppState {
 }
 
 impl AppState {
-    /// The state for one running server. `salt` is 32 random bytes made for this process, and `decoy_hash`
-    /// is the hash of random bytes that were then thrown away.
+    /// The state for one running server. `salt` is 32 random bytes made for this process, `decoy_hash` is
+    /// the hash of random bytes that were then thrown away, and `passkey_decoy` a key made from random bytes
+    /// that were thrown away too.
     #[must_use]
-    pub fn new(config: &Config, bounds: Bounds, db: Db, log: Log, salt: Salt, decoy_hash: PasswordHash) -> Self {
+    pub fn new(
+        config: &Config,
+        bounds: Bounds,
+        db: Db,
+        log: Log,
+        salt: Salt,
+        decoy_hash: PasswordHash,
+        passkey_decoy: Decoy,
+    ) -> Self {
+        let relying_party = RelyingParty::of_origin(&config.operator_origin);
+        if relying_party.is_none() {
+            // Said once, when the server starts (OA-3). The origin is a setting, and is not shown.
+            log.warn(
+                "passkeys_unavailable",
+                &[("reason", crate::log::Value::Text("the operator origin has no RP ID"))],
+            );
+        }
         let clock = Clock::start();
         let pair = |stage, agent, operator| Pair {
             agent: Room::new(stage, Listener::Agent, agent, log.clone(), clock),
@@ -260,6 +331,9 @@ impl AppState {
             step_up_attempts: Limiter::new(bounds.step_up_attempts, bounds.limiter_keys),
             password_turns: crate::password::Turns::new(bounds.password_checks_at_once),
             decoy_hash,
+            relying_party,
+            passkey_decoy,
+            setup_requests: Limiter::new(bounds.setup_requests, bounds.limiter_keys),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
             salt,
@@ -330,6 +404,18 @@ mod tests {
         assert_eq!(bounds.step_up_window, Duration::from_secs(300));
         assert_eq!(bounds.password_params, PasswordParams { memory_kib: 65_536, passes: 3, lanes: 4 });
         assert_eq!(bounds.password_checks_at_once, 2);
+        // `docs/spec/operator-accounts.md`, OA-73 and OA-74.
+        assert_eq!(bounds.setup_requests, Rule { limit: 10, window_ms: 300_000 });
+        assert_eq!(
+            (bounds.setup_token_lifetime, bounds.setup_token_lifetime_least, bounds.setup_token_lifetime_most),
+            (Duration::from_secs(3_600), Duration::from_secs(600), Duration::from_secs(86_400))
+        );
+        assert_eq!(
+            (bounds.ceremony_lifetime, bounds.ceremony_browser_timeout),
+            (Duration::from_secs(600), Duration::from_secs(300))
+        );
+        assert_eq!(bounds.ceremonies(), CeremonyBounds { open: 4, without_session: 4_096, cleanup: 64 });
+        assert_eq!((bounds.passkeys_per_operator, bounds.operators_page), (10, 100));
     }
 
     #[test]

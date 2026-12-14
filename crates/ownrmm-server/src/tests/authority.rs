@@ -1148,8 +1148,9 @@ fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_before_it() {
         );
         until("the operator's turn is given back", || turns.remembered() == 0).await;
 
-        // A disabling, which no route does yet (`P1.2o`): the test's own transaction disables the operator,
-        // from outside the server's turns, as `ownrmm-cli` or another operator's change would. A change
+        // A disabling from outside the server: the test's own transaction disables the operator, with no
+        // turn of the server's, as `ownrmm-cli` or a second process would. The disabling a `super_admin`
+        // makes through the route is in `tests/operators.rs`, with the operator's queue full. A change
         // through the session that is left is held in its transaction, and more of the operator's wait for
         // their turn. The disabling waits for no turn: at the operator's row it meets the one change that
         // is in flight, and nothing else of that operator's.

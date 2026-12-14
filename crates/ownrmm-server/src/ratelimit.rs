@@ -51,6 +51,8 @@ impl Rule {
     pub const SIGN_IN_ACCOUNT: Self = Self { limit: 10, window_ms: 15 * MINUTE_MS };
     /// Step-up attempts by one operator, across their sessions: 10 in 5 minutes.
     pub const STEP_UP_ATTEMPTS: Self = Self { limit: 10, window_ms: 5 * MINUTE_MS };
+    /// Requests that carry a setup token, from one client address (OA-74).
+    pub const SETUP_REQUESTS: Self = Self { limit: 10, window_ms: 5 * MINUTE_MS };
 }
 
 /// What a limiter said about one event.

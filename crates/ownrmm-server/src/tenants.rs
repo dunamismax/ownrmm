@@ -65,10 +65,14 @@ async fn try_create(state: &Shared, granted: Granted, request_body: Body) -> Res
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let operator = cleared.operator().id.clone();
     // The table already said this operator is a super_admin; the database layer asks for its own proof.
-    let view = SuperAdminView::for_session(&state.db, &operator, cleared.session_id())
-        .await
-        .map_err(failed)?
-        .ok_or(Refusal::PermissionDenied)?;
+    let view = SuperAdminView::for_session(&state.db, &operator, cleared.session_id()).await.map_err(failed)?;
+    let Some(view) = view else {
+        // No proof: since the gate let the request through, the session has ended or the operator is no
+        // `super_admin` any more. Which of the two it is, is answered as the gate would answer it now: a
+        // demotion through the console ends the operator's sessions, and that is `401` (MT-95, OA-23).
+        cleared.platform_read(state).await?;
+        return Err(Refusal::PermissionDenied);
+    };
     let tenant = new_id().map_err(|_| Refusal::Internal)?;
     let scope = TenantScope::for_new_tenant(&view, &tenant).map_err(failed)?;
     let mut change = cleared.tenant_creation(state, &scope).await?;

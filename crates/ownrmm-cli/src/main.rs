@@ -1,16 +1,19 @@
 //! The OwnRMM operator tool: bootstrap, enrollment tokens, the offline release signer and the audit verifier.
 //!
-//! Today it has two commands, `bootstrap` and `audit verify`. The others arrive with the steps that need them
-//! (`P1.3`, `P4.5`).
+//! Today it has three commands: `bootstrap`, `operator recover` and `audit verify`. The others arrive with the
+//! steps that need them (`P1.3`, `P4.5`).
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ownrmm_db::credentials::{PASSWORD_PARAMS, PasswordHash, SealedPlace, SealingKeys, TotpSeed};
 use ownrmm_db::maintenance::{ChainProblem, ChainReport, verify_audit_chains_blocking};
-use ownrmm_db::platform::{FirstOperator, NewOperator, bootstrap_blocking, normalize_email};
+use ownrmm_db::platform::{
+    FirstOperator, HostRecovery, HostToken, IssuedSetup, NewOperator, bootstrap_blocking, normalize_email,
+    recover_from_host_blocking,
+};
 use ownrmm_proto::audit::{AuditChain, ChainError};
-use ownrmm_proto::encoding::{Id, hex_encode};
+use ownrmm_proto::encoding::{Id, b64_encode, hex_encode, sha256};
 
 /// The variable that holds the migration role's connection string. It is a secret, so it is read from the
 /// environment and never from the command line, where every local account could read it.
@@ -20,6 +23,9 @@ const URL_VARIABLE: &str = "OWNRMM_MIGRATION_DATABASE_URL";
 const WEB_URL_VARIABLE: &str = "OWNRMM_DATABASE_URL";
 /// The variable that holds the keys of the sealed columns: the server's own setting. A secret.
 const SEALING_KEYS_VARIABLE: &str = "OWNRMM_SEALING_KEYS";
+
+/// How long a setup token made here lives: an hour, the server's own default (OA-25).
+const SETUP_TOKEN_LIFETIME_MS: u64 = 3_600_000;
 
 const USAGE: &str = "usage: ownrmm-cli <command>
 
@@ -33,6 +39,17 @@ const USAGE: &str = "usage: ownrmm-cli <command>
                  account or as root, with the server's environment file.
                  Exits 0 if it created the operator, 1 if one exists already, 2 if it could not run.
 
+  operator recover <email>
+                 Let an operator who has lost every way to sign in set new credentials: end every
+                 session of theirs, remove every passkey, their password and their TOTP secret, and
+                 print a setup token, once, that lives an hour. The operator types the token into the
+                 console's setup page and sets a passkey, or a password and a TOTP secret, of their
+                 own. It works for any operator who is not disabled, the last super_admin included:
+                 access to this host is the authority. The console does the same for everyone else.
+                 Reads the web role's connection string from OWNRMM_DATABASE_URL, as the server does.
+                 Exits 0 if it issued the token, 1 if nobody has the address or the operator is
+                 disabled, 2 if it could not run.
+
   audit verify   Verify every audit chain end to end: the platform's and each tenant's.
                  Reads the migration role's connection string from OWNRMM_MIGRATION_DATABASE_URL
                  and only reads the database, in one READ ONLY transaction.
@@ -43,6 +60,7 @@ fn main() -> ExitCode {
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["audit", "verify"] => audit_verify(),
         ["bootstrap", email, name] => bootstrap(email, name),
+        ["operator", "recover", email] => operator_recover(email),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -135,10 +153,7 @@ fn bootstrap(email: &str, name: &str) -> ExitCode {
         eprintln!("ownrmm-cli: {WEB_URL_VARIABLE} and {SEALING_KEYS_VARIABLE} must both be set");
         return ExitCode::from(2);
     };
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
-    let made = match prepare(email, name, &keys, now_ms) {
+    let made = match prepare(email, name, &keys, now_ms()) {
         Ok(made) => made,
         Err(problem) => {
             eprintln!("ownrmm-cli: {problem}");
@@ -158,6 +173,89 @@ fn bootstrap(email: &str, name: &str) -> ExitCode {
         Err(error) => {
             // The error never carries the connection string or the database's own message.
             eprintln!("ownrmm-cli: the first operator could not be created: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A setup token made here: what the operator is shown, once, and what the database is given, which is its
+/// SHA-256 and never the token (OA-25).
+struct MadeToken {
+    text: String,
+    row: HostToken,
+}
+
+fn make_token() -> Option<MadeToken> {
+    let bytes: [u8; 32] = random()?;
+    let mut id_bytes: [u8; 16] = random()?;
+    // RFC 9562, section 5.4: a version 4 UUID.
+    id_bytes[6] = (id_bytes[6] & 0x0f) | 0x40;
+    id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
+    Some(MadeToken {
+        text: b64_encode(&bytes),
+        row: HostToken {
+            id: Id::from_bytes(id_bytes),
+            token_sha256: sha256(&bytes),
+            lifetime_ms: SETUP_TOKEN_LIFETIME_MS,
+        },
+    })
+}
+
+/// What whoever ran the tool is shown, once.
+fn recovered(email: &str, token: &str, issued: &IssuedSetup) -> String {
+    let had = |have: bool| if have { "yes" } else { "no" };
+    format!(
+        "Recovered the operator: {email}\n\
+         \n\
+         Setup token (shown once, good for an hour):  {token}\n\
+         \n\
+         Removed: {} passkeys; password: {}; TOTP secret: {}. Sessions ended: {}.\n\
+         Give the token to the operator, and to nobody else. They type it into the console's setup page and\n\
+         set a passkey, or a password and a TOTP secret, of their own. Until then they sign in by nothing.\n",
+        issued.removed.passkeys,
+        had(issued.removed.password),
+        had(issued.removed.totp),
+        issued.sessions_ended,
+    )
+}
+
+fn operator_recover(email: &str) -> ExitCode {
+    let Some(url) = std::env::var(WEB_URL_VARIABLE).ok().filter(|value| !value.is_empty()) else {
+        eprintln!("ownrmm-cli: {WEB_URL_VARIABLE} must be set");
+        return ExitCode::from(2);
+    };
+    let Some(email) = normalize_email(email) else {
+        eprintln!("ownrmm-cli: the e-mail address is not one: 3 to 254 visible ASCII characters with one @");
+        return ExitCode::from(2);
+    };
+    let Some(made) = make_token() else {
+        eprintln!("ownrmm-cli: the operating system gave no random bytes");
+        return ExitCode::from(2);
+    };
+    // The clock is read after the recovery holds its rows: that is when the token is issued.
+    match recover_from_host_blocking(&url, &email, &made.row, now_ms) {
+        Ok(HostRecovery::Recovered { issued, .. }) => {
+            // Standard output, and nowhere else: not a log, not a file.
+            print!("{}", recovered(&email, &made.text, &issued));
+            ExitCode::SUCCESS
+        }
+        Ok(HostRecovery::NoSuchOperator) => {
+            eprintln!("ownrmm-cli: no operator has that address; nothing was changed");
+            ExitCode::from(1)
+        }
+        Ok(HostRecovery::Disabled) => {
+            eprintln!(
+                "ownrmm-cli: that operator is disabled, and a disabled operator gets no setup token; nothing was changed"
+            );
+            ExitCode::from(1)
+        }
+        Err(error) => {
+            // The error never carries the connection string or the database's own message.
+            eprintln!("ownrmm-cli: the operator could not be recovered: {error}");
             ExitCode::from(2)
         }
     }
@@ -326,6 +424,26 @@ mod tests {
         assert_ne!(again.first.operator.id, operator.id);
         assert_ne!(again.password, made.password);
         assert_ne!(again.seed, made.seed);
+    }
+
+    #[test]
+    fn oa_34_a_recovery_token_is_shown_once_and_only_its_hash_goes_to_the_database() {
+        let made = make_token().expect("a token");
+        assert_eq!(made.text.len(), 43);
+        let bytes = ownrmm_proto::encoding::b64_decode(&made.text, 32).expect("base64url");
+        assert_eq!(made.row.token_sha256, sha256(&bytes));
+        // An hour from when it is issued, the server's own default (OA-25).
+        assert_eq!(made.row.lifetime_ms, 3_600_000);
+        assert!(!format!("{:?}", made.row).contains(&made.text));
+        let again = make_token().expect("a token");
+        assert_ne!((again.text, again.row.id), (made.text.clone(), made.row.id.clone()));
+
+        let removed =
+            ownrmm_db::platform::SignInMethods { passkeys: 2, password: true, totp: true, totp_confirmed: true };
+        let issued = IssuedSetup { replaced: false, removed, sessions_ended: 3 };
+        let shown = recovered("ada@example.test", &made.text, &issued);
+        assert!(shown.contains(&made.text) && shown.contains("ada@example.test"), "{shown}");
+        assert!(shown.contains("Removed: 2 passkeys; password: yes; TOTP secret: yes. Sessions ended: 3."), "{shown}");
     }
 
     #[test]

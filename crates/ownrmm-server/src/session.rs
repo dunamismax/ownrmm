@@ -93,16 +93,15 @@ pub fn clear_cookie() -> HeaderValue {
     HeaderValue::from_static("__Host-ownrmm_session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax")
 }
 
-/// The session token a request carries: the value of the one cookie named [`COOKIE_NAME`]. A request with
-/// two such cookies carries none, because which one a browser sent first is not something to rely on.
-#[must_use]
-pub fn token_of(headers: &HeaderMap) -> Option<Token> {
+/// The value of the one cookie a request carries under a name. A request with two cookies of that name
+/// carries none, because which one a browser sent first is not something to rely on.
+pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, wanted: &str) -> Option<&'a str> {
     let mut found = None;
     for header in headers.get_all(COOKIE) {
         let text = header.to_str().ok()?;
         for pair in text.split(';') {
             let Some((name, value)) = pair.trim_matches(' ').split_once('=') else { continue };
-            if name == COOKIE_NAME {
+            if name == wanted {
                 if found.is_some() {
                     return None;
                 }
@@ -110,7 +109,14 @@ pub fn token_of(headers: &HeaderMap) -> Option<Token> {
             }
         }
     }
-    found.and_then(Token::parse)
+    found
+}
+
+/// The session token a request carries: the value of the one cookie named [`COOKIE_NAME`]. A request with
+/// two such cookies carries none.
+#[must_use]
+pub fn token_of(headers: &HeaderMap) -> Option<Token> {
+    cookie_value(headers, COOKIE_NAME).and_then(Token::parse)
 }
 
 /// The limits a session and a proof are judged against, in milliseconds.

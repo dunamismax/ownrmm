@@ -289,8 +289,11 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
-    /// Takes `super_admin` from an operator as the route of OA-22 will (`P1.2o`): one `UPDATE` of the
-    /// operator's row, which waits for whoever holds it.
+    /// Takes `super_admin` from an operator and leaves their sessions as they are: one `UPDATE` of the
+    /// operator's row, which waits for whoever holds it. The route of OA-22 never leaves an operator so:
+    /// it ends their sessions in the same transaction, and a request of theirs that is in flight is then
+    /// answered `401`. This is how a test reaches the other answer, `403`, for a role that was taken from
+    /// under a session that is still live.
     ///
     /// # Panics
     ///

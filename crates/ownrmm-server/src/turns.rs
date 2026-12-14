@@ -491,6 +491,24 @@ impl<T: Ends> Kept<T> {
     }
 }
 
+impl<T: Ends> Kept<T> {
+    /// Gives the transaction up and returns when its rollback has returned, with the turn let go: for a
+    /// request that must ask the pool for something more once this transaction has kept nothing. Until then
+    /// the rows this held are held, and the pool is asked for nothing (MT-95). The rollback runs in a task,
+    /// as a dropped transaction's does, so that it ends whatever becomes of the request meanwhile.
+    pub(crate) async fn rolled_back(mut self) {
+        let Some(tx) = self.tx.take() else { return };
+        let turn = self.turn.take();
+        let counted = turn.as_ref().map(|turn| Counted::begin(&turn.turns, |seen| &seen.ending));
+        let ending = tokio::spawn(async move {
+            let _ = tx.abandon().await;
+            drop(counted);
+            drop(turn);
+        });
+        let _ = ending.await;
+    }
+}
+
 impl<T: Ends> Deref for Kept<T> {
     type Target = T;
 

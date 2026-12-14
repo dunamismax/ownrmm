@@ -63,6 +63,7 @@ fn count_one_verification() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelyingParty {
     origin: String,
+    rp_id: String,
     rp_id_hash: [u8; 32],
 }
 
@@ -87,7 +88,14 @@ impl RelyingParty {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
             && host.parse::<std::net::IpAddr>().is_err();
-        is_domain.then(|| Self { origin: origin.to_owned(), rp_id_hash: rp_id_hash(host) })
+        is_domain.then(|| Self { origin: origin.to_owned(), rp_id: host.to_owned(), rp_id_hash: rp_id_hash(host) })
+    }
+
+    /// The RP ID: the origin's host, exactly. It is what the options a browser is sent name (OA-41, OA-60),
+    /// and it is read from here so that it cannot differ from the one a response is verified against.
+    #[must_use]
+    pub fn rp_id(&self) -> &str {
+        &self.rp_id
     }
 }
 
@@ -768,6 +776,72 @@ impl Decoy {
     pub fn spend(&self) {
         count_one_verification();
         let _ = self.key.verify_prehash(&self.hash, &self.signature);
+    }
+}
+
+/// An ES256 key that a test holds as an authenticator would, so that the tests of the routes which take a
+/// WebAuthn response can answer a challenge the server has just drawn, through its sockets, as a browser
+/// does. It exists only with `test-support`, which no release builds: nothing the server ships can sign.
+///
+/// It is here because this module is the one place `p256` is called. It gives the arithmetic alone: the
+/// public key's two coordinates and a signature's two integers. The test writes the COSE key, the DER and
+/// everything around them itself, with what `ownrmm-proto` offers.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub struct SoftwareKey(p256::ecdsa::SigningKey);
+
+#[cfg(any(test, feature = "test-support"))]
+impl fmt::Debug for SoftwareKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SoftwareKey(..)")
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SoftwareKey {
+    /// The key of a label: its private scalar is the SHA-256 of the label with the first bit cleared, so
+    /// that it is below the group's order, and one when that is zero. Anyone can compute it again, which is
+    /// the point: it is test material and nothing trusts it.
+    #[must_use]
+    pub fn of_label(label: &[u8]) -> Self {
+        let mut scalar = sha256(label);
+        if let Some(first) = scalar.first_mut() {
+            *first &= 0x7f;
+        }
+        if scalar == [0; 32]
+            && let Some(last) = scalar.last_mut()
+        {
+            *last = 1;
+        }
+        #[expect(clippy::expect_used, reason = "the scalar is from 1 to n - 1, which is all the constructor asks")]
+        Self(p256::ecdsa::SigningKey::from_slice(&scalar).expect("a scalar from 1 to n - 1"))
+    }
+
+    /// The public key's coordinates, `x` and `y`, each 32 bytes, big-endian.
+    #[must_use]
+    pub fn coordinates(&self) -> ([u8; 32], [u8; 32]) {
+        // SEC 1's uncompressed form: `04`, then `x`, then `y`.
+        let point = self.0.verifying_key().to_sec1_point(false);
+        let bytes = point.as_bytes();
+        let part = |from: usize| {
+            let mut out = [0_u8; 32];
+            if let Some(found) = bytes.get(from..from.saturating_add(32)) {
+                out.copy_from_slice(found);
+            }
+            out
+        };
+        (part(1), part(33))
+    }
+
+    /// The signature's two integers, `r` and `s`, over the SHA-256 of `signed`, with the deterministic nonce
+    /// of RFC 6979: the same bytes every time.
+    #[must_use]
+    pub fn sign(&self, signed: &[u8]) -> ([u8; 32], [u8; 32]) {
+        use p256::ecdsa::signature::hazmat::PrehashSigner;
+        #[expect(clippy::expect_used, reason = "a 32-byte hash and a valid key: the signer has nothing to refuse")]
+        let signature: p256::ecdsa::Signature = self.0.sign_prehash(&sha256(signed)).expect("a signature");
+        let (r, s) = signature.split_bytes();
+        (r.into(), s.into())
     }
 }
 

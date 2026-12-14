@@ -8,8 +8,8 @@ use ownrmm_proto::json::Value;
 
 use super::{ADMIN, T0, count, fixture_id, id, must, new_id, text, two_tenants};
 use crate::credentials::{PasswordHash, PasswordParams, SealedPlace, SealingKeys, TotpSeed};
-use crate::platform::{self, NewOperator, NewSession, PlatformTx};
-use crate::testing::{TestDatabase, run};
+use crate::platform::{self, HostRecovery, HostToken, IssuedSetup, NewOperator, NewSession, PlatformTx, SignInMethods};
+use crate::testing::{TestDatabase, run, waiting_for_a_lock};
 use crate::{AuditRecord, ErrorKind, Role, TenantScope, maintenance};
 
 const QUICK: PasswordParams = PasswordParams { memory_kib: 64, passes: 1, lanes: 1 };
@@ -371,6 +371,100 @@ fn mt_87_a_role_is_given_replaced_and_removed_inside_its_tenant() {
         let mut tx = scope.begin(&db).await.expect("a transaction");
         let error = tx.set_operator_role(&new_id(4), &new_id(99), Role::Auditor, &by, T0).await.expect_err("nobody");
         assert_eq!(error.kind(), ErrorKind::ForeignKey);
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn oa_34_a_recovery_from_the_host_needs_no_readable_credential_and_is_dated_after_its_locks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = database.connect(3).await;
+        let who = id(ADMIN);
+        let seed = TotpSeed::new(*b"12345678901234567890");
+        let sealed = keys().seal(SealedPlace::OperatorTotpSeed, &who, [4; 24], seed.bytes()).expect("sealed");
+        let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
+        tx.set_password(&who, &PasswordHash::create(b"a lost password", [3; 16], QUICK).expect("a hash"), T0)
+            .await
+            .expect("set");
+        tx.set_totp(&who, &sealed, true, T0).await.expect("set");
+        tx.commit().await.expect("a commit");
+        // The stored hash is damaged: a sign-in's lookup cannot read it. The operator who most needs a
+        // recovery is one whose credentials are of no use, and the recovery reads none of them.
+        must(&mut admin, "ALTER TABLE app.operator_passwords DROP CONSTRAINT operator_passwords_hash_form").await;
+        must(&mut admin, "UPDATE app.operator_passwords SET password_hash = 'not a hash'").await;
+        let unreadable = platform::operator_for_sign_in(&db, "admin@example.test").await.expect_err("not a hash");
+        assert_eq!(unreadable.kind(), ErrorKind::Invalid);
+
+        // The recovery waits for the operator's row, which another transaction holds, as a change of that
+        // operator's in the server would. Its clock is the caller's, and it is read after the row comes:
+        // the clock moves while it waits, and everything it writes carries the later time (MT-95).
+        let clock = Arc::new(AtomicU64::new(T0 + 1));
+        let token = HostToken { id: new_id(7), token_sha256: [7; 32], lifetime_ms: 3_600_000 };
+        let mut holder = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(holder.lock_operator(&who).await.expect("the lock").is_some());
+        let recovering = tokio::spawn({
+            let (db, token, clock) = (db.clone(), token.clone(), clock.clone());
+            async move {
+                platform::recover_from_host(&db, "admin@example.test", &token, move || clock.load(Ordering::Relaxed))
+                    .await
+            }
+        });
+        let began = Instant::now();
+        while waiting_for_a_lock(&db).await != 1 {
+            assert!(began.elapsed() < Duration::from_secs(20), "the recovery never waited for the operator's row");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        clock.store(T0 + 30_000, Ordering::Relaxed);
+        drop(holder);
+        let done = recovering.await.expect("the task").expect("the recovery");
+        let removed = SignInMethods { passkeys: 0, password: true, totp: true, totp_confirmed: true };
+        assert_eq!(
+            done,
+            HostRecovery::Recovered {
+                operator: who.clone(),
+                issued: IssuedSetup { replaced: false, removed, sessions_ended: 1 }
+            }
+        );
+        // Every factor is gone and the session is ended; the token is the operator's, issued when the
+        // locks were held and good for its life from then.
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.operator_passwords").await, 0);
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.operator_totp").await, 0);
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.sessions WHERE revoked_at IS NULL").await, 0);
+        let stored = platform::setup_token_by_hash(&db, &[7; 32]).await.expect("the lookup").expect("the token");
+        assert_eq!((&stored.operator, stored.issued_ms, stored.expires_ms), (&who, T0 + 30_000, T0 + 3_630_000));
+        assert_eq!(platform::judge_setup_token(Some(&stored), T0 + 30_000), Ok(()));
+        // One entry, by `system`, dated at the same reading.
+        let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
+        let audit = tx.audit_entries(0, 10).await.expect("the entries");
+        drop(tx);
+        let entry = &audit.last().expect("an entry").entry;
+        assert_eq!(
+            (entry.action.as_str(), &entry.actor, entry.time_ms),
+            ("operator.setup_issue", &AuditActor::System, T0 + 30_000)
+        );
+        assert_eq!(entry.target, Some(("operator".to_owned(), Some(who.clone()))));
+        assert_eq!(entry.detail.get("setup_token"), Some(&Value::Str(new_id(7).as_str().to_owned())));
+        let entries = audit.len();
+
+        // Nobody has the address; and a disabled operator gets no token. Neither changes anything.
+        let other = HostToken { id: new_id(8), token_sha256: [8; 32], lifetime_ms: 3_600_000 };
+        let nobody = platform::recover_from_host(&db, "nobody@example.test", &other, || T0 + 40_000).await;
+        assert_eq!(nobody.expect("the lookup"), HostRecovery::NoSuchOperator);
+        let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(tx.disable_operator(&who, T0 + 50_000).await.expect("disabled"));
+        tx.commit().await.expect("a commit");
+        let disabled = platform::recover_from_host(&db, "admin@example.test", &other, || T0 + 60_000).await;
+        assert_eq!(disabled.expect("the lookup"), HostRecovery::Disabled);
+        assert_eq!(platform::setup_token_by_hash(&db, &[8; 32]).await.expect("the lookup"), None);
+        let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
+        assert_eq!(tx.audit_entries(0, 10).await.expect("the entries").len(), entries);
+        drop(tx);
+        db.close().await;
         database.destroy().await;
     });
 }

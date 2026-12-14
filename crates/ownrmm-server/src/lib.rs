@@ -25,6 +25,10 @@
 //! `P1.2q` put a turn in front of every change: `turns` gives each operator one, taken before a change asks
 //! the pool for its connection and held until its transaction has ended.
 //!
+//! `P1.2o` built the management of operators: [`operators`], the routes a `super_admin` creates, changes,
+//! disables and recovers an operator with; [`setup`], the open routes a setup token's holder sets their own
+//! credentials with; and [`ceremony`], the cookie and the options a ceremony's two requests share.
+//!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
 
@@ -32,6 +36,7 @@ pub mod access;
 pub mod account;
 pub mod audit_log;
 pub mod authz;
+pub mod ceremony;
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -41,6 +46,7 @@ pub mod headers;
 pub mod health;
 pub mod listener;
 pub mod log;
+pub mod operators;
 pub mod password;
 pub mod ratelimit;
 pub mod respond;
@@ -48,6 +54,7 @@ pub mod room;
 pub mod routes;
 pub mod serve;
 pub mod session;
+pub mod setup;
 pub mod signin;
 pub mod state;
 pub mod tenants;

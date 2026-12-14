@@ -5,12 +5,14 @@
 //! given a connection string that nothing answers, which is itself the case `GET /healthz` must report. The
 //! tests in `health` that need a real one get a throwaway database from `ownrmm-db`'s harness.
 
+pub(crate) mod authenticator;
 mod authority;
 mod baseline;
 pub(crate) mod client;
 mod health;
 mod lifecycle;
 mod lifetime;
+mod operators;
 mod permissions;
 mod signin;
 mod turns;
@@ -46,6 +48,11 @@ pub(crate) fn any_port() -> SocketAddr {
 pub(crate) const POOL: u32 = 4;
 
 pub(crate) fn config(database_url: &str, pool_size: u32) -> Config {
+    config_at(ORIGIN, database_url, pool_size)
+}
+
+/// [`config`], for a server whose console is at another origin.
+pub(crate) fn config_at(origin: &str, database_url: &str, pool_size: u32) -> Config {
     Config {
         database_url: Secret::new(database_url.to_owned()),
         pool_size,
@@ -53,7 +60,7 @@ pub(crate) fn config(database_url: &str, pool_size: u32) -> Config {
         operator_listen: any_port(),
         agent_proxy_secret: Secret::new(AGENT_MARK.to_owned()),
         operator_proxy_secret: Secret::new(OPERATOR_MARK.to_owned()),
-        operator_origin: ORIGIN.to_owned(),
+        operator_origin: origin.to_owned(),
         sealing_keys: ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("sealing keys"),
     }
 }
@@ -112,14 +119,25 @@ impl TestServer {
         extra_agent_routes: Vec<Route>,
         extra_operator_routes: Vec<Route>,
     ) -> Self {
+        let config = config(database_url, pool_size);
+        Self::start_configured(&config, bounds, extra_agent_routes, extra_operator_routes).await
+    }
+
+    /// Starts a server with a configuration of the test's own, and the real route tables with the test's
+    /// routes besides.
+    pub(crate) async fn start_configured(
+        config: &Config,
+        bounds: Bounds,
+        extra_agent_routes: Vec<Route>,
+        extra_operator_routes: Vec<Route>,
+    ) -> Self {
         let (log, captured) = Log::captured();
         let mut agent_routes = routes::agent_routes();
         agent_routes.extend(extra_agent_routes);
         let mut operator_routes = routes::operator_routes();
         operator_routes.extend(extra_operator_routes);
-        let config = config(database_url, pool_size);
         let running =
-            start_with_routes(&config, bounds, log, agent_routes, operator_routes).await.expect("the server starts");
+            start_with_routes(config, bounds, log, agent_routes, operator_routes).await.expect("the server starts");
         Self { running, log: captured }
     }
 

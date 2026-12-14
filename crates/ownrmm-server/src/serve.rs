@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ownrmm_db::Db;
-use ownrmm_db::credentials::PasswordHash;
+use ownrmm_db::credentials::{Decoy, PasswordHash};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -122,7 +122,10 @@ pub(crate) async fn start_with_routes(
         .ok()
         .and_then(Result::ok)
         .ok_or(StartError::Password)?;
-    let state = AppState::new(config, bounds, db.clone(), log.clone(), salt, decoy_hash);
+    // An assertion whose checks end before its signature costs one verification all the same, against a key
+    // that is nobody's (OA-42).
+    let passkey_decoy = Decoy::new(&random_bytes().map_err(StartError::Entropy)?);
+    let state = AppState::new(config, bounds, db.clone(), log.clone(), salt, decoy_hash, passkey_decoy);
 
     // Both addresses are bound before either is served, so a port that is taken stops the start whole.
     let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;

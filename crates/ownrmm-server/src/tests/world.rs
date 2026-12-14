@@ -72,6 +72,15 @@ impl World {
         Some(Self { database, server, db })
     }
 
+    /// [`World::start`], with a console at another origin than [`ORIGIN`].
+    pub(crate) async fn start_at_origin(bounds: Bounds, origin: &str) -> Option<Self> {
+        let database = TestDatabase::create().await?;
+        let config = config_at(origin, &database.web_url(), POOL);
+        let server = TestServer::start_configured(&config, bounds, Vec::new(), Vec::new()).await;
+        let db = database.connect(2).await;
+        Some(Self { database, server, db })
+    }
+
     pub(crate) fn state(&self) -> &AppState {
         &self.server.running.state
     }
