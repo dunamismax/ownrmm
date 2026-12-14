@@ -111,8 +111,30 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Delete, "/api/v1/session", Session, signin::sign_out),
         route(Verb::Post, "/api/v1/session/activity", Session, signin::activity),
         route(Verb::Post, "/api/v1/session/step-up", Session, signin::step_up),
-        // The operator's own credentials.
+        // The operator's own credentials and factors (OA-36 to OA-40, OA-70).
+        route(Verb::Get, "/api/v1/account/factors", Session, account::factors),
         route(Verb::Put, "/api/v1/account/password", action(Action::ChangeOwnCredentials), account::change_password),
+        route(
+            Verb::Post,
+            "/api/v1/account/passkeys/options",
+            action(Action::ChangeOwnCredentials),
+            account::passkey_options,
+        ),
+        route(Verb::Post, "/api/v1/account/passkeys", action(Action::ChangeOwnCredentials), account::passkey),
+        route(
+            Verb::Post,
+            "/api/v1/account/passkeys/confirm",
+            action(Action::ChangeOwnCredentials),
+            account::passkey_confirm,
+        ),
+        route(
+            Verb::Delete,
+            "/api/v1/account/passkeys/{passkey_id}",
+            action(Action::ChangeOwnCredentials),
+            account::remove_passkey,
+        ),
+        route(Verb::Post, "/api/v1/account/totp", action(Action::ChangeOwnCredentials), account::totp_begin),
+        route(Verb::Put, "/api/v1/account/totp", action(Action::ChangeOwnCredentials), account::totp_confirm),
         // Operators, as a `super_admin` sees and manages them (OA-70). Seeing them is a row of its own, which
         // asks for no step-up (OA-24, OA-76).
         route(Verb::Get, "/api/v1/operators", action(Action::SeeOperators), operators::list),
@@ -204,7 +226,10 @@ mod tests {
                 // The only routes that need no session: the health check, the sign-in itself, and the five a
                 // setup token authenticates (OA-70, MT-98). The list is exact.
                 Access::Open => assert!(OPEN.contains(&(route.verb, route.path)), "{route:?} is open"),
-                Access::Session => assert!(route.path.starts_with("/api/v1/session"), "{route:?}"),
+                Access::Session => assert!(
+                    route.path.starts_with("/api/v1/session") || route.path == "/api/v1/account/factors",
+                    "{route:?}"
+                ),
                 // A row of the tenant's part of the table acts in the tenant its path names, and a row of the
                 // platform's part or of the operator's own account names none.
                 Access::Action(action) => {
@@ -219,6 +244,16 @@ mod tests {
             if route.path.starts_with("/api/v1/operators") {
                 let row = if route.verb == Verb::Get { Action::SeeOperators } else { Action::ManageOperators };
                 assert_eq!(route.access, Access::Action(row), "{route:?}");
+            }
+            // An operator's own account routes: seeing factors needs a session alone (OA-36); every change
+            // is the own-credentials row (OA-70).
+            if route.path.starts_with("/api/v1/account/") {
+                let expected = if route.verb == Verb::Get && route.path == "/api/v1/account/factors" {
+                    Access::Session
+                } else {
+                    Access::Action(Action::ChangeOwnCredentials)
+                };
+                assert_eq!(route.access, expected, "{route:?}");
             }
         }
     }

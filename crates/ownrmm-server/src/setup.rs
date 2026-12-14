@@ -24,13 +24,12 @@ use std::collections::BTreeMap;
 use axum::Extension;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::SET_COOKIE;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use ownrmm_db::AuditRecord;
 use ownrmm_db::credentials::{
-    Asserting, AssertionCheck, PasskeyOperator, PasskeyRoom, RegistrationCheck, RelyingParty, SealedPlace, TotpSeed,
-    verify_assertion, verify_registration,
+    Asserting, AssertionCheck, PasskeyOperator, RegistrationCheck, SealedPlace, TotpSeed, verify_assertion,
+    verify_registration,
 };
 use ownrmm_db::platform::{CeremonyCarries, CeremonyPurpose, ConsumedCeremony, NewCeremony, StoredPasskey};
 use ownrmm_proto::api::{
@@ -41,10 +40,12 @@ use ownrmm_proto::api::{
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, b64_decode, sha256};
 use ownrmm_proto::json::Value;
-use ownrmm_proto::webauthn::{Reason, RegistrationResponse};
+use ownrmm_proto::webauthn::RegistrationResponse;
 
 use crate::access::{Setup, setup_lookup};
-use crate::ceremony::{self, Browser, browser_for_beginning, browser_of};
+use crate::ceremony::{
+    self, Browser, begun, browser_for_beginning, browser_of, passkey_refusal, passkey_room, relying_party,
+};
 use crate::client::ClientKey;
 use crate::entropy::{new_id, random_bytes};
 use crate::log::Value as Logged;
@@ -78,24 +79,6 @@ fn token_sha256(text: &str) -> Option<[u8; 32]> {
     }
     let bytes = b64_decode(text, TOKEN_BYTES).ok()?;
     <[u8; TOKEN_BYTES]>::try_from(bytes.as_slice()).ok().map(|bytes| sha256(&bytes))
-}
-
-/// The relying party, or `404` where the operator origin has none (OA-3).
-fn relying_party(state: &Shared) -> Result<&RelyingParty, Refusal> {
-    state.relying_party.as_ref().ok_or(Refusal::NotFound)
-}
-
-/// How a refused registration or confirmation is answered: `400 passkey_refused` without the reason, and
-/// `409` for an operator who has as many passkeys as they may (OA-69).
-fn passkey_refusal(reason: Reason) -> Refusal {
-    if reason == Reason::Limit { Refusal::Conflict } else { Refusal::PasskeyRefused }
-}
-
-/// The answer of a route that began a ceremony: its body, with the ceremony cookie (OA-17).
-fn begun<T: serde::Serialize>(state: &Shared, browser: &Browser, body: &T) -> Response {
-    let mut response = respond::body(StatusCode::OK, body);
-    response.headers_mut().insert(SET_COOKIE, browser.set_cookie(state.bounds.ceremony_lifetime.as_secs()));
-    response
 }
 
 /// The entry of a completed setup: by the operator, who has just proved they hold the new credential
@@ -303,19 +286,6 @@ async fn try_passkey_options(
     Ok(begun(state, &browser, &PasskeyRegistrationCeremony { ceremony_id, public_key }))
 }
 
-/// How many passkeys the operator has and whether the credential id is anyone's: what OA-67 is judged by.
-/// The statement that stores a passkey judges both again, last (OA-68).
-async fn room(state: &Shared, setup: &mut Setup, credential_id: Option<&[u8]>) -> Result<PasskeyRoom, Refusal> {
-    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
-    let credential_id_taken = match credential_id {
-        Some(credential_id) => setup.tx.passkey_by_credential(credential_id).await.map_err(failed)?.is_some(),
-        None => false,
-    };
-    let operator = setup.operator.id.clone();
-    let passkeys = setup.tx.sign_in_methods(&operator).await.map_err(failed)?.passkeys;
-    Ok(PasskeyRoom { credential_id_taken, passkeys, limit: state.bounds.passkeys_per_operator })
-}
-
 /// `POST /api/v1/setup/passkey`: takes the registration response. Accepted, it stores nothing: it becomes
 /// the candidate of a `setup_confirm` ceremony, whose request options come back (OA-30, OA-68).
 pub async fn passkey(
@@ -352,7 +322,7 @@ async fn try_passkey(
     // Read here only to learn which credential id to look up. The verifier reads the response again itself
     // and gives a response that cannot be read its reason.
     let named = RegistrationResponse::read(&request.credential).ok();
-    let room = room(state, &mut setup, named.as_ref().map(RegistrationResponse::raw_id)).await?;
+    let room = passkey_room(state, &mut setup.tx, &operator, named.as_ref().map(RegistrationResponse::raw_id)).await?;
     let check = RegistrationCheck {
         relying_party,
         now_ms,
@@ -418,7 +388,7 @@ async fn try_passkey_confirm(
         Some(CeremonyCarries::Candidate(candidate)) => Some(candidate.credential_id.clone()),
         _ => None,
     };
-    let room = room(state, &mut setup, candidate.as_deref()).await?;
+    let room = passkey_room(state, &mut setup.tx, &operator, candidate.as_deref()).await?;
     let check = AssertionCheck {
         relying_party,
         now_ms,
@@ -460,6 +430,8 @@ async fn try_passkey_confirm(
 
 #[cfg(test)]
 mod tests {
+    use ownrmm_proto::webauthn::Reason;
+
     use super::*;
 
     #[test]

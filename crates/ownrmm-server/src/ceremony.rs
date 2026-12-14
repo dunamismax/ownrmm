@@ -7,20 +7,23 @@
 
 use std::fmt;
 
-use axum::http::HeaderMap;
-use axum::http::header::HeaderValue;
-use ownrmm_db::credentials::RelyingParty;
+use axum::http::header::{HeaderValue, SET_COOKIE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use ownrmm_db::PlatformTx;
+use ownrmm_db::credentials::{PasskeyRoom, RelyingParty};
 use ownrmm_db::platform::{Operator, Passkey};
 use ownrmm_proto::api::{
-    AttestationPreference, PasskeyAuthenticatorSelection, PasskeyCreationOptions, PasskeyDescriptor, PasskeyParameters,
-    PasskeyRelyingParty, PasskeyRequestOptions, PasskeyUser, PublicKeyType, Requirement,
+    AttestationPreference, PasskeyAlgorithm, PasskeyAuthenticatorSelection, PasskeyCreationOptions, PasskeyDescriptor,
+    PasskeyParameters, PasskeyRelyingParty, PasskeyRequestOptions, PasskeyUser, PublicKeyType, Requirement,
 };
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode, sha256};
+use ownrmm_proto::webauthn::Reason;
 
 use crate::entropy::random_bytes;
-use crate::respond::Refusal;
-use crate::session::cookie_value;
-use crate::state::Bounds;
+use crate::respond::{self, Refusal};
+use crate::session::{cookie_value, database_refusal};
+use crate::state::{Bounds, Shared};
 
 /// The cookie's name. The `__Host-` prefix makes a browser accept it only with `Secure` and `Path=/` and with
 /// no `Domain`.
@@ -101,6 +104,50 @@ pub(crate) fn browser_for_beginning(headers: &HeaderMap) -> Result<Browser, Refu
         Some(browser) => Ok(browser),
         None => Ok(Browser::new(random_bytes().map_err(|_| Refusal::Internal)?)),
     }
+}
+
+/// The relying party, or `404` where the operator origin has none (OA-3).
+pub(crate) fn relying_party(state: &Shared) -> Result<&RelyingParty, Refusal> {
+    state.relying_party.as_ref().ok_or(Refusal::NotFound)
+}
+
+/// How a refused registration or confirmation is answered: `400 passkey_refused` without the reason, and
+/// `409` for an operator who has as many passkeys as they may (OA-69).
+pub(crate) fn passkey_refusal(reason: Reason) -> Refusal {
+    if reason == Reason::Limit { Refusal::Conflict } else { Refusal::PasskeyRefused }
+}
+
+/// The answer of a route that began a ceremony: its body, with the ceremony cookie (OA-17).
+pub(crate) fn begun<T: serde::Serialize>(state: &Shared, browser: &Browser, body: &T) -> Response {
+    let mut response = respond::body(StatusCode::OK, body);
+    response.headers_mut().insert(SET_COOKIE, browser.set_cookie(state.bounds.ceremony_lifetime.as_secs()));
+    response
+}
+
+/// The name of a passkey's algorithm as the API and the audit log write it (OA-71, OA-75).
+#[must_use]
+pub(crate) fn algorithm_name(algorithm: PasskeyAlgorithm) -> &'static str {
+    match algorithm {
+        PasskeyAlgorithm::Es256 => "ES256",
+        PasskeyAlgorithm::Rs256 => "RS256",
+    }
+}
+
+/// How many passkeys `operator` has and whether `credential_id` is anyone's: what OA-67 is judged by.
+/// The statement that stores a passkey judges both again, last (OA-68).
+pub(crate) async fn passkey_room(
+    state: &Shared,
+    tx: &mut PlatformTx,
+    operator: &Id,
+    credential_id: Option<&[u8]>,
+) -> Result<PasskeyRoom, Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let credential_id_taken = match credential_id {
+        Some(credential_id) => tx.passkey_by_credential(credential_id).await.map_err(failed)?.is_some(),
+        None => false,
+    };
+    let passkeys = tx.sign_in_methods(operator).await.map_err(failed)?.passkeys;
+    Ok(PasskeyRoom { credential_id_taken, passkeys, limit: state.bounds.passkeys_per_operator })
 }
 
 /// Whether text is a passkey's label: 1 to 64 bytes of UTF-8 with no control character (OA-21, OA-37).

@@ -9,6 +9,7 @@ pub(crate) mod authenticator;
 mod authority;
 mod baseline;
 pub(crate) mod client;
+mod factors;
 mod health;
 mod lifecycle;
 mod lifetime;

@@ -211,14 +211,20 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let cast = Cast::assemble(world).await;
         let parameter = format!("{{{TENANT_PARAMETER}}}");
         // A route that names an operator names one who exists, so that its handler's answer is its own and
-        // not the `404` of nobody.
+        // not the `404` of nobody. A passkey deletion names no passkey, so it changes nothing when allowed;
+        // the gate of an own-account route never answers `not_found` itself.
         let operator = format!("{{{}}}", crate::operators::OPERATOR_PARAMETER);
+        let passkey = format!("{{{}}}", crate::account::PASSKEY_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
             .map(|route| {
-                let path = route.path.replace(&parameter, cast.tenant_a.as_str());
-                (method_of(route.verb), path.replace(&operator, cast.auditor.id.as_str()), route.access)
+                let path = route
+                    .path
+                    .replace(&parameter, cast.tenant_a.as_str())
+                    .replace(&operator, cast.auditor.id.as_str())
+                    .replace(&passkey, "00000000-0000-4000-8000-000000000000");
+                (method_of(route.verb), path, route.access)
             })
             .collect();
         assert!(gated.iter().all(|(_, path, _)| !path.contains('{')), "a path parameter the walk does not fill");
@@ -226,7 +232,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         gated.sort_by_key(|(method, path, _)| (*method, path.as_str()) == ("DELETE", "/api/v1/session"));
         assert!(gated.len() >= 9, "the routes of P1.2 are in the table");
         let ask = |method: &'static str, path: String, cookie: Option<String>| async move {
-            // A body no handler accepts, so that nothing is changed by a request that gets through the gate.
+            // A body no credential-mutating handler accepts, so that no credential or audit entry is changed
+            // by a request that gets through the gate (beginning a ceremony accepts `{}` and changes none).
             let body = (method != "GET").then_some("{}");
             let reply = world.call(method, &path, cookie.as_deref(), body).await;
             let code = if reply.status >= 400 { error_code(&reply) } else { String::new() };
@@ -267,8 +274,17 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                         Grant::Yes if stale && row.step_up == StepUp::Always => {
                             assert_eq!((status, code.as_str()), (403, "step_up_required"), "{who}");
                         }
-                        // Allowed by the gate: the handler answers, and its answer is not the gate's.
-                        Grant::Yes => assert!(!GATE_REFUSALS.contains(&code.as_str()), "{who}: {status} {code}"),
+                        // Allowed by the gate: the handler answers, and its answer is not the gate's. Only
+                        // a tenant route's gate answers `not_found` (MT-65); a non-tenant route's `404`
+                        // comes from its handler.
+                        Grant::Yes => {
+                            let refused_by_gate = if row.section == Section::Tenant {
+                                GATE_REFUSALS.contains(&code.as_str())
+                            } else {
+                                matches!(code.as_str(), "unauthenticated" | "permission_denied" | "step_up_required")
+                            };
+                            assert!(!refused_by_gate, "{who}: {status} {code}");
+                        }
                         Grant::When(_) => assert_eq!((status, code.as_str()), (403, "permission_denied"), "{who}"),
                     }
                 }

@@ -168,9 +168,37 @@ impl<T: Ends> Change<T> {
     ///
     /// The gate's answer for a session that has ended or a proof that has gone stale, or a database
     /// failure. In every case the transaction is rolled back.
-    pub(crate) async fn commit(mut self, state: &Shared) -> Result<(), Refusal> {
+    pub(crate) async fn commit(self, state: &Shared) -> Result<(), Refusal> {
+        self.commit_checked(state, None).await
+    }
+
+    /// [`Change::commit`], and also checks that the ceremony this request finished is still within its
+    /// lifetime at the clock read after the last lock (OA-13, OA-77). The session's authority is judged
+    /// first, so a session that ended or a proof that went stale while waiting still gets the gate's
+    /// answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Change::commit`], and then `refusal` when the clock is outside `[begun_ms, expires_ms)`.
+    pub(crate) async fn commit_ceremony(
+        self,
+        state: &Shared,
+        begun_ms: u64,
+        expires_ms: u64,
+        refusal: Refusal,
+    ) -> Result<(), Refusal> {
+        self.commit_checked(state, Some((begun_ms, expires_ms, refusal))).await
+    }
+
+    async fn commit_checked(mut self, state: &Shared, ceremony: Option<(u64, u64, Refusal)>) -> Result<(), Refusal> {
         self.tx.lock_heads().await.map_err(|error| database_refusal(state, &error))?;
-        self.standing.at(state.wall.now_ms())?;
+        let now_ms = state.wall.now_ms();
+        self.standing.at(now_ms)?;
+        if let Some((begun_ms, expires_ms, refusal)) = ceremony
+            && (now_ms < begun_ms || now_ms >= expires_ms)
+        {
+            return Err(refusal);
+        }
         // From here the request's end cannot stop the commit or free the turn before its answer.
         self.tx.commit(state).await
     }
@@ -210,6 +238,25 @@ impl Signed {
         let standing = Standing { session, needs_step_up: false, limits: self.limits() };
         standing.at(now_ms)?;
         Ok(Change { tx, now_ms, standing })
+    }
+
+    /// Begins a transaction that only reads the platform's rows for a signed-in operator, on one snapshot,
+    /// and judges the session on that snapshot (MT-95, "Reads"). It takes no lock and no turn.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unauthenticated`] when the session has ended on the snapshot, or a database failure.
+    pub(crate) async fn read(&self, state: &Shared) -> Result<PlatformTx, Refusal> {
+        let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+        let mut tx = PlatformTx::begin_read(&state.db).await.map_err(failed)?;
+        let session = tx
+            .read_actor(&self.session.operator.id, &self.session.id)
+            .await
+            .map_err(failed)?
+            .ok_or(Refusal::Unauthenticated)?;
+        let standing = Standing { session, needs_step_up: false, limits: self.limits() };
+        standing.at(state.wall.now_ms())?;
+        Ok(tx)
     }
 }
 
