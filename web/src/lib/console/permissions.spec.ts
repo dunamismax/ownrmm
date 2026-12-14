@@ -2,15 +2,21 @@ import { describe, expect, it } from 'vitest';
 import type { AccountFactors, SessionInfo } from '#lib/api/types.ts';
 import {
 	canAddPasskey,
+	canArchiveTenant,
 	canCreateTenant,
+	canManageEnrollmentTokens,
 	canManageOperators,
+	canManageSites,
 	canManageTenantRoles,
 	canManageTotp,
 	canModifyOperatorAuthority,
 	canReadPlatformAudit,
 	canReadTenantAudit,
 	canRemovePasskey,
+	canRevokeDevice,
 	canSeeAnyAudit,
+	canSeeDevices,
+	canSeeEnrollmentTokens,
 	canSeeOperators,
 	effectiveTenantRole,
 	MAX_PASSKEYS,
@@ -95,6 +101,48 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(effectiveTenantRole(sa, 't-tech')).toBe('super_admin');
 		expect(canManageTenantRoles(sa, 't-tech')).toBe(true);
 		expect(canReadTenantAudit(sa, 't-tech')).toBe(true);
+	});
+
+	it('gates sites, enrollment tokens, device revocation and tenant archive by role and archived state (MT-7, MT-100)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canArchiveTenant(sa, false)).toBe(true);
+		expect(canArchiveTenant(sa, true)).toBe(false);
+		expect(canArchiveTenant(multi, false)).toBe(false);
+
+		// All roles in assigned tenant can see devices; foreign tenant cannot.
+		expect(canSeeDevices(multi, 't-admin')).toBe(true);
+		expect(canSeeDevices(multi, 't-tech')).toBe(true);
+		expect(canSeeDevices(multi, 't-audit')).toBe(true);
+		expect(canSeeDevices(multi, 't-other')).toBe(false);
+
+		// Only super_admin and tenant_admin see/manage sites, enrollment tokens, and device revocation.
+		expect(canManageSites(multi, 't-admin', false)).toBe(true);
+		expect(canSeeEnrollmentTokens(multi, 't-admin')).toBe(true);
+		expect(canManageEnrollmentTokens(multi, 't-admin', false)).toBe(true);
+		expect(canRevokeDevice(multi, 't-admin', false)).toBe(true);
+
+		expect(canManageSites(multi, 't-tech', false)).toBe(false);
+		expect(canSeeEnrollmentTokens(multi, 't-tech')).toBe(false);
+		expect(canManageEnrollmentTokens(multi, 't-tech', false)).toBe(false);
+		expect(canRevokeDevice(multi, 't-tech', false)).toBe(false);
+
+		expect(canManageSites(multi, 't-audit', false)).toBe(false);
+		expect(canSeeEnrollmentTokens(multi, 't-audit')).toBe(false);
+		expect(canManageEnrollmentTokens(multi, 't-audit', false)).toBe(false);
+		expect(canRevokeDevice(multi, 't-audit', false)).toBe(false);
+
+		// Archived tenant: super_admin keeps read access to tokens/devices, but all mutations are disabled.
+		expect(canSeeEnrollmentTokens(sa, 't-any')).toBe(true);
+		expect(canManageSites(sa, 't-any', true)).toBe(false);
+		expect(canManageEnrollmentTokens(sa, 't-any', true)).toBe(false);
+		expect(canRevokeDevice(sa, 't-any', true)).toBe(false);
+		expect(canManageTenantRoles(sa, 't-any', true)).toBe(false);
 	});
 
 	it('enforces OA-1, OA-38, OA-39 and OA-67 factor constraints', () => {

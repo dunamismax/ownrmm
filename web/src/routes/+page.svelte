@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { resolve } from '$app/paths';
 	import type { Role, TenantInfo } from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
@@ -8,6 +9,7 @@
 	} from '#lib/console/api.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import {
+		canArchiveTenant,
 		canCreateTenant,
 		canManageTenantRoles,
 		effectiveTenantRole,
@@ -36,6 +38,13 @@
 	let roleError = $state<string | null>(null);
 	let roleSuccess = $state<string | null>(null);
 
+	// Archive tenant confirmation dialog (super_admin only, irreversible per MT-7).
+	let archiveDialog: HTMLDialogElement | undefined = $state();
+	let archivingTenant = $state(false);
+	let archiveError = $state<string | null>(null);
+	let archiveSuccess = $state<string | null>(null);
+	let loadingMoreTenants = $state(false);
+
 	// Optional read-only session poll (GET /api/v1/session every 30s; never renews session per Q-45).
 	let pollingEnabled = $state(false);
 	let lastPollAt = $state<string | null>(null);
@@ -44,8 +53,17 @@
 	const session = $derived(consoleStore.session);
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
 	const showCreateTenant = $derived(canCreateTenant(session));
-	const showManageRoles = $derived(canManageTenantRoles(session, selectedTenantId));
+	const isSelectedArchived = $derived(
+		activeTenant?.archived ?? consoleStore.selectedTenant?.archived ?? false
+	);
+	const showManageRoles = $derived(
+		canManageTenantRoles(session, selectedTenantId, isSelectedArchived)
+	);
+	const showArchiveTenant = $derived(
+		selectedTenantId !== null && canArchiveTenant(session, isSelectedArchived)
+	);
 	const selectedRole = $derived(effectiveTenantRole(session, selectedTenantId));
+	const allSuperAdminTenants = $derived(consoleStore.superAdminTenants);
 
 	onMount(() => {
 		ready = true;
@@ -66,6 +84,9 @@
 			roleChoice = 'technician';
 			roleError = null;
 			roleSuccess = null;
+			archivingTenant = false;
+			archiveError = null;
+			archiveSuccess = null;
 			pollingEnabled = false;
 			lastPollAt = null;
 			return;
@@ -73,6 +94,8 @@
 		const tenantId = selectedTenantId;
 		roleError = null;
 		roleSuccess = null;
+		archiveError = null;
+		archiveSuccess = null;
 		const seq = ++tenantLoadSeq;
 		if (!tenantId) {
 			activeTenant = null;
@@ -179,6 +202,43 @@
 		}
 	}
 
+	async function handleConfirmArchive() {
+		const tenantId = selectedTenantId;
+		if (archivingTenant || !tenantId) return;
+		archiveDialog?.close();
+		archiveError = null;
+		archiveSuccess = null;
+		archivingTenant = true;
+		try {
+			const archived = await consoleStore.api.archiveTenant(tenantId);
+			if (consoleStore.selectedTenantId === tenantId) {
+				activeTenant = archived.tenant;
+			}
+			consoleStore.markTenantArchived(archived.tenant);
+			archiveSuccess = `Tenant "${archived.tenant.name}" archived (revoked ${archived.tokens_revoked} token(s), ${archived.devices_revoked} device(s), ${archived.jobs_revoked} job(s)).`;
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			archiveError =
+				error instanceof ConsoleApiError ? error.message : 'Could not archive the tenant.';
+		} finally {
+			archivingTenant = false;
+		}
+	}
+
+	async function handleLoadMoreTenants() {
+		if (loadingMoreTenants) return;
+		loadingMoreTenants = true;
+		try {
+			await consoleStore.loadMoreSuperAdminTenants();
+		} catch {
+			// Non-fatal pagination error.
+		} finally {
+			loadingMoreTenants = false;
+		}
+	}
+
 	async function refreshReadOnly() {
 		try {
 			const info = await consoleStore.refreshSession();
@@ -276,6 +336,35 @@
 				{#if tenantLoadError}
 					<div class="notice notice-critical" role="alert">{tenantLoadError}</div>
 				{/if}
+				{#if archiveError}
+					<div class="notice notice-critical" role="alert">{archiveError}</div>
+				{/if}
+				{#if archiveSuccess}
+					<div class="notice notice-ok" role="status">{archiveSuccess}</div>
+				{/if}
+
+				{#if activeTenant?.archived}
+					<div class="notice notice-warn" role="status">
+						This tenant is archived and read-only. All enrollment tokens and devices have been
+						revoked, and tenant roles no longer grant access.
+					</div>
+				{/if}
+
+				<div class="row-actions">
+					<a href={resolve('/devices')} class="button">Browse devices</a>
+					<a href={resolve('/software')} class="button">Search software</a>
+					<a href={resolve('/sites')} class="button">Sites &amp; tokens</a>
+					{#if showArchiveTenant && activeTenant}
+						<button
+							type="button"
+							class="button button-danger"
+							disabled={archivingTenant}
+							onclick={() => archiveDialog?.showModal()}
+						>
+							{archivingTenant ? 'Archiving…' : 'Archive tenant'}
+						</button>
+					{/if}
+				</div>
 
 				{#if showManageRoles && selectedTenantId}
 					<div class="subpanel">
@@ -355,7 +444,102 @@
 					</button>
 				</form>
 			</section>
+
+			{#if allSuperAdminTenants.length > 0}
+				<section class="section-grid" aria-labelledby="all-tenants-heading">
+					<div class="heading-row">
+						<h2 id="all-tenants-heading">All tenants</h2>
+						<button
+							type="button"
+							class="button"
+							onclick={() => void consoleStore.ensureSuperAdminTenants({ force: true })}
+						>
+							Refresh tenants
+						</button>
+					</div>
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						class="table-scroll"
+						role="region"
+						aria-labelledby="all-tenants-heading"
+						tabindex="0"
+					>
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th scope="col">Tenant</th>
+									<th scope="col">Status</th>
+									<th scope="col" class="numeric">Sites</th>
+									<th scope="col" class="numeric">Active devices</th>
+									<th scope="col">Action</th>
+								</tr>
+							</thead>
+							<tbody>
+								{#each allSuperAdminTenants as item (item.id)}
+									<tr aria-selected={item.id === selectedTenantId}>
+										<th scope="row">{item.name}</th>
+										<td>
+											<span class="badge {item.archived ? 'badge-warn' : 'badge-ok'}">
+												{item.archived ? 'Archived' : 'Active'}
+											</span>
+										</td>
+										<td class="numeric">{item.sites}</td>
+										<td class="numeric">{item.devices}</td>
+										<td>
+											<button
+												type="button"
+												class="button"
+												disabled={item.id === selectedTenantId}
+												onclick={() => consoleStore.switchTenant(item.id)}
+											>
+												{item.id === selectedTenantId ? 'Selected' : 'Select'}
+											</button>
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+					{#if consoleStore.superAdminTenantsNextCursor}
+						<div class="row-actions">
+							<button
+								type="button"
+								class="button"
+								disabled={loadingMoreTenants}
+								onclick={handleLoadMoreTenants}
+							>
+								{loadingMoreTenants ? 'Loading…' : 'Load more tenants'}
+							</button>
+						</div>
+					{/if}
+				</section>
+			{/if}
 		{/if}
+
+		<dialog bind:this={archiveDialog} class="dialog" aria-labelledby="archive-tenant-title">
+			<div class="section-grid">
+				<h2 id="archive-tenant-title">Archive tenant</h2>
+				<p>
+					Archiving <strong>{activeTenant?.name ?? 'this tenant'}</strong> is permanent and cannot be
+					undone. Every enrollment token and device in the tenant will be revoked immediately, all active
+					agent connections will close, unfinished jobs will end, and non-super-admin operators will lose
+					access.
+				</p>
+				<div class="row-actions">
+					<button type="button" class="button" onclick={() => archiveDialog?.close()}>
+						Cancel
+					</button>
+					<button
+						type="button"
+						class="button button-danger"
+						disabled={archivingTenant}
+						onclick={handleConfirmArchive}
+					>
+						Confirm archive
+					</button>
+				</div>
+			</div>
+		</dialog>
 	</ConsoleShell>
 {:else if consoleStore.status === 'loading'}
 	<main class="loading-page" data-ready={ready}>
@@ -447,5 +631,12 @@
 	.inline-form .field {
 		min-width: 14rem;
 		flex: 1 1 14rem;
+	}
+
+	.row-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem;
 	}
 </style>

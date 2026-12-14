@@ -112,6 +112,8 @@ export type IsolatedStack = {
 	origin: string;
 	operatorPort: number;
 	agentPort: number;
+	agentProxySecret: string;
+	agentOrigin: string;
 	operator: { email: string; name: string; password: string; totpSecret: string };
 	totp: TotpSequence;
 	stop: () => Promise<void>;
@@ -254,6 +256,8 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 		const operatorPort = await freePort();
 		const agentPort = await freePort();
 		const operatorSecret = randomBytes(24).toString('hex');
+		const agentSecret = randomBytes(24).toString('hex');
+		const agentOrigin = 'agent.localhost';
 		const tls = createDevelopmentCertificate();
 		// Bind an ephemeral loopback port FIRST so it is never released before startLoopbackOrigin
 		// listens on it (eliminates any TOCTOU port collision across parallel workers).
@@ -273,10 +277,10 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 			OWNRMM_MIGRATION_DATABASE_URL: migrationUrl,
 			OWNRMM_AGENT_LISTEN: `${HOST}:${agentPort}`,
 			OWNRMM_OPERATOR_LISTEN: `${HOST}:${operatorPort}`,
-			OWNRMM_AGENT_PROXY_SECRET: randomBytes(24).toString('hex'),
+			OWNRMM_AGENT_PROXY_SECRET: agentSecret,
 			OWNRMM_OPERATOR_PROXY_SECRET: operatorSecret,
 			OWNRMM_OPERATOR_ORIGIN: origin,
-			OWNRMM_AGENT_ORIGIN: 'agent.localhost',
+			OWNRMM_AGENT_ORIGIN: agentOrigin,
 			OWNRMM_SEALING_KEYS: `1:${randomBytes(32).toString('hex')}`
 		};
 
@@ -335,6 +339,8 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 			origin: started.origin,
 			operatorPort,
 			agentPort,
+			agentProxySecret: agentSecret,
+			agentOrigin,
 			operator: { ...operator, password, totpSecret },
 			totp: new TotpSequence(totpSecret),
 			stop: cleanup

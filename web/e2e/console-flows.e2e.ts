@@ -117,6 +117,17 @@ test.describe('role-gated controls (MT-5, MT-48, MT-64, OA-76)', () => {
 		};
 
 		await seedSignedIn(page, session);
+		await page.route('**/api/v1/tenants', (route) => {
+			if (route.request().method() !== 'GET') return route.fallback();
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					items: [{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 1, devices: 2 }],
+					next_cursor: null
+				})
+			});
+		});
 		await page.route(`**/api/v1/tenants/${TENANT_A}`, (route) =>
 			route.fulfill({
 				status: 200,
@@ -341,6 +352,20 @@ test.describe('step-up, duplicate prevention, and tenant switching', () => {
 		let releaseCreate!: () => void;
 		const createStarted = new Promise<void>((resolve) => {
 			page.route('**/api/v1/tenants', async (route) => {
+				if (route.request().method() === 'GET') {
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify({
+							items: [
+								{ id: TENANT_A, name: 'Alpha Org', archived: false, sites: 0, devices: 0 },
+								{ id: TENANT_B, name: 'Beta Org', archived: false, sites: 0, devices: 0 }
+							],
+							next_cursor: null
+						})
+					});
+					return;
+				}
 				if (route.request().method() !== 'POST') return route.fallback();
 				createCount += 1;
 				resolve();
@@ -484,6 +509,14 @@ test.describe('idle timeout and read-only activity renewal (Q-45, Q-77)', () => 
 				status: 200,
 				contentType: 'application/json',
 				body: JSON.stringify(session)
+			});
+		});
+		await page.route('**/api/v1/tenants', async (route) => {
+			if (route.request().method() !== 'GET') return route.fallback();
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: [], next_cursor: null })
 			});
 		});
 		await page.route('**/api/v1/session/activity', async (route) => {

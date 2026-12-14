@@ -1,13 +1,25 @@
 import type {
 	AccountFactors,
 	ApiError,
+	ArchivedTenant,
 	AuditEvent,
 	ChangeOperatorRequest,
 	ChangePasswordRequest,
 	ConfirmTotpRequest,
+	CreatedEnrollmentToken,
 	CreatedOperator,
+	CreateEnrollmentTokenRequest,
 	CreateOperatorRequest,
+	CreateSiteRequest,
 	CreateTenantRequest,
+	DeviceInfo,
+	DeviceInventory,
+	DeviceInventorySection,
+	DeviceSummary,
+	EnrollmentTokenInfo,
+	FleetDeviceInfo,
+	InventoryHistoryEntry,
+	InventorySection,
 	IssuedSetupToken,
 	IssueSetupTokenRequest,
 	OperatorInfo,
@@ -18,6 +30,7 @@ import type {
 	PasskeyRegistrationCeremony,
 	PasskeyRegistrationRequest,
 	PendingTotp,
+	RenameSiteRequest,
 	SessionInfo,
 	SetTenantRoleRequest,
 	SetupPasskeyConfirmRequest,
@@ -26,8 +39,11 @@ import type {
 	SetupPasswordRequest,
 	SetupRequest,
 	SignInRequest,
+	SiteInfo,
+	SoftwareSearchHit,
 	StepUpRequest,
-	TenantInfo
+	TenantInfo,
+	TenantSummary
 } from '#lib/api/types.ts';
 
 /**
@@ -109,6 +125,19 @@ type RequestOptions = {
 	tenantScoped?: boolean;
 	expectEmpty?: boolean;
 };
+
+function buildQuery(params: Record<string, string | boolean | undefined>): string {
+	const parts: string[] = [];
+	for (const [key, value] of Object.entries(params)) {
+		if (value === undefined) continue;
+		if (typeof value === 'boolean') {
+			parts.push(`${encodeURIComponent(key)}=${value ? 'true' : 'false'}`);
+		} else if (value !== '') {
+			parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+		}
+	}
+	return parts.length > 0 ? `?${parts.join('&')}` : '';
+}
 
 async function parseError(response: Response): Promise<ConsoleApiError> {
 	const retryHeader = response.headers.get('retry-after');
@@ -566,7 +595,16 @@ export class ApiClient {
 		});
 	}
 
-	// ---- Tenants & audit ----
+	// ---- Tenants, sites, enrollment tokens & audit ----
+
+	listTenants(after?: string): Promise<Page<TenantSummary>> {
+		const query = buildQuery({ after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants${query}`,
+			authenticated: true
+		});
+	}
 
 	createTenant(body: CreateTenantRequest): Promise<TenantInfo> {
 		return this.#send({
@@ -589,6 +627,19 @@ export class ApiClient {
 		});
 	}
 
+	archiveTenant(tenantId: string): Promise<ArchivedTenant> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/archive`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'archive this tenant',
+			submissionKey: `archive-tenant:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
 	setTenantRole(tenantId: string, body: SetTenantRoleRequest): Promise<void> {
 		return this.#send({
 			method: 'PUT',
@@ -603,8 +654,225 @@ export class ApiClient {
 		});
 	}
 
+	listSites(tenantId: string, after?: string): Promise<Page<SiteInfo>> {
+		const query = buildQuery({ after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/sites${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	getSite(tenantId: string, siteId: string): Promise<SiteInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createSite(tenantId: string, body: CreateSiteRequest): Promise<SiteInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/sites`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'create a site',
+			submissionKey: `create-site:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	renameSite(tenantId: string, siteId: string, body: RenameSiteRequest): Promise<SiteInfo> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'rename this site',
+			submissionKey: `rename-site:${siteId}`,
+			tenantScoped: true
+		});
+	}
+
+	deleteSite(tenantId: string, siteId: string): Promise<void> {
+		return this.#send({
+			method: 'DELETE',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}`,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'delete this site',
+			submissionKey: `delete-site:${siteId}`,
+			tenantScoped: true,
+			expectEmpty: true
+		});
+	}
+
+	listEnrollmentTokens(
+		tenantId: string,
+		options: { siteId?: string; after?: string } = {}
+	): Promise<Page<EnrollmentTokenInfo>> {
+		const query = buildQuery({ site_id: options.siteId, after: options.after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/enrollment-tokens${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createEnrollmentToken(
+		tenantId: string,
+		body: CreateEnrollmentTokenRequest
+	): Promise<CreatedEnrollmentToken> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/enrollment-tokens`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'create an enrollment token',
+			submissionKey: `create-enrollment-token:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	revokeEnrollmentToken(tenantId: string, tokenId: string): Promise<EnrollmentTokenInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/enrollment-tokens/${encodeURIComponent(tokenId)}/revoke`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'revoke this enrollment token',
+			submissionKey: `revoke-enrollment-token:${tokenId}`,
+			tenantScoped: true
+		});
+	}
+
+	// ---- Fleet, devices & endpoint inventory ----
+
+	listFleetDevices(
+		options: { includeRevoked?: boolean; after?: string } = {}
+	): Promise<Page<FleetDeviceInfo>> {
+		const query = buildQuery({
+			include_revoked: options.includeRevoked ? true : undefined,
+			after: options.after
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/fleet/devices${query}`,
+			authenticated: true
+		});
+	}
+
+	listTenantDevices(
+		tenantId: string,
+		options: { siteId?: string; includeRevoked?: boolean; after?: string } = {}
+	): Promise<Page<DeviceSummary>> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			include_revoked: options.includeRevoked ? true : undefined,
+			after: options.after
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	getDevice(tenantId: string, deviceId: string): Promise<DeviceInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	revokeDevice(tenantId: string, deviceId: string): Promise<DeviceInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/revoke`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'revoke this device',
+			submissionKey: `revoke-device:${deviceId}`,
+			tenantScoped: true
+		});
+	}
+
+	getDeviceInventory(tenantId: string, deviceId: string): Promise<DeviceInventory> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/inventory`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	getDeviceInventorySection(
+		tenantId: string,
+		deviceId: string,
+		section: InventorySection
+	): Promise<DeviceInventorySection> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/inventory/${encodeURIComponent(section)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	listDeviceInventoryHistory(
+		tenantId: string,
+		deviceId: string,
+		section: InventorySection,
+		after?: string
+	): Promise<Page<InventoryHistoryEntry>> {
+		const query = buildQuery({ after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/inventory/${encodeURIComponent(section)}/history${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	searchTenantSoftware(
+		tenantId: string,
+		options: {
+			name?: string;
+			version?: string;
+			siteId?: string;
+			includeRevoked?: boolean;
+			after?: string;
+		} = {}
+	): Promise<Page<SoftwareSearchHit>> {
+		const query = buildQuery({
+			name: options.name,
+			version: options.version,
+			site_id: options.siteId,
+			include_revoked: options.includeRevoked ? true : undefined,
+			after: options.after
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/inventory/software${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
 	listTenantAudit(tenantId: string, after?: string): Promise<Page<AuditEvent>> {
-		const query = after ? `?after=${encodeURIComponent(after)}` : '';
+		const query = buildQuery({ after });
 		return this.#send({
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/audit${query}`,
@@ -614,7 +882,7 @@ export class ApiClient {
 	}
 
 	listPlatformAudit(after?: string): Promise<Page<AuditEvent>> {
-		const query = after ? `?after=${encodeURIComponent(after)}` : '';
+		const query = buildQuery({ after });
 		return this.#send({ method: 'GET', path: `/api/v1/audit${query}`, authenticated: true });
 	}
 }

@@ -101,6 +101,9 @@ test('every response carries the security headers', async ({ request }) => {
 	for (const path of [
 		'/',
 		'/setup',
+		'/devices',
+		'/software',
+		'/sites',
 		'/operators',
 		'/account',
 		'/audit',

@@ -326,6 +326,32 @@
 			</div>
 		</dialog>
 	</section>
+
+	<section aria-labelledby="tabs-and-kv">
+		<h2 id="tabs-and-kv">Tabs and key-value metadata</h2>
+		<p>Section tabs mark the active panel, and key-value grids show structured device details.</p>
+		<div class="specimens">
+			<div class="tabs" role="tablist" aria-label="Sample device sections">
+				<button type="button" class="tab" role="tab" aria-selected="true">Hardware</button>
+				<button type="button" class="tab" role="tab" aria-selected="false">Services</button>
+				<button type="button" class="tab" role="tab" aria-selected="false">Software</button>
+			</div>
+			<dl class="panel kv-grid">
+				<div class="kv-item">
+					<dt class="kv-label">Model</dt>
+					<dd class="kv-value">ThinkCentre M70q (synthetic)</dd>
+				</div>
+				<div class="kv-item">
+					<dt class="kv-label">Memory</dt>
+					<dd class="kv-value">16.0 GiB</dd>
+				</div>
+				<div class="kv-item">
+					<dt class="kv-label">TPM</dt>
+					<dd class="kv-value">2.0</dd>
+				</div>
+			</dl>
+		</div>
+	</section>
 </main>
 
 <style>

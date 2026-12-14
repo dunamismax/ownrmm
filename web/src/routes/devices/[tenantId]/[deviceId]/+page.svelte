@@ -1,0 +1,1539 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import type {
+		DeviceInfo,
+		DeviceInventory,
+		InventoryHistoryEntry,
+		InventorySection,
+		Observed,
+		SiteInfo,
+		TenantInfo
+	} from '#lib/api/types.ts';
+	import {
+		ConsoleApiError,
+		DuplicateSubmissionError,
+		RequestCancelledError
+	} from '#lib/console/api.ts';
+	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
+	import {
+		activationLabel,
+		adapterKindLabel,
+		adapterStatusBadge,
+		badgeClass,
+		bitLockerSummary,
+		deviceStatus,
+		esuStatusBadge,
+		firmwareLabel,
+		formatDateTime,
+		formatKib,
+		formatUtcDate,
+		joinKindLabel,
+		observationBadge,
+		readinessCheckBadge,
+		ringLabel,
+		secureBootServicingLabel,
+		serviceStartTypeLabel,
+		serviceStateBadge,
+		shortId,
+		smartBadge,
+		timeSourceLabel,
+		triStateBadge
+	} from '#lib/console/format.ts';
+	import { canRevokeDevice } from '#lib/console/permissions.ts';
+	import SignInView from '#lib/console/SignInView.svelte';
+	import { consoleStore } from '#lib/console/store.svelte.ts';
+
+	const LIVE_POLL_MS = 2_500;
+
+	type TabId =
+		'hardware' | 'os' | 'network' | 'software' | 'services' | 'accounts' | 'capabilities';
+
+	const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
+		{ id: 'hardware', label: 'Hardware' },
+		{ id: 'os', label: 'OS & readiness' },
+		{ id: 'network', label: 'Network' },
+		{ id: 'software', label: 'Software' },
+		{ id: 'services', label: 'Services' },
+		{ id: 'accounts', label: 'Accounts' },
+		{ id: 'capabilities', label: 'Capabilities' }
+	];
+
+	let ready = $state(false);
+	let activeTab = $state<TabId>('services');
+	let liveUpdates = $state(true);
+
+	let tenantInfo = $state<TenantInfo | null>(null);
+	let sites = $state<SiteInfo[]>([]);
+	let device = $state<DeviceInfo | null>(null);
+	let inventory = $state<DeviceInventory | null>(null);
+	let loading = $state(false);
+	let errorMessage = $state<string | null>(null);
+	let actionNotice = $state<string | null>(null);
+	let actionError = $state<string | null>(null);
+	let lastUpdatedAt = $state<string | null>(null);
+
+	// Client-side filters for large per-device software and services tables.
+	let softwareFilter = $state('');
+	let serviceFilter = $state('');
+
+	// Revoke device confirmation dialog
+	let revokeDialog: HTMLDialogElement | undefined = $state();
+	let revoking = $state(false);
+
+	// Section history drawer
+	let historySection = $state<InventorySection | null>(null);
+	let historyEntries = $state<InventoryHistoryEntry[]>([]);
+	let historyNextCursor = $state<string | null>(null);
+	let loadingHistory = $state(false);
+	let historyError = $state<string | null>(null);
+
+	let loadSeq = 0;
+	let historySeq = 0;
+	let syncedRouteTenantId: string | null = null;
+
+	const routeTenantId = $derived(page.params.tenantId ?? '');
+	const routeDeviceId = $derived(page.params.deviceId ?? '');
+	const session = $derived(consoleStore.session);
+	const siteName = $derived(
+		device ? (sites.find((s) => s.id === device?.site_id)?.name ?? shortId(device.site_id)) : '—'
+	);
+	const allowRevoke = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			canRevokeDevice(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
+	const awaitingFirstInventory = $derived(
+		inventory !== null &&
+			inventory.hardware === null &&
+			inventory.os === null &&
+			inventory.network === null &&
+			inventory.software === null &&
+			inventory.services === null &&
+			inventory.accounts === null &&
+			inventory.readiness === null
+	);
+
+	const filteredPackages = $derived.by(() => {
+		const pkgs = inventory?.software?.data.packages.value ?? [];
+		const q = softwareFilter.trim().toLowerCase();
+		if (q === '') return pkgs;
+		return pkgs.filter(
+			(pkg) =>
+				pkg.name.toLowerCase().includes(q) ||
+				pkg.version.toLowerCase().includes(q) ||
+				(pkg.publisher?.toLowerCase().includes(q) ?? false)
+		);
+	});
+
+	const filteredServices = $derived.by(() => {
+		const list = inventory?.services?.data.services.value ?? [];
+		const q = serviceFilter.trim().toLowerCase();
+		if (q === '') return list;
+		return list.filter(
+			(svc) =>
+				svc.name.toLowerCase().includes(q) ||
+				svc.display_name.toLowerCase().includes(q) ||
+				svc.state.toLowerCase().includes(q)
+		);
+	});
+
+	const capabilityEntries = $derived(
+		device ? Object.entries(device.capabilities).sort(([a], [b]) => a.localeCompare(b)) : []
+	);
+
+	onMount(() => {
+		ready = true;
+		void consoleStore.ensureLoaded({ forceCheck: true });
+	});
+
+	// If the operator switches to another tenant in the top bar while viewing this device, return to
+	// /devices immediately so no previous-tenant device stays on screen.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in') return;
+		const currentSelected = consoleStore.selectedTenantId;
+		if (
+			syncedRouteTenantId === routeTenantId &&
+			currentSelected !== null &&
+			currentSelected !== routeTenantId
+		) {
+			void goto(resolve('/devices'));
+		}
+	});
+
+	// Load device metadata, inventory, tenant info, and sites when route parameters change.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in') {
+			loadSeq += 1;
+			historySeq += 1;
+			syncedRouteTenantId = null;
+			tenantInfo = null;
+			sites = [];
+			device = null;
+			inventory = null;
+			loading = false;
+			errorMessage = null;
+			actionNotice = null;
+			actionError = null;
+			historySection = null;
+			historyEntries = [];
+			historyNextCursor = null;
+			return;
+		}
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (tenantId === '' || deviceId === '') return;
+
+		if (
+			consoleStore.selectedTenantId !== tenantId &&
+			consoleStore.tenants.some((t) => t.tenant_id === tenantId)
+		) {
+			consoleStore.switchTenant(tenantId);
+		}
+		syncedRouteTenantId = tenantId;
+
+		tenantInfo = null;
+		sites = [];
+		device = null;
+		inventory = null;
+		errorMessage = null;
+		actionNotice = null;
+		actionError = null;
+		historySection = null;
+		historyEntries = [];
+		historyNextCursor = null;
+		void loadDeviceAndInventory(tenantId, deviceId, false);
+	});
+
+	// Live presence poll: read-only GET of device metadata (never renews session, Q-45).
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in' || !liveUpdates) return;
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (tenantId === '' || deviceId === '') return;
+
+		const timer = window.setInterval(() => {
+			if (document.hidden || loading) return;
+			void pollDeviceStatus(tenantId, deviceId);
+		}, LIVE_POLL_MS);
+		return () => window.clearInterval(timer);
+	});
+
+	async function loadDeviceAndInventory(tenantId: string, deviceId: string, silent: boolean) {
+		const seq = ++loadSeq;
+		if (!silent) {
+			loading = true;
+			errorMessage = null;
+		}
+		try {
+			const [dev, inv, tInfo, sitePage] = await Promise.all([
+				consoleStore.api.getDevice(tenantId, deviceId),
+				consoleStore.api.getDeviceInventory(tenantId, deviceId),
+				consoleStore.api.getTenant(tenantId).catch(() => null),
+				consoleStore.api.listSites(tenantId).catch(() => ({ items: [], next_cursor: null }))
+			]);
+			if (seq !== loadSeq || routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			device = dev;
+			inventory = inv;
+			if (tInfo) tenantInfo = tInfo;
+			sites = sitePage.items;
+			errorMessage = null;
+			lastUpdatedAt = new Date().toLocaleTimeString();
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (seq !== loadSeq) return;
+			if (!silent) {
+				errorMessage =
+					error instanceof ConsoleApiError && error.status === 404
+						? 'Device not found in this tenant.'
+						: error instanceof ConsoleApiError
+							? error.message
+							: 'Could not load device details.';
+			}
+		} finally {
+			if (!silent && seq === loadSeq) {
+				loading = false;
+			}
+		}
+	}
+
+	async function pollDeviceStatus(tenantId: string, deviceId: string) {
+		const seq = loadSeq;
+		try {
+			const dev = await consoleStore.api.getDevice(tenantId, deviceId);
+			if (seq !== loadSeq || routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			device = dev;
+			lastUpdatedAt = new Date().toLocaleTimeString();
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+		}
+	}
+
+	async function handleConfirmRevoke() {
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (revoking || !tenantId || !deviceId) return;
+		revokeDialog?.close();
+		actionError = null;
+		actionNotice = null;
+		revoking = true;
+		try {
+			const updated = await consoleStore.api.revokeDevice(tenantId, deviceId);
+			if (routeTenantId === tenantId && routeDeviceId === deviceId) {
+				device = updated;
+			}
+			actionNotice =
+				'Device revoked. Any active connection was closed and unfinished jobs were ended.';
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			actionError =
+				error instanceof ConsoleApiError ? error.message : 'Could not revoke this device.';
+		} finally {
+			revoking = false;
+		}
+	}
+
+	async function openHistory(section: InventorySection, after?: string) {
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (!tenantId || !deviceId) return;
+		const seq = ++historySeq;
+		historySection = section;
+		if (!after) {
+			historyEntries = [];
+			historyNextCursor = null;
+		}
+		loadingHistory = true;
+		historyError = null;
+		try {
+			const pageResult = await consoleStore.api.listDeviceInventoryHistory(
+				tenantId,
+				deviceId,
+				section,
+				after
+			);
+			if (seq !== historySeq || routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			if (after) {
+				const seen = new Set(historyEntries.map((item) => item.id));
+				historyEntries = [
+					...historyEntries,
+					...pageResult.items.filter((item) => !seen.has(item.id))
+				];
+			} else {
+				historyEntries = pageResult.items;
+			}
+			historyNextCursor = pageResult.next_cursor;
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (seq !== historySeq) return;
+			historyError =
+				error instanceof ConsoleApiError ? error.message : 'Could not load inventory history.';
+		} finally {
+			if (seq === historySeq) {
+				loadingHistory = false;
+			}
+		}
+	}
+
+	function handleTabKeydown(event: KeyboardEvent, index: number) {
+		let nextIndex: number | null = null;
+		if (event.key === 'ArrowRight') nextIndex = (index + 1) % TABS.length;
+		else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + TABS.length) % TABS.length;
+		else if (event.key === 'Home') nextIndex = 0;
+		else if (event.key === 'End') nextIndex = TABS.length - 1;
+		if (nextIndex === null) return;
+		event.preventDefault();
+		const target = TABS[nextIndex];
+		if (!target) return;
+		activeTab = target.id;
+		const el = document.getElementById(`device-tab-${target.id}`);
+		el?.focus();
+	}
+
+	function observedText(obs: Observed<string>): string {
+		if ((obs.status === 'ok' || obs.status === 'partial') && obs.value !== undefined) {
+			return obs.value;
+		}
+		const label = observationBadge(obs.status).label;
+		return obs.detail ? `${label}: ${obs.detail}` : label;
+	}
+</script>
+
+<svelte:head>
+	<title>{device?.hostname ? `${device.hostname} · ` : ''}Device · OwnRMM</title>
+</svelte:head>
+
+{#if consoleStore.status === 'signed_in' && session}
+	<ConsoleShell current="/devices">
+		<div class="breadcrumb">
+			<a href={resolve('/devices')}>&larr; Back to devices</a>
+		</div>
+
+		{#if errorMessage}
+			<div class="notice notice-critical" role="alert">{errorMessage}</div>
+		{:else if loading && !device}
+			<p class="text-muted" role="status">Loading device details…</p>
+		{:else if device}
+			{@const status = deviceStatus(device)}
+			<section class="panel section-grid" aria-labelledby="device-heading">
+				<div class="heading-row">
+					<div>
+						<div class="title-row">
+							<h1 id="device-heading">
+								{device.hostname ?? `Unnamed (${shortId(device.id)})`}
+							</h1>
+							<span class={badgeClass(status.tone)} role="status">{status.label}</span>
+						</div>
+						<p class="text-muted">
+							Device ID <code>{device.id}</code>
+							{#if tenantInfo}
+								· Tenant <strong>{tenantInfo.name}</strong>
+							{/if}
+						</p>
+					</div>
+
+					<div class="row-actions">
+						<button
+							type="button"
+							class="button"
+							disabled={loading}
+							onclick={() => void loadDeviceAndInventory(routeTenantId, routeDeviceId, false)}
+						>
+							Refresh
+						</button>
+						<label class="check">
+							<input type="checkbox" bind:checked={liveUpdates} />
+							Live status
+						</label>
+						{#if allowRevoke}
+							<button
+								type="button"
+								class="button button-danger"
+								disabled={revoking}
+								onclick={() => revokeDialog?.showModal()}
+							>
+								{revoking ? 'Revoking…' : 'Revoke device'}
+							</button>
+						{/if}
+					</div>
+				</div>
+
+				{#if actionError}
+					<div class="notice notice-critical" role="alert">{actionError}</div>
+				{/if}
+				{#if actionNotice}
+					<div class="notice notice-ok" role="status">{actionNotice}</div>
+				{/if}
+
+				{#if !device.connected && device.revoked_ms === null}
+					<div class="notice notice-info" role="status">
+						This device is currently offline. Inventory below shows the last state observed before
+						it disconnected (last seen: {formatDateTime(device.last_seen_ms)}).
+					</div>
+				{/if}
+
+				{#if awaitingFirstInventory}
+					<div class="notice notice-info" role="status">
+						Awaiting first inventory — this device is enrolled and has not yet reported its initial
+						inventory sections.
+					</div>
+				{/if}
+
+				<dl class="kv-grid">
+					<div class="kv-item">
+						<dt class="kv-label">Site</dt>
+						<dd class="kv-value">{siteName}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Update ring</dt>
+						<dd class="kv-value">{ringLabel(device.ring)}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Operating system</dt>
+						<dd class="kv-value">
+							{#if device.os_family}
+								{device.os_family}{device.os_version ? ` ${device.os_version}` : ''}{device.arch
+									? ` (${device.arch})`
+									: ''}
+							{:else}
+								Not reported yet
+							{/if}
+						</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Agent version</dt>
+						<dd class="kv-value">
+							{#if device.agent_version}
+								<code>{device.agent_version}</code>
+							{:else}
+								—
+							{/if}
+						</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Enrolled</dt>
+						<dd class="kv-value">{formatDateTime(device.enrolled_ms)}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Last seen</dt>
+						<dd class="kv-value">
+							{formatDateTime(device.last_seen_ms)}{lastUpdatedAt
+								? ` (checked ${lastUpdatedAt})`
+								: ''}
+						</dd>
+					</div>
+					{#if device.revoked_ms !== null}
+						<div class="kv-item">
+							<dt class="kv-label">Revoked</dt>
+							<dd class="kv-value">{formatDateTime(device.revoked_ms)}</dd>
+						</div>
+					{/if}
+					{#if device.last_protocol_version !== null}
+						<div class="kv-item">
+							<dt class="kv-label">Protocol</dt>
+							<dd class="kv-value"><code>v{device.last_protocol_version}</code></dd>
+						</div>
+					{/if}
+				</dl>
+			</section>
+
+			<section class="section-grid" aria-label="Device inventory">
+				<div class="tabs" role="tablist" aria-label="Inventory sections">
+					{#each TABS as tab, index (tab.id)}
+						<button
+							id="device-tab-{tab.id}"
+							type="button"
+							class="tab"
+							role="tab"
+							aria-selected={activeTab === tab.id}
+							aria-controls="device-tabpanel-{tab.id}"
+							tabindex={activeTab === tab.id ? 0 : -1}
+							onclick={() => {
+								activeTab = tab.id;
+							}}
+							onkeydown={(event) => handleTabKeydown(event, index)}
+						>
+							{tab.label}
+						</button>
+					{/each}
+				</div>
+
+				{#if activeTab === 'services'}
+					{@const snap = inventory?.services ?? null}
+					<div
+						id="device-tabpanel-services"
+						role="tabpanel"
+						aria-labelledby="device-tab-services"
+						class="panel section-grid"
+					>
+						<div class="heading-row">
+							<div>
+								<h2>Services</h2>
+								{#if snap}
+									<p class="field-hint">
+										{#if !device.connected}
+											Last observed while offline ·
+										{/if}
+										Collected {formatDateTime(snap.collected_at_ms)} ({timeSourceLabel(
+											snap.time_source
+										)}) · Received {formatDateTime(snap.received_at_ms)} · Gen {snap.generation}
+									</p>
+								{/if}
+							</div>
+							{#if snap}
+								<button type="button" class="button" onclick={() => void openHistory('services')}>
+									View history
+								</button>
+							{/if}
+						</div>
+
+						{#if !snap}
+							<p class="text-muted">Awaiting first inventory for services.</p>
+						{:else}
+							{#if snap.data.services.status !== 'ok'}
+								{@const badge = observationBadge(snap.data.services.status)}
+								<div class="notice notice-warn" role="status">
+									<span class={badgeClass(badge.tone)}>{badge.label}</span>
+									{#if snap.data.services.detail}
+										<span>{snap.data.services.detail}</span>
+									{/if}
+								</div>
+							{/if}
+
+							{#if snap.data.services.value}
+								<div class="field filter-input">
+									<label for="device-service-filter">Filter services</label>
+									<input
+										id="device-service-filter"
+										type="text"
+										autocomplete="off"
+										placeholder="Filter by service name, display name or state"
+										bind:value={serviceFilter}
+									/>
+								</div>
+
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<div class="table-scroll" role="region" aria-label="Observed services" tabindex="0">
+									<table class="data-table">
+										<thead>
+											<tr>
+												<th scope="col">Service</th>
+												<th scope="col">Display name</th>
+												<th scope="col">State</th>
+												<th scope="col">Start type</th>
+												<th scope="col">Account</th>
+												<th scope="col">Executable</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each filteredServices as svc (svc.name)}
+												{@const st = serviceStateBadge(svc.state)}
+												<tr>
+													<th scope="row"><code>{svc.name}</code></th>
+													<td>{svc.display_name || '—'}</td>
+													<td><span class={badgeClass(st.tone)}>{st.label}</span></td>
+													<td>{serviceStartTypeLabel(svc.start_type)}</td>
+													<td>{svc.account ?? '—'}</td>
+													<td>
+														{#if svc.executable_path}
+															<code>{svc.executable_path}</code>
+														{:else}
+															<span class="text-muted">—</span>
+														{/if}
+													</td>
+												</tr>
+											{:else}
+												<tr>
+													<td colspan="6" class="text-muted">No services match this filter.</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{/if}
+						{/if}
+					</div>
+				{:else if activeTab === 'software'}
+					{@const snap = inventory?.software ?? null}
+					<div
+						id="device-tabpanel-software"
+						role="tabpanel"
+						aria-labelledby="device-tab-software"
+						class="panel section-grid"
+					>
+						<div class="heading-row">
+							<div>
+								<h2>Installed software</h2>
+								{#if snap}
+									<p class="field-hint">
+										Collected {formatDateTime(snap.collected_at_ms)} ({timeSourceLabel(
+											snap.time_source
+										)}) · Received {formatDateTime(snap.received_at_ms)} · Gen {snap.generation}
+									</p>
+								{/if}
+							</div>
+							{#if snap}
+								<button type="button" class="button" onclick={() => void openHistory('software')}>
+									View history
+								</button>
+							{/if}
+						</div>
+
+						{#if !snap}
+							<p class="text-muted">Awaiting first inventory for installed software.</p>
+						{:else}
+							{@const unloadedBadge = observationBadge(snap.data.unloaded_profiles.status)}
+							<p class="field-hint">
+								Unloaded user profiles:
+								<span class={badgeClass(unloadedBadge.tone)}>{unloadedBadge.label}</span>
+								({snap.data.unloaded_profiles.scanned_count} scanned,
+								{snap.data.unloaded_profiles.failed_count} failed{snap.data.unloaded_profiles.detail
+									? ` · ${snap.data.unloaded_profiles.detail}`
+									: ''})
+							</p>
+
+							{#if snap.data.packages.status !== 'ok'}
+								{@const badge = observationBadge(snap.data.packages.status)}
+								<div class="notice notice-warn" role="status">
+									<span class={badgeClass(badge.tone)}>{badge.label}</span>
+									{#if snap.data.packages.detail}
+										<span>{snap.data.packages.detail}</span>
+									{/if}
+								</div>
+							{/if}
+
+							{#if snap.data.packages.value}
+								<div class="field filter-input">
+									<label for="device-software-filter">Filter packages</label>
+									<input
+										id="device-software-filter"
+										type="text"
+										autocomplete="off"
+										placeholder="Filter by product name, version or publisher"
+										bind:value={softwareFilter}
+									/>
+								</div>
+
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<div
+									class="table-scroll"
+									role="region"
+									aria-label="Installed software packages"
+									tabindex="0"
+								>
+									<table class="data-table">
+										<thead>
+											<tr>
+												<th scope="col">Name</th>
+												<th scope="col">Version</th>
+												<th scope="col">Publisher</th>
+												<th scope="col">Scope</th>
+												<th scope="col">Source</th>
+												<th scope="col" class="numeric">Installed</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each filteredPackages as pkg, idx (`${pkg.name}|${pkg.version}|${pkg.scope}|${pkg.account_sid ?? ''}|${idx}`)}
+												<tr>
+													<th scope="row">{pkg.name}</th>
+													<td><code>{pkg.version || '—'}</code></td>
+													<td>{pkg.publisher ?? '—'}</td>
+													<td>
+														{pkg.scope} ({pkg.arch}){pkg.account_name
+															? ` · ${pkg.account_name}`
+															: ''}
+													</td>
+													<td><code>{pkg.source}</code></td>
+													<td class="numeric">{formatUtcDate(pkg.install_date_ms)}</td>
+												</tr>
+											{:else}
+												<tr>
+													<td colspan="6" class="text-muted">No packages match this filter.</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{/if}
+						{/if}
+					</div>
+				{:else if activeTab === 'hardware'}
+					{@const snap = inventory?.hardware ?? null}
+					<div
+						id="device-tabpanel-hardware"
+						role="tabpanel"
+						aria-labelledby="device-tab-hardware"
+						class="panel section-grid"
+					>
+						<div class="heading-row">
+							<div>
+								<h2>Hardware</h2>
+								{#if snap}
+									<p class="field-hint">
+										Collected {formatDateTime(snap.collected_at_ms)} ({timeSourceLabel(
+											snap.time_source
+										)}) · Received {formatDateTime(snap.received_at_ms)} · Gen {snap.generation}
+									</p>
+								{/if}
+							</div>
+							{#if snap}
+								<button type="button" class="button" onclick={() => void openHistory('hardware')}>
+									View history
+								</button>
+							{/if}
+						</div>
+
+						{#if !snap}
+							<p class="text-muted">Awaiting first inventory for hardware.</p>
+						{:else}
+							<dl class="kv-grid">
+								<div class="kv-item">
+									<dt class="kv-label">Manufacturer</dt>
+									<dd class="kv-value">{observedText(snap.data.manufacturer)}</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Model</dt>
+									<dd class="kv-value">{observedText(snap.data.model)}</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Serial number</dt>
+									<dd class="kv-value"><code>{observedText(snap.data.serial_number)}</code></dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">BIOS / UEFI</dt>
+									<dd class="kv-value">
+										{#if snap.data.bios.value}
+											{snap.data.bios.value.vendor}
+											<code>{snap.data.bios.value.version}</code>
+											{#if snap.data.bios.value.release_date_ms}
+												({formatUtcDate(snap.data.bios.value.release_date_ms)})
+											{/if}
+										{:else}
+											{observationBadge(snap.data.bios.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">CPU</dt>
+									<dd class="kv-value">
+										{#if snap.data.cpu.value}
+											{snap.data.cpu.value.name} ({snap.data.cpu.value.physical_cores}C /
+											{snap.data.cpu.value.logical_cores}T, {snap.data.cpu.value.arch})
+										{:else}
+											{observationBadge(snap.data.cpu.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Memory</dt>
+									<dd class="kv-value">
+										{#if snap.data.memory.value}
+											{formatKib(snap.data.memory.value.total_kib)}
+											{#if snap.data.memory.value.slots_total !== undefined}
+												({snap.data.memory.value.slots_used ?? '?'} /
+												{snap.data.memory.value.slots_total} DIMMs)
+											{/if}
+										{:else}
+											{observationBadge(snap.data.memory.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">TPM</dt>
+									<dd class="kv-value">
+										{#if snap.data.tpm.value}
+											{snap.data.tpm.value.present
+												? `Present (${snap.data.tpm.value.spec_version ?? 'unknown version'}, enabled: ${snap.data.tpm.value.enabled})`
+												: 'Not present'}
+										{:else}
+											{observationBadge(snap.data.tpm.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Firmware &amp; Secure Boot</dt>
+									<dd class="kv-value">
+										{#if snap.data.firmware.value}
+											{firmwareLabel(snap.data.firmware.value.kind)} · Capable:
+											{snap.data.firmware.value.secure_boot_capable} · Enabled:
+											{snap.data.firmware.value.secure_boot_enabled}
+										{:else}
+											{observationBadge(snap.data.firmware.status).label}
+										{/if}
+									</dd>
+								</div>
+							</dl>
+
+							<h3>Physical disks</h3>
+							{#if snap.data.disks.value && snap.data.disks.value.length > 0}
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<div class="table-scroll" role="region" aria-label="Physical disks" tabindex="0">
+									<table class="data-table">
+										<thead>
+											<tr>
+												<th scope="col">Model</th>
+												<th scope="col">Interface</th>
+												<th scope="col">Media</th>
+												<th scope="col" class="numeric">Size</th>
+												<th scope="col">SMART</th>
+												<th scope="col">Serial</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each snap.data.disks.value as disk (disk.device_id)}
+												{@const sm = smartBadge(disk.smart_status)}
+												<tr>
+													<th scope="row">{disk.model}</th>
+													<td>{disk.interface_type}</td>
+													<td>{disk.media_type}</td>
+													<td class="numeric">{formatKib(disk.size_kib)}</td>
+													<td>
+														<span class={badgeClass(sm.tone)}>{sm.label}</span>
+														{#if disk.smart_detail}
+															<span class="field-hint"> {disk.smart_detail}</span>
+														{/if}
+													</td>
+													<td><code>{disk.serial_number ?? '—'}</code></td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{:else}
+								<p class="text-muted">
+									{observationBadge(snap.data.disks.status).label}
+									{snap.data.disks.detail ? ` — ${snap.data.disks.detail}` : ''}
+								</p>
+							{/if}
+
+							<h3>Volumes &amp; BitLocker</h3>
+							{#if snap.data.volumes.value && snap.data.volumes.value.length > 0}
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<div class="table-scroll" role="region" aria-label="Logical volumes" tabindex="0">
+									<table class="data-table">
+										<thead>
+											<tr>
+												<th scope="col">Mount</th>
+												<th scope="col">Filesystem</th>
+												<th scope="col" class="numeric">Capacity</th>
+												<th scope="col">BitLocker</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each snap.data.volumes.value as vol (vol.mount)}
+												<tr>
+													<th scope="row"><code>{vol.mount}</code></th>
+													<td>{vol.filesystem ?? '—'}</td>
+													<td class="numeric">{formatKib(vol.total_kib)}</td>
+													<td>
+														{#if vol.bitlocker.value}
+															{bitLockerSummary(
+																vol.bitlocker.value.conversion_status,
+																vol.bitlocker.value.protection_status,
+																vol.bitlocker.value.lock_status
+															)}
+														{:else}
+															{@const blObs = observationBadge(vol.bitlocker.status)}
+															<span class={badgeClass(blObs.tone)}>{blObs.label}</span>
+															{#if vol.bitlocker.detail}
+																<span class="field-hint"> {vol.bitlocker.detail}</span>
+															{/if}
+														{/if}
+													</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{:else}
+								<p class="text-muted">
+									{observationBadge(snap.data.volumes.status).label}
+									{snap.data.volumes.detail ? ` — ${snap.data.volumes.detail}` : ''}
+								</p>
+							{/if}
+						{/if}
+					</div>
+				{:else if activeTab === 'os'}
+					{@const osSnap = inventory?.os ?? null}
+					{@const rdSnap = inventory?.readiness ?? null}
+					<div
+						id="device-tabpanel-os"
+						role="tabpanel"
+						aria-labelledby="device-tab-os"
+						class="panel section-grid"
+					>
+						<div class="heading-row">
+							<div>
+								<h2>Operating system</h2>
+								{#if osSnap}
+									<p class="field-hint">
+										Collected {formatDateTime(osSnap.collected_at_ms)} ({timeSourceLabel(
+											osSnap.time_source
+										)}) · Received {formatDateTime(osSnap.received_at_ms)} · Gen {osSnap.generation}
+									</p>
+								{/if}
+							</div>
+							{#if osSnap}
+								<button type="button" class="button" onclick={() => void openHistory('os')}>
+									OS history
+								</button>
+							{/if}
+						</div>
+
+						{#if !osSnap}
+							<p class="text-muted">Awaiting first inventory for operating system details.</p>
+						{:else}
+							<dl class="kv-grid">
+								<div class="kv-item">
+									<dt class="kv-label">OS</dt>
+									<dd class="kv-value">
+										{osSnap.data.os.name}
+										{osSnap.data.os.edition}
+										{#if osSnap.data.os.display_version}
+											({osSnap.data.os.display_version})
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Build</dt>
+									<dd class="kv-value">
+										<code>
+											{osSnap.data.os.build}{osSnap.data.os.ubr !== undefined
+												? `.${osSnap.data.os.ubr}`
+												: ''}
+										</code>
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Activation</dt>
+									<dd class="kv-value">
+										{#if osSnap.data.activation.value}
+											{activationLabel(osSnap.data.activation.value.status)} ({osSnap.data
+												.activation.value.license_channel})
+										{:else}
+											{observationBadge(osSnap.data.activation.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Directory join</dt>
+									<dd class="kv-value">
+										{#if osSnap.data.join.value}
+											{joinKindLabel(osSnap.data.join.value.kind)}
+											{#if osSnap.data.join.value.domain_name}
+												· <code>{osSnap.data.join.value.domain_name}</code>
+											{:else if osSnap.data.join.value.workgroup_name}
+												· <code>{osSnap.data.join.value.workgroup_name}</code>
+											{/if}
+										{:else}
+											{observationBadge(osSnap.data.join.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Last boot</dt>
+									<dd class="kv-value">
+										{#if osSnap.data.boot_time_ms.value !== undefined}
+											{formatDateTime(osSnap.data.boot_time_ms.value)}
+										{:else}
+											{observationBadge(osSnap.data.boot_time_ms.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Pending reboot</dt>
+									<dd class="kv-value">
+										{#if osSnap.data.pending_reboot.value}
+											<span
+												class={badgeClass(
+													osSnap.data.pending_reboot.value.required ? 'warn' : 'ok'
+												)}
+											>
+												{osSnap.data.pending_reboot.value.required ? 'Reboot pending' : 'None'}
+											</span>
+											{#if osSnap.data.pending_reboot.value.reasons.length > 0}
+												<span class="field-hint">
+													({osSnap.data.pending_reboot.value.reasons.join(', ')})
+												</span>
+											{/if}
+										{:else}
+											{observationBadge(osSnap.data.pending_reboot.status).label}
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Timezone</dt>
+									<dd class="kv-value">
+										{osSnap.data.timezone.iana ?? 'Unknown'} (UTC{osSnap.data.timezone
+											.utc_offset_s >= 0
+											? '+'
+											: ''}{Math.trunc(osSnap.data.timezone.utc_offset_s / 3600)})
+									</dd>
+								</div>
+							</dl>
+						{/if}
+
+						<div class="subpanel">
+							<div class="heading-row">
+								<h3>Windows 11, ESU &amp; 2023 Secure Boot readiness</h3>
+								{#if rdSnap}
+									<button
+										type="button"
+										class="button"
+										onclick={() => void openHistory('readiness')}
+									>
+										Readiness history
+									</button>
+								{/if}
+							</div>
+
+							{#if !rdSnap}
+								<p class="text-muted">Awaiting first inventory for readiness checks.</p>
+							{:else}
+								{@const w11Badge = triStateBadge(rdSnap.data.windows_11.eligible)}
+								{@const esuBadge = esuStatusBadge(rdSnap.data.esu.status)}
+								{@const fwCap = triStateBadge(rdSnap.data.secure_boot_2023.firmware_capable)}
+								{@const certsPresent = triStateBadge(
+									rdSnap.data.secure_boot_2023.certificates_present
+								)}
+								<dl class="kv-grid">
+									<div class="kv-item">
+										<dt class="kv-label">Windows 11 hardware eligibility</dt>
+										<dd class="kv-value">
+											<span class={badgeClass(w11Badge.tone)}>{w11Badge.label}</span>
+											{#if rdSnap.data.windows_11.detail}
+												<span class="field-hint"> {rdSnap.data.windows_11.detail}</span>
+											{/if}
+										</dd>
+									</div>
+									<div class="kv-item">
+										<dt class="kv-label">Windows 10 ESU licence</dt>
+										<dd class="kv-value">
+											<span class={badgeClass(esuBadge.tone)}>{esuBadge.label}</span>
+											{#if rdSnap.data.esu.licensed_year !== undefined}
+												<span> Year {rdSnap.data.esu.licensed_year}</span>
+											{/if}
+										</dd>
+									</div>
+									<div class="kv-item">
+										<dt class="kv-label">2023 Secure Boot firmware capability</dt>
+										<dd class="kv-value">
+											<span class={badgeClass(fwCap.tone)}>{fwCap.label}</span>
+										</dd>
+									</div>
+									<div class="kv-item">
+										<dt class="kv-label">2023 Secure Boot CA certificates present</dt>
+										<dd class="kv-value">
+											<span class={badgeClass(certsPresent.tone)}>{certsPresent.label}</span>
+											<span class="field-hint">
+												({secureBootServicingLabel(rdSnap.data.secure_boot_2023.servicing_status)})
+											</span>
+										</dd>
+									</div>
+								</dl>
+
+								{#if rdSnap.data.windows_11.applicable}
+									{@const checks = rdSnap.data.windows_11.checks}
+									<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+									<div
+										class="table-scroll"
+										role="region"
+										aria-label="Windows 11 hardware checks"
+										tabindex="0"
+									>
+										<table class="data-table">
+											<thead>
+												<tr>
+													<th scope="col">Check</th>
+													<th scope="col">Result</th>
+													<th scope="col">Observed</th>
+													<th scope="col">Detail</th>
+												</tr>
+											</thead>
+											<tbody>
+												{#each [['TPM 2.0', checks.tpm_2_0], ['UEFI Secure Boot', checks.uefi_secure_boot], ['Supported CPU', checks.cpu_supported], ['Memory (>= 4 GiB)', checks.memory_4gib], ['Storage (>= 64 GB)', checks.storage_64gb]] as const as [label, check] (label)}
+													{@const cb = readinessCheckBadge(check.status)}
+													<tr>
+														<th scope="row">{label}</th>
+														<td><span class={badgeClass(cb.tone)}>{cb.label}</span></td>
+														<td>{check.observed ?? '—'}</td>
+														<td>{check.detail ?? '—'}</td>
+													</tr>
+												{/each}
+											</tbody>
+										</table>
+									</div>
+								{/if}
+							{/if}
+						</div>
+					</div>
+				{:else if activeTab === 'network'}
+					{@const snap = inventory?.network ?? null}
+					<div
+						id="device-tabpanel-network"
+						role="tabpanel"
+						aria-labelledby="device-tab-network"
+						class="panel section-grid"
+					>
+						<div class="heading-row">
+							<div>
+								<h2>Network adapters</h2>
+								{#if snap}
+									<p class="field-hint">
+										Collected {formatDateTime(snap.collected_at_ms)} ({timeSourceLabel(
+											snap.time_source
+										)}) · Received {formatDateTime(snap.received_at_ms)} · Gen {snap.generation}
+									</p>
+								{/if}
+							</div>
+							{#if snap}
+								<button type="button" class="button" onclick={() => void openHistory('network')}>
+									View history
+								</button>
+							{/if}
+						</div>
+
+						{#if !snap}
+							<p class="text-muted">Awaiting first inventory for network adapters.</p>
+						{:else if snap.data.adapters.value && snap.data.adapters.value.length > 0}
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<div class="table-scroll" role="region" aria-label="Network adapters" tabindex="0">
+								<table class="data-table">
+									<thead>
+										<tr>
+											<th scope="col">Interface</th>
+											<th scope="col">Kind</th>
+											<th scope="col">Status</th>
+											<th scope="col">MAC</th>
+											<th scope="col">IPv4</th>
+											<th scope="col">IPv6</th>
+											<th scope="col">DNS</th>
+										</tr>
+									</thead>
+									<tbody>
+										{#each snap.data.adapters.value as adapter (adapter.name)}
+											{@const st = adapterStatusBadge(adapter.status)}
+											<tr>
+												<th scope="row">{adapter.name}</th>
+												<td>{adapterKindLabel(adapter.kind)}</td>
+												<td><span class={badgeClass(st.tone)}>{st.label}</span></td>
+												<td><code>{adapter.mac_address ?? '—'}</code></td>
+												<td><code>{adapter.ipv4_addresses.join(', ') || '—'}</code></td>
+												<td><code>{adapter.ipv6_addresses.join(', ') || '—'}</code></td>
+												<td><code>{adapter.dns_servers.join(', ') || '—'}</code></td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						{:else}
+							<p class="text-muted">
+								{observationBadge(snap.data.adapters.status).label}
+								{snap.data.adapters.detail ? ` — ${snap.data.adapters.detail}` : ''}
+							</p>
+						{/if}
+					</div>
+				{:else if activeTab === 'accounts'}
+					{@const snap = inventory?.accounts ?? null}
+					<div
+						id="device-tabpanel-accounts"
+						role="tabpanel"
+						aria-labelledby="device-tab-accounts"
+						class="panel section-grid"
+					>
+						<div class="heading-row">
+							<div>
+								<h2>Accounts &amp; sessions</h2>
+								{#if snap}
+									<p class="field-hint">
+										Collected {formatDateTime(snap.collected_at_ms)} ({timeSourceLabel(
+											snap.time_source
+										)}) · Received {formatDateTime(snap.received_at_ms)} · Gen {snap.generation}
+									</p>
+								{/if}
+							</div>
+							{#if snap}
+								<button type="button" class="button" onclick={() => void openHistory('accounts')}>
+									View history
+								</button>
+							{/if}
+						</div>
+
+						{#if !snap}
+							<p class="text-muted">Awaiting first inventory for accounts.</p>
+						{:else}
+							<h3>Local administrators</h3>
+							{#if snap.data.local_administrators.value && snap.data.local_administrators.value.length > 0}
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<div
+									class="table-scroll"
+									role="region"
+									aria-label="Local administrators"
+									tabindex="0"
+								>
+									<table class="data-table">
+										<thead>
+											<tr>
+												<th scope="col">Account</th>
+												<th scope="col">Type</th>
+												<th scope="col">Authority</th>
+												<th scope="col">Enabled</th>
+												<th scope="col">SID</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each snap.data.local_administrators.value as admin (`${admin.name}|${admin.sid ?? ''}`)}
+												<tr>
+													<th scope="row">{admin.name}</th>
+													<td>{admin.principal_type}</td>
+													<td>{admin.source}</td>
+													<td>
+														{admin.enabled === undefined ? '—' : admin.enabled ? 'Yes' : 'No'}
+													</td>
+													<td><code>{admin.sid ?? '—'}</code></td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{:else}
+								<p class="text-muted">
+									{observationBadge(snap.data.local_administrators.status).label}
+								</p>
+							{/if}
+
+							<h3>Signed-in users</h3>
+							{#if snap.data.signed_in_users.value && snap.data.signed_in_users.value.length > 0}
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<div class="table-scroll" role="region" aria-label="Signed-in users" tabindex="0">
+									<table class="data-table">
+										<thead>
+											<tr>
+												<th scope="col">User</th>
+												<th scope="col">Session</th>
+												<th scope="col">State</th>
+												<th scope="col" class="numeric">Logon time</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each snap.data.signed_in_users.value as user (`${user.domain ?? ''}|${user.username}|${user.session_kind}`)}
+												<tr>
+													<th scope="row">
+														{user.domain ? `${user.domain}\\${user.username}` : user.username}
+													</th>
+													<td>{user.session_kind}</td>
+													<td>{user.session_state}</td>
+													<td class="numeric">{formatDateTime(user.logon_time_ms)}</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{:else}
+								<p class="text-muted">No active interactive sessions reported.</p>
+							{/if}
+
+							<h3>Last signed-in user</h3>
+							<p>
+								{#if snap.data.last_signed_in_user.value?.user}
+									{@const last = snap.data.last_signed_in_user.value.user}
+									<strong>
+										{last.domain ? `${last.domain}\\${last.username}` : last.username}
+									</strong>
+									{#if last.last_logon_ms !== undefined}
+										· {formatDateTime(last.last_logon_ms)}
+									{/if}
+								{:else if snap.data.last_signed_in_user.status === 'ok'}
+									<span class="text-muted">No logon record present.</span>
+								{:else}
+									<span class="text-muted">
+										{observationBadge(snap.data.last_signed_in_user.status).label}
+									</span>
+								{/if}
+							</p>
+						{/if}
+					</div>
+				{:else if activeTab === 'capabilities'}
+					<div
+						id="device-tabpanel-capabilities"
+						role="tabpanel"
+						aria-labelledby="device-tab-capabilities"
+						class="panel section-grid"
+					>
+						<h2>Capabilities</h2>
+						{#if capabilityEntries.length === 0}
+							<p class="text-muted">No capabilities reported yet.</p>
+						{:else}
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<div class="table-scroll" role="region" aria-label="Device capabilities" tabindex="0">
+								<table class="data-table">
+									<thead>
+										<tr>
+											<th scope="col">Capability</th>
+											<th scope="col">Available</th>
+											<th scope="col">Value</th>
+											<th scope="col">Detail</th>
+										</tr>
+									</thead>
+									<tbody>
+										{#each capabilityEntries as [capName, cap] (capName)}
+											<tr>
+												<th scope="row"><code>{capName}</code></th>
+												<td>
+													<span class={badgeClass(cap.available ? 'ok' : 'neutral')}>
+														{cap.available ? 'Available' : 'Not applicable'}
+													</span>
+												</td>
+												<td>{cap.value ?? '—'}</td>
+												<td>{cap.detail ?? '—'}</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</section>
+
+			{#if historySection !== null}
+				<section class="panel section-grid" aria-labelledby="history-heading">
+					<div class="heading-row">
+						<h2 id="history-heading">Inventory history: {historySection}</h2>
+						<button
+							type="button"
+							class="button"
+							onclick={() => {
+								historySection = null;
+								historyEntries = [];
+								historyNextCursor = null;
+							}}
+						>
+							Close history
+						</button>
+					</div>
+
+					{#if historyError}
+						<div class="notice notice-critical" role="alert">{historyError}</div>
+					{/if}
+
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div class="table-scroll" role="region" aria-labelledby="history-heading" tabindex="0">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th scope="col" class="numeric">Generation</th>
+									<th scope="col" class="numeric">Collected</th>
+									<th scope="col" class="numeric">Received</th>
+									<th scope="col">Time source</th>
+									<th scope="col">SHA-256</th>
+								</tr>
+							</thead>
+							<tbody>
+								{#each historyEntries as entry (entry.id)}
+									<tr>
+										<th scope="row" class="numeric">{entry.generation}</th>
+										<td class="numeric">{formatDateTime(entry.collected_at_ms)}</td>
+										<td class="numeric">{formatDateTime(entry.received_at_ms)}</td>
+										<td>{timeSourceLabel(entry.time_source)}</td>
+										<td><code>{entry.section_sha256.slice(0, 16)}…</code></td>
+									</tr>
+								{:else}
+									<tr>
+										<td colspan="5" class="text-muted">
+											{loadingHistory ? 'Loading history…' : 'No historical revisions recorded.'}
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+
+					{#if historyNextCursor}
+						<div class="row-actions">
+							<button
+								type="button"
+								class="button"
+								disabled={loadingHistory}
+								onclick={() => {
+									if (historySection && historyNextCursor) {
+										void openHistory(historySection, historyNextCursor);
+									}
+								}}
+							>
+								Load older revisions
+							</button>
+						</div>
+					{/if}
+				</section>
+			{/if}
+
+			<dialog bind:this={revokeDialog} class="dialog" aria-labelledby="revoke-device-title">
+				<div class="section-grid">
+					<h2 id="revoke-device-title">Revoke device</h2>
+					<p>
+						Revoking <strong>{device.hostname ?? shortId(device.id)}</strong> closes any active agent
+						connection immediately, ends unfinished jobs, and prevents this device key from reconnecting.
+					</p>
+					<div class="row-actions">
+						<button type="button" class="button" onclick={() => revokeDialog?.close()}>
+							Cancel
+						</button>
+						<button
+							type="button"
+							class="button button-danger"
+							disabled={revoking}
+							onclick={handleConfirmRevoke}
+						>
+							Confirm revoke
+						</button>
+					</div>
+				</div>
+			</dialog>
+		{/if}
+	</ConsoleShell>
+{:else if consoleStore.status === 'loading'}
+	<main class="loading-page" data-ready={ready}>
+		<p class="text-muted" role="status">Checking session…</p>
+	</main>
+{:else}
+	<main data-ready={ready}>
+		<SignInView />
+	</main>
+{/if}
+
+<style>
+	.loading-page {
+		min-height: 100dvh;
+		display: grid;
+		place-items: center;
+		padding: 2rem;
+	}
+
+	.breadcrumb {
+		font-size: 0.875rem;
+	}
+
+	.section-grid {
+		display: grid;
+		gap: 1rem;
+	}
+
+	.heading-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 1rem;
+	}
+
+	.title-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem;
+	}
+
+	.row-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem;
+	}
+
+	.filter-input {
+		max-width: 24rem;
+	}
+
+	.subpanel {
+		display: grid;
+		gap: 0.875rem;
+		border-top: 1px solid var(--line);
+		padding-top: 1rem;
+	}
+
+	h1 {
+		font-size: 2rem;
+		font-weight: 650;
+		letter-spacing: -0.03em;
+		line-height: 1.2;
+	}
+
+	h2 {
+		font-size: 1.25rem;
+		font-weight: 650;
+		line-height: 1.3;
+	}
+
+	h3 {
+		font-size: 1rem;
+		font-weight: 650;
+	}
+</style>

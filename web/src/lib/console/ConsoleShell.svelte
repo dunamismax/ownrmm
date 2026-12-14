@@ -6,6 +6,7 @@
 	import Wordmark from '#lib/design/Wordmark.svelte';
 	import {
 		canSeeAnyAudit,
+		canSeeEnrollmentTokens,
 		canSeeOperators,
 		effectiveTenantRole,
 		roleLabel
@@ -13,7 +14,7 @@
 	import StepUpDialog from './StepUpDialog.svelte';
 	import { consoleStore } from './store.svelte.ts';
 
-	type NavRoute = '/' | '/operators' | '/audit' | '/account';
+	type NavRoute = '/' | '/devices' | '/software' | '/sites' | '/operators' | '/audit' | '/account';
 
 	let { current, children }: { current: NavRoute; children: Snippet } = $props();
 
@@ -25,6 +26,7 @@
 	const tenants = $derived(consoleStore.tenants);
 	const showOperators = $derived(canSeeOperators(session));
 	const showAudit = $derived(canSeeAnyAudit(session, consoleStore.selectedTenantId));
+	const showTokenLabel = $derived(canSeeEnrollmentTokens(session, consoleStore.selectedTenantId));
 	const currentRole = $derived(
 		session?.operator.is_super_admin
 			? 'Super admin'
@@ -49,6 +51,12 @@
 			window.removeEventListener('keydown', onGesture);
 			window.removeEventListener('pointerdown', onGesture);
 		};
+	});
+
+	$effect(() => {
+		if (consoleStore.status === 'signed_in' && session?.operator.is_super_admin) {
+			void consoleStore.ensureSuperAdminTenants();
+		}
 	});
 
 	async function handleSignOut() {
@@ -85,6 +93,27 @@
 						aria-current={current === '/' ? 'page' : undefined}
 					>
 						Overview
+					</a>
+					<a
+						href={resolve('/devices')}
+						class="nav-link"
+						aria-current={current === '/devices' ? 'page' : undefined}
+					>
+						Devices
+					</a>
+					<a
+						href={resolve('/software')}
+						class="nav-link"
+						aria-current={current === '/software' ? 'page' : undefined}
+					>
+						Software
+					</a>
+					<a
+						href={resolve('/sites')}
+						class="nav-link"
+						aria-current={current === '/sites' ? 'page' : undefined}
+					>
+						{showTokenLabel ? 'Sites & tokens' : 'Sites'}
 					</a>
 					{#if showOperators}
 						<a
@@ -126,7 +155,7 @@
 						>
 							{#each tenants as tenant (tenant.tenant_id)}
 								<option value={tenant.tenant_id}>
-									{tenant.name} ({roleLabel(tenant.role)})
+									{tenant.name} ({roleLabel(tenant.role)}){tenant.archived ? ' · Archived' : ''}
 								</option>
 							{/each}
 						</select>

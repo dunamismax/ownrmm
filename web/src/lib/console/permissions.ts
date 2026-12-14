@@ -18,6 +18,11 @@ export function canCreateTenant(session: SessionInfo | null): boolean {
 	return session?.operator.is_super_admin === true;
 }
 
+/** MT-7, MT-100: archiving a tenant is super_admin-only and irreversible. */
+export function canArchiveTenant(session: SessionInfo | null, archived = false): boolean {
+	return session?.operator.is_super_admin === true && !archived;
+}
+
 export function canReadPlatformAudit(session: SessionInfo | null): boolean {
 	return session?.operator.is_super_admin === true;
 }
@@ -36,10 +41,56 @@ export function effectiveTenantRole(
 	return session.tenants.find((membership) => membership.tenant_id === tenantId)?.role ?? null;
 }
 
+export function canSeeDevices(session: SessionInfo | null, tenantId: string | null): boolean {
+	return effectiveTenantRole(session, tenantId) !== null;
+}
+
 export function canManageTenantRoles(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/** MT-100: super_admin and tenant_admin manage sites on active tenants. */
+export function canManageSites(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/** MT-100: enrollment tokens are visible only to super_admin and tenant_admin (never technician/auditor). */
+export function canSeeEnrollmentTokens(
 	session: SessionInfo | null,
 	tenantId: string | null
 ): boolean {
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/** MT-100: creating or revoking enrollment tokens requires admin role on an active tenant. */
+export function canManageEnrollmentTokens(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	return !archived && canSeeEnrollmentTokens(session, tenantId);
+}
+
+/** MT-71, MT-100: revoking a device requires admin role on an active tenant. */
+export function canRevokeDevice(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
 	const role = effectiveTenantRole(session, tenantId);
 	return role === 'super_admin' || role === 'tenant_admin';
 }

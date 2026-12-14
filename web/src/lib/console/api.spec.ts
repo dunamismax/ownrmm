@@ -158,4 +158,126 @@ describe('ApiClient invariants (P1.8b)', () => {
 		await client.setupPassword({ setup_token: 't'.repeat(43), new_password: 'long-password-123' });
 		expect(onWrite).not.toHaveBeenCalled();
 	});
+
+	it('omits empty query parameters and URL-encodes software search filters strictly (MT-103, MT-107)', async () => {
+		const requestedUrls: string[] = [];
+		const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+			requestedUrls.push(String(input));
+			return jsonResponse(200, { items: [], next_cursor: null });
+		});
+		const client = new ApiClient({ fetchFn });
+
+		await client.searchTenantSoftware('t1', {
+			name: 'Contoso PDF 100%',
+			version: '2.0.0',
+			siteId: '',
+			includeRevoked: false
+		});
+		await client.listTenantDevices('t1', { includeRevoked: true, siteId: 's1' });
+		await client.listFleetDevices({ includeRevoked: false });
+
+		expect(requestedUrls).toEqual([
+			'/api/v1/tenants/t1/inventory/software?name=Contoso%20PDF%20100%25&version=2.0.0',
+			'/api/v1/tenants/t1/devices?site_id=s1&include_revoked=true',
+			'/api/v1/fleet/devices'
+		]);
+	});
+
+	it('aborts in-flight device list and software search reads on tenant switch (P1.8c)', async () => {
+		const signals: Array<AbortSignal | undefined> = [];
+		const resolvers: Array<(response: Response) => void> = [];
+		const fetchFn = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+			signals.push(init?.signal ?? undefined);
+			return new Promise<Response>((resolve) => {
+				resolvers.push(resolve);
+			});
+		});
+		const client = new ApiClient({ fetchFn });
+
+		const devicesReq = client.listTenantDevices('tenant-a');
+		const softwareReq = client.searchTenantSoftware('tenant-a', { name: 'Reader' });
+		client.switchTenantEpoch();
+
+		expect(signals).toHaveLength(2);
+		expect(signals.every((sig) => sig?.aborted === true)).toBe(true);
+
+		for (const done of resolvers) {
+			done(jsonResponse(200, { items: [], next_cursor: null }));
+		}
+		await expect(devicesReq).rejects.toBeInstanceOf(RequestCancelledError);
+		await expect(softwareReq).rejects.toBeInstanceOf(RequestCancelledError);
+	});
+
+	it('replays createEnrollmentToken, revokeDevice and archiveTenant once after step-up approval', async () => {
+		const calls: Array<{ url: string; method: string }> = [];
+		const seenStepUp = new Set<string>();
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			calls.push({ url, method });
+			if (!seenStepUp.has(url)) {
+				seenStepUp.add(url);
+				return jsonResponse(403, { error: 'step_up_required', message: 'Step-up required.' });
+			}
+			if (url.endsWith('/enrollment-tokens')) {
+				return jsonResponse(201, {
+					enrollment_token: {
+						id: 'tok1',
+						site_id: 's1',
+						max_uses: 1,
+						uses: 0,
+						created_by: 'op1',
+						created_ms: 1,
+						expires_ms: 2,
+						revoked_ms: null
+					},
+					token: 'ownrmm-enroll-v1.' + 'a'.repeat(43)
+				});
+			}
+			if (url.endsWith('/archive')) {
+				return jsonResponse(200, {
+					tenant: { id: 't1', name: 'Alpha', archived: true, role: 'super_admin' },
+					tokens_revoked: 1,
+					devices_revoked: 2,
+					jobs_revoked: 0
+				});
+			}
+			return jsonResponse(200, {
+				id: 'd1',
+				site_id: 's1',
+				hostname: 'LAB-01',
+				os_family: 'windows',
+				os_version: null,
+				arch: 'x86_64',
+				agent_version: null,
+				ring: 'standard',
+				connected: false,
+				enrolled_ms: 1,
+				last_seen_ms: null,
+				revoked_ms: 10,
+				enrollment_token_id: null,
+				capabilities: {},
+				reported_policy_sha256: null,
+				last_protocol_version: 1
+			});
+		});
+		const onStepUpRequired = vi.fn(async () => true);
+		const client = new ApiClient({ fetchFn, onStepUpRequired });
+
+		const created = await client.createEnrollmentToken('t1', {
+			site_id: 's1',
+			lifetime_s: null,
+			max_uses: 1
+		});
+		expect(created.token).toContain('ownrmm-enroll-v1.');
+
+		const revoked = await client.revokeDevice('t1', 'd1');
+		expect(revoked.revoked_ms).toBe(10);
+
+		const archived = await client.archiveTenant('t1');
+		expect(archived.tenant.archived).toBe(true);
+		expect(archived.devices_revoked).toBe(2);
+		expect(onStepUpRequired).toHaveBeenCalledTimes(3);
+		expect(calls).toHaveLength(6);
+	});
 });

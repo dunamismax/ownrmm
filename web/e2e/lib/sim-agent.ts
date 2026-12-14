@@ -1,0 +1,472 @@
+import {
+	createHash,
+	generateKeyPairSync,
+	randomBytes,
+	randomUUID,
+	sign,
+	type KeyObject
+} from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import type { Socket } from 'node:net';
+import { HOST } from '../../scripts/lib/console-origin.js';
+import { CLIENT_ADDRESS, PROXY_MARK } from '../../scripts/lib/forward.js';
+import type { InventorySection } from '../../src/lib/api/types.ts';
+import type { IsolatedStack } from './stack.ts';
+
+/**
+ * Minimal simulated lab agent for `@server` Playwright tests (`P1.8c`).
+ *
+ * Speaks OwnRMM's exact `POST /v1/agent/enroll` and `GET /v1/agent/channel` (`ownrmm.agent.v1`)
+ * wire protocols over loopback HTTP with the reverse proxy headers against a throwaway
+ * `IsolatedStack`. Uses only Node.js built-ins and generates a fresh ephemeral Ed25519 key pair
+ * per simulated machine.
+ */
+
+const INVENTORY_CHUNK_BYTES = 32 * 1024;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+export function canonicalJson(value: unknown): string {
+	if (value === null) return 'null';
+	if (typeof value === 'boolean') return value ? 'true' : 'false';
+	if (typeof value === 'number') return JSON.stringify(value);
+	if (typeof value === 'string') return JSON.stringify(value);
+	if (Array.isArray(value)) {
+		return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+	}
+	if (typeof value === 'object') {
+		const entries = Object.entries(value as Record<string, unknown>)
+			.filter(([, v]) => v !== undefined)
+			.sort(([a], [b]) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
+		return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+	}
+	throw new Error(`Unsupported value in canonicalJson: ${typeof value}`);
+}
+
+export function sectionHash(section: InventorySection, canonicalBytes: Buffer): string {
+	return createHash('sha256')
+		.update('ownrmm.v1.inventory.')
+		.update(section)
+		.update(Buffer.from([0]))
+		.update(canonicalBytes)
+		.digest('hex');
+}
+
+function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
+	const mask = randomBytes(4);
+	let header: Buffer;
+	if (payload.length < 126) {
+		header = Buffer.alloc(2);
+		header[0] = 0x80 | opcode;
+		header[1] = 0x80 | payload.length;
+	} else if (payload.length < 65_536) {
+		header = Buffer.alloc(4);
+		header[0] = 0x80 | opcode;
+		header[1] = 0x80 | 126;
+		header.writeUInt16BE(payload.length, 2);
+	} else {
+		header = Buffer.alloc(10);
+		header[0] = 0x80 | opcode;
+		header[1] = 0x80 | 127;
+		header.writeBigUInt64BE(BigInt(payload.length), 2);
+	}
+	const masked = Buffer.alloc(payload.length);
+	for (let i = 0; i < payload.length; i += 1) {
+		masked[i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0);
+	}
+	return Buffer.concat([header, mask, masked]);
+}
+
+type WsEvent = { kind: 'text'; text: string } | { kind: 'close'; code: number | null };
+
+export class SimulatedAgent {
+	readonly #stack: IsolatedStack;
+	readonly #privateKey: KeyObject;
+	readonly #publicKeyRaw: Buffer;
+	readonly hostname: string;
+	readonly agentVersion: string;
+	deviceId: string | null = null;
+
+	#socket: Socket | null = null;
+	#recvBuf: Buffer = Buffer.alloc(0);
+	#queue: WsEvent[] = [];
+	#waiters: Array<(event: WsEvent) => void> = [];
+	#seq = 0;
+	#closeCode: number | null = null;
+	#closedResolvers: Array<(code: number | null) => void> = [];
+	#closed = false;
+
+	constructor(stack: IsolatedStack, options: { hostname: string; agentVersion?: string }) {
+		this.#stack = stack;
+		this.hostname = options.hostname;
+		this.agentVersion = options.agentVersion ?? '0.1.0';
+		const pair = generateKeyPairSync('ed25519');
+		this.#privateKey = pair.privateKey;
+		const spki = pair.publicKey.export({ type: 'spki', format: 'der' });
+		this.#publicKeyRaw = Buffer.from(spki.subarray(spki.length - 32));
+	}
+
+	#seal(purpose: string, keyId: string, payloadBytes: Buffer) {
+		const message = Buffer.concat([Buffer.from(purpose, 'utf8'), Buffer.from([0]), payloadBytes]);
+		const signature = sign(null, message, this.#privateKey);
+		return {
+			purpose,
+			key_id: keyId,
+			payload: payloadBytes.toString('base64url'),
+			signature: signature.toString('base64url')
+		};
+	}
+
+	async enroll(token: string): Promise<{ status: number; deviceId: string | null; body: unknown }> {
+		const tokenSha256 = createHash('sha256').update(token, 'utf8').digest('hex');
+		const payloadBytes = Buffer.from(
+			canonicalJson({
+				public_key: this.#publicKeyRaw.toString('base64url'),
+				token_sha256: tokenSha256,
+				audience: this.#stack.agentOrigin,
+				hostname: this.hostname,
+				os_family: 'windows',
+				arch: 'x86_64',
+				agent_version: this.agentVersion,
+				time_ms: Date.now()
+			}),
+			'utf8'
+		);
+		const bodyText = JSON.stringify({
+			token,
+			proof: this.#seal('ownrmm.v1.enroll', '', payloadBytes)
+		});
+
+		const result = await new Promise<{ status: number; raw: string }>((resolve, reject) => {
+			const req = httpRequest(
+				{
+					host: HOST,
+					port: this.#stack.agentPort,
+					method: 'POST',
+					path: '/v1/agent/enroll',
+					agent: false,
+					headers: {
+						'content-type': 'application/json',
+						'content-length': Buffer.byteLength(bodyText),
+						[PROXY_MARK]: this.#stack.agentProxySecret,
+						[CLIENT_ADDRESS]: HOST,
+						connection: 'close'
+					}
+				},
+				(res) => {
+					let raw = '';
+					res.setEncoding('utf8');
+					res.on('data', (chunk) => (raw += chunk));
+					res.on('end', () => resolve({ status: res.statusCode ?? 0, raw }));
+				}
+			);
+			req.on('error', reject);
+			req.end(bodyText);
+		});
+
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(result.raw);
+		} catch {
+			parsed = result.raw;
+		}
+		if (
+			result.status === 200 &&
+			parsed &&
+			typeof parsed === 'object' &&
+			'device_id' in parsed &&
+			typeof (parsed as { device_id: unknown }).device_id === 'string'
+		) {
+			this.deviceId = (parsed as { device_id: string }).device_id;
+		}
+		return { status: result.status, deviceId: this.deviceId, body: parsed };
+	}
+
+	async connect(options: { sendHello?: boolean } = {}): Promise<void> {
+		if (!this.deviceId) throw new Error('SimulatedAgent must enroll before connecting');
+		this.#seq = 0;
+		this.#recvBuf = Buffer.alloc(0);
+		this.#queue = [];
+		this.#waiters = [];
+		this.#closeCode = null;
+		this.#closed = false;
+		this.#closedResolvers = [];
+
+		const wsKey = randomBytes(16).toString('base64');
+		const expectedAccept = createHash('sha1').update(`${wsKey}${WS_GUID}`).digest('base64');
+
+		const { socket, head } = await new Promise<{ socket: Socket; head: Buffer }>(
+			(resolve, reject) => {
+				const req = httpRequest({
+					host: HOST,
+					port: this.#stack.agentPort,
+					method: 'GET',
+					path: '/v1/agent/channel',
+					agent: false,
+					headers: {
+						connection: 'Upgrade',
+						upgrade: 'websocket',
+						'sec-websocket-version': '13',
+						'sec-websocket-key': wsKey,
+						'sec-websocket-protocol': 'ownrmm.agent.v1',
+						[PROXY_MARK]: this.#stack.agentProxySecret,
+						[CLIENT_ADDRESS]: HOST
+					}
+				});
+				req.on('upgrade', (res, upgradedSocket, upgradeHead) => {
+					if (res.headers['sec-websocket-accept'] !== expectedAccept) {
+						upgradedSocket.destroy();
+						reject(new Error('Unexpected sec-websocket-accept'));
+						return;
+					}
+					resolve({ socket: upgradedSocket, head: upgradeHead });
+				});
+				req.on('response', (res) => {
+					reject(new Error(`WebSocket upgrade refused with HTTP ${res.statusCode}`));
+				});
+				req.on('error', reject);
+				req.end();
+			}
+		);
+
+		this.#socket = socket;
+		socket.on('data', (chunk) =>
+			this.#onData(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+		);
+		socket.on('close', () => {
+			if (!this.#closed) {
+				this.#closed = true;
+				this.#pushEvent({ kind: 'close', code: this.#closeCode });
+				for (const done of this.#closedResolvers) done(this.#closeCode);
+				this.#closedResolvers = [];
+			}
+		});
+		if (head.length > 0) this.#onData(head);
+
+		// 1. Challenge
+		const challengeFrame = await this.#nextJsonFrame();
+		if (challengeFrame.t !== 'challenge' || typeof challengeFrame.nonce !== 'string') {
+			throw new Error(`Expected challenge frame, got ${JSON.stringify(challengeFrame)}`);
+		}
+
+		// 2. Auth
+		const handshakePayload = Buffer.from(
+			canonicalJson({
+				device_id: this.deviceId,
+				nonce: challengeFrame.nonce,
+				audience: this.#stack.agentOrigin,
+				protocol: 1,
+				agent_version: this.agentVersion,
+				time_ms: Date.now()
+			}),
+			'utf8'
+		);
+		this.#sendText(
+			JSON.stringify({
+				t: 'auth',
+				proof: this.#seal('ownrmm.v1.handshake', this.deviceId, handshakePayload)
+			})
+		);
+
+		// 3. Welcome
+		const welcomeFrame = await this.#nextJsonFrame();
+		if (welcomeFrame.t !== 'welcome') {
+			throw new Error(`Expected welcome frame, got ${JSON.stringify(welcomeFrame)}`);
+		}
+
+		// 4. Hello (announcing inventory.v1)
+		if (options.sendHello !== false) {
+			this.#seq += 1;
+			this.#sendText(
+				JSON.stringify({
+					t: 'hello',
+					seq: this.#seq,
+					hostname: this.hostname,
+					os: {
+						family: 'windows',
+						name: 'Windows 11 Pro',
+						version: '10.0.26100',
+						build: '26100',
+						edition: 'Pro',
+						arch: 'x86_64'
+					},
+					agent: {
+						version: this.agentVersion,
+						target: 'x86_64-pc-windows-msvc'
+					},
+					timezone: { iana: 'America/New_York', utc_offset_s: -18000 },
+					boot_time_ms: Date.now() - 3_600_000,
+					policy_sha256: null,
+					policy_schemas: {},
+					journal_id: randomUUID(),
+					capabilities: {
+						conpty: { available: true },
+						defender_modern: { available: true }
+					},
+					features: ['inventory.v1']
+				})
+			);
+		}
+	}
+
+	async sendInventory(
+		section: InventorySection,
+		generation: number,
+		payload: Record<string, unknown>,
+		collectedAtMs: number = Date.now()
+	): Promise<{ status: string }> {
+		const canonical = Buffer.from(canonicalJson(payload), 'utf8');
+		const digest = sectionHash(section, canonical);
+		const chunkCount = Math.max(1, Math.ceil(canonical.length / INVENTORY_CHUNK_BYTES));
+		let lastSeq = 0;
+
+		for (let i = 0; i < chunkCount; i += 1) {
+			const slice = canonical.subarray(
+				i * INVENTORY_CHUNK_BYTES,
+				Math.min(canonical.length, (i + 1) * INVENTORY_CHUNK_BYTES)
+			);
+			this.#seq += 1;
+			lastSeq = this.#seq;
+			this.#sendText(
+				JSON.stringify({
+					t: 'inventory.chunk',
+					seq: this.#seq,
+					section,
+					generation,
+					section_sha256: digest,
+					total_bytes: canonical.length,
+					chunk_count: chunkCount,
+					chunk_index: i,
+					collected_at_ms: collectedAtMs,
+					time_source: 'server_estimate',
+					data: slice.toString('base64url')
+				})
+			);
+		}
+
+		for (;;) {
+			const frame = await this.#nextJsonFrame();
+			if (frame.t === 'inventory.ack' && frame.re === lastSeq) {
+				const status = String(frame.status ?? '');
+				if (status !== 'accepted' && status !== 'unchanged') {
+					throw new Error(`Inventory section ${section} rejected: ${JSON.stringify(frame)}`);
+				}
+				return { status };
+			}
+			if (frame.t === 'error') {
+				throw new Error(`Server returned protocol error: ${JSON.stringify(frame)}`);
+			}
+		}
+	}
+
+	waitForClose(timeoutMs = 15_000): Promise<number | null> {
+		if (this.#closed) return Promise.resolve(this.#closeCode);
+		return new Promise<number | null>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				reject(new Error('Timed out waiting for simulated agent WebSocket close'));
+			}, timeoutMs);
+			this.#closedResolvers.push((code) => {
+				clearTimeout(timer);
+				resolve(code);
+			});
+		});
+	}
+
+	async disconnect(): Promise<void> {
+		const socket = this.#socket;
+		if (!socket || this.#closed) return;
+		const closePayload = Buffer.alloc(2);
+		closePayload.writeUInt16BE(1000, 0);
+		try {
+			socket.write(encodeClientFrame(0x8, closePayload));
+			socket.end();
+		} catch {
+			// Socket already closing.
+		}
+		await this.waitForClose(5_000).catch(() => {
+			socket.destroy();
+		});
+	}
+
+	#sendText(text: string): void {
+		if (!this.#socket || this.#closed) {
+			throw new Error('SimulatedAgent WebSocket is not open');
+		}
+		this.#socket.write(encodeClientFrame(0x1, Buffer.from(text, 'utf8')));
+	}
+
+	#pushEvent(event: WsEvent): void {
+		const waiter = this.#waiters.shift();
+		if (waiter) waiter(event);
+		else this.#queue.push(event);
+	}
+
+	#nextEvent(timeoutMs = 15_000): Promise<WsEvent> {
+		const queued = this.#queue.shift();
+		if (queued) return Promise.resolve(queued);
+		return new Promise<WsEvent>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				const idx = this.#waiters.indexOf(onEvent);
+				if (idx >= 0) this.#waiters.splice(idx, 1);
+				reject(new Error('Timed out waiting for server WebSocket frame'));
+			}, timeoutMs);
+			const onEvent = (event: WsEvent) => {
+				clearTimeout(timer);
+				resolve(event);
+			};
+			this.#waiters.push(onEvent);
+		});
+	}
+
+	async #nextJsonFrame(): Promise<Record<string, unknown>> {
+		const event = await this.#nextEvent();
+		if (event.kind === 'close') {
+			throw new Error(`Agent channel closed unexpectedly (code ${event.code})`);
+		}
+		return JSON.parse(event.text) as Record<string, unknown>;
+	}
+
+	#onData(chunk: Buffer): void {
+		this.#recvBuf = Buffer.concat([this.#recvBuf, chunk]);
+		while (this.#recvBuf.length >= 2) {
+			const b0 = this.#recvBuf[0] ?? 0;
+			const b1 = this.#recvBuf[1] ?? 0;
+			const opcode = b0 & 0x0f;
+			const masked = (b1 & 0x80) !== 0;
+			let length = b1 & 0x7f;
+			let offset = 2;
+			if (length === 126) {
+				if (this.#recvBuf.length < 4) return;
+				length = this.#recvBuf.readUInt16BE(2);
+				offset = 4;
+			} else if (length === 127) {
+				if (this.#recvBuf.length < 10) return;
+				length = Number(this.#recvBuf.readBigUInt64BE(2));
+				offset = 10;
+			}
+			const maskLen = masked ? 4 : 0;
+			if (this.#recvBuf.length < offset + maskLen + length) return;
+			const payload = Buffer.from(
+				this.#recvBuf.subarray(offset + maskLen, offset + maskLen + length)
+			);
+			this.#recvBuf = this.#recvBuf.subarray(offset + maskLen + length);
+
+			if (opcode === 0x1) {
+				this.#pushEvent({ kind: 'text', text: payload.toString('utf8') });
+			} else if (opcode === 0x8) {
+				this.#closeCode = payload.length >= 2 ? payload.readUInt16BE(0) : null;
+				this.#closed = true;
+				this.#pushEvent({ kind: 'close', code: this.#closeCode });
+				for (const done of this.#closedResolvers) done(this.#closeCode);
+				this.#closedResolvers = [];
+				this.#socket?.end();
+			} else if (opcode === 0x9) {
+				// Reply Pong to Ping.
+				try {
+					this.#socket?.write(encodeClientFrame(0x0a, payload));
+				} catch {
+					// Ignore if closing.
+				}
+			}
+		}
+	}
+}

@@ -135,6 +135,8 @@ Each is a class in `kit.css` and is shown on `/style`.
 | Dialog | `dialog` on a native `<dialog>` | Modal prompt (such as step-up), opened with `showModal()` so Escape and focus trapping work natively |
 | Navigation link | `nav-link` | Top-bar link; `aria-current="page"` highlights the active route |
 | Checkbox | `check` around an `input[type="checkbox"]` | Labelled checkbox with a 2.5rem target height |
+| Tabs | `tabs` (`role="tablist"`) around `tab` (`role="tab"`) | Section switcher; `aria-selected="true"` marks the active tab |
+| Key-value grid | `kv-grid` on `<dl>` with `kv-item`, `kv-label` (`<dt>`) and `kv-value` (`<dd>`) | Responsive structured metadata layout for device and inventory details |
 
 ## 7. Rules
 
@@ -162,7 +164,7 @@ Each is a class in `kit.css` and is shown on `/style`.
 ## 9. What remains
 
 - **The owner has not reviewed the kit.** `P1.8a` built it for that review.
-- **The remaining console pages arrive in `P1.8c` and `P1.8d`.** `P1.8b` added sign-in, operator setup, operator management, account factor management, audit log, navigation, notices, secret boxes, checkboxes and modal dialogs; the fleet table, device detail and script library layouts arrive next.
+- **The remaining console pages arrive in `P1.8d`.** `P1.8b` added sign-in, operator setup, operator management, account factor management, audit log, navigation, notices, secret boxes, checkboxes and modal dialogs; `P1.8c` added sites, enrollment tokens, the live fleet and tenant device tables, tenant software search, the device detail and inventory viewer, tenant archiving, tabs and key-value grids; the script library and live job output arrive in `P1.8d`.
 - **No icons.** The kit has no icon set. One is chosen when a page needs an icon, drawn as SVG in the repository, and recorded in `licenses/`.
 - **Checks by hand** of focus order, zoom to 200% and 400%, and a screen reader's announcements are `P1.8`'s, on real pages.
 - **A destructive button's hover** is an underline, not a second colour: the palette has one `critical`.

@@ -1,4 +1,10 @@
-import type { AccountFactors, Role, SessionInfo, TenantInfo } from '#lib/api/types.ts';
+import type {
+	AccountFactors,
+	Role,
+	SessionInfo,
+	TenantInfo,
+	TenantSummary
+} from '#lib/api/types.ts';
 import { ActivityTracker } from './activity.ts';
 import { ApiClient, ConsoleApiError, type StepUpPromptContext } from './api.ts';
 
@@ -32,6 +38,8 @@ export type KnownTenant = {
 	name: string;
 	role: Role;
 	archived?: boolean;
+	sites?: number;
+	devices?: number;
 };
 
 class ConsoleStore {
@@ -39,6 +47,9 @@ class ConsoleStore {
 	session = $state<SessionInfo | null>(null);
 	factors = $state<AccountFactors | null>(null);
 	extraTenants = $state<KnownTenant[]>([]);
+	superAdminTenants = $state<TenantSummary[]>([]);
+	superAdminTenantsLoaded = $state(false);
+	superAdminTenantsNextCursor = $state<string | null>(null);
 	selectedTenantId = $state<string | null>(null);
 	sessionNotice = $state<string | null>(null);
 	stepUpPrompt = $state<ActiveStepUpPrompt | null>(null);
@@ -46,6 +57,7 @@ class ConsoleStore {
 	readonly api: ApiClient;
 	readonly activity: ActivityTracker;
 	#loadPromise: Promise<void> | null = null;
+	#tenantsPromise: Promise<void> | null = null;
 
 	constructor() {
 		this.activity = new ActivityTracker({
@@ -69,17 +81,38 @@ class ConsoleStore {
 		});
 	}
 
-	/** All tenants visible to the operator in the switcher (session memberships plus newly created). */
+	/** All tenants visible to the operator in the switcher (session memberships, super_admin list, plus newly created). */
 	get tenants(): KnownTenant[] {
-		const merged: KnownTenant[] = (this.session?.tenants ?? []).map((membership) => ({
-			...membership
-		}));
-		for (const created of this.extraTenants) {
-			if (!merged.some((item) => item.tenant_id === created.tenant_id)) {
-				merged.push(created);
-			}
+		const byId: Record<string, KnownTenant> = {};
+		for (const membership of this.session?.tenants ?? []) {
+			byId[membership.tenant_id] = { ...membership };
 		}
-		return merged.sort((a, b) => a.name.localeCompare(b.name));
+		for (const summary of this.superAdminTenants) {
+			const existing = byId[summary.id];
+			byId[summary.id] = {
+				tenant_id: summary.id,
+				name: summary.name,
+				role: this.session?.operator.is_super_admin
+					? 'super_admin'
+					: (existing?.role ?? 'super_admin'),
+				archived: summary.archived,
+				sites: summary.sites,
+				devices: summary.devices
+			};
+		}
+		for (const created of this.extraTenants) {
+			const existing = byId[created.tenant_id];
+			byId[created.tenant_id] = {
+				...existing,
+				...created
+			};
+		}
+		return Object.values(byId).sort((a, b) => a.name.localeCompare(b.name));
+	}
+
+	get selectedTenant(): KnownTenant | null {
+		if (!this.selectedTenantId) return null;
+		return this.tenants.find((item) => item.tenant_id === this.selectedTenantId) ?? null;
 	}
 
 	async ensureLoaded(options: { forceCheck?: boolean } = {}): Promise<void> {
@@ -159,7 +192,94 @@ class ConsoleStore {
 			...this.extraTenants.filter((item) => item.tenant_id !== tenant.id),
 			entry
 		];
+		if (this.superAdminTenantsLoaded) {
+			const existing = this.superAdminTenants.find((item) => item.id === tenant.id);
+			if (existing) {
+				this.superAdminTenants = this.superAdminTenants.map((item) =>
+					item.id === tenant.id ? { ...item, name: tenant.name, archived: tenant.archived } : item
+				);
+			} else {
+				this.superAdminTenants = [
+					...this.superAdminTenants,
+					{
+						id: tenant.id,
+						name: tenant.name,
+						archived: tenant.archived,
+						sites: 0,
+						devices: 0
+					}
+				].sort((a, b) => a.name.localeCompare(b.name));
+			}
+		}
 		this.switchTenant(tenant.id);
+	}
+
+	markTenantArchived(tenant: TenantInfo): void {
+		const entry: KnownTenant = {
+			tenant_id: tenant.id,
+			name: tenant.name,
+			role: tenant.role,
+			archived: true
+		};
+		this.extraTenants = [
+			...this.extraTenants.filter((item) => item.tenant_id !== tenant.id),
+			entry
+		];
+		if (this.superAdminTenants.some((item) => item.id === tenant.id)) {
+			this.superAdminTenants = this.superAdminTenants.map((item) =>
+				item.id === tenant.id ? { ...item, name: tenant.name, archived: true, devices: 0 } : item
+			);
+		}
+	}
+
+	async ensureSuperAdminTenants(options: { force?: boolean } = {}): Promise<void> {
+		if (this.status !== 'signed_in' || !this.session?.operator.is_super_admin) return;
+		if (this.superAdminTenantsLoaded && !options.force) return;
+		if (this.#tenantsPromise) return this.#tenantsPromise;
+
+		this.#tenantsPromise = (async () => {
+			try {
+				const page = await this.api.listTenants();
+				if (this.status !== 'signed_in') return;
+				this.superAdminTenants = page.items;
+				this.superAdminTenantsNextCursor = page.next_cursor;
+				this.superAdminTenantsLoaded = true;
+				const available = this.tenants;
+				if (
+					this.selectedTenantId === null ||
+					!available.some((tenant) => tenant.tenant_id === this.selectedTenantId)
+				) {
+					const firstActive = available.find((tenant) => !tenant.archived) ?? available[0];
+					this.selectedTenantId = firstActive?.tenant_id ?? null;
+				}
+			} catch (error) {
+				if (error instanceof ConsoleApiError && error.status === 401) return;
+				// Non-fatal: keep any session/extra tenants already in memory.
+			} finally {
+				this.#tenantsPromise = null;
+			}
+		})();
+
+		return this.#tenantsPromise;
+	}
+
+	async loadMoreSuperAdminTenants(): Promise<void> {
+		if (
+			this.status !== 'signed_in' ||
+			!this.session?.operator.is_super_admin ||
+			!this.superAdminTenantsNextCursor
+		) {
+			return;
+		}
+		const cursor = this.superAdminTenantsNextCursor;
+		const page = await this.api.listTenants(cursor);
+		if (this.status !== 'signed_in') return;
+		const seen = new Set(this.superAdminTenants.map((item) => item.id));
+		this.superAdminTenants = [
+			...this.superAdminTenants,
+			...page.items.filter((item) => !seen.has(item.id))
+		];
+		this.superAdminTenantsNextCursor = page.next_cursor;
 	}
 
 	switchTenant(tenantId: string | null): void {
@@ -270,6 +390,9 @@ class ConsoleStore {
 		this.session = null;
 		this.factors = null;
 		this.extraTenants = [];
+		this.superAdminTenants = [];
+		this.superAdminTenantsLoaded = false;
+		this.superAdminTenantsNextCursor = null;
 		this.selectedTenantId = null;
 		this.sessionNotice = notice;
 	}
