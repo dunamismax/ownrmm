@@ -19,7 +19,7 @@ use ownrmm_proto::channel::{
 use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
 use ownrmm_proto::job::{
-    AckReason, FullOffer, JobAck, JobOffer, JobOutput, START_GRANT_FEATURE, StartGrant, StartRefusal,
+    AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, START_GRANT_FEATURE, StartGrant, StartRefusal,
     start_grant_negotiated,
 };
 use ownrmm_proto::json::MAX_INT;
@@ -30,6 +30,7 @@ use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use crate::clock::{
     ClockInvalidReason, HeartbeatTimeOutcome, MonotonicClock, RandomSource, ResumeOutcome, ServerTimeEstimator,
 };
+use crate::jobs::JobEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::retry::{ConnectionEnding, EnrollRetryDecision, ReconnectBackoff};
 use crate::store::{
@@ -89,6 +90,11 @@ pub trait ChannelSession: fmt::Debug {
     ///
     /// Returns [`TransportError`] if sending fails.
     fn send_close(&mut self, code: u16, reason: &str, rng: &dyn RandomSource) -> Result<(), TransportError>;
+
+    /// Returns `true` while the underlying authenticated connection is still open (`PR-153` item 4).
+    fn is_open(&self) -> bool {
+        true
+    }
 }
 
 /// An opened, authenticated channel returned by [`ChannelTransport::open_channel`].
@@ -156,28 +162,50 @@ impl LiveTransport {
 struct LiveChannelSession {
     ws: WsStream<TlsStream>,
     write_timeout: Duration,
+    closed: bool,
 }
 
 impl ChannelSession for LiveChannelSession {
     fn send_text(&mut self, text: &[u8], rng: &dyn RandomSource) -> Result<(), TransportError> {
+        if self.closed {
+            return Err(TransportError::WebSocket(WsError::UnexpectedEof));
+        }
         let deadline = Instant::now().checked_add(self.write_timeout).unwrap_or_else(Instant::now);
-        self.ws.send_text_until(text, Some(deadline), rng).map_err(TransportError::WebSocket)
+        let res = self.ws.send_text_until(text, Some(deadline), rng).map_err(TransportError::WebSocket);
+        if res.is_err() {
+            self.closed = true;
+        }
+        res
     }
 
     fn recv_timeout(&mut self, timeout: Duration, rng: &dyn RandomSource) -> Result<ChannelEvent, TransportError> {
+        if self.closed {
+            return Ok(ChannelEvent::Closed { code: Some(1006), reason: String::new() });
+        }
         let clamped = timeout.max(Duration::from_millis(1)).min(Duration::from_secs(60));
         let deadline = Instant::now().checked_add(clamped).unwrap_or_else(Instant::now);
         match self.ws.recv_until(Some(deadline), rng) {
             Ok(WsMessage::Text(bytes)) => Ok(ChannelEvent::Text(bytes)),
-            Ok(WsMessage::Closed { code, reason }) => Ok(ChannelEvent::Closed { code, reason }),
+            Ok(WsMessage::Closed { code, reason }) => {
+                self.closed = true;
+                Ok(ChannelEvent::Closed { code, reason })
+            }
             Err(WsError::Timeout) => Ok(ChannelEvent::Timeout),
-            Err(err) => Err(TransportError::WebSocket(err)),
+            Err(err) => {
+                self.closed = true;
+                Err(TransportError::WebSocket(err))
+            }
         }
     }
 
     fn send_close(&mut self, code: u16, reason: &str, rng: &dyn RandomSource) -> Result<(), TransportError> {
+        self.closed = true;
         let deadline = Instant::now().checked_add(self.write_timeout).unwrap_or_else(Instant::now);
         self.ws.send_close_until(code, reason, Some(deadline), rng).map_err(TransportError::WebSocket)
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed
     }
 }
 
@@ -201,38 +229,293 @@ impl ChannelTransport for LiveTransport {
     ) -> Result<OpenedChannel, TransportError> {
         let channel = open_channel(&self.config, signing_key, device_id, agent_version, mono_clock, time_estimator)?;
         Ok(OpenedChannel {
-            session: Box::new(LiveChannelSession { ws: channel.ws, write_timeout: self.config.timeouts.headers }),
+            session: Box::new(LiveChannelSession {
+                ws: channel.ws,
+                write_timeout: self.config.timeouts.headers,
+                closed: false,
+            }),
             welcome: channel.welcome,
             effective_limits: channel.effective_limits,
         })
     }
 }
 
-/// Extension point for job offer acceptance and execution (`P1.5d` plugs the durable journal and start grant
-/// engine in here).
+/// Per-job output and result flush tracking for one authenticated session (`PR-88`, `PR-89`, `PR-129`).
+#[derive(Debug, Default, Clone)]
+pub struct JobFlushState {
+    /// Output bytes transmitted on this connection so far.
+    pub sent_offset: u64,
+    /// Output bytes acknowledged by the server via `job.output_ack` or reminder `received`.
+    pub acked_offset: u64,
+    /// Whether `job.result` has already been sent on this connection.
+    pub result_sent: bool,
+    /// End offsets of in-flight `job.output` pieces on this connection, for `PR-87` overlap rewind.
+    pub in_flight_ends: VecDeque<u64>,
+}
+
+/// Live session context passed to [`JobOfferHandler`] hooks during an authenticated channel session.
+#[derive(Debug)]
+pub struct JobSessionCtx<'a> {
+    /// Operating-system driver (storage, clocks, RNG, log, process runner).
+    pub driver: &'a mut dyn AgentDriver,
+    /// Durable offline store (including the job journal and unsent-result spool).
+    pub store: &'a mut AgentStore,
+    /// Active authenticated WebSocket session.
+    pub session: &'a mut dyn ChannelSession,
+    /// Effective limits for this connection (`PR-140`).
+    pub limits: &'a EffectiveLimits,
+    /// Next outgoing agent frame sequence number.
+    pub send_seq: &'a mut u64,
+    /// Output/result flush tracking map for spooled finished jobs.
+    pub flush_states: &'a mut BTreeMap<Id, JobFlushState>,
+    /// Monotonic server-time estimator (`PR-53`, `PR-146`).
+    pub time_estimator: &'a mut ServerTimeEstimator,
+    /// Unique identifier for this authenticated connection (`PR-153` item 2 & 4).
+    pub connection_id: u64,
+    /// Whether both peers negotiated `job.start-grant` on this connection (`PR-149`, `PR-153`).
+    pub has_start_grant: bool,
+    /// Monotonic timestamp of the last server frame received (`PR-62`).
+    pub last_server_frame_mono_ms: u64,
+    /// Silence timeout (`2 * heartbeat_interval_s` in ms, `PR-62`).
+    pub silence_limit_ms: u64,
+}
+
+impl JobSessionCtx<'_> {
+    /// Returns `true` if this authenticated connection is open and alive under `PR-62`.
+    #[must_use]
+    pub fn is_connection_alive(&self, mono_now_ms: u64) -> bool {
+        self.session.is_open() && mono_now_ms.saturating_sub(self.last_server_frame_mono_ms) < self.silence_limit_ms
+    }
+
+    /// Current `PR-53` server-time estimate at `mono_now_ms`, if valid.
+    #[must_use]
+    pub fn server_now_ms(&self, mono_now_ms: u64) -> Option<u64> {
+        self.time_estimator.estimate_ms(mono_now_ms)
+    }
+
+    /// Polls any pending machine resume event and updates `time_estimator` (`PR-53`, `PR-146`, `TM-52`).
+    ///
+    /// Returns `true` if an uncertain resume invalidated the server-time estimate.
+    pub fn poll_resume(&mut self, mono_now_ms: u64) -> bool {
+        if self.driver.take_resume_event()
+            && let ResumeOutcome::UncertainMustResync(reason) = self.time_estimator.on_resume(mono_now_ms)
+        {
+            if reason == ClockInvalidReason::UncertainResume {
+                self.driver.log().record(LogEvent::UncertainResume);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Sends one framed [`AgentFrame`] on this session and returns the exact `seq` assigned to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if encoding or writing the frame fails.
+    pub fn send_frame(&mut self, re: Option<u64>, frame: AgentFrame) -> Result<u64, TransportError> {
+        let seq = *self.send_seq;
+        send_agent_frame(self.session, self.limits, self.send_seq, re, frame, self.driver.rng())?;
+        Ok(seq)
+    }
+}
+
+/// Extension point for job offer acceptance and execution (`JobEngine` is the default implementation).
 ///
-/// [`AgentLoop`] performs protocol-level checks (spool duplicates, `PR-146` time checks, `PR-149` start-grant
-/// feature check, `PR-135`/`PR-150` validation, interpreter support, and spool-full backpressure) before
-/// calling [`Self::on_valid_offer`].
+/// [`AgentLoop`] performs protocol-level checks (known-job duplicates, `PR-146` time checks, `PR-149`
+/// start-grant feature check, `PR-135`/`PR-150` validation, interpreter support, and spool-full backpressure)
+/// before invoking [`Self::on_offer_checked`] / [`Self::on_valid_offer`].
 pub trait JobOfferHandler: fmt::Debug {
-    /// Handles a validated full job offer when the spool has room.
+    /// Called once during [`AgentLoop::open`] after opening [`AgentStore`] for startup recovery (`PR-78`).
+    fn on_startup(&mut self, _driver: &dyn AgentDriver, _store: &mut AgentStore) {}
+
+    /// Looks up whether `job_id` is already known in the durable journal (`PR-74` rule 1).
+    fn lookup_known_job(&self, _store: &AgentStore, _job_id: &Id) -> Option<AgentJobState> {
+        None
+    }
+
+    /// Number of active (`Accepted` or `Running`) jobs currently occupying spool reservation slots.
+    fn active_job_count(&self, _store: &AgentStore) -> usize {
+        0
+    }
+
+    /// Worst-case offline spool bytes reserved for currently active (`Accepted` or `Running`) jobs.
+    fn active_reserved_bytes(&self, _store: &AgentStore) -> usize {
+        0
+    }
+
+    /// Handles a validated full job offer when the spool has room (simple fallback for test stubs).
     fn on_valid_offer(&mut self, offer: FullOffer, server_now_ms: u64) -> JobAck;
 
-    /// Handles `job.cancel` (`PR-82`, `PR-156`).
+    /// Handles a validated full job offer with access to effective limits, driver, and durable store.
+    fn on_offer_checked(
+        &mut self,
+        offer: FullOffer,
+        server_now_ms: u64,
+        _limits: &EffectiveLimits,
+        _driver: &mut dyn AgentDriver,
+        _store: &mut AgentStore,
+    ) -> JobAck {
+        self.on_valid_offer(offer, server_now_ms)
+    }
+
+    /// Called after sending `JobAck::Duplicate` for a known job (`PR-74` rule 1, `PR-89`, `PR-136`, `PR-148`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a follow-up frame fails.
+    fn on_known_offer(
+        &mut self,
+        _job_id: &Id,
+        _reminder_received: Option<u64>,
+        _ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Called immediately after `hello` is sent on a newly authenticated connection (`PR-153`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a frame fails.
+    fn on_session_started(&mut self, _ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Called on every tick of an authenticated session to poll child processes, expire jobs, drive
+    /// start-grant requests, and stream live output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a frame fails.
+    fn on_session_tick(&mut self, _ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Called when an authenticated session ends for any reason (`PR-147`, `PR-153` item 5).
+    fn on_session_ended(&mut self, _driver: &mut dyn AgentDriver, _store: &mut AgentStore) {}
+
+    /// Called while offline (`PR-108`) to finish already-running processes without starting any waiting job.
+    fn on_offline_tick(&mut self, _driver: &mut dyn AgentDriver, _store: &mut AgentStore) {}
+
+    /// Handles `job.cancel` (`PR-82`, `PR-156`) for simple test stubs.
     fn on_cancel(&mut self, _job_id: &Id) {}
 
-    /// Handles `job.start_grant` (`PR-153`).
+    /// Handles `job.cancel` (`PR-82`, `PR-156`) with full session context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a frame fails.
+    fn on_job_cancel(&mut self, job_id: &Id, _ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        self.on_cancel(job_id);
+        Ok(())
+    }
+
+    /// Handles `job.start_grant` (`PR-153`) for simple test stubs.
     fn on_start_grant(&mut self, _grant: StartGrant, _re: u64, _server_now_ms: u64) {}
 
-    /// Handles `job.start_refusal` (`PR-154`).
+    /// Handles `job.start_grant` (`PR-153` item 4) with full session context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a frame fails.
+    fn on_job_start_grant(
+        &mut self,
+        grant: StartGrant,
+        re: Option<u64>,
+        ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        let mono = ctx.driver.mono_clock().now_ms();
+        if let (Some(re_seq), Some(now_ms)) = (re, ctx.server_now_ms(mono)) {
+            self.on_start_grant(grant, re_seq, now_ms);
+        }
+        Ok(())
+    }
+
+    /// Handles `job.start_refusal` (`PR-154`) for simple test stubs.
     fn on_start_refusal(&mut self, _refusal: StartRefusal, _re: u64) {}
 
-    /// Called when the server revokes the device (`4403`, `PR-112`).
+    /// Handles `job.start_refusal` (`PR-154`) with full session context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a frame fails.
+    fn on_job_start_refusal(
+        &mut self,
+        refusal: StartRefusal,
+        re: Option<u64>,
+        _ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        if let Some(re_seq) = re {
+            self.on_start_refusal(refusal, re_seq);
+        }
+        Ok(())
+    }
+
+    /// Handles `job.output_ack` for any live running job (`PR-87`, `PR-88`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending follow-up output pieces fails.
+    fn on_job_output_ack(
+        &mut self,
+        _job_id: &Id,
+        _received: u64,
+        _ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Handles `job.result_ack` to mark the durable journal entry acknowledged and clean up its directory
+    /// (`PR-80`, `PR-81`, `PR-144` item 4).
+    fn on_job_result_ack(
+        &mut self,
+        _job_id: &Id,
+        _server_now_ms: Option<u64>,
+        _driver: &mut dyn AgentDriver,
+        _store: &mut AgentStore,
+    ) {
+    }
+
+    /// Handles server `error` frames (`PR-154`: `not_allowed` matching a bound `job.start_request` ends the job).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a follow-up `job.result` fails.
+    fn on_server_error(
+        &mut self,
+        _code: &str,
+        _re: Option<u64>,
+        _ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Called when the server revokes the device (`4403`, `PR-112`) for simple test stubs.
     fn on_revoked(&mut self) {}
+
+    /// Called when the server revokes the device (`4403`, `PR-112`) with driver and durable store access.
+    fn on_device_revoked(&mut self, _driver: &mut dyn AgentDriver, _store: &mut AgentStore) {
+        self.on_revoked();
+    }
+
+    /// Called when re-enrollment assigns a brand-new `device_id` (`PR-41`, `MT-6`).
+    fn on_new_device_reset(&mut self) {}
+
+    /// Earliest monotonic wake deadline (ms) needed for running timeouts, start-grant retries, or job expiry.
+    fn next_wake_mono_ms(&self, _mono_now_ms: u64, _server_now_ms: Option<u64>, _store: &AgentStore) -> Option<u64> {
+        None
+    }
 
     /// Number of currently running jobs reported in `heartbeat` (`PR-60`).
     fn jobs_running(&self) -> u32 {
         0
+    }
+
+    /// Returns `true` if a running job or an active start-grant attempt blocks installing an update (`PR-130`,
+    /// `PR-153` item 1).
+    fn is_busy_for_update(&self) -> bool {
+        self.jobs_running() > 0
     }
 }
 
@@ -309,34 +592,28 @@ pub enum LoopStep {
     },
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct JobFlushState {
-    sent_offset: u64,
-    acked_offset: u64,
-    result_sent: bool,
-}
-
 /// The core OwnRMM agent state machine and loop.
 #[derive(Debug)]
-pub struct AgentLoop<H = DeferringJobHandler> {
+pub struct AgentLoop<H = JobEngine> {
     config: AgentLoopConfig,
     store: AgentStore,
     time_estimator: ServerTimeEstimator,
     backoff: ReconnectBackoff,
     job_handler: H,
+    next_connection_id: u64,
     next_enforce_mono_ms: u64,
     enforced_count: u64,
 }
 
-impl AgentLoop<DeferringJobHandler> {
-    /// Initializes an [`AgentLoop`] with the default [`DeferringJobHandler`], opening the durable store from
-    /// `driver.storage()`.
+impl AgentLoop<JobEngine> {
+    /// Initializes an [`AgentLoop`] with the durable [`JobEngine`], opening the durable store and running
+    /// startup journal recovery (`PR-78`, `PR-137`, `PR-144`).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if generating a fresh `journal_id` fails.
     pub fn open(config: AgentLoopConfig, driver: &dyn AgentDriver) -> Result<Self, StoreError> {
-        Self::open_with_handler(config, driver, DeferringJobHandler)
+        Self::open_with_handler(config, driver, JobEngine::new())
     }
 }
 
@@ -350,23 +627,27 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     pub fn open_with_handler(
         config: AgentLoopConfig,
         driver: &dyn AgentDriver,
-        job_handler: H,
+        mut job_handler: H,
     ) -> Result<Self, StoreError> {
         let schemas = driver.policy_schemas();
-        let (store, report) = AgentStore::open(driver.storage(), &schemas, config.spool_limits, driver.rng())?;
+        let (mut store, report) = AgentStore::open(driver.storage(), &schemas, config.spool_limits, driver.rng())?;
         driver.log().record(LogEvent::StoreLoaded {
             has_policy: store.policy().is_some(),
             spooled_results: store.spool_len(),
+            journal_entries: store.journal().len(),
             stale_temps_removed: report.stale_temps_removed,
             policy_corrupt: report.policy_corrupt,
             spool_corrupt: report.spool_corrupt,
+            journal_corrupt: report.journal_corrupt,
         });
+        job_handler.on_startup(driver, &mut store);
         Ok(Self {
             config,
             store,
             time_estimator: ServerTimeEstimator::new(),
             backoff: ReconnectBackoff::new(),
             job_handler,
+            next_connection_id: 1,
             next_enforce_mono_ms: 0,
             enforced_count: 0,
         })
@@ -435,7 +716,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
         }
 
-        // Run local enforcement of any verified cached policy before dialing (`PR-108`, `TM-19`).
+        // Poll any already-running jobs offline (never starts waiting jobs, `PR-108`) and run local
+        // enforcement of any verified cached policy before dialing (`TM-19`).
+        self.job_handler.on_offline_tick(driver, &mut self.store);
         self.maybe_enforce_policy(driver, false);
 
         // Determine whether to enroll or open the channel (`PR-41`, `PR-112`, `PR-133`).
@@ -468,8 +751,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.next_enforce_mono_ms = mono_now.saturating_add(interval);
     }
 
-    /// Waits for `total_wait_ms` while continuing offline policy enforcement on schedule (`PR-108`, `PR-112`)
-    /// and waking promptly on shutdown.
+    /// Waits for `total_wait_ms` while continuing offline policy enforcement (`PR-108`, `PR-112`) and polling
+    /// already-running jobs without starting any waiting job (`PR-78`, `TM-15`), waking promptly on shutdown.
     fn wait_offline_enforcing(&mut self, driver: &mut dyn AgentDriver, total_wait_ms: u64) {
         let start = driver.mono_clock().now_ms();
         let target = start.saturating_add(total_wait_ms);
@@ -477,18 +760,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             if driver.is_shutdown_requested() {
                 return;
             }
+            self.job_handler.on_offline_tick(driver, &mut self.store);
             self.maybe_enforce_policy(driver, false);
             let now = driver.mono_clock().now_ms();
             if now >= target {
                 return;
             }
             let remaining = target.saturating_sub(now);
-            let slice = if self.store.policy().is_some() {
+            let mut slice = if self.store.policy().is_some() {
                 let until_enforce = self.next_enforce_mono_ms.saturating_sub(now).max(1);
                 remaining.min(until_enforce)
             } else {
                 remaining
             };
+            if let Some(job_wake) = self.job_handler.next_wake_mono_ms(now, None, &self.store) {
+                let until_job = job_wake.saturating_sub(now).max(1);
+                slice = slice.min(until_job);
+            }
             driver.wait_ms(slice.max(1));
         }
     }
@@ -563,6 +851,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 let _ = driver.keys().erase_seed(KeySlot::Pending);
                 if prior_device_id.as_ref().is_some_and(|old| old != &resp.device_id) {
                     self.store.clear_for_new_device(driver.storage(), &resp.device_id, driver.rng());
+                    self.job_handler.on_new_device_reset();
                 }
                 driver.erase_enrollment_token();
                 self.backoff.reset();
@@ -728,6 +1017,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
 
         let ending = self.run_authenticated_session(driver, opened, auth_mono_ms);
+        // PR-147, PR-153 item 5: unbind every start-grant attempt immediately when a session ends.
+        self.job_handler.on_session_ended(driver, &mut self.store);
         if driver.is_shutdown_requested() {
             driver.processes().kill_all();
             return LoopStep::Shutdown;
@@ -745,7 +1036,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     fn handle_revoked(&mut self, driver: &mut dyn AgentDriver) {
         // PR-112: kill running processes, notify job handler, mark revoked, KEEP last verified policy!
         driver.processes().kill_all();
-        self.job_handler.on_revoked();
+        self.job_handler.on_device_revoked(driver, &mut self.store);
         if let IdentityState::Enrolled { device_id, public_key, revoked: false, .. } = self.store.identity().clone() {
             let _ = self.store.save_identity(
                 driver.storage(),
@@ -762,6 +1053,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         mut opened: OpenedChannel,
         auth_mono_ms: u64,
     ) -> ConnectionEnding {
+        let connection_id = self.next_connection_id;
+        self.next_connection_id = self.next_connection_id.saturating_add(1);
+
         let mut send_seq: u64 = 1;
         let mut recv_seq = SeqCheck::new();
         let mut last_server_frame_mono_ms = auth_mono_ms;
@@ -825,6 +1119,36 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return err.to_connection_ending();
         }
 
+        // Notify job engine that `hello` has been sent so it can resume unbound attempts, start waiting
+        // accepted jobs, stream live output, and flush any newly finalized results (`PR-153`).
+        {
+            let mut ctx = JobSessionCtx {
+                driver,
+                store: &mut self.store,
+                session: opened.session.as_mut(),
+                limits: &opened.effective_limits,
+                send_seq: &mut send_seq,
+                flush_states: &mut flush_states,
+                time_estimator: &mut self.time_estimator,
+                connection_id,
+                has_start_grant,
+                last_server_frame_mono_ms,
+                silence_limit_ms,
+            };
+            if let Err(err) = self.job_handler.on_session_started(&mut ctx) {
+                return err.to_connection_ending();
+            }
+        }
+        if let Err(err) = self.flush_spooled_results(
+            driver,
+            opened.session.as_mut(),
+            &opened.effective_limits,
+            &mut send_seq,
+            &mut flush_states,
+        ) {
+            return err.to_connection_ending();
+        }
+
         loop {
             if driver.is_shutdown_requested() {
                 let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
@@ -848,6 +1172,35 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             if mono_now.saturating_sub(last_server_frame_mono_ms) >= silence_limit_ms {
                 let _ = opened.session.send_close(close::TIMEOUT, "timeout", driver.rng());
                 return ConnectionEnding::Timeout;
+            }
+
+            // Drive job polling, expiry, start-grant requests, and live output streaming (`PR-153`, `PR-85`).
+            {
+                let mut ctx = JobSessionCtx {
+                    driver,
+                    store: &mut self.store,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    flush_states: &mut flush_states,
+                    time_estimator: &mut self.time_estimator,
+                    connection_id,
+                    has_start_grant,
+                    last_server_frame_mono_ms,
+                    silence_limit_ms,
+                };
+                if let Err(err) = self.job_handler.on_session_tick(&mut ctx) {
+                    return err.to_connection_ending();
+                }
+            }
+            if let Err(err) = self.flush_spooled_results(
+                driver,
+                opened.session.as_mut(),
+                &opened.effective_limits,
+                &mut send_seq,
+                &mut flush_states,
+            ) {
+                return err.to_connection_ending();
             }
 
             // Local policy enforcement continues on schedule while connected (`PR-94`, `PR-108`).
@@ -888,11 +1241,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 next_heartbeat_mono_ms = schedule_next_heartbeat(mono_now, interval_s, driver.rng());
             }
 
-            // Compute next wake bound so timers, heartbeats, enforcement, and silence checks stay accurate.
+            // Compute next wake bound so timers, heartbeats, jobs, enforcement, and silence checks stay accurate.
             let silence_due = last_server_frame_mono_ms.saturating_add(silence_limit_ms);
             let mut next_wake = next_heartbeat_mono_ms.min(silence_due);
             if self.store.policy().is_some() {
                 next_wake = next_wake.min(self.next_enforce_mono_ms);
+            }
+            let est_now = self.time_estimator.estimate_ms(mono_now);
+            if let Some(job_wake) = self.job_handler.next_wake_mono_ms(mono_now, est_now, &self.store) {
+                next_wake = next_wake.min(job_wake);
             }
             let wait_ms = next_wake.saturating_sub(mono_now).clamp(1, self.config.poll_slice_ms.max(1));
 
@@ -921,6 +1278,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
                 Ok(ChannelEvent::Text(bytes)) => {
                     let frame_mono = driver.mono_clock().now_ms();
+                    // Check for machine resume while blocked in `recv_timeout` BEFORE acting on any buffered
+                    // frame (`PR-53`, `PR-146`, `TM-52`).
+                    if driver.take_resume_event()
+                        && let ResumeOutcome::UncertainMustResync(reason) = self.time_estimator.on_resume(frame_mono)
+                    {
+                        if reason == ClockInvalidReason::UncertainResume {
+                            driver.log().record(LogEvent::UncertainResume);
+                        }
+                        let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
+                        return ConnectionEnding::Timeout;
+                    }
+                    // PR-62: if two heartbeat intervals elapsed before this frame arrived, close `4408`
+                    // instead of reviving a dead connection.
+                    if frame_mono.saturating_sub(last_server_frame_mono_ms) >= silence_limit_ms {
+                        let _ = opened.session.send_close(close::TIMEOUT, "timeout", driver.rng());
+                        return ConnectionEnding::Timeout;
+                    }
                     match decode_server_frame(&bytes, &opened.effective_limits) {
                         Err(FrameError::TooLarge) => {
                             let _ = opened.session.send_close(close::TOO_LARGE, "too large", driver.rng());
@@ -983,11 +1357,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 return ConnectionEnding::CloseCode(close::PROTOCOL_ERROR);
                             }
                             last_server_frame_mono_ms = frame_mono;
-                            // PR-74, rule 1: if this job_id is already known in the spool, answer `duplicate`.
-                            let ack = if let Some(entry) = self.store.spooled_result(&job_id) {
-                                JobAck::Duplicate { job_id, state: entry.result.state }
-                            } else {
-                                JobAck::Refused { job_id, reason }
+                            // PR-74, rule 1: if this job_id is already known in the journal or spool, answer `duplicate`.
+                            let known_state = self
+                                .job_handler
+                                .lookup_known_job(&self.store, &job_id)
+                                .or_else(|| self.store.spooled_result(&job_id).map(|e| e.result.state));
+                            let ack = match known_state {
+                                Some(state) => JobAck::Duplicate { job_id: job_id.clone(), state },
+                                None => JobAck::Refused { job_id: job_id.clone(), reason },
                             };
                             if let Err(err) = send_agent_frame(
                                 opened.session.as_mut(),
@@ -998,6 +1375,33 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 driver.rng(),
                             ) {
                                 return err.to_connection_ending();
+                            }
+                            if known_state.is_some() {
+                                let mut ctx = JobSessionCtx {
+                                    driver,
+                                    store: &mut self.store,
+                                    session: opened.session.as_mut(),
+                                    limits: &opened.effective_limits,
+                                    send_seq: &mut send_seq,
+                                    flush_states: &mut flush_states,
+                                    time_estimator: &mut self.time_estimator,
+                                    connection_id,
+                                    has_start_grant,
+                                    last_server_frame_mono_ms,
+                                    silence_limit_ms,
+                                };
+                                if let Err(err) = self.job_handler.on_known_offer(&job_id, None, &mut ctx) {
+                                    return err.to_connection_ending();
+                                }
+                                if let Err(err) = self.flush_spooled_results(
+                                    driver,
+                                    opened.session.as_mut(),
+                                    &opened.effective_limits,
+                                    &mut send_seq,
+                                    &mut flush_states,
+                                ) {
+                                    return err.to_connection_ending();
+                                }
                             }
                         }
                         Ok(framed) => {
@@ -1036,7 +1440,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 &mut errors_sent,
                                 &mut pending_bye,
                                 &mut flush_states,
+                                connection_id,
                                 has_start_grant,
+                                last_server_frame_mono_ms,
+                                silence_limit_ms,
                                 frame_mono,
                                 framed,
                             ) {
@@ -1059,7 +1466,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         errors_sent: &mut VecDeque<u64>,
         pending_bye: &mut Option<Bye>,
         flush_states: &mut BTreeMap<Id, JobFlushState>,
+        connection_id: u64,
         has_start_grant: bool,
+        last_server_frame_mono_ms: u64,
+        silence_limit_ms: u64,
         frame_mono_ms: u64,
         framed: Framed<ServerFrame>,
     ) -> Option<ConnectionEnding> {
@@ -1132,26 +1542,86 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
             }
             ServerFrame::JobOffer(offer) => {
-                let ack = self.evaluate_job_offer(driver, offer, has_start_grant, frame_mono_ms, flush_states);
+                let reminder_received = match &offer {
+                    JobOffer::Reminder(rem) => Some(rem.received),
+                    JobOffer::Full(_) => None,
+                };
+                let (ack, is_known_dup) =
+                    self.evaluate_job_offer(driver, offer, limits, has_start_grant, frame_mono_ms, flush_states);
+                let job_id_for_known = match &ack {
+                    JobAck::Duplicate { job_id, .. } if is_known_dup => Some(job_id.clone()),
+                    _ => None,
+                };
                 if let Err(err) =
                     send_agent_frame(session, limits, send_seq, None, AgentFrame::JobAck(ack), driver.rng())
                 {
                     return Some(err.to_connection_ending());
+                }
+                if let Some(known_id) = job_id_for_known {
+                    let mut ctx = JobSessionCtx {
+                        driver,
+                        store: &mut self.store,
+                        session,
+                        limits,
+                        send_seq,
+                        flush_states,
+                        time_estimator: &mut self.time_estimator,
+                        connection_id,
+                        has_start_grant,
+                        last_server_frame_mono_ms,
+                        silence_limit_ms,
+                    };
+                    if let Err(err) = self.job_handler.on_known_offer(&known_id, reminder_received, &mut ctx) {
+                        return Some(err.to_connection_ending());
+                    }
                 }
                 self.flush_spooled_results(driver, session, limits, send_seq, flush_states)
                     .err()
                     .map(|e| e.to_connection_ending())
             }
             ServerFrame::JobOutputAck(output_ack) => {
+                {
+                    let mut ctx = JobSessionCtx {
+                        driver,
+                        store: &mut self.store,
+                        session,
+                        limits,
+                        send_seq,
+                        flush_states,
+                        time_estimator: &mut self.time_estimator,
+                        connection_id,
+                        has_start_grant,
+                        last_server_frame_mono_ms,
+                        silence_limit_ms,
+                    };
+                    if let Err(err) =
+                        self.job_handler.on_job_output_ack(&output_ack.job_id, output_ack.received, &mut ctx)
+                    {
+                        return Some(err.to_connection_ending());
+                    }
+                }
                 if let Some(spooled) = self.store.spooled_result(&output_ack.job_id) {
                     let kept = spooled.result.output_kept_bytes;
                     let st = flush_states.entry(output_ack.job_id.clone()).or_default();
                     let clamped = output_ack.received.min(kept);
+                    let matched_boundary = st.in_flight_ends.iter().any(|&end| end == clamped);
+                    while let Some(&front) = st.in_flight_ends.front() {
+                        if front <= clamped {
+                            let _ = st.in_flight_ends.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
                     if clamped > st.acked_offset {
                         st.acked_offset = clamped;
                     }
                     if st.acked_offset > st.sent_offset {
                         st.sent_offset = st.acked_offset;
+                    } else if clamped < st.sent_offset && !matched_boundary {
+                        // PR-87: server rejected an overlapping lower-offset piece and replied with its
+                        // current total; rewind `sent_offset` to `clamped` so the missing tail retransmits.
+                        st.sent_offset = clamped;
+                        st.in_flight_ends.clear();
                     }
                 }
                 self.flush_spooled_results(driver, session, limits, send_seq, flush_states)
@@ -1168,32 +1638,88 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     }
                     Err(_) => {}
                 }
+                let server_now_ms = self.time_estimator.estimate_ms(frame_mono_ms);
+                self.job_handler.on_job_result_ack(&job_ref.job_id, server_now_ms, driver, &mut self.store);
                 None
             }
             ServerFrame::JobCancel(job_ref) => {
-                self.job_handler.on_cancel(&job_ref.job_id);
-                None
+                {
+                    let mut ctx = JobSessionCtx {
+                        driver,
+                        store: &mut self.store,
+                        session,
+                        limits,
+                        send_seq,
+                        flush_states,
+                        time_estimator: &mut self.time_estimator,
+                        connection_id,
+                        has_start_grant,
+                        last_server_frame_mono_ms,
+                        silence_limit_ms,
+                    };
+                    if let Err(err) = self.job_handler.on_job_cancel(&job_ref.job_id, &mut ctx) {
+                        return Some(err.to_connection_ending());
+                    }
+                }
+                self.flush_spooled_results(driver, session, limits, send_seq, flush_states)
+                    .err()
+                    .map(|e| e.to_connection_ending())
             }
             ServerFrame::JobStartGrant(grant) => {
-                if let (Some(re), Some(now_ms)) = (framed.re, self.time_estimator.estimate_ms(frame_mono_ms)) {
-                    self.job_handler.on_start_grant(grant, re, now_ms);
+                {
+                    let mut ctx = JobSessionCtx {
+                        driver,
+                        store: &mut self.store,
+                        session,
+                        limits,
+                        send_seq,
+                        flush_states,
+                        time_estimator: &mut self.time_estimator,
+                        connection_id,
+                        has_start_grant,
+                        last_server_frame_mono_ms,
+                        silence_limit_ms,
+                    };
+                    if let Err(err) = self.job_handler.on_job_start_grant(grant, framed.re, &mut ctx) {
+                        return Some(err.to_connection_ending());
+                    }
                 }
-                None
+                self.flush_spooled_results(driver, session, limits, send_seq, flush_states)
+                    .err()
+                    .map(|e| e.to_connection_ending())
             }
             ServerFrame::JobStartRefusal(refusal) => {
-                if let Some(re) = framed.re {
-                    self.job_handler.on_start_refusal(refusal, re);
+                {
+                    let mut ctx = JobSessionCtx {
+                        driver,
+                        store: &mut self.store,
+                        session,
+                        limits,
+                        send_seq,
+                        flush_states,
+                        time_estimator: &mut self.time_estimator,
+                        connection_id,
+                        has_start_grant,
+                        last_server_frame_mono_ms,
+                        silence_limit_ms,
+                    };
+                    if let Err(err) = self.job_handler.on_job_start_refusal(refusal, framed.re, &mut ctx) {
+                        return Some(err.to_connection_ending());
+                    }
                 }
-                None
+                self.flush_spooled_results(driver, session, limits, send_seq, flush_states)
+                    .err()
+                    .map(|e| e.to_connection_ending())
             }
             ServerFrame::UpdateOffer(offer) => {
                 let trusted = trusted_release_keys();
                 let target = driver.agent_target();
+                let busy = self.job_handler.is_busy_for_update();
                 let status = match verify_manifest(&offer.manifest, &trusted, self.config.agent_version, &target) {
                     Ok(manifest) => UpdateStatus {
                         version: manifest.version,
                         state: UpdateState::Refused,
-                        reason: Some("updater_not_enabled".to_owned()),
+                        reason: Some(if busy { "busy" } else { "updater_not_enabled" }.to_owned()),
                     },
                     Err(err) => UpdateStatus {
                         // PR-24: never trust or reflect unverified payload fields.
@@ -1212,8 +1738,30 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             ServerFrame::Error(err) => {
                 // PR-117: an `error` frame is never answered with an `error` frame.
+                // PR-154: `not_allowed` matching a bound `job.start_request` is treated as `ended`.
+                let code = err.code.clone();
                 driver.log().record(LogEvent::ServerError { code: err.code, re: framed.re });
-                None
+                {
+                    let mut ctx = JobSessionCtx {
+                        driver,
+                        store: &mut self.store,
+                        session,
+                        limits,
+                        send_seq,
+                        flush_states,
+                        time_estimator: &mut self.time_estimator,
+                        connection_id,
+                        has_start_grant,
+                        last_server_frame_mono_ms,
+                        silence_limit_ms,
+                    };
+                    if let Err(err) = self.job_handler.on_server_error(&code, framed.re, &mut ctx) {
+                        return Some(err.to_connection_ending());
+                    }
+                }
+                self.flush_spooled_results(driver, session, limits, send_seq, flush_states)
+                    .err()
+                    .map(|e| e.to_connection_ending())
             }
             ServerFrame::InventoryAck(_) => None,
         }
@@ -1221,31 +1769,43 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
     fn evaluate_job_offer(
         &mut self,
-        driver: &dyn AgentDriver,
+        driver: &mut dyn AgentDriver,
         offer: JobOffer,
+        limits: &EffectiveLimits,
         has_start_grant: bool,
         frame_mono_ms: u64,
         flush_states: &mut BTreeMap<Id, JobFlushState>,
-    ) -> JobAck {
+    ) -> (JobAck, bool) {
         match offer {
             JobOffer::Reminder(rem) => {
+                if let Some(state) = self.job_handler.lookup_known_job(&self.store, &rem.job_id) {
+                    return (JobAck::Duplicate { job_id: rem.job_id, state }, true);
+                }
                 if let Some(entry) = self.store.spooled_result(&rem.job_id) {
                     let kept = entry.result.output_kept_bytes;
                     let acked = rem.received.min(kept);
                     flush_states.insert(
                         rem.job_id.clone(),
-                        JobFlushState { sent_offset: acked, acked_offset: acked, result_sent: false },
+                        JobFlushState {
+                            sent_offset: acked,
+                            acked_offset: acked,
+                            result_sent: false,
+                            in_flight_ends: VecDeque::new(),
+                        },
                     );
-                    JobAck::Duplicate { job_id: rem.job_id, state: entry.result.state }
+                    (JobAck::Duplicate { job_id: rem.job_id, state: entry.result.state }, false)
                 } else {
-                    JobAck::Refused { job_id: rem.job_id, reason: AckReason::Unknown }
+                    (JobAck::Refused { job_id: rem.job_id, reason: AckReason::Unknown }, false)
                 }
             }
             JobOffer::Full(full) => {
-                // PR-74, rule 1: known job in spool returns duplicate and triggers result resend.
+                // PR-74, rule 1: known job in journal or spool returns duplicate and triggers result resend.
+                if let Some(state) = self.job_handler.lookup_known_job(&self.store, &full.job_id) {
+                    return (JobAck::Duplicate { job_id: full.job_id, state }, true);
+                }
                 if let Some(entry) = self.store.spooled_result(&full.job_id) {
                     flush_states.entry(full.job_id.clone()).or_default().result_sent = false;
-                    return JobAck::Duplicate { job_id: full.job_id, state: entry.result.state };
+                    return (JobAck::Duplicate { job_id: full.job_id, state: entry.result.state }, false);
                 }
 
                 // PR-74, rule 3: ending reasons (`expired`, `unsupported`, `invalid`) ALWAYS precede queueing
@@ -1253,39 +1813,49 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 // availability (`Busy`).
                 // PR-149: no full offer accepted unless `job.start-grant` is negotiated.
                 if !has_start_grant {
-                    return JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported };
+                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
                 }
                 let os_family = driver.os_info().family;
                 if let Err(reason) = full.script.check_for(os_family) {
-                    return JobAck::Refused { job_id: full.job_id, reason };
+                    return (JobAck::Refused { job_id: full.job_id, reason }, false);
                 }
                 if has_reserved_env(&full.script.env, driver.reserved_env_names(), os_family == OsFamily::Windows) {
-                    return JobAck::Refused { job_id: full.job_id, reason: AckReason::Invalid };
+                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Invalid }, false);
                 }
                 if !driver.supports_interpreter(full.script.interpreter) {
-                    return JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported };
+                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
                 }
                 // PR-53, PR-146: without a valid server-time estimate, refuse to start or accept work.
                 let Some(server_now_ms) = self.time_estimator.estimate_ms(frame_mono_ms) else {
-                    return JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy };
+                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
                 };
                 if let Err(reason) = full.check_times(server_now_ms) {
-                    return JobAck::Refused { job_id: full.job_id, reason };
+                    return (JobAck::Refused { job_id: full.job_id, reason }, false);
+                }
+
+                // PR-76, PR-140: enforce maximum held unfinished jobs (`Busy`) before spool-capacity checks
+                // (`JournalFull`), so a full held-job window is retried on next result instead of waiting 5 min.
+                let active_count = self.job_handler.active_job_count(&self.store);
+                let max_held = usize::try_from(limits.jobs_held).unwrap_or(4).min(4);
+                if active_count >= max_held {
+                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
                 }
 
                 // P1.5c backpressure: reserve worst-case metadata + capped output bytes so the agent rejects
                 // new work BEFORE it could ever need to discard any unacknowledged result!
-                let output_cap = usize::try_from(full.output_cap_bytes).unwrap_or(usize::MAX);
+                let output_cap =
+                    usize::try_from(full.output_cap_bytes.min(limits.output_cap_bytes)).unwrap_or(usize::MAX);
                 let required_bytes = MIN_RESULT_RESERVATION_BYTES.saturating_add(output_cap);
-                if !self.store.can_accept_new_work(required_bytes) {
+                let active_bytes = self.job_handler.active_reserved_bytes(&self.store);
+                if !self.store.can_accept_new_work_with_reserved(active_count, active_bytes, required_bytes) {
                     driver.log().record(LogEvent::SpoolFull {
                         entries: self.store.spool_len(),
                         bytes: self.store.spool_bytes(),
                     });
-                    return JobAck::Refused { job_id: full.job_id, reason: AckReason::JournalFull };
+                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::JournalFull }, false);
                 }
 
-                self.job_handler.on_valid_offer(*full, server_now_ms)
+                (self.job_handler.on_offer_checked(*full, server_now_ms, limits, driver, &mut self.store), false)
             }
         }
     }
@@ -1518,6 +2088,7 @@ fn send_output_window(
             });
             send_agent_frame(session, limits, send_seq, None, frame, rng)?;
             state.sent_offset = state.sent_offset.saturating_add(take as u64);
+            state.in_flight_ends.push_back(state.sent_offset);
             local_start += take;
         }
         cursor = chunk_end;

@@ -18,6 +18,7 @@ use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, POLICY_BYTES};
 use sha2::{Digest, Sha256};
 
 use crate::clock::RandomSource;
+use crate::journal::JobJournal;
 use crate::os::{Storage, StorageError};
 
 /// Logical path for the atomic verified policy cache file.
@@ -26,8 +27,6 @@ pub const POLICY_CACHE_PATH: &str = "policy.cache";
 pub const RESULTS_SPOOL_PATH: &str = "results.spool";
 /// Logical path for the atomic identity / pending-enrollment metadata file.
 pub const IDENTITY_CACHE_PATH: &str = "identity.cache";
-/// Logical path for the atomic journal metadata file (`PR-137` `journal_id`).
-pub const JOURNAL_META_PATH: &str = "journal.meta";
 
 /// Record kind tag for `policy.cache`.
 const KIND_POLICY: &str = "policy";
@@ -37,8 +36,6 @@ const KIND_RESULTS_SPOOL: &str = "results_spool";
 const KIND_JOB_OUTPUT: &str = "job_output";
 /// Record kind tag for `identity.cache`.
 const KIND_IDENTITY: &str = "identity";
-/// Record kind tag for `journal.meta`.
-const KIND_JOURNAL_META: &str = "journal_meta";
 
 /// Current on-disk integrity-envelope format version.
 const RECORD_FORMAT_VERSION: u64 = 1;
@@ -51,8 +48,6 @@ const MAX_JOB_OUTPUT_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_RESULTS_SPOOL_RECORD_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum encoded size of `identity.cache`.
 const MAX_IDENTITY_RECORD_BYTES: usize = 8 * 1024;
-/// Maximum encoded size of `journal.meta`.
-const MAX_JOURNAL_META_RECORD_BYTES: usize = 4 * 1024;
 
 /// Default maximum number of unacknowledged results held in the offline spool.
 pub const DEFAULT_SPOOL_MAX_ENTRIES: usize = 256;
@@ -158,12 +153,12 @@ fn parent_dir_of(path: &str) -> &str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AtomicWriteStage {
+pub(crate) enum AtomicWriteStage {
     PreReplace,
     PostReplaceSyncDir,
 }
 
-fn write_atomic_staged(
+pub(crate) fn write_atomic_staged(
     storage: &dyn Storage,
     path: &str,
     bytes: &[u8],
@@ -663,25 +658,6 @@ fn decode_identity_state(raw: &[u8]) -> Result<IdentityState, StoreError> {
     }
 }
 
-fn encode_journal_id(journal_id: &Id) -> Result<Vec<u8>, StoreError> {
-    let mut obj = BTreeMap::new();
-    obj.insert("journal_id".to_owned(), Value::Str(journal_id.to_string()));
-    let inner = json::to_canonical(&Value::Object(obj));
-    seal_record(KIND_JOURNAL_META, &inner, MAX_JOURNAL_META_RECORD_BYTES)
-}
-
-fn decode_journal_id(raw: &[u8]) -> Result<Id, StoreError> {
-    let inner = open_record(KIND_JOURNAL_META, raw, MAX_JOURNAL_META_RECORD_BYTES, MAX_JOURNAL_META_RECORD_BYTES)?;
-    let Value::Object(members) = json::parse(&inner, MAX_JOURNAL_META_RECORD_BYTES).map_err(|_| StoreError::Corrupt)?
-    else {
-        return Err(StoreError::Corrupt);
-    };
-    let Some(Value::Str(id_str)) = members.get("journal_id") else {
-        return Err(StoreError::Corrupt);
-    };
-    Id::parse(id_str).map_err(|_| StoreError::Corrupt)
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // Unsent Results Spool (`PR-80`, `PR-85`, `PR-89`, `PR-129`, `P1.5c`)
 // ---------------------------------------------------------------------------------------------------------
@@ -755,7 +731,11 @@ fn coalesce_output_chunks(chunks: &[SpooledOutputChunk]) -> Vec<SpooledOutputChu
     merged
 }
 
-fn encode_job_output_spool(job_id: &Id, chunks: &[SpooledOutputChunk]) -> Result<Vec<u8>, StoreError> {
+fn encode_job_output_spool(
+    job_id: &Id,
+    chunks: &[SpooledOutputChunk],
+    total_output_bytes: Option<u64>,
+) -> Result<Vec<u8>, StoreError> {
     let coalesced = coalesce_output_chunks(chunks);
     let mut arr = Vec::with_capacity(coalesced.len());
     for chunk in &coalesced {
@@ -771,11 +751,18 @@ fn encode_job_output_spool(job_id: &Id, chunks: &[SpooledOutputChunk]) -> Result
     let mut obj = BTreeMap::new();
     obj.insert("chunks".to_owned(), Value::Array(arr));
     obj.insert("job_id".to_owned(), Value::Str(job_id.to_string()));
+    if let Some(total) = total_output_bytes {
+        let total_i64 = i64::try_from(total).map_err(|_| StoreError::EncodeFailed)?;
+        obj.insert("total_bytes".to_owned(), Value::Int(total_i64));
+    }
     let inner = json::to_canonical(&Value::Object(obj));
     seal_record(KIND_JOB_OUTPUT, &inner, MAX_JOB_OUTPUT_RECORD_BYTES)
 }
 
-fn decode_job_output_spool(expected_job_id: &Id, raw: &[u8]) -> Result<Vec<SpooledOutputChunk>, StoreError> {
+fn decode_job_output_spool_with_total(
+    expected_job_id: &Id,
+    raw: &[u8],
+) -> Result<(Vec<SpooledOutputChunk>, u64), StoreError> {
     let inner = open_record(KIND_JOB_OUTPUT, raw, MAX_JOB_OUTPUT_RECORD_BYTES, MAX_JOB_OUTPUT_RECORD_BYTES)?;
     let Value::Object(members) = json::parse(&inner, MAX_JOB_OUTPUT_RECORD_BYTES).map_err(|_| StoreError::Corrupt)?
     else {
@@ -813,7 +800,48 @@ fn decode_job_output_spool(expected_job_id: &Id, raw: &[u8]) -> Result<Vec<Spool
         }
         chunks.push(SpooledOutputChunk { stream, data });
     }
-    Ok(chunks)
+    let kept_u64 = total as u64;
+    let total_bytes = match members.get("total_bytes") {
+        None => kept_u64,
+        Some(Value::Int(v)) if *v >= 0 => v.unsigned_abs().max(kept_u64),
+        Some(_) => return Err(StoreError::Corrupt),
+    };
+    Ok((chunks, total_bytes))
+}
+
+fn decode_job_output_spool(expected_job_id: &Id, raw: &[u8]) -> Result<Vec<SpooledOutputChunk>, StoreError> {
+    decode_job_output_spool_with_total(expected_job_id, raw).map(|(chunks, _)| chunks)
+}
+
+/// Durably persists live captured output chunks for a running job to `jobs/<job_id>/output.spool` (`PR-85`)
+/// so output survives an agent crash or machine reboot before the job finishes.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if encoding or atomic persistence fails.
+pub(crate) fn write_live_output_spool(
+    storage: &dyn Storage,
+    job_id: &Id,
+    chunks: &[SpooledOutputChunk],
+    total_output_bytes: u64,
+    rng: &dyn RandomSource,
+) -> Result<(), StoreError> {
+    let encoded = encode_job_output_spool(job_id, chunks, Some(total_output_bytes))?;
+    write_atomic(storage, &job_output_spool_path(job_id), &encoded, rng)
+}
+
+/// Reads and verifies `jobs/<job_id>/output.spool` directly (used during `PR-78` startup recovery of
+/// interrupted jobs).
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if the file does not exist or fails integrity checks.
+pub(crate) fn read_raw_output_spool(
+    storage: &dyn Storage,
+    job_id: &Id,
+) -> Result<(Vec<SpooledOutputChunk>, u64), StoreError> {
+    let raw = storage.read_file(&job_output_spool_path(job_id), MAX_JOB_OUTPUT_RECORD_BYTES)?;
+    decode_job_output_spool_with_total(job_id, &raw)
 }
 
 fn encode_results_spool(next_seq: u64, entries: &BTreeMap<Id, SpooledResult>) -> Result<Vec<u8>, StoreError> {
@@ -905,15 +933,17 @@ pub struct StoreLoadReport {
     pub spool_corrupt: bool,
     /// Whether `identity.cache` existed but failed integrity or validation (not loaded).
     pub identity_corrupt: bool,
-    /// Whether `journal.meta` was missing or corrupt and a fresh random `journal_id` was generated (`PR-137`).
+    /// Whether `journal.cache` was missing or corrupt and a fresh random `journal_id` was generated (`PR-137`).
     pub journal_id_regenerated: bool,
+    /// Whether `journal.cache` existed on disk but failed integrity or structural validation (`PR-137`).
+    pub journal_corrupt: bool,
 }
 
-/// Durable offline cache for verified policy, unacknowledged job results, identity state, and `journal_id`.
+/// Durable offline cache for verified policy, unacknowledged job results, identity state, and job journal.
 #[derive(Debug)]
 pub struct AgentStore {
     identity: IdentityState,
-    journal_id: Id,
+    journal: JobJournal,
     policy: Option<VerifiedPolicy>,
     spool_limits: SpoolLimits,
     spool_next_seq: u64,
@@ -963,20 +993,10 @@ impl AgentStore {
             }
         };
 
-        // 2. Journal ID (`PR-137`: unreadable journal meta generates a brand-new random journal_id).
-        let journal_id = match storage.read_file(JOURNAL_META_PATH, MAX_JOURNAL_META_RECORD_BYTES) {
-            Ok(raw) => match decode_journal_id(&raw) {
-                Ok(id) => id,
-                Err(_) => {
-                    report.journal_id_regenerated = true;
-                    generate_and_persist_journal_id(storage, rng)?
-                }
-            },
-            Err(_) => {
-                report.journal_id_regenerated = true;
-                generate_and_persist_journal_id(storage, rng)?
-            }
-        };
+        // 2. Durable job journal (`PR-73`, `PR-137`: unreadable journal generates a brand-new random journal_id).
+        let (journal, journal_report) = JobJournal::open(storage, rng)?;
+        report.journal_id_regenerated = journal_report.regenerated;
+        report.journal_corrupt = journal_report.corrupt;
 
         // 3. Verified policy cache (`PR-93`, `TM-19`, `TM-52`).
         let policy = match storage.read_file(POLICY_CACHE_PATH, MAX_POLICY_RECORD_BYTES) {
@@ -1014,10 +1034,7 @@ impl AgentStore {
                 }
             };
 
-        Ok((
-            Self { identity, journal_id, policy, spool_limits, spool_next_seq, spool_entries, spool_total_bytes },
-            report,
-        ))
+        Ok((Self { identity, journal, policy, spool_limits, spool_next_seq, spool_entries, spool_total_bytes }, report))
     }
 
     /// Current non-secret identity state.
@@ -1029,7 +1046,18 @@ impl AgentStore {
     /// Current `journal_id` advertised in `hello` (`PR-65`, `PR-137`).
     #[must_use]
     pub const fn journal_id(&self) -> &Id {
-        &self.journal_id
+        self.journal.journal_id()
+    }
+
+    /// Durable job journal (`PR-73`, `PR-81`, `PR-137`).
+    #[must_use]
+    pub const fn journal(&self) -> &JobJournal {
+        &self.journal
+    }
+
+    /// Mutably borrows the durable job journal.
+    pub fn journal_mut(&mut self) -> &mut JobJournal {
+        &mut self.journal
     }
 
     /// Last verified policy currently held in memory and on disk (`TM-19`).
@@ -1069,15 +1097,33 @@ impl AgentStore {
             || self.spool_total_bytes >= self.spool_limits.max_bytes
     }
 
+    /// Returns `true` if the spool can reserve space for a new job's result alongside `additional_entries` and
+    /// `additional_bytes` already reserved for active jobs, without discarding any unacknowledged result.
+    #[must_use]
+    pub fn can_accept_new_work_with_reserved(
+        &self,
+        additional_entries: usize,
+        additional_bytes: usize,
+        min_result_bytes: usize,
+    ) -> bool {
+        let Some(entries_total) = self.spool_entries.len().checked_add(additional_entries) else {
+            return false;
+        };
+        if entries_total >= self.spool_limits.max_entries {
+            return false;
+        }
+        let needed = min_result_bytes.max(1);
+        self.spool_total_bytes
+            .checked_add(additional_bytes)
+            .and_then(|b| b.checked_add(needed))
+            .is_some_and(|total| total <= self.spool_limits.max_bytes)
+    }
+
     /// Returns `true` if the spool can reserve space for a new job's result without discarding any
     /// unacknowledged result.
     #[must_use]
     pub fn can_accept_new_work(&self, min_result_bytes: usize) -> bool {
-        if self.spool_entries.len() >= self.spool_limits.max_entries {
-            return false;
-        }
-        let needed = min_result_bytes.max(1);
-        self.spool_total_bytes.checked_add(needed).is_some_and(|total| total <= self.spool_limits.max_bytes)
+        self.can_accept_new_work_with_reserved(0, 0, min_result_bytes)
     }
 
     /// Looks up an unacknowledged result by `job_id`.
@@ -1203,7 +1249,7 @@ impl AgentStore {
         let has_output_file = !output_chunks.is_empty();
         let output_path = job_output_spool_path(&result.job_id);
         if has_output_file {
-            let encoded_output = encode_job_output_spool(&result.job_id, output_chunks)?;
+            let encoded_output = encode_job_output_spool(&result.job_id, output_chunks, Some(result.output_bytes))?;
             write_atomic(storage, &output_path, &encoded_output, rng)?;
         }
 
@@ -1312,6 +1358,7 @@ impl AgentStore {
             self.spool_entries.clear();
             self.spool_total_bytes = 0;
         }
+        self.journal.reset_for_new_device(storage, rng);
     }
 
     /// Reloads `results.spool` from `storage` to verify its integrity tag on disk.
@@ -1326,15 +1373,4 @@ impl AgentStore {
         let (_, map) = decode_results_spool(&raw)?;
         Ok(map.len())
     }
-}
-
-fn generate_and_persist_journal_id(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<Id, StoreError> {
-    let mut raw = [0u8; 16];
-    rng.fill_bytes(&mut raw).map_err(|_| StoreError::Random)?;
-    let id = Id::from_bytes(raw);
-    let record = encode_journal_id(&id)?;
-    // Best-effort persistence: even on a read-only/full disk at startup, the agent still has a fresh
-    // random journal_id in memory so it never claims a stale journal (PR-137).
-    let _ = write_atomic(storage, JOURNAL_META_PATH, &record, rng);
-    Ok(id)
 }

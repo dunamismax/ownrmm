@@ -1515,12 +1515,13 @@ fn tm_40_pr_137_pr_148_corrupt_output_identity_journal_sync_dir_and_many_small_c
     storage.overwrite_raw(&out_path, tampered);
     assert_eq!(reopened_sync.read_spooled_output(&storage, &r_sync.job_id), Err(StoreError::IntegrityMismatch));
 
-    // 4. Corrupt identity.cache and journal.meta regenerate a brand-new journal_id (`PR-137`) safely.
+    // 4. Corrupt identity.cache and journal.cache regenerate a brand-new journal_id (`PR-137`) safely.
     let old_jid = reopened_sync.journal_id().clone();
     storage.overwrite_raw(crate::store::IDENTITY_CACHE_PATH, b"{corrupt".to_vec());
-    storage.overwrite_raw(crate::store::JOURNAL_META_PATH, b"{corrupt".to_vec());
+    storage.overwrite_raw(crate::journal::JOURNAL_PATH, b"{corrupt".to_vec());
     let (reopened_corrupt, report) = AgentStore::open(&storage, &schemas, SpoolLimits::DEFAULT, &rng).expect("open");
     assert!(report.identity_corrupt);
+    assert!(report.journal_corrupt);
     assert!(report.journal_id_regenerated);
     assert_ne!(reopened_corrupt.journal_id(), &old_jid);
 }

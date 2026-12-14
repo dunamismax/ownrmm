@@ -5,6 +5,8 @@
 
 pub mod agent;
 pub mod clock;
+pub mod jobs;
+pub mod journal;
 pub mod os;
 pub mod retry;
 pub mod sim;

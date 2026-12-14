@@ -24,8 +24,9 @@ use crate::os::{
     validate_relative_path,
 };
 use crate::retry::MeteredState;
-use crate::store::VerifiedPolicy;
+use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::transport::{EnrollResult, TransportError};
+use crate::ws::WsError;
 
 // ---------------------------------------------------------------------------------------------------------
 // Deterministic Clocks and Random Source
@@ -203,15 +204,38 @@ impl FaultRule {
     }
 }
 
-#[derive(Debug, Default)]
+/// Immutable point-in-time snapshot of [`SimulatedStorage`] for testing disk rewinds and crashes (`TM-15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageSnapshot {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+struct CommitHook {
+    path_prefix: String,
+    callback: Box<dyn FnOnce() + Send>,
+}
+
+#[derive(Default)]
 struct SimFsState {
     files: BTreeMap<String, Vec<u8>>,
     faults: VecDeque<FaultRule>,
+    commit_hooks: VecDeque<CommitHook>,
     quota_bytes: Option<usize>,
     /// Temporary paths whose removal is suppressed once (simulating an abrupt power cut leaving an orphan).
     orphan_protected: Vec<String>,
     /// Snapshot of previous file contents before a `replace_file`, used if `SyncDir` simulates rollback.
     last_replaced: Option<(String, Option<Vec<u8>>)>,
+}
+
+impl fmt::Debug for SimFsState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimFsState")
+            .field("file_count", &self.files.len())
+            .field("fault_count", &self.faults.len())
+            .field("commit_hooks", &self.commit_hooks.len())
+            .field("quota_bytes", &self.quota_bytes)
+            .finish()
+    }
 }
 
 impl SimFsState {
@@ -307,6 +331,36 @@ impl SimulatedStorage {
         };
         data.truncate(new_len);
         true
+    }
+
+    /// Takes an exact point-in-time snapshot of all files in simulated storage (`TM-15` rewind/crash tests).
+    #[must_use]
+    pub fn snapshot(&self) -> StorageSnapshot {
+        let files = self.state.lock().map_or_else(|_| BTreeMap::new(), |st| st.files.clone());
+        StorageSnapshot { files }
+    }
+
+    /// Rewinds simulated storage to an earlier [`StorageSnapshot`] (`TM-15`, `PR-137`, `PR-147`).
+    pub fn restore(&self, snapshot: &StorageSnapshot) {
+        if let Ok(mut st) = self.state.lock() {
+            st.files = snapshot.files.clone();
+            st.last_replaced = None;
+            st.orphan_protected.clear();
+        }
+    }
+
+    /// Registers a one-shot callback invoked synchronously right after an atomic write (`replace_file` +
+    /// `sync_dir`) commits for a path starting with `path_prefix`.
+    ///
+    /// Used in `TM-15` tests to disconnect a session, advance the clock, or capture a crash snapshot
+    /// immediately after a durable journal write and before the second check / process spawn.
+    pub fn on_commit_once<F>(&self, path_prefix: impl Into<String>, callback: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if let Ok(mut st) = self.state.lock() {
+            st.commit_hooks.push_back(CommitHook { path_prefix: path_prefix.into(), callback: Box::new(callback) });
+        }
     }
 
     /// Lists all logical file paths currently present in simulated storage (including orphan `.tmp.` files).
@@ -426,24 +480,34 @@ impl Storage for SimulatedStorage {
 
     fn sync_dir(&self, dir: &str) -> Result<(), StorageError> {
         let _ = validate_relative_dir(dir)?;
-        let mut st = self.state.lock().map_err(|_| StorageError::Io(std::io::ErrorKind::Other))?;
-        let target = st.last_replaced.as_ref().map(|(p, _)| p.clone()).unwrap_or_else(|| dir.to_owned());
-        if let Some(WriteFault::SyncDir { error, rollback_replace }) =
-            st.take_matching_fault(&target, |f| matches!(f, WriteFault::SyncDir { .. }))
-        {
-            if rollback_replace && let Some((path, prev)) = st.last_replaced.take() {
-                match prev {
-                    Some(old_bytes) => {
-                        st.files.insert(path, old_bytes);
-                    }
-                    None => {
-                        st.files.remove(&path);
+        let hook_to_run = {
+            let mut st = self.state.lock().map_err(|_| StorageError::Io(std::io::ErrorKind::Other))?;
+            let target = st.last_replaced.as_ref().map(|(p, _)| p.clone()).unwrap_or_else(|| dir.to_owned());
+            if let Some(WriteFault::SyncDir { error, rollback_replace }) =
+                st.take_matching_fault(&target, |f| matches!(f, WriteFault::SyncDir { .. }))
+            {
+                if rollback_replace && let Some((path, prev)) = st.last_replaced.take() {
+                    match prev {
+                        Some(old_bytes) => {
+                            st.files.insert(path, old_bytes);
+                        }
+                        None => {
+                            st.files.remove(&path);
+                        }
                     }
                 }
+                return Err(error);
             }
-            return Err(error);
+            st.last_replaced = None;
+            st.commit_hooks
+                .iter()
+                .position(|h| target.starts_with(&h.path_prefix))
+                .and_then(|idx| st.commit_hooks.remove(idx))
+                .map(|h| h.callback)
+        };
+        if let Some(cb) = hook_to_run {
+            cb();
         }
-        st.last_replaced = None;
         Ok(())
     }
 
@@ -456,6 +520,21 @@ impl Storage for SimulatedStorage {
             return Err(StorageError::Io(std::io::ErrorKind::Interrupted));
         }
         st.files.remove(path).map(|_| ()).ok_or(StorageError::NotFound)
+    }
+
+    fn remove_dir(&self, dir: &str) -> Result<(), StorageError> {
+        // `validate_relative_path` rejects empty `""` so root can never be deleted.
+        let _ = validate_relative_path(dir)?;
+        let mut st = self.state.lock().map_err(|_| StorageError::Io(std::io::ErrorKind::Other))?;
+        let prefix = format!("{dir}/");
+        let keys: Vec<String> = st.files.keys().filter(|k| k.starts_with(&prefix) || *k == dir).cloned().collect();
+        if keys.is_empty() {
+            return Err(StorageError::NotFound);
+        }
+        for key in keys {
+            st.files.remove(&key);
+        }
+        Ok(())
     }
 
     fn list_dir(&self, dir: &str) -> Result<Vec<String>, StorageError> {
@@ -545,17 +624,63 @@ impl KeyCustody for SimulatedKeyCustody {
     }
 }
 
-/// Simulated [`ProcessRunner`] that counts launches and tracks kills without ever spawning an OS process.
-#[derive(Debug, Default)]
+/// Scripted outcome for the next [`SimulatedProcessRunner::spawn`] call.
+#[derive(Debug, Clone)]
+pub enum SimulatedProcessPlan {
+    /// Fail process creation immediately with `ProcessError`.
+    Fail(ProcessError),
+    /// Start a simulated process that optionally emits `output` and either stays running (`exit_after_ms: None`)
+    /// or finishes automatically with `exit` after `exit_after_ms` on the simulated monotonic clock.
+    Run {
+        /// Initial output chunks emitted immediately on the first drain.
+        output: Vec<SpooledOutputChunk>,
+        /// Optional monotonic delay (ms) after spawn before the process exits automatically.
+        exit_after_ms: Option<u64>,
+        /// Exit status once `exit_after_ms` elapses.
+        exit: ProcessExit,
+    },
+}
+
+#[derive(Debug)]
+struct ActiveSimProcess {
+    job_id: Id,
+    pending_output: VecDeque<SpooledOutputChunk>,
+    manual_exit: Option<ProcessExit>,
+    scheduled_exit: Option<(u64, ProcessExit)>,
+}
+
+type SpawnHook = Box<dyn FnOnce(&ProcessSpec) + Send + Sync>;
+
+/// Simulated [`ProcessRunner`] that counts launches, captures specs, streams scripted output, and tracks
+/// kills without ever spawning an OS process.
+#[derive(Default)]
 pub struct SimulatedProcessRunner {
+    clock: Option<Arc<SimulatedClock>>,
     next_id: u64,
-    active: BTreeMap<ProcessHandle, (Id, Option<ProcessExit>)>,
+    active: BTreeMap<ProcessHandle, ActiveSimProcess>,
+    plans: VecDeque<SimulatedProcessPlan>,
+    spawn_hooks: VecDeque<SpawnHook>,
+    /// Every [`ProcessSpec`] launched so far, in order.
+    pub spawned_specs: Vec<ProcessSpec>,
+    /// Launch count per `job_id`.
+    pub launch_counts: BTreeMap<Id, u64>,
     /// Total process launches performed.
     pub spawn_count: u64,
     /// Total `kill_all` calls performed (e.g., on `4403` revocation or shutdown).
     pub kill_all_count: u64,
     /// Total individual `kill_tree` calls performed.
     pub kill_tree_count: u64,
+}
+
+impl fmt::Debug for SimulatedProcessRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimulatedProcessRunner")
+            .field("active_count", &self.active.len())
+            .field("spawn_count", &self.spawn_count)
+            .field("kill_all_count", &self.kill_all_count)
+            .field("kill_tree_count", &self.kill_tree_count)
+            .finish()
+    }
 }
 
 impl SimulatedProcessRunner {
@@ -565,10 +690,45 @@ impl SimulatedProcessRunner {
         Self::default()
     }
 
+    /// Creates a simulated process runner wired to `clock` for automatic delayed exits.
+    #[must_use]
+    pub fn with_clock(clock: Arc<SimulatedClock>) -> Self {
+        Self { clock: Some(clock), ..Self::default() }
+    }
+
+    /// Queues a scripted behavior for the next `spawn` call.
+    pub fn push_plan(&mut self, plan: SimulatedProcessPlan) {
+        self.plans.push_back(plan);
+    }
+
+    /// Registers a one-shot hook called immediately after a successful `spawn`.
+    pub fn on_spawn_once<F>(&mut self, hook: F)
+    where
+        F: FnOnce(&ProcessSpec) + Send + Sync + 'static,
+    {
+        self.spawn_hooks.push_back(Box::new(hook));
+    }
+
+    /// Appends an output chunk to an active simulated process handle.
+    pub fn push_output(&mut self, handle: ProcessHandle, chunk: SpooledOutputChunk) {
+        if let Some(proc) = self.active.get_mut(&handle) {
+            proc.pending_output.push_back(chunk);
+        }
+    }
+
     /// Marks an active simulated process handle as exited with `exit`.
     pub fn complete(&mut self, handle: ProcessHandle, exit: ProcessExit) {
-        if let Some((_, status)) = self.active.get_mut(&handle) {
-            *status = Some(exit);
+        if let Some(proc) = self.active.get_mut(&handle) {
+            proc.manual_exit = Some(exit);
+        }
+    }
+
+    /// Marks all active processes for `job_id` as exited with `exit`.
+    pub fn complete_job(&mut self, job_id: &Id, exit: ProcessExit) {
+        for proc in self.active.values_mut() {
+            if &proc.job_id == job_id {
+                proc.manual_exit = Some(exit.clone());
+            }
         }
     }
 
@@ -577,22 +737,71 @@ impl SimulatedProcessRunner {
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
+
+    /// Total times `job_id` has been launched.
+    #[must_use]
+    pub fn launch_count_for(&self, job_id: &Id) -> u64 {
+        self.launch_counts.get(job_id).copied().unwrap_or(0)
+    }
 }
 
 impl ProcessRunner for SimulatedProcessRunner {
     fn spawn(&mut self, spec: ProcessSpec) -> Result<ProcessHandle, ProcessError> {
+        let plan = self.plans.pop_front();
+        if let Some(SimulatedProcessPlan::Fail(err)) = plan {
+            return Err(err);
+        }
+
         self.next_id = self.next_id.saturating_add(1);
         self.spawn_count = self.spawn_count.saturating_add(1);
+        *self.launch_counts.entry(spec.job_id.clone()).or_insert(0) += 1;
         let handle = ProcessHandle(self.next_id);
-        self.active.insert(handle, (spec.job_id, None));
+
+        let (pending_output, scheduled_exit) = match plan {
+            Some(SimulatedProcessPlan::Run { output, exit_after_ms, exit }) => {
+                let due = exit_after_ms.map(|delay| {
+                    let now = self.clock.as_ref().map_or(0, |c| c.now_ms());
+                    (now.saturating_add(delay), exit)
+                });
+                (VecDeque::from(output), due)
+            }
+            Some(SimulatedProcessPlan::Fail(_)) | None => (VecDeque::new(), None),
+        };
+
+        self.active.insert(
+            handle,
+            ActiveSimProcess { job_id: spec.job_id.clone(), pending_output, manual_exit: None, scheduled_exit },
+        );
+        self.spawned_specs.push(spec.clone());
+        if let Some(hook) = self.spawn_hooks.pop_front() {
+            hook(&spec);
+        }
         Ok(handle)
     }
 
-    fn try_wait(&mut self, handle: ProcessHandle) -> Result<Option<ProcessExit>, ProcessError> {
-        let Some((_, exit)) = self.active.get(&handle) else {
+    fn drain_output(&mut self, handle: ProcessHandle) -> Result<Vec<SpooledOutputChunk>, ProcessError> {
+        let Some(proc) = self.active.get_mut(&handle) else {
             return Err(ProcessError::UnknownHandle);
         };
-        let status = exit.clone();
+        Ok(proc.pending_output.drain(..).collect())
+    }
+
+    fn try_wait(&mut self, handle: ProcessHandle) -> Result<Option<ProcessExit>, ProcessError> {
+        let Some(proc) = self.active.get(&handle) else {
+            return Err(ProcessError::UnknownHandle);
+        };
+        // Never reap while unread output chunks remain queued.
+        if !proc.pending_output.is_empty() {
+            return Ok(None);
+        }
+        let status = if let Some(exit) = &proc.manual_exit {
+            Some(exit.clone())
+        } else if let Some((due_mono, exit)) = &proc.scheduled_exit {
+            let now = self.clock.as_ref().map_or(0, |c| c.now_ms());
+            (now >= *due_mono).then(|| exit.clone())
+        } else {
+            None
+        };
         if status.is_some() {
             self.active.remove(&handle);
         }
@@ -740,13 +949,14 @@ impl SimulatedDriver {
         let mut policy_schemas = BTreeMap::new();
         policy_schemas.insert("defender".to_owned(), 1);
 
+        let clock = Arc::new(SimulatedClock::new(10_000, 1_760_000_000_000, true));
         Self {
             storage: SimulatedStorage::new(),
             keys: SimulatedKeyCustody::new(),
-            clock: Arc::new(SimulatedClock::new(10_000, 1_760_000_000_000, true)),
+            processes: SimulatedProcessRunner::with_clock(Arc::clone(&clock)),
+            clock,
             rng: Arc::new(SimulatedRandom::new(seed)),
             log: RecordingLog::new(),
-            processes: SimulatedProcessRunner::new(),
             hostname: "SIM-WORKSTATION-01".to_owned(),
             os_info: OsInfo {
                 family: OsFamily::Windows,
@@ -971,18 +1181,34 @@ pub struct SimulatedSession {
     incoming: VecDeque<ScriptedRecv>,
     clock: Arc<SimulatedClock>,
     transcript: SessionTranscript,
+    open: Arc<AtomicBool>,
 }
 
 impl SimulatedSession {
     /// Creates a session that delivers `incoming` events in order and advances `clock` on `Tick`.
     #[must_use]
     pub fn new(incoming: Vec<ScriptedRecv>, clock: Arc<SimulatedClock>, transcript: SessionTranscript) -> Self {
-        Self { incoming: VecDeque::from(incoming), clock, transcript }
+        Self { incoming: VecDeque::from(incoming), clock, transcript, open: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// Creates a session sharing an explicit `open` flag so a storage hook can disconnect it mid-write
+    /// (`PR-153` item 4).
+    #[must_use]
+    pub fn with_open_flag(
+        incoming: Vec<ScriptedRecv>,
+        clock: Arc<SimulatedClock>,
+        transcript: SessionTranscript,
+        open: Arc<AtomicBool>,
+    ) -> Self {
+        Self { incoming: VecDeque::from(incoming), clock, transcript, open }
     }
 }
 
 impl ChannelSession for SimulatedSession {
     fn send_text(&mut self, text: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Err(TransportError::WebSocket(WsError::UnexpectedEof));
+        }
         if let Ok(mut sent) = self.transcript.sent_frames.lock() {
             sent.push(text.to_vec());
         }
@@ -990,9 +1216,15 @@ impl ChannelSession for SimulatedSession {
     }
 
     fn recv_timeout(&mut self, timeout: Duration, _rng: &dyn RandomSource) -> Result<ChannelEvent, TransportError> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Ok(ChannelEvent::Closed { code: Some(1006), reason: String::new() });
+        }
         match self.incoming.pop_front() {
             Some(ScriptedRecv::Text(bytes)) => Ok(ChannelEvent::Text(bytes)),
-            Some(ScriptedRecv::Closed { code, reason }) => Ok(ChannelEvent::Closed { code, reason }),
+            Some(ScriptedRecv::Closed { code, reason }) => {
+                self.open.store(false, Ordering::SeqCst);
+                Ok(ChannelEvent::Closed { code, reason })
+            }
             Some(ScriptedRecv::Tick { advance_ms }) => {
                 self.clock.advance_mono_ms(advance_ms);
                 Ok(ChannelEvent::Timeout)
@@ -1004,20 +1236,29 @@ impl ChannelSession for SimulatedSession {
                 flag.store(true, Ordering::SeqCst);
                 Ok(ChannelEvent::Timeout)
             }
-            Some(ScriptedRecv::Error(err)) => Err(err),
+            Some(ScriptedRecv::Error(err)) => {
+                self.open.store(false, Ordering::SeqCst);
+                Err(err)
+            }
             None => {
                 let step = u64::try_from(timeout.as_millis()).unwrap_or(1).max(1);
                 self.clock.advance_mono_ms(step);
+                self.open.store(false, Ordering::SeqCst);
                 Ok(ChannelEvent::Closed { code: Some(1006), reason: String::new() })
             }
         }
     }
 
     fn send_close(&mut self, code: u16, reason: &str, _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        self.open.store(false, Ordering::SeqCst);
         if let Ok(mut closes) = self.transcript.sent_closes.lock() {
             closes.push((code, reason.to_owned()));
         }
         Ok(())
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
     }
 }
 
@@ -1032,6 +1273,15 @@ pub enum ScriptedChannelOutcome {
         events: Vec<ScriptedRecv>,
         /// Shared transcript for inspecting frames sent during this session.
         transcript: SessionTranscript,
+        /// Shared open flag allowing mid-session disconnect injection.
+        open: Arc<AtomicBool>,
+    },
+    /// Succeed handshake with `welcome` and run a custom [`ChannelSession`] (e.g., interactive mock server).
+    Custom {
+        /// Server `welcome` frame.
+        welcome: Box<Welcome>,
+        /// Custom session implementation.
+        session: Box<dyn ChannelSession>,
     },
     /// Fail handshake / connection with `TransportError`.
     Fail(TransportError),
@@ -1069,13 +1319,31 @@ impl SimulatedTransport {
 
     /// Queues an authenticated session and returns its [`SessionTranscript`] handle.
     pub fn push_session(&mut self, welcome: Welcome, events: Vec<ScriptedRecv>) -> SessionTranscript {
+        let (transcript, _) = self.push_session_with_open_flag(welcome, events);
+        transcript
+    }
+
+    /// Queues an authenticated session and returns both its [`SessionTranscript`] and an `open` flag that
+    /// tests can set to `false` mid-write to simulate an abrupt disconnect (`PR-153` item 4).
+    pub fn push_session_with_open_flag(
+        &mut self,
+        welcome: Welcome,
+        events: Vec<ScriptedRecv>,
+    ) -> (SessionTranscript, Arc<AtomicBool>) {
         let transcript = SessionTranscript::default();
+        let open = Arc::new(AtomicBool::new(true));
         self.channel_outcomes.push_back(ScriptedChannelOutcome::Open {
             welcome: Box::new(welcome),
             events,
             transcript: transcript.clone(),
+            open: Arc::clone(&open),
         });
-        transcript
+        (transcript, open)
+    }
+
+    /// Queues an authenticated session backed by a custom [`ChannelSession`] (for interactive server tests).
+    pub fn push_custom_session(&mut self, welcome: Welcome, session: Box<dyn ChannelSession>) {
+        self.channel_outcomes.push_back(ScriptedChannelOutcome::Custom { welcome: Box::new(welcome), session });
     }
 
     /// Queues a failed `open_channel` attempt.
@@ -1109,16 +1377,28 @@ impl ChannelTransport for SimulatedTransport {
     ) -> Result<OpenedChannel, TransportError> {
         self.channel_attempts.push((device_id.clone(), signing_key.public_key().to_bytes()));
         match self.channel_outcomes.pop_front() {
-            Some(ScriptedChannelOutcome::Open { welcome, events, transcript }) => {
+            Some(ScriptedChannelOutcome::Open { welcome, events, transcript, open }) => {
                 time_estimator
                     .on_welcome(welcome.server_time_ms, mono_clock.now_ms(), mono_clock.counts_sleep())
                     .map_err(TransportError::InvalidServerTime)?;
                 let effective_limits = welcome.limits.effective();
                 Ok(OpenedChannel {
-                    session: Box::new(SimulatedSession::new(events, Arc::clone(&self.clock), transcript)),
+                    session: Box::new(SimulatedSession::with_open_flag(
+                        events,
+                        Arc::clone(&self.clock),
+                        transcript,
+                        open,
+                    )),
                     welcome: *welcome,
                     effective_limits,
                 })
+            }
+            Some(ScriptedChannelOutcome::Custom { welcome, session }) => {
+                time_estimator
+                    .on_welcome(welcome.server_time_ms, mono_clock.now_ms(), mono_clock.counts_sleep())
+                    .map_err(TransportError::InvalidServerTime)?;
+                let effective_limits = welcome.limits.effective();
+                Ok(OpenedChannel { session, welcome: *welcome, effective_limits })
             }
             Some(ScriptedChannelOutcome::Fail(err)) => Err(err),
             None => Err(TransportError::DnsFailed),

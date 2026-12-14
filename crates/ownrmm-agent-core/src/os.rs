@@ -19,7 +19,7 @@ use ownrmm_proto::job::Interpreter;
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
-use crate::store::VerifiedPolicy;
+use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
 
 /// Typed error returned by [`Storage`] and [`KeyCustody`] operations.
@@ -187,6 +187,16 @@ pub trait Storage: fmt::Debug + Send + Sync {
     /// Returns [`StorageError`] if removal fails.
     fn remove_file(&self, path: &str) -> Result<(), StorageError>;
 
+    /// Removes the relative directory `dir` and any files inside it (`PR-144` job directory cleanup).
+    ///
+    /// Refuses the storage root (`""`) with [`StorageError::InvalidPath`]. Returns [`StorageError::NotFound`]
+    /// if the directory does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on invalid path, missing directory, or I/O failure.
+    fn remove_dir(&self, dir: &str) -> Result<(), StorageError>;
+
     /// Lists direct file entry names (not nested paths) inside relative directory `dir` (`""` for root).
     ///
     /// Returns an empty list if the directory does not exist.
@@ -316,6 +326,12 @@ impl Storage for FsStorage {
     fn remove_file(&self, path: &str) -> Result<(), StorageError> {
         let full = self.resolve_path(path)?;
         fs::remove_file(&full).map_err(|e| map_std_io_error(&e))
+    }
+
+    fn remove_dir(&self, dir: &str) -> Result<(), StorageError> {
+        // `resolve_path` refuses empty `""` so the storage root can never be removed.
+        let full = self.resolve_path(dir)?;
+        fs::remove_dir_all(&full).map_err(|e| map_std_io_error(&e))
     }
 
     fn list_dir(&self, dir: &str) -> Result<Vec<String>, StorageError> {
@@ -495,6 +511,15 @@ pub trait ProcessRunner: fmt::Debug + Send + Sync {
     /// Returns [`ProcessError`] if the interpreter is unavailable or process creation fails.
     fn spawn(&mut self, spec: ProcessSpec) -> Result<ProcessHandle, ProcessError>;
 
+    /// Non-blocking drain of any stdout/stderr chunks captured since the last poll (`PR-85`, `PR-86`).
+    ///
+    /// Callers drain output before [`Self::try_wait`] so output written right before exit is never lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError::UnknownHandle`] if `handle` is unknown.
+    fn drain_output(&mut self, handle: ProcessHandle) -> Result<Vec<SpooledOutputChunk>, ProcessError>;
+
     /// Non-blocking check for whether `handle` has finished.
     ///
     /// # Errors
@@ -524,12 +549,23 @@ pub enum LogEvent {
         has_policy: bool,
         /// Number of unacknowledged results loaded from the spool.
         spooled_results: usize,
+        /// Number of entries loaded from the durable job journal.
+        journal_entries: usize,
         /// Number of stale temporary files cleaned up from interrupted writes.
         stale_temps_removed: usize,
         /// Whether the policy cache failed integrity or validation on open.
         policy_corrupt: bool,
         /// Whether the result spool failed integrity or validation on open.
         spool_corrupt: bool,
+        /// Whether the job journal failed integrity or validation and was reset with a new `journal_id`.
+        journal_corrupt: bool,
+    },
+    /// Startup journal recovery transitioned interrupted jobs and cleaned orphaned job files (`PR-78`, `PR-144`).
+    JournalRecovered {
+        /// Number of previously `running` jobs marked `interrupted`.
+        interrupted_jobs: usize,
+        /// Number of orphaned job files or directories cleaned up.
+        cleaned_orphans: usize,
     },
     /// Storage write or durability operation failed; previous verified state was preserved.
     StoreFailure {

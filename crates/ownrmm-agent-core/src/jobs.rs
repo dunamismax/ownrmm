@@ -1,0 +1,1332 @@
+//! Durable job execution engine and `PR-153`/`PR-154` start-grant state machine (`TM-15`, `PR-73` to `PR-89`,
+//! `PR-112`, `PR-129`, `PR-130`, `PR-135` to `PR-138`, `PR-140`, `PR-141`, `PR-144` to `PR-157`).
+//!
+//! Guarantees at-most-once execution across disconnects, lost acknowledgments, agent crashes, corrupt
+//! journals, missing parameter files, and rewound journals:
+//! - No job process is ever created while offline or without a live, single-use `job.start_grant` bound to
+//!   an in-memory 32-byte nonce, the current authenticated connection, and the exact `job.start_request`
+//!   sequence number (`PR-147`, `PR-153`).
+//! - `journal.cache` durably records `running` before process creation, and every start-grant condition is
+//!   rechecked immediately after that durable write with nothing awaited before `spawn` (`PR-141`, `PR-153`).
+//! - Parameter files (`jobs/<job_id>/params.bin`) are durable before `accepted` is acknowledged and deleted
+//!   immediately upon process creation or finalization without starting (`PR-144` item 4).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+
+use ownrmm_proto::channel::{AgentFrame, ErrorFrame};
+use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex};
+use ownrmm_proto::job::{
+    AckReason, AgentJobState, FullOffer, JobAck, JobOutput, JobResult, JobStatus, StartGrant, StartNonce, StartRefusal,
+    StartRefusalReason, StartRequest, expired_at, start_answer_in_time,
+};
+use ownrmm_proto::json::MAX_INT;
+use ownrmm_proto::limits::{EffectiveLimits, JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, START_ANSWER_MS};
+use sha2::{Digest, Sha256};
+
+use crate::agent::{JobFlushState, JobOfferHandler, JobSessionCtx};
+use crate::journal::{
+    delete_params_file, delete_script_file, job_script_path, read_and_verify_job_inputs, sweep_orphan_job_files,
+};
+use crate::os::{AgentDriver, LogEvent, ProcessExit, ProcessHandle, ProcessSpec};
+use crate::store::{
+    AgentStore, MIN_RESULT_RESERVATION_BYTES, SpooledOutputChunk, StoreError, read_raw_output_spool,
+    write_live_output_spool,
+};
+use crate::transport::TransportError;
+
+/// Maximum JSON integer representable as `u64` (`PR-11`, `PR-15`).
+const MAX_JSON_U64: u64 = MAX_INT as u64;
+
+/// Active binding of a [`StartAttempt`] to one in-flight `job.start_request` on one connection (`PR-153`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestBinding {
+    connection_id: u64,
+    request_seq: u64,
+    sent_mono_ms: u64,
+}
+
+/// In-memory start attempt for one accepted job (`PR-147`, `PR-153` item 1).
+///
+/// The 32-byte `nonce` lives exclusively in this process's memory: never persisted, never logged.
+struct StartAttempt {
+    nonce: StartNonce,
+    spent: bool,
+    binding: Option<RequestBinding>,
+    /// `(connection_id, sent_mono_ms)` of the most recent `job.start_request`, enforcing `PR-153` item 5's
+    /// "at most one request for one job in 30 seconds on one connection".
+    last_request: Option<(u64, u64)>,
+}
+
+impl fmt::Debug for StartAttempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartAttempt")
+            .field("nonce", &self.nonce)
+            .field("spent", &self.spent)
+            .field("binding", &self.binding)
+            .field("last_request", &self.last_request)
+            .finish()
+    }
+}
+
+/// Live contained child process tracked by [`JobEngine`] (`PR-77`, `PR-79`, `PR-85` to `PR-89`, `PR-129`).
+struct RunningProcess {
+    handle: ProcessHandle,
+    started_ms: u64,
+    started_mono_ms: u64,
+    timeout_ms: u64,
+    effective_output_cap: u64,
+    output_bytes: u64,
+    output_kept_bytes: u64,
+    kept_chunks: Vec<SpooledOutputChunk>,
+    hasher: Sha256,
+    status_sent: bool,
+    sent_offset: u64,
+    acked_offset: u64,
+    /// End offsets of in-flight `job.output` pieces on the current connection, for `PR-87` overlap rewind.
+    in_flight_ends: VecDeque<u64>,
+}
+
+impl fmt::Debug for RunningProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunningProcess")
+            .field("handle", &self.handle)
+            .field("started_ms", &self.started_ms)
+            .field("started_mono_ms", &self.started_mono_ms)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("output_bytes", &self.output_bytes)
+            .field("output_kept_bytes", &self.output_kept_bytes)
+            .field("status_sent", &self.status_sent)
+            .field("sent_offset", &self.sent_offset)
+            .field("acked_offset", &self.acked_offset)
+            .finish()
+    }
+}
+
+impl RunningProcess {
+    fn new(
+        handle: ProcessHandle,
+        started_ms: u64,
+        started_mono_ms: u64,
+        timeout_s: u32,
+        output_cap_bytes: u64,
+    ) -> Self {
+        Self {
+            handle,
+            started_ms,
+            started_mono_ms,
+            timeout_ms: u64::from(timeout_s).saturating_mul(1_000),
+            effective_output_cap: output_cap_bytes.min(OUTPUT_CAP_BYTES),
+            output_bytes: 0,
+            output_kept_bytes: 0,
+            kept_chunks: Vec::new(),
+            hasher: Sha256::new(),
+            status_sent: false,
+            sent_offset: 0,
+            acked_offset: 0,
+            in_flight_ends: VecDeque::new(),
+        }
+    }
+
+    fn ingest_chunks(&mut self, chunks: Vec<SpooledOutputChunk>) -> bool {
+        let mut kept_changed = false;
+        for chunk in chunks {
+            if chunk.data.is_empty() {
+                continue;
+            }
+            self.output_bytes = self.output_bytes.saturating_add(chunk.data.len() as u64);
+            let remaining = self.effective_output_cap.saturating_sub(self.output_kept_bytes);
+            if remaining == 0 {
+                // PR-85: past the cap, keep draining and counting dropped bytes without storing.
+                continue;
+            }
+            let take = usize::try_from(remaining).unwrap_or(chunk.data.len()).min(chunk.data.len());
+            if take == 0 {
+                continue;
+            }
+            let slice = &chunk.data[..take];
+            self.hasher.update(slice);
+            self.output_kept_bytes = self.output_kept_bytes.saturating_add(take as u64);
+            if let Some(last) = self.kept_chunks.last_mut()
+                && last.stream == chunk.stream
+            {
+                last.data.extend_from_slice(slice);
+            } else {
+                self.kept_chunks.push(SpooledOutputChunk { stream: chunk.stream, data: slice.to_vec() });
+            }
+            kept_changed = true;
+        }
+        kept_changed
+    }
+
+    fn build_result(&self, job_id: Id, state: AgentJobState, exit_code: Option<i64>, finished_ms: u64) -> JobResult {
+        let digest: [u8; 32] = self.hasher.clone().finalize().into();
+        JobResult {
+            job_id,
+            state,
+            exit_code,
+            started_ms: Some(self.started_ms),
+            finished_ms,
+            output_bytes: self.output_bytes,
+            output_kept_bytes: self.output_kept_bytes,
+            output_sha256: Sha256Hex(digest),
+        }
+    }
+
+    const fn deadline_mono_ms(&self) -> u64 {
+        self.started_mono_ms.saturating_add(self.timeout_ms)
+    }
+}
+
+/// Core job engine combining the durable journal, parameter custody, live output spooling, and the
+/// `PR-153`/`PR-154` start-grant state machine.
+#[derive(Debug, Default)]
+pub struct JobEngine {
+    /// Active in-memory start attempts (never persisted to disk, `PR-153` item 1).
+    attempts: BTreeMap<Id, StartAttempt>,
+    /// Currently running contained child processes.
+    running: BTreeMap<Id, RunningProcess>,
+    /// Final unacknowledged journal results that were not in `results.spool` and have already been sent on
+    /// the current connection (cleared on session end so they retry on reconnect).
+    unspooled_sent: BTreeSet<Id>,
+}
+
+impl JobEngine {
+    /// Creates a new empty [`JobEngine`]. Startup recovery runs when [`crate::agent::AgentLoop::open`] invokes
+    /// [`JobOfferHandler::on_startup`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of currently running child processes (`PR-60`).
+    #[must_use]
+    pub fn running_count(&self) -> u32 {
+        u32::try_from(self.running.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Number of unspent in-memory start attempts currently holding a running place (`PR-76`, `PR-153`).
+    #[must_use]
+    pub fn active_attempt_count(&self) -> usize {
+        self.attempts.values().filter(|a| !a.spent).count()
+    }
+
+    /// Returns `true` if `job_id` currently has an unspent start attempt in memory.
+    #[must_use]
+    pub fn has_unspent_attempt(&self, job_id: &Id) -> bool {
+        self.attempts.get(job_id).is_some_and(|a| !a.spent)
+    }
+
+    /// Returns `true` if `job_id` currently has a live child process.
+    #[must_use]
+    pub fn is_process_running(&self, job_id: &Id) -> bool {
+        self.running.contains_key(job_id)
+    }
+
+    /// Total running places occupied (`running` processes + unspent `StartAttempt`s, `PR-76`, `PR-153`).
+    fn running_places_used(&self) -> usize {
+        self.running.len().saturating_add(self.active_attempt_count())
+    }
+
+    /// Runs `PR-153` item 4's exact start-grant verification check.
+    ///
+    /// Called twice: once when `job.start_grant` is read, and once immediately after `journal.cache` durably
+    /// records `running` with nothing awaited before `spawn`.
+    #[expect(clippy::too_many_arguments, reason = "pure predicate verifying every PR-153 item 4 condition")]
+    fn check_start_grant(
+        attempt: Option<&StartAttempt>,
+        grant: &StartGrant,
+        grant_re: Option<u64>,
+        conn_id: u64,
+        conn_alive: bool,
+        mono_now_ms: u64,
+        server_now_ms: Option<u64>,
+        expires_ms: u64,
+    ) -> bool {
+        let Some(attempt) = attempt else {
+            return false;
+        };
+        if attempt.spent {
+            return false;
+        }
+        let Some(binding) = attempt.binding else {
+            return false;
+        };
+        if grant.nonce != attempt.nonce {
+            return false;
+        }
+        if binding.connection_id != conn_id || grant_re != Some(binding.request_seq) {
+            return false;
+        }
+        if !conn_alive {
+            return false;
+        }
+        if !start_answer_in_time(binding.sent_mono_ms, mono_now_ms) {
+            return false;
+        }
+        let Some(now_ms) = server_now_ms else {
+            return false;
+        };
+        if expired_at(expires_ms, now_ms) {
+            return false;
+        }
+        true
+    }
+
+    /// Startup recovery (`PR-78`, `PR-138`, `PR-141`, `PR-144` item 4):
+    /// - marks every `Running` entry in the journal as `Interrupted` (`started_ms: None`), recovering any
+    ///   valid pre-crash `jobs/<id>/output.spool` (`PR-85`);
+    /// - deletes orphan `params.bin`, `script`, and stale `jobs/<id>` directories;
+    /// - NEVER starts any `Accepted` job (`PR-78`, `TM-15`).
+    fn recover_on_startup(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore) {
+        let storage = driver.storage();
+        let rng = driver.rng();
+        let finished_ms = driver.wall_clock().unix_ms().min(MAX_JSON_U64);
+
+        let running_at_boot = store.journal().running_entries();
+        let mut interrupted_jobs = 0usize;
+
+        for entry in running_at_boot {
+            let job_id = entry.job_id;
+            delete_params_file(storage, &job_id);
+            delete_script_file(storage, &job_id);
+
+            // PR-85: recover any valid output chunks spooled before the crash.
+            let (chunks, output_bytes, output_kept_bytes, output_sha256) = match read_raw_output_spool(storage, &job_id)
+            {
+                Ok((chunks, total_bytes)) => {
+                    let mut kept = 0u64;
+                    let mut hasher = Sha256::new();
+                    for c in &chunks {
+                        kept = kept.saturating_add(c.data.len() as u64);
+                        hasher.update(&c.data);
+                    }
+                    let digest: [u8; 32] = hasher.finalize().into();
+                    (chunks, total_bytes.max(kept), kept, Sha256Hex(digest))
+                }
+                Err(_) => (Vec::new(), 0, 0, Sha256Hex::of(b"")),
+            };
+
+            let result = JobResult {
+                job_id: job_id.clone(),
+                state: AgentJobState::Interrupted,
+                exit_code: None,
+                started_ms: None,
+                finished_ms,
+                output_bytes,
+                output_kept_bytes,
+                output_sha256,
+            };
+
+            match store.journal_mut().mark_final(storage, result.clone(), rng) {
+                Ok(()) => {
+                    interrupted_jobs = interrupted_jobs.saturating_add(1);
+                }
+                Err(StoreError::Storage(se)) => {
+                    driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+                }
+                Err(_) => {}
+            }
+
+            if let Err(err) = store.spool_result(storage, result, &chunks, rng) {
+                match err {
+                    StoreError::SpoolFull(_) => {
+                        driver
+                            .log()
+                            .record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
+                    }
+                    StoreError::Storage(se) => {
+                        driver.log().record(LogEvent::StoreFailure { area: "spool", error: se });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Re-spool any unacknowledged final journal entries missing from `results.spool` (e.g., if a prior
+        // boot crashed between `journal.mark_final` and `store.spool_result`), preserving surviving `output.spool`.
+        let unacked_missing: Vec<JobResult> = store
+            .journal()
+            .unacked_final_entries()
+            .into_iter()
+            .filter(|e| store.spooled_result(&e.job_id).is_none())
+            .filter_map(|e| e.result.clone())
+            .collect();
+        for res in unacked_missing {
+            let chunks = if res.output_kept_bytes > 0 {
+                match read_raw_output_spool(storage, &res.job_id) {
+                    Ok((c, _)) => c,
+                    Err(_) => continue,
+                }
+            } else {
+                Vec::new()
+            };
+            let _ = store.spool_result(storage, res, &chunks, rng);
+        }
+
+        let spooled_ids: BTreeSet<Id> =
+            store.spooled_results_fifo().into_iter().map(|e| e.result.job_id.clone()).collect();
+        let cleaned_orphans = sweep_orphan_job_files(storage, store.journal(), &spooled_ids);
+
+        if interrupted_jobs > 0 || cleaned_orphans > 0 {
+            driver.log().record(LogEvent::JournalRecovered { interrupted_jobs, cleaned_orphans });
+        }
+    }
+
+    /// Transitions an unstarted job (`Accepted`, or `Running` with an unspent attempt) to a final state
+    /// (`Expired`, `Cancelled`, `FailedToStart`, `Interrupted`) with `started_ms: None`, deletes its
+    /// parameter and script files, persists to journal + spool, and sends `job.result` on the live session.
+    fn finish_unstarted_online(
+        &mut self,
+        ctx: &mut JobSessionCtx<'_>,
+        job_id: &Id,
+        final_state: AgentJobState,
+    ) -> Result<(), TransportError> {
+        let _ = self.attempts.remove(job_id);
+        let result = self.record_unstarted_final(ctx.driver, ctx.store, job_id, final_state);
+        if let Some(res) = result
+            && ctx.store.spooled_result(job_id).is_none()
+            && !self.unspooled_sent.contains(job_id)
+        {
+            let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
+            self.unspooled_sent.insert(job_id.clone());
+        }
+        Ok(())
+    }
+
+    fn record_unstarted_final(
+        &self,
+        driver: &dyn AgentDriver,
+        store: &mut AgentStore,
+        job_id: &Id,
+        final_state: AgentJobState,
+    ) -> Option<JobResult> {
+        let storage = driver.storage();
+        let rng = driver.rng();
+        delete_params_file(storage, job_id);
+        delete_script_file(storage, job_id);
+
+        let finished_ms = driver.wall_clock().unix_ms().min(MAX_JSON_U64);
+        let result = JobResult {
+            job_id: job_id.clone(),
+            state: final_state,
+            exit_code: None,
+            started_ms: None,
+            finished_ms,
+            output_bytes: 0,
+            output_kept_bytes: 0,
+            output_sha256: Sha256Hex::of(b""),
+        };
+
+        if let Err(StoreError::Storage(se)) = store.journal_mut().mark_final(storage, result.clone(), rng) {
+            driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+        }
+        match store.spool_result(storage, result.clone(), &[], rng) {
+            Ok(()) => {}
+            Err(StoreError::SpoolFull(_)) => {
+                driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
+            }
+            Err(StoreError::Storage(se)) => {
+                driver.log().record(LogEvent::StoreFailure { area: "spool", error: se });
+            }
+            Err(_) => {}
+        }
+        Some(result)
+    }
+
+    /// Finalizes a live running process, cleaning up `script` (and any stray `params.bin`), persisting its
+    /// final `JobResult` to `journal.cache` + `results.spool`, and preserving its output ack progress.
+    fn record_running_final(
+        driver: &dyn AgentDriver,
+        store: &mut AgentStore,
+        flush_states: Option<&mut BTreeMap<Id, JobFlushState>>,
+        job_id: &Id,
+        proc: &RunningProcess,
+        final_state: AgentJobState,
+        exit_code: Option<i64>,
+    ) -> JobResult {
+        let storage = driver.storage();
+        let rng = driver.rng();
+        delete_params_file(storage, job_id);
+        delete_script_file(storage, job_id);
+
+        let finished_ms = driver.wall_clock().unix_ms().min(MAX_JSON_U64);
+        let result = proc.build_result(job_id.clone(), final_state, exit_code, finished_ms);
+
+        if let Err(StoreError::Storage(se)) = store.journal_mut().mark_final(storage, result.clone(), rng) {
+            driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+        }
+        match store.spool_result(storage, result.clone(), &proc.kept_chunks, rng) {
+            Ok(()) => {
+                if let Some(states) = flush_states {
+                    states.insert(
+                        job_id.clone(),
+                        JobFlushState {
+                            sent_offset: proc.sent_offset.min(result.output_kept_bytes),
+                            acked_offset: proc.acked_offset.min(result.output_kept_bytes),
+                            result_sent: false,
+                            in_flight_ends: proc.in_flight_ends.clone(),
+                        },
+                    );
+                }
+            }
+            Err(StoreError::SpoolFull(_)) => {
+                driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
+            }
+            Err(StoreError::Storage(se)) => {
+                driver.log().record(LogEvent::StoreFailure { area: "spool", error: se });
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Polls all currently running child processes: drains output into `jobs/<id>/output.spool` (`PR-85`),
+    /// enforces monotonic `timeout_s` (`PR-77`, `PR-146`), and reaps exited processes.
+    ///
+    /// Runs both online and offline (`PR-108`). Never starts any new process.
+    fn poll_running_processes(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+        mut flush_states: Option<&mut BTreeMap<Id, JobFlushState>>,
+    ) {
+        let mono_now = driver.mono_clock().now_ms();
+        let job_ids: Vec<Id> = self.running.keys().cloned().collect();
+
+        for job_id in job_ids {
+            let Some(handle) = self.running.get(&job_id).map(|p| p.handle) else {
+                continue;
+            };
+
+            // 1. Drain any available output BEFORE checking timeout or exit (`PR-85`).
+            if let Ok(chunks) = driver.processes().drain_output(handle)
+                && !chunks.is_empty()
+                && let Some(proc) = self.running.get_mut(&job_id)
+                && proc.ingest_chunks(chunks)
+            {
+                let _ = write_live_output_spool(
+                    driver.storage(),
+                    &job_id,
+                    &proc.kept_chunks,
+                    proc.output_bytes,
+                    driver.rng(),
+                );
+            }
+
+            // 2. Enforce monotonic timeout (`PR-77`, `PR-146`, `PR-157`: denies at equality).
+            let timed_out = self.running.get(&job_id).is_some_and(|p| mono_now >= p.deadline_mono_ms());
+            if timed_out {
+                let _ = driver.processes().kill_tree(handle);
+                if let Some(proc) = self.running.remove(&job_id) {
+                    let _ = Self::record_running_final(
+                        driver,
+                        store,
+                        flush_states.as_deref_mut(),
+                        &job_id,
+                        &proc,
+                        AgentJobState::TimedOut,
+                        None,
+                    );
+                }
+                continue;
+            }
+
+            // 3. Check if process exited normally or was killed.
+            if let Ok(Some(exit)) = driver.processes().try_wait(handle) {
+                let (final_state, exit_code) = match exit {
+                    ProcessExit::Exited(code) => (AgentJobState::Finished, Some(code)),
+                    ProcessExit::TimedOut => (AgentJobState::TimedOut, None),
+                    ProcessExit::Killed => (AgentJobState::Cancelled, None),
+                };
+                if let Some(proc) = self.running.remove(&job_id) {
+                    let _ = Self::record_running_final(
+                        driver,
+                        store,
+                        flush_states.as_deref_mut(),
+                        &job_id,
+                        &proc,
+                        final_state,
+                        exit_code,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Streams `job.status` (if not yet sent) and bounded `job.output` pieces (`PR-86`, `PR-88`, `PR-129`)
+    /// for every currently running child process.
+    fn stream_live_outputs(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        let piece_cap = usize::try_from(ctx.limits.output_piece_bytes).unwrap_or(16_384).max(1);
+        let window_cap = ctx.limits.output_window_bytes.max(1);
+        let job_ids: Vec<Id> = self.running.keys().cloned().collect();
+
+        for job_id in job_ids {
+            // Ensure `job.status` is sent before any `job.output` (`PR-129`).
+            let need_status = self.running.get(&job_id).filter(|p| !p.status_sent).map(|p| p.started_ms);
+            if let Some(started_ms) = need_status {
+                let frame = AgentFrame::JobStatus(JobStatus {
+                    job_id: job_id.clone(),
+                    state: AgentJobState::Running,
+                    started_ms,
+                });
+                let _ = ctx.send_frame(None, frame)?;
+                if let Some(proc) = self.running.get_mut(&job_id) {
+                    proc.status_sent = true;
+                }
+            }
+
+            // Stream bounded output pieces inside the 64 KiB `PR-88` unacknowledged window.
+            loop {
+                let next_piece = {
+                    let Some(proc) = self.running.get(&job_id) else {
+                        break;
+                    };
+                    next_output_piece(&proc.kept_chunks, proc.sent_offset, proc.acked_offset, piece_cap, window_cap)
+                };
+                let Some((stream, offset, data)) = next_piece else {
+                    break;
+                };
+                let len = data.len() as u64;
+                let frame =
+                    AgentFrame::JobOutput(JobOutput { job_id: job_id.clone(), stream, offset, data: Bytes(data) });
+                let _ = ctx.send_frame(None, frame)?;
+                if let Some(proc) = self.running.get_mut(&job_id) {
+                    proc.sent_offset = proc.sent_offset.saturating_add(len);
+                    proc.in_flight_ends.push_back(proc.sent_offset);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Expires any unstarted job (`Accepted`, or `Running` with an unspent attempt) whose `expires_ms` has
+    /// been reached by the agent's `PR-53` server-time estimate (`PR-78`, `PR-146`, `PR-153` item 6).
+    fn expire_unstarted_jobs(&mut self, ctx: &mut JobSessionCtx<'_>, server_now_ms: u64) -> Result<(), TransportError> {
+        let expired_ids: Vec<Id> = ctx
+            .store
+            .journal()
+            .entries()
+            .values()
+            .filter(|e| {
+                !e.state.is_final() && !self.running.contains_key(&e.job_id) && expired_at(e.expires_ms, server_now_ms)
+            })
+            .map(|e| e.job_id.clone())
+            .collect();
+
+        for job_id in expired_ids {
+            self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired)?;
+        }
+        Ok(())
+    }
+
+    /// Releases expired 30-second start-request bindings and sends `job.start_request` for eligible unbound
+    /// attempts and waiting `Accepted` jobs (`PR-153` items 1, 2, 5).
+    fn drive_start_requests(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        let mono_now = ctx.driver.mono_clock().now_ms();
+        if !ctx.is_connection_alive(mono_now) {
+            return Ok(());
+        }
+        let Some(server_now_ms) = ctx.server_now_ms(mono_now) else {
+            return Ok(());
+        };
+
+        // 1. Expire any unstarted jobs that have reached `expires_ms` (`PR-78`, `PR-153` item 6), even on a
+        //    connection without `job.start-grant`.
+        self.expire_unstarted_jobs(ctx, server_now_ms)?;
+
+        if !ctx.has_start_grant {
+            return Ok(());
+        }
+
+        // 2. Unbind any in-flight `job.start_request` whose 30-second answer window elapsed (`PR-153` item 5).
+        for attempt in self.attempts.values_mut() {
+            if let Some(binding) = attempt.binding
+                && !start_answer_in_time(binding.sent_mono_ms, mono_now)
+            {
+                attempt.binding = None;
+            }
+        }
+
+        // PR-76, PR-140: respect effective `jobs_running` ceiling for both resumed attempts and new attempts.
+        let max_running = usize::try_from(ctx.limits.jobs_running).unwrap_or(2).min(2);
+
+        // 3. Re-ask for any existing unbound unspent attempt (`PR-153` item 5: same nonce, at most once in
+        //    30 s on one connection, immediately on a fresh connection, only while it could start at once).
+        let existing_unbound: Vec<Id> =
+            self.attempts.iter().filter(|(_, a)| !a.spent && a.binding.is_none()).map(|(id, _)| id.clone()).collect();
+
+        for job_id in existing_unbound {
+            let Some(entry) = ctx.store.journal().get(&job_id).cloned() else {
+                self.attempts.remove(&job_id);
+                continue;
+            };
+            if entry.state.is_final() || self.running.contains_key(&job_id) {
+                self.attempts.remove(&job_id);
+                continue;
+            }
+            if expired_at(entry.expires_ms, server_now_ms) {
+                self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired)?;
+                continue;
+            }
+
+            // PR-153 item 5: check capacity with this attempt's own running place counted as free.
+            let other_bound =
+                self.attempts.iter().filter(|(id, a)| *id != &job_id && !a.spent && a.binding.is_some()).count();
+            if self.running.len().saturating_add(other_bound) >= max_running {
+                continue;
+            }
+
+            let can_ask_now = self.attempts.get(&job_id).is_some_and(|a| match a.last_request {
+                None => true,
+                Some((last_conn, last_sent)) => {
+                    last_conn != ctx.connection_id
+                        || mono_now.checked_sub(last_sent).is_some_and(|waited| waited >= START_ANSWER_MS)
+                }
+            });
+            if !can_ask_now {
+                continue;
+            }
+
+            // PR-144 item 4: verify parameter and script files exist before asking for a start grant.
+            if read_and_verify_job_inputs(ctx.driver.storage(), &entry).is_err() {
+                self.finish_unstarted_online(ctx, &job_id, AgentJobState::FailedToStart)?;
+                continue;
+            }
+
+            let Some(nonce) = self.attempts.get(&job_id).map(|a| a.nonce) else {
+                continue;
+            };
+            let seq =
+                ctx.send_frame(None, AgentFrame::JobStartRequest(StartRequest { job_id: job_id.clone(), nonce }))?;
+            if let Some(attempt) = self.attempts.get_mut(&job_id) {
+                attempt.binding =
+                    Some(RequestBinding { connection_id: ctx.connection_id, request_seq: seq, sent_mono_ms: mono_now });
+                attempt.last_request = Some((ctx.connection_id, mono_now));
+            }
+        }
+
+        // 4. Create new attempts for waiting `Accepted` jobs while a running place is free (`PR-76`, `PR-153` item 1).
+        let accepted_entries: Vec<_> = ctx.store.journal().accepted_fifo().into_iter().cloned().collect();
+
+        for entry in accepted_entries {
+            if self.running_places_used() >= max_running {
+                break;
+            }
+            let job_id = entry.job_id.clone();
+            if self.attempts.contains_key(&job_id) || self.running.contains_key(&job_id) {
+                continue;
+            }
+            if expired_at(entry.expires_ms, server_now_ms) {
+                self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired)?;
+                continue;
+            }
+            // PR-144 item 4: an `accepted` job whose parameter/script file is missing or corrupt never starts.
+            if read_and_verify_job_inputs(ctx.driver.storage(), &entry).is_err() {
+                self.finish_unstarted_online(ctx, &job_id, AgentJobState::FailedToStart)?;
+                continue;
+            }
+
+            let mut raw_nonce = [0u8; 32];
+            if ctx.driver.rng().fill_bytes(&mut raw_nonce).is_err() {
+                break;
+            }
+            let nonce = StartNonce(FixedBytes(raw_nonce));
+            let seq =
+                ctx.send_frame(None, AgentFrame::JobStartRequest(StartRequest { job_id: job_id.clone(), nonce }))?;
+            self.attempts.insert(
+                job_id,
+                StartAttempt {
+                    nonce,
+                    spent: false,
+                    binding: Some(RequestBinding {
+                        connection_id: ctx.connection_id,
+                        request_seq: seq,
+                        sent_mono_ms: mono_now,
+                    }),
+                    last_request: Some((ctx.connection_id, mono_now)),
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Sends any unacknowledged final journal result that is not held in `results.spool` (fallback if spool
+    /// was full when the job finished).
+    fn flush_unspooled_journal_results(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        let unacked: Vec<JobResult> = ctx
+            .store
+            .journal()
+            .unacked_final_entries()
+            .into_iter()
+            .filter(|e| ctx.store.spooled_result(&e.job_id).is_none() && !self.unspooled_sent.contains(&e.job_id))
+            .filter_map(|e| e.result.clone())
+            .collect();
+
+        for res in unacked {
+            let id = res.job_id.clone();
+            let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
+            self.unspooled_sent.insert(id);
+        }
+        Ok(())
+    }
+
+    fn apply_refusal(
+        &mut self,
+        ctx: &mut JobSessionCtx<'_>,
+        job_id: &Id,
+        reason: StartRefusalReason,
+    ) -> Result<(), TransportError> {
+        // PR-154: act on a refusal ONLY while the job has an attempt whose nonce is not spent.
+        if !self.has_unspent_attempt(job_id) {
+            return Ok(());
+        }
+        self.finish_unstarted_online(ctx, job_id, reason.outcome())
+    }
+}
+
+impl JobOfferHandler for JobEngine {
+    fn on_startup(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore) {
+        self.recover_on_startup(driver, store);
+    }
+
+    fn lookup_known_job(&self, store: &AgentStore, job_id: &Id) -> Option<AgentJobState> {
+        store.journal().get(job_id).map(|e| e.state)
+    }
+
+    fn active_job_count(&self, store: &AgentStore) -> usize {
+        store.journal().active_count()
+    }
+
+    fn active_reserved_bytes(&self, store: &AgentStore) -> usize {
+        store.journal().active_reserved_bytes()
+    }
+
+    fn on_valid_offer(&mut self, offer: FullOffer, _server_now_ms: u64) -> JobAck {
+        JobAck::Refused { job_id: offer.job_id, reason: AckReason::Busy }
+    }
+
+    fn on_offer_checked(
+        &mut self,
+        offer: FullOffer,
+        server_now_ms: u64,
+        limits: &EffectiveLimits,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+    ) -> JobAck {
+        // PR-81: prune any already-acked expired entries before checking journal capacity.
+        let _ = store.journal_mut().prune_expired(driver.storage(), server_now_ms, driver.rng());
+
+        // PR-76, PR-140: enforce maximum held unfinished jobs (`<= 4`).
+        let max_held = usize::try_from(limits.jobs_held).unwrap_or(4).min(4);
+        if store.journal().active_count() >= max_held {
+            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::Busy };
+        }
+
+        // PR-81: enforce 4,096-entry journal ceiling; never evict an existing entry.
+        if store.journal().len() >= JOURNAL_ENTRIES {
+            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull };
+        }
+
+        // Q-98 / P1.5c: ensure offline spool has room for all already-active jobs PLUS this offer.
+        let effective_cap = offer.output_cap_bytes.min(limits.output_cap_bytes).min(OUTPUT_CAP_BYTES);
+        let needed_bytes =
+            MIN_RESULT_RESERVATION_BYTES.saturating_add(usize::try_from(effective_cap).unwrap_or(usize::MAX));
+        if !store.can_accept_new_work_with_reserved(
+            store.journal().active_count(),
+            store.journal().active_reserved_bytes(),
+            needed_bytes,
+        ) {
+            driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
+            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull };
+        }
+
+        // PR-74 rule 4, PR-135, PR-138, PR-144 item 4: durably write script -> params.bin -> journal.cache.
+        let os_family = driver.os_info().family;
+        match store.journal_mut().accept_offer(driver.storage(), &offer, os_family, effective_cap, driver.rng()) {
+            Ok(()) => JobAck::Accepted { job_id: offer.job_id },
+            Err(StoreError::Storage(se)) => {
+                driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+                JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull }
+            }
+            Err(_) => JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull },
+        }
+    }
+
+    fn on_known_offer(
+        &mut self,
+        job_id: &Id,
+        reminder_received: Option<u64>,
+        ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        if let Some(entry) = ctx.store.journal().get(job_id).cloned() {
+            if entry.state.is_final() {
+                if let Some(result) = entry.result {
+                    if ctx.store.spooled_result(job_id).is_some() {
+                        // Still in `results.spool`: update flush offset so `flush_spooled_results` continues
+                        // from `reminder.received` (`PR-89`) and resends `job.result`.
+                        let kept = result.output_kept_bytes;
+                        if let Some(received) = reminder_received {
+                            let acked = received.min(kept);
+                            ctx.flush_states.insert(
+                                job_id.clone(),
+                                JobFlushState {
+                                    sent_offset: acked,
+                                    acked_offset: acked,
+                                    result_sent: false,
+                                    in_flight_ends: VecDeque::new(),
+                                },
+                            );
+                        } else {
+                            ctx.flush_states.entry(job_id.clone()).or_default().result_sent = false;
+                        }
+                    } else {
+                        // PR-148: already acknowledged once (spool gone, server forgot after restore) or
+                        // unspooled fallback — resend `job.result` directly, waiving PR-129 output check.
+                        let _ = ctx.send_frame(None, AgentFrame::JobResult(result))?;
+                    }
+                }
+                return Ok(());
+            }
+
+            if let Some(proc) = self.running.get_mut(job_id)
+                && let Some(received) = reminder_received
+            {
+                // PR-89: resume live output streaming from the server's `received` offset.
+                let acked = received.min(proc.output_kept_bytes);
+                proc.acked_offset = acked;
+                proc.sent_offset = acked;
+                proc.in_flight_ends.clear();
+                self.stream_live_outputs(ctx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_session_started(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        // Reset live streaming send offsets to last acknowledged offsets for the new connection.
+        for proc in self.running.values_mut() {
+            proc.sent_offset = proc.acked_offset;
+            proc.in_flight_ends.clear();
+        }
+        let mono_now = ctx.driver.mono_clock().now_ms();
+        if let Some(server_now_ms) = ctx.server_now_ms(mono_now) {
+            let _ = ctx.store.journal_mut().prune_expired(ctx.driver.storage(), server_now_ms, ctx.driver.rng());
+        }
+        self.poll_running_processes(ctx.driver, ctx.store, Some(ctx.flush_states));
+        self.stream_live_outputs(ctx)?;
+        self.flush_unspooled_journal_results(ctx)?;
+        self.drive_start_requests(ctx)?;
+        Ok(())
+    }
+
+    fn on_session_tick(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        let mono_now = ctx.driver.mono_clock().now_ms();
+        if let Some(server_now_ms) = ctx.server_now_ms(mono_now) {
+            let _ = ctx.store.journal_mut().prune_expired(ctx.driver.storage(), server_now_ms, ctx.driver.rng());
+        }
+        self.poll_running_processes(ctx.driver, ctx.store, Some(ctx.flush_states));
+        self.stream_live_outputs(ctx)?;
+        self.flush_unspooled_journal_results(ctx)?;
+        self.drive_start_requests(ctx)?;
+        Ok(())
+    }
+
+    fn on_session_ended(&mut self, _driver: &mut dyn AgentDriver, _store: &mut AgentStore) {
+        // PR-147, PR-153 item 5: disconnect invalidates every connection binding while preserving the
+        // in-memory attempt nonces so this still-waiting process can resume its grant on reconnect.
+        for attempt in self.attempts.values_mut() {
+            attempt.binding = None;
+        }
+        self.unspooled_sent.clear();
+    }
+
+    fn on_offline_tick(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore) {
+        // PR-108, PR-78, TM-15: finish already-running jobs offline, NEVER start any waiting job!
+        self.poll_running_processes(driver, store, None);
+    }
+
+    fn on_job_start_grant(
+        &mut self,
+        grant: StartGrant,
+        re: Option<u64>,
+        ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        let Some(entry_snapshot) = ctx.store.journal().get(&grant.job_id).cloned() else {
+            // PR-153 item 7: grant for unknown job does nothing and sends no error.
+            return Ok(());
+        };
+        if entry_snapshot.state.is_final() || self.running.contains_key(&grant.job_id) {
+            return Ok(());
+        }
+
+        // PR-153 item 4, CHECK 1 (when the grant is read).
+        let mono_1 = ctx.driver.mono_clock().now_ms();
+        let ok_1 = Self::check_start_grant(
+            self.attempts.get(&grant.job_id),
+            &grant,
+            re,
+            ctx.connection_id,
+            ctx.is_connection_alive(mono_1),
+            mono_1,
+            ctx.server_now_ms(mono_1),
+            entry_snapshot.expires_ms,
+        );
+        if !ok_1 {
+            // PR-153 item 5 & 7: a frame failing the first check changes nothing (does not unbind!).
+            return Ok(());
+        }
+
+        // PR-144 item 4: verify parameter file & script file integrity before committing `running`.
+        let params = match read_and_verify_job_inputs(ctx.driver.storage(), &entry_snapshot) {
+            Ok(p) => p,
+            Err(_) => {
+                return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart);
+            }
+        };
+
+        // PR-141, PR-153 item 4: durably write `running` to `journal.cache` BEFORE creating the process
+        // (unless the journal already says `running`).
+        if let Err(err) = ctx.store.journal_mut().mark_running(ctx.driver.storage(), &grant.job_id, ctx.driver.rng()) {
+            if let StoreError::Storage(se) = err {
+                ctx.driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+            }
+            if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
+                attempt.binding = None;
+            }
+            return Ok(());
+        }
+
+        // PR-153 item 4, CHECK 2 (immediately after durable journal write, with NOTHING awaited before spawn).
+        // Also re-check for any machine resume event that occurred during the durable write (`PR-53`, `TM-52`).
+        let mono_2 = ctx.driver.mono_clock().now_ms();
+        let _ = ctx.poll_resume(mono_2);
+        let conn_alive_2 = ctx.is_connection_alive(mono_2);
+        let server_now_2 = ctx.server_now_ms(mono_2);
+        let ok_2 = Self::check_start_grant(
+            self.attempts.get(&grant.job_id),
+            &grant,
+            re,
+            ctx.connection_id,
+            conn_alive_2,
+            mono_2,
+            server_now_2,
+            entry_snapshot.expires_ms,
+        );
+        if !ok_2 {
+            // Do NOT create a process!
+            if server_now_2.is_some_and(|now| expired_at(entry_snapshot.expires_ms, now)) {
+                return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::Expired);
+            }
+            if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
+                attempt.binding = None;
+            }
+            return Ok(());
+        }
+
+        // Consume (spend) the nonce atomically BEFORE spawning (`PR-147`, `PR-153` item 4).
+        if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
+            attempt.spent = true;
+            attempt.binding = None;
+        }
+
+        let spec = ProcessSpec {
+            job_id: grant.job_id.clone(),
+            interpreter: entry_snapshot.interpreter,
+            script_rel_path: job_script_path(&grant.job_id),
+            args: params.args,
+            env: params.env,
+            stdin: params.stdin,
+            timeout_s: entry_snapshot.timeout_s,
+            output_cap_bytes: entry_snapshot.output_cap_bytes,
+        };
+
+        match ctx.driver.processes().spawn(spec) {
+            Ok(handle) => {
+                let started_ms = ctx.driver.wall_clock().unix_ms().min(MAX_JSON_U64);
+                let started_mono_ms = ctx.driver.mono_clock().now_ms();
+
+                // PR-144 item 4: delete parameter file as soon as the process is created.
+                delete_params_file(ctx.driver.storage(), &grant.job_id);
+                let _ = self.attempts.remove(&grant.job_id);
+
+                let proc = RunningProcess::new(
+                    handle,
+                    started_ms,
+                    started_mono_ms,
+                    entry_snapshot.timeout_s,
+                    entry_snapshot.output_cap_bytes,
+                );
+                self.running.insert(grant.job_id.clone(), proc);
+
+                // PR-79, PR-129: send `job.status` when the process starts (before any `job.output`).
+                let status = JobStatus { job_id: grant.job_id.clone(), state: AgentJobState::Running, started_ms };
+                let _ = ctx.send_frame(None, AgentFrame::JobStatus(status))?;
+                if let Some(running) = self.running.get_mut(&grant.job_id) {
+                    running.status_sent = true;
+                }
+                Ok(())
+            }
+            Err(_) => {
+                let _ = self.attempts.remove(&grant.job_id);
+                self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart)
+            }
+        }
+    }
+
+    fn on_job_start_refusal(
+        &mut self,
+        refusal: StartRefusal,
+        _re: Option<u64>,
+        ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        self.apply_refusal(ctx, &refusal.job_id, refusal.reason)
+    }
+
+    fn on_job_cancel(&mut self, job_id: &Id, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        // Case 1: process is currently running (`PR-82`, `PR-156` item 5).
+        if let Some(mut proc) = self.running.remove(job_id) {
+            if let Ok(chunks) = ctx.driver.processes().drain_output(proc.handle)
+                && !chunks.is_empty()
+                && proc.ingest_chunks(chunks)
+            {
+                let _ = write_live_output_spool(
+                    ctx.driver.storage(),
+                    job_id,
+                    &proc.kept_chunks,
+                    proc.output_bytes,
+                    ctx.driver.rng(),
+                );
+            }
+            let _ = ctx.driver.processes().kill_tree(proc.handle);
+            let res = Self::record_running_final(
+                ctx.driver,
+                ctx.store,
+                Some(ctx.flush_states),
+                job_id,
+                &proc,
+                AgentJobState::Cancelled,
+                None,
+            );
+            if ctx.store.spooled_result(job_id).is_none() && !self.unspooled_sent.contains(job_id) {
+                let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
+                self.unspooled_sent.insert(job_id.clone());
+            }
+            return Ok(());
+        }
+
+        // Case 2: job is in journal and non-final with no process created yet (`PR-156` items 5 & 6).
+        if let Some(entry) = ctx.store.journal().get(job_id)
+            && !entry.state.is_final()
+        {
+            return self.finish_unstarted_online(ctx, job_id, AgentJobState::Cancelled);
+        }
+
+        // Case 3: final or unknown job -> no-op (`PR-82`, `PR-156` item 5).
+        Ok(())
+    }
+
+    fn on_job_output_ack(
+        &mut self,
+        job_id: &Id,
+        received: u64,
+        ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        if let Some(proc) = self.running.get_mut(job_id) {
+            let clamped = received.min(proc.output_kept_bytes);
+            let matched_boundary = proc.in_flight_ends.iter().any(|&end| end == clamped);
+            while let Some(&front) = proc.in_flight_ends.front() {
+                if front <= clamped {
+                    let _ = proc.in_flight_ends.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if clamped > proc.acked_offset {
+                proc.acked_offset = clamped;
+            }
+            if proc.acked_offset > proc.sent_offset {
+                proc.sent_offset = proc.acked_offset;
+            } else if clamped < proc.sent_offset && !matched_boundary {
+                // PR-87: server rejected an overlapping lower-offset piece and reported its current total;
+                // rewind `sent_offset` to `clamped` so the unacknowledged tail is retransmitted cleanly.
+                proc.sent_offset = clamped;
+                proc.in_flight_ends.clear();
+            }
+            self.stream_live_outputs(ctx)?;
+        }
+        Ok(())
+    }
+
+    fn on_job_result_ack(
+        &mut self,
+        job_id: &Id,
+        server_now_ms: Option<u64>,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+    ) {
+        self.unspooled_sent.remove(job_id);
+        let remove_job_dir = store.spooled_result(job_id).is_none();
+        if let Err(StoreError::Storage(se)) =
+            store.journal_mut().mark_result_acked(driver.storage(), job_id, server_now_ms, remove_job_dir, driver.rng())
+        {
+            driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+        }
+    }
+
+    fn on_server_error(
+        &mut self,
+        code: &str,
+        re: Option<u64>,
+        ctx: &mut JobSessionCtx<'_>,
+    ) -> Result<(), TransportError> {
+        let Some(re_seq) = re else {
+            return Ok(());
+        };
+
+        // Find any unspent attempt bound to `(ctx.connection_id, re_seq)` (`PR-154`).
+        let matched_job_id = self
+            .attempts
+            .iter()
+            .find(|(_, a)| {
+                !a.spent
+                    && matches!(
+                        a.binding,
+                        Some(b) if b.connection_id == ctx.connection_id && b.request_seq == re_seq
+                    )
+            })
+            .map(|(id, _)| id.clone());
+
+        let Some(job_id) = matched_job_id else {
+            return Ok(());
+        };
+
+        if code == ErrorFrame::NOT_ALLOWED {
+            // PR-154: `error` with `not_allowed` naming the bound request is treated as `ended` (`Cancelled`).
+            self.apply_refusal(ctx, &job_id, StartRefusalReason::Ended)
+        } else {
+            // PR-154: any other `error` in answer to a request is item 5 of PR-153 (unbind; ask again after 30 s
+            // or on reconnect, starting nothing meanwhile).
+            if let Some(attempt) = self.attempts.get_mut(&job_id) {
+                attempt.binding = None;
+            }
+            Ok(())
+        }
+    }
+
+    fn on_device_revoked(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore) {
+        // PR-112: `AgentLoop::handle_revoked` has already killed all running process trees; discard all
+        // attempts and mark every running & accepted job `cancelled` so none ever starts.
+        self.attempts.clear();
+        self.unspooled_sent.clear();
+
+        let running_jobs = std::mem::take(&mut self.running);
+        for (job_id, proc) in running_jobs {
+            let _ = Self::record_running_final(driver, store, None, &job_id, &proc, AgentJobState::Cancelled, None);
+        }
+
+        let unstarted_ids: Vec<Id> =
+            store.journal().entries().values().filter(|e| !e.state.is_final()).map(|e| e.job_id.clone()).collect();
+        for job_id in unstarted_ids {
+            let _ = self.record_unstarted_final(driver, store, &job_id, AgentJobState::Cancelled);
+        }
+    }
+
+    fn on_new_device_reset(&mut self) {
+        self.attempts.clear();
+        self.running.clear();
+        self.unspooled_sent.clear();
+    }
+
+    fn next_wake_mono_ms(&self, mono_now_ms: u64, server_now_ms: Option<u64>, store: &AgentStore) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut consider = |t: u64| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+
+        for proc in self.running.values() {
+            consider(proc.deadline_mono_ms());
+            // Poll running processes frequently (every 50 ms at most) to drain output and reap exits promptly.
+            consider(mono_now_ms.saturating_add(50));
+        }
+
+        // Only consider start-request timers and expiry deadlines when online with a valid server-time estimate
+        // (`TM-41`: prevents 1 ms busy-spinning while offline or when an attempt cannot currently ask).
+        if let Some(now_ms) = server_now_ms {
+            for attempt in self.attempts.values() {
+                if attempt.spent {
+                    continue;
+                }
+                if let Some(binding) = attempt.binding {
+                    let due = binding.sent_mono_ms.saturating_add(START_ANSWER_MS);
+                    if due > mono_now_ms {
+                        consider(due);
+                    }
+                } else if let Some((_, last_sent)) = attempt.last_request {
+                    let due = last_sent.saturating_add(START_ANSWER_MS);
+                    if due > mono_now_ms {
+                        consider(due);
+                    }
+                }
+            }
+
+            for entry in store.journal().entries().values() {
+                if !entry.state.is_final() && !self.running.contains_key(&entry.job_id) {
+                    let rem = entry.expires_ms.saturating_sub(now_ms);
+                    if rem > 0 {
+                        consider(mono_now_ms.saturating_add(rem));
+                    }
+                }
+            }
+        }
+
+        earliest
+    }
+
+    fn jobs_running(&self) -> u32 {
+        self.running_count()
+    }
+
+    fn is_busy_for_update(&self) -> bool {
+        // PR-130, PR-153 item 1: a job with an attempt counts as running for PR-130 so no update installs
+        // between a grant and its process.
+        !self.running.is_empty() || self.active_attempt_count() > 0
+    }
+}
+
+/// Computes the next bounded output piece `(stream, offset, bytes)` to send for a live running process
+/// without exceeding `piece_cap` or `window_cap` (`PR-86`, `PR-88`).
+fn next_output_piece(
+    chunks: &[SpooledOutputChunk],
+    sent_offset: u64,
+    acked_offset: u64,
+    piece_cap: usize,
+    window_cap: u64,
+) -> Option<(ownrmm_proto::job::Stream, u64, Vec<u8>)> {
+    let in_flight = sent_offset.saturating_sub(acked_offset);
+    if in_flight >= window_cap {
+        return None;
+    }
+    let room = usize::try_from(window_cap - in_flight).unwrap_or(piece_cap);
+    let mut cursor: u64 = 0;
+    for chunk in chunks {
+        let chunk_len = chunk.data.len() as u64;
+        let chunk_end = cursor.saturating_add(chunk_len);
+        if chunk_end <= sent_offset {
+            cursor = chunk_end;
+            continue;
+        }
+        let local_start = usize::try_from(sent_offset.saturating_sub(cursor)).unwrap_or(chunk.data.len());
+        let avail = chunk.data.len().saturating_sub(local_start);
+        let take = avail.min(piece_cap).min(room);
+        if take == 0 {
+            return None;
+        }
+        return Some((chunk.stream, sent_offset, chunk.data[local_start..local_start + take].to_vec()));
+    }
+    None
+}

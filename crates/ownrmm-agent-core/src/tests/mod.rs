@@ -1,6 +1,8 @@
-//! Unit, fault-injection, and real-socket tests for `ownrmm-agent-core` (`P1.5b` transport/clock/retry and
-//! `P1.5c` agent loop, OS traits, simulated driver, atomic offline cache, and bounded result spool).
+//! Unit, fault-injection, and real-socket tests for `ownrmm-agent-core` (`P1.5b` transport/clock/retry,
+//! `P1.5c` agent loop, OS traits, simulated driver, atomic offline cache, and bounded result spool, and
+//! `P1.5d` durable job journal, parameter custody, and `PR-153`/`PR-154` start-grant engine).
 
 mod cache_and_loop;
+mod journal_and_grant;
 mod pki;
 mod transport;
