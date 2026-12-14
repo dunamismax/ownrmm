@@ -15,6 +15,7 @@ Every version is pinned exactly, and a check fails on any other.
 | Rust (`cargo`, `clippy`, `rustfmt`) | `1.99.1` | [rust-toolchain.toml](rust-toolchain.toml): `rustup` installs it on the first `cargo` command |
 | Node.js | `26.13.1` | [web/.node-version](web/.node-version) and `engines.node`. Build and test only: nothing runs on Node in production |
 | pnpm | `12.18.0` | `packageManager` in [web/package.json](web/package.json) |
+| A C compiler | any recent | The agent's TLS cryptography (`aws-lc-sys`) is C and assembly that `cargo` compiles: Xcode's command line tools on macOS, `build-essential` on Linux, Microsoft's C++ build tools on Windows. A Windows x86-64 build also needs the [NASM](https://www.nasm.us) assembler on `PATH`, and fails without it ([.cargo/config.toml](.cargo/config.toml)) |
 | `jq` | any recent | `scripts/check-workspace.sh` reads `cargo metadata` with it |
 | `shellcheck`, `actionlint` | any recent | lint the shell scripts and the GitHub Actions workflows |
 | `perl` | any recent | ships with macOS and Linux; one script test edits files with it |
@@ -207,11 +208,12 @@ actionlint                          # the workflows under .github/workflows/
 ./scripts/test-check-workflows.sh   # proves that check fails when it should
 ./scripts/test-ci-filter.sh         # the path filter's rules
 ./scripts/test-pe-machine.sh        # the reader CI checks the Windows builds with
+./scripts/test-pe-imports.sh        # the check that a Windows build imports no C runtime DLL
 ```
 
 Every push to `main` runs [.github/workflows/ci.yml](.github/workflows/ci.yml). Its first job, the path filter ([scripts/ci-filter.sh](scripts/ci-filter.sh)), looks at what changed since the last run that passed and starts only the jobs those files need:
 
-- **The Rust gate** on Linux (with a PostgreSQL 18 service), Windows and macOS, and a release build of `ownrmm-agent` for x64 and ARM64 Windows.
+- **The Rust gate** on Linux (with a PostgreSQL 18 service), Windows and macOS, and a release build of `ownrmm-agent` for x64 and ARM64 Windows, which is run where the runner can run it and whose import table is checked for C runtime DLLs.
 - **The web gate**, with the browser tests in all five projects.
 - **Scripts and workflows:** the commands above.
 

@@ -14,6 +14,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-13 (`P1.5a` closed)
+
+- [x] **P1.5a · Prove the TLS provider and import checks** · Track A, O · Depends on: P0.5
+  - Spec: TM-1, TM-8, TM-15, TM-19, TM-41, TM-52; PR-1 to PR-26, PR-53, PR-104, PR-133, PR-141, PR-144 to PR-150. Touches: agent manifests, CI, scripts, licenses.
+  - [x] Choose the TLS crypto provider, `aws-lc-rs` or `ring`, by building the agent with each one for every target in CI, with the C runtime linked statically on Windows. Record the measured choice and its reasons in the step's `Evidence:` line, and propose it as a settled decision (R-2). It becomes one only when the owner approves it (next criterion).
+  - [x] Record the results of both providers across every target (the two target matrices). Add a fixture that the runtime-import check must fail on, and record that it fails. Give the measured choice to the owner for approval before adding its row to the settled decisions (`D-n`). Keep the change that selects the provider separate from every other manifest edit.
+  - Evidence: `4da4391`, `5d6c2cf`, `f7dd7be` (the comparison), then `223f576` and `fb59720` (the selection), 2026-12-13. CI built `ownrmm-agent` with `aws-lc-rs` `1.20.0` and with `ring` `0.17.14` under `rustls` `0.23.49` for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` (on GitHub's `windows-latest`, and ARM64 natively on `windows-11-arm`), Linux and macOS: every build passed, every executable its runner could run made a TLS 1.3 ClientHello, and no Windows executable imported a C runtime DLL. On Windows x86-64 `aws-lc-rs` took 53 s and 2,272,256 bytes against `ring`'s 25 s and 1,304,576; `licenses/agent-dependencies.md` has all ten rows, the runners' tools and the reasons. The owner chose `aws-lc-rs` (D-28). The import check (`scripts/pe-imports.sh --no-c-runtime`, 38 cases in `scripts/test-pe-imports.sh`) refused its hand-made fixture and, in every agent job, the agent linked against the runtime's DLLs: `imports the C runtime from a DLL: api-ms-win-crt-heap-l1-1-0.dll ... vcruntime140.dll`.
+  - CI: run `49181147711` (`5d6c2cf`, 11 jobs) and run `49182047438` (`f7dd7be`, 13 jobs) passed in every job with both providers; run `49183860938` (`fb59720`, 10 jobs) passed in every job with `aws-lc-rs` alone: the three Rust gates ran the two tests of `tls.rs`, and the three agent builds (x86-64 and ARM64 on `windows-latest`, ARM64 on `windows-11-arm`) passed the processor and import checks and saw the import check refuse the dynamically linked agent.
+  - Note (what building it found): rustls `0.23.48` and later mark their `ring` provider deprecated ("no support for post-quantum algorithms"), and `ring`'s last release was on 2025-03-11. A real `/MD` program imports the Universal CRT through `api-ms-win-crt-*.dll` and never names `ucrtbase.dll`, so the check refuses those, `msvcp*` and `concrt*` as well as what `P1.6`'s criterion lists. `aws-lc-sys` links an AWS-LC it finds installed on the build machine unless `AWS_LC_SYS_USE_SYSTEM=0`, which `.cargo/config.toml` sets. `Cargo.lock` still names `ring`, because Cargo resolves an optional dependency of `rustls-webpki`; no build compiles it.
+
+## Handoff moved from `BUILD.md` on 2026-12-13 (after `P1.5a` closed)
+
+**2026-12-13 · `P1.2x` closed after CI.**
+
+- CI run `49177192484` for `d6e1485` (the verifier) passed in every job that started, and so had run `49175312858` for `077c5a2` (the readers): the Rust gates on Linux, with the database required, on Windows and on macOS each passed `ownrmm-db` 98, `ownrmm-proto` 78 and `ownrmm-server` 116; both agent builds and the web gate passed; "Console against a real server" passed 70 and skipped 5 in five projects. The scripts' job did not start.
+- The step is in `docs/build-history.md`. `P1.2o`, `P1.2k` and `P1.2i` each carry a note that says which function they call, what it takes and what it returns: `verify_registration` and `verify_assertion` in `ownrmm_db::credentials`, a `RelyingParty` made from the origin once at start, a `Decoy` made once at start, and a `PasskeyRoom` counted under the operator's row.
+- For whoever builds the routes: the verifier refuses a ceremony that was consumed for another purpose or operator than the route's, and it spends the decoy itself. A route passes what it found and judges nothing of a response on its own.
+- No question is open from this step, and nothing waits on the owner. **Next:** `P1.2o` (Track S).
+
 ## Step moved from `BUILD.md` on 2026-12-13 (`P1.2o` closed)
 
 - [x] **P1.2o · Manage operators** · Track S · Depends on: P1.2d (closed), P1.2e (closed), P1.2q (closed), P1.2x (closed), P1.2s (closed), P1.2m (closed), P1.2w (closed)
