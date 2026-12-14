@@ -1,0 +1,1021 @@
+//! Tenant job creation, inspection, cancellation and stored output API:
+//! `/api/v1/tenants/{tenant_id}/jobs` (`P1.4d`; TM-15, TM-35, TM-50; PR-70 to PR-90, PR-129, PR-135,
+//! PR-139, PR-144 to PR-150, PR-155, PR-156, PR-158; MT-70, MT-71, MT-88, MT-91, MT-95, MT-99).
+//!
+//! - `POST /api/v1/tenants/{tenant_id}/jobs` runs a pinned version from the tenant or global library.
+//!   Locks target devices in ascending ID order at place 11 and the script version exclusively at place 13
+//!   (MT-95, MT-99), reads live `approved_for_technicians` under the lock, and re-judges unapproved versions
+//!   against `Action::RunAdHocScript` (blocking technicians with `403 permission_denied` and requiring fresh
+//!   step-up from admins with `403 step_up_required`, MT-71 / MT-99).
+//! - `POST /api/v1/tenants/{tenant_id}/jobs/ad-hoc` sits behind `Action::RunAdHocScript` (`super_admin` and
+//!   `tenant_admin`, always requiring fresh step-up, D-14).
+//! - Both run routes enforce PR-150 reserved env rejection, PR-135 Windows rules, PR-144 / TM-50 secret
+//!   sealing, PR-158 `request_id` idempotency, and MT-91's exact 65,536-byte canonical audit payload ceiling
+//!   with zero truncation before any job is queued.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use axum::Extension;
+use axum::body::Body;
+use axum::extract::{RawPathParams, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use ownrmm_db::{
+    AuditRecord, CancelJobOutcome, EnqueueRequestOutcome, ErrorKind, Hold, JobOutputChunk, JobRecord,
+    JobState as DbJobState, NewJob, Role, TenantTx, seal_job_secret_env, secret_env_fits_sealed_bound,
+    worst_case_result_audit_bytes,
+};
+use ownrmm_proto::api::{
+    CancelJobResponse, CreatedJobs, EmptyRequest, Interpreter, JOB_REQUEST_BYTES, JobInfo, JobOutputPage,
+    JobOutputPiece, JobState, JobSummary, OsFamily, Page, RunAdHocScriptRequest, RunLibraryScriptRequest,
+    SMALL_REQUEST_BYTES, ScriptLibrary, has_case_insensitive_env_collision, interpreter_supports_os,
+    is_reserved_env_name, is_valid_env_name, resolve_library_parameters,
+};
+use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
+use ownrmm_proto::channel::{Framed, ServerFrame};
+use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, b64_decode, b64_encode, hex_encode, sha256};
+use ownrmm_proto::job::{FullOffer, JobOffer, Script};
+use ownrmm_proto::json::{self, MAX_INT, Value};
+use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
+
+use crate::access::Granted;
+use crate::authz::{Action, Condition, Facts};
+use crate::entropy::{new_id, random_bytes};
+use crate::library::parse_stored_parameters;
+use crate::respond::{self, Refusal};
+use crate::session::database_refusal;
+use crate::state::{AppState, Listener, Shared};
+
+/// The name of the path parameter that names a job.
+pub const JOB_PARAMETER: &str = "job_id";
+
+fn answer(result: Result<Response, Refusal>) -> Response {
+    result.unwrap_or_else(|refusal| refusal.response(Listener::Operator))
+}
+
+fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
+    parameters
+        .iter()
+        .find(|(name, _)| *name == JOB_PARAMETER)
+        .and_then(|(_, value)| Id::parse(value).ok())
+        .ok_or(Refusal::NotFound)
+}
+
+const fn map_job_state(state: DbJobState) -> JobState {
+    match state {
+        DbJobState::Queued => JobState::Queued,
+        DbJobState::Sent => JobState::Sent,
+        DbJobState::Acknowledged => JobState::Acknowledged,
+        DbJobState::Granted => JobState::Granted,
+        DbJobState::Running => JobState::Running,
+        DbJobState::Finished => JobState::Finished,
+        DbJobState::TimedOut => JobState::TimedOut,
+        DbJobState::Cancelled => JobState::Cancelled,
+        DbJobState::FailedToStart => JobState::FailedToStart,
+        DbJobState::Interrupted => JobState::Interrupted,
+        DbJobState::Expired => JobState::Expired,
+        DbJobState::Refused => JobState::Refused,
+        DbJobState::Lost => JobState::Lost,
+        DbJobState::Revoked => JobState::Revoked,
+    }
+}
+
+const fn interpreter_str(interpreter: Interpreter) -> &'static str {
+    match interpreter {
+        Interpreter::Powershell => "powershell",
+        Interpreter::Cmd => "cmd",
+        Interpreter::Bash => "bash",
+        Interpreter::Sh => "sh",
+        Interpreter::Zsh => "zsh",
+        Interpreter::Python3 => "python3",
+        Interpreter::Osascript => "osascript",
+    }
+}
+
+const fn library_str(library: ScriptLibrary) -> &'static str {
+    match library {
+        ScriptLibrary::Global => "global",
+        ScriptLibrary::Tenant => "tenant",
+    }
+}
+
+fn job_summary(rec: &JobRecord) -> JobSummary {
+    JobSummary {
+        id: rec.id.clone(),
+        device_id: rec.device.clone(),
+        author_operator_id: rec.author.clone(),
+        tenant_script_version_id: rec.tenant_script_version.clone(),
+        global_script_version_id: rec.global_script_version.clone(),
+        request_id: rec.request_id.clone(),
+        state: map_job_state(rec.state),
+        interpreter: rec.interpreter,
+        body_sha256: hex_encode(&rec.body_sha256),
+        timeout_s: rec.timeout_s,
+        output_cap_bytes: rec.output_cap_bytes,
+        created_ms: rec.created_ms,
+        expires_ms: rec.expires_ms,
+        started_ms: rec.started_ms,
+        finished_ms: rec.finished_ms,
+        cancelled_ms: rec.cancelled_ms,
+        exit_code: rec.exit_code,
+        output_kept_bytes: rec.output_kept_bytes,
+        output_sha256: rec.output_sha256.as_ref().map(|h| hex_encode(h)),
+        output_mismatch: rec.output_mismatch,
+    }
+}
+
+fn job_info(rec: JobRecord) -> JobInfo {
+    let summary = job_summary(&rec);
+    JobInfo {
+        summary,
+        secret_env: rec.secret_env,
+        sent_ms: rec.sent_ms,
+        acknowledged_ms: rec.acknowledged_ms,
+        granted_ms: rec.granted_ms,
+        cancelled_by: rec.cancelled_by,
+        cancel_resolved_ms: rec.cancel_resolved_ms,
+        result_received_ms: rec.result_received_ms,
+        restore_lost_ms: rec.restore_lost_ms,
+        refusal_reason: rec.refusal_reason,
+        output_bytes: rec.output_bytes,
+        agent_output_sha256: rec.agent_output_sha256.as_ref().map(|h| hex_encode(h)),
+    }
+}
+
+fn job_output_piece(chunk: JobOutputChunk) -> JobOutputPiece {
+    JobOutputPiece {
+        id: chunk.id,
+        offset_bytes: chunk.offset_bytes,
+        stream: chunk.stream,
+        data_b64: b64_encode(&chunk.data),
+        received_ms: chunk.received_ms,
+    }
+}
+
+/// Validates a target device list: non-empty, bounded by `Bounds::job_devices_max`, and without duplicates.
+fn validate_device_ids(device_ids: &[Id], max_devices: usize) -> Result<(), Refusal> {
+    if device_ids.is_empty() || device_ids.len() > max_devices {
+        return Err(Refusal::BadRequest);
+    }
+    let mut seen = BTreeSet::new();
+    for id in device_ids {
+        if !seen.insert(id.as_str()) {
+            return Err(Refusal::BadRequest);
+        }
+    }
+    Ok(())
+}
+
+/// Resolves and validates `expires_in_s` into milliseconds against `Bounds`.
+fn resolve_expiry_ms(expires_in_s: Option<u64>, state: &Shared) -> Result<u64, Refusal> {
+    let min_s = state.bounds.job_expiry_least.as_secs();
+    let max_s = state.bounds.job_expiry_most.as_secs();
+    let secs = match expires_in_s {
+        None => state.bounds.job_expiry_default.as_secs(),
+        Some(value) if (min_s..=max_s).contains(&value) => value,
+        Some(_) => return Err(Refusal::BadRequest),
+    };
+    let ms = secs.checked_mul(1_000).ok_or(Refusal::BadRequest)?;
+    if ms == 0 || ms > JOB_LIFE_MS {
+        return Err(Refusal::BadRequest);
+    }
+    Ok(ms)
+}
+
+/// Verifies that one `job.create` canonical audit entry (evaluated at worst-case `seq`/`time_ms`) AND the
+/// job's worst-case `job.result_corrected` canonical audit entry BOTH stay within MT-91's exact 65,536-byte
+/// ceiling without truncation.
+fn verify_job_audit_bounds(
+    tenant_id: &Id,
+    device_id: &Id,
+    args: &[String],
+    public_env: &BTreeMap<String, String>,
+    secret_env: &[String],
+    create_record: &AuditRecord,
+) -> Result<(), Refusal> {
+    let entry = AuditEntry {
+        chain: AuditChain::Tenant(tenant_id.clone()),
+        seq: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
+        time_ms: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
+        actor: create_record.actor.clone(),
+        action: create_record.action.clone(),
+        target: create_record.target.clone(),
+        detail: create_record.detail.clone(),
+    };
+    entry.canonical_bytes().map_err(|_| Refusal::BadRequest)?;
+    let placeholder_job = Id::from_bytes([0; 16]);
+    worst_case_result_audit_bytes(tenant_id, &placeholder_job, device_id, args, public_env, secret_env)
+        .map_err(|_| Refusal::BadRequest)?;
+    Ok(())
+}
+
+/// Verifies that the complete wire `FullOffer` (including opened secret values) fits within the configured
+/// agent frame ceiling (PR-70) and passes `FullOffer::validate()`.
+#[allow(clippy::too_many_arguments)]
+fn verify_offer_wire_bounds(
+    created_ms: u64,
+    expires_ms: u64,
+    timeout_s: u32,
+    output_cap_bytes: u32,
+    interpreter: Interpreter,
+    body: &str,
+    args: &[String],
+    public_env: &BTreeMap<String, String>,
+    secret_values: &BTreeMap<String, String>,
+    secret_env: &[String],
+    stdin: Option<&[u8]>,
+    frame_limit_bytes: usize,
+) -> Result<(), Refusal> {
+    let mut env = public_env.clone();
+    env.extend(secret_values.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let offer = FullOffer {
+        job_id: Id::from_bytes([0; 16]),
+        created_ms,
+        expires_ms,
+        timeout_s,
+        output_cap_bytes: u64::from(output_cap_bytes),
+        script: Script {
+            interpreter,
+            body: body.to_owned(),
+            body_sha256: Sha256Hex::of(body.as_bytes()),
+            args: args.to_vec(),
+            env,
+            stdin: stdin.map(|raw| Bytes(raw.to_vec())),
+            secret_env: secret_env.to_vec(),
+        },
+    };
+    let limits = EffectiveLimits {
+        frame_bytes_to_agent: u64::try_from(frame_limit_bytes).unwrap_or(u64::MAX),
+        ..EffectiveLimits::BUILT_IN
+    };
+    let framed = Framed {
+        seq: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
+        re: None,
+        frame: ServerFrame::JobOffer(JobOffer::Full(Box::new(offer))),
+    };
+    let mut encoded = framed.encode(&limits).map_err(|_| Refusal::BadRequest)?;
+    encoded.fill(0);
+    Ok(())
+}
+
+fn opt_u64_value(value: Option<u64>) -> Result<Value, Refusal> {
+    match value {
+        None => Ok(Value::Null),
+        Some(n) => i64::try_from(n).map(Value::Int).map_err(|_| Refusal::BadRequest),
+    }
+}
+
+/// Computes the PR-158 request fingerprint for a library run, covering every non-secret field member for
+/// member and excluding secret values (TM-50).
+fn fingerprint_library_run(
+    req: &RunLibraryScriptRequest,
+    public_env: &BTreeMap<String, String>,
+    secret_env: &[String],
+) -> Result<[u8; 32], Refusal> {
+    let devices = Value::Array(req.device_ids.iter().map(|id| Value::Str(id.as_str().to_owned())).collect());
+    let public_params = Value::Object(
+        public_env
+            .iter()
+            .filter(|(k, _)| req.parameters.contains_key(*k))
+            .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
+            .collect(),
+    );
+    let secret_names = Value::Array(
+        secret_env.iter().filter(|k| req.parameters.contains_key(*k)).map(|k| Value::Str(k.clone())).collect(),
+    );
+    let payload = Value::Object(BTreeMap::from([
+        ("device_ids".to_owned(), devices),
+        ("expires_in_s".to_owned(), opt_u64_value(req.expires_in_s)?),
+        ("kind".to_owned(), Value::Str("library".to_owned())),
+        ("library".to_owned(), Value::Str(library_str(req.library).to_owned())),
+        ("output_cap_bytes".to_owned(), opt_u64_value(req.output_cap_bytes.map(u64::from))?),
+        ("public_parameters".to_owned(), public_params),
+        ("script_version_id".to_owned(), Value::Str(req.script_version_id.as_str().to_owned())),
+        ("secret_parameter_names".to_owned(), secret_names),
+        ("timeout_s".to_owned(), opt_u64_value(req.timeout_s.map(u64::from))?),
+    ]));
+    Ok(sha256(&json::to_canonical(&payload)))
+}
+
+/// Computes the PR-158 request fingerprint for an ad-hoc run, excluding secret values (TM-50).
+fn fingerprint_ad_hoc_run(
+    req: &RunAdHocScriptRequest,
+    public_env: &BTreeMap<String, String>,
+    secret_env: &[String],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<[u8; 32], Refusal> {
+    let devices = Value::Array(req.device_ids.iter().map(|id| Value::Str(id.as_str().to_owned())).collect());
+    let args = Value::Array(req.args.iter().cloned().map(Value::Str).collect());
+    let env_val = Value::Object(public_env.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect());
+    let secret_names = Value::Array(secret_env.iter().cloned().map(Value::Str).collect());
+    let stdin_hash = stdin_bytes.map_or(Value::Null, |raw| Value::Str(hex_encode(&sha256(raw))));
+    let payload = Value::Object(BTreeMap::from([
+        ("args".to_owned(), args),
+        ("body_sha256".to_owned(), Value::Str(hex_encode(&sha256(req.body.as_bytes())))),
+        ("device_ids".to_owned(), devices),
+        ("expires_in_s".to_owned(), opt_u64_value(req.expires_in_s)?),
+        ("interpreter".to_owned(), Value::Str(interpreter_str(req.interpreter).to_owned())),
+        ("kind".to_owned(), Value::Str("ad_hoc".to_owned())),
+        ("output_cap_bytes".to_owned(), Value::Int(i64::from(req.output_cap_bytes))),
+        ("public_env".to_owned(), env_val),
+        ("secret_env".to_owned(), secret_names),
+        ("stdin_sha256".to_owned(), stdin_hash),
+        ("timeout_s".to_owned(), Value::Int(i64::from(req.timeout_s))),
+    ]));
+    Ok(sha256(&json::to_canonical(&payload)))
+}
+
+/// Determines whether a technician could have started `job`: must reference a tenant or global script
+/// version that is approved for technicians (MT-70, MT-88).
+async fn technician_could_start_job(tx: &mut TenantTx, job: &JobRecord) -> Result<bool, ownrmm_db::Error> {
+    if let Some(version_id) = &job.tenant_script_version {
+        return Ok(tx.tenant_script_version(version_id).await?.is_some_and(|v| v.approved_for_technicians));
+    }
+    if let Some(version_id) = &job.global_script_version {
+        return Ok(tx.global_script_version(version_id).await?.is_some_and(|v| v.approved_for_technicians));
+    }
+    Ok(false)
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/jobs`: runs a pinned version from the tenant or global script library
+/// on one or more devices of this tenant (`MT-70`, `MT-71`, `MT-91`, `MT-95`, `MT-99`, `PR-135`, `PR-144`,
+/// `PR-150`, `PR-158`).
+pub async fn run_library(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request_body: Body,
+) -> Response {
+    answer(try_run_library(&state.0, granted, request_body).await)
+}
+
+async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let request: RunLibraryScriptRequest = respond::read_json(request_body, JOB_REQUEST_BYTES).await?;
+    validate_device_ids(&request.device_ids, state.bounds.job_devices_max)?;
+    if let Some(timeout_s) = request.timeout_s
+        && !(1..=86_400).contains(&timeout_s)
+    {
+        return Err(Refusal::BadRequest);
+    }
+    if let Some(cap) = request.output_cap_bytes
+        && u64::from(cap) > OUTPUT_CAP_BYTES
+    {
+        return Err(Refusal::BadRequest);
+    }
+    let expiry_delta_ms = resolve_expiry_ms(request.expires_in_s, state)?;
+
+    let actor = cleared.operator().id.clone();
+    let tenant_id = cleared.scope()?.tenant().clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let mut change = cleared.tenant_change(state, Hold::Shared).await?;
+    let now_ms = change.now_ms;
+
+    // Place 11: lock target devices exclusively in ascending ID order before place 13 version lock (MT-95, MT-99).
+    let locked_devices = change.tx.lock_devices_for_run(&request.device_ids).await.map_err(failed)?;
+
+    // Place 13: lock script version exclusively and read live approval + parent archive status (MT-99).
+    let version = match request.library {
+        ScriptLibrary::Tenant => {
+            change.tx.lock_tenant_script_version(&request.script_version_id).await.map_err(failed)?
+        }
+        ScriptLibrary::Global => {
+            change.tx.lock_global_script_version(&request.script_version_id).await.map_err(failed)?
+        }
+    }
+    .ok_or(Refusal::NotFound)?;
+
+    // MT-71, MT-99: an unapproved library version is judged by `Action::RunAdHocScript` (refusing technicians
+    // with `403 permission_denied` and requiring fresh step-up from admins, rechecked again at commit).
+    // Checked BEFORE `enqueue_job_request` and before device/archive conflicts so an unapproved version never
+    // leaks device/archive state or succeeds on repeat after approval withdrawal (PR-158).
+    if !version.approved_for_technicians {
+        change.rejudge(Action::RunAdHocScript, Facts::none(), state)?;
+    }
+
+    if locked_devices.len() != request.device_ids.len() {
+        return Err(Refusal::NotFound);
+    }
+    if locked_devices.iter().any(|dev| dev.revoked) || version.script_archived_ms.is_some() {
+        return Err(Refusal::Conflict);
+    }
+
+    // Verify every target device's OS family matches the version's allowed OS families and interpreter.
+    let mut target_includes_windows = false;
+    for dev in &locked_devices {
+        let Some(os) = dev.os_family else {
+            return Err(Refusal::BadRequest);
+        };
+        if !version.os_families.contains(&os) || !interpreter_supports_os(version.interpreter, os) {
+            return Err(Refusal::BadRequest);
+        }
+        if os == OsFamily::Windows {
+            target_includes_windows = true;
+        }
+    }
+
+    let declared = parse_stored_parameters(&version.parameters)?;
+    let resolved = resolve_library_parameters(&declared, &request.parameters, target_includes_windows)
+        .map_err(|_| Refusal::BadRequest)?;
+
+    let timeout_s = request.timeout_s.unwrap_or(version.timeout_s);
+    let output_cap_bytes = request.output_cap_bytes.unwrap_or(version.output_cap_bytes);
+    if !(1..=86_400).contains(&timeout_s) || u64::from(output_cap_bytes) > OUTPUT_CAP_BYTES {
+        return Err(Refusal::BadRequest);
+    }
+    let expires_ms = now_ms.checked_add(expiry_delta_ms).ok_or(Refusal::BadRequest)?;
+    let fingerprint = fingerprint_library_run(&request, &resolved.public_env, &resolved.secret_env)?;
+
+    // Reject oversized secret payloads (3x canonical escape expansion) with 400 before sealing, and check wire
+    // & MT-91 audit bounds once for the batch (every UUID is identically 36 ASCII bytes).
+    if !secret_env_fits_sealed_bound(&resolved.secret_values) {
+        return Err(Refusal::BadRequest);
+    }
+    verify_offer_wire_bounds(
+        now_ms,
+        expires_ms,
+        timeout_s,
+        output_cap_bytes,
+        version.interpreter,
+        &version.body,
+        &[],
+        &resolved.public_env,
+        &resolved.secret_values,
+        &resolved.secret_env,
+        None,
+        state.bounds.channel_frame_bytes_to_agent,
+    )?;
+
+    let env_audit_val =
+        Value::Object(resolved.public_env.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect());
+    let secret_env_audit_val = Value::Array(resolved.secret_env.iter().cloned().map(Value::Str).collect());
+    let body_sha256_hex = hex_encode(&version.body_sha256);
+    let make_audit = |job_id: Id, device_id: &Id| -> Result<AuditRecord, Refusal> {
+        Ok(AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::Operator(actor.clone()),
+            action: "job.create".to_owned(),
+            target: Some(("job".to_owned(), Some(job_id))),
+            detail: BTreeMap::from([
+                ("args".to_owned(), Value::Array(Vec::new())),
+                ("body_sha256".to_owned(), Value::Str(body_sha256_hex.clone())),
+                ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+                ("env".to_owned(), env_audit_val.clone()),
+                ("expires_ms".to_owned(), Value::Int(i64::try_from(expires_ms).map_err(|_| Refusal::BadRequest)?)),
+                ("interpreter".to_owned(), Value::Str(interpreter_str(version.interpreter).to_owned())),
+                ("library".to_owned(), Value::Str(library_str(request.library).to_owned())),
+                ("output_cap_bytes".to_owned(), Value::Int(i64::from(output_cap_bytes))),
+                ("request_id".to_owned(), Value::Str(request.request_id.as_str().to_owned())),
+                ("script_id".to_owned(), Value::Str(version.script_id.as_str().to_owned())),
+                ("script_version".to_owned(), Value::Int(i64::from(version.version))),
+                ("script_version_id".to_owned(), Value::Str(version.id.as_str().to_owned())),
+                ("secret_env".to_owned(), secret_env_audit_val.clone()),
+                ("timeout_s".to_owned(), Value::Int(i64::from(timeout_s))),
+            ]),
+        })
+    };
+    let sample_audit = make_audit(Id::from_bytes([0; 16]), &locked_devices[0].id)?;
+    verify_job_audit_bounds(
+        &tenant_id,
+        &locked_devices[0].id,
+        &[],
+        &resolved.public_env,
+        &resolved.secret_env,
+        &sample_audit,
+    )?;
+
+    // Short-circuit PR-158 replay or conflict before cloning bodies or sealing per-device secrets.
+    let existing = change
+        .tx
+        .find_job_request(&actor, &request.request_id, fingerprint, &request.device_ids)
+        .await
+        .map_err(failed)?;
+    let job_ids = match existing {
+        Some(EnqueueRequestOutcome::Conflict) => return Err(Refusal::Conflict),
+        Some(EnqueueRequestOutcome::Duplicate(ids)) => ids,
+        Some(EnqueueRequestOutcome::Created(_)) => return Err(Refusal::Internal),
+        None => {
+            let mut new_jobs = Vec::with_capacity(locked_devices.len());
+            let mut audit_records = Vec::with_capacity(locked_devices.len());
+            for dev in &locked_devices {
+                let job_id = new_id().map_err(|_| Refusal::Internal)?;
+                let sealed = if resolved.secret_values.is_empty() {
+                    None
+                } else {
+                    let nonce: [u8; 24] = random_bytes().map_err(|_| Refusal::Internal)?;
+                    Some(
+                        seal_job_secret_env(&state.sealing_keys, &job_id, nonce, &resolved.secret_values)
+                            .map_err(|_| Refusal::Internal)?,
+                    )
+                };
+                let (tenant_script_version, global_script_version) = match request.library {
+                    ScriptLibrary::Tenant => (Some(version.id.clone()), None),
+                    ScriptLibrary::Global => (None, Some(version.id.clone())),
+                };
+                new_jobs.push(NewJob {
+                    id: job_id.clone(),
+                    device: dev.id.clone(),
+                    author: actor.clone(),
+                    tenant_script_version,
+                    global_script_version,
+                    interpreter: version.interpreter,
+                    body: version.body.clone(),
+                    args: Vec::new(),
+                    env: resolved.public_env.clone(),
+                    stdin: None,
+                    secret_env: resolved.secret_env.clone(),
+                    secret_env_sealed: sealed,
+                    timeout_s,
+                    output_cap_bytes,
+                    created_ms: now_ms,
+                    expires_ms,
+                    request_id: Some(request.request_id.clone()),
+                    request_fingerprint: Some(fingerprint),
+                });
+                audit_records.push(make_audit(job_id, &dev.id)?);
+            }
+
+            let outcome = match change.tx.enqueue_job_request(&actor, &request.request_id, fingerprint, &new_jobs).await
+            {
+                Ok(outcome) => outcome,
+                Err(error) if matches!(error.kind(), ErrorKind::Invalid | ErrorKind::Check) => {
+                    return Err(Refusal::BadRequest);
+                }
+                Err(error) => return Err(failed(error)),
+            };
+            match outcome {
+                EnqueueRequestOutcome::Conflict => return Err(Refusal::Conflict),
+                EnqueueRequestOutcome::Duplicate(ids) => ids,
+                EnqueueRequestOutcome::Created(ids) => {
+                    for record in audit_records {
+                        change.tx.audit(record);
+                    }
+                    ids
+                }
+            }
+        }
+    };
+
+    let records = change.tx.job_records_by_ids(&job_ids).await.map_err(failed)?;
+    change.commit(state).await?;
+    let jobs = records.iter().map(job_summary).collect();
+    Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: request.request_id, jobs }))
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/jobs/ad-hoc`: runs an ad-hoc script on one or more devices of this
+/// tenant (`Action::RunAdHocScript`, `super_admin` and `tenant_admin`, always requiring fresh step-up,
+/// D-14, PR-135, PR-144, PR-150, PR-158, MT-91).
+pub async fn run_ad_hoc(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request_body: Body,
+) -> Response {
+    answer(try_run_ad_hoc(&state.0, granted, request_body).await)
+}
+
+async fn try_run_ad_hoc(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let request: RunAdHocScriptRequest = respond::read_json(request_body, JOB_REQUEST_BYTES).await?;
+    validate_device_ids(&request.device_ids, state.bounds.job_devices_max)?;
+    if request.body.len() > SCRIPT_BODY_BYTES || request.body.contains('\0') {
+        return Err(Refusal::BadRequest);
+    }
+    if !(1..=86_400).contains(&request.timeout_s) || u64::from(request.output_cap_bytes) > OUTPUT_CAP_BYTES {
+        return Err(Refusal::BadRequest);
+    }
+    let expiry_delta_ms = resolve_expiry_ms(request.expires_in_s, state)?;
+
+    // Validate PR-71 args.
+    if request.args.len() > 64
+        || request.args.iter().any(|arg| arg.len() > 4096 || arg.contains('\0'))
+        || request.args.iter().map(String::len).sum::<usize>() > 16_384
+    {
+        return Err(Refusal::BadRequest);
+    }
+    // Validate PR-71 + PR-150 env names and values.
+    if request.env.len() > 64 {
+        return Err(Refusal::BadRequest);
+    }
+    for (name, value) in &request.env {
+        if !is_valid_env_name(name) || is_reserved_env_name(name) || value.len() > 4096 || value.contains('\0') {
+            return Err(Refusal::BadRequest);
+        }
+    }
+    // Validate secret_env: distinct names present in `env`, sorted canonically (PR-144).
+    if request.secret_env.len() > 64 {
+        return Err(Refusal::BadRequest);
+    }
+    let mut secret_set = BTreeSet::new();
+    for name in &request.secret_env {
+        if !request.env.contains_key(name) || !secret_set.insert(name.clone()) {
+            return Err(Refusal::BadRequest);
+        }
+    }
+    let secret_env: Vec<String> = secret_set.iter().cloned().collect();
+    let mut public_env = BTreeMap::new();
+    let mut secret_values = BTreeMap::new();
+    for (name, value) in &request.env {
+        if secret_set.contains(name) {
+            secret_values.insert(name.clone(), value.clone());
+        } else {
+            public_env.insert(name.clone(), value.clone());
+        }
+    }
+
+    // Validate optional stdin (unpadded base64url, <= 65,536 decoded bytes, PR-71).
+    let stdin_bytes = match request.stdin.as_deref() {
+        None => None,
+        Some(encoded) => Some(b64_decode(encoded, SCRIPT_STDIN_BYTES).map_err(|_| Refusal::BadRequest)?),
+    };
+
+    // PR-135: Windows interpreters never accept positional args or case-colliding env names.
+    if matches!(request.interpreter, Interpreter::Powershell | Interpreter::Cmd)
+        && (!request.args.is_empty() || has_case_insensitive_env_collision(request.env.keys().map(String::as_str)))
+    {
+        return Err(Refusal::BadRequest);
+    }
+
+    // Reject oversized secret payloads (3x canonical escape expansion) and oversized wire offers BEFORE taking DB locks.
+    if !secret_env_fits_sealed_bound(&secret_values) {
+        return Err(Refusal::BadRequest);
+    }
+    let max_ms = u64::try_from(MAX_INT).unwrap_or(u64::MAX);
+    verify_offer_wire_bounds(
+        max_ms.saturating_sub(JOB_LIFE_MS),
+        max_ms,
+        request.timeout_s,
+        request.output_cap_bytes,
+        request.interpreter,
+        &request.body,
+        &request.args,
+        &public_env,
+        &secret_values,
+        &secret_env,
+        stdin_bytes.as_deref(),
+        state.bounds.channel_frame_bytes_to_agent,
+    )?;
+
+    let fingerprint = fingerprint_ad_hoc_run(&request, &public_env, &secret_env, stdin_bytes.as_deref())?;
+    let actor = cleared.operator().id.clone();
+    let tenant_id = cleared.scope()?.tenant().clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let mut change = cleared.tenant_change(state, Hold::Shared).await?;
+    let now_ms = change.now_ms;
+
+    // Place 11: lock target devices exclusively in ascending ID order (MT-95).
+    let locked_devices = change.tx.lock_devices_for_run(&request.device_ids).await.map_err(failed)?;
+    if locked_devices.len() != request.device_ids.len() {
+        return Err(Refusal::NotFound);
+    }
+    if locked_devices.iter().any(|dev| dev.revoked) {
+        return Err(Refusal::Conflict);
+    }
+    for dev in &locked_devices {
+        let Some(os) = dev.os_family else {
+            return Err(Refusal::BadRequest);
+        };
+        if !interpreter_supports_os(request.interpreter, os) {
+            return Err(Refusal::BadRequest);
+        }
+        if os == OsFamily::Windows && has_case_insensitive_env_collision(request.env.keys().map(String::as_str)) {
+            return Err(Refusal::BadRequest);
+        }
+    }
+
+    let expires_ms = now_ms.checked_add(expiry_delta_ms).ok_or(Refusal::BadRequest)?;
+    let args_audit_val = Value::Array(request.args.iter().cloned().map(Value::Str).collect());
+    let env_audit_val = Value::Object(public_env.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect());
+    let secret_env_audit_val = Value::Array(secret_env.iter().cloned().map(Value::Str).collect());
+    let body_sha256_hex = hex_encode(&sha256(request.body.as_bytes()));
+    let make_audit = |job_id: Id, device_id: &Id| -> Result<AuditRecord, Refusal> {
+        Ok(AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::Operator(actor.clone()),
+            action: "job.create".to_owned(),
+            target: Some(("job".to_owned(), Some(job_id))),
+            detail: BTreeMap::from([
+                ("ad_hoc".to_owned(), Value::Bool(true)),
+                ("args".to_owned(), args_audit_val.clone()),
+                ("body_sha256".to_owned(), Value::Str(body_sha256_hex.clone())),
+                ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+                ("env".to_owned(), env_audit_val.clone()),
+                ("expires_ms".to_owned(), Value::Int(i64::try_from(expires_ms).map_err(|_| Refusal::BadRequest)?)),
+                ("interpreter".to_owned(), Value::Str(interpreter_str(request.interpreter).to_owned())),
+                ("output_cap_bytes".to_owned(), Value::Int(i64::from(request.output_cap_bytes))),
+                ("request_id".to_owned(), Value::Str(request.request_id.as_str().to_owned())),
+                ("secret_env".to_owned(), secret_env_audit_val.clone()),
+                ("timeout_s".to_owned(), Value::Int(i64::from(request.timeout_s))),
+            ]),
+        })
+    };
+    let sample_audit = make_audit(Id::from_bytes([0; 16]), &locked_devices[0].id)?;
+    verify_job_audit_bounds(&tenant_id, &locked_devices[0].id, &request.args, &public_env, &secret_env, &sample_audit)?;
+
+    // Short-circuit PR-158 replay or conflict before cloning bodies or sealing per-device secrets.
+    let existing = change
+        .tx
+        .find_job_request(&actor, &request.request_id, fingerprint, &request.device_ids)
+        .await
+        .map_err(failed)?;
+    let job_ids = match existing {
+        Some(EnqueueRequestOutcome::Conflict) => return Err(Refusal::Conflict),
+        Some(EnqueueRequestOutcome::Duplicate(ids)) => ids,
+        Some(EnqueueRequestOutcome::Created(_)) => return Err(Refusal::Internal),
+        None => {
+            let mut new_jobs = Vec::with_capacity(locked_devices.len());
+            let mut audit_records = Vec::with_capacity(locked_devices.len());
+            for dev in &locked_devices {
+                let job_id = new_id().map_err(|_| Refusal::Internal)?;
+                let sealed = if secret_values.is_empty() {
+                    None
+                } else {
+                    let nonce: [u8; 24] = random_bytes().map_err(|_| Refusal::Internal)?;
+                    Some(
+                        seal_job_secret_env(&state.sealing_keys, &job_id, nonce, &secret_values)
+                            .map_err(|_| Refusal::Internal)?,
+                    )
+                };
+                new_jobs.push(NewJob {
+                    id: job_id.clone(),
+                    device: dev.id.clone(),
+                    author: actor.clone(),
+                    tenant_script_version: None,
+                    global_script_version: None,
+                    interpreter: request.interpreter,
+                    body: request.body.clone(),
+                    args: request.args.clone(),
+                    env: public_env.clone(),
+                    stdin: stdin_bytes.clone(),
+                    secret_env: secret_env.clone(),
+                    secret_env_sealed: sealed,
+                    timeout_s: request.timeout_s,
+                    output_cap_bytes: request.output_cap_bytes,
+                    created_ms: now_ms,
+                    expires_ms,
+                    request_id: Some(request.request_id.clone()),
+                    request_fingerprint: Some(fingerprint),
+                });
+                audit_records.push(make_audit(job_id, &dev.id)?);
+            }
+
+            let outcome = match change.tx.enqueue_job_request(&actor, &request.request_id, fingerprint, &new_jobs).await
+            {
+                Ok(outcome) => outcome,
+                Err(error) if matches!(error.kind(), ErrorKind::Invalid | ErrorKind::Check) => {
+                    return Err(Refusal::BadRequest);
+                }
+                Err(error) => return Err(failed(error)),
+            };
+            match outcome {
+                EnqueueRequestOutcome::Conflict => return Err(Refusal::Conflict),
+                EnqueueRequestOutcome::Duplicate(ids) => ids,
+                EnqueueRequestOutcome::Created(ids) => {
+                    for record in audit_records {
+                        change.tx.audit(record);
+                    }
+                    ids
+                }
+            }
+        }
+    };
+
+    let records = change.tx.job_records_by_ids(&job_ids).await.map_err(failed)?;
+    change.commit(state).await?;
+    let jobs = records.iter().map(job_summary).collect();
+    Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: request.request_id, jobs }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ListQuery {
+    device_id: Option<Id>,
+    after: Option<Id>,
+}
+
+fn parse_list_query(query: Option<&str>) -> Result<ListQuery, Refusal> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok(ListQuery::default());
+    };
+    let mut parsed = ListQuery::default();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').ok_or(Refusal::BadRequest)?;
+        if value.is_empty() {
+            return Err(Refusal::BadRequest);
+        }
+        match key {
+            "device_id" => {
+                if parsed.device_id.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                parsed.device_id = Some(Id::parse(value).map_err(|_| Refusal::BadRequest)?);
+            }
+            "after" => {
+                if parsed.after.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                parsed.after = Some(Id::parse(value).map_err(|_| Refusal::BadRequest)?);
+            }
+            _ => return Err(Refusal::BadRequest),
+        }
+    }
+    Ok(parsed)
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/jobs`: paginated list of jobs in this tenant ordered newest first
+/// (`Action::SeeJobs`, any role in the tenant; never exposes secrets or output bytes, MT-88).
+pub async fn list(State(state): State<AppState>, Extension(granted): Extension<Granted>, request: Request) -> Response {
+    answer(try_list(&state.0, granted, request.uri().query()).await)
+}
+
+async fn try_list(state: &Shared, granted: Granted, query: Option<&str>) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let query = parse_list_query(query)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let page = state.bounds.jobs_page;
+    let mut reading = cleared.tenant_read(state).await?;
+    let found = reading.tx.jobs_page(query.device_id.as_ref(), query.after.as_ref(), page).await.map_err(failed)?;
+    let full = found.len() >= usize::try_from(page).unwrap_or(usize::MAX);
+    let next_cursor = found.last().filter(|_| full).map(|last| last.id.as_str().to_owned());
+    let items: Vec<JobSummary> = found.iter().map(job_summary).collect();
+    Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/jobs/{job_id}`: full non-secret metadata for one job of this tenant
+/// (`Action::SeeJobs`, any role in the tenant; never exposes secret values or script output, MT-88, TM-50).
+pub async fn show(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+) -> Response {
+    answer(try_show(&state.0, granted, &parameters).await)
+}
+
+async fn try_show(state: &Shared, granted: Granted, parameters: &RawPathParams) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let job_id = named(parameters)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut reading = cleared.tenant_read(state).await?;
+    let found = reading.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    Ok(respond::body(StatusCode::OK, &job_info(found)))
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel`: cancels a job (`Action::CancelJob`, PR-82,
+/// PR-148, PR-156). Technicians may cancel only jobs they could have started (approved library versions).
+pub async fn cancel(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_cancel(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_cancel(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let job_id = named(parameters)?;
+    let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let actor = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.tenant_change(state, Hold::Shared).await?;
+    let now_ms = change.now_ms;
+
+    // Fast-fail for immutable ad-hoc jobs before taking Place 11/12 locks; for library jobs, verify live
+    // approval under an exclusive Place 13 lock AFTER Place 11/12 (`cancel_job`) and BEFORE Place 14 (`commit`)
+    // so concurrent approval withdrawal cannot race with technician cancellation (MT-95, MT-99).
+    let technician_version_ref = if change.role() == Role::Technician {
+        let existing = change.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+        match (existing.tenant_script_version, existing.global_script_version) {
+            (Some(vid), None) => Some((ScriptLibrary::Tenant, vid)),
+            (None, Some(vid)) => Some((ScriptLibrary::Global, vid)),
+            _ => return Err(Refusal::PermissionDenied),
+        }
+    } else {
+        None
+    };
+
+    let outcome = change.tx.cancel_job(&job_id, &actor, now_ms).await.map_err(failed)?;
+    let (cancel_owed, changed) = match outcome {
+        CancelJobOutcome::NotFound => return Err(Refusal::NotFound),
+        CancelJobOutcome::AlreadyFinal { .. } => (false, false),
+        CancelJobOutcome::AlreadyRequested { cancel_owed, .. } => (cancel_owed, false),
+        CancelJobOutcome::CancelledBeforeGrant { cancel_owed, .. } => (cancel_owed, true),
+        CancelJobOutcome::CancelRequestedAfterGrant { .. } => (true, true),
+    };
+
+    // Place 13: lock script version exclusively and confirm it is still approved for technicians before commit.
+    // Dropping `change` on `Err(PermissionDenied)` rolls back `cancel_job` and its queued audit entry.
+    if let Some((lib, version_id)) = technician_version_ref {
+        let version = match lib {
+            ScriptLibrary::Tenant => change.tx.lock_tenant_script_version(&version_id).await.map_err(failed)?,
+            ScriptLibrary::Global => change.tx.lock_global_script_version(&version_id).await.map_err(failed)?,
+        };
+        if !version.is_some_and(|v| v.approved_for_technicians) {
+            return Err(Refusal::PermissionDenied);
+        }
+    }
+
+    let updated = change.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    change.commit(state).await?;
+    Ok(respond::body(StatusCode::OK, &CancelJobResponse { job: job_info(updated), cancel_owed, changed }))
+}
+
+fn parse_from_offset(query: Option<&str>) -> Result<u64, Refusal> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok(0);
+    };
+    let raw = query.strip_prefix("from_offset=").ok_or(Refusal::BadRequest)?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Refusal::BadRequest);
+    }
+    let offset: u64 = raw.parse().map_err(|_| Refusal::BadRequest)?;
+    if offset > OUTPUT_CAP_BYTES {
+        return Err(Refusal::BadRequest);
+    }
+    Ok(offset)
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output`: reads stored output chunks starting at
+/// `?from_offset=<u64>` (`Action::ReadJobOutput`, MT-88, PR-90). Refuses `auditor` (`403`), and refuses
+/// `technician` (`403`) unless a technician could have started the job (`Condition::JobATechnicianCouldStart`).
+pub async fn output(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request: Request,
+) -> Response {
+    answer(try_output(&state.0, granted, &parameters, request.uri().query()).await)
+}
+
+async fn try_output(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    query: Option<&str>,
+) -> Result<Response, Refusal> {
+    let job_id = named(parameters)?;
+    let from_offset = parse_from_offset(query)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let page = state.bounds.job_output_page;
+    let mut reading = granted.begin_tenant_read(state).await?;
+    let job = reading.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let facts = if reading.role == Role::Technician {
+        if technician_could_start_job(&mut reading.tx, &job).await.map_err(failed)? {
+            Facts::none().holds(Condition::JobATechnicianCouldStart)
+        } else {
+            Facts::none()
+        }
+    } else {
+        Facts::none()
+    };
+    reading.confirm(facts, state)?;
+    let chunks = reading.tx.job_output(&job_id, from_offset, page).await.map_err(failed)?;
+    let full = chunks.len() >= usize::try_from(page).unwrap_or(usize::MAX);
+    let next_offset = chunks
+        .last()
+        .filter(|_| full)
+        .and_then(|last| last.offset_bytes.checked_add(u64::try_from(last.data.len()).ok()?));
+    let items: Vec<JobOutputPiece> = chunks.into_iter().map(job_output_piece).collect();
+    Ok(respond::body(StatusCode::OK, &JobOutputPage { job_id, items, next_offset }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_jobs_and_output_query_parsers_reject_malformed_and_unknown_params() {
+        let id = "0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9";
+        let parsed_id = Id::parse(id).expect("uuid");
+        assert_eq!(parse_list_query(None), Ok(ListQuery::default()));
+        assert_eq!(parse_list_query(Some("")), Ok(ListQuery::default()));
+        assert_eq!(
+            parse_list_query(Some(&format!("device_id={id}&after={id}"))),
+            Ok(ListQuery { device_id: Some(parsed_id.clone()), after: Some(parsed_id) })
+        );
+        for bad in [
+            "device_id=".to_owned(),
+            "after=not-a-uuid".to_owned(),
+            format!("device_id={id}&device_id={id}"),
+            format!("after={id}&after={id}"),
+            "unknown=1".to_owned(),
+            "after".to_owned(),
+        ] {
+            assert_eq!(parse_list_query(Some(&bad)), Err(Refusal::BadRequest), "{bad}");
+        }
+
+        assert_eq!(parse_from_offset(None), Ok(0));
+        assert_eq!(parse_from_offset(Some("")), Ok(0));
+        assert_eq!(parse_from_offset(Some("from_offset=0")), Ok(0));
+        assert_eq!(parse_from_offset(Some("from_offset=262144")), Ok(262_144));
+        for bad in
+            ["from_offset=", "from_offset=-1", "from_offset=262145", "from_offset=+1", "offset=0", "from_offset=0&x=1"]
+        {
+            assert_eq!(parse_from_offset(Some(bad)), Err(Refusal::BadRequest), "{bad}");
+        }
+    }
+}

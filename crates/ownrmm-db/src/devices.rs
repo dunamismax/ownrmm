@@ -97,6 +97,17 @@ pub struct Device {
     pub hostname: Option<String>,
 }
 
+/// One target device locked exclusively at place 11 before creating a job (MT-95, MT-99).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedRunDevice {
+    /// Its identifier.
+    pub id: Id,
+    /// Endpoint-reported operating-system family, if known.
+    pub os_family: Option<OsFamily>,
+    /// Whether it has been revoked.
+    pub revoked: bool,
+}
+
 /// What the agent channel handshake needs from one read-only lookup inside `TenantScope::for_device`
 /// (MT-7, MT-39, PR-47 to PR-49, PR-149, PR-161).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -757,6 +768,50 @@ impl TenantTx {
             ]),
         });
         Ok(true)
+    }
+
+    /// Locks a batch of target devices exclusively in ascending `id` order at place 11 before locking a
+    /// script version (place 13) and queueing jobs (MT-95, MT-99), serializing cleanly with device
+    /// revocation and tenant archiving.
+    ///
+    /// Returns only the devices found in this tenant, in ascending `id` order. A missing device means the
+    /// caller requested an unknown or foreign-tenant device (`404 not_found`, MT-65).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the tenant row is not held or locks are out of order,
+    /// [`ErrorKind::Invalid`] when `device_ids` is empty, or a database error.
+    pub async fn lock_devices_for_run(&mut self, device_ids: &[Id]) -> Result<Vec<LockedRunDevice>, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        if device_ids.is_empty() {
+            return Err(Error::new(ErrorKind::Invalid, "at least one target device is required"));
+        }
+        let mut uuids: Vec<sqlx::types::Uuid> = device_ids.iter().map(convert::uuid).collect::<Result<Vec<_>, _>>()?;
+        uuids.sort_unstable();
+        uuids.dedup();
+        for &uuid in &uuids {
+            self.held.take(Place::Device, uuid, Hold::Exclusive)?;
+        }
+        let rows = sqlx::query!(
+            r#"SELECT id, os_family, revoked_at IS NOT NULL AS "revoked!"
+               FROM app.devices
+               WHERE tenant_id = $1 AND id = ANY($2)
+               ORDER BY id ASC
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            &uuids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(LockedRunDevice {
+                    id: convert::id(row.id),
+                    os_family: row.os_family.as_deref().map(parse_os_family).transpose()?,
+                    revoked: row.revoked,
+                })
+            })
+            .collect()
     }
 
     /// Revokes one device of this tenant, clearing `connected` and ending its unfinished jobs as `revoked`

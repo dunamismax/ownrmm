@@ -1,0 +1,380 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,\n                              request_id, state, interpreter, body_sha256, secret_env,\n                              secret_env_sealed IS NOT NULL AS \"has_sealed_secret!\",\n                              secret_key_version,\n                              timeout_s, output_cap_bytes,\n                              (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                              (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                              (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                              (extract(epoch FROM acknowledged_at) * 1000)::bigint AS \"acknowledged_ms?\",\n                              (extract(epoch FROM granted_at) * 1000)::bigint AS \"granted_ms?\",\n                              start_nonce_sha256,\n                              (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                              (extract(epoch FROM finished_at) * 1000)::bigint AS \"finished_ms?\",\n                              cancelled_by,\n                              (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                              (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                              (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                              (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                              restore_reconcile_needed,\n                              exit_code, refusal_reason, output_bytes, output_kept_bytes,\n                              output_sha256, agent_output_sha256, output_mismatch\n                       FROM app.jobs\n                       WHERE tenant_id = $1\n                         AND ($2::uuid IS NULL OR device_id = $2)\n                         AND (created_at, id) < ('epoch'::timestamptz + $3::bigint * interval '1 microsecond', $4)\n                       ORDER BY created_at DESC, id DESC\n                       LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "author_operator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "author_operator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "tenant_script_version_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "tenant_script_version_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "global_script_version_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "global_script_version_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "request_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "request_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "interpreter",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "interpreter"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "body_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "body_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "secret_env",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_env"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "has_sealed_secret!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "secret_key_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "timeout_s",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "timeout_s"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "output_cap_bytes",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_cap_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "created_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "sent_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "acknowledged_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "granted_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "start_nonce_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "start_nonce_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "started_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "finished_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "cancelled_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "cancelled_by"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "cancelled_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "cancel_resolved_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "result_received_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 26,
+        "name": "restore_lost_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "restore_reconcile_needed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "restore_reconcile_needed"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "exit_code",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "exit_code"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "refusal_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "refusal_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "output_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "output_kept_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_kept_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "output_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "agent_output_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "agent_output_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "output_mismatch",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_mismatch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true,
+      null,
+      null,
+      true,
+      null,
+      null,
+      null,
+      null,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "9a1811708d3b4b5919dccaef56ae00dd78e0e84edbcda7eb52128563bebaed01"
+}

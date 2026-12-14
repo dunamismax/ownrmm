@@ -40,8 +40,8 @@ pub use authority::{Hold, LockedSession, Renewable};
 pub use db::{Db, RolledBack};
 pub use devices::{
     DEVICES_PAGE, DUPLICATE_IDENTITY_AUDIT_COOLDOWN_MS, Device, DeviceDetail, DeviceSummaryRow, DuplicateIdentityEvent,
-    DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, NewDevice,
-    RecordedDuplicateIdentity, RevokedDevice,
+    DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, LockedRunDevice,
+    NewDevice, RecordedDuplicateIdentity, RevokedDevice,
 };
 pub use enrollment::{
     AdmissionOutcome, CreatedEnrollmentTokenRecord, DEVICES_PER_TENANT, ENROLL_REFUSAL_AUDIT_COOLDOWN_MS,
@@ -50,12 +50,15 @@ pub use enrollment::{
 };
 pub use error::{Error, ErrorKind};
 pub use jobs::{
-    CancelJobOutcome, ClaimedJobs, ClaimedOffer, DEVICE_MAX_ACTIVE_JOBS, EnqueueRequestOutcome, JOB_OUTPUT_PAGE, Job,
-    JobAckOutcome, JobOutputChunk, JobOutputOutcome, JobRecord, JobResultOutcome, JobState, JobStatusOutcome,
-    JobSweepOutcome, JournalIdOutcome, MAX_JOB_AUDIT_PARAMS_BYTES, NewJob, ReconnectWork, StartGrantOutcome,
-    open_job_secret_env, seal_job_secret_env,
+    CancelJobOutcome, ClaimedJobs, ClaimedOffer, DEVICE_MAX_ACTIVE_JOBS, EnqueueRequestOutcome, JOB_OUTPUT_PAGE,
+    JOBS_PAGE, Job, JobAckOutcome, JobOutputChunk, JobOutputOutcome, JobRecord, JobResultOutcome, JobState,
+    JobStatusOutcome, JobSweepOutcome, JournalIdOutcome, MAX_JOB_AUDIT_PARAMS_BYTES, NewJob, ReconnectWork,
+    StartGrantOutcome, open_job_secret_env, seal_job_secret_env, secret_env_fits_sealed_bound,
+    worst_case_result_audit_bytes,
 };
-pub use library::{ApprovalChange, NewScript, NewScriptVersion, SCRIPTS_PAGE, ScriptRecord, ScriptVersionRecord};
+pub use library::{
+    ApprovalChange, NewScript, NewScriptVersion, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, ScriptRecord, ScriptVersionRecord,
+};
 pub use migrate::migrate;
 pub use platform::PlatformTx;
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};

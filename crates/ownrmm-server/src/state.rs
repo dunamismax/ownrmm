@@ -9,12 +9,13 @@ use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParam
 use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
-    DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, SITES_PAGE,
-    SITES_PER_TENANT,
+    DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, JOB_OUTPUT_PAGE,
+    JOBS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITES_PAGE, SITES_PER_TENANT,
 };
 use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
-    ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX,
+    ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX, JOB_DEVICES_MAX, JOB_EXPIRY_DEFAULT_S, JOB_EXPIRY_MAX_S,
+    JOB_EXPIRY_MIN_S,
 };
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
@@ -242,6 +243,22 @@ pub struct Bounds {
     pub enrollment_token_uses_default: u32,
     /// The most uses a request may ask for an enrollment token (PR-28, MT-104).
     pub enrollment_token_uses_most: u32,
+    /// Scripts in one page of `GET /api/v1/tenants/{tenant_id}/scripts`.
+    pub scripts_page: u32,
+    /// Versions in one page of `GET /api/v1/tenants/{tenant_id}/scripts/{script_id}/versions`.
+    pub script_versions_page: u32,
+    /// Jobs in one page of `GET /api/v1/tenants/{tenant_id}/jobs`.
+    pub jobs_page: u32,
+    /// Output chunks in one page of `GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output` (PR-90).
+    pub job_output_page: u32,
+    /// Maximum distinct target devices in one job-creation request.
+    pub job_devices_max: usize,
+    /// Default job lifetime when `expires_in_s` is `null` (24 hours).
+    pub job_expiry_default: Duration,
+    /// Shortest allowed job lifetime (1 minute).
+    pub job_expiry_least: Duration,
+    /// Longest allowed job lifetime (30 days, PR-70 / PR-146).
+    pub job_expiry_most: Duration,
 }
 
 impl Bounds {
@@ -357,6 +374,14 @@ impl Default for Bounds {
             enrollment_token_lifetime_most: Duration::from_secs(ENROLLMENT_TOKEN_LIFETIME_MAX_S),
             enrollment_token_uses_default: ENROLLMENT_TOKEN_USES_DEFAULT,
             enrollment_token_uses_most: ENROLLMENT_TOKEN_USES_MAX,
+            scripts_page: SCRIPTS_PAGE,
+            script_versions_page: SCRIPT_VERSIONS_PAGE,
+            jobs_page: JOBS_PAGE,
+            job_output_page: JOB_OUTPUT_PAGE,
+            job_devices_max: JOB_DEVICES_MAX,
+            job_expiry_default: Duration::from_secs(JOB_EXPIRY_DEFAULT_S),
+            job_expiry_least: Duration::from_secs(JOB_EXPIRY_MIN_S),
+            job_expiry_most: Duration::from_secs(JOB_EXPIRY_MAX_S),
         }
     }
 }
@@ -727,6 +752,15 @@ mod tests {
             (Duration::from_secs(86_400), Duration::from_secs(60), Duration::from_secs(2_592_000))
         );
         assert_eq!((bounds.enrollment_token_uses_default, bounds.enrollment_token_uses_most), (1, 10_000));
+        assert_eq!(
+            (bounds.scripts_page, bounds.script_versions_page, bounds.jobs_page, bounds.job_output_page),
+            (100, 20, 100, 1_000)
+        );
+        assert_eq!(bounds.job_devices_max, 100);
+        assert_eq!(
+            (bounds.job_expiry_default, bounds.job_expiry_least, bounds.job_expiry_most),
+            (Duration::from_secs(86_400), Duration::from_secs(60), Duration::from_secs(2_592_000))
+        );
     }
 
     #[test]

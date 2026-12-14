@@ -5,11 +5,13 @@
 //! answers: for every row through the function every route's gate calls, and for every route that exists
 //! through its socket.
 
+use std::collections::BTreeMap;
+
 use axum::http::HeaderMap;
 use ownrmm_db::maintenance::verify_audit_chains;
 use ownrmm_db::platform::{NewSession, PlatformTx};
-use ownrmm_db::{Hold, NewDevice, NewEnrollmentToken, Role, TenantScope};
-use ownrmm_proto::api::{AuditEvent, Page, SessionInfo, TenantInfo};
+use ownrmm_db::{Hold, NewDevice, NewEnrollmentToken, NewJob, NewScript, NewScriptVersion, Role, TenantScope};
+use ownrmm_proto::api::{AuditEvent, Interpreter, OsFamily, Page, SessionInfo, TenantInfo};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 
@@ -219,6 +221,9 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let fixture_site = new_id().expect("a site id");
         let fixture_token = new_id().expect("a token id");
         let fixture_device = new_id().expect("a device id");
+        let fixture_script = new_id().expect("a script id");
+        let fixture_version = new_id().expect("a version id");
+        let fixture_job = new_id().expect("a job id");
         {
             let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
                 .await
@@ -259,7 +264,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     enrollment_token: Some(fixture_token.clone()),
                     enrolled_ms: now_ms,
                     hostname: Some("walk-fixture-device".to_owned()),
-                    os_family: None,
+                    os_family: Some(OsFamily::Linux),
                     os_version: None,
                     arch: None,
                     agent_version: None,
@@ -271,6 +276,58 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
 
             let mut tx = scope.begin(&world.db).await.expect("tx");
             tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            tx.create_tenant_script(
+                &NewScript {
+                    id: fixture_script.clone(),
+                    name: "Walk Fixture Script".to_owned(),
+                    description: String::new(),
+                    created_by: cast.admin.id.clone(),
+                    created_ms: now_ms,
+                },
+                &NewScriptVersion {
+                    id: fixture_version.clone(),
+                    interpreter: Interpreter::Bash,
+                    body: "echo walk".to_owned(),
+                    parameters: Vec::new(),
+                    os_families: vec![OsFamily::Linux],
+                    timeout_s: 60,
+                    output_cap_bytes: 262_144,
+                    created_by: cast.admin.id.clone(),
+                    created_ms: now_ms,
+                },
+            )
+            .await
+            .expect("fixture script");
+            tx.commit().await.expect("commit fixture script");
+
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            tx.enqueue_job(&NewJob {
+                id: fixture_job.clone(),
+                device: fixture_device.clone(),
+                author: cast.admin.id.clone(),
+                tenant_script_version: None,
+                global_script_version: None,
+                interpreter: Interpreter::Bash,
+                body: "echo adhoc".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                stdin: None,
+                secret_env: Vec::new(),
+                secret_env_sealed: None,
+                timeout_s: 60,
+                output_cap_bytes: 262_144,
+                created_ms: now_ms,
+                expires_ms: now_ms + 86_400_000,
+                request_id: None,
+                request_fingerprint: None,
+            })
+            .await
+            .expect("fixture job");
+            tx.commit().await.expect("commit fixture job");
+
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
             tx.revoke_device(&fixture_device, now_ms).await.expect("revoke fixture device");
             tx.commit().await.expect("commit revoked fixture device");
         }
@@ -279,6 +336,9 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let site = format!("{{{}}}", crate::sites::SITE_PARAMETER);
         let token = format!("{{{}}}", crate::enrollment_tokens::TOKEN_PARAMETER);
         let device = format!("{{{}}}", crate::devices::DEVICE_PARAMETER);
+        let script = format!("{{{}}}", crate::library::SCRIPT_PARAMETER);
+        let version = format!("{{{}}}", crate::library::VERSION_PARAMETER);
+        let job = format!("{{{}}}", crate::jobs::JOB_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -290,7 +350,10 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&passkey, "00000000-0000-4000-8000-000000000000")
                     .replace(&site, fixture_site.as_str())
                     .replace(&token, fixture_token.as_str())
-                    .replace(&device, fixture_device.as_str());
+                    .replace(&device, fixture_device.as_str())
+                    .replace(&script, fixture_script.as_str())
+                    .replace(&version, fixture_version.as_str())
+                    .replace(&job, fixture_job.as_str());
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -299,13 +362,13 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         gated.sort_by_key(|(method, path, _)| (*method, path.as_str()) == ("DELETE", "/api/v1/session"));
         assert!(gated.len() >= 9, "the routes of P1.2 are in the table");
         let ask = |method: &'static str, path: String, cookie: Option<String>| async move {
-            // A body no credential-mutating or tenant-archiving handler accepts, so that no credential,
-            // tenant or audit entry is changed by a request that gets through the gate (beginning a
-            // ceremony accepts `{}` and changes none; `/archive` takes `EmptyRequest` so an unexpected
-            // member returns `400` after the gate instead of archiving `tenant_a` mid-walk).
+            // A body no credential-mutating, archiving or cancelling handler accepts, so that no credential,
+            // tenant, script, job or audit entry is changed by a request that gets through the gate (beginning a
+            // ceremony accepts `{}` and changes none; `/archive` and `/cancel` take `EmptyRequest` so an
+            // unexpected member returns `400` after the gate instead of mutating fixtures mid-walk).
             let body = if method == "GET" {
                 None
-            } else if path.ends_with("/archive") {
+            } else if path.ends_with("/archive") || path.ends_with("/cancel") {
                 Some(r#"{"unexpected":true}"#)
             } else {
                 Some("{}")
@@ -364,7 +427,20 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                             };
                             assert!(!refused_by_gate, "{who}: {status} {code}");
                         }
-                        Grant::When(_) => assert_eq!((status, code.as_str()), (403, "permission_denied"), "{who}"),
+                        Grant::When(_) => {
+                            // Script list/metadata/approved-version-list routes return 200 (filtering out
+                            // unapproved script text) for technicians, while unapproved version detail and
+                            // ad-hoc job output return 403 permission_denied.
+                            let metadata_or_filtered_list = *method == "GET"
+                                && (path.ends_with("/scripts")
+                                    || path.ends_with(&format!("/scripts/{fixture_script}"))
+                                    || path.ends_with(&format!("/scripts/{fixture_script}/versions")));
+                            if metadata_or_filtered_list {
+                                assert_eq!(status, 200, "{who}: {status} {code}");
+                            } else {
+                                assert_eq!((status, code.as_str()), (403, "permission_denied"), "{who}");
+                            }
+                        }
                     }
                 }
             }
@@ -626,9 +702,10 @@ mod integration {
     use ownrmm_db::platform::{NewSession, NewSetupToken, PlatformTx};
     use ownrmm_db::{Hold, NewDevice, Role, TenantScope};
     use ownrmm_proto::api::{
-        AccountFactors, ArchivedTenant, AuditEvent, CreatedEnrollmentToken, CreatedOperator, DeviceInfo,
-        EnrollmentTokenInfo, IssuedSetupToken, OperatorInfo, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp,
-        SessionInfo, SiteInfo, TenantInfo, TenantSummary,
+        AccountFactors, ArchivedTenant, AuditEvent, CancelJobResponse, CreatedEnrollmentToken, CreatedJobs,
+        CreatedOperator, CreatedScript, DeviceInfo, EnrollmentTokenInfo, IssuedSetupToken, JobInfo, JobOutputPage,
+        JobSummary, OperatorInfo, OsFamily, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp, ScriptInfo,
+        ScriptVersionInfo, SessionInfo, SiteInfo, TenantInfo, TenantSummary,
     };
     use ownrmm_proto::audit::{AuditActor, StoredEntry};
     use ownrmm_proto::encoding::{Id, b64_encode, sha256};
@@ -1754,10 +1831,15 @@ mod integration {
     /// exact state changes, and exact audit deltas in both chains.
     #[test]
     fn mt_80_mt_98_oa_76_oa_91_valid_resource_table_driven_walk_for_every_non_open_route() {
-        ownrmm_db::testing::run(async {
+        // This 52-route valid-resource walk builds a large debug-mode async state machine; run it with an
+        // explicit 8 MiB stack so it never overflows default 1-2 MiB test thread stacks on any OS.
+        std::thread::Builder::new()
+            .name("mt-80-full-walk".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 39] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 52] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1794,6 +1876,19 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts/{script_id}"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/archive"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/ad-hoc"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output"),
                 (Verb::Get, "/api/v1/fleet/devices"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
@@ -3969,7 +4064,23 @@ mod integration {
                 }
             }
 
-            // Assert we actually executed every single one of the 36 non-open routes.
+            // =========================================================================
+            // 6. Tenant script library and job routes (P1.4d: 13 routes)
+            // =========================================================================
+            Box::pin(walk_library_and_job_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
+                &primary_site,
+                &primary_token_id,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
+            // Assert we actually executed every single one of the 52 non-open routes.
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).
@@ -3978,7 +4089,714 @@ mod integration {
             assert_eq!(reports.len(), 9, "platform + tenant A + tenant B + 6 created tenants");
             assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
             owned.stop().await;
-        });
+        }))
+            .expect("spawn walk thread")
+            .join()
+            .expect("walk thread panicked");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_library_and_job_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        primary_site: &SiteInfo,
+        primary_token_id: &Id,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        // Seed one active Linux device in tenant A for job execution walks.
+        let run_device_id = new_id().expect("run device id");
+        {
+            let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
+                .await
+                .expect("lookup")
+                .expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            assert!(
+                tx.insert_device(&NewDevice {
+                    id: run_device_id.clone(),
+                    site: primary_site.id.clone(),
+                    public_key: [0x99; 32],
+                    enrollment_token: Some(primary_token_id.clone()),
+                    enrolled_ms: world.now_ms(),
+                    hostname: Some("walk-job-linux".to_owned()),
+                    os_family: Some(OsFamily::Linux),
+                    os_version: None,
+                    arch: None,
+                    agent_version: None,
+                })
+                .await
+                .expect("insert run device")
+            );
+            tx.commit().await.expect("commit run device");
+        }
+
+        let (unapproved_version, approved_version) =
+            Box::pin(walk_script_library_routes(world, cast, admin_account, members, audit, routes, walked_seen)).await;
+
+        Box::pin(walk_job_routes(
+            world,
+            cast,
+            admin_account,
+            members,
+            &run_device_id,
+            &unapproved_version,
+            &approved_version,
+            audit,
+            routes,
+            walked_seen,
+        ))
+        .await;
+    }
+
+    async fn walk_script_library_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) -> (Id, Id) {
+        let access_of = |verb: Verb, path: &str| -> Access {
+            routes
+                .iter()
+                .find(|r| r.verb == verb && r.path == path)
+                .unwrap_or_else(|| panic!("missing route {verb:?} {path}"))
+                .access
+        };
+        let assert_unauth = |reply: &Reply, verb: Verb, template: &str| {
+            assert_eq!(
+                (reply.status, error_code(reply).as_str()),
+                (401, "unauthenticated"),
+                "unauthenticated {verb:?} {template}: {}",
+                reply.text()
+            );
+        };
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let basic_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp];
+
+        let mut created_scripts: Vec<CreatedScript> = Vec::new();
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/scripts", cast.tenant_a);
+            let unauth_body = json!({
+                "name": "Unauth Script",
+                "description": "",
+                "interpreter": "bash",
+                "body": "echo hi",
+                "parameters": [],
+                "os_families": ["linux"],
+                "timeout_s": 60,
+                "output_cap_bytes": 262_144,
+            })
+            .to_string();
+            assert_unauth(&world.call("POST", &path, None, Some(&unauth_body)).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let mut seq = 0_u32;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    seq += 1;
+                    let name = format!("Walk Script {seq}");
+                    let body = json!({
+                        "name": name,
+                        "description": "walk script",
+                        "interpreter": "bash",
+                        "body": "echo walk",
+                        "parameters": [],
+                        "os_families": ["linux"],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 262_144,
+                    })
+                    .to_string();
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let expect = gate_expect(access, m, proof);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let created: CreatedScript = serde_json::from_slice(&r.body).expect("CreatedScript");
+                            assert!(!created.version.approved_for_technicians);
+                            assert_eq!(actions(&t), ["tenant_script.create"]);
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                            created_scripts.push(created);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        let primary_script = created_scripts[0].script.id.clone();
+        let unapproved_version = created_scripts[0].version.id.clone();
+
+        // --- Route: POST /api/v1/tenants/{tenant_id}/scripts/{script_id}/versions ---
+        let mut approved_version: Option<Id> = None;
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/scripts/{}/versions", cast.tenant_a, primary_script);
+            let body = json!({
+                "interpreter": "bash",
+                "body": "echo v2",
+                "parameters": [],
+                "os_families": ["linux"],
+                "timeout_s": 60,
+                "output_cap_bytes": 262_144,
+            })
+            .to_string();
+            assert_unauth(&world.call("POST", &path, None, Some(&body)).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let expect = gate_expect(access, m, proof);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let ver: ScriptVersionInfo = serde_json::from_slice(&r.body).expect("ScriptVersionInfo");
+                            assert!(!ver.approved_for_technicians);
+                            assert_eq!(actions(&t), ["tenant_script_version.create"]);
+                            if approved_version.is_none() {
+                                approved_version = Some(ver.id);
+                            }
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        let approved_version = approved_version.expect("version to approve");
+        // Approve `approved_version` in DB (approval API is P1.4l) so both conditional arms are walked.
+        {
+            let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
+                .await
+                .expect("lookup")
+                .expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            let changed = tx
+                .set_tenant_script_version_approval(&approved_version, true, &admin_account.id, world.now_ms())
+                .await
+                .expect("approve");
+            assert!(changed.is_some());
+            tx.commit().await.expect("commit approval");
+        }
+        audit.sync(world, &cast.tenant_a, admin_account).await;
+
+        // --- Routes: GET .../scripts, GET .../scripts/{script_id}, GET .../scripts/{script_id}/versions ---
+        for (verb, tmpl, path) in [
+            (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts", format!("/api/v1/tenants/{}/scripts", cast.tenant_a)),
+            (
+                Verb::Get,
+                "/api/v1/tenants/{tenant_id}/scripts/{script_id}",
+                format!("/api/v1/tenants/{}/scripts/{}", cast.tenant_a, primary_script),
+            ),
+            (
+                Verb::Get,
+                "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions",
+                format!("/api/v1/tenants/{}/scripts/{}/versions", cast.tenant_a, primary_script),
+            ),
+        ] {
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match m.role_in_a {
+                        None => assert_gate_refusal(&r, GateExpect::NotFound, tmpl),
+                        Some(Role::Auditor) => assert_gate_refusal(&r, GateExpect::PermissionDenied, tmpl),
+                        Some(Role::Technician) => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            if tmpl.ends_with("/versions") {
+                                let list: Page<ScriptVersionInfo> = serde_json::from_slice(&r.body).expect("versions");
+                                assert!(list.items.iter().all(|v| v.approved_for_technicians));
+                                assert_eq!(list.items.len(), 1);
+                            }
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin) => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route: GET /api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id} ---
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}");
+            walked_seen.insert((verb, tmpl));
+            let unapp_path =
+                format!("/api/v1/tenants/{}/scripts/{}/versions/{}", cast.tenant_a, primary_script, unapproved_version);
+            let app_path =
+                format!("/api/v1/tenants/{}/scripts/{}/versions/{}", cast.tenant_a, primary_script, approved_version);
+            assert_unauth(&world.call("GET", &unapp_path, None, None).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r_unapp = world.call("GET", &unapp_path, Some(&s), None).await;
+                    let r_app = world.call("GET", &app_path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match m.role_in_a {
+                        None => {
+                            assert_gate_refusal(&r_unapp, GateExpect::NotFound, tmpl);
+                            assert_gate_refusal(&r_app, GateExpect::NotFound, tmpl);
+                        }
+                        Some(Role::Auditor) => {
+                            assert_gate_refusal(&r_unapp, GateExpect::PermissionDenied, tmpl);
+                            assert_gate_refusal(&r_app, GateExpect::PermissionDenied, tmpl);
+                        }
+                        Some(Role::Technician) => {
+                            assert_gate_refusal(&r_unapp, GateExpect::PermissionDenied, tmpl);
+                            assert_eq!(r_app.status, 200, "{tmpl} approved tech: {}", r_app.text());
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin) => {
+                            assert_eq!(r_unapp.status, 200);
+                            assert_eq!(r_app.status, 200);
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route: POST /api/v1/tenants/{tenant_id}/scripts/{script_id}/archive ---
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/scripts/{script_id}/archive");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let fallback_script = created_scripts[0].script.id.clone();
+            let unauth_path = format!("/api/v1/tenants/{}/scripts/{}/archive", cast.tenant_a, fallback_script);
+            assert_unauth(&world.call("POST", &unauth_path, None, Some("{}")).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let admin_fresh = world.session(admin_account).await;
+            let extra_r = world
+                .call(
+                    "POST",
+                    &format!("/api/v1/tenants/{}/scripts", cast.tenant_a),
+                    Some(&admin_fresh),
+                    Some(
+                        &json!({
+                            "name": "Walk Archive Disposable",
+                            "description": "",
+                            "interpreter": "bash",
+                            "body": "echo dispose",
+                            "parameters": [],
+                            "os_families": ["linux"],
+                            "timeout_s": 60,
+                            "output_cap_bytes": 262_144,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(extra_r.status, 201);
+            let extra_created: CreatedScript = serde_json::from_slice(&extra_r.body).expect("CreatedScript");
+            let mut archivable: Vec<Id> = created_scripts[1..].iter().map(|c| c.script.id.clone()).collect();
+            archivable.push(extra_created.script.id);
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+
+            let mut next_script = archivable.into_iter();
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let target_id = if expect == GateExpect::Allow {
+                        next_script.next().expect("a disposable script")
+                    } else {
+                        fallback_script.clone()
+                    };
+                    let path = format!("/api/v1/tenants/{}/scripts/{}/archive", cast.tenant_a, target_id);
+                    let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: ScriptInfo = serde_json::from_slice(&r.body).expect("ScriptInfo");
+                            assert!(info.archived_ms.is_some());
+                            assert_eq!(actions(&t), ["tenant_script.archive"]);
+                            assert_eq!(world.call("POST", &path, Some(&s), Some("{}")).await.status, 200);
+                            let (p2, t2) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                            assert!(p2.is_empty() && t2.is_empty());
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        (unapproved_version, approved_version)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_job_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        run_device_id: &Id,
+        unapproved_version: &Id,
+        approved_version: &Id,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        let access_of = |verb: Verb, path: &str| -> Access {
+            routes
+                .iter()
+                .find(|r| r.verb == verb && r.path == path)
+                .unwrap_or_else(|| panic!("missing route {verb:?} {path}"))
+                .access
+        };
+        let assert_unauth = |reply: &Reply, verb: Verb, template: &str| {
+            assert_eq!(
+                (reply.status, error_code(reply).as_str()),
+                (401, "unauthenticated"),
+                "unauthenticated {verb:?} {template}: {}",
+                reply.text()
+            );
+        };
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let basic_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp];
+
+        // --- Route: POST /api/v1/tenants/{tenant_id}/jobs (library run: approved + unapproved) ---
+        let mut approved_jobs: Vec<Id> = Vec::new();
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs");
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/jobs", cast.tenant_a);
+            let req_id = new_id().expect("req id");
+            let unauth_body = json!({
+                "request_id": req_id.as_str(),
+                "library": "tenant",
+                "script_version_id": approved_version.as_str(),
+                "device_ids": [run_device_id.as_str()],
+                "parameters": {},
+                "timeout_s": null,
+                "output_cap_bytes": null,
+                "expires_in_s": null,
+            })
+            .to_string();
+            assert_unauth(&world.call("POST", &path, None, Some(&unauth_body)).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let rid = new_id().expect("req id");
+                    let body = json!({
+                        "request_id": rid.as_str(),
+                        "library": "tenant",
+                        "script_version_id": approved_version.as_str(),
+                        "device_ids": [run_device_id.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string();
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match m.role_in_a {
+                        None => {
+                            assert_gate_refusal(&r, GateExpect::NotFound, tmpl);
+                            assert!(t.is_empty());
+                        }
+                        Some(Role::Auditor) => {
+                            assert_gate_refusal(&r, GateExpect::PermissionDenied, tmpl);
+                            assert!(t.is_empty());
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin | Role::Technician) => {
+                            assert_eq!(r.status, 201, "{tmpl} approved {} {proof:?}: {}", m.account.email, r.text());
+                            let created: CreatedJobs = serde_json::from_slice(&r.body).expect("CreatedJobs");
+                            assert_eq!(created.jobs.len(), 1);
+                            assert_eq!(actions(&t), ["job.create"]);
+                            approved_jobs.push(created.jobs[0].id.clone());
+                        }
+                    }
+                }
+            }
+
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let rid = new_id().expect("req id");
+                    let body = json!({
+                        "request_id": rid.as_str(),
+                        "library": "tenant",
+                        "script_version_id": unapproved_version.as_str(),
+                        "device_ids": [run_device_id.as_str()],
+                        "parameters": {},
+                        "timeout_s": null,
+                        "output_cap_bytes": null,
+                        "expires_in_s": null,
+                    })
+                    .to_string();
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match m.role_in_a {
+                        None => {
+                            assert_gate_refusal(&r, GateExpect::NotFound, tmpl);
+                            assert!(t.is_empty());
+                        }
+                        Some(Role::Auditor | Role::Technician) => {
+                            assert_gate_refusal(&r, GateExpect::PermissionDenied, tmpl);
+                            assert!(t.is_empty());
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin) if !proof.is_fresh() => {
+                            assert_gate_refusal(&r, GateExpect::StepUpRequired, tmpl);
+                            assert!(t.is_empty());
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin) => {
+                            assert_eq!(r.status, 201, "{tmpl} unapproved {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["job.create"]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route: POST /api/v1/tenants/{tenant_id}/jobs/ad-hoc (Action::RunAdHocScript, StepUp::Always) ---
+        let mut adhoc_jobs: Vec<Id> = Vec::new();
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/ad-hoc");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/jobs/ad-hoc", cast.tenant_a);
+            let rid = new_id().expect("req id");
+            let unauth_body = json!({
+                "request_id": rid.as_str(),
+                "device_ids": [run_device_id.as_str()],
+                "interpreter": "bash",
+                "body": "echo adhoc",
+                "args": [],
+                "env": {},
+                "stdin": null,
+                "secret_env": [],
+                "timeout_s": 60,
+                "output_cap_bytes": 262_144,
+                "expires_in_s": null,
+            })
+            .to_string();
+            assert_unauth(&world.call("POST", &path, None, Some(&unauth_body)).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let rid = new_id().expect("req id");
+                    let body = json!({
+                        "request_id": rid.as_str(),
+                        "device_ids": [run_device_id.as_str()],
+                        "interpreter": "bash",
+                        "body": "echo adhoc",
+                        "args": [],
+                        "env": {},
+                        "stdin": null,
+                        "secret_env": [],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 262_144,
+                        "expires_in_s": null,
+                    })
+                    .to_string();
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let expect = gate_expect(access, m, proof);
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let created: CreatedJobs = serde_json::from_slice(&r.body).expect("CreatedJobs");
+                            assert_eq!(actions(&t), ["job.create"]);
+                            adhoc_jobs.push(created.jobs[0].id.clone());
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        let primary_approved_job = approved_jobs[0].clone();
+        let primary_adhoc_job = adhoc_jobs[0].clone();
+
+        // --- Routes: GET .../jobs and GET .../jobs/{job_id} (Action::SeeJobs) ---
+        for (verb, tmpl, path) in [
+            (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs", format!("/api/v1/tenants/{}/jobs", cast.tenant_a)),
+            (
+                Verb::Get,
+                "/api/v1/tenants/{tenant_id}/jobs/{job_id}",
+                format!("/api/v1/tenants/{}/jobs/{}", cast.tenant_a, primary_adhoc_job),
+            ),
+        ] {
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            if tmpl.ends_with("/jobs") {
+                                let page: Page<JobSummary> = serde_json::from_slice(&r.body).expect("jobs");
+                                assert!(!page.items.is_empty());
+                            } else {
+                                let info: JobInfo = serde_json::from_slice(&r.body).expect("JobInfo");
+                                assert_eq!(info.summary.id, primary_adhoc_job);
+                            }
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // --- Route: GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output (Action::ReadJobOutput) ---
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output");
+            walked_seen.insert((verb, tmpl));
+            let adhoc_out = format!("/api/v1/tenants/{}/jobs/{}/output", cast.tenant_a, primary_adhoc_job);
+            let app_out = format!("/api/v1/tenants/{}/jobs/{}/output", cast.tenant_a, primary_approved_job);
+            assert_unauth(&world.call("GET", &adhoc_out, None, None).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r_adhoc = world.call("GET", &adhoc_out, Some(&s), None).await;
+                    let r_app = world.call("GET", &app_out, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match m.role_in_a {
+                        None => {
+                            assert_gate_refusal(&r_adhoc, GateExpect::NotFound, tmpl);
+                            assert_gate_refusal(&r_app, GateExpect::NotFound, tmpl);
+                        }
+                        Some(Role::Auditor) => {
+                            assert_gate_refusal(&r_adhoc, GateExpect::PermissionDenied, tmpl);
+                            assert_gate_refusal(&r_app, GateExpect::PermissionDenied, tmpl);
+                        }
+                        Some(Role::Technician) => {
+                            assert_gate_refusal(&r_adhoc, GateExpect::PermissionDenied, tmpl);
+                            assert_eq!(r_app.status, 200);
+                            let page: JobOutputPage = serde_json::from_slice(&r_app.body).expect("output");
+                            assert_eq!(page.job_id, primary_approved_job);
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin) => {
+                            assert_eq!(r_adhoc.status, 200);
+                            assert_eq!(r_app.status, 200);
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route: POST /api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel (Action::CancelJob) ---
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel");
+            walked_seen.insert((verb, tmpl));
+            let unauth_path = format!("/api/v1/tenants/{}/jobs/{}/cancel", cast.tenant_a, primary_approved_job);
+            assert_unauth(&world.call("POST", &unauth_path, None, Some("{}")).await, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let mut next_job = approved_jobs.into_iter();
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    if m.role_in_a == Some(Role::Technician) {
+                        let adhoc_cancel =
+                            format!("/api/v1/tenants/{}/jobs/{}/cancel", cast.tenant_a, primary_adhoc_job);
+                        let denied = world.call("POST", &adhoc_cancel, Some(&s), Some("{}")).await;
+                        assert_gate_refusal(&denied, GateExpect::PermissionDenied, "tech cancel adhoc");
+                        let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                    }
+                    let target_id =
+                        if matches!(m.role_in_a, Some(Role::SuperAdmin | Role::TenantAdmin | Role::Technician)) {
+                            next_job.next().expect("a cancellable approved job")
+                        } else {
+                            primary_adhoc_job.clone()
+                        };
+                    let path = format!("/api/v1/tenants/{}/jobs/{}/cancel", cast.tenant_a, target_id);
+                    let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match m.role_in_a {
+                        None => {
+                            assert_gate_refusal(&r, GateExpect::NotFound, tmpl);
+                            assert!(t.is_empty());
+                        }
+                        Some(Role::Auditor) => {
+                            assert_gate_refusal(&r, GateExpect::PermissionDenied, tmpl);
+                            assert!(t.is_empty());
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin | Role::Technician) => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let res: CancelJobResponse = serde_json::from_slice(&r.body).expect("CancelJobResponse");
+                            assert!(res.changed);
+                            assert_eq!(actions(&t), ["job.cancel"]);
+                            let again = world.call("POST", &path, Some(&s), Some("{}")).await;
+                            assert_eq!(again.status, 200);
+                            let res2: CancelJobResponse =
+                                serde_json::from_slice(&again.body).expect("CancelJobResponse");
+                            assert!(!res2.changed);
+                            let (p2, t2) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                            assert!(p2.is_empty() && t2.is_empty());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Synthetic handler behind `Action::OpenTerminal`: tests both outcomes of `Grant::When(TenantAllowsTechnicianTerminals)`

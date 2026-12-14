@@ -34,7 +34,8 @@
 //! the authenticated agent WebSocket channel: [`ws`], [`registry`] and [`channel`]. `P1.3f` added device
 //! revocation and tenant archive: [`devices::revoke`] and [`tenants::archive`]. `P1.3` added device listing
 //! and detail ([`devices::list`], [`devices::show`]), the fleet view ([`fleet`]), and batched presence
-//! flushing ([`presence`]).
+//! flushing ([`presence`]). `P1.4d` added the tenant script library ([`library`]) and job creation, listing,
+//! cancellation and output APIs ([`jobs`]).
 //!
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
@@ -56,6 +57,8 @@ pub mod fleet;
 pub mod guard;
 pub mod headers;
 pub mod health;
+pub mod jobs;
+pub mod library;
 pub mod listener;
 pub mod log;
 pub mod operators;

@@ -19,6 +19,9 @@ use crate::scope::TenantTx;
 /// Default page size for listing library scripts.
 pub const SCRIPTS_PAGE: u32 = 100;
 
+/// Default page size for listing versions of one library script (bounded so response size stays capped).
+pub const SCRIPT_VERSIONS_PAGE: u32 = 20;
+
 /// Metadata of one script in either the global or a tenant's library (MT-70).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRecord {
@@ -223,7 +226,9 @@ fn validate_version(version: &NewScriptVersion) -> Result<ValidatedVersion, Erro
 
 fn parse_parameters_json(text: &str) -> Result<Vec<Value>, Error> {
     let wrapped = format!("{{\"v\":{text}}}");
-    let parsed = json::parse(wrapped.as_bytes(), 262_144 + 16)
+    // Stored canonical JSON is capped at 262,144 bytes, but PostgreSQL's `jsonb::text` inserts spaces after
+    // every `:` and `,`; allow 512 KiB (matching `parse_env_json`) so formatted `jsonb::text` always parses.
+    let parsed = json::parse(wrapped.as_bytes(), 524_288)
         .map_err(|_| Error::new(ErrorKind::Invalid, "stored script parameters are not valid JSON"))?;
     let Value::Object(mut members) = parsed else {
         return Err(Error::new(ErrorKind::Invalid, "stored script parameters wrapper is not an object"));
@@ -1110,6 +1115,32 @@ impl TenantTx {
         row.map(build_version_record).transpose()
     }
 
+    /// Reads one version of the global library from inside a tenant transaction (no lock; safe in
+    /// `begin_read` snapshots for authorization checks such as `ReadJobOutput` and `CancelJob`, MT-70, MT-88).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn global_script_version(&mut self, version_id: &Id) -> Result<Option<ScriptVersionRecord>, Error> {
+        let row = sqlx::query_as!(
+            VersionRow,
+            r#"SELECT v.id, v.script_id, v.version, v.interpreter, v.body, v.body_sha256,
+                      v.parameters::text AS "parameters_json!", v.os_families,
+                      v.timeout_s, v.output_cap_bytes, v.approved_for_technicians, v.approved_by,
+                      (extract(epoch FROM v.approved_at) * 1000)::bigint AS "approved_ms?",
+                      v.created_by,
+                      (extract(epoch FROM v.created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM s.archived_at) * 1000)::bigint AS "script_archived_ms?"
+               FROM app.global_script_versions AS v
+               JOIN app.global_scripts AS s ON s.id = v.script_id
+               WHERE v.id = $1"#,
+            convert::uuid(version_id)?,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(build_version_record).transpose()
+    }
+
     /// Lists versions of one script in this tenant's library in descending version order (newest first).
     ///
     /// # Errors
@@ -1131,6 +1162,55 @@ impl TenantTx {
                ORDER BY v.version DESC"#,
             self.tenant,
             convert::uuid(script_id)?,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter().map(build_version_record).collect()
+    }
+
+    /// Lists one bounded page of versions of one script in this tenant's library in descending version order
+    /// (newest first), optionally filtering to technician-approved versions in SQL and resuming strictly
+    /// below `before_version`.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn tenant_script_versions_page(
+        &mut self,
+        script_id: &Id,
+        only_approved: bool,
+        before_version: Option<u32>,
+        limit: u32,
+    ) -> Result<Vec<ScriptVersionRecord>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let before = before_version
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| Error::new(ErrorKind::Invalid, "a version cursor is out of range"))?;
+        let rows = sqlx::query_as!(
+            VersionRow,
+            r#"SELECT v.id, v.script_id, v.version, v.interpreter, v.body, v.body_sha256,
+                      v.parameters::text AS "parameters_json!", v.os_families,
+                      v.timeout_s, v.output_cap_bytes, v.approved_for_technicians, v.approved_by,
+                      (extract(epoch FROM v.approved_at) * 1000)::bigint AS "approved_ms?",
+                      v.created_by,
+                      (extract(epoch FROM v.created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM s.archived_at) * 1000)::bigint AS "script_archived_ms?"
+               FROM app.tenant_script_versions AS v
+               JOIN app.tenant_scripts AS s ON s.tenant_id = v.tenant_id AND s.id = v.script_id
+               WHERE v.tenant_id = $1
+                 AND v.script_id = $2
+                 AND ($3::bool = false OR v.approved_for_technicians)
+                 AND ($4::integer IS NULL OR v.version < $4)
+               ORDER BY v.version DESC
+               LIMIT $5"#,
+            self.tenant,
+            convert::uuid(script_id)?,
+            only_approved,
+            before,
+            i64::from(limit),
         )
         .fetch_all(&mut *self.tx)
         .await?;

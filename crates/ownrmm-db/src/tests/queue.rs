@@ -26,7 +26,7 @@ fn job(n: u32, device: &Id, created_ms: u64) -> NewJob {
         interpreter: Interpreter::Powershell,
         body: "Get-Service".to_owned(),
         args: vec!["-Name".to_owned(), "Spooler \"quoted\"".to_owned()],
-        env: BTreeMap::from([("OWNRMM_TARGET".to_owned(), "caf\u{e9}".to_owned())]),
+        env: BTreeMap::from([("JOB_TARGET".to_owned(), "caf\u{e9}".to_owned())]),
         stdin: None,
         secret_env: Vec::new(),
         secret_env_sealed: None,
@@ -159,7 +159,7 @@ fn mt_42_a_claim_takes_the_oldest_first_respects_four_total_slots_and_leaves_wha
         let stored = text(
             &mut admin,
             &format!(
-                "SELECT encode(body_sha256, 'hex') || ' ' || (args ->> 1) || ' ' || (env ->> 'OWNRMM_TARGET') || ' ' || state
+                "SELECT encode(body_sha256, 'hex') || ' ' || (args ->> 1) || ' ' || (env ->> 'JOB_TARGET') || ' ' || state
                  FROM app.jobs WHERE id = '{}'",
                 new_id(1)
             ),
@@ -238,7 +238,7 @@ fn mt_42_a_claim_takes_the_oldest_first_respects_four_total_slots_and_leaves_wha
         drop(tx);
         // What `Debug` shows of a job: names and sizes, never a value.
         let shown = format!("{:?}", job(23, &device, T0));
-        assert!(shown.contains("OWNRMM_TARGET") && shown.contains("body_bytes"), "{shown}");
+        assert!(shown.contains("JOB_TARGET") && shown.contains("body_bytes"), "{shown}");
         assert!(!shown.contains("Get-Service") && !shown.contains("Spooler") && !shown.contains("caf"), "{shown}");
 
         db.close().await;

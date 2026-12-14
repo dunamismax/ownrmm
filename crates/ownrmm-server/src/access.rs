@@ -101,6 +101,7 @@ pub struct Cleared {
 #[derive(Debug, Clone)]
 struct Standing {
     session: Session,
+    role: Role,
     needs_step_up: bool,
     limits: Limits,
 }
@@ -123,7 +124,7 @@ impl Standing {
     fn decided(session: Session, action: Action, role: Role, facts: Facts, limits: Limits) -> Result<Self, Refusal> {
         match decide(action, role, facts) {
             Verdict::Denied => Err(Refusal::PermissionDenied),
-            Verdict::Allowed { step_up } => Ok(Self { session, needs_step_up: step_up, limits }),
+            Verdict::Allowed { step_up } => Ok(Self { session, role, needs_step_up: step_up, limits }),
         }
     }
 }
@@ -265,6 +266,52 @@ impl<T: Ends> Change<T> {
     pub(crate) fn session(&self) -> &Session {
         &self.standing.session
     }
+
+    /// The operator's role as read under the transaction's locks.
+    pub(crate) fn role(&self) -> Role {
+        self.standing.role
+    }
+
+    /// Re-judges this in-flight transaction against a stricter permission row after locking a target row
+    /// (for example, running an unapproved library script version promotes to `Action::RunAdHocScript`,
+    /// MT-71 / MT-99). Once `needs_step_up` becomes `true`, [`Change::commit`] re-checks proof age again
+    /// after locking the audit chain head (MT-95).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::PermissionDenied`], [`Refusal::StepUpRequired`] or [`Refusal::Unauthenticated`].
+    pub(crate) fn rejudge(&mut self, action: Action, facts: Facts, state: &Shared) -> Result<(), Refusal> {
+        match decide(action, self.standing.role, facts) {
+            Verdict::Denied => Err(Refusal::PermissionDenied),
+            Verdict::Allowed { step_up } => {
+                self.standing.needs_step_up |= step_up;
+                self.standing.at(state.wall.now_ms())
+            }
+        }
+    }
+}
+
+/// A read-only tenant snapshot (`REPEATABLE READ, READ ONLY`) whose conditional permission cell depends on a
+/// row read from that same snapshot (MT-64, MT-70, MT-88, MT-95).
+pub(crate) struct ConditionalRead<T> {
+    /// The read-only transaction.
+    pub(crate) tx: T,
+    /// The operator's role on this snapshot.
+    pub(crate) role: Role,
+    session: Session,
+    action: Action,
+    limits: Limits,
+}
+
+impl<T> ConditionalRead<T> {
+    /// Judges the conditional row on this snapshot using `facts` established from rows read inside `tx`.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::PermissionDenied`], [`Refusal::StepUpRequired`] or [`Refusal::Unauthenticated`].
+    pub(crate) fn confirm(&self, facts: Facts, state: &Shared) -> Result<(), Refusal> {
+        Standing::decided(self.session.clone(), self.action, self.role, facts, self.limits)?.at(state.wall.now_ms())
+    }
 }
 
 /// A transaction that only reads, on one snapshot, with whoever asks judged on that snapshot.
@@ -301,7 +348,8 @@ impl Signed {
             .map_err(failed)?
             .ok_or(Refusal::Unauthenticated)?;
         let now_ms = state.wall.now_ms();
-        let standing = Standing { session, needs_step_up: false, limits: self.limits() };
+        let role = role_outside_a_tenant(session.operator.is_super_admin);
+        let standing = Standing { session, role, needs_step_up: false, limits: self.limits() };
         standing.at(now_ms)?;
         Ok(Change { tx, now_ms, standing })
     }
@@ -326,7 +374,8 @@ impl Signed {
             .await
             .map_err(failed)?
             .ok_or(Refusal::Unauthenticated)?;
-        let standing = Standing { session: session.clone(), needs_step_up: false, limits: self.limits() };
+        let role = role_outside_a_tenant(session.operator.is_super_admin);
+        let standing = Standing { session: session.clone(), role, needs_step_up: false, limits: self.limits() };
         standing.at(state.wall.now_ms())?;
         Ok((tx, session))
     }
@@ -347,6 +396,42 @@ impl Granted {
                 Ok(Cleared { role: self.role, signed: self.signed, action: self.action, facts, scope: self.scope })
             }
         }
+    }
+
+    /// Opens a single `REPEATABLE READ, READ ONLY` tenant snapshot for a route whose permission cell is
+    /// conditional on a resource read from that snapshot (`ReadScriptText`, `ReadJobOutput`, MT-70, MT-88,
+    /// MT-95). Re-judges live session, tenant visibility, and unconditional role denial (`Grant::No`) before
+    /// the handler touches any target row; the handler then reads the target row and calls
+    /// [`ConditionalRead::confirm`] with the established facts.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unauthenticated`], [`Refusal::NotFound`], [`Refusal::PermissionDenied`], or a database
+    /// failure.
+    pub(crate) async fn begin_tenant_read(self, state: &Shared) -> Result<ConditionalRead<TenantTx>, Refusal> {
+        let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+        let scope = self.scope.as_ref().ok_or(Refusal::Internal)?;
+        let operator_id = &self.signed.session.operator.id;
+        let session_id = &self.signed.session.id;
+        let limits = self.signed.limits();
+        let mut tx = scope.begin_read(&state.db).await.map_err(failed)?;
+        let session = tx.read_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
+        let now_ms = state.wall.now_ms();
+        if !limits.is_live(session.created_ms, session.last_seen_ms, session.expires_ms, now_ms) {
+            return Err(Refusal::Unauthenticated);
+        }
+        let tenant = tx.tenant().await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+        let role = if session.operator.is_super_admin {
+            Role::SuperAdmin
+        } else if tenant.archived {
+            return Err(Refusal::NotFound);
+        } else {
+            tx.operator_role(operator_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?
+        };
+        if self.action.row().grant(role) == Grant::No {
+            return Err(Refusal::PermissionDenied);
+        }
+        Ok(ConditionalRead { tx, role, session, action: self.action, limits })
     }
 }
 

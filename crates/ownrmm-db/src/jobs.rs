@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ownrmm_proto::audit::AuditActor;
+use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, hex_encode, sha256};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, Interpreter, JobAck, JobOutput, JobResult, JobStatus, Reminder, Script,
-    StartFacts, StartGrant, StartRefusal, StartRequest, StartVerdict, Stream, expired_at, judge_start,
+    StartFacts, StartGrant, StartRefusal, StartRequest, StartVerdict, Stream, expired_at, is_reserved_env_name,
+    judge_start,
 };
-use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
 use sqlx::types::Uuid;
 
@@ -23,13 +24,67 @@ use crate::scope::TenantTx;
 /// Maximum jobs one device may hold across `sent`, `acknowledged`, `granted` and `running` (PR-76, PR-145, MT-42).
 pub const DEVICE_MAX_ACTIVE_JOBS: u32 = 4;
 
+/// Default page size for listing a tenant's jobs (`GET /api/v1/tenants/{tenant_id}/jobs`).
+pub const JOBS_PAGE: u32 = 100;
+
 /// Maximum `job_output` chunks returned by one call to [`TenantTx::job_output`] (PR-90).
 pub const JOB_OUTPUT_PAGE: u32 = 1_000;
 
-/// Maximum combined canonical JSON size of a job's audited parameters (`args`, public `env`, and
-/// `secret_env` names) so both `job.create` and `job.result` / `job.result_corrected` audit entries stay
-/// strictly within MT-91's 65,536-byte limit with >4 KiB of headroom for envelope and result metadata.
+/// Conservative parameter budget constant retained for callers; `validate_new_job` enforces the exact
+/// MT-91 65,536-byte canonical [`AuditEntry::canonical_bytes`] ceiling via [`worst_case_result_audit_bytes`].
 pub const MAX_JOB_AUDIT_PARAMS_BYTES: usize = 60 * 1024;
+
+/// Computes the exact canonical byte length of the largest possible `job.result_corrected` audit entry
+/// that [`TenantTx::record_job_result`] could ever write for a job with these parameters (`MT-91`: at most
+/// 65,536 bytes; never truncated).
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] when the canonical entry exceeds 65,536 bytes or cannot be canonically encoded.
+pub fn worst_case_result_audit_bytes(
+    tenant_id: &Id,
+    job_id: &Id,
+    device_id: &Id,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    secret_env: &[String],
+) -> Result<usize, Error> {
+    let max_hash = "0".repeat(64);
+    let args_val = Value::Array(args.iter().cloned().map(Value::Str).collect());
+    let env_val = Value::Object(env.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect());
+    let secret_env_val = Value::Array(secret_env.iter().cloned().map(Value::Str).collect());
+    let detail = BTreeMap::from([
+        ("agent_output_bytes".to_owned(), Value::Int(MAX_INT)),
+        ("agent_output_kept_bytes".to_owned(), Value::Int(MAX_INT)),
+        ("agent_output_sha256".to_owned(), Value::Str(max_hash.clone())),
+        ("args".to_owned(), args_val),
+        ("body_sha256".to_owned(), Value::Str(max_hash.clone())),
+        ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+        ("env".to_owned(), env_val),
+        ("exit_code".to_owned(), Value::Int(-2_147_483_648)),
+        ("output_bytes".to_owned(), Value::Int(MAX_INT)),
+        ("output_kept_bytes".to_owned(), Value::Int(MAX_INT)),
+        ("output_mismatch".to_owned(), Value::Bool(true)),
+        ("output_sha256".to_owned(), Value::Str(max_hash)),
+        ("replaced_server_state".to_owned(), Value::Str("acknowledged".to_owned())),
+        ("result_omitted_observed_start".to_owned(), Value::Bool(true)),
+        ("secret_env".to_owned(), secret_env_val),
+        ("state".to_owned(), Value::Str("failed_to_start".to_owned())),
+        ("without_grant".to_owned(), Value::Bool(true)),
+    ]);
+    let entry = AuditEntry {
+        chain: AuditChain::Tenant(tenant_id.clone()),
+        seq: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
+        time_ms: u64::try_from(MAX_INT).unwrap_or(u64::MAX),
+        actor: AuditActor::Device(device_id.clone()),
+        action: "job.result_corrected".to_owned(),
+        target: Some(("job".to_owned(), Some(job_id.clone()))),
+        detail,
+    };
+    entry.canonical_bytes().map(|bytes| bytes.len()).map_err(|_| {
+        Error::new(ErrorKind::Invalid, "a job's canonical audit payload exceeds MT-91's 65,536-byte limit")
+    })
+}
 
 /// Maximum sealed secret envelope size enforced by `jobs_secret_sealed`.
 const MAX_SEALED_SECRET_BYTES: usize = 524_288;
@@ -183,6 +238,31 @@ fn is_valid_env_name(name: &str) -> bool {
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Whether `secret_env` encodes within [`MAX_SEALED_SECRET_BYTES`] after canonical JSON escaping and AEAD
+/// envelope overhead (24-byte nonce + 16-byte Poly1305 tag). Lets callers reject oversized secret payloads
+/// with `400 BadRequest` before sealing (PR-144).
+#[must_use]
+pub fn secret_env_fits_sealed_bound(secret_env: &BTreeMap<String, String>) -> bool {
+    const AEAD_OVERHEAD_BYTES: usize = 24 + 16;
+    if secret_env.is_empty() {
+        return true;
+    }
+    if secret_env.len() > 64 {
+        return false;
+    }
+    let mut object = BTreeMap::new();
+    for (name, value) in secret_env {
+        if !is_valid_env_name(name) || is_reserved_env_name(name) || value.len() > 4096 || value.contains('\0') {
+            return false;
+        }
+        object.insert(name.clone(), Value::Str(value.clone()));
+    }
+    let mut plaintext = json::to_canonical(&Value::Object(object));
+    let fits = plaintext.len().saturating_add(AEAD_OVERHEAD_BYTES) <= MAX_SEALED_SECRET_BYTES;
+    plaintext.fill(0);
+    fits
+}
+
 /// Seals a job's secret environment parameter values bound to `jobs.secret_env_sealed` and `job_id`
 /// (PR-144, TM-50). The plaintext is encoded as canonical JSON and encrypted with XChaCha20-Poly1305.
 ///
@@ -201,13 +281,15 @@ pub fn seal_job_secret_env(
     }
     let mut object = BTreeMap::new();
     for (name, value) in secret_env {
-        if !is_valid_env_name(name) || value.len() > 4096 || value.contains('\0') {
+        if !is_valid_env_name(name) || is_reserved_env_name(name) || value.len() > 4096 || value.contains('\0') {
             return Err(CredentialError::Sealed);
         }
         object.insert(name.clone(), Value::Str(value.clone()));
     }
-    let plaintext = json::to_canonical(&Value::Object(object));
-    let sealed = keys.seal(SealedPlace::JobSecretEnv, job_id, nonce, &plaintext)?;
+    let mut plaintext = json::to_canonical(&Value::Object(object));
+    let sealed_res = keys.seal(SealedPlace::JobSecretEnv, job_id, nonce, &plaintext);
+    plaintext.fill(0);
+    let sealed = sealed_res?;
     if sealed.bytes.len() > MAX_SEALED_SECRET_BYTES {
         return Err(CredentialError::Sealed);
     }
@@ -656,6 +738,88 @@ pub enum JournalIdOutcome {
     },
 }
 
+struct JobRecordRow {
+    id: Uuid,
+    device_id: Uuid,
+    author_operator_id: Uuid,
+    tenant_script_version_id: Option<Uuid>,
+    global_script_version_id: Option<Uuid>,
+    request_id: Option<Uuid>,
+    state: String,
+    interpreter: String,
+    body_sha256: Vec<u8>,
+    secret_env: Vec<String>,
+    has_sealed_secret: bool,
+    secret_key_version: Option<i32>,
+    timeout_s: i32,
+    output_cap_bytes: i32,
+    created_ms: i64,
+    expires_ms: i64,
+    sent_ms: Option<i64>,
+    acknowledged_ms: Option<i64>,
+    granted_ms: Option<i64>,
+    start_nonce_sha256: Option<Vec<u8>>,
+    started_ms: Option<i64>,
+    finished_ms: Option<i64>,
+    cancelled_by: Option<Uuid>,
+    cancelled_ms: Option<i64>,
+    cancel_resolved_ms: Option<i64>,
+    result_received_ms: Option<i64>,
+    restore_lost_ms: Option<i64>,
+    restore_reconcile_needed: bool,
+    exit_code: Option<i64>,
+    refusal_reason: Option<String>,
+    output_bytes: Option<i64>,
+    output_kept_bytes: i64,
+    output_sha256: Option<Vec<u8>>,
+    agent_output_sha256: Option<Vec<u8>>,
+    output_mismatch: bool,
+}
+
+fn build_job_record(r: JobRecordRow) -> Result<JobRecord, Error> {
+    Ok(JobRecord {
+        id: convert::id(r.id),
+        device: convert::id(r.device_id),
+        author: convert::id(r.author_operator_id),
+        tenant_script_version: r.tenant_script_version_id.map(convert::id),
+        global_script_version: r.global_script_version_id.map(convert::id),
+        request_id: r.request_id.map(convert::id),
+        state: JobState::parse(&r.state)?,
+        interpreter: parse_interpreter(&r.interpreter)?,
+        body_sha256: bytes32_req(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
+        secret_env: r.secret_env,
+        has_sealed_secret: r.has_sealed_secret,
+        secret_key_version: r
+            .secret_key_version
+            .map(|v| u32::try_from(v).map_err(|_| Error::new(ErrorKind::Invalid, "negative key version")))
+            .transpose()?,
+        timeout_s: u32::try_from(r.timeout_s).map_err(|_| Error::new(ErrorKind::Invalid, "negative timeout"))?,
+        output_cap_bytes: u32::try_from(r.output_cap_bytes)
+            .map_err(|_| Error::new(ErrorKind::Invalid, "negative output cap"))?,
+        created_ms: convert::unsigned(r.created_ms)?,
+        expires_ms: convert::unsigned(r.expires_ms)?,
+        sent_ms: r.sent_ms.map(convert::unsigned).transpose()?,
+        acknowledged_ms: r.acknowledged_ms.map(convert::unsigned).transpose()?,
+        granted_ms: r.granted_ms.map(convert::unsigned).transpose()?,
+        start_nonce_sha256: bytes32(r.start_nonce_sha256, "a stored start_nonce_sha256 is not 32 bytes")?,
+        started_ms: r.started_ms.map(convert::unsigned).transpose()?,
+        finished_ms: r.finished_ms.map(convert::unsigned).transpose()?,
+        cancelled_by: r.cancelled_by.map(convert::id),
+        cancelled_ms: r.cancelled_ms.map(convert::unsigned).transpose()?,
+        cancel_resolved_ms: r.cancel_resolved_ms.map(convert::unsigned).transpose()?,
+        result_received_ms: r.result_received_ms.map(convert::unsigned).transpose()?,
+        restore_lost_ms: r.restore_lost_ms.map(convert::unsigned).transpose()?,
+        restore_reconcile_needed: r.restore_reconcile_needed,
+        exit_code: r.exit_code,
+        refusal_reason: r.refusal_reason,
+        output_bytes: r.output_bytes.map(convert::unsigned).transpose()?,
+        output_kept_bytes: convert::unsigned(r.output_kept_bytes)?,
+        output_sha256: bytes32(r.output_sha256, "a stored output_sha256 is not 32 bytes")?,
+        agent_output_sha256: bytes32(r.agent_output_sha256, "a stored agent_output_sha256 is not 32 bytes")?,
+        output_mismatch: r.output_mismatch,
+    })
+}
+
 /// Internal locked row read for single-job transitions.
 struct LockedJobRow {
     state: JobState,
@@ -805,7 +969,7 @@ struct ValidatedNewJob<'a> {
     secret_env_sealed: Option<&'a [u8]>,
 }
 
-fn validate_new_job(job: &NewJob) -> Result<ValidatedNewJob<'_>, Error> {
+fn validate_new_job<'a>(tenant_id: &Id, job: &'a NewJob) -> Result<ValidatedNewJob<'a>, Error> {
     if job.body.len() > SCRIPT_BODY_BYTES || job.body.contains('\0') {
         return Err(Error::new(ErrorKind::Invalid, "a job body is too large or holds a NUL"));
     }
@@ -819,8 +983,8 @@ fn validate_new_job(job: &NewJob) -> Result<ValidatedNewJob<'_>, Error> {
         return Err(Error::new(ErrorKind::Invalid, "a job has more than 64 environment entries"));
     }
     for (name, value) in &job.env {
-        if !is_valid_env_name(name) || value.len() > 4096 || value.contains('\0') {
-            return Err(Error::new(ErrorKind::Invalid, "a job's environment entry breaks PR-71 limits"));
+        if !is_valid_env_name(name) || is_reserved_env_name(name) || value.len() > 4096 || value.contains('\0') {
+            return Err(Error::new(ErrorKind::Invalid, "a job's environment entry breaks PR-71/PR-150 limits"));
         }
     }
     if job.stdin.as_ref().is_some_and(|s| s.len() > SCRIPT_STDIN_BYTES) {
@@ -828,9 +992,12 @@ fn validate_new_job(job: &NewJob) -> Result<ValidatedNewJob<'_>, Error> {
     }
     if job.secret_env.len() > 64
         || !job.secret_env.windows(2).all(|pair| matches!(pair, [a, b] if a < b))
-        || !job.secret_env.iter().all(|name| is_valid_env_name(name) && !job.env.contains_key(name))
+        || !job
+            .secret_env
+            .iter()
+            .all(|name| is_valid_env_name(name) && !is_reserved_env_name(name) && !job.env.contains_key(name))
     {
-        return Err(Error::new(ErrorKind::Invalid, "a job's secret_env breaks PR-144 rules"));
+        return Err(Error::new(ErrorKind::Invalid, "a job's secret_env breaks PR-144/PR-150 rules"));
     }
     if job.secret_env.is_empty() != job.secret_env_sealed.is_none() {
         return Err(Error::new(ErrorKind::Invalid, "secret_env and secret_env_sealed must appear together"));
@@ -852,13 +1019,7 @@ fn validate_new_job(job: &NewJob) -> Result<ValidatedNewJob<'_>, Error> {
     let args = text(Value::Array(job.args.iter().cloned().map(Value::Str).collect()))?;
     let env =
         text(Value::Object(job.env.iter().map(|(name, value)| (name.clone(), Value::Str(value.clone()))).collect()))?;
-    let secret_env_json = text(Value::Array(job.secret_env.iter().cloned().map(Value::Str).collect()))?;
-    if args.len().saturating_add(env.len()).saturating_add(secret_env_json.len()) > MAX_JOB_AUDIT_PARAMS_BYTES {
-        return Err(Error::new(
-            ErrorKind::Invalid,
-            "a job's audited parameters exceed MT-91 headroom for job.create and job.result",
-        ));
-    }
+    let _ = worst_case_result_audit_bytes(tenant_id, &job.id, &job.device, &job.args, &job.env, &job.secret_env)?;
     let (key_version, sealed_bytes) = match &job.secret_env_sealed {
         Some(sealed) => {
             if sealed.bytes.len() > MAX_SEALED_SECRET_BYTES {
@@ -957,7 +1118,8 @@ impl TenantTx {
     pub async fn enqueue_job(&mut self, job: &NewJob) -> Result<(), Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         self.held.check_before_heads()?;
-        let ValidatedNewJob { args, env, secret_key_version, secret_env_sealed } = validate_new_job(job)?;
+        let ValidatedNewJob { args, env, secret_key_version, secret_env_sealed } =
+            validate_new_job(&self.tenant_id, job)?;
         sqlx::query!(
             "INSERT INTO app.jobs
                  (id, tenant_id, device_id, tenant_script_version_id, global_script_version_id, author_operator_id,
@@ -995,6 +1157,61 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    /// Checks whether `(tenant_id, author, request_id)` already exists under `(Operator Exclusive, Tenant Shared)`
+    /// (PR-158, MT-99), allowing callers to short-circuit replay/conflict before generating per-device jobs or
+    /// sealing secrets.
+    ///
+    /// Returns `Ok(None)` if no jobs exist yet for this request key, `Ok(Some(EnqueueRequestOutcome::Duplicate(_)))`
+    /// if the existing rows match `request_fingerprint` and `device_ids`, or `Ok(Some(EnqueueRequestOutcome::Conflict))`
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when locks are missing, [`ErrorKind::Invalid`] for invalid/duplicate device IDs,
+    /// or a database error.
+    pub async fn find_job_request(
+        &mut self,
+        author: &Id,
+        request_id: &Id,
+        request_fingerprint: [u8; 32],
+        device_ids: &[Id],
+    ) -> Result<Option<EnqueueRequestOutcome>, Error> {
+        let author_uuid = convert::uuid(author)?;
+        self.held.require_exclusive(Place::Operator, author_uuid)?;
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_before_heads()?;
+        let request_uuid = convert::uuid(request_id)?;
+        let mut target_devices = BTreeSet::new();
+        for device in device_ids {
+            if !target_devices.insert(convert::uuid(device)?) {
+                return Err(Error::new(ErrorKind::Invalid, "a job request names one device twice"));
+            }
+        }
+        let existing = sqlx::query!(
+            "SELECT id, device_id, request_fingerprint
+             FROM app.jobs
+             WHERE tenant_id = $1 AND author_operator_id = $2 AND request_id = $3
+             ORDER BY device_id, id",
+            self.tenant,
+            author_uuid,
+            request_uuid,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        if existing.is_empty() {
+            return Ok(None);
+        }
+        let existing_devices: BTreeSet<Uuid> = existing.iter().map(|row| row.device_id).collect();
+        let fingerprints_match =
+            existing.iter().all(|row| row.request_fingerprint.as_deref() == Some(&request_fingerprint[..]));
+        if fingerprints_match && existing_devices == target_devices {
+            let ids = existing.into_iter().map(|row| convert::id(row.id)).collect();
+            Ok(Some(EnqueueRequestOutcome::Duplicate(ids)))
+        } else {
+            Ok(Some(EnqueueRequestOutcome::Conflict))
+        }
     }
 
     /// Idempotently queues one operator request's batch of jobs keyed by `(tenant_id, author, request_id)`
@@ -2617,8 +2834,9 @@ impl TenantTx {
     ///
     /// A database error.
     pub async fn job_record(&mut self, id: &Id) -> Result<Option<JobRecord>, Error> {
-        let row = sqlx::query!(
-            r#"SELECT device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
+        let row = sqlx::query_as!(
+            JobRecordRow,
+            r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
                       request_id, state, interpreter, body_sha256, secret_env,
                       secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                       secret_key_version,
@@ -2646,51 +2864,158 @@ impl TenantTx {
         )
         .fetch_optional(&mut *self.tx)
         .await?;
-        row.map(|r| {
-            Ok(JobRecord {
-                id: id.clone(),
-                device: convert::id(r.device_id),
-                author: convert::id(r.author_operator_id),
-                tenant_script_version: r.tenant_script_version_id.map(convert::id),
-                global_script_version: r.global_script_version_id.map(convert::id),
-                request_id: r.request_id.map(convert::id),
-                state: JobState::parse(&r.state)?,
-                interpreter: parse_interpreter(&r.interpreter)?,
-                body_sha256: bytes32_req(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
-                secret_env: r.secret_env,
-                has_sealed_secret: r.has_sealed_secret,
-                secret_key_version: r
-                    .secret_key_version
-                    .map(|v| u32::try_from(v).map_err(|_| Error::new(ErrorKind::Invalid, "negative key version")))
-                    .transpose()?,
-                timeout_s: u32::try_from(r.timeout_s)
-                    .map_err(|_| Error::new(ErrorKind::Invalid, "negative timeout"))?,
-                output_cap_bytes: u32::try_from(r.output_cap_bytes)
-                    .map_err(|_| Error::new(ErrorKind::Invalid, "negative output cap"))?,
-                created_ms: convert::unsigned(r.created_ms)?,
-                expires_ms: convert::unsigned(r.expires_ms)?,
-                sent_ms: r.sent_ms.map(convert::unsigned).transpose()?,
-                acknowledged_ms: r.acknowledged_ms.map(convert::unsigned).transpose()?,
-                granted_ms: r.granted_ms.map(convert::unsigned).transpose()?,
-                start_nonce_sha256: bytes32(r.start_nonce_sha256, "a stored start_nonce_sha256 is not 32 bytes")?,
-                started_ms: r.started_ms.map(convert::unsigned).transpose()?,
-                finished_ms: r.finished_ms.map(convert::unsigned).transpose()?,
-                cancelled_by: r.cancelled_by.map(convert::id),
-                cancelled_ms: r.cancelled_ms.map(convert::unsigned).transpose()?,
-                cancel_resolved_ms: r.cancel_resolved_ms.map(convert::unsigned).transpose()?,
-                result_received_ms: r.result_received_ms.map(convert::unsigned).transpose()?,
-                restore_lost_ms: r.restore_lost_ms.map(convert::unsigned).transpose()?,
-                restore_reconcile_needed: r.restore_reconcile_needed,
-                exit_code: r.exit_code,
-                refusal_reason: r.refusal_reason,
-                output_bytes: r.output_bytes.map(convert::unsigned).transpose()?,
-                output_kept_bytes: convert::unsigned(r.output_kept_bytes)?,
-                output_sha256: bytes32(r.output_sha256, "a stored output_sha256 is not 32 bytes")?,
-                agent_output_sha256: bytes32(r.agent_output_sha256, "a stored agent_output_sha256 is not 32 bytes")?,
-                output_mismatch: r.output_mismatch,
-            })
-        })
-        .transpose()
+        row.map(build_job_record).transpose()
+    }
+
+    /// Reads full non-secret metadata for a batch of job IDs in this tenant, ordered `(device_id ASC, id ASC)`.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn job_records_by_ids(&mut self, ids: &[Id]) -> Result<Vec<JobRecord>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uuids: Vec<Uuid> = ids.iter().map(convert::uuid).collect::<Result<Vec<_>, _>>()?;
+        let rows = sqlx::query_as!(
+            JobRecordRow,
+            r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
+                      request_id, state, interpreter, body_sha256, secret_env,
+                      secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
+                      secret_key_version,
+                      timeout_s, output_cap_bytes,
+                      (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                      (extract(epoch FROM sent_at) * 1000)::bigint AS "sent_ms?",
+                      (extract(epoch FROM acknowledged_at) * 1000)::bigint AS "acknowledged_ms?",
+                      (extract(epoch FROM granted_at) * 1000)::bigint AS "granted_ms?",
+                      start_nonce_sha256,
+                      (extract(epoch FROM started_at) * 1000)::bigint AS "started_ms?",
+                      (extract(epoch FROM finished_at) * 1000)::bigint AS "finished_ms?",
+                      cancelled_by,
+                      (extract(epoch FROM cancelled_at) * 1000)::bigint AS "cancelled_ms?",
+                      (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS "cancel_resolved_ms?",
+                      (extract(epoch FROM result_received_at) * 1000)::bigint AS "result_received_ms?",
+                      (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
+                      restore_reconcile_needed,
+                      exit_code, refusal_reason, output_bytes, output_kept_bytes,
+                      output_sha256, agent_output_sha256, output_mismatch
+               FROM app.jobs
+               WHERE tenant_id = $1 AND id = ANY($2)
+               ORDER BY device_id ASC, id ASC"#,
+            self.tenant,
+            &uuids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter().map(build_job_record).collect()
+    }
+
+    /// Lists up to `limit` (at most 200) jobs of this tenant ordered `(created_at DESC, id DESC)`, optionally
+    /// filtered by `device_id` and paginated after `after` job ID. Unknown or foreign `after` yields an empty
+    /// page.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn jobs_page(
+        &mut self,
+        device_id: Option<&Id>,
+        after: Option<&Id>,
+        limit: u32,
+    ) -> Result<Vec<JobRecord>, Error> {
+        let device_uuid = device_id.map(convert::uuid).transpose()?;
+        let capped = i64::from(limit.min(200));
+        let rows = match after {
+            None => {
+                sqlx::query_as!(
+                    JobRecordRow,
+                    r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
+                              request_id, state, interpreter, body_sha256, secret_env,
+                              secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
+                              secret_key_version,
+                              timeout_s, output_cap_bytes,
+                              (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                              (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                              (extract(epoch FROM sent_at) * 1000)::bigint AS "sent_ms?",
+                              (extract(epoch FROM acknowledged_at) * 1000)::bigint AS "acknowledged_ms?",
+                              (extract(epoch FROM granted_at) * 1000)::bigint AS "granted_ms?",
+                              start_nonce_sha256,
+                              (extract(epoch FROM started_at) * 1000)::bigint AS "started_ms?",
+                              (extract(epoch FROM finished_at) * 1000)::bigint AS "finished_ms?",
+                              cancelled_by,
+                              (extract(epoch FROM cancelled_at) * 1000)::bigint AS "cancelled_ms?",
+                              (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS "cancel_resolved_ms?",
+                              (extract(epoch FROM result_received_at) * 1000)::bigint AS "result_received_ms?",
+                              (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
+                              restore_reconcile_needed,
+                              exit_code, refusal_reason, output_bytes, output_kept_bytes,
+                              output_sha256, agent_output_sha256, output_mismatch
+                       FROM app.jobs
+                       WHERE tenant_id = $1 AND ($2::uuid IS NULL OR device_id = $2)
+                       ORDER BY created_at DESC, id DESC
+                       LIMIT $3"#,
+                    self.tenant,
+                    device_uuid,
+                    capped,
+                )
+                .fetch_all(&mut *self.tx)
+                .await?
+            }
+            Some(after_id) => {
+                let after_uuid = convert::uuid(after_id)?;
+                let cursor_created = sqlx::query_scalar!(
+                    r#"SELECT (extract(epoch FROM created_at) * 1000000)::bigint AS "created_us!"
+                       FROM app.jobs
+                       WHERE tenant_id = $1 AND id = $2"#,
+                    self.tenant,
+                    after_uuid,
+                )
+                .fetch_optional(&mut *self.tx)
+                .await?;
+                let Some(cursor_us) = cursor_created else {
+                    return Ok(Vec::new());
+                };
+                sqlx::query_as!(
+                    JobRecordRow,
+                    r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
+                              request_id, state, interpreter, body_sha256, secret_env,
+                              secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
+                              secret_key_version,
+                              timeout_s, output_cap_bytes,
+                              (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                              (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                              (extract(epoch FROM sent_at) * 1000)::bigint AS "sent_ms?",
+                              (extract(epoch FROM acknowledged_at) * 1000)::bigint AS "acknowledged_ms?",
+                              (extract(epoch FROM granted_at) * 1000)::bigint AS "granted_ms?",
+                              start_nonce_sha256,
+                              (extract(epoch FROM started_at) * 1000)::bigint AS "started_ms?",
+                              (extract(epoch FROM finished_at) * 1000)::bigint AS "finished_ms?",
+                              cancelled_by,
+                              (extract(epoch FROM cancelled_at) * 1000)::bigint AS "cancelled_ms?",
+                              (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS "cancel_resolved_ms?",
+                              (extract(epoch FROM result_received_at) * 1000)::bigint AS "result_received_ms?",
+                              (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
+                              restore_reconcile_needed,
+                              exit_code, refusal_reason, output_bytes, output_kept_bytes,
+                              output_sha256, agent_output_sha256, output_mismatch
+                       FROM app.jobs
+                       WHERE tenant_id = $1
+                         AND ($2::uuid IS NULL OR device_id = $2)
+                         AND (created_at, id) < ('epoch'::timestamptz + $3::bigint * interval '1 microsecond', $4)
+                       ORDER BY created_at DESC, id DESC
+                       LIMIT $5"#,
+                    self.tenant,
+                    device_uuid,
+                    cursor_us,
+                    after_uuid,
+                    capped,
+                )
+                .fetch_all(&mut *self.tx)
+                .await?
+            }
+        };
+        rows.into_iter().map(build_job_record).collect()
     }
 
     /// Reads a job's stored output chunks starting at or after `from_offset`, in ascending offset order,

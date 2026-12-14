@@ -19,8 +19,8 @@ use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
-    account, audit_log, channel, devices, enroll, enrollment_tokens, fleet, health, operators, setup, signin, sites,
-    tenants,
+    account, audit_log, channel, devices, enroll, enrollment_tokens, fleet, health, jobs, library, operators, setup,
+    signin, sites, tenants,
 };
 
 /// The methods a route may take.
@@ -216,6 +216,51 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke",
             action(Action::RevokeDevice),
             devices::revoke,
+        ),
+        // Tenant script library (MT-70, MT-71, PR-150).
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/scripts", action(Action::ReadScriptText), library::list),
+        route(Verb::Post, "/api/v1/tenants/{tenant_id}/scripts", action(Action::EditTenantLibrary), library::create),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/scripts/{script_id}",
+            action(Action::ReadScriptText),
+            library::show,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions",
+            action(Action::ReadScriptText),
+            library::list_versions,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions",
+            action(Action::EditTenantLibrary),
+            library::create_version,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/scripts/{script_id}/versions/{version_id}",
+            action(Action::ReadScriptText),
+            library::show_version,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/scripts/{script_id}/archive",
+            action(Action::EditTenantLibrary),
+            library::archive,
+        ),
+        // Tenant jobs (MT-70, MT-71, MT-91, MT-99, PR-69 to PR-90, PR-135, PR-144, PR-150, PR-153 to PR-158).
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/jobs", action(Action::SeeJobs), jobs::list),
+        route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs", action(Action::RunApprovedScript), jobs::run_library),
+        route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/ad-hoc", action(Action::RunAdHocScript), jobs::run_ad_hoc),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}", action(Action::SeeJobs), jobs::show),
+        route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel", action(Action::CancelJob), jobs::cancel),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output",
+            action(Action::ReadJobOutput),
+            jobs::output,
         ),
         // Fleet view across active tenants (MT-44, MT-100: super_admin uses x_sa_devices; others merge
         // sequentially over assigned active tenants under SeeDevices).

@@ -26,6 +26,7 @@ pub const fn expired_at(expires_ms: u64, now_ms: u64) -> bool {
 
 /// The interpreters of v1 (PR-71). Which program each one is on a machine is PR-138.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum Interpreter {
     /// Windows PowerShell 5.1.
@@ -42,6 +43,116 @@ pub enum Interpreter {
     Python3,
     /// `osascript`.
     Osascript,
+}
+
+/// Whether `name` is a syntactically valid script environment variable name (PR-71):
+/// 1 to 128 ASCII letters, digits or underscores, not starting with a digit.
+#[must_use]
+pub fn is_valid_env_name(name: &str) -> bool {
+    is_name(name, 128, |byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && !name.starts_with(|first: char| first.is_ascii_digit())
+}
+
+/// Exact environment variable names reserved by PR-150 across Windows, macOS and Linux backends
+/// (compared case-insensitively after ASCII uppercasing). Covers interpreter, search, loader,
+/// profile, temporary-directory and service settings.
+pub const RESERVED_ENV_NAMES: &[&str] = &[
+    // Search & interpreter
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SHELL",
+    "ENV",
+    "BASH_ENV",
+    "SHELLOPTS",
+    "PS4",
+    "CDPATH",
+    "IFS",
+    "FPATH",
+    "ZDOTDIR",
+    "PSMODULEPATH",
+    "PSEXECUTIONPOLICYPREFERENCE",
+    "PROMPT",
+    // Profile & user/home
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "USERNAME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMW6432",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "LOGONSERVER",
+    // Temporary directory
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    // System, loader, glibc, TLS & proxy service settings
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "DRIVERDATA",
+    "GCONV_PATH",
+    "LOCPATH",
+    "NLSPATH",
+    "HOSTALIASES",
+    "RES_OPTIONS",
+    "TZDIR",
+    "OPENSSL_CONF",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
+
+/// Environment variable name prefixes reserved by PR-150 (compared case-insensitively after ASCII uppercasing).
+pub const RESERVED_ENV_PREFIXES: &[&str] =
+    &["LD_", "DYLD_", "PYTHON", "PSMODULE", "POWERSHELL_", "COR_", "COMPLUS_", "DOTNET_", "BASH_", "OWNRMM_"];
+
+/// Whether `name` is reserved by PR-150 and must be refused when saving a script or queueing a job.
+#[must_use]
+pub fn is_reserved_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    RESERVED_ENV_NAMES.iter().any(|reserved| *reserved == upper)
+        || RESERVED_ENV_PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+}
+
+/// Whether `interpreter` is supported on `os` (PR-71, PR-135, PR-138).
+#[must_use]
+pub const fn interpreter_supports_os(interpreter: Interpreter, os: OsFamily) -> bool {
+    match interpreter {
+        Interpreter::Powershell | Interpreter::Cmd => matches!(os, OsFamily::Windows),
+        Interpreter::Osascript => matches!(os, OsFamily::Macos),
+        Interpreter::Bash | Interpreter::Sh | Interpreter::Zsh | Interpreter::Python3 => {
+            matches!(os, OsFamily::Linux | OsFamily::Macos)
+        }
+    }
+}
+
+/// Whether any two environment variable names collide after ASCII case folding (PR-135, PR-150).
+#[must_use]
+pub fn has_case_insensitive_env_collision<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut folded: Vec<String> = names.into_iter().map(str::to_ascii_lowercase).collect();
+    folded.sort_unstable();
+    folded.windows(2).any(|pair| matches!(pair, [first, second] if first == second))
 }
 
 /// The `script` object of a job offer (PR-71, PR-144).
@@ -479,6 +590,7 @@ impl JobStatus {
 
 /// Which of the child's two streams a piece of output came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum Stream {
     /// Standard output.

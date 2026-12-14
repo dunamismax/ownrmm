@@ -14,6 +14,7 @@ mod devices_fleet_presence;
 mod enroll;
 mod factors;
 mod health;
+mod library_and_jobs;
 mod lifecycle;
 mod lifetime;
 mod operators;

@@ -10,7 +10,7 @@
 //!
 //! This file starts with what every route shares. Routes add their types as they are built (`P1.1` onward).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ pub use crate::inventory::{
     ServiceState, ServicesInventory, SessionKind, SessionState, SignedInUser, SmartStatus, SoftwareArch,
     SoftwareInventory, SoftwarePackage, SoftwareScope, SoftwareSource, TpmInfo, TriState, UnloadedProfilesSummary,
     VolumeInfo, Windows11Checks, Windows11Readiness,
+};
+pub use crate::job::{
+    Interpreter, Stream, has_case_insensitive_env_collision, interpreter_supports_os, is_reserved_env_name,
+    is_valid_env_name,
 };
 use crate::limits::KIB;
 
@@ -50,6 +54,20 @@ pub const ENROLLMENT_TOKEN_LIFETIME_MAX_S: u64 = 2_592_000;
 pub const ENROLLMENT_TOKEN_USES_DEFAULT: u32 = 1;
 /// Maximum enrollment token use count (PR-28, MT-104).
 pub const ENROLLMENT_TOKEN_USES_MAX: u32 = 10_000;
+/// Largest request body for creating a script or script version (PR-71: body up to 256 KiB plus parameters).
+pub const SCRIPT_REQUEST_BYTES: usize = 512 * KIB;
+/// Largest request body for starting a library or ad-hoc job (PR-71: body + stdin + parameters).
+pub const JOB_REQUEST_BYTES: usize = 512 * KIB;
+/// Default job lifetime in seconds when `expires_in_s` is `null`: 24 hours.
+pub const JOB_EXPIRY_DEFAULT_S: u64 = 86_400;
+/// Minimum job lifetime in seconds: 1 minute.
+pub const JOB_EXPIRY_MIN_S: u64 = 60;
+/// Maximum job lifetime in seconds: 30 days (PR-70, PR-146).
+pub const JOB_EXPIRY_MAX_S: u64 = 2_592_000;
+/// Maximum distinct target devices in one operator run request.
+pub const JOB_DEVICES_MAX: usize = 100;
+/// Maximum typed parameters declared on one script version (PR-71).
+pub const SCRIPT_PARAMETERS_MAX: usize = 64;
 
 /// The four roles (D-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1237,6 +1255,781 @@ pub struct SoftwareSearchHit {
     pub received_at_ms: u64,
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Script library and jobs API (MT-70, MT-71, MT-88, MT-99, PR-70 to PR-90, PR-135, PR-144, PR-150, PR-155,
+// PR-158; P1.4d)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Which script library a script or version belongs to (MT-70, MT-99).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptLibrary {
+    /// Platform-wide global library managed by `super_admin`.
+    Global,
+    /// One tenant's own script library.
+    Tenant,
+}
+
+/// The declared value type of a library script parameter (MT-70, PR-135, PR-144).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterType {
+    /// UTF-8 text bounded by PR-71's 4,096-byte value limit and optional `max_len`.
+    String,
+    /// Base-10 signed 64-bit integer optionally bounded by `[min, max]`.
+    Integer,
+    /// Exact `"true"` or `"false"`.
+    Boolean,
+    /// One value from a closed `choices` list.
+    Choice,
+}
+
+/// One typed parameter declared on a library script version (MT-70, PR-71, PR-135, PR-144, PR-150).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct ScriptParameter {
+    /// Environment variable name (PR-71; never a PR-150 reserved name).
+    pub name: String,
+    /// Declared value type.
+    #[serde(rename = "type")]
+    pub kind: ParameterType,
+    /// Human-readable description (0..=256 UTF-8 bytes, no NUL).
+    #[serde(default)]
+    pub description: String,
+    /// Whether callers must supply a value (or a non-secret `default` must exist).
+    pub required: bool,
+    /// Whether values are secret (`PR-144`, `TM-50`: sealed at rest, audited by name only).
+    /// Secret parameters may not declare a `default`.
+    pub secret: bool,
+    /// Optional default value (forbidden when `secret` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// Inclusive lower bound for `integer` parameters (forbidden for other types).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    /// Inclusive upper bound for `integer` parameters (forbidden for other types; `min <= max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    /// Maximum UTF-8 byte length for `string` parameters (`1..=4096`, forbidden for other types).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_len: Option<u32>,
+    /// Allowed values for `choice` parameters (`1..=64` distinct values, forbidden for other types).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+}
+
+impl ScriptParameter {
+    /// Validates a single parameter definition on save (`PR-71`, `PR-144`, `PR-150`).
+    ///
+    /// # Errors
+    ///
+    /// A static reason when the parameter name, bounds, choices or default violate the contract.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !is_valid_env_name(&self.name) {
+            return Err("invalid parameter name");
+        }
+        if is_reserved_env_name(&self.name) {
+            return Err("reserved parameter name");
+        }
+        if self.description.len() > 256 || self.description.contains('\0') {
+            return Err("invalid parameter description");
+        }
+        if self.secret && self.default.is_some() {
+            return Err("secret parameters may not declare a default value");
+        }
+        match self.kind {
+            ParameterType::String => {
+                if self.min.is_some() || self.max.is_some() || self.choices.is_some() {
+                    return Err("string parameter carries unsupported bounds");
+                }
+                if let Some(max_len) = self.max_len
+                    && !(1..=4096).contains(&max_len)
+                {
+                    return Err("string parameter max_len out of range");
+                }
+            }
+            ParameterType::Integer => {
+                if self.max_len.is_some() || self.choices.is_some() {
+                    return Err("integer parameter carries unsupported bounds");
+                }
+                if let (Some(min), Some(max)) = (self.min, self.max)
+                    && min > max
+                {
+                    return Err("integer parameter min exceeds max");
+                }
+            }
+            ParameterType::Boolean => {
+                if self.min.is_some() || self.max.is_some() || self.max_len.is_some() || self.choices.is_some() {
+                    return Err("boolean parameter carries unsupported bounds");
+                }
+            }
+            ParameterType::Choice => {
+                if self.min.is_some() || self.max.is_some() || self.max_len.is_some() {
+                    return Err("choice parameter carries unsupported bounds");
+                }
+                let Some(choices) = self.choices.as_ref() else {
+                    return Err("choice parameter requires choices");
+                };
+                if choices.is_empty() || choices.len() > 64 {
+                    return Err("choice parameter must declare 1 to 64 choices");
+                }
+                let mut seen = BTreeSet::new();
+                for choice in choices {
+                    if choice.len() > 4096 || choice.contains('\0') {
+                        return Err("choice value exceeds 4,096 bytes or holds NUL");
+                    }
+                    if !seen.insert(choice.as_str()) {
+                        return Err("choice parameter repeats a choice");
+                    }
+                }
+            }
+        }
+        if let Some(default) = self.default.as_deref() {
+            self.validate_value(default)?;
+        }
+        Ok(())
+    }
+
+    /// Validates one candidate parameter value against this parameter's declared type and bounds.
+    ///
+    /// # Errors
+    ///
+    /// A static reason when the value breaks PR-71 limits or this parameter's type or range.
+    pub fn validate_value(&self, value: &str) -> Result<(), &'static str> {
+        if value.len() > 4096 || value.contains('\0') {
+            return Err("parameter value exceeds 4,096 bytes or holds NUL");
+        }
+        match self.kind {
+            ParameterType::String => {
+                if let Some(max_len) = self.max_len
+                    && value.len() > usize::try_from(max_len).unwrap_or(usize::MAX)
+                {
+                    return Err("string parameter exceeds max_len");
+                }
+            }
+            ParameterType::Integer => {
+                let parsed: i64 = value.parse().map_err(|_| "integer parameter is not a valid integer")?;
+                if let Some(min) = self.min
+                    && parsed < min
+                {
+                    return Err("integer parameter is below min");
+                }
+                if let Some(max) = self.max
+                    && parsed > max
+                {
+                    return Err("integer parameter exceeds max");
+                }
+            }
+            ParameterType::Boolean => {
+                if !matches!(value, "true" | "false") {
+                    return Err("boolean parameter must be true or false");
+                }
+            }
+            ParameterType::Choice => {
+                let Some(choices) = self.choices.as_ref() else {
+                    return Err("choice parameter has no choices");
+                };
+                if !choices.iter().any(|choice| choice == value) {
+                    return Err("choice parameter value is not an allowed choice");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates a script version's target operating systems against its interpreter (`PR-71`, `PR-135`, `PR-138`).
+///
+/// # Errors
+///
+/// A static reason when `os_families` is empty, repeats an operating system, or names one incompatible with
+/// `interpreter`.
+pub fn validate_script_os_families(interpreter: Interpreter, os_families: &[OsFamily]) -> Result<(), &'static str> {
+    if os_families.is_empty() {
+        return Err("os_families must not be empty");
+    }
+    let mut seen = Vec::with_capacity(os_families.len());
+    for &os in os_families {
+        if seen.contains(&os) {
+            return Err("os_families repeats an operating system");
+        }
+        if !interpreter_supports_os(interpreter, os) {
+            return Err("interpreter is not supported on one of os_families");
+        }
+        seen.push(os);
+    }
+    Ok(())
+}
+
+/// Validates a script version's declared parameters on save (`PR-71`, `PR-135`, `PR-144`, `PR-150`).
+///
+/// # Errors
+///
+/// A static reason when parameter count, names, reserved names, collisions or bounds fail validation.
+pub fn validate_script_parameters(
+    parameters: &[ScriptParameter],
+    os_families: &[OsFamily],
+) -> Result<(), &'static str> {
+    if parameters.len() > SCRIPT_PARAMETERS_MAX {
+        return Err("too many script parameters");
+    }
+    let mut exact = BTreeSet::new();
+    for param in parameters {
+        param.validate()?;
+        if !exact.insert(param.name.as_str()) {
+            return Err("duplicate parameter name");
+        }
+    }
+    if os_families.contains(&OsFamily::Windows)
+        && has_case_insensitive_env_collision(parameters.iter().map(|p| p.name.as_str()))
+    {
+        return Err("parameter names collide case-insensitively on Windows");
+    }
+    Ok(())
+}
+
+/// Resolved environment split between public parameters and secret parameters (`PR-144`, `TM-50`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedParameters {
+    /// Non-secret environment variables (`jobs.env`, recorded in the audit log).
+    pub public_env: BTreeMap<String, String>,
+    /// Secret environment variables (sealed into `jobs.secret_env_sealed`, audited by name only).
+    pub secret_values: BTreeMap<String, String>,
+    /// Sorted names of `secret_values` (`jobs.secret_env`).
+    pub secret_env: Vec<String>,
+}
+
+impl fmt::Debug for ResolvedParameters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedParameters")
+            .field("public_env_keys", &self.public_env.keys().collect::<Vec<_>>())
+            .field("secret_env", &self.secret_env)
+            .finish()
+    }
+}
+
+/// Validates operator-supplied parameter values against a library script version's declared parameters and
+/// splits them into public and secret maps (`MT-70`, `PR-71`, `PR-135`, `PR-144`, `PR-150`).
+///
+/// # Errors
+///
+/// A static reason when any undeclared, reserved, colliding, missing-required or out-of-range parameter is
+/// encountered.
+pub fn resolve_library_parameters(
+    declared: &[ScriptParameter],
+    supplied: &BTreeMap<String, String>,
+    target_includes_windows: bool,
+) -> Result<ResolvedParameters, &'static str> {
+    if declared.len() > SCRIPT_PARAMETERS_MAX || supplied.len() > SCRIPT_PARAMETERS_MAX {
+        return Err("too many script parameters");
+    }
+    let declared_map: BTreeMap<&str, &ScriptParameter> = declared.iter().map(|p| (p.name.as_str(), p)).collect();
+    if declared_map.len() != declared.len() {
+        return Err("duplicate declared parameter");
+    }
+    for name in supplied.keys() {
+        if !is_valid_env_name(name) {
+            return Err("invalid parameter name");
+        }
+        if is_reserved_env_name(name) {
+            return Err("reserved parameter name");
+        }
+        if !declared_map.contains_key(name.as_str()) {
+            return Err("undeclared parameter supplied");
+        }
+    }
+
+    let mut public_env = BTreeMap::new();
+    let mut secret_values = BTreeMap::new();
+    for param in declared {
+        if !is_valid_env_name(&param.name) || is_reserved_env_name(&param.name) {
+            return Err("reserved or invalid declared parameter name");
+        }
+        let chosen = match supplied.get(&param.name) {
+            Some(value) => Some(value.as_str()),
+            None => param.default.as_deref(),
+        };
+        let Some(value) = chosen else {
+            if param.required {
+                return Err("missing required parameter");
+            }
+            continue;
+        };
+        param.validate_value(value)?;
+        if param.secret {
+            secret_values.insert(param.name.clone(), value.to_owned());
+        } else {
+            public_env.insert(param.name.clone(), value.to_owned());
+        }
+    }
+    if target_includes_windows
+        && has_case_insensitive_env_collision(public_env.keys().chain(secret_values.keys()).map(String::as_str))
+    {
+        return Err("environment names collide case-insensitively on Windows");
+    }
+    let secret_env: Vec<String> = secret_values.keys().cloned().collect();
+    Ok(ResolvedParameters { public_env, secret_values, secret_env })
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/scripts` (and `POST /api/v1/global-scripts`) takes (MT-70, PR-71).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateScriptRequest {
+    /// Script name: 1 to 128 UTF-8 bytes, trimmed, no control characters.
+    pub name: String,
+    /// Script description: 0 to 2,048 UTF-8 bytes, no NUL.
+    pub description: String,
+    /// Interpreter that runs version 1.
+    pub interpreter: Interpreter,
+    /// Script text: at most 262,144 UTF-8 bytes, no NUL.
+    pub body: String,
+    /// Declared typed parameters (at most 64; none reserved by PR-150).
+    pub parameters: Vec<ScriptParameter>,
+    /// Allowed operating-system families (non-empty, compatible with `interpreter`).
+    pub os_families: Vec<OsFamily>,
+    /// Default timeout in seconds (1..=86,400).
+    pub timeout_s: u32,
+    /// Default output cap in bytes (0..=262,144).
+    pub output_cap_bytes: u32,
+}
+
+impl fmt::Debug for CreateScriptRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateScriptRequest")
+            .field("name", &self.name)
+            .field("interpreter", &self.interpreter)
+            .field("body_bytes", &self.body.len())
+            .field("parameters", &self.parameters.len())
+            .field("os_families", &self.os_families)
+            .field("timeout_s", &self.timeout_s)
+            .field("output_cap_bytes", &self.output_cap_bytes)
+            .finish()
+    }
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/scripts/{script_id}/versions` takes (MT-70).
+/// Every new version starts unapproved for technicians.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateScriptVersionRequest {
+    /// Interpreter that runs this version.
+    pub interpreter: Interpreter,
+    /// Script text: at most 262,144 UTF-8 bytes, no NUL.
+    pub body: String,
+    /// Declared typed parameters (at most 64; none reserved by PR-150).
+    pub parameters: Vec<ScriptParameter>,
+    /// Allowed operating-system families (non-empty, compatible with `interpreter`).
+    pub os_families: Vec<OsFamily>,
+    /// Default timeout in seconds (1..=86,400).
+    pub timeout_s: u32,
+    /// Default output cap in bytes (0..=262,144).
+    pub output_cap_bytes: u32,
+}
+
+impl fmt::Debug for CreateScriptVersionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateScriptVersionRequest")
+            .field("interpreter", &self.interpreter)
+            .field("body_bytes", &self.body.len())
+            .field("parameters", &self.parameters.len())
+            .field("os_families", &self.os_families)
+            .field("timeout_s", &self.timeout_s)
+            .field("output_cap_bytes", &self.output_cap_bytes)
+            .finish()
+    }
+}
+
+/// What `PUT .../versions/{version_id}/approval` takes (MT-70, MT-99).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SetScriptApprovalRequest {
+    /// Whether technicians may read and run this script version.
+    pub approved_for_technicians: bool,
+}
+
+/// Metadata of one script in a library (`GET .../scripts`, MT-70).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ScriptInfo {
+    /// The script's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Which library holds this script.
+    pub library: ScriptLibrary,
+    /// Unique name within its library.
+    pub name: String,
+    /// Description.
+    pub description: String,
+    /// Author operator.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub created_by: Id,
+    /// Creation time in Unix milliseconds.
+    pub created_ms: u64,
+    /// When archived, or `null` if active.
+    pub archived_ms: Option<u64>,
+}
+
+/// One immutable version of a script (`GET .../versions/{version_id}`, MT-70).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ScriptVersionInfo {
+    /// Version identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Parent script identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub script_id: Id,
+    /// Which library holds this version.
+    pub library: ScriptLibrary,
+    /// Monotonic version number starting at 1.
+    pub version: u32,
+    /// Interpreter.
+    pub interpreter: Interpreter,
+    /// Script body text.
+    pub body: String,
+    /// Lowercase hex SHA-256 of `body`.
+    pub body_sha256: String,
+    /// Declared typed parameters.
+    pub parameters: Vec<ScriptParameter>,
+    /// Allowed operating-system families.
+    pub os_families: Vec<OsFamily>,
+    /// Default timeout in seconds.
+    pub timeout_s: u32,
+    /// Default output cap in bytes.
+    pub output_cap_bytes: u32,
+    /// Whether technicians may read and run this version.
+    pub approved_for_technicians: bool,
+    /// Operator who approved this version, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub approved_by: Option<Id>,
+    /// Approval time in Unix milliseconds, or `null`.
+    pub approved_ms: Option<u64>,
+    /// Author operator.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub created_by: Id,
+    /// Creation time in Unix milliseconds.
+    pub created_ms: u64,
+}
+
+impl fmt::Debug for ScriptVersionInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptVersionInfo")
+            .field("id", &self.id)
+            .field("script_id", &self.script_id)
+            .field("library", &self.library)
+            .field("version", &self.version)
+            .field("interpreter", &self.interpreter)
+            .field("body_bytes", &self.body.len())
+            .field("body_sha256", &self.body_sha256)
+            .field("approved_for_technicians", &self.approved_for_technicians)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Response of `POST .../scripts` (`201 Created`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct CreatedScript {
+    /// The newly created script header.
+    pub script: ScriptInfo,
+    /// Its initial unapproved version 1.
+    pub version: ScriptVersionInfo,
+}
+
+/// Every job state kept by the server (PR-77, PR-139, PR-155), including `granted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    /// Waiting for its device.
+    Queued,
+    /// Offered to its device and not yet acknowledged.
+    Sent,
+    /// Accepted into the agent's journal with no start grant recorded.
+    Acknowledged,
+    /// Single-use start grant durably recorded on the server (PR-153, PR-155).
+    Granted,
+    /// The agent reported the process started or sent output.
+    Running,
+    /// The process exited.
+    Finished,
+    /// The process ran past `timeout_s`.
+    TimedOut,
+    /// Cancelled before start or ended by cancellation.
+    Cancelled,
+    /// The interpreter could not be started.
+    FailedToStart,
+    /// Interrupted while running or refused after an already-spent grant.
+    Interrupted,
+    /// Expired without starting.
+    Expired,
+    /// Refused by the agent as unsupported or invalid.
+    Refused,
+    /// Lost due to journal change, unknown reminder, 30-day timeout, or restore quarantine.
+    Lost,
+    /// Ended because the device was revoked or the tenant archived.
+    Revoked,
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/jobs` takes: run a pinned version from the tenant or global
+/// library on one or more devices of this tenant (`PR-158`, `MT-70`, `MT-99`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RunLibraryScriptRequest {
+    /// Client-generated idempotency key (UUID, `PR-16`, `PR-158`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub request_id: Id,
+    /// Whether `script_version_id` names a version in this tenant's library or the global library.
+    pub library: ScriptLibrary,
+    /// Pinned script version identifier (MT-99).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub script_version_id: Id,
+    /// Distinct active target device identifiers in this tenant (`1..=100`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Array<string>"))]
+    pub device_ids: Vec<Id>,
+    /// Parameter values keyed by declared parameter name (public and secret alike; split by the version's
+    /// parameter declarations so secrets are sealed and audited by name only, PR-144 / TM-50).
+    pub parameters: BTreeMap<String, String>,
+    /// Optional timeout override in seconds (`1..=86,400`), or `null` to use the version's default.
+    #[serde(deserialize_with = "present")]
+    pub timeout_s: Option<u32>,
+    /// Optional output cap override in bytes (`0..=262,144`), or `null` to use the version's default.
+    #[serde(deserialize_with = "present")]
+    pub output_cap_bytes: Option<u32>,
+    /// How long the queued jobs stay eligible in seconds (`60..=2,592,000`), or `null` for 24 hours.
+    #[serde(deserialize_with = "present")]
+    pub expires_in_s: Option<u64>,
+}
+
+impl fmt::Debug for RunLibraryScriptRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Parameter values may be secret: show keys only (PR-144, TM-50).
+        f.debug_struct("RunLibraryScriptRequest")
+            .field("request_id", &self.request_id)
+            .field("library", &self.library)
+            .field("script_version_id", &self.script_version_id)
+            .field("device_ids", &self.device_ids.len())
+            .field("parameter_names", &self.parameters.keys().collect::<Vec<_>>())
+            .field("timeout_s", &self.timeout_s)
+            .field("output_cap_bytes", &self.output_cap_bytes)
+            .field("expires_in_s", &self.expires_in_s)
+            .finish()
+    }
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/jobs/ad-hoc` takes: run an ad-hoc script on one or more devices of
+/// this tenant (`Action::RunAdHocScript`, step-up always, `D-14`, `PR-144`, `PR-158`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RunAdHocScriptRequest {
+    /// Client-generated idempotency key (UUID, `PR-16`, `PR-158`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub request_id: Id,
+    /// Distinct active target device identifiers in this tenant (`1..=100`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Array<string>"))]
+    pub device_ids: Vec<Id>,
+    /// Interpreter.
+    pub interpreter: Interpreter,
+    /// Script body: at most 262,144 UTF-8 bytes, no NUL.
+    pub body: String,
+    /// Positional arguments (must be empty for `powershell` and `cmd` on Windows, PR-135).
+    pub args: Vec<String>,
+    /// Environment variables (public and secret together; none may use a PR-150 reserved name).
+    pub env: BTreeMap<String, String>,
+    /// Names in `env` whose values are secret (`PR-144`, `TM-50`: sealed at rest, audited by name only).
+    pub secret_env: Vec<String>,
+    /// Optional standard input encoded as unpadded base64url (at most 65,536 decoded bytes, PR-71), or `null`.
+    #[serde(deserialize_with = "present")]
+    pub stdin: Option<String>,
+    /// Timeout in seconds (`1..=86,400`).
+    pub timeout_s: u32,
+    /// Output cap in bytes (`0..=262,144`).
+    pub output_cap_bytes: u32,
+    /// How long the queued jobs stay eligible in seconds (`60..=2,592,000`), or `null` for 24 hours.
+    #[serde(deserialize_with = "present")]
+    pub expires_in_s: Option<u64>,
+}
+
+impl fmt::Debug for RunAdHocScriptRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // PR-144: never show body, args, env values, or stdin in Debug.
+        f.debug_struct("RunAdHocScriptRequest")
+            .field("request_id", &self.request_id)
+            .field("device_ids", &self.device_ids.len())
+            .field("interpreter", &self.interpreter)
+            .field("body_bytes", &self.body.len())
+            .field("args", &self.args.len())
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("secret_env", &self.secret_env)
+            .field("stdin_b64_len", &self.stdin.as_ref().map(String::len))
+            .field("timeout_s", &self.timeout_s)
+            .field("output_cap_bytes", &self.output_cap_bytes)
+            .field("expires_in_s", &self.expires_in_s)
+            .finish()
+    }
+}
+
+/// One job row in `GET /api/v1/tenants/{tenant_id}/jobs` and `CreatedJobs` (PR-155, MT-88).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobSummary {
+    /// The job's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Target device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Operator who created the job.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub author_operator_id: Id,
+    /// Pinned tenant script version, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub tenant_script_version_id: Option<Id>,
+    /// Pinned global script version, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub global_script_version_id: Option<Id>,
+    /// Operator request idempotency key, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub request_id: Option<Id>,
+    /// Current job state (`PR-155`).
+    pub state: JobState,
+    /// Interpreter.
+    pub interpreter: Interpreter,
+    /// Lowercase hex SHA-256 of the script body.
+    pub body_sha256: String,
+    /// Timeout in seconds.
+    pub timeout_s: u32,
+    /// Output cap in bytes.
+    pub output_cap_bytes: u32,
+    /// Creation timestamp (Unix ms).
+    pub created_ms: u64,
+    /// Expiry timestamp (Unix ms).
+    pub expires_ms: u64,
+    /// Process start timestamp (Unix ms), or `null`.
+    pub started_ms: Option<u64>,
+    /// Final completion timestamp (Unix ms), or `null`.
+    pub finished_ms: Option<u64>,
+    /// Cancellation request timestamp (Unix ms), or `null`.
+    pub cancelled_ms: Option<u64>,
+    /// Process exit code, or `null`.
+    pub exit_code: Option<i64>,
+    /// Stored output bytes on the server.
+    pub output_kept_bytes: u64,
+    /// Server-computed lowercase hex SHA-256 of stored output bytes (PR-129), or `null`.
+    pub output_sha256: Option<String>,
+    /// Whether server-computed output hash or count differed from the agent's report (PR-129).
+    pub output_mismatch: bool,
+}
+
+/// Full non-secret detail of one job (`GET /api/v1/tenants/{tenant_id}/jobs/{job_id}`, PR-155, PR-156, TM-50).
+/// Never carries secret parameter values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobInfo {
+    /// Core job summary fields.
+    #[serde(flatten)]
+    pub summary: JobSummary,
+    /// Declared secret parameter names only (never values, PR-144 / TM-50).
+    pub secret_env: Vec<String>,
+    /// When offered to the device, or `null`.
+    pub sent_ms: Option<u64>,
+    /// When acknowledged by the device, or `null`.
+    pub acknowledged_ms: Option<u64>,
+    /// When the single-use start grant was recorded, or `null` (PR-153).
+    pub granted_ms: Option<u64>,
+    /// Operator who requested cancellation, or `null` (PR-156).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub cancelled_by: Option<Id>,
+    /// When cancellation was resolved, or `null` (PR-148, PR-156).
+    pub cancel_resolved_ms: Option<u64>,
+    /// When the agent's `job.result` was recorded, or `null`.
+    pub result_received_ms: Option<u64>,
+    /// When restore quarantine ended the job as `lost`, or `null` (PR-148).
+    pub restore_lost_ms: Option<u64>,
+    /// Agent refusal reason when `state == "refused"`, or `null`.
+    pub refusal_reason: Option<String>,
+    /// Total output bytes produced by the job, or `null`.
+    pub output_bytes: Option<u64>,
+    /// Agent-reported lowercase hex SHA-256 of kept output bytes, or `null`.
+    pub agent_output_sha256: Option<String>,
+}
+
+/// Response of `POST /api/v1/tenants/{tenant_id}/jobs` and `/jobs/ad-hoc` (`201 Created`, PR-158).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct CreatedJobs {
+    /// The request's idempotency key (PR-158).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub request_id: Id,
+    /// Created jobs (or the exact jobs from the first call on an idempotent repeat), ordered by `device_id`.
+    pub jobs: Vec<JobSummary>,
+}
+
+/// Response of `POST /api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel` (PR-156).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct CancelJobResponse {
+    /// Updated job metadata.
+    pub job: JobInfo,
+    /// Whether a `job.cancel` frame is still owed to the device (PR-156).
+    pub cancel_owed: bool,
+    /// `true` if this request recorded a new cancellation; `false` on an already-final or already-requested no-op.
+    pub changed: bool,
+}
+
+/// One stored chunk of job output (`GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output`, PR-86, PR-90, PR-91).
+///
+/// Output bytes came from an endpoint: treat as untrusted text, never markup.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobOutputPiece {
+    /// Chunk identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Byte offset of the first byte of this piece in the job's kept output.
+    pub offset_bytes: u64,
+    /// Which stream produced this piece (`stdout` or `stderr`).
+    pub stream: Stream,
+    /// Raw chunk bytes encoded as unpadded base64url.
+    pub data_b64: String,
+    /// Server receipt timestamp in Unix milliseconds.
+    pub received_ms: u64,
+}
+
+impl fmt::Debug for JobOutputPiece {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Q-11: script output may contain clinical or personal data; redact payload in Debug.
+        f.debug_struct("JobOutputPiece")
+            .field("id", &self.id)
+            .field("offset_bytes", &self.offset_bytes)
+            .field("stream", &self.stream)
+            .field("data_b64_len", &self.data_b64.len())
+            .field("received_ms", &self.received_ms)
+            .finish()
+    }
+}
+
+/// Paginated stored output response of `GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output` (PR-90, MT-88).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobOutputPage {
+    /// The job's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub job_id: Id,
+    /// Stored chunks in ascending `offset_bytes` order.
+    pub items: Vec<JobOutputPiece>,
+    /// Next byte offset to pass as `?from_offset=...` when another page may follow, or `null`.
+    pub next_offset: Option<u64>,
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -1376,6 +2169,26 @@ pub fn typescript() -> String {
         DeviceInventorySection::decl(&config),
         InventoryHistoryEntry::decl(&config),
         SoftwareSearchHit::decl(&config),
+        Interpreter::decl(&config),
+        Stream::decl(&config),
+        ScriptLibrary::decl(&config),
+        ParameterType::decl(&config),
+        ScriptParameter::decl(&config),
+        CreateScriptRequest::decl(&config),
+        CreateScriptVersionRequest::decl(&config),
+        SetScriptApprovalRequest::decl(&config),
+        ScriptInfo::decl(&config),
+        ScriptVersionInfo::decl(&config),
+        CreatedScript::decl(&config),
+        JobState::decl(&config),
+        RunLibraryScriptRequest::decl(&config),
+        RunAdHocScriptRequest::decl(&config),
+        JobSummary::decl(&config),
+        JobInfo::decl(&config),
+        CreatedJobs::decl(&config),
+        CancelJobResponse::decl(&config),
+        JobOutputPiece::decl(&config),
+        JobOutputPage::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
@@ -1803,6 +2616,212 @@ mod tests {
             "export type DeviceInventorySection =",
             "export type InventoryHistoryEntry =",
             "export type SoftwareSearchHit =",
+        ] {
+            assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
+        }
+    }
+
+    #[test]
+    fn pr_150_pr_155_pr_158_library_and_job_api_types_validate_and_redact_secrets() {
+        // PR-155 state names including `granted`.
+        assert_eq!(serde_json::to_string(&JobState::Granted).expect("json"), "\"granted\"");
+        assert_eq!(serde_json::to_string(&JobState::FailedToStart).expect("json"), "\"failed_to_start\"");
+        assert_eq!(serde_json::to_string(&ScriptLibrary::Global).expect("json"), "\"global\"");
+        assert_eq!(serde_json::to_string(&ScriptLibrary::Tenant).expect("json"), "\"tenant\"");
+
+        // PR-150 reserved names (exact + prefixes, case-insensitive).
+        for reserved in [
+            "PATH",
+            "path",
+            "Path",
+            "ComSpec",
+            "SystemRoot",
+            "TEMP",
+            "tmp",
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "PYTHONPATH",
+            "PSModulePath",
+            "OWNRMM_INTERNAL",
+            "HTTP_PROXY",
+        ] {
+            assert!(is_reserved_env_name(reserved), "{reserved} must be reserved");
+        }
+        assert!(!is_reserved_env_name("TARGET_SERVICE"));
+        assert!(!is_reserved_env_name("API_TOKEN"));
+
+        // OS / interpreter compatibility.
+        assert!(validate_script_os_families(Interpreter::Powershell, &[OsFamily::Windows]).is_ok());
+        assert!(validate_script_os_families(Interpreter::Powershell, &[OsFamily::Linux]).is_err());
+        assert!(validate_script_os_families(Interpreter::Bash, &[OsFamily::Windows]).is_err());
+        assert!(validate_script_os_families(Interpreter::Bash, &[OsFamily::Linux, OsFamily::Macos]).is_ok());
+        assert!(validate_script_os_families(Interpreter::Osascript, &[OsFamily::Macos]).is_ok());
+        assert!(validate_script_os_families(Interpreter::Osascript, &[OsFamily::Linux]).is_err());
+        assert!(validate_script_os_families(Interpreter::Cmd, &[]).is_err());
+        assert!(validate_script_os_families(Interpreter::Cmd, &[OsFamily::Windows, OsFamily::Windows]).is_err());
+
+        // Typed parameter validation, case collisions and secret splitting.
+        let params = vec![
+            ScriptParameter {
+                name: "RETRIES".to_owned(),
+                kind: ParameterType::Integer,
+                description: "Retry count".to_owned(),
+                required: false,
+                secret: false,
+                default: Some("3".to_owned()),
+                min: Some(1),
+                max: Some(10),
+                max_len: None,
+                choices: None,
+            },
+            ScriptParameter {
+                name: "MODE".to_owned(),
+                kind: ParameterType::Choice,
+                description: String::new(),
+                required: true,
+                secret: false,
+                default: None,
+                min: None,
+                max: None,
+                max_len: None,
+                choices: Some(vec!["fast".to_owned(), "deep".to_owned()]),
+            },
+            ScriptParameter {
+                name: "API_SECRET".to_owned(),
+                kind: ParameterType::String,
+                description: "Token".to_owned(),
+                required: true,
+                secret: true,
+                default: None,
+                min: None,
+                max: None,
+                max_len: Some(128),
+                choices: None,
+            },
+        ];
+        assert!(validate_script_parameters(&params, &[OsFamily::Windows]).is_ok());
+
+        // Case-insensitive collision on Windows is rejected on save.
+        let colliding = vec![
+            ScriptParameter {
+                name: "Foo".to_owned(),
+                kind: ParameterType::String,
+                description: String::new(),
+                required: false,
+                secret: false,
+                default: None,
+                min: None,
+                max: None,
+                max_len: None,
+                choices: None,
+            },
+            ScriptParameter {
+                name: "foo".to_owned(),
+                kind: ParameterType::String,
+                description: String::new(),
+                required: false,
+                secret: false,
+                default: None,
+                min: None,
+                max: None,
+                max_len: None,
+                choices: None,
+            },
+        ];
+        assert!(validate_script_parameters(&colliding, &[OsFamily::Windows]).is_err());
+        assert!(validate_script_parameters(&colliding, &[OsFamily::Linux]).is_ok());
+
+        // Resolution splits public and secret and enforces ranges.
+        let mut supplied = BTreeMap::new();
+        supplied.insert("MODE".to_owned(), "deep".to_owned());
+        supplied.insert("API_SECRET".to_owned(), "super-secret-value".to_owned());
+        let resolved = resolve_library_parameters(&params, &supplied, true).expect("resolved");
+        assert_eq!(resolved.public_env.get("RETRIES").map(String::as_str), Some("3"));
+        assert_eq!(resolved.public_env.get("MODE").map(String::as_str), Some("deep"));
+        assert!(!resolved.public_env.contains_key("API_SECRET"));
+        assert_eq!(resolved.secret_env, vec!["API_SECRET".to_owned()]);
+        assert_eq!(resolved.secret_values.get("API_SECRET").map(String::as_str), Some("super-secret-value"));
+        assert!(!format!("{resolved:?}").contains("super-secret-value"));
+
+        // Out-of-range integer rejected.
+        let mut bad = supplied.clone();
+        bad.insert("RETRIES".to_owned(), "11".to_owned());
+        assert!(resolve_library_parameters(&params, &bad, true).is_err());
+        // Undeclared parameter rejected.
+        let mut extra = supplied.clone();
+        extra.insert("EXTRA".to_owned(), "1".to_owned());
+        assert!(resolve_library_parameters(&params, &extra, true).is_err());
+
+        // PR-144: Debug redacts secret values, script bodies and output chunks.
+        let run_req = RunLibraryScriptRequest {
+            request_id: Id::from_bytes([1; 16]),
+            library: ScriptLibrary::Tenant,
+            script_version_id: Id::from_bytes([2; 16]),
+            device_ids: vec![Id::from_bytes([3; 16])],
+            parameters: supplied,
+            timeout_s: None,
+            output_cap_bytes: None,
+            expires_in_s: None,
+        };
+        let ad_hoc = RunAdHocScriptRequest {
+            request_id: Id::from_bytes([4; 16]),
+            device_ids: vec![Id::from_bytes([3; 16])],
+            interpreter: Interpreter::Powershell,
+            body: "Write-Output 'hidden-body'".to_owned(),
+            args: vec!["hidden-arg".to_owned()],
+            env: BTreeMap::from([("SECRET".to_owned(), "hidden-env-secret".to_owned())]),
+            secret_env: vec!["SECRET".to_owned()],
+            stdin: Some("aGlkZGVuLXN0ZGlu".to_owned()),
+            timeout_s: 60,
+            output_cap_bytes: 1024,
+            expires_in_s: None,
+        };
+        let piece = JobOutputPiece {
+            id: Id::from_bytes([5; 16]),
+            offset_bytes: 0,
+            stream: Stream::Stdout,
+            data_b64: "c2VjcmV0LW91dHB1dA".to_owned(),
+            received_ms: 1000,
+        };
+        let shown = format!("{run_req:?}\n{ad_hoc:?}\n{piece:?}");
+        for secret in ["super-secret-value", "hidden-body", "hidden-arg", "hidden-env-secret", "aGlkZGVu", "c2VjcmV0"] {
+            assert!(!shown.contains(secret), "{secret} leaked in Debug:\n{shown}");
+        }
+
+        // Strict decoding requires nullable fields to be explicitly present.
+        let id = "01010101-0101-0101-0101-010101010101";
+        let missing_nullable = format!(
+            r#"{{"request_id":"{id}","library":"tenant","script_version_id":"{id}","device_ids":["{id}"],"parameters":{{}}}}"#
+        );
+        assert!(
+            crate::json::decode::<RunLibraryScriptRequest>(missing_nullable.as_bytes(), JOB_REQUEST_BYTES).is_err()
+        );
+
+        // TypeScript declarations exported.
+        let ts = typescript();
+        for needle in [
+            "export type Interpreter =",
+            "export type Stream = \"stdout\" | \"stderr\"",
+            "export type ScriptLibrary = \"global\" | \"tenant\"",
+            "export type ParameterType = \"string\" | \"integer\" | \"boolean\" | \"choice\"",
+            "export type ScriptParameter =",
+            "export type CreateScriptRequest =",
+            "export type CreateScriptVersionRequest =",
+            "export type SetScriptApprovalRequest =",
+            "export type ScriptInfo =",
+            "export type ScriptVersionInfo =",
+            "export type CreatedScript =",
+            "export type JobState =",
+            "\"granted\"",
+            "export type RunLibraryScriptRequest =",
+            "export type RunAdHocScriptRequest =",
+            "export type JobSummary =",
+            "export type JobInfo =",
+            "export type CreatedJobs =",
+            "export type CancelJobResponse =",
+            "export type JobOutputPiece =",
+            "export type JobOutputPage =",
         ] {
             assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
         }

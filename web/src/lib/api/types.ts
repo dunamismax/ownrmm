@@ -1859,3 +1859,577 @@ time_source: InventoryTimeSource,
  * Server receipt time of the `software` section in Unix milliseconds (IN-10).
  */
 received_at_ms: number, };
+
+export type Interpreter = "powershell" | "cmd" | "bash" | "sh" | "zsh" | "python3" | "osascript";
+
+export type Stream = "stdout" | "stderr";
+
+export type ScriptLibrary = "global" | "tenant";
+
+export type ParameterType = "string" | "integer" | "boolean" | "choice";
+
+export type ScriptParameter = { 
+/**
+ * Environment variable name (PR-71; never a PR-150 reserved name).
+ */
+name: string, 
+/**
+ * Declared value type.
+ */
+type: ParameterType, 
+/**
+ * Human-readable description (0..=256 UTF-8 bytes, no NUL).
+ */
+description: string, 
+/**
+ * Whether callers must supply a value (or a non-secret `default` must exist).
+ */
+required: boolean, 
+/**
+ * Whether values are secret (`PR-144`, `TM-50`: sealed at rest, audited by name only).
+ * Secret parameters may not declare a `default`.
+ */
+secret: boolean, 
+/**
+ * Optional default value (forbidden when `secret` is `true`).
+ */
+default?: string | null, 
+/**
+ * Inclusive lower bound for `integer` parameters (forbidden for other types).
+ */
+min?: number | null, 
+/**
+ * Inclusive upper bound for `integer` parameters (forbidden for other types; `min <= max`).
+ */
+max?: number | null, 
+/**
+ * Maximum UTF-8 byte length for `string` parameters (`1..=4096`, forbidden for other types).
+ */
+max_len?: number | null, 
+/**
+ * Allowed values for `choice` parameters (`1..=64` distinct values, forbidden for other types).
+ */
+choices?: Array<string> | null, };
+
+export type CreateScriptRequest = { 
+/**
+ * Script name: 1 to 128 UTF-8 bytes, trimmed, no control characters.
+ */
+name: string, 
+/**
+ * Script description: 0 to 2,048 UTF-8 bytes, no NUL.
+ */
+description: string, 
+/**
+ * Interpreter that runs version 1.
+ */
+interpreter: Interpreter, 
+/**
+ * Script text: at most 262,144 UTF-8 bytes, no NUL.
+ */
+body: string, 
+/**
+ * Declared typed parameters (at most 64; none reserved by PR-150).
+ */
+parameters: Array<ScriptParameter>, 
+/**
+ * Allowed operating-system families (non-empty, compatible with `interpreter`).
+ */
+os_families: Array<OsFamily>, 
+/**
+ * Default timeout in seconds (1..=86,400).
+ */
+timeout_s: number, 
+/**
+ * Default output cap in bytes (0..=262,144).
+ */
+output_cap_bytes: number, };
+
+export type CreateScriptVersionRequest = { 
+/**
+ * Interpreter that runs this version.
+ */
+interpreter: Interpreter, 
+/**
+ * Script text: at most 262,144 UTF-8 bytes, no NUL.
+ */
+body: string, 
+/**
+ * Declared typed parameters (at most 64; none reserved by PR-150).
+ */
+parameters: Array<ScriptParameter>, 
+/**
+ * Allowed operating-system families (non-empty, compatible with `interpreter`).
+ */
+os_families: Array<OsFamily>, 
+/**
+ * Default timeout in seconds (1..=86,400).
+ */
+timeout_s: number, 
+/**
+ * Default output cap in bytes (0..=262,144).
+ */
+output_cap_bytes: number, };
+
+export type SetScriptApprovalRequest = { 
+/**
+ * Whether technicians may read and run this script version.
+ */
+approved_for_technicians: boolean, };
+
+export type ScriptInfo = { 
+/**
+ * The script's identifier.
+ */
+id: string, 
+/**
+ * Which library holds this script.
+ */
+library: ScriptLibrary, 
+/**
+ * Unique name within its library.
+ */
+name: string, 
+/**
+ * Description.
+ */
+description: string, 
+/**
+ * Author operator.
+ */
+created_by: string, 
+/**
+ * Creation time in Unix milliseconds.
+ */
+created_ms: number, 
+/**
+ * When archived, or `null` if active.
+ */
+archived_ms: number | null, };
+
+export type ScriptVersionInfo = { 
+/**
+ * Version identifier.
+ */
+id: string, 
+/**
+ * Parent script identifier.
+ */
+script_id: string, 
+/**
+ * Which library holds this version.
+ */
+library: ScriptLibrary, 
+/**
+ * Monotonic version number starting at 1.
+ */
+version: number, 
+/**
+ * Interpreter.
+ */
+interpreter: Interpreter, 
+/**
+ * Script body text.
+ */
+body: string, 
+/**
+ * Lowercase hex SHA-256 of `body`.
+ */
+body_sha256: string, 
+/**
+ * Declared typed parameters.
+ */
+parameters: Array<ScriptParameter>, 
+/**
+ * Allowed operating-system families.
+ */
+os_families: Array<OsFamily>, 
+/**
+ * Default timeout in seconds.
+ */
+timeout_s: number, 
+/**
+ * Default output cap in bytes.
+ */
+output_cap_bytes: number, 
+/**
+ * Whether technicians may read and run this version.
+ */
+approved_for_technicians: boolean, 
+/**
+ * Operator who approved this version, or `null`.
+ */
+approved_by: string | null, 
+/**
+ * Approval time in Unix milliseconds, or `null`.
+ */
+approved_ms: number | null, 
+/**
+ * Author operator.
+ */
+created_by: string, 
+/**
+ * Creation time in Unix milliseconds.
+ */
+created_ms: number, };
+
+export type CreatedScript = { 
+/**
+ * The newly created script header.
+ */
+script: ScriptInfo, 
+/**
+ * Its initial unapproved version 1.
+ */
+version: ScriptVersionInfo, };
+
+export type JobState = "queued" | "sent" | "acknowledged" | "granted" | "running" | "finished" | "timed_out" | "cancelled" | "failed_to_start" | "interrupted" | "expired" | "refused" | "lost" | "revoked";
+
+export type RunLibraryScriptRequest = { 
+/**
+ * Client-generated idempotency key (UUID, `PR-16`, `PR-158`).
+ */
+request_id: string, 
+/**
+ * Whether `script_version_id` names a version in this tenant's library or the global library.
+ */
+library: ScriptLibrary, 
+/**
+ * Pinned script version identifier (MT-99).
+ */
+script_version_id: string, 
+/**
+ * Distinct active target device identifiers in this tenant (`1..=100`).
+ */
+device_ids: Array<string>, 
+/**
+ * Parameter values keyed by declared parameter name (public and secret alike; split by the version's
+ * parameter declarations so secrets are sealed and audited by name only, PR-144 / TM-50).
+ */
+parameters: { [key in string]: string }, 
+/**
+ * Optional timeout override in seconds (`1..=86,400`), or `null` to use the version's default.
+ */
+timeout_s: number | null, 
+/**
+ * Optional output cap override in bytes (`0..=262,144`), or `null` to use the version's default.
+ */
+output_cap_bytes: number | null, 
+/**
+ * How long the queued jobs stay eligible in seconds (`60..=2,592,000`), or `null` for 24 hours.
+ */
+expires_in_s: number | null, };
+
+export type RunAdHocScriptRequest = { 
+/**
+ * Client-generated idempotency key (UUID, `PR-16`, `PR-158`).
+ */
+request_id: string, 
+/**
+ * Distinct active target device identifiers in this tenant (`1..=100`).
+ */
+device_ids: Array<string>, 
+/**
+ * Interpreter.
+ */
+interpreter: Interpreter, 
+/**
+ * Script body: at most 262,144 UTF-8 bytes, no NUL.
+ */
+body: string, 
+/**
+ * Positional arguments (must be empty for `powershell` and `cmd` on Windows, PR-135).
+ */
+args: Array<string>, 
+/**
+ * Environment variables (public and secret together; none may use a PR-150 reserved name).
+ */
+env: { [key in string]: string }, 
+/**
+ * Names in `env` whose values are secret (`PR-144`, `TM-50`: sealed at rest, audited by name only).
+ */
+secret_env: Array<string>, 
+/**
+ * Optional standard input encoded as unpadded base64url (at most 65,536 decoded bytes, PR-71), or `null`.
+ */
+stdin: string | null, 
+/**
+ * Timeout in seconds (`1..=86,400`).
+ */
+timeout_s: number, 
+/**
+ * Output cap in bytes (`0..=262,144`).
+ */
+output_cap_bytes: number, 
+/**
+ * How long the queued jobs stay eligible in seconds (`60..=2,592,000`), or `null` for 24 hours.
+ */
+expires_in_s: number | null, };
+
+export type JobSummary = { 
+/**
+ * The job's identifier.
+ */
+id: string, 
+/**
+ * Target device identifier.
+ */
+device_id: string, 
+/**
+ * Operator who created the job.
+ */
+author_operator_id: string, 
+/**
+ * Pinned tenant script version, or `null`.
+ */
+tenant_script_version_id: string | null, 
+/**
+ * Pinned global script version, or `null`.
+ */
+global_script_version_id: string | null, 
+/**
+ * Operator request idempotency key, or `null`.
+ */
+request_id: string | null, 
+/**
+ * Current job state (`PR-155`).
+ */
+state: JobState, 
+/**
+ * Interpreter.
+ */
+interpreter: Interpreter, 
+/**
+ * Lowercase hex SHA-256 of the script body.
+ */
+body_sha256: string, 
+/**
+ * Timeout in seconds.
+ */
+timeout_s: number, 
+/**
+ * Output cap in bytes.
+ */
+output_cap_bytes: number, 
+/**
+ * Creation timestamp (Unix ms).
+ */
+created_ms: number, 
+/**
+ * Expiry timestamp (Unix ms).
+ */
+expires_ms: number, 
+/**
+ * Process start timestamp (Unix ms), or `null`.
+ */
+started_ms: number | null, 
+/**
+ * Final completion timestamp (Unix ms), or `null`.
+ */
+finished_ms: number | null, 
+/**
+ * Cancellation request timestamp (Unix ms), or `null`.
+ */
+cancelled_ms: number | null, 
+/**
+ * Process exit code, or `null`.
+ */
+exit_code: number | null, 
+/**
+ * Stored output bytes on the server.
+ */
+output_kept_bytes: number, 
+/**
+ * Server-computed lowercase hex SHA-256 of stored output bytes (PR-129), or `null`.
+ */
+output_sha256: string | null, 
+/**
+ * Whether server-computed output hash or count differed from the agent's report (PR-129).
+ */
+output_mismatch: boolean, };
+
+export type JobInfo = { 
+/**
+ * Declared secret parameter names only (never values, PR-144 / TM-50).
+ */
+secret_env: Array<string>, 
+/**
+ * When offered to the device, or `null`.
+ */
+sent_ms: number | null, 
+/**
+ * When acknowledged by the device, or `null`.
+ */
+acknowledged_ms: number | null, 
+/**
+ * When the single-use start grant was recorded, or `null` (PR-153).
+ */
+granted_ms: number | null, 
+/**
+ * Operator who requested cancellation, or `null` (PR-156).
+ */
+cancelled_by: string | null, 
+/**
+ * When cancellation was resolved, or `null` (PR-148, PR-156).
+ */
+cancel_resolved_ms: number | null, 
+/**
+ * When the agent's `job.result` was recorded, or `null`.
+ */
+result_received_ms: number | null, 
+/**
+ * When restore quarantine ended the job as `lost`, or `null` (PR-148).
+ */
+restore_lost_ms: number | null, 
+/**
+ * Agent refusal reason when `state == "refused"`, or `null`.
+ */
+refusal_reason: string | null, 
+/**
+ * Total output bytes produced by the job, or `null`.
+ */
+output_bytes: number | null, 
+/**
+ * Agent-reported lowercase hex SHA-256 of kept output bytes, or `null`.
+ */
+agent_output_sha256: string | null, 
+/**
+ * The job's identifier.
+ */
+id: string, 
+/**
+ * Target device identifier.
+ */
+device_id: string, 
+/**
+ * Operator who created the job.
+ */
+author_operator_id: string, 
+/**
+ * Pinned tenant script version, or `null`.
+ */
+tenant_script_version_id: string | null, 
+/**
+ * Pinned global script version, or `null`.
+ */
+global_script_version_id: string | null, 
+/**
+ * Operator request idempotency key, or `null`.
+ */
+request_id: string | null, 
+/**
+ * Current job state (`PR-155`).
+ */
+state: JobState, 
+/**
+ * Interpreter.
+ */
+interpreter: Interpreter, 
+/**
+ * Lowercase hex SHA-256 of the script body.
+ */
+body_sha256: string, 
+/**
+ * Timeout in seconds.
+ */
+timeout_s: number, 
+/**
+ * Output cap in bytes.
+ */
+output_cap_bytes: number, 
+/**
+ * Creation timestamp (Unix ms).
+ */
+created_ms: number, 
+/**
+ * Expiry timestamp (Unix ms).
+ */
+expires_ms: number, 
+/**
+ * Process start timestamp (Unix ms), or `null`.
+ */
+started_ms: number | null, 
+/**
+ * Final completion timestamp (Unix ms), or `null`.
+ */
+finished_ms: number | null, 
+/**
+ * Cancellation request timestamp (Unix ms), or `null`.
+ */
+cancelled_ms: number | null, 
+/**
+ * Process exit code, or `null`.
+ */
+exit_code: number | null, 
+/**
+ * Stored output bytes on the server.
+ */
+output_kept_bytes: number, 
+/**
+ * Server-computed lowercase hex SHA-256 of stored output bytes (PR-129), or `null`.
+ */
+output_sha256: string | null, 
+/**
+ * Whether server-computed output hash or count differed from the agent's report (PR-129).
+ */
+output_mismatch: boolean, };
+
+export type CreatedJobs = { 
+/**
+ * The request's idempotency key (PR-158).
+ */
+request_id: string, 
+/**
+ * Created jobs (or the exact jobs from the first call on an idempotent repeat), ordered by `device_id`.
+ */
+jobs: Array<JobSummary>, };
+
+export type CancelJobResponse = { 
+/**
+ * Updated job metadata.
+ */
+job: JobInfo, 
+/**
+ * Whether a `job.cancel` frame is still owed to the device (PR-156).
+ */
+cancel_owed: boolean, 
+/**
+ * `true` if this request recorded a new cancellation; `false` on an already-final or already-requested no-op.
+ */
+changed: boolean, };
+
+export type JobOutputPiece = { 
+/**
+ * Chunk identifier.
+ */
+id: string, 
+/**
+ * Byte offset of the first byte of this piece in the job's kept output.
+ */
+offset_bytes: number, 
+/**
+ * Which stream produced this piece (`stdout` or `stderr`).
+ */
+stream: Stream, 
+/**
+ * Raw chunk bytes encoded as unpadded base64url.
+ */
+data_b64: string, 
+/**
+ * Server receipt timestamp in Unix milliseconds.
+ */
+received_ms: number, };
+
+export type JobOutputPage = { 
+/**
+ * The job's identifier.
+ */
+job_id: string, 
+/**
+ * Stored chunks in ascending `offset_bytes` order.
+ */
+items: Array<JobOutputPiece>, 
+/**
+ * Next byte offset to pass as `?from_offset=...` when another page may follow, or `null`.
+ */
+next_offset: number | null, };
