@@ -56,7 +56,10 @@ fn mt_74_every_relation_is_listed_and_every_tenant_table_is_keyed_and_guarded() 
         .fetch_all(&mut admin)
         .await
         .expect("the partitions");
-        assert!(partitions.len() >= 8, "the migration makes five days and three months of partitions");
+        assert!(
+            partitions.len() >= 11,
+            "the migrations make five days of samples, three months of rollups, and three months of job_output"
+        );
 
         let mut guarded: Vec<(String, &str)> =
             TENANT_TABLES.iter().map(|table| ((*table).to_owned(), *table)).collect();
@@ -94,6 +97,7 @@ fn mt_74_every_relation_is_listed_and_every_tenant_table_is_keyed_and_guarded() 
                 )
                 .await;
                 let wanted = match *kind {
+                    "job_output" => "tenant_id,received_at,id",
                     "metric_samples" => "tenant_id,sampled_at,id",
                     "metric_rollups" => "tenant_id,hour,id",
                     _ => "tenant_id,id",

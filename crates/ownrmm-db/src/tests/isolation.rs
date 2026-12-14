@@ -17,6 +17,7 @@ const NO_DELETE: &[&str] = &[
     "audit_events",
     "device_keys",
     "enrollment_tokens",
+    "job_output",
     "tenant_script_versions",
     "tenant_settings",
     "tenants",
@@ -164,6 +165,10 @@ async fn the_api_reaches_only_its_own_tenant(db: &Db, admin: &mut PgConnection) 
     assert!(tx.device(&id(&fixture_id(2, 6))).await.expect("a lookup").is_some());
     assert_eq!(tx.job(&id(&fixture_id(1, 0x0b))).await.expect("a lookup"), None);
     assert!(tx.job(&id(&fixture_id(2, 0x0b))).await.expect("a lookup").is_some());
+    assert_eq!(tx.job_output(&id(&fixture_id(1, 0x0b)), 0, 10).await.expect("foreign output"), []);
+    let own_output = tx.job_output(&id(&fixture_id(2, 0x0b)), 0, 10).await.expect("own output");
+    assert_eq!(own_output.len(), 1);
+    assert_eq!(own_output.first().map(|c| c.data.as_slice()), Some(&b"ok"[..]));
     let entries = tx.audit_entries(0, 500).await.expect("the chain");
     assert_eq!(entries.len(), 1);
     assert_eq!(tx.audit_head().await.expect("the head").expect("exists").seq, 0);

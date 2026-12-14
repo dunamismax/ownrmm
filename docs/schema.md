@@ -2,7 +2,7 @@
 
 Every table, index and function in OwnRMM's PostgreSQL 18 database, and why each is there. The rules they follow are in [spec/multi-tenancy.md](spec/multi-tenancy.md) (`MT-n`); this file says what was built from them. The SQL itself is in `crates/ownrmm-db/migrations/`, and `ownrmm-db` is the only crate that holds SQL.
 
-**Status:** written 2026-12-10 for `P0.6`, with migrations 1 to 3. `P1.2a` added no table: it added the functions that read and write operators, credentials, sessions and tenant roles, and chose how a sealed value is sealed. `P1.2s` added no table and no migration either: it added the row locks a change holds on what its authority rests on, their order, and the transactions that only read ([Row locks and their order](#row-locks-and-their-order)). `P1.2w` changed two of those statements and nothing of the schema: an operator's row and a session's row are locked exclusively by everything that takes them. `P1.2q` added no table and no migration: it added the renewal's lock that waits for nothing, an awaited rollback on both kinds of transaction, and two lookups on the pool. `P1.2d` added migration 4 (`0004_ceremonies.sql`) for ceremonies, setup tokens and passkeys. `P1.3b` added migration 5 (`0005_site_admission.sql`): audit-throttling and negotiated-version columns on `devices`, keyset pagination indexes, updates to four `x_` functions, `REVOKE DELETE` on `enrollment_tokens`, MT-95 lock places 7, 10, 11 and 13, and the storage functions for sites, enrollment tokens, enrollment admission, devices, `duplicate_identity` alerts, tenant archiving and locked `super_admin` views. Nothing is deployed. A step that adds a table, an index or a function adds it here in the same commit, and to the lists in `crates/ownrmm-db/src/tests/mod.rs`, which the tests compare with the catalog.
+**Status:** written 2026-12-10 for `P0.6`, with migrations 1 to 3. `P1.2a` added no table: it added the functions that read and write operators, credentials, sessions and tenant roles, and chose how a sealed value is sealed. `P1.2s` added no table and no migration either: it added the row locks a change holds on what its authority rests on, their order, and the transactions that only read ([Row locks and their order](#row-locks-and-their-order)). `P1.2w` changed two of those statements and nothing of the schema: an operator's row and a session's row are locked exclusively by everything that takes them. `P1.2q` added no table and no migration: it added the renewal's lock that waits for nothing, an awaited rollback on both kinds of transaction, and two lookups on the pool. `P1.2d` added migration 4 (`0004_ceremonies.sql`) for ceremonies, setup tokens and passkeys. `P1.3b` added migration 5 (`0005_site_admission.sql`): audit-throttling and negotiated-version columns on `devices`, keyset pagination indexes, updates to four `x_` functions, `REVOKE DELETE` on `enrollment_tokens`, MT-95 lock places 7, 10, 11 and 13, and the storage functions for sites, enrollment tokens, enrollment admission, devices, `duplicate_identity` alerts, tenant archiving and locked `super_admin` views. `P1.4b` added migration 6 (`0006_job_output_partitioning.sql`): partitioned `job_output` by UTC month on `received_at` (MT-84), revoked `DELETE` as well as `UPDATE` on `job_output` from the web role (MT-20), extended `x_roll_partitions()` to create and drop `job_output_YYYYMM` partitions respecting `max(tenant_settings.output_retention_days)`, added `x_purge_expired_job_output(limit)` for exact-boundary retention across active and archived tenants (MT-97, MT-111), and added `TenantTx::job_output` and `maintenance::purge_expired_job_output`. Nothing is deployed. A step that adds a table, an index or a function adds it here in the same commit, and to the lists in `crates/ownrmm-db/src/tests/mod.rs`, which the tests compare with the catalog.
 
 Contents: [1. Roles](#1-roles) · [2. Conventions](#2-conventions) · [3. Platform tables](#3-platform-tables) · [4. Tenant-owned tables](#4-tenant-owned-tables) · [5. Functions](#5-functions) · [6. The audit chains](#6-the-audit-chains) · [7. The job queue](#7-the-job-queue) · [8. Metrics and their size](#8-metrics-and-their-size) · [9. Query plans at 1.0's size](#9-query-plans-at-10s-size) · [10. Migrations](#10-migrations) · [11. Tests and development databases](#11-tests-and-development-databases)
 
@@ -28,11 +28,11 @@ The web role's rights come from the owner's default privileges: `SELECT`, `INSER
 | `device_keys` | `DELETE` | A key stays taken for good, revoked or not (PR-36, PR-111) |
 | `enrollment_tokens` | `DELETE` | Token digests stay so a spent, expired or revoked token keeps answering with its refusal (PR-35, MT-104) |
 | `tenant_script_versions`, `global_script_versions` | `DELETE` | A version that ran must stay readable (MT-70) |
-| `job_output` | `UPDATE` | Stored output is never rewritten; retention deletes it |
+| `job_output` | `UPDATE`, `DELETE` | Stored output is never rewritten and is removed only past retention through `x_purge_expired_job_output` and `x_roll_partitions` (MT-20, MT-97, MT-111) |
 | `platform_state`, `platform_audit_chain_head` | `INSERT`, `DELETE` | A one-row table keeps its one row |
 | `sa_view_uses` | `UPDATE`, `DELETE` | A record of a cross-tenant read is not withdrawn |
 | `operator_setup_tokens` | `DELETE` | A setup token that is spent or replaced stays, so that a refusal can say which (OA-28) |
-| every partition of a metric table | everything | Rows are reached only through the parent (MT-84) |
+| every partition of a partitioned table (`metric_samples`, `metric_rollups`, `job_output`) | everything | Rows are reached only through the parent (MT-84) |
 
 The owner's default privileges on the host also withhold `EXECUTE` on functions from `PUBLIC`. The migrations grant it to the web role, function by function, and revoke it from `PUBLIC` themselves, so they do not depend on that.
 
@@ -193,7 +193,7 @@ Each has the keys and the policy of section 2. Only what is particular to a tabl
 | `device_tags` | Which tags a device carries | `UNIQUE (tenant_id, device_id, tag_id)`; `device_tags_tenant_tag` finds a tag's devices |
 | `tenant_scripts`, `tenant_script_versions` | A tenant's script library, shaped as the global one | `UNIQUE (tenant_id, name)`; `UNIQUE (tenant_id, script_id, version)` |
 | `jobs` | A job: one script on one device, at most once, with its own copy of the script, its state and its result (section 7) | section 7 |
-| `job_output` | A job's kept output in the pieces the agent sent (PR-86, PR-87) | `UNIQUE (tenant_id, job_id, offset_bytes)` reads it in order and refuses a piece twice |
+| `job_output` | A job's kept output in the pieces the agent sent (PR-86, PR-87), partitioned by UTC month on `received_at` (MT-84, Q-11, section 8) | `PRIMARY KEY (tenant_id, received_at, id)` (MT-84, also serves retention purges with partition pruning); `job_output_tenant_job_offset (tenant_id, job_id, offset_bytes)` reads a job's output in order (exact-offset monotonicity is enforced under the job row's exclusive lock, PR-87, PR-156); `offset_bytes + octet_length(data) <= 262144` |
 | `policies` | A named, versioned document for one family (MT-49) | `UNIQUE (tenant_id, family, name)`; `UNIQUE (tenant_id, id, family)` is what an assignment references, so its family is its policy's |
 | `policy_assignments` | A policy given to one target at one level (MT-50). A `CHECK` holds the target to its level | Five partial unique indexes, one for each level, make "a target has at most one assignment for each family" (MT-51) a constraint; `policy_assignments_tenant_policy` finds a policy's assignments |
 | `compiled_policies` | A device's current effective policy: the exact bytes sent and their hash, and the global and built-in versions it was compiled from (MT-60 to MT-62, MT-86) | `UNIQUE (tenant_id, device_id)` |
@@ -226,7 +226,8 @@ The functions below are **the complete list of ways the web role reaches across 
 | `x_due_recompile(limit)` | MT-41, MT-86 | `(tenant_id, id)` of devices with no compiled policy, or one older than the global policy or the built-in defaults. Not a revoked device |
 | `x_sa_tenants(operator_id, after_name, after_id, limit)` | MT-44 | Every tenant with its counts of sites and active devices, 200 at most, ordered `(name, id)`. When `after_id` is given and `after_name` is null, resolves the cursor tenant's name by id and returns empty if missing. Raises `42501` unless the operator is an active `super_admin` |
 | `x_sa_devices(operator_id, include_revoked, after_id, limit)` | MT-44 | One fleet table over the tenants that are not archived, 200 at most, ordered by `device_id`, optionally including revoked devices. Raises `42501` likewise |
-| `x_roll_partitions()` | MT-84 | How many partitions it made or dropped (section 8). The one function that runs DDL |
+| `x_purge_expired_job_output(limit)` | MT-97, MT-111 | How many expired `job_output` rows it deleted (0..=10,000 per call). Covers active and archived tenants alike, using each tenant's `tenant_settings.output_retention_days` as exact 24-hour multiples on the database's clock (`received_at <= now() - output_retention_days * 24h`); preserves `jobs` (`output_sha256`) and both audit chains (section 8) |
+| `x_roll_partitions()` | MT-84 | How many partitions it made or dropped for `metric_samples`, `metric_rollups` and `job_output` (section 8). The one function that runs DDL |
 
 Each sweep claims up to `limit` rows (500 at most) with `FOR UPDATE SKIP LOCKED`, gives each a lease of five minutes, and returns, in one statement that commits before any pair is handled. Every sweep skips an archived tenant. The sweep for due schedules arrives with their table (`P2.7`).
 
@@ -270,6 +271,41 @@ A job's states are those of PR-77 and PR-139: `queued`, `sent`, `acknowledged`, 
 | **Metrics at 1.0's size** | | **about 23 GB** |
 
 That is far more than everything else in the database, and it is on a host that other sites share (R-9). More than half of each row is keys and index entries. `P2.6`, which builds metrics, should decide before it writes a row whether the key can be the natural one, `(tenant_id, device_id, sampled_at)`, with no `id` column and no second index: that roughly halves the size, and needs MT-84 reworded first. Whether Q-12's retention stands at this size is Q-41 in `BUILD.md`.
+
+### Job output and its size
+
+`P1.4b` (`0006_job_output_partitioning.sql`; MT-84, MT-97, MT-111, Q-11, TM-35, TM-53). `job_output` stores script output pieces (1 to 16,384 bytes per wire piece, capped at 262,144 bytes per job, Q-11, PR-70, PR-86) for each tenant's `tenant_settings.output_retention_days` (default 90 days; range 1..=3,650 days).
+
+**Decision: partition `job_output` by UTC month on `received_at`.** Measured on PostgreSQL 18.7 (the owner's Mac, 2026-12-14) before `job_output` held data, comparing the original unpartitioned table (3 indexes: `pkey(id)`, `UNIQUE(tenant_id, id)`, `UNIQUE(tenant_id, job_id, offset_bytes)`) against monthly range partitioning under MT-84 (2 indexes: `PRIMARY KEY (tenant_id, received_at, id)` and `job_output_tenant_job_offset (tenant_id, job_id, offset_bytes)`):
+
+- **Per-row storage measured:**
+  - *Compressible structured text* (120,000 rows × 4,213 B average raw PowerShell log lines across 4 months): compressed inline by PostgreSQL TOAST to 248 B/row heap + 119 B/row indexes = **368 B/row** partitioned (42.09 MiB total vs 47.41 MiB unpartitioned — **28.5% smaller indexes**: 13.61 MiB vs 19.03 MiB).
+  - *Incompressible 4 KiB chunks* (5,000 rows × 4,096 B raw random bytes): 126 B/row heap + 5,543 B/row TOAST+TOAST-index + 146 B/row indexes = **5,815 B/row** (~1.42× raw payload).
+  - *Incompressible 16 KiB full-cap chunks* (2,000 rows × 16,384 B raw random bytes): 127 B/row heap + 17,138 B/row TOAST+TOAST-index + 156 B/row indexes = **17,420 B/row** (~1.06× raw payload, ~272.2 KiB per 256 KiB full-cap job).
+- **Retiring one month (31,079 rows of 4.2 KiB text):**
+  - *Unpartitioned `DELETE` + `VACUUM ANALYZE`:* **2.44 MiB of WAL** (1,745,616 B `DELETE` + 813,504 B `VACUUM`) and **0 bytes reclaimed to the OS** (`49,709,056 B` → `49,717,248 B`). A noisy month or full-cap fleet burst permanently expands heap, TOAST and index files on the shared host (R-15) unless `VACUUM FULL` takes an `ACCESS EXCLUSIVE` lock with 2× free disk space.
+  - *Monthly partitioned `DETACH PARTITION` + `DROP TABLE`:* **7.0 KiB of WAL** (7,176 B measured on `DROP TABLE` — **~357× less WAL**), zero vacuum work, and **10.88 MiB (25.9%) returned to the OS immediately** (`44,130,304 B` → `32,718,848 B`). Detaching from the parent before dropping keeps parent-before-child lock order consistent with queries through `app.job_output`.
+
+**Projected size at 2,500 devices with 90 days kept (Q-11):**
+
+| Workload (2,500 devices, 90 days) | Jobs / 90 d | Rows / 90 d | Compressible text (368 B/row) | Incompressible 4 KiB (5,815 B/row) |
+| --- | --- | --- | --- | --- |
+| Baseline: 4 jobs/device/day (10,000/day), 8 KiB in 2 × 4 KiB chunks | 900,000 | 1.80 million (600,000/month) | ~632 MiB (~211 MiB/month) | ~9.75 GiB (~3.25 GiB/month) |
+| Heavy: 12 jobs/device/day (30,000/day), 8 KiB in 2 × 4 KiB chunks | 2.70 million | 5.40 million (1.80 million/month) | ~1.85 GiB (~632 MiB/month) | ~29.2 GiB (~9.75 GiB/month) |
+| Single fleet-wide 256 KiB cap burst (16 × 16 KiB chunks/device) | 2,500 | 40,000 | — | ~665 MiB (17,420 B/row) |
+
+**Two-tier retention design (MT-84, MT-97, MT-111):**
+
+1. *Whole expired months (`app.x_roll_partitions()`):* creates `job_output_YYYYMM` for last month through next month (`-1..1`), each with RLS enabled, `tenant_isolation` policy, and `REVOKE ALL` from the web role. Drops `job_output_YYYYMM` strictly older than that window (`2..180` months back, covering the 3,650-day maximum setting plus 5 years of downtime) whenever the partition's UTC upper bound is `<= now() - (max_retention_days * 24 hours)`, where `max_retention_days` is `greatest(coalesce(max(output_retention_days), 90), 1)` across all rows of `app.tenant_settings` (active and archived tenants alike). Calling `roll_partitions` first ensures whole expired months (including after a restore or outage) drop in O(1) before row-level purging runs.
+2. *Exact retention boundary (`app.x_purge_expired_job_output(limit)`):* enforces Q-11's exact cutoff (`received_at <= now() - (ts.output_retention_days * interval '24 hours')`, exact 24-hour multiples independent of session time zone) inside every remaining partition — including the oldest remaining partition straddling the 90-day boundary and tenants with shorter retention than the instance maximum — for **both active and archived tenants**. Deletes up to `limit` rows (clamped to `0..=10,000`, `OUTPUT_PURGE_BATCH`) per call using a `MATERIALIZED` CTE (`ORDER BY received_at, id LIMIT remaining FOR UPDATE OF o SKIP LOCKED`), returning the deleted count and touching no other table (`jobs.output_sha256`, `jobs.output_bytes`, `jobs.output_kept_bytes`, `audit_events` and `platform_audit_events` stay untouched). Both `UPDATE` and `DELETE` on `app.job_output` are revoked from the web role (MT-20); archived tenants remain read-only through `TenantScope` (MT-7, MT-97).
+3. *Restored data before reopening access (TM-53):* `ownrmm_db::maintenance::purge_expired_job_output` runs as the migration role (becoming the owner) before listeners reopen: it calls `app.x_roll_partitions()` and drains `app.x_purge_expired_job_output` in bounded batches until `0`.
+
+**Query plans** (`tests::output_retention::mt_84_mt_111_job_output_plans_and_constraints_hold`, 12,000 chunks across 4 populated monthly partitions plus an empty next-month partition, PostgreSQL 18.7 on the owner's Mac, 2026-12-14):
+
+| Statement | Plan | Buffers hit |
+| --- | --- | --- |
+| `TenantTx::job_output` (`WHERE tenant_id = $1 AND job_id = $2 AND offset_bytes >= $3 ORDER BY offset_bytes LIMIT 1000`) | `Index Scan using job_output_YYYYMM_tenant_id_job_id_offset_bytes_idx` on all 4 populated partitions (RLS reduced to `One-Time Filter`); 0-buffer scan on empty next-month partition | 15 |
+| `x_purge_expired_job_output` full `WITH due AS MATERIALIZED (...) DELETE FROM app.job_output ...` (batch of 100) | `Subplans Removed: 4` on **both** `CTE due` (`Index Scan using job_output_YYYYMM_pkey`, no sort) and the outer `DELETE` target (`Delete on job_output_YYYYMM` only; all 4 newer partitions pruned and unlocked) | 126 (`CTE due`) / 725 total |
 
 ## 9. Query plans at 1.0's size
 
@@ -327,6 +363,7 @@ Forward-only, in `crates/ownrmm-db/migrations/`, embedded in the build and appli
 | `0003_cross_tenant.sql` | The ten `x_` functions, and the first partitions |
 | `0004_ceremonies.sql` | `operator_setup_tokens` and `ceremonies`; a passkey's backup flags and tighter limits; `UNIQUE (id, operator_id)` on `sessions` |
 | `0005_site_admission.sql` | `devices` audit-throttling and `last_protocol_version` columns; keyset indexes (`enrollment_tokens_tenant_created`, `devices_tenant_hostname_id` superseding `devices_tenant_hostname`, `devices_tenant_null_hostname_id`); updated `x_device_tenant`, `x_presence_flush`, `x_sa_tenants`, `x_sa_devices`; `REVOKE DELETE` on `enrollment_tokens` |
+| `0006_job_output_partitioning.sql` | Monthly range-partitioned `job_output` on `received_at` (`PRIMARY KEY (tenant_id, received_at, id)`, `job_output_tenant_job_offset`, `job_output_offset_end_range`); `REVOKE UPDATE, DELETE` on `job_output` from `<db>_web`; updated `x_roll_partitions()` rolling `job_output_YYYYMM` partitions; `x_purge_expired_job_output(integer)` for active and archived tenant retention (MT-84, MT-97, MT-111) |
 
 The query macros in `ownrmm-db` are checked against this schema at build time. The answers are kept in `.sqlx/`, so a build needs no database; `scripts/sqlx-prepare.sh` rewrites them after a query or a migration changes, and CI runs it with `--check`.
 

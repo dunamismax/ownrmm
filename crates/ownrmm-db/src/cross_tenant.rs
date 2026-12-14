@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
+use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
 
 use crate::audit::AuditRecord;
@@ -24,6 +25,9 @@ pub const TENANTS_PAGE: u32 = 100;
 
 /// Default page size for `GET /api/v1/fleet/devices` (MT-103).
 pub const FLEET_PAGE: u32 = 100;
+
+/// Maximum `job_output` rows deleted per call to [`purge_expired_job_output`] (MT-23, MT-111).
+pub const OUTPUT_PURGE_BATCH: u32 = 10_000;
 
 /// A tenant an operator may open, and the role they hold there (MT-37).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,8 +212,9 @@ pub async fn due_recompile(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
     Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
 }
 
-/// MT-84: makes the metric tables' partitions ahead of time and drops the ones past their retention (Q-12).
-/// The server calls it when it starts and once a day. Returns how many partitions it made or dropped.
+/// MT-84: makes the partitioned tables' (`metric_samples`, `metric_rollups`, `job_output`) partitions ahead
+/// of time and drops the ones past their retention (Q-11, Q-12). The server calls it when it starts and once
+/// a day. Returns how many partitions it made or dropped.
 ///
 /// # Errors
 ///
@@ -217,6 +222,42 @@ pub async fn due_recompile(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
 pub async fn roll_partitions(db: &Db) -> Result<u32, Error> {
     let changed = sqlx::query_scalar!(r#"SELECT app.x_roll_partitions() AS "changed!""#).fetch_one(&db.pool).await?;
     u32::try_from(changed).map_err(|_| Error::new(ErrorKind::Invalid, "a stored number is negative"))
+}
+
+/// Calls `app.x_roll_partitions()` on an existing connection (used by `maintenance` to keep every `app.x_*`
+/// invocation inside this module per MT-35).
+pub(crate) async fn roll_partitions_on(connection: &mut PgConnection) -> Result<u32, Error> {
+    let changed =
+        sqlx::query_scalar!(r#"SELECT app.x_roll_partitions() AS "changed!""#).fetch_one(&mut *connection).await?;
+    u32::try_from(changed).map_err(|_| Error::new(ErrorKind::Invalid, "a stored number is negative"))
+}
+
+/// MT-97, MT-111: deletes up to `limit` (at most [`OUTPUT_PURGE_BATCH`]) expired `job_output` rows across all
+/// tenants — active and archived alike — honoring each tenant's `output_retention_days` (default 90 days,
+/// Q-11) on the database's clock. Preserves `jobs` (including `output_sha256`) and both audit chains.
+///
+/// Call [`roll_partitions`] first so whole expired monthly partitions are dropped in O(1), then call this
+/// function in a loop until it returns `0`.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn purge_expired_job_output(db: &Db, limit: u32) -> Result<u64, Error> {
+    let clamped = i32::try_from(limit.min(OUTPUT_PURGE_BATCH)).unwrap_or(10_000);
+    let deleted = sqlx::query_scalar!(r#"SELECT app.x_purge_expired_job_output($1) AS "deleted!""#, clamped)
+        .fetch_one(&db.pool)
+        .await?;
+    convert::unsigned(i64::from(deleted))
+}
+
+/// Calls `app.x_purge_expired_job_output($1)` on an existing connection (used by `maintenance` to keep every
+/// `app.x_*` invocation inside this module per MT-35).
+pub(crate) async fn purge_expired_job_output_on(connection: &mut PgConnection, limit: u32) -> Result<u64, Error> {
+    let clamped = i32::try_from(limit.min(OUTPUT_PURGE_BATCH)).unwrap_or(10_000);
+    let deleted = sqlx::query_scalar!(r#"SELECT app.x_purge_expired_job_output($1) AS "deleted!""#, clamped)
+        .fetch_one(&mut *connection)
+        .await?;
+    convert::unsigned(i64::from(deleted))
 }
 
 /// One tenant in a `super_admin`'s list of all of them (MT-44).

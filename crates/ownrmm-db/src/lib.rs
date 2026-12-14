@@ -48,7 +48,7 @@ pub use enrollment::{
     EnrollmentTokenRecord, LockedEnrollmentToken, NewEnrollmentToken, RevokedEnrollmentToken,
 };
 pub use error::{Error, ErrorKind};
-pub use jobs::{Job, JobState, NewJob};
+pub use jobs::{JOB_OUTPUT_PAGE, Job, JobOutputChunk, JobState, NewJob};
 pub use migrate::migrate;
 pub use platform::PlatformTx;
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};

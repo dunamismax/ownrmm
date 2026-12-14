@@ -1,5 +1,7 @@
-//! Maintenance that reads across tenants as the owner: run by the instance's administrator, on the server,
-//! through `ownrmm-cli`, never by the running server (MT-22).
+//! Maintenance across tenants as the owner: run by the instance's administrator on the server through
+//! `ownrmm-cli`, never by the running server (MT-22). Read-only checks (verifying audit chains) run in one
+//! `READ ONLY` snapshot; pre-reopen retention reconciliation after a restore (MT-111, TM-53) delegates to
+//! `crate::cross_tenant` (`app.x_roll_partitions` and `app.x_purge_expired_job_output`).
 
 use std::str::FromStr;
 
@@ -10,6 +12,7 @@ use sqlx::types::Uuid;
 
 use crate::audit::{self, Row};
 use crate::convert;
+use crate::cross_tenant;
 use crate::error::{Error, ErrorKind};
 use crate::migrate::become_owner;
 
@@ -191,4 +194,72 @@ pub fn migrate_blocking(url: &str) -> Result<(), Error> {
         .build()
         .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
         .block_on(crate::migrate(url))
+}
+
+/// Summary of a maintenance job-output retention run (MT-22, MT-84, MT-97, MT-111, Q-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputRetentionReport {
+    /// Partitions created or dropped by `app.x_roll_partitions()`.
+    pub partitions_changed: u32,
+    /// Total expired `job_output` rows deleted across all batches (active and archived tenants).
+    pub rows_deleted: u64,
+    /// Number of non-zero purge batches executed.
+    pub batches: u32,
+}
+
+/// Runs job-output retention as the migration role (becoming the owner): rolls monthly partitions first so
+/// whole expired months drop in O(1), then drains expired boundary rows in bounded batches of at most
+/// `batch_limit` (clamped to `1..=OUTPUT_PURGE_BATCH`) until none remain (MT-84, MT-97, MT-111, Q-11).
+///
+/// Intended for pre-reopen restore reconciliation (TM-53) before operator and agent access is reopened,
+/// preserving `jobs.output_sha256` and both audit chains.
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] when `batch_limit == 0`, [`ErrorKind::Unavailable`] for a bad URL, or a database
+/// error.
+pub async fn purge_expired_job_output(url: &str, batch_limit: u32) -> Result<OutputRetentionReport, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    purge_expired_job_output_with(options, batch_limit).await
+}
+
+pub(crate) async fn purge_expired_job_output_with(
+    options: PgConnectOptions,
+    batch_limit: u32,
+) -> Result<OutputRetentionReport, Error> {
+    if batch_limit == 0 {
+        return Err(Error::new(ErrorKind::Invalid, "a purge batch limit must be at least 1"));
+    }
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+
+    let partitions_changed = cross_tenant::roll_partitions_on(&mut connection).await?;
+
+    let mut rows_deleted = 0u64;
+    let mut batches = 0u32;
+    loop {
+        let deleted = cross_tenant::purge_expired_job_output_on(&mut connection, batch_limit).await?;
+        if deleted == 0 {
+            break;
+        }
+        rows_deleted = rows_deleted.saturating_add(deleted);
+        batches = batches.saturating_add(1);
+    }
+
+    connection.close().await?;
+    Ok(OutputRetentionReport { partitions_changed, rows_deleted, batches })
+}
+
+/// [`purge_expired_job_output`] for a caller with no async runtime of its own: `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`purge_expired_job_output`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn purge_expired_job_output_blocking(url: &str, batch_limit: u32) -> Result<OutputRetentionReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(purge_expired_job_output(url, batch_limit))
 }

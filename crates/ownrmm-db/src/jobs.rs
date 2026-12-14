@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ownrmm_proto::encoding::{Id, sha256};
-use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::job::{Interpreter, Stream};
 use ownrmm_proto::json::{self, Value};
 
 use crate::authority::{Hold, ONE, Place};
@@ -92,6 +92,46 @@ const fn interpreter_name(interpreter: Interpreter) -> &'static str {
         Interpreter::Zsh => "zsh",
         Interpreter::Python3 => "python3",
         Interpreter::Osascript => "osascript",
+    }
+}
+
+fn parse_stream(text: &str) -> Result<Stream, Error> {
+    match text {
+        "stdout" => Ok(Stream::Stdout),
+        "stderr" => Ok(Stream::Stderr),
+        _ => Err(Error::new(ErrorKind::Invalid, "a stored output stream is not known")),
+    }
+}
+
+/// Maximum `job_output` chunks returned by one call to [`TenantTx::job_output`] (PR-90).
+pub const JOB_OUTPUT_PAGE: u32 = 1_000;
+
+/// One stored piece of a job's output (PR-86, PR-87).
+///
+/// `Debug` omits the raw `data` bytes because script output may hold personal or clinical data (Q-11).
+#[derive(Clone, PartialEq, Eq)]
+pub struct JobOutputChunk {
+    /// Its identifier.
+    pub id: Id,
+    /// Byte offset of the first byte of `data` in the job's kept output.
+    pub offset_bytes: u64,
+    /// Which stream produced this piece.
+    pub stream: Stream,
+    /// Raw output bytes (data from an endpoint, never markup, PR-91).
+    pub data: Vec<u8>,
+    /// When the server received and stored this piece (milliseconds since epoch, PR-15).
+    pub received_ms: u64,
+}
+
+impl std::fmt::Debug for JobOutputChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobOutputChunk")
+            .field("id", &self.id)
+            .field("offset_bytes", &self.offset_bytes)
+            .field("stream", &self.stream)
+            .field("data_bytes", &self.data.len())
+            .field("received_ms", &self.received_ms)
+            .finish()
     }
 }
 
@@ -300,5 +340,49 @@ impl TenantTx {
             })
         })
         .transpose()
+    }
+
+    /// Reads a job's stored output chunks starting at or after `from_offset`, in ascending offset order,
+    /// bounded by `limit` (at most [`JOB_OUTPUT_PAGE`] chunks per call) (PR-86, PR-90).
+    ///
+    /// Works in both read-write and read-only (`begin_read`, archived tenant) transactions. Returns an empty
+    /// vector when the job has no stored output, belongs to another tenant, or its output has expired past
+    /// retention (Q-11, MT-111).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn job_output(&mut self, job: &Id, from_offset: u64, limit: u32) -> Result<Vec<JobOutputChunk>, Error> {
+        if limit == 0 || from_offset > 262_144 {
+            return Ok(Vec::new());
+        }
+        let offset = i64::try_from(from_offset)
+            .map_err(|_| Error::new(ErrorKind::Invalid, "an output offset is out of range"))?;
+        let capped = i64::from(limit.min(JOB_OUTPUT_PAGE));
+        let rows = sqlx::query!(
+            r#"SELECT id, offset_bytes, stream, data,
+                      (extract(epoch FROM received_at) * 1000)::bigint AS "received_ms!"
+               FROM app.job_output
+               WHERE tenant_id = $1 AND job_id = $2 AND offset_bytes >= $3
+               ORDER BY offset_bytes ASC
+               LIMIT $4"#,
+            self.tenant,
+            convert::uuid(job)?,
+            offset,
+            capped,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(JobOutputChunk {
+                    id: convert::id(row.id),
+                    offset_bytes: convert::unsigned(row.offset_bytes)?,
+                    stream: parse_stream(&row.stream)?,
+                    data: row.data,
+                    received_ms: convert::unsigned(row.received_ms)?,
+                })
+            })
+            .collect()
     }
 }

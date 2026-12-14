@@ -11,6 +11,7 @@ mod catalog;
 mod ceremonies;
 mod isolation;
 mod operators;
+mod output_retention;
 mod paths;
 mod platform;
 mod queue;
@@ -51,7 +52,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
 ];
 
 /// The tenant-owned tables that are partitioned by time (MT-84).
-pub(crate) const PARTITIONED_TABLES: &[&str] = &["metric_rollups", "metric_samples"];
+pub(crate) const PARTITIONED_TABLES: &[&str] = &["job_output", "metric_rollups", "metric_samples"];
 
 /// Every platform table (MT-10), and the migration tool's own.
 pub(crate) const PLATFORM_TABLES: &[&str] = &[
@@ -82,6 +83,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_enrollment_token_tenant",
     "x_operator_tenants",
     "x_presence_flush",
+    "x_purge_expired_job_output",
     "x_roll_partitions",
     "x_sa_devices",
     "x_sa_tenants",
