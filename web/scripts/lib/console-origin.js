@@ -20,6 +20,7 @@ import { answer, forward } from './forward.js';
 import { SECURITY_HEADERS } from './security-headers.js';
 
 export const HOST = '127.0.0.1';
+export const ORIGIN_HOST = 'localhost';
 
 export const UPSTREAM_VARIABLE = 'OWNRMM_OPERATOR_UPSTREAM';
 export const SECRET_VARIABLE = 'OWNRMM_OPERATOR_PROXY_SECRET';
@@ -177,4 +178,76 @@ export function readUpstream(env) {
 		);
 	}
 	return { host, port, secret };
+}
+
+/**
+ * Listens on IPv4 loopback (`127.0.0.1`) and, where IPv6 loopback is available, also on `::1` on
+ * the same port so `localhost` resolves without a connection refusal regardless of address order.
+ *
+ * @param {{ build: string, upstream?: Upstream | null, tls?: Tls | null, port?: number }} options
+ * @returns {Promise<{ port: number, origin: string, servers: import('node:http').Server[], close: () => Promise<void> }>}
+ */
+export async function startLoopbackOrigin({ build, upstream = null, tls = null, port = 0 }) {
+	const listenOnce = (
+		/** @type {import('node:http').Server} */ server,
+		/** @type {import('node:net').ListenOptions} */ opts
+	) =>
+		new Promise((resolvePort, reject) => {
+			const onError = (/** @type {Error} */ error) => {
+				server.off('listening', onListening);
+				reject(error);
+			};
+			const onListening = () => {
+				server.off('error', onError);
+				const address = server.address();
+				resolvePort(typeof address === 'object' && address ? address.port : (opts.port ?? 0));
+			};
+			server.once('error', onError);
+			server.once('listening', onListening);
+			server.listen(opts);
+		});
+
+	const closeServer = (/** @type {import('node:http').Server} */ server) =>
+		new Promise((done) => {
+			server.close(() => done(undefined));
+			server.closeAllConnections();
+		});
+
+	const attempts = port === 0 ? 5 : 1;
+	for (let attempt = 0; attempt < attempts; attempt += 1) {
+		const ipv4 = createConsoleOrigin({ build, upstream, tls });
+		const boundPort = await listenOnce(ipv4, { host: HOST, port });
+
+		const ipv6 = createConsoleOrigin({ build, upstream, tls });
+		try {
+			await listenOnce(ipv6, { host: '::1', port: boundPort, ipv6Only: true });
+			const servers = [ipv4, ipv6];
+			return {
+				port: boundPort,
+				origin: `${tls ? 'https' : 'http'}://${ORIGIN_HOST}:${boundPort}`,
+				servers,
+				async close() {
+					await Promise.all(servers.map(closeServer));
+				}
+			};
+		} catch (error) {
+			const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+			// Retry another ephemeral port if ::1 was taken by another process; if IPv6 loopback is
+			// unavailable on this host, continue on IPv4 alone.
+			if (port === 0 && code === 'EADDRINUSE' && attempt + 1 < attempts) {
+				await closeServer(ipv4);
+				continue;
+			}
+			const servers = [ipv4];
+			return {
+				port: boundPort,
+				origin: `${tls ? 'https' : 'http'}://${ORIGIN_HOST}:${boundPort}`,
+				servers,
+				async close() {
+					await Promise.all(servers.map(closeServer));
+				}
+			};
+		}
+	}
+	throw new Error('Could not bind a free loopback port');
 }

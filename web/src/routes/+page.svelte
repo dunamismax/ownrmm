@@ -1,85 +1,451 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { resolve } from '$app/paths';
-	import Wordmark from '#lib/design/Wordmark.svelte';
+	import type { Role, TenantInfo } from '#lib/api/types.ts';
+	import {
+		ConsoleApiError,
+		DuplicateSubmissionError,
+		RequestCancelledError
+	} from '#lib/console/api.ts';
+	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
+	import {
+		canCreateTenant,
+		canManageTenantRoles,
+		effectiveTenantRole,
+		roleLabel
+	} from '#lib/console/permissions.ts';
+	import SignInView from '#lib/console/SignInView.svelte';
+	import { consoleStore } from '#lib/console/store.svelte.ts';
 
-	// Set in the browser once the page's own script has run, so the browser tests can tell a
-	// working console from a prerendered page whose script the Content-Security-Policy refused.
 	let ready = $state(false);
+
+	// Create tenant form (super_admin only).
+	let newTenantName = $state('');
+	let creatingTenant = $state(false);
+	let tenantFormError = $state<string | null>(null);
+	let tenantFormSuccess = $state<string | null>(null);
+
+	// Selected tenant details (GET /api/v1/tenants/{tenant_id}).
+	let activeTenant = $state<TenantInfo | null>(null);
+	let loadingTenant = $state(false);
+	let tenantLoadError = $state<string | null>(null);
+
+	// Tenant role management form (super_admin or tenant_admin in selected tenant).
+	let roleEmail = $state('');
+	let roleChoice = $state<'tenant_admin' | 'technician' | 'auditor' | 'remove'>('technician');
+	let savingRole = $state(false);
+	let roleError = $state<string | null>(null);
+	let roleSuccess = $state<string | null>(null);
+
+	// Optional read-only session poll (GET /api/v1/session every 30s; never renews session per Q-45).
+	let pollingEnabled = $state(false);
+	let lastPollAt = $state<string | null>(null);
+	let tenantLoadSeq = 0;
+
+	const session = $derived(consoleStore.session);
+	const selectedTenantId = $derived(consoleStore.selectedTenantId);
+	const showCreateTenant = $derived(canCreateTenant(session));
+	const showManageRoles = $derived(canManageTenantRoles(session, selectedTenantId));
+	const selectedRole = $derived(effectiveTenantRole(session, selectedTenantId));
 
 	onMount(() => {
 		ready = true;
+		void consoleStore.ensureLoaded({ forceCheck: false });
 	});
+
+	// Clear all local state on sign-out and reload tenant details whenever the selected tenant changes.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in') {
+			tenantLoadSeq += 1;
+			activeTenant = null;
+			loadingTenant = false;
+			tenantLoadError = null;
+			newTenantName = '';
+			tenantFormError = null;
+			tenantFormSuccess = null;
+			roleEmail = '';
+			roleChoice = 'technician';
+			roleError = null;
+			roleSuccess = null;
+			pollingEnabled = false;
+			lastPollAt = null;
+			return;
+		}
+		const tenantId = selectedTenantId;
+		roleError = null;
+		roleSuccess = null;
+		const seq = ++tenantLoadSeq;
+		if (!tenantId) {
+			activeTenant = null;
+			loadingTenant = false;
+			tenantLoadError = null;
+			return;
+		}
+		loadingTenant = true;
+		tenantLoadError = null;
+		void consoleStore.api
+			.getTenant(tenantId)
+			.then((info) => {
+				if (seq === tenantLoadSeq && consoleStore.selectedTenantId === tenantId) {
+					activeTenant = info;
+				}
+			})
+			.catch((error) => {
+				if (error instanceof RequestCancelledError) return;
+				if (error instanceof ConsoleApiError && error.status === 401) return;
+				if (seq === tenantLoadSeq && consoleStore.selectedTenantId === tenantId) {
+					activeTenant = null;
+					tenantLoadError =
+						error instanceof ConsoleApiError ? error.message : 'Could not load tenant details.';
+				}
+			})
+			.finally(() => {
+				if (seq === tenantLoadSeq && consoleStore.selectedTenantId === tenantId) {
+					loadingTenant = false;
+				}
+			});
+	});
+
+	// Read-only polling timer: polls GET /api/v1/session ONLY; never calls POST /api/v1/session/activity.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in' || !pollingEnabled) return;
+		const id = window.setInterval(() => {
+			void consoleStore
+				.refreshSession()
+				.then((info) => {
+					if (info) lastPollAt = new Date().toLocaleTimeString();
+				})
+				.catch(() => {
+					// 401 signs out centrally via ConsoleStore.
+				});
+		}, 30_000);
+		return () => window.clearInterval(id);
+	});
+
+	async function handleCreateTenant(event: SubmitEvent) {
+		event.preventDefault();
+		if (creatingTenant) return;
+		tenantFormError = null;
+		tenantFormSuccess = null;
+		const name = newTenantName.trim();
+		if (name === '') {
+			tenantFormError = 'Enter a name for the new tenant.';
+			return;
+		}
+		creatingTenant = true;
+		try {
+			const created = await consoleStore.api.createTenant({ name });
+			newTenantName = '';
+			consoleStore.rememberTenant(created);
+			tenantFormSuccess = `Tenant "${created.name}" created.`;
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			tenantFormError =
+				error instanceof ConsoleApiError ? error.message : 'Could not create the tenant.';
+		} finally {
+			creatingTenant = false;
+		}
+	}
+
+	async function handleSetTenantRole(event: SubmitEvent) {
+		event.preventDefault();
+		const tenantId = selectedTenantId;
+		if (savingRole || !tenantId) return;
+		roleError = null;
+		roleSuccess = null;
+		const email = roleEmail.trim();
+		if (email === '') {
+			roleError = 'Enter the operator’s exact email address.';
+			return;
+		}
+		const role: Role | null = roleChoice === 'remove' ? null : roleChoice;
+		savingRole = true;
+		try {
+			await consoleStore.api.setTenantRole(tenantId, { email, role });
+			roleEmail = '';
+			roleSuccess =
+				role === null
+					? `Role removal saved for ${email}.`
+					: `Role ${roleLabel(role)} saved for ${email}.`;
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			roleError =
+				error instanceof ConsoleApiError ? error.message : 'Could not update the tenant role.';
+		} finally {
+			savingRole = false;
+		}
+	}
+
+	async function refreshReadOnly() {
+		try {
+			const info = await consoleStore.refreshSession();
+			if (info) lastPollAt = new Date().toLocaleTimeString();
+		} catch {
+			// 401 handled centrally.
+		}
+	}
+
+	function formatTime(ms: number | null): string {
+		if (ms === null) return 'Not active';
+		return new Date(ms).toLocaleTimeString();
+	}
 </script>
 
 <svelte:head>
 	<title>OwnRMM</title>
 </svelte:head>
 
-<main data-ready={ready}>
-	<div class="intro">
-		<p class="stage">In development</p>
-		<h1>
-			<Wordmark />
-			<span>Operator console</span>
-		</h1>
-		<p>
-			This preview has no sign-in page yet. You can’t manage devices here. Its colours and
-			components are on the <a href={resolve('/style')}>design kit</a> page.
-		</p>
-	</div>
-</main>
+{#if consoleStore.status === 'signed_in' && session}
+	<ConsoleShell current="/">
+		<section aria-labelledby="overview-heading" class="section-grid">
+			<div class="heading-row">
+				<div>
+					<h1 id="overview-heading">Overview</h1>
+					<p class="text-muted">
+						Signed in as <strong>{session.operator.display_name}</strong>
+						(<code>{session.operator.email}</code>).
+					</p>
+				</div>
+				<div class="poll-controls">
+					<button type="button" class="button" onclick={refreshReadOnly}>Refresh session</button>
+					<label class="check">
+						<input type="checkbox" bind:checked={pollingEnabled} />
+						Auto-refresh reads (30s)
+					</label>
+				</div>
+			</div>
+
+			<div class="summary-grid">
+				<div class="panel stat-card">
+					<span class="field-hint">Session ends</span>
+					<p class="stat-value">{formatTime(session.expires_ms)}</p>
+					<p class="field-hint">Idle sessions end after 60 minutes without an operator action.</p>
+				</div>
+				<div class="panel stat-card">
+					<span class="field-hint">Step-up verification</span>
+					<p class="stat-value">
+						{#if session.step_up_until_ms !== null}
+							Active until {formatTime(session.step_up_until_ms)}
+						{:else}
+							Requested when needed
+						{/if}
+					</p>
+					<p class="field-hint">
+						{#if lastPollAt}
+							Last read refresh: {lastPollAt}
+						{:else}
+							High-risk changes prompt only when the server requires fresh verification.
+						{/if}
+					</p>
+				</div>
+			</div>
+		</section>
+
+		{#if activeTenant || loadingTenant || tenantLoadError || selectedTenantId}
+			<section class="panel section-grid" aria-labelledby="tenant-heading">
+				<div class="heading-row">
+					<div>
+						<h2 id="tenant-heading">
+							{#if activeTenant}
+								Tenant: {activeTenant.name}
+							{:else if loadingTenant}
+								Loading tenant…
+							{:else}
+								Selected tenant
+							{/if}
+						</h2>
+						{#if activeTenant}
+							<p class="text-muted">
+								ID <code>{activeTenant.id}</code> · Your role:
+								<strong>{roleLabel(activeTenant.role)}</strong>
+							</p>
+						{:else if selectedRole}
+							<p class="text-muted">Your role: <strong>{roleLabel(selectedRole)}</strong></p>
+						{/if}
+					</div>
+					{#if activeTenant}
+						<span class="badge {activeTenant.archived ? 'badge-warn' : 'badge-ok'}">
+							{activeTenant.archived ? 'Archived' : 'Active'}
+						</span>
+					{/if}
+				</div>
+
+				{#if tenantLoadError}
+					<div class="notice notice-critical" role="alert">{tenantLoadError}</div>
+				{/if}
+
+				{#if showManageRoles && selectedTenantId}
+					<div class="subpanel">
+						<h3>Manage tenant roles</h3>
+						<p class="text-muted">
+							Assign or remove a role for an operator in this tenant by exact email address.
+						</p>
+						{#if roleError}
+							<div class="notice notice-critical" role="alert">{roleError}</div>
+						{/if}
+						{#if roleSuccess}
+							<div class="notice notice-ok" role="status">{roleSuccess}</div>
+						{/if}
+						<form class="inline-form" onsubmit={handleSetTenantRole} novalidate>
+							<div class="field">
+								<label for="tenant-role-email">Operator email</label>
+								<input
+									id="tenant-role-email"
+									type="email"
+									autocomplete="off"
+									disabled={savingRole}
+									bind:value={roleEmail}
+								/>
+							</div>
+							<div class="field">
+								<label for="tenant-role-select">Role</label>
+								<select id="tenant-role-select" disabled={savingRole} bind:value={roleChoice}>
+									<option value="tenant_admin">Tenant admin</option>
+									<option value="technician">Technician</option>
+									<option value="auditor">Auditor</option>
+									<option value="remove">Remove role</option>
+								</select>
+							</div>
+							<button type="submit" class="button button-primary" disabled={savingRole}>
+								{savingRole ? 'Saving role…' : 'Save role'}
+							</button>
+						</form>
+					</div>
+				{/if}
+			</section>
+		{:else}
+			<section class="panel section-grid" aria-labelledby="no-tenants-heading">
+				<h2 id="no-tenants-heading">Tenants</h2>
+				<p class="text-muted">
+					{#if showCreateTenant}
+						No tenant is selected yet. Create a tenant below to manage roles and review tenant audit
+						records.
+					{:else}
+						You do not currently hold a role in any active tenant.
+					{/if}
+				</p>
+			</section>
+		{/if}
+
+		{#if showCreateTenant}
+			<section class="panel section-grid" aria-labelledby="create-tenant-heading">
+				<h2 id="create-tenant-heading">Create tenant</h2>
+				{#if tenantFormError}
+					<div class="notice notice-critical" role="alert">{tenantFormError}</div>
+				{/if}
+				{#if tenantFormSuccess}
+					<div class="notice notice-ok" role="status">{tenantFormSuccess}</div>
+				{/if}
+				<form class="inline-form" onsubmit={handleCreateTenant} novalidate>
+					<div class="field">
+						<label for="new-tenant-name">Tenant name</label>
+						<input
+							id="new-tenant-name"
+							type="text"
+							autocomplete="off"
+							disabled={creatingTenant}
+							bind:value={newTenantName}
+						/>
+					</div>
+					<button type="submit" class="button button-primary" disabled={creatingTenant}>
+						{creatingTenant ? 'Creating…' : 'Create tenant'}
+					</button>
+				</form>
+			</section>
+		{/if}
+	</ConsoleShell>
+{:else if consoleStore.status === 'loading'}
+	<main class="loading-page" data-ready={ready}>
+		<p class="text-muted" role="status">Checking session…</p>
+	</main>
+{:else}
+	<main data-ready={ready}>
+		<SignInView />
+	</main>
+{/if}
 
 <style>
-	main {
-		display: grid;
+	.loading-page {
 		min-height: 100dvh;
+		display: grid;
 		place-items: center;
-		padding: 3rem 1.5rem;
+		padding: 2rem;
 	}
 
-	.intro {
-		width: min(100%, 29rem);
-		text-align: center;
+	.section-grid {
+		display: grid;
+		gap: 1rem;
 	}
 
-	.stage {
+	.heading-row {
 		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: 0.75rem;
-		color: var(--accent);
-		font: 600 0.78rem/1.5 var(--font-mono);
-		letter-spacing: 0.105em;
-		text-transform: uppercase;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 1rem;
 	}
 
-	.stage::before {
-		content: '';
-		width: 0.52rem;
-		aspect-ratio: 1;
-		border-radius: 50%;
-		background: currentColor;
-		box-shadow: 0 0 0 5px var(--accent-soft);
+	.poll-controls {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem;
 	}
 
 	h1 {
-		margin-block: 2rem 1.25rem;
-		font-size: clamp(1.5rem, 6vw, 2rem);
+		font-size: 2rem;
 		font-weight: 650;
-		letter-spacing: -0.04em;
+		letter-spacing: -0.03em;
+		line-height: 1.2;
 	}
 
-	h1 :global(img) {
-		width: min(100%, 15rem);
-		margin: 0 auto 0.75rem;
+	h2 {
+		font-size: 1.25rem;
+		font-weight: 650;
+		line-height: 1.3;
 	}
 
-	.intro > p:last-child {
+	h3 {
+		font-size: 1rem;
+		font-weight: 650;
+	}
+
+	.summary-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+		gap: 1rem;
+	}
+
+	.stat-card {
+		display: grid;
+		gap: 0.375rem;
+	}
+
+	.stat-value {
+		font-size: 1.125rem;
+		font-weight: 650;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.subpanel {
+		display: grid;
+		gap: 0.75rem;
 		border-top: 1px solid var(--line);
-		padding-top: 1.25rem;
-		color: var(--muted);
-		line-height: 1.7;
-		text-wrap: pretty;
+		padding-top: 1rem;
+	}
+
+	.inline-form {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-end;
+		gap: 0.875rem;
+	}
+
+	.inline-form .field {
+		min-width: 14rem;
+		flex: 1 1 14rem;
 	}
 </style>

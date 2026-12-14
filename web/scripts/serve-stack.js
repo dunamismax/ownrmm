@@ -36,7 +36,7 @@ import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createConsoleOrigin, HOST, TLS_VARIABLE } from './lib/console-origin.js';
+import { HOST, ORIGIN_HOST, startLoopbackOrigin, TLS_VARIABLE } from './lib/console-origin.js';
 import { createDevelopmentCertificate } from './lib/dev-certificate.js';
 import { CLIENT_ADDRESS, PROXY_MARK } from './lib/forward.js';
 
@@ -200,7 +200,7 @@ try {
 	process.exit(1);
 }
 const tls = process.env[TLS_VARIABLE] === '1' ? createDevelopmentCertificate() : null;
-const origin = `${tls ? 'https' : 'http'}://${HOST}:${PORT}`;
+const origin = `${tls ? 'https' : 'http'}://${ORIGIN_HOST}:${PORT}`;
 
 // Before any work: a port that is taken is found now, not after a database has been made.
 await new Promise((free) => {
@@ -308,26 +308,6 @@ if (!(await healthy(operatorPort, operatorSecret))) {
 }
 
 // 6. The console's origin, in front of the operator listener.
-let consoleOrigin;
-try {
-	consoleOrigin = createConsoleOrigin({
-		build: join(WEB, 'build'),
-		upstream: { host: HOST, port: operatorPort, secret: operatorSecret },
-		tls
-	});
-} catch (error) {
-	await fail(error instanceof Error ? error.message : String(error));
-	process.exit(1);
-}
-undo.push(
-	() =>
-		new Promise((closed) => {
-			consoleOrigin.close(() => closed());
-			consoleOrigin.closeAllConnections();
-		})
-);
-consoleOrigin.on('error', (error) => void fail(`the console origin: ${error.message}`));
-
 if (STATE !== '') {
 	undo.push(() => {
 		for (const file of [STATE, `${STATE}.totp`]) rmSync(file, { force: true });
@@ -342,12 +322,27 @@ if (STATE !== '') {
 	);
 }
 
-consoleOrigin.listen(PORT, HOST, () => {
-	say(`the console and its server are at ${origin}`);
-	if (tls) say('the certificate was made for this run and is trusted by nothing');
-	if (STATE === '') {
-		// As bootstrap shows them: once, on standard output, to whoever started this.
-		process.stdout.write(`\n${credentials}\n`);
-		say('stop with Ctrl-C: the server stops and the database is dropped');
-	}
-});
+let started;
+try {
+	started = await startLoopbackOrigin({
+		build: join(WEB, 'build'),
+		upstream: { host: HOST, port: operatorPort, secret: operatorSecret },
+		tls,
+		port: PORT
+	});
+} catch (error) {
+	await fail(error instanceof Error ? error.message : String(error));
+	process.exit(1);
+}
+undo.push(() => started.close());
+for (const serverInstance of started.servers) {
+	serverInstance.on('error', (error) => void fail(`the console origin: ${error.message}`));
+}
+
+say(`the console and its server are at ${started.origin}`);
+if (tls) say('the certificate was made for this run and is trusted by nothing');
+if (STATE === '') {
+	// As bootstrap shows them: once, on standard output, to whoever started this.
+	process.stdout.write(`\n${credentials}\n`);
+	say('stop with Ctrl-C: the server stops and the database is dropped');
+}

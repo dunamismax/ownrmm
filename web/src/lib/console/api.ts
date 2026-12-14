@@ -1,0 +1,620 @@
+import type {
+	AccountFactors,
+	ApiError,
+	AuditEvent,
+	ChangeOperatorRequest,
+	ChangePasswordRequest,
+	ConfirmTotpRequest,
+	CreatedOperator,
+	CreateOperatorRequest,
+	CreateTenantRequest,
+	IssuedSetupToken,
+	IssueSetupTokenRequest,
+	OperatorInfo,
+	Page,
+	PasskeyAssertionCeremony,
+	PasskeyAssertionRequest,
+	PasskeyInfo,
+	PasskeyRegistrationCeremony,
+	PasskeyRegistrationRequest,
+	PendingTotp,
+	SessionInfo,
+	SetTenantRoleRequest,
+	SetupPasskeyConfirmRequest,
+	SetupPasskeyRegistrationRequest,
+	SetupPasswordConfirmRequest,
+	SetupPasswordRequest,
+	SetupRequest,
+	SignInRequest,
+	StepUpRequest,
+	TenantInfo
+} from '#lib/api/types.ts';
+
+/**
+ * The console's API client.
+ *
+ * Enforces five invariants in one place:
+ * 1. Step-up is requested ONLY when the server answers `403 step_up_required` (never preemptively).
+ * 2. Duplicate submissions with the same `submissionKey` are prevented while a request (or its
+ *    step-up prompt) is in flight.
+ * 3. Tenant switches increment `tenantEpoch`, abort in-flight tenant requests, cancel any pending
+ *    step-up prompt, and never replay a request that started before the switch.
+ * 4. Any `401` on an authenticated endpoint immediately triggers `onUnauthorized`.
+ * 5. Every non-GET/non-HEAD request notifies `onWrite` so the activity tracker knows the session
+ *    was renewed by an operator action (Q-45).
+ */
+
+export class ConsoleApiError extends Error {
+	readonly status: number;
+	readonly code: string;
+	readonly retryAfterSeconds: number | null;
+
+	constructor(
+		status: number,
+		code: string,
+		message: string,
+		retryAfterSeconds: number | null = null
+	) {
+		super(message);
+		this.name = 'ConsoleApiError';
+		this.status = status;
+		this.code = code;
+		this.retryAfterSeconds = retryAfterSeconds;
+	}
+}
+
+export class DuplicateSubmissionError extends Error {
+	constructor(submissionKey: string) {
+		super(`Request "${submissionKey}" is already in progress.`);
+		this.name = 'DuplicateSubmissionError';
+	}
+}
+
+export class RequestCancelledError extends Error {
+	readonly reason: 'step_up_cancelled' | 'tenant_switched' | 'aborted';
+
+	constructor(reason: 'step_up_cancelled' | 'tenant_switched' | 'aborted') {
+		super(
+			reason === 'tenant_switched'
+				? 'The request was cancelled because you switched tenants.'
+				: reason === 'step_up_cancelled'
+					? 'Additional verification was cancelled.'
+					: 'The request was cancelled.'
+		);
+		this.name = 'RequestCancelledError';
+		this.reason = reason;
+	}
+}
+
+export type StepUpPromptContext = {
+	actionLabel: string;
+	tenantEpoch: number;
+};
+
+export type ApiClientHooks = {
+	fetchFn?: typeof globalThis.fetch;
+	onUnauthorized?: () => void;
+	onStepUpRequired?: (context: StepUpPromptContext) => Promise<boolean>;
+	onWrite?: () => void;
+};
+
+type RequestOptions = {
+	method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+	path: string;
+	body?: unknown;
+	authenticated?: boolean;
+	allowStepUp?: boolean;
+	actionLabel?: string;
+	submissionKey?: string;
+	tenantScoped?: boolean;
+	expectEmpty?: boolean;
+};
+
+async function parseError(response: Response): Promise<ConsoleApiError> {
+	const retryHeader = response.headers.get('retry-after');
+	const retrySeconds =
+		retryHeader !== null && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader) : null;
+	try {
+		const parsed = (await response.json()) as Partial<ApiError>;
+		return new ConsoleApiError(
+			response.status,
+			typeof parsed.error === 'string' ? parsed.error : `http_${response.status}`,
+			typeof parsed.message === 'string' && parsed.message !== ''
+				? parsed.message
+				: `Request failed (${response.status}).`,
+			retrySeconds
+		);
+	} catch {
+		return new ConsoleApiError(
+			response.status,
+			`http_${response.status}`,
+			`Request failed (${response.status}).`,
+			retrySeconds
+		);
+	}
+}
+
+export class ApiClient {
+	readonly #fetch: typeof globalThis.fetch;
+	readonly #onUnauthorized: () => void;
+	readonly #onStepUpRequired: (context: StepUpPromptContext) => Promise<boolean>;
+	readonly #onWrite: () => void;
+	readonly #inFlight = new Set<string>();
+	readonly #tenantControllers = new Set<AbortController>();
+	#tenantEpoch = 0;
+
+	constructor(hooks: ApiClientHooks = {}) {
+		this.#fetch = hooks.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
+		this.#onUnauthorized = hooks.onUnauthorized ?? (() => {});
+		this.#onStepUpRequired = hooks.onStepUpRequired ?? (async () => false);
+		this.#onWrite = hooks.onWrite ?? (() => {});
+	}
+
+	get tenantEpoch(): number {
+		return this.#tenantEpoch;
+	}
+
+	isSubmitting(submissionKey: string): boolean {
+		return this.#inFlight.has(submissionKey);
+	}
+
+	/**
+	 * Advances the tenant epoch and aborts every in-flight tenant-scoped request. Any request that
+	 * was paused waiting for step-up will see the changed epoch and will never replay.
+	 */
+	switchTenantEpoch(): number {
+		this.#tenantEpoch += 1;
+		for (const controller of this.#tenantControllers) {
+			controller.abort();
+		}
+		this.#tenantControllers.clear();
+		return this.#tenantEpoch;
+	}
+
+	async #send<T>(options: RequestOptions): Promise<T> {
+		const {
+			method,
+			path,
+			body,
+			authenticated = true,
+			allowStepUp = false,
+			actionLabel = 'this action',
+			submissionKey,
+			tenantScoped = false,
+			expectEmpty = false
+		} = options;
+
+		if (submissionKey !== undefined) {
+			if (this.#inFlight.has(submissionKey)) {
+				throw new DuplicateSubmissionError(submissionKey);
+			}
+			this.#inFlight.add(submissionKey);
+		}
+
+		const startEpoch = this.#tenantEpoch;
+
+		const executeOnce = async (): Promise<Response> => {
+			if (tenantScoped && this.#tenantEpoch !== startEpoch) {
+				throw new RequestCancelledError('tenant_switched');
+			}
+			const controller = tenantScoped ? new AbortController() : null;
+			if (controller) this.#tenantControllers.add(controller);
+
+			const headers: Record<string, string> = {};
+			const init: RequestInit = {
+				method,
+				credentials: 'same-origin',
+				signal: controller?.signal
+			};
+			if (body !== undefined) {
+				headers['content-type'] = 'application/json';
+				init.body = JSON.stringify(body);
+			}
+			if (Object.keys(headers).length > 0) {
+				init.headers = headers;
+			}
+			if (authenticated && method !== 'GET') {
+				this.#onWrite();
+			}
+			try {
+				const response = await this.#fetch(path, init);
+				if (tenantScoped && this.#tenantEpoch !== startEpoch) {
+					throw new RequestCancelledError('tenant_switched');
+				}
+				return response;
+			} catch (error) {
+				if (error instanceof RequestCancelledError) throw error;
+				if (controller?.signal.aborted) {
+					throw new RequestCancelledError('tenant_switched');
+				}
+				throw error;
+			} finally {
+				if (controller) this.#tenantControllers.delete(controller);
+			}
+		};
+
+		try {
+			let response = await executeOnce();
+
+			if (response.status === 401 && authenticated) {
+				const error = await parseError(response);
+				this.#onUnauthorized();
+				throw error;
+			}
+
+			if (response.status === 403 && allowStepUp) {
+				const error = await parseError(response);
+				if (error.code === 'step_up_required') {
+					const approved = await this.#onStepUpRequired({
+						actionLabel,
+						tenantEpoch: startEpoch
+					});
+					// Never replay a request after a tenant switch (even for non-tenantScoped
+					// actions if the operator switched context while the prompt was open).
+					if (this.#tenantEpoch !== startEpoch) {
+						throw new RequestCancelledError('tenant_switched');
+					}
+					if (!approved) {
+						throw new RequestCancelledError('step_up_cancelled');
+					}
+					response = await executeOnce();
+					if (response.status === 401 && authenticated) {
+						const afterError = await parseError(response);
+						this.#onUnauthorized();
+						throw afterError;
+					}
+				} else {
+					throw error;
+				}
+			}
+
+			if (!response.ok) {
+				throw await parseError(response);
+			}
+
+			if (expectEmpty || response.status === 204) {
+				return undefined as T;
+			}
+
+			return (await response.json()) as T;
+		} finally {
+			if (submissionKey !== undefined) {
+				this.#inFlight.delete(submissionKey);
+			}
+		}
+	}
+
+	// ---- Session & sign-in ----
+
+	getSession(): Promise<SessionInfo> {
+		return this.#send({ method: 'GET', path: '/api/v1/session', authenticated: true });
+	}
+
+	signIn(body: SignInRequest): Promise<SessionInfo> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/session',
+			body,
+			authenticated: false,
+			submissionKey: 'sign-in-password'
+		});
+	}
+
+	beginPasskeySignIn(): Promise<PasskeyAssertionCeremony> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/session/passkey/options',
+			body: {},
+			authenticated: false,
+			submissionKey: 'sign-in-passkey-options'
+		});
+	}
+
+	finishPasskeySignIn(body: PasskeyAssertionRequest): Promise<SessionInfo> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/session/passkey',
+			body,
+			authenticated: false,
+			submissionKey: 'sign-in-passkey-finish'
+		});
+	}
+
+	signOut(): Promise<void> {
+		return this.#send({
+			method: 'DELETE',
+			path: '/api/v1/session',
+			authenticated: true,
+			expectEmpty: true,
+			submissionKey: 'sign-out'
+		});
+	}
+
+	sendActivity(): Promise<void> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/session/activity',
+			authenticated: true,
+			expectEmpty: true
+		});
+	}
+
+	stepUpTotp(body: StepUpRequest): Promise<SessionInfo> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/session/step-up',
+			body,
+			authenticated: true,
+			submissionKey: 'step-up-totp'
+		});
+	}
+
+	beginPasskeyStepUp(): Promise<PasskeyAssertionCeremony> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/session/step-up/passkey/options',
+			body: {},
+			authenticated: true,
+			submissionKey: 'step-up-passkey-options'
+		});
+	}
+
+	finishPasskeyStepUp(body: PasskeyAssertionRequest): Promise<SessionInfo> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/session/step-up/passkey',
+			body,
+			authenticated: true,
+			submissionKey: 'step-up-passkey-finish'
+		});
+	}
+
+	// ---- Operator's own factors ----
+
+	getFactors(): Promise<AccountFactors> {
+		return this.#send({ method: 'GET', path: '/api/v1/account/factors', authenticated: true });
+	}
+
+	changePassword(body: ChangePasswordRequest): Promise<void> {
+		return this.#send({
+			method: 'PUT',
+			path: '/api/v1/account/password',
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'change your password',
+			submissionKey: 'change-password',
+			expectEmpty: true
+		});
+	}
+
+	beginAddPasskey(): Promise<PasskeyRegistrationCeremony> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/account/passkeys/options',
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'register a passkey',
+			submissionKey: 'add-passkey-options'
+		});
+	}
+
+	registerAddPasskey(body: PasskeyRegistrationRequest): Promise<PasskeyAssertionCeremony> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/account/passkeys',
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'register a passkey',
+			submissionKey: 'add-passkey-register'
+		});
+	}
+
+	confirmAddPasskey(body: PasskeyAssertionRequest): Promise<PasskeyInfo> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/account/passkeys/confirm',
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'confirm your new passkey',
+			submissionKey: 'add-passkey-confirm'
+		});
+	}
+
+	removePasskey(passkeyId: string): Promise<void> {
+		return this.#send({
+			method: 'DELETE',
+			path: `/api/v1/account/passkeys/${encodeURIComponent(passkeyId)}`,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'remove a passkey',
+			submissionKey: `remove-passkey:${passkeyId}`,
+			expectEmpty: true
+		});
+	}
+
+	beginReplaceTotp(): Promise<PendingTotp> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/account/totp',
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'replace your authenticator seed',
+			submissionKey: 'totp-begin'
+		});
+	}
+
+	confirmReplaceTotp(body: ConfirmTotpRequest): Promise<void> {
+		return this.#send({
+			method: 'PUT',
+			path: '/api/v1/account/totp',
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'confirm your new authenticator seed',
+			submissionKey: 'totp-confirm',
+			expectEmpty: true
+		});
+	}
+
+	// ---- Operator management (super_admin) ----
+
+	listOperators(after?: string): Promise<Page<OperatorInfo>> {
+		const query = after ? `?after=${encodeURIComponent(after)}` : '';
+		return this.#send({ method: 'GET', path: `/api/v1/operators${query}`, authenticated: true });
+	}
+
+	getOperator(operatorId: string): Promise<OperatorInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/operators/${encodeURIComponent(operatorId)}`,
+			authenticated: true
+		});
+	}
+
+	createOperator(body: CreateOperatorRequest): Promise<CreatedOperator> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/operators',
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'create an operator',
+			submissionKey: 'create-operator'
+		});
+	}
+
+	changeOperator(operatorId: string, body: ChangeOperatorRequest): Promise<OperatorInfo> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/operators/${encodeURIComponent(operatorId)}`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'update this operator',
+			submissionKey: `change-operator:${operatorId}`
+		});
+	}
+
+	issueSetupToken(operatorId: string, body: IssueSetupTokenRequest): Promise<IssuedSetupToken> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/operators/${encodeURIComponent(operatorId)}/setup-token`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: body.recover ? 'recover this operator' : 'issue a setup token',
+			submissionKey: `issue-setup-token:${operatorId}`
+		});
+	}
+
+	// ---- Setup token flows (unauthenticated, OA-25 to OA-32) ----
+
+	setupPassword(body: SetupPasswordRequest): Promise<PendingTotp> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/setup/password',
+			body,
+			authenticated: false,
+			submissionKey: 'setup-password-begin'
+		});
+	}
+
+	confirmSetupPassword(body: SetupPasswordConfirmRequest): Promise<void> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/setup/password/confirm',
+			body,
+			authenticated: false,
+			submissionKey: 'setup-password-confirm',
+			expectEmpty: true
+		});
+	}
+
+	beginSetupPasskey(body: SetupRequest): Promise<PasskeyRegistrationCeremony> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/setup/passkey/options',
+			body,
+			authenticated: false,
+			submissionKey: 'setup-passkey-options'
+		});
+	}
+
+	registerSetupPasskey(body: SetupPasskeyRegistrationRequest): Promise<PasskeyAssertionCeremony> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/setup/passkey',
+			body,
+			authenticated: false,
+			submissionKey: 'setup-passkey-register'
+		});
+	}
+
+	confirmSetupPasskey(body: SetupPasskeyConfirmRequest): Promise<void> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/setup/passkey/confirm',
+			body,
+			authenticated: false,
+			submissionKey: 'setup-passkey-confirm',
+			expectEmpty: true
+		});
+	}
+
+	// ---- Tenants & audit ----
+
+	createTenant(body: CreateTenantRequest): Promise<TenantInfo> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/tenants',
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'create a tenant',
+			submissionKey: 'create-tenant'
+		});
+	}
+
+	getTenant(tenantId: string): Promise<TenantInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	setTenantRole(tenantId: string, body: SetTenantRoleRequest): Promise<void> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/roles`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'update tenant roles',
+			submissionKey: `set-tenant-role:${tenantId}`,
+			tenantScoped: true,
+			expectEmpty: true
+		});
+	}
+
+	listTenantAudit(tenantId: string, after?: string): Promise<Page<AuditEvent>> {
+		const query = after ? `?after=${encodeURIComponent(after)}` : '';
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/audit${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	listPlatformAudit(after?: string): Promise<Page<AuditEvent>> {
+		const query = after ? `?after=${encodeURIComponent(after)}` : '';
+		return this.#send({ method: 'GET', path: `/api/v1/audit${query}`, authenticated: true });
+	}
+}

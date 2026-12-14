@@ -130,6 +130,11 @@ Each is a class in `kit.css` and is shown on `/style`.
 | Table | `data-table` inside `table-scroll` | `table-scroll` is a `role="region"` with a name and `tabindex="0"`, so a table too wide for a phone scrolls inside it and the keyboard can reach it. Row headings are `th scope="row"`. A selected row carries `aria-selected="true"` |
 | Theme switch | `ThemeSwitch.svelte` | Three radio buttons in a `fieldset`, operated with the arrow keys |
 | Wordmark | `Wordmark.svelte` | The drawing for the theme in force |
+| Notice | `notice`, with `notice-ok`, `notice-warn`, `notice-critical` or `notice-info` | Status or error banner in words; uses `role="status"` or `role="alert"` |
+| Secret box | `secret-box` around `.secret-value` | Monospace display on `surface-sunken` for a one-time setup token or pending TOTP seed |
+| Dialog | `dialog` on a native `<dialog>` | Modal prompt (such as step-up), opened with `showModal()` so Escape and focus trapping work natively |
+| Navigation link | `nav-link` | Top-bar link; `aria-current="page"` highlights the active route |
+| Checkbox | `check` around an `input[type="checkbox"]` | Labelled checkbox with a 2.5rem target height |
 
 ## 7. Rules
 
@@ -157,7 +162,7 @@ Each is a class in `kit.css` and is shown on `/style`.
 ## 9. What remains
 
 - **The owner has not reviewed the kit.** `P1.8a` built it for that review.
-- **The console's own pages do not exist yet.** There is no navigation, no layout for a page with a table and a detail beside it, and no dialog, toast, menu or empty state. Each arrives with the first page that needs it (`P1.8b` to `P1.8d`).
+- **The remaining console pages arrive in `P1.8c` and `P1.8d`.** `P1.8b` added sign-in, operator setup, operator management, account factor management, audit log, navigation, notices, secret boxes, checkboxes and modal dialogs; the fleet table, device detail and script library layouts arrive next.
 - **No icons.** The kit has no icon set. One is chosen when a page needs an icon, drawn as SVG in the repository, and recorded in `licenses/`.
 - **Checks by hand** of focus order, zoom to 200% and 400%, and a screen reader's announcements are `P1.8`'s, on real pages.
 - **A destructive button's hover** is an underline, not a second colour: the palette has one `critical`.

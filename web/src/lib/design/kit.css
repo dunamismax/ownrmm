@@ -92,11 +92,13 @@
 		font-size: 0.875rem;
 		font-weight: 600;
 		line-height: 1.25rem;
+		text-decoration: none;
 		cursor: pointer;
 	}
 
 	.button:hover {
 		background-color: var(--accent-soft);
+		color: var(--ink);
 	}
 
 	.button-primary {
@@ -108,6 +110,7 @@
 	.button-primary:hover {
 		border-color: var(--accent-strong);
 		background-color: var(--accent-strong);
+		color: var(--on-accent);
 	}
 
 	.button-danger,
@@ -139,8 +142,8 @@
 		font-weight: 600;
 	}
 
-	.field input,
-	.field select {
+	.field > input,
+	.field > select {
 		min-height: 2.5rem;
 		padding: 0 0.75rem;
 		border: 1px solid var(--line-strong);
@@ -320,5 +323,115 @@
 	.theme-switch label:focus-within {
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
+	}
+
+	.notice {
+		border: 1px solid var(--line);
+		border-radius: var(--radius-control);
+		background-color: var(--surface-raised);
+		color: var(--ink);
+		padding: 0.75rem 1rem;
+		font-size: 0.875rem;
+		line-height: 1.5;
+	}
+
+	.notice-ok {
+		border-color: transparent;
+		background-color: var(--ok-soft);
+		color: var(--ok);
+	}
+
+	.notice-warn {
+		border-color: transparent;
+		background-color: var(--warn-soft);
+		color: var(--warn);
+	}
+
+	.notice-critical {
+		border-color: transparent;
+		background-color: var(--critical-soft);
+		color: var(--critical);
+	}
+
+	.notice-info {
+		border-color: transparent;
+		background-color: var(--accent-soft);
+		color: var(--ink);
+	}
+
+	.check {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.5rem;
+		min-height: 2.5rem;
+		font-size: 0.875rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.check input[type='checkbox'],
+	.check input[type='radio'] {
+		width: 1.125rem;
+		height: 1.125rem;
+		accent-color: var(--accent);
+		cursor: pointer;
+	}
+
+	.check input[type='checkbox']:disabled,
+	.check input[type='radio']:disabled {
+		cursor: not-allowed;
+	}
+
+	.nav-link {
+		display: inline-flex;
+		align-items: center;
+		min-height: 2.5rem;
+		padding: 0 0.75rem;
+		border-radius: var(--radius-control);
+		color: var(--ink);
+		font-size: 0.875rem;
+		font-weight: 600;
+		text-decoration: underline;
+		text-underline-offset: 0.18em;
+	}
+
+	.nav-link:hover {
+		background-color: var(--accent-soft);
+		color: var(--ink);
+	}
+
+	.nav-link[aria-current='page'] {
+		background-color: var(--accent-soft);
+		color: var(--accent);
+	}
+
+	.secret-box {
+		display: grid;
+		gap: 0.5rem;
+		padding: 0.875rem 1rem;
+		border: 1px solid var(--line-strong);
+		border-radius: var(--radius-control);
+		background-color: var(--surface-sunken);
+		color: var(--ink);
+	}
+
+	.secret-value {
+		font-family: var(--font-mono);
+		font-size: 0.875rem;
+		word-break: break-all;
+	}
+
+	.dialog {
+		width: min(calc(100% - 2rem), 30rem);
+		margin: auto;
+		padding: 1.5rem;
+		border: 1px solid var(--line-strong);
+		border-radius: var(--radius-panel);
+		background-color: var(--surface-raised);
+		color: var(--ink);
+	}
+
+	.dialog::backdrop {
+		background-color: color-mix(in srgb, var(--surface-sunken) 78%, transparent);
 	}
 }

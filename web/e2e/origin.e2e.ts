@@ -169,7 +169,7 @@ test.describe('in front of a real server', { tag: SERVER_TAG }, () => {
 		const cookie = cookies[0];
 		expect(cookie).toMatchObject({
 			name: SESSION_COOKIE,
-			domain: '127.0.0.1',
+			domain: new URL(origin).hostname,
 			path: '/',
 			secure: true,
 			httpOnly: true,

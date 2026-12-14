@@ -21,18 +21,18 @@
 
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createConsoleOrigin, HOST, readUpstream, TLS_VARIABLE } from './lib/console-origin.js';
+import { readUpstream, startLoopbackOrigin, TLS_VARIABLE } from './lib/console-origin.js';
 import { createDevelopmentCertificate } from './lib/dev-certificate.js';
 
 const BUILD = resolve(dirname(fileURLToPath(import.meta.url)), '../build');
 const PORT = Number(process.env.PORT ?? '4197');
 const tls = process.env[TLS_VARIABLE] === '1' ? createDevelopmentCertificate() : null;
 
-let server;
 let upstream;
+let started;
 try {
 	upstream = readUpstream(process.env);
-	server = createConsoleOrigin({ build: BUILD, upstream, tls });
+	started = await startLoopbackOrigin({ build: BUILD, upstream, tls, port: PORT });
 } catch (error) {
 	console.error(error instanceof Error ? error.message : error);
 	process.exit(1);
@@ -40,18 +40,14 @@ try {
 
 for (const signal of /** @type {const} */ (['SIGINT', 'SIGTERM'])) {
 	process.on(signal, () => {
-		server.close(() => process.exit(0));
-		server.closeAllConnections();
+		void started.close().then(() => process.exit(0));
 	});
 }
 
-server.listen(PORT, HOST, () => {
-	const origin = `${tls ? 'https' : 'http'}://${HOST}:${PORT}`;
-	console.log(`Serving build/ with the console's security headers at ${origin}`);
-	console.log(
-		upstream
-			? `Forwarding /api/* and /healthz to the operator listener at ${upstream.host}:${upstream.port}`
-			: 'No server behind it: /api/* and /healthz answer 502.'
-	);
-	if (tls) console.log('The certificate was made for this run and is trusted by nothing.');
-});
+console.log(`Serving build/ with the console's security headers at ${started.origin}`);
+console.log(
+	upstream
+		? `Forwarding /api/* and /healthz to the operator listener at ${upstream.host}:${upstream.port}`
+		: 'No server behind it: /api/* and /healthz answer 502.'
+);
+if (tls) console.log('The certificate was made for this run and is trusted by nothing.');

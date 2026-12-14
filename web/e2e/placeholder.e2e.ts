@@ -4,20 +4,26 @@ import { CONTENT_SECURITY_POLICY, SECURITY_HEADERS } from '../scripts/lib/securi
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 for (const colorScheme of ['light', 'dark'] as const) {
-	test.describe(`the placeholder page, ${colorScheme}`, () => {
+	test.describe(`the console landing and setup pages, ${colorScheme}`, () => {
 		test.use({ colorScheme });
 
-		test('starts under the strict policy and passes WCAG 2.2 AA', async ({ page, baseURL }) => {
+		test('sign-in page starts under the strict policy and passes WCAG 2.2 AA', async ({
+			page,
+			baseURL
+		}) => {
 			const seen = watch(page);
 
 			const response = await page.goto('/', { waitUntil: 'networkidle' });
 			expect(response?.status()).toBe(200);
 			expect(response?.headers()['content-security-policy']).toBe(CONTENT_SECURITY_POLICY);
 
-			await expect(page.getByRole('heading', { level: 1, name: 'OwnRMM' })).toBeVisible();
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Sign in to OwnRMM' })
+			).toBeVisible();
 			await expect(page).toHaveTitle('OwnRMM');
 			await expect(page.getByText('Operator console', { exact: true })).toBeVisible();
-			await expect(page.getByText('In development', { exact: true })).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Sign in with password' })).toBeVisible();
 			const wordmark = page.getByRole('img', { name: 'OwnRMM' });
 			await expect(wordmark).toBeVisible();
 			expect(
@@ -36,6 +42,11 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			}));
 			expect(inline).toEqual({ scripts: 0, styles: 0, styleAttributes: 0 });
 
+			const overflow = await page.evaluate(
+				() => document.documentElement.scrollWidth - document.documentElement.clientWidth
+			);
+			expect(overflow).toBeLessThanOrEqual(0);
+
 			const scheme = await page.evaluate(
 				() => window.matchMedia('(prefers-color-scheme: dark)').matches
 			);
@@ -51,12 +62,48 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			expect(seen.errors).toEqual([]);
 			expect(seen.foreign(baseURL)).toEqual([]);
 		});
+
+		test('setup page passes WCAG 2.2 AA and never reads a token from the URL (OA-25)', async ({
+			page,
+			baseURL
+		}) => {
+			const seen = watch(page);
+
+			const response = await page.goto('/setup?token=URL_SECRET&setup_token=NOPE#HASH_SECRET', {
+				waitUntil: 'networkidle'
+			});
+			expect(response?.status()).toBe(200);
+			expect(response?.headers()['content-security-policy']).toBe(CONTENT_SECURITY_POLICY);
+
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Set up your OwnRMM account' })
+			).toBeVisible();
+			await expect(page.getByRole('main')).toHaveAttribute('data-ready', 'true');
+
+			const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
+			expect(
+				results.violations,
+				`WCAG 2.2 AA violations:\n${JSON.stringify(results.violations, null, 2)}`
+			).toEqual([]);
+			expect(results.passes.some((rule) => rule.id === 'color-contrast')).toBe(true);
+
+			// OA-25: setup token must never be read from query string or fragment.
+			await expect(page.locator('label[for="setup-token"]')).toHaveText('Setup token');
+			await expect(page.locator('#setup-token')).toHaveValue('');
+
+			expect(seen.errors).toEqual([]);
+			expect(seen.foreign(baseURL)).toEqual([]);
+		});
 	});
 }
 
 test('every response carries the security headers', async ({ request }) => {
 	for (const path of [
 		'/',
+		'/setup',
+		'/operators',
+		'/account',
+		'/audit',
 		'/favicon.svg',
 		'/wordmark-light.svg',
 		'/wordmark-dark.svg',

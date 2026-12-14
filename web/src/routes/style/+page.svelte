@@ -75,6 +75,7 @@
 
 	// Set once the page's own script has run under the Content-Security-Policy.
 	let ready = $state(false);
+	let demoDialog: HTMLDialogElement | undefined = $state();
 
 	onMount(() => {
 		ready = true;
@@ -273,6 +274,57 @@
 				</tbody>
 			</table>
 		</div>
+	</section>
+
+	<section aria-labelledby="notices">
+		<h2 id="notices">Notices and one-time secrets</h2>
+		<p>Feedback is written in words beside its colour, and one-time secrets stay in monospace.</p>
+		<div class="specimens">
+			<div class="notice notice-ok" role="status">Passkey confirmed and added to your account.</div>
+			<div class="notice notice-warn">
+				A one-time code is accepted once. Wait for the next six digits if you just signed in.
+			</div>
+			<div class="notice notice-critical">
+				This setup token is invalid, expired, or already used.
+			</div>
+			<div class="notice notice-info">
+				Session step-up expires five minutes after your last verification.
+			</div>
+			<div class="secret-box">
+				<span class="field-hint">Shown once (synthetic example)</span>
+				<code class="secret-value">EXAMPLE-SETUP-TOKEN-NOT-A-REAL-SECRET-00000</code>
+			</div>
+		</div>
+	</section>
+
+	<section aria-labelledby="controls">
+		<h2 id="controls">Navigation, checkboxes and dialog</h2>
+		<p>
+			Navigation marks the current page; checkboxes keep a 2.5rem target; dialogs use native modal
+			semantics.
+		</p>
+		<div class="row">
+			<a href={resolve('/style')} class="nav-link" aria-current="page">Current page</a>
+			<a href={resolve('/')} class="nav-link">Overview</a>
+			<label class="check">
+				<input type="checkbox" checked />
+				Super administrator
+			</label>
+			<button type="button" class="button" onclick={() => demoDialog?.showModal()}>
+				Preview dialog
+			</button>
+		</div>
+		<dialog bind:this={demoDialog} class="dialog" aria-labelledby="kit-dialog-title">
+			<div class="specimens">
+				<h3 id="kit-dialog-title">Confirm your identity</h3>
+				<p class="text-muted">Modal dialogs trap keyboard focus and close on Escape.</p>
+				<div class="row">
+					<button type="button" class="button button-primary" onclick={() => demoDialog?.close()}>
+						Close preview
+					</button>
+				</div>
+			</div>
+		</dialog>
 	</section>
 </main>
 

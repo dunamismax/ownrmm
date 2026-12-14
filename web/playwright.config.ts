@@ -16,7 +16,9 @@ import { defineConfig, devices } from '@playwright/test';
 // OWNRMM_E2E_STACK_REQUIRED=1 makes any such test that did not run and pass, in any project, a
 // failure: a skip is otherwise a pass. CI's job for these tests sets both.
 const port = Number(process.env.E2E_PORT ?? 4197);
-const baseURL = `https://127.0.0.1:${port}`;
+// `localhost` (not 127.0.0.1) so the server has a valid WebAuthn RP ID (`localhost`, OA-3)
+// and browsers allow passkey registration and sign-in over the local TLS origin.
+const baseURL = `https://localhost:${port}`;
 const stack = process.env.OWNRMM_E2E_STACK === '1';
 
 // Where the stack writes the operator it made, for the tests alone: under artifacts/, which Git
