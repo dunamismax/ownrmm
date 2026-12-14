@@ -525,3 +525,2871 @@ fn mt_72_each_change_leaves_exactly_one_audit_entry_in_the_right_chain_and_a_ref
         owned.stop().await;
     });
 }
+
+/// P1.2b integration proofs: valid-resource table-driven walk over every route in `operator_routes()`,
+/// exact open allowlist and authentication protocol tests, conditional-row real-socket proofs, and exact
+/// audit chain deltas and state changes (MT-64 to MT-80, MT-95, MT-98; OA-70, OA-75, OA-76, OA-87, OA-91).
+mod integration {
+    use std::collections::BTreeSet;
+
+    use axum::Extension;
+    use axum::extract::Request as AxumRequest;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use ownrmm_db::credentials::TotpSeed;
+    use ownrmm_db::maintenance::verify_audit_chains;
+    use ownrmm_db::platform::{NewSession, NewSetupToken, PlatformTx};
+    use ownrmm_db::{Role, TenantScope};
+    use ownrmm_proto::api::{
+        AccountFactors, AuditEvent, CreatedOperator, IssuedSetupToken, OperatorInfo, Page, PasskeyAlgorithm,
+        PasskeyInfo, PendingTotp, SessionInfo, TenantInfo,
+    };
+    use ownrmm_proto::audit::{AuditActor, StoredEntry};
+    use ownrmm_proto::encoding::{Id, b64_encode, sha256};
+    use ownrmm_proto::json::Value;
+    use serde_json::json;
+
+    use super::super::authenticator::{Authenticator, Fault};
+    use super::super::world::{Account, World, actions, cookie_of};
+    use super::super::*;
+    use super::Cast;
+    use crate::access::{Access, Granted};
+    use crate::authz::{Action, Condition, Facts, Grant, Section, StepUp, role_outside_a_tenant};
+    use crate::ceremony::COOKIE_NAME as CEREMONY_COOKIE;
+    use crate::entropy::{new_id, random_bytes};
+    use crate::ratelimit::Rule;
+    use crate::respond;
+    use crate::routes::{Verb, operator_routes, route};
+    use crate::session::Token;
+
+    const MINUTE: u64 = 60_000;
+    const PROOF_WINDOW_MS: u64 = 300_000;
+
+    /// Bounds with generous per-client and setup rate limits so exhaustive walks test authorization and
+    /// audit accounting rather than per-IP rate limit windows (which have their own dedicated tests),
+    /// while keeping production's `health_timeout` so `GET /healthz` does not flake under load (AGENTS.md §9).
+    fn walk_bounds() -> Bounds {
+        let roomy = Rule { limit: 100_000, window_ms: 60_000 };
+        Bounds {
+            health_timeout: Bounds::default().health_timeout,
+            operator_requests: roomy,
+            setup_requests: roomy,
+            ..roomy_bounds()
+        }
+    }
+
+    /// Reads every entry of the platform audit chain without truncating at a single page.
+    async fn all_platform_audit(world: &World) -> Vec<StoredEntry> {
+        let mut out = Vec::new();
+        let mut after = 0_u64;
+        loop {
+            let mut tx = PlatformTx::begin(&world.db).await.expect("a platform tx");
+            let page = tx.audit_entries(after, 500).await.expect("platform entries");
+            let count = page.len();
+            if let Some(last) = page.last() {
+                after = last.entry.seq;
+            }
+            out.extend(page);
+            if count < 500 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Reads every entry of a tenant's audit chain without truncating at a single page.
+    async fn all_tenant_audit(world: &World, tenant: &Id, reader: &Account) -> Vec<StoredEntry> {
+        let mut out = Vec::new();
+        let mut after = 0_u64;
+        loop {
+            let scope = TenantScope::for_operator(&world.db, &reader.id, tenant)
+                .await
+                .expect("scope lookup")
+                .expect("a tenant scope");
+            let mut tx = scope.begin(&world.db).await.expect("a tenant tx");
+            let page = tx.audit_entries(after, 500).await.expect("tenant entries");
+            let count = page.len();
+            if let Some(last) = page.last() {
+                after = last.entry.seq;
+            }
+            out.extend(page);
+            if count < 500 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Tracks the platform audit chain and tenant A's audit chain so every single HTTP call asserts the
+    /// exact entries added to each chain (MT-72, MT-98, OA-91).
+    struct AuditCursor {
+        platform_len: usize,
+        tenant_a_len: usize,
+    }
+
+    impl AuditCursor {
+        async fn start(world: &World, tenant_a: &Id, admin: &Account) -> Self {
+            Self {
+                platform_len: all_platform_audit(world).await.len(),
+                tenant_a_len: all_tenant_audit(world, tenant_a, admin).await.len(),
+            }
+        }
+
+        async fn sync(&mut self, world: &World, tenant_a: &Id, admin: &Account) {
+            self.platform_len = all_platform_audit(world).await.len();
+            self.tenant_a_len = all_tenant_audit(world, tenant_a, admin).await.len();
+        }
+
+        async fn delta(
+            &mut self,
+            world: &World,
+            tenant_a: &Id,
+            admin: &Account,
+        ) -> (Vec<StoredEntry>, Vec<StoredEntry>) {
+            let platform = all_platform_audit(world).await;
+            let tenant_a_entries = all_tenant_audit(world, tenant_a, admin).await;
+            assert!(platform.len() >= self.platform_len, "platform audit chain shrank");
+            assert!(tenant_a_entries.len() >= self.tenant_a_len, "tenant audit chain shrank");
+            let p_delta = platform[self.platform_len..].to_vec();
+            let t_delta = tenant_a_entries[self.tenant_a_len..].to_vec();
+            self.platform_len = platform.len();
+            self.tenant_a_len = tenant_a_entries.len();
+            (p_delta, t_delta)
+        }
+    }
+
+    fn detail_str<'a>(entry: &'a StoredEntry, field: &str) -> Option<&'a str> {
+        match entry.entry.detail.get(field) {
+            Some(Value::Str(text)) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    fn detail_bool(entry: &StoredEntry, field: &str) -> Option<bool> {
+        match entry.entry.detail.get(field) {
+            Some(Value::Bool(flag)) => Some(*flag),
+            _ => None,
+        }
+    }
+
+    fn detail_int(entry: &StoredEntry, field: &str) -> Option<i64> {
+        match entry.entry.detail.get(field) {
+            Some(Value::Int(number)) => Some(*number),
+            _ => None,
+        }
+    }
+
+    fn detail_strings<'a>(entry: &'a StoredEntry, field: &str) -> Vec<&'a str> {
+        match entry.entry.detail.get(field) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Str(text) => text.as_str(),
+                    other => panic!("expected string in {field}, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected string array in {field}, got {other:?}"),
+        }
+    }
+
+    fn detail_removed(entry: &StoredEntry) -> (i64, bool, bool) {
+        let Some(Value::Object(map)) = entry.entry.detail.get("removed") else {
+            panic!("expected removed object in {:?}", entry.entry.detail);
+        };
+        let passkeys = match map.get("passkeys") {
+            Some(Value::Int(n)) => *n,
+            other => panic!("expected removed.passkeys int, got {other:?}"),
+        };
+        let password = match map.get("password") {
+            Some(Value::Bool(b)) => *b,
+            other => panic!("expected removed.password bool, got {other:?}"),
+        };
+        let totp = match map.get("totp") {
+            Some(Value::Bool(b)) => *b,
+            other => panic!("expected removed.totp bool, got {other:?}"),
+        };
+        (passkeys, password, totp)
+    }
+
+    /// Picks a 6-digit code that cannot match the current TOTP step or its ±1/+2 neighbour window.
+    fn wrong_totp_code(seed: &TotpSeed, now_ms: u64) -> String {
+        let step = TotpSeed::step_at(now_ms);
+        let valid: Vec<String> = (step.saturating_sub(1)..=step + 2).map(|s| seed.code_text_at(s)).collect();
+        for candidate in ["000000", "000001", "000002", "000003", "000004"] {
+            if !valid.iter().any(|code| code == candidate) {
+                return candidate.to_owned();
+            }
+        }
+        unreachable!("five distinct codes cannot all match four steps")
+    }
+
+    fn id_bytes(id: &Id) -> Vec<u8> {
+        let mut bytes = [0_u8; 16];
+        let mut digits = id.as_str().bytes().filter_map(|byte| char::from(byte).to_digit(16));
+        for byte in &mut bytes {
+            let (high, low) = (digits.next().unwrap_or(0), digits.next().unwrap_or(0));
+            *byte = u8::try_from(high * 16 + low).unwrap_or(0);
+        }
+        bytes.to_vec()
+    }
+
+    fn ceremony_cookie_of(reply: &Reply) -> String {
+        let set = reply.header("set-cookie").expect("a set-cookie header");
+        assert!(set.starts_with(&format!("{CEREMONY_COOKIE}=")), "expected ceremony cookie, got {set}");
+        set.split(';').next().expect("name=value").to_owned()
+    }
+
+    fn join_cookies(session: &str, ceremony: &str) -> String {
+        format!("{session}; {ceremony}")
+    }
+
+    fn id_of(body: &[u8]) -> Id {
+        let parsed: serde_json::Value = serde_json::from_slice(body).expect("JSON");
+        Id::parse(parsed["ceremony_id"].as_str().expect("ceremony_id")).expect("a UUID")
+    }
+
+    fn public_key_of(body: &[u8]) -> serde_json::Value {
+        let parsed: serde_json::Value = serde_json::from_slice(body).expect("JSON");
+        parsed["public_key"].clone()
+    }
+
+    fn decode_base32(base32: &str) -> TotpSeed {
+        let (mut bits, mut held, mut bytes) = (0_u32, 0_u32, Vec::new());
+        for character in base32.bytes() {
+            let value = match character {
+                b'A'..=b'Z' => u32::from(character - b'A'),
+                b'2'..=b'7' => u32::from(character - b'2') + 26,
+                other => panic!("not base32: {other}"),
+            };
+            bits = (bits << 5) | value;
+            held += 5;
+            if held >= 8 {
+                held -= 8;
+                bytes.push(u8::try_from((bits >> held) & 0xff).expect("a byte"));
+            }
+        }
+        TotpSeed::new(bytes.try_into().expect("20 bytes"))
+    }
+
+    /// Creates a live session with `step_up_ms: None` directly in the database.
+    async fn session_without_step_up(world: &World, operator: &Id) -> String {
+        let token = Token::new(random_bytes().expect("random bytes"));
+        let now_ms = world.now_ms();
+        let mut tx = PlatformTx::begin(&world.db).await.expect("a tx");
+        tx.create_session(&NewSession {
+            id: new_id().expect("a session id"),
+            operator: operator.clone(),
+            token_sha256: token.sha256(),
+            created_ms: now_ms,
+            expires_ms: now_ms + 12 * 60 * MINUTE,
+            step_up_ms: None,
+        })
+        .await
+        .expect("a session");
+        tx.commit().await.expect("a commit");
+        let set = token.set_cookie(43_200);
+        set.to_str().expect("ASCII").split(';').next().expect("name=value").to_owned()
+    }
+
+    /// Registers and confirms a passkey on an operator through the real 3-step account API.
+    async fn add_passkey(world: &World, session: &str, auth: &mut Authenticator, label: &str) -> PasskeyInfo {
+        let opts = world.call("POST", "/api/v1/account/passkeys/options", Some(session), Some("{}")).await;
+        assert_eq!(opts.status, 200, "options: {}", opts.text());
+        let ceremony_cookie = ceremony_cookie_of(&opts);
+        let both = join_cookies(session, &ceremony_cookie);
+        let reg_cred = auth.register(ORIGIN, &public_key_of(&opts.body), &Fault::default());
+        let reg_body = json!({
+            "ceremony_id": id_of(&opts.body).as_str(),
+            "label": label,
+            "credential": reg_cred,
+        })
+        .to_string();
+        let reg = world.call("POST", "/api/v1/account/passkeys", Some(&both), Some(&reg_body)).await;
+        assert_eq!(reg.status, 200, "register: {}", reg.text());
+        let assert_cred = auth.assert(ORIGIN, &public_key_of(&reg.body), &Fault::default());
+        let confirm_body = json!({
+            "ceremony_id": id_of(&reg.body).as_str(),
+            "credential": assert_cred,
+        })
+        .to_string();
+        let confirm = world.call("POST", "/api/v1/account/passkeys/confirm", Some(&both), Some(&confirm_body)).await;
+        assert_eq!(confirm.status, 201, "confirm: {}", confirm.text());
+        serde_json::from_slice(&confirm.body).expect("PasskeyInfo")
+    }
+
+    /// Signs an operator in via discoverable passkey (`POST /api/v1/session/passkey/options` + `/passkey`).
+    async fn sign_in_with_passkey(world: &World, auth: &mut Authenticator) -> (Reply, Option<String>) {
+        let opts = world.call("POST", "/api/v1/session/passkey/options", None, Some("{}")).await;
+        assert_eq!(opts.status, 200, "sign-in options: {}", opts.text());
+        let ceremony_cookie = ceremony_cookie_of(&opts);
+        let cred = auth.assert(ORIGIN, &public_key_of(&opts.body), &Fault::default());
+        let body = json!({ "ceremony_id": id_of(&opts.body).as_str(), "credential": cred }).to_string();
+        let reply = world.call("POST", "/api/v1/session/passkey", Some(&ceremony_cookie), Some(&body)).await;
+        let cookie = (reply.status == 200).then(|| cookie_of(&reply));
+        (reply, cookie)
+    }
+
+    /// Proves step-up on `session` via passkey (`POST /api/v1/session/step-up/passkey/options` + `/passkey`).
+    async fn prove_step_up_with_passkey(world: &World, session: &str, auth: &mut Authenticator) -> Reply {
+        let opts = world.call("POST", "/api/v1/session/step-up/passkey/options", Some(session), Some("{}")).await;
+        assert_eq!(opts.status, 200, "step-up passkey options: {}", opts.text());
+        let ceremony_cookie = ceremony_cookie_of(&opts);
+        let both = join_cookies(session, &ceremony_cookie);
+        let cred = auth.assert(ORIGIN, &public_key_of(&opts.body), &Fault::default());
+        let body = json!({ "ceremony_id": id_of(&opts.body).as_str(), "credential": cred }).to_string();
+        world.call("POST", "/api/v1/session/step-up/passkey", Some(&both), Some(&body)).await
+    }
+
+    /// Proves step-up on `session` via TOTP (`POST /api/v1/session/step-up`).
+    async fn prove_step_up_with_totp(world: &World, session: &str, account: &Account) -> Reply {
+        let body = json!({ "totp": world.next_code(account) }).to_string();
+        world.call("POST", "/api/v1/session/step-up", Some(session), Some(&body)).await
+    }
+
+    /// Asserts that no audit entry leaks any of the supplied secret strings.
+    fn assert_no_secret_leaked(entries: &[StoredEntry], secrets: &[&str]) {
+        for stored in entries {
+            let serialized = format!("{:?}", stored.entry);
+            for secret in secrets {
+                assert!(!secret.is_empty());
+                assert!(!serialized.contains(secret), "audit entry leaked secret in {}", stored.entry.action);
+            }
+        }
+    }
+
+    /// OA-70, OA-87, MT-98: the exact 9-route open allowlist, the exact 21-route OA-70 mapping, and each
+    /// open route's own authentication protocol, uniform refusals, state changes and exact audit deltas.
+    #[test]
+    fn oa_70_oa_87_mt_98_open_routes_allowlist_and_authentication_protocols() {
+        ownrmm_db::testing::run(async {
+            // 1. Exact open-route allowlist (MT-98, OA-70, OA-87).
+            const EXPECTED_OPEN: [(Verb, &str); 9] = [
+                (Verb::Get, "/healthz"),
+                (Verb::Post, "/api/v1/session"),
+                (Verb::Post, "/api/v1/session/passkey/options"),
+                (Verb::Post, "/api/v1/session/passkey"),
+                (Verb::Post, "/api/v1/setup/passkey/options"),
+                (Verb::Post, "/api/v1/setup/passkey"),
+                (Verb::Post, "/api/v1/setup/passkey/confirm"),
+                (Verb::Post, "/api/v1/setup/password"),
+                (Verb::Post, "/api/v1/setup/password/confirm"),
+            ];
+            let all_routes = operator_routes();
+            let actual_open: Vec<(Verb, &str)> =
+                all_routes.iter().filter(|r| r.access == Access::Open).map(|r| (r.verb, r.path)).collect();
+            assert_eq!(actual_open, EXPECTED_OPEN, "open allowlist must match OA-70 exactly");
+
+            // 2. Every route in OA-70 exists in operator_routes() with its exact Access (OA-70, OA-76, OA-87).
+            let expected_oa_70: [(Verb, &str, Access); 21] = [
+                (Verb::Post, "/api/v1/session/passkey/options", Access::Open),
+                (Verb::Post, "/api/v1/session/passkey", Access::Open),
+                (Verb::Post, "/api/v1/session/step-up/passkey/options", Access::Session),
+                (Verb::Post, "/api/v1/session/step-up/passkey", Access::Session),
+                (Verb::Get, "/api/v1/account/factors", Access::Session),
+                (Verb::Post, "/api/v1/account/passkeys/options", Access::Action(Action::ChangeOwnCredentials)),
+                (Verb::Post, "/api/v1/account/passkeys", Access::Action(Action::ChangeOwnCredentials)),
+                (Verb::Post, "/api/v1/account/passkeys/confirm", Access::Action(Action::ChangeOwnCredentials)),
+                (Verb::Delete, "/api/v1/account/passkeys/{passkey_id}", Access::Action(Action::ChangeOwnCredentials)),
+                (Verb::Post, "/api/v1/account/totp", Access::Action(Action::ChangeOwnCredentials)),
+                (Verb::Put, "/api/v1/account/totp", Access::Action(Action::ChangeOwnCredentials)),
+                (Verb::Get, "/api/v1/operators", Access::Action(Action::SeeOperators)),
+                (Verb::Get, "/api/v1/operators/{operator_id}", Access::Action(Action::SeeOperators)),
+                (Verb::Post, "/api/v1/operators", Access::Action(Action::ManageOperators)),
+                (Verb::Put, "/api/v1/operators/{operator_id}", Access::Action(Action::ManageOperators)),
+                (Verb::Post, "/api/v1/operators/{operator_id}/setup-token", Access::Action(Action::ManageOperators)),
+                (Verb::Post, "/api/v1/setup/passkey/options", Access::Open),
+                (Verb::Post, "/api/v1/setup/passkey", Access::Open),
+                (Verb::Post, "/api/v1/setup/passkey/confirm", Access::Open),
+                (Verb::Post, "/api/v1/setup/password", Access::Open),
+                (Verb::Post, "/api/v1/setup/password/confirm", Access::Open),
+            ];
+            for (verb, path, access) in expected_oa_70 {
+                let found = all_routes
+                    .iter()
+                    .find(|r| r.verb == verb && r.path == path)
+                    .unwrap_or_else(|| panic!("OA-70 route missing from operator_routes(): {verb:?} {path}"));
+                assert_eq!(found.access, access, "OA-70 access mismatch for {verb:?} {path}");
+            }
+
+            let Some(owned) = World::start(walk_bounds()).await else { return };
+            let world = &owned;
+            let cast = Cast::assemble(world).await;
+
+            // Prepare an active operator with a passkey and a disabled operator with a passkey.
+            let mut active_auth = Authenticator::new("p12b-open-active");
+            let tech_cookie = world.session(&cast.technician).await;
+            let active_pk = add_passkey(world, &tech_cookie, &mut active_auth, "Tech Key").await;
+
+            let disabled_op = world.operator("disabled-open", false).await;
+            let disabled_cookie = world.session(&disabled_op).await;
+            let mut disabled_auth = Authenticator::new("p12b-open-disabled");
+            let _disabled_pk = add_passkey(world, &disabled_cookie, &mut disabled_auth, "Disabled Key").await;
+            let disable_body = json!({
+                "email": disabled_op.email,
+                "display_name": "Disabled Open",
+                "is_super_admin": false,
+                "disabled": true,
+            })
+            .to_string();
+            let admin_cookie = world.session(&cast.admin).await;
+            let disabled_reply = world
+                .call("PUT", &format!("/api/v1/operators/{}", disabled_op.id), Some(&admin_cookie), Some(&disable_body))
+                .await;
+            assert_eq!(disabled_reply.status, 200, "{}", disabled_reply.text());
+
+            let mut audit = AuditCursor::start(world, &cast.tenant_a, &cast.admin).await;
+
+            // --- Open route 1: GET /healthz ---
+            let health = world.call("GET", "/healthz", None, None).await;
+            assert_eq!(health.status, 200);
+            let health_json: serde_json::Value = serde_json::from_slice(&health.body).expect("health JSON");
+            assert_eq!(health_json["status"], "ok");
+            assert_eq!(health_json["database"], "ok");
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty(), "GET /healthz writes no audit entry");
+
+            // --- Open route 2: POST /api/v1/session (password + TOTP) ---
+            let bad_body = world.call("POST", "/api/v1/session", None, Some("{}")).await;
+            assert_eq!((bad_body.status, error_code(&bad_body).as_str()), (400, "bad_request"));
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty(), "malformed sign-in writes no audit entry");
+
+            let wrong_code = wrong_totp_code(&cast.technician.seed, world.now_ms());
+            let pw_refusals = [
+                (
+                    "unknown_account",
+                    None,
+                    json!({ "email": "no-one@example.test", "password": "wrong password 1234", "totp": "123456" }),
+                ),
+                (
+                    "password",
+                    Some(cast.technician.id.clone()),
+                    json!({ "email": cast.technician.email, "password": "not the right password", "totp": world.next_code(&cast.technician) }),
+                ),
+                (
+                    "totp",
+                    Some(cast.technician.id.clone()),
+                    json!({ "email": cast.technician.email, "password": cast.technician.password, "totp": wrong_code }),
+                ),
+                (
+                    "disabled",
+                    Some(disabled_op.id.clone()),
+                    json!({ "email": disabled_op.email, "password": disabled_op.password, "totp": world.next_code(&disabled_op) }),
+                ),
+            ];
+            let mut baseline_sign_in_fail: Option<Reply> = None;
+            for (expected_reason, expected_target, body) in pw_refusals {
+                let waited_second = if let Some(prev) = &baseline_sign_in_fail {
+                    // Prove uniform answer holds across a second boundary too.
+                    if expected_reason == "password" {
+                        client::second_after(prev.date().expect("date")).await;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let reply = world.call("POST", "/api/v1/session", None, Some(&body.to_string())).await;
+                assert_eq!((reply.status, error_code(&reply).as_str()), (401, "sign_in_failed"));
+                assert!(reply.header("set-cookie").is_none());
+                if let Some(prev) = &baseline_sign_in_fail {
+                    if waited_second {
+                        assert!(reply.date().expect("date") > prev.date().expect("date"));
+                    }
+                    assert_eq!(client::same_answer(&reply, prev), Ok(()), "password refusal {expected_reason}");
+                } else {
+                    baseline_sign_in_fail = Some(reply);
+                }
+                let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+                assert!(t.is_empty());
+                assert_eq!(actions(&p), ["operator.sign_in_failed"]);
+                assert_eq!(p[0].entry.actor, AuditActor::System);
+                assert_eq!(p[0].entry.target, Some(("operator".to_owned(), expected_target)));
+                assert_eq!(detail_str(&p[0], "method"), Some("password_totp"));
+                assert_eq!(detail_str(&p[0], "reason"), Some(expected_reason));
+                assert_eq!(detail_str(&p[0], "client").map(str::len), Some(8));
+            }
+
+            let pw_ok = world.sign_in(&cast.technician).await;
+            assert_eq!(pw_ok.status, 200);
+            assert!(pw_ok.header("set-cookie").is_some());
+            let pw_info: SessionInfo = serde_json::from_slice(&pw_ok.body).expect("SessionInfo");
+            assert!(pw_info.step_up_until_ms.is_some());
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.sign_in"]);
+            assert_eq!(p[0].entry.actor, AuditActor::Operator(cast.technician.id.clone()));
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(cast.technician.id.clone()))));
+            assert_eq!(detail_str(&p[0], "method"), Some("password_totp"));
+            assert!(detail_str(&p[0], "session").is_some());
+
+            // --- Open routes 3 & 4: POST /api/v1/session/passkey/options and /api/v1/session/passkey ---
+            let pk_opts = world.call("POST", "/api/v1/session/passkey/options", None, Some("{}")).await;
+            assert_eq!(pk_opts.status, 200);
+            let pk_opts_json = public_key_of(&pk_opts.body);
+            assert_eq!(pk_opts_json["allowCredentials"], json!([]));
+            assert_eq!(pk_opts_json["userVerification"], "required");
+            let pk_ceremony_cookie = ceremony_cookie_of(&pk_opts);
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty(), "beginning sign_in ceremony writes no audit entry");
+
+            // Passkey sign-in failures must answer byte-for-byte identically to password sign-in failures.
+            let ref_fail = baseline_sign_in_fail.as_ref().expect("baseline");
+            // (a) Missing ceremony cookie -> reason "ceremony", target None.
+            let cred = active_auth.assert(ORIGIN, &pk_opts_json, &Fault::default());
+            let body = json!({ "ceremony_id": id_of(&pk_opts.body).as_str(), "credential": cred }).to_string();
+            let missing_cookie_fail = world.call("POST", "/api/v1/session/passkey", None, Some(&body)).await;
+            assert_eq!(client::same_answer(&missing_cookie_fail, ref_fail), Ok(()));
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.sign_in_failed"]);
+            assert_eq!(p[0].entry.actor, AuditActor::System);
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), None)));
+            assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+            assert_eq!(detail_str(&p[0], "reason"), Some("ceremony"));
+            assert_eq!(detail_str(&p[0], "client").map(str::len), Some(8));
+
+            // (b) Swapped user handle -> reason "ownership", target = handle's operator (auditor).
+            let swapped_opts = world.call("POST", "/api/v1/session/passkey/options", None, Some("{}")).await;
+            let swapped_cookie = ceremony_cookie_of(&swapped_opts);
+            let swapped_fault = Fault { user_handle: Some(id_bytes(&cast.auditor.id)), ..Fault::default() };
+            let swapped_cred = active_auth.assert(ORIGIN, &public_key_of(&swapped_opts.body), &swapped_fault);
+            let swapped_body =
+                json!({ "ceremony_id": id_of(&swapped_opts.body).as_str(), "credential": swapped_cred }).to_string();
+            let swapped_fail =
+                world.call("POST", "/api/v1/session/passkey", Some(&swapped_cookie), Some(&swapped_body)).await;
+            assert_eq!(client::same_answer(&swapped_fail, ref_fail), Ok(()));
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.sign_in_failed"]);
+            assert_eq!(p[0].entry.actor, AuditActor::System);
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(cast.auditor.id.clone()))));
+            assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+            assert_eq!(detail_str(&p[0], "reason"), Some("ownership"));
+            assert_eq!(detail_str(&p[0], "client").map(str::len), Some(8));
+
+            // (c) Disabled operator's passkey -> reason "disabled", target = disabled_op.
+            let dis_opts = world.call("POST", "/api/v1/session/passkey/options", None, Some("{}")).await;
+            let dis_cookie = ceremony_cookie_of(&dis_opts);
+            let dis_cred = disabled_auth.assert(ORIGIN, &public_key_of(&dis_opts.body), &Fault::default());
+            let dis_body = json!({ "ceremony_id": id_of(&dis_opts.body).as_str(), "credential": dis_cred }).to_string();
+            let dis_fail = world.call("POST", "/api/v1/session/passkey", Some(&dis_cookie), Some(&dis_body)).await;
+            assert_eq!(client::same_answer(&dis_fail, ref_fail), Ok(()));
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.sign_in_failed"]);
+            assert_eq!(p[0].entry.actor, AuditActor::System);
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(disabled_op.id.clone()))));
+            assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+            assert_eq!(detail_str(&p[0], "reason"), Some("disabled"));
+            assert_eq!(detail_str(&p[0], "client").map(str::len), Some(8));
+
+            // (d) Valid discoverable passkey sign-in using the original unconsumed ceremony!
+            let pk_ok_cred = active_auth.assert(ORIGIN, &pk_opts_json, &Fault::default());
+            let pk_ok_body =
+                json!({ "ceremony_id": id_of(&pk_opts.body).as_str(), "credential": pk_ok_cred }).to_string();
+            let pk_ok =
+                world.call("POST", "/api/v1/session/passkey", Some(&pk_ceremony_cookie), Some(&pk_ok_body)).await;
+            assert_eq!(pk_ok.status, 200, "{}", pk_ok.text());
+            let pk_session_cookie = cookie_of(&pk_ok);
+            let pk_session_info: SessionInfo = serde_json::from_slice(&pk_ok.body).expect("SessionInfo");
+            assert!(pk_session_info.step_up_until_ms.is_some());
+            assert_eq!(pk_session_info.operator.id, cast.technician.id);
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.sign_in"]);
+            assert_eq!(p[0].entry.actor, AuditActor::Operator(cast.technician.id.clone()));
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(cast.technician.id.clone()))));
+            assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+            assert_eq!(detail_str(&p[0], "passkey"), Some(active_pk.id.as_str()));
+            assert!(detail_str(&p[0], "session").is_some());
+            assert_eq!(world.call("GET", "/api/v1/session", Some(&pk_session_cookie), None).await.status, 200);
+
+            // (e) Replaying the exact same assertion fails with reason "ceremony".
+            let replay =
+                world.call("POST", "/api/v1/session/passkey", Some(&pk_ceremony_cookie), Some(&pk_ok_body)).await;
+            assert_eq!(client::same_answer(&replay, ref_fail), Ok(()));
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.sign_in_failed"]);
+            assert_eq!(p[0].entry.actor, AuditActor::System);
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), None)));
+            assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+            assert_eq!(detail_str(&p[0], "reason"), Some("ceremony"));
+            assert_eq!(detail_str(&p[0], "client").map(str::len), Some(8));
+
+            // --- Open routes 5 to 9: all five /api/v1/setup/... routes ---
+            // Build fixtures for every one of OA-28's six causes + empty token (OA-87 "no token"), giving
+            // non-expired tokens a long life so advancing to the expired token's exact expiry keeps every
+            // other token's primary fault intact (AGENTS.md section 9).
+            let admin_cookie = world.session(&cast.admin).await;
+            let create_op = |email: &str, lifetime_s: u64| {
+                let email = email.to_owned();
+                let body = json!({
+                    "email": email,
+                    "display_name": email,
+                    "is_super_admin": false,
+                    "setup_lifetime_s": lifetime_s,
+                })
+                .to_string();
+                let cookie = admin_cookie.clone();
+                async move {
+                    let r = world.call("POST", "/api/v1/operators", Some(&cookie), Some(&body)).await;
+                    assert_eq!(r.status, 201, "create {email}: {}", r.text());
+                    serde_json::from_slice::<CreatedOperator>(&r.body).expect("CreatedOperator")
+                }
+            };
+            let op_expired = create_op("setup-expired@example.test", 600).await;
+            let op_spent = create_op("setup-spent@example.test", 86_400).await;
+            let op_replaced = create_op("setup-replaced@example.test", 86_400).await;
+            let op_disabled = create_op("setup-disabled@example.test", 86_400).await;
+            let op_clock = create_op("setup-clock@example.test", 86_400).await;
+            let op_pk_setup = create_op("setup-passkey@example.test", 86_400).await;
+            let op_pw_setup = create_op("setup-password@example.test", 86_400).await;
+
+            // Spend op_spent's token via password+TOTP setup.
+            let sp_begin = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/password",
+                    None,
+                    Some(
+                        &json!({ "setup_token": op_spent.setup_token, "new_password": "a valid setup password" })
+                            .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(sp_begin.status, 200);
+            let sp_cookie = ceremony_cookie_of(&sp_begin);
+            let sp_pending: PendingTotp = serde_json::from_slice(&sp_begin.body).expect("PendingTotp");
+            let sp_seed = decode_base32(&sp_pending.totp_secret);
+            let sp_code = sp_seed.code_text_at(TotpSeed::step_at(world.now_ms()));
+            let sp_done = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/password/confirm",
+                    Some(&sp_cookie),
+                    Some(
+                        &json!({
+                            "setup_token": op_spent.setup_token,
+                            "ceremony_id": sp_pending.ceremony_id,
+                            "totp": sp_code,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(sp_done.status, 204);
+
+            // Replace op_replaced's token.
+            let rep_reply = world
+                .call(
+                    "POST",
+                    &format!("/api/v1/operators/{}/setup-token", op_replaced.operator.id),
+                    Some(&admin_cookie),
+                    Some(r#"{"recover":false,"setup_lifetime_s":86400}"#),
+                )
+                .await;
+            assert_eq!(rep_reply.status, 201);
+
+            // Disable op_disabled (which also ends its token, OA-22).
+            // Wait: OA-22 sets `replaced_ms` when disabling? Let's test a disabled operator with a live
+            // token (not replaced) so OA-27 reaches `disabled` cleanly!
+            // First disable op_disabled, then insert an unspent unreplaced token directly for op_disabled
+            // so `disabled` is its exact OA-27 cause.
+            let dis_op_body = json!({
+                "email": op_disabled.operator.email,
+                "display_name": "Disabled Setup",
+                "is_super_admin": false,
+                "disabled": true,
+            })
+            .to_string();
+            assert_eq!(
+                world
+                    .call(
+                        "PUT",
+                        &format!("/api/v1/operators/{}", op_disabled.operator.id),
+                        Some(&admin_cookie),
+                        Some(&dis_op_body),
+                    )
+                    .await
+                    .status,
+                200
+            );
+            let disabled_token_bytes: [u8; 32] = random_bytes().expect("random");
+            let disabled_token_text = b64_encode(&disabled_token_bytes);
+            {
+                let now_ms = world.now_ms();
+                let mut tx = PlatformTx::begin(&world.db).await.expect("tx");
+                tx.lock_operator(&op_disabled.operator.id).await.expect("lock");
+                tx.issue_setup_token(&NewSetupToken {
+                    id: new_id().expect("id"),
+                    operator: op_disabled.operator.id.clone(),
+                    token_sha256: sha256(&disabled_token_bytes),
+                    issued_by: Some(cast.admin.id.clone()),
+                    issued_ms: now_ms,
+                    expires_ms: now_ms + 86_400_000,
+                })
+                .await
+                .expect("issue disabled token");
+                tx.commit().await.expect("commit");
+            }
+
+            // Issue a clock-ahead token (issued_ms > now_ms) for op_clock.
+            let clock_token_bytes: [u8; 32] = random_bytes().expect("random");
+            let clock_token_text = b64_encode(&clock_token_bytes);
+            {
+                let future_ms = world.now_ms() + 10_000_000;
+                let mut tx = PlatformTx::begin(&world.db).await.expect("tx");
+                tx.lock_operator(&op_clock.operator.id).await.expect("lock");
+                tx.issue_setup_token(&NewSetupToken {
+                    id: new_id().expect("id"),
+                    operator: op_clock.operator.id.clone(),
+                    token_sha256: sha256(&clock_token_bytes),
+                    issued_by: Some(cast.admin.id.clone()),
+                    issued_ms: future_ms,
+                    expires_ms: future_ms + 86_400_000,
+                })
+                .await
+                .expect("issue clock-ahead token");
+                tx.commit().await.expect("commit");
+            }
+
+            // Stop the wall clock at op_expired's exact expiry millisecond (OA-9, OA-27).
+            world.wall().stop();
+            let until_expiry = op_expired.setup_expires_ms.saturating_sub(world.now_ms());
+            world.wall().advance_ms(until_expiry);
+            assert_eq!(world.now_ms(), op_expired.setup_expires_ms);
+
+            audit.sync(world, &cast.tenant_a, &cast.admin).await;
+
+            let unknown_token_text = b64_encode(&[0xab_u8; 32]);
+            let dummy_id = Id::from_bytes([7; 16]);
+            type SetupBody = fn(&str, &Id) -> serde_json::Value;
+            let setup_routes: [(&str, SetupBody); 5] = [
+                ("/api/v1/setup/passkey/options", |tok, _| json!({ "setup_token": tok })),
+                (
+                    "/api/v1/setup/passkey",
+                    |tok, cid| json!({ "setup_token": tok, "ceremony_id": cid.as_str(), "label": "Key", "credential": {} }),
+                ),
+                (
+                    "/api/v1/setup/passkey/confirm",
+                    |tok, cid| json!({ "setup_token": tok, "ceremony_id": cid.as_str(), "credential": {} }),
+                ),
+                (
+                    "/api/v1/setup/password",
+                    |tok, _| json!({ "setup_token": tok, "new_password": "a valid new password" }),
+                ),
+                (
+                    "/api/v1/setup/password/confirm",
+                    |tok, cid| json!({ "setup_token": tok, "ceremony_id": cid.as_str(), "totp": "123456" }),
+                ),
+            ];
+
+            // Missing setup_token field -> 400 bad_request and 0 audit entries on all 5 setup routes.
+            for (path, _) in setup_routes {
+                let reply = world.call("POST", path, None, Some("{}")).await;
+                assert_eq!((reply.status, error_code(&reply).as_str()), (400, "bad_request"), "{path}");
+                let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+                assert!(p.is_empty() && t.is_empty(), "missing token field on {path} writes no audit entry");
+            }
+
+            // All 6 causes of OA-28 + empty token ("no token" per OA-87) across all 5 setup routes.
+            let dead_tokens: [(&str, &str, Option<Id>); 7] = [
+                ("unknown_token", "", None),
+                ("unknown_token", unknown_token_text.as_str(), None),
+                ("expired", op_expired.setup_token.as_str(), Some(op_expired.operator.id.clone())),
+                ("spent", op_spent.setup_token.as_str(), Some(op_spent.operator.id.clone())),
+                ("replaced", op_replaced.setup_token.as_str(), Some(op_replaced.operator.id.clone())),
+                ("clock", clock_token_text.as_str(), Some(op_clock.operator.id.clone())),
+                ("disabled", disabled_token_text.as_str(), Some(op_disabled.operator.id.clone())),
+            ];
+            let mut baseline_setup_fail: Option<Reply> = None;
+            let all_dead_secrets: Vec<&str> =
+                dead_tokens.iter().map(|(_, tok, _)| *tok).filter(|t| !t.is_empty()).collect();
+            for (route_idx, (path, make_body)) in setup_routes.into_iter().enumerate() {
+                for (reason, token, target_op) in &dead_tokens {
+                    let waited_second = if route_idx == 1
+                        && *reason == "expired"
+                        && let Some(prev) = &baseline_setup_fail
+                    {
+                        client::second_after(prev.date().expect("date")).await;
+                        true
+                    } else {
+                        false
+                    };
+                    let body = make_body(token, &dummy_id).to_string();
+                    let reply = world.call("POST", path, None, Some(&body)).await;
+                    assert_eq!((reply.status, error_code(&reply).as_str()), (401, "setup_refused"), "{path} {reason}");
+                    if let Some(prev) = &baseline_setup_fail {
+                        if waited_second {
+                            assert!(reply.date().expect("date") > prev.date().expect("date"));
+                        }
+                        assert_eq!(client::same_answer(&reply, prev), Ok(()), "{path} {reason}");
+                    } else {
+                        baseline_setup_fail = Some(reply);
+                    }
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+                    assert!(t.is_empty());
+                    assert_eq!(actions(&p), ["operator.setup_failed"], "{path} {reason}");
+                    assert_eq!(p[0].entry.actor, AuditActor::System);
+                    assert_eq!(p[0].entry.target, Some(("operator".to_owned(), target_op.clone())));
+                    assert_eq!(detail_str(&p[0], "reason"), Some(*reason), "{path}");
+                    assert_eq!(detail_str(&p[0], "client").map(str::len), Some(8));
+                    assert_no_secret_leaked(&p, &all_dead_secrets);
+                }
+            }
+
+            // Valid passkey setup flow (routes 5, 6, 7), including OA-69 refusal audit delta = 0.
+            let mut setup_auth = Authenticator::new("p12b-setup-pk");
+            let s_opts = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/passkey/options",
+                    None,
+                    Some(&json!({ "setup_token": op_pk_setup.setup_token }).to_string()),
+                )
+                .await;
+            assert_eq!(s_opts.status, 200);
+            let s_cookie = ceremony_cookie_of(&s_opts);
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            // Wrong browser on /setup/passkey -> 400 passkey_refused, 0 audit, ceremony untouched.
+            let s_reg_cred = setup_auth.register(ORIGIN, &public_key_of(&s_opts.body), &Fault::default());
+            let s_reg_body = json!({
+                "setup_token": op_pk_setup.setup_token,
+                "ceremony_id": id_of(&s_opts.body).as_str(),
+                "label": "Setup Key",
+                "credential": s_reg_cred,
+            })
+            .to_string();
+            let wrong_browser_reg = world.call("POST", "/api/v1/setup/passkey", None, Some(&s_reg_body)).await;
+            assert_eq!((wrong_browser_reg.status, error_code(&wrong_browser_reg).as_str()), (400, "passkey_refused"));
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            // Valid /setup/passkey -> 200, 0 audit, stores no passkey yet.
+            let s_reg = world.call("POST", "/api/v1/setup/passkey", Some(&s_cookie), Some(&s_reg_body)).await;
+            assert_eq!(s_reg.status, 200, "{}", s_reg.text());
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            // Wrong browser on /setup/passkey/confirm -> 400 passkey_refused, 0 audit, token still unspent.
+            let s_assert_cred = setup_auth.assert(ORIGIN, &public_key_of(&s_reg.body), &Fault::default());
+            let s_confirm_body = json!({
+                "setup_token": op_pk_setup.setup_token,
+                "ceremony_id": id_of(&s_reg.body).as_str(),
+                "credential": s_assert_cred,
+            })
+            .to_string();
+            let wrong_browser_confirm =
+                world.call("POST", "/api/v1/setup/passkey/confirm", None, Some(&s_confirm_body)).await;
+            assert_eq!(
+                (wrong_browser_confirm.status, error_code(&wrong_browser_confirm).as_str()),
+                (400, "passkey_refused")
+            );
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            // Valid /setup/passkey/confirm -> 204, no Set-Cookie, 1 operator.setup_complete.
+            let s_confirm =
+                world.call("POST", "/api/v1/setup/passkey/confirm", Some(&s_cookie), Some(&s_confirm_body)).await;
+            assert_eq!(s_confirm.status, 204, "{}", s_confirm.text());
+            assert!(s_confirm.header("set-cookie").is_none());
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.setup_complete"]);
+            assert_eq!(p[0].entry.actor, AuditActor::Operator(op_pk_setup.operator.id.clone()));
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(op_pk_setup.operator.id.clone()))));
+            assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+            assert!(detail_str(&p[0], "passkey").is_some());
+            assert_no_secret_leaked(&p, &[&op_pk_setup.setup_token]);
+            // New passkey signs in immediately!
+            let (pk_login, pk_login_cookie) = sign_in_with_passkey(world, &mut setup_auth).await;
+            assert_eq!(pk_login.status, 200, "{}", pk_login.text());
+            assert!(pk_login_cookie.is_some());
+            audit.sync(world, &cast.tenant_a, &cast.admin).await;
+
+            // Valid password+TOTP setup flow (routes 8, 9), including OA-31 wrong-code delta = 0.
+            let pw_setup_pass = "setup password for walk";
+            let pw_begin = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/password",
+                    None,
+                    Some(&json!({ "setup_token": op_pw_setup.setup_token, "new_password": pw_setup_pass }).to_string()),
+                )
+                .await;
+            assert_eq!(pw_begin.status, 200);
+            let pw_cookie = ceremony_cookie_of(&pw_begin);
+            let pw_pending: PendingTotp = serde_json::from_slice(&pw_begin.body).expect("PendingTotp");
+            let pw_seed = decode_base32(&pw_pending.totp_secret);
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            // Wrong code on /setup/password/confirm -> 403 step_up_failed, 0 audit entries (OA-31, P1.2v),
+            // and consumes the ceremony so even the right code for that ceremony_id is now refused (OA-14).
+            let right_now = pw_seed.code_text_at(TotpSeed::step_at(world.now_ms()));
+            let bad_code = wrong_totp_code(&pw_seed, world.now_ms());
+            let wrong_pw_confirm = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/password/confirm",
+                    Some(&pw_cookie),
+                    Some(
+                        &json!({
+                            "setup_token": op_pw_setup.setup_token,
+                            "ceremony_id": pw_pending.ceremony_id,
+                            "totp": bad_code,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!((wrong_pw_confirm.status, error_code(&wrong_pw_confirm).as_str()), (403, "step_up_failed"));
+            let consumed_retry = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/password/confirm",
+                    Some(&pw_cookie),
+                    Some(
+                        &json!({
+                            "setup_token": op_pw_setup.setup_token,
+                            "ceremony_id": pw_pending.ceremony_id,
+                            "totp": right_now,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!((consumed_retry.status, error_code(&consumed_retry).as_str()), (403, "step_up_failed"));
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty(), "wrong code for pending setup seed writes no audit entry (OA-31)");
+
+            // Re-begin and confirm with right code -> 204, 1 operator.setup_complete, no Set-Cookie.
+            let pw_begin2 = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/password",
+                    Some(&pw_cookie),
+                    Some(&json!({ "setup_token": op_pw_setup.setup_token, "new_password": pw_setup_pass }).to_string()),
+                )
+                .await;
+            assert_eq!(pw_begin2.status, 200);
+            let pw_pending2: PendingTotp = serde_json::from_slice(&pw_begin2.body).expect("PendingTotp");
+            let pw_seed2 = decode_base32(&pw_pending2.totp_secret);
+            let good_code = pw_seed2.code_text_at(TotpSeed::step_at(world.now_ms()));
+            let pw_done = world
+                .call(
+                    "POST",
+                    "/api/v1/setup/password/confirm",
+                    Some(&pw_cookie),
+                    Some(
+                        &json!({
+                            "setup_token": op_pw_setup.setup_token,
+                            "ceremony_id": pw_pending2.ceremony_id,
+                            "totp": good_code,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(pw_done.status, 204, "{}", pw_done.text());
+            assert!(pw_done.header("set-cookie").is_none());
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(t.is_empty());
+            assert_eq!(actions(&p), ["operator.setup_complete"]);
+            assert_eq!(p[0].entry.actor, AuditActor::Operator(op_pw_setup.operator.id.clone()));
+            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(op_pw_setup.operator.id.clone()))));
+            assert_eq!(detail_str(&p[0], "method"), Some("password_totp"));
+            assert_no_secret_leaked(&p, &[&op_pw_setup.setup_token, pw_setup_pass, &pw_pending2.totp_secret]);
+
+            // New password+TOTP signs in cleanly after advancing one step.
+            world.wall().advance_ms(30_000);
+            let next_totp = pw_seed2.code_text_at(TotpSeed::step_at(world.now_ms()));
+            let pw_login = world
+                .call(
+                    "POST",
+                    "/api/v1/session",
+                    None,
+                    Some(
+                        &json!({
+                            "email": op_pw_setup.operator.email,
+                            "password": pw_setup_pass,
+                            "totp": next_totp,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(pw_login.status, 200, "{}", pw_login.text());
+
+            let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify chains");
+            assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+            owned.stop().await;
+        });
+    }
+
+    /// One member of the cast for the valid-resource table-driven walk, holding mutable credentials and a
+    /// registered passkey so every role can exercise every route with valid resources and both step-up methods.
+    struct Member {
+        account: Account,
+        auth: Authenticator,
+        passkey_id: Id,
+        role_in_a: Option<Role>,
+        is_super_admin: bool,
+    }
+
+    impl Member {
+        fn effective_role(&self, section: Section) -> Option<Role> {
+            match section {
+                Section::Tenant => self.role_in_a,
+                Section::Platform | Section::OwnAccount => Some(role_outside_a_tenant(self.is_super_admin)),
+            }
+        }
+    }
+
+    /// The proof state of a caller in the table-driven walk.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Proof {
+        /// A session that never proved a second factor (`step_up_ms: None`).
+        Never,
+        /// A session whose proof is exactly 300,000 ms old (stale at boundary).
+        Stale,
+        /// A session with no/stale proof while another live session of the same operator has a fresh proof.
+        WrongSession,
+        /// A session with a fresh TOTP proof.
+        FreshTotp,
+        /// A session with a fresh passkey proof.
+        FreshPasskey,
+    }
+
+    impl Proof {
+        fn is_fresh(self) -> bool {
+            matches!(self, Self::FreshTotp | Self::FreshPasskey)
+        }
+    }
+
+    /// What a route's gate expects for `(access, member, proof)`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GateExpect {
+        Allow,
+        NotFound,
+        PermissionDenied,
+        StepUpRequired,
+    }
+
+    fn gate_expect(access: Access, member: &Member, proof: Proof) -> GateExpect {
+        let Access::Action(action) = access else {
+            return GateExpect::Allow;
+        };
+        let row = action.row();
+        let Some(role) = member.effective_role(row.section) else {
+            return GateExpect::NotFound;
+        };
+        match row.grant(role) {
+            Grant::No | Grant::When(_) => GateExpect::PermissionDenied,
+            Grant::Yes => {
+                if row.step_up == StepUp::Always && !proof.is_fresh() {
+                    GateExpect::StepUpRequired
+                } else {
+                    GateExpect::Allow
+                }
+            }
+        }
+    }
+
+    fn assert_gate_refusal(reply: &Reply, expected: GateExpect, label: &str) {
+        let want = match expected {
+            GateExpect::NotFound => (404, "not_found"),
+            GateExpect::PermissionDenied => (403, "permission_denied"),
+            GateExpect::StepUpRequired => (403, "step_up_required"),
+            GateExpect::Allow => panic!("assert_gate_refusal called with Allow: {label}"),
+        };
+        assert_eq!((reply.status, error_code(reply).as_str()), want, "{label}: {}", reply.text());
+    }
+
+    /// Creates a session of `member` in the exact requested `proof` state (and keeps an optional live
+    /// sibling session alive when testing `WrongSession` or verifying OA-40 session revocation).
+    async fn session_in_proof(
+        world: &World,
+        member: &mut Member,
+        proof: Proof,
+        audit: &mut AuditCursor,
+        tenant_a: &Id,
+        admin: &Account,
+    ) -> (String, Option<String>) {
+        let result = match proof {
+            Proof::Never => (session_without_step_up(world, &member.account.id).await, None),
+            Proof::Stale => {
+                let s = world.session(&member.account).await;
+                world.wall().advance_ms(PROOF_WINDOW_MS);
+                (s, None)
+            }
+            Proof::WrongSession => {
+                let unproved = session_without_step_up(world, &member.account.id).await;
+                let sibling_fresh = world.session(&member.account).await;
+                (unproved, Some(sibling_fresh))
+            }
+            Proof::FreshTotp => {
+                let sibling = world.session(&member.account).await;
+                let s = session_without_step_up(world, &member.account.id).await;
+                let step = prove_step_up_with_totp(world, &s, &member.account).await;
+                assert_eq!(step.status, 200, "TOTP step-up: {}", step.text());
+                (s, Some(sibling))
+            }
+            Proof::FreshPasskey => {
+                let sibling = world.session(&member.account).await;
+                let s = session_without_step_up(world, &member.account.id).await;
+                let step = prove_step_up_with_passkey(world, &s, &mut member.auth).await;
+                assert_eq!(step.status, 200, "passkey step-up: {}", step.text());
+                (s, Some(sibling))
+            }
+        };
+        audit.sync(world, tenant_a, admin).await;
+        result
+    }
+
+    /// MT-80, MT-98, OA-76, OA-91: table-driven valid-resource walk covering EVERY non-open route in
+    /// `operator_routes()` across unauthenticated, all 5 cast members (including MT-66 super_admin with a
+    /// tenant role row), never/stale/wrong-session/fresh-TOTP/fresh-passkey proofs, wrong-session ceremonies,
+    /// no-op zero-audit cases, resource-bound refusals (OA-38, OA-39, OA-67/OA-69, OA-22/OA-26/OA-33),
+    /// exact state changes, and exact audit deltas in both chains.
+    #[test]
+    fn mt_80_mt_98_oa_76_oa_91_valid_resource_table_driven_walk_for_every_non_open_route() {
+        ownrmm_db::testing::run(async {
+            // Every non-open route in operator_routes() MUST appear here; adding a new route without a
+            // valid-resource case in this walk fails immediately (MT-98).
+            const WALKED_NON_OPEN: [(Verb, &str); 24] = [
+                (Verb::Get, "/api/v1/session"),
+                (Verb::Delete, "/api/v1/session"),
+                (Verb::Post, "/api/v1/session/activity"),
+                (Verb::Post, "/api/v1/session/step-up"),
+                (Verb::Post, "/api/v1/session/step-up/passkey/options"),
+                (Verb::Post, "/api/v1/session/step-up/passkey"),
+                (Verb::Get, "/api/v1/account/factors"),
+                (Verb::Put, "/api/v1/account/password"),
+                (Verb::Post, "/api/v1/account/passkeys/options"),
+                (Verb::Post, "/api/v1/account/passkeys"),
+                (Verb::Post, "/api/v1/account/passkeys/confirm"),
+                (Verb::Delete, "/api/v1/account/passkeys/{passkey_id}"),
+                (Verb::Post, "/api/v1/account/totp"),
+                (Verb::Put, "/api/v1/account/totp"),
+                (Verb::Get, "/api/v1/operators"),
+                (Verb::Post, "/api/v1/operators"),
+                (Verb::Get, "/api/v1/operators/{operator_id}"),
+                (Verb::Put, "/api/v1/operators/{operator_id}"),
+                (Verb::Post, "/api/v1/operators/{operator_id}/setup-token"),
+                (Verb::Post, "/api/v1/tenants"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/roles"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
+                (Verb::Get, "/api/v1/audit"),
+            ];
+
+            let routes = operator_routes();
+            let non_open_set: BTreeSet<(Verb, &str)> =
+                routes.iter().filter(|r| r.access != Access::Open).map(|r| (r.verb, r.path)).collect();
+            let walked_set: BTreeSet<(Verb, &str)> = WALKED_NON_OPEN.into_iter().collect();
+            assert_eq!(
+                walked_set, non_open_set,
+                "every non-open route in operator_routes() must be covered by the MT-98 valid-resource walk"
+            );
+
+            let access_of = |verb: Verb, path: &str| -> Access {
+                routes
+                    .iter()
+                    .find(|r| r.verb == verb && r.path == path)
+                    .unwrap_or_else(|| panic!("missing route {verb:?} {path}"))
+                    .access
+            };
+
+            let Some(owned) = World::start(walk_bounds()).await else { return };
+            let world = &owned;
+            let cast = Cast::assemble(world).await;
+
+            // MT-66: even when a super_admin also holds a lower tenant role row (`Auditor`) in tenant A,
+            // that tenant role row is ignored and they keep every super_admin permission in tenant A.
+            world.give(&cast.tenant_a, &cast.admin, &cast.admin, Role::Auditor).await;
+
+            // Assemble mutable cast members, each with a registered passkey.
+            let mut members = Vec::with_capacity(5);
+            for (idx, (account, role_in_a)) in cast.members().into_iter().enumerate() {
+                let s = world.session(account).await;
+                let mut auth = Authenticator::new(&format!("p12b-cast-{idx}"));
+                let pk = add_passkey(world, &s, &mut auth, &format!("Primary {idx}")).await;
+                members.push(Member {
+                    account: account.clone(),
+                    auth,
+                    passkey_id: pk.id,
+                    role_in_a,
+                    is_super_admin: account.id == cast.admin.id,
+                });
+            }
+
+            // Additional fixture operators for target resources:
+            // - `role_subject`: receives/loses roles in tenant A during `PUT /tenants/{id}/roles`
+            // - `managed_subject`: read/renamed/recovered during `/operators/{id}` routes
+            // - `no_pk_op`: has password+TOTP and 0 passkeys (tests 409 on step-up/passkey/options)
+            let role_subject = world.operator("role-subject", false).await;
+            let managed_subject = world.operator("managed-subject", false).await;
+            let no_pk_op = world.operator("no-passkey-op", false).await;
+            let admin_account = cast.admin.clone();
+
+            let mut audit = AuditCursor::start(world, &cast.tenant_a, &admin_account).await;
+            let mut walked_seen: BTreeSet<(Verb, &'static str)> = BTreeSet::new();
+
+            // Helper macro to record a walked route and verify unauthenticated rejection with valid path/body.
+            let assert_unauth = |reply: &Reply, verb: Verb, template: &str| {
+                assert_eq!(
+                    (reply.status, error_code(reply).as_str()),
+                    (401, "unauthenticated"),
+                    "unauthenticated {verb:?} {template}: {}",
+                    reply.text()
+                );
+            };
+
+            let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+            let basic_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp];
+
+            // =========================================================================
+            // 1. Session routes (7 routes)
+            // =========================================================================
+
+            // --- Route: GET /api/v1/session ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/session");
+                walked_seen.insert((verb, tmpl));
+                let r = world.call("GET", tmpl, None, None).await;
+                assert_unauth(&r, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", tmpl, Some(&s), None).await;
+                        assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                        let info: SessionInfo = serde_json::from_slice(&r.body).expect("SessionInfo");
+                        assert_eq!(info.operator.id, m.account.id);
+                        assert_eq!(info.step_up_until_ms.is_some(), proof.is_fresh());
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                    }
+                }
+            }
+
+            // --- Route: POST /api/v1/session/activity ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/session/activity");
+                walked_seen.insert((verb, tmpl));
+                let r = world.call("POST", tmpl, None, None).await;
+                assert_unauth(&r, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("POST", tmpl, Some(&s), None).await;
+                        assert_eq!(r.status, 204, "{tmpl} {} {proof:?}", m.account.email);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                    }
+                }
+            }
+
+            // --- Route: DELETE /api/v1/session ---
+            {
+                let (verb, tmpl) = (Verb::Delete, "/api/v1/session");
+                walked_seen.insert((verb, tmpl));
+                let r = world.call("DELETE", tmpl, None, None).await;
+                assert_unauth(&r, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, sibling) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("DELETE", tmpl, Some(&s), None).await;
+                        assert_eq!(r.status, 204, "{tmpl} {} {proof:?}", m.account.email);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        assert_eq!(actions(&p), ["operator.sign_out"]);
+                        assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                        assert!(detail_str(&p[0], "session").is_some());
+                        // State change: signed-out session is revoked; sibling session remains live.
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&s), None).await.status, 401);
+                        if let Some(sib) = sibling {
+                            assert_eq!(world.call("GET", "/api/v1/session", Some(&sib), None).await.status, 200);
+                        }
+                    }
+                }
+            }
+
+            // --- Route: POST /api/v1/session/step-up ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/session/step-up");
+                walked_seen.insert((verb, tmpl));
+                let r = world.call("POST", tmpl, None, Some(r#"{"totp":"123456"}"#)).await;
+                assert_unauth(&r, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    // Wrong TOTP code -> 403 step_up_failed, writes operator.step_up_failed (MT-45, OA-75).
+                    let (s, _) =
+                        session_in_proof(world, m, Proof::Never, &mut audit, &cast.tenant_a, &admin_account).await;
+                    let bad = wrong_totp_code(&m.account.seed, world.now_ms());
+                    let fail = world.call("POST", tmpl, Some(&s), Some(&json!({ "totp": bad }).to_string())).await;
+                    assert_eq!((fail.status, error_code(&fail).as_str()), (403, "step_up_failed"));
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(t.is_empty());
+                    assert_eq!(actions(&p), ["operator.step_up_failed"]);
+                    assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                    assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                    assert_eq!(detail_str(&p[0], "method"), Some("totp"));
+                    assert!(detail_str(&p[0], "session").is_some());
+
+                    // Valid TOTP step-up for never/stale/fresh -> 200 + operator.step_up.
+                    for proof in [Proof::Never, Proof::Stale, Proof::FreshTotp] {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let ok = prove_step_up_with_totp(world, &s, &m.account).await;
+                        assert_eq!(ok.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, ok.text());
+                        let info: SessionInfo = serde_json::from_slice(&ok.body).expect("SessionInfo");
+                        assert!(info.step_up_until_ms.is_some());
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        assert_eq!(actions(&p), ["operator.step_up"]);
+                        assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                        assert_eq!(detail_str(&p[0], "method"), Some("totp"));
+                        assert!(detail_str(&p[0], "session").is_some());
+                    }
+                }
+            }
+
+            // --- Routes: POST /api/v1/session/step-up/passkey/options and /passkey ---
+            {
+                let (v_opts, t_opts) = (Verb::Post, "/api/v1/session/step-up/passkey/options");
+                let (v_fin, t_fin) = (Verb::Post, "/api/v1/session/step-up/passkey");
+                walked_seen.insert((v_opts, t_opts));
+                walked_seen.insert((v_fin, t_fin));
+
+                assert_unauth(&world.call("POST", t_opts, None, Some("{}")).await, v_opts, t_opts);
+                let dummy_body =
+                    json!({ "ceremony_id": Id::from_bytes([9; 16]).as_str(), "credential": {} }).to_string();
+                assert_unauth(&world.call("POST", t_fin, None, Some(&dummy_body)).await, v_fin, t_fin);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // Conditional outcome: operator with 0 passkeys -> 409 conflict, 0 audit (OA-43).
+                let no_pk_session = world.session(&no_pk_op).await;
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let conflict = world.call("POST", t_opts, Some(&no_pk_session), Some("{}")).await;
+                assert_eq!((conflict.status, error_code(&conflict).as_str()), (409, "conflict"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in [Proof::Never, Proof::Stale, Proof::WrongSession] {
+                        let (s, sibling) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let opts = world.call("POST", t_opts, Some(&s), Some("{}")).await;
+                        assert_eq!(opts.status, 200, "{t_opts} {} {proof:?}: {}", m.account.email, opts.text());
+                        let c_cookie = ceremony_cookie_of(&opts);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        // Wrong-session ceremony: finish s's ceremony from sibling session -> 403 step_up_failed
+                        // with reason "ceremony", without consuming s's ceremony (OA-12, OA-14).
+                        if let Some(sib) = sibling {
+                            let cred = m.auth.assert(ORIGIN, &public_key_of(&opts.body), &Fault::default());
+                            let body =
+                                json!({ "ceremony_id": id_of(&opts.body).as_str(), "credential": cred }).to_string();
+                            let wrong_s =
+                                world.call("POST", t_fin, Some(&join_cookies(&sib, &c_cookie)), Some(&body)).await;
+                            assert_eq!((wrong_s.status, error_code(&wrong_s).as_str()), (403, "step_up_failed"));
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(t.is_empty());
+                            assert_eq!(actions(&p), ["operator.step_up_failed"]);
+                            assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                            assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                            assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+                            assert_eq!(detail_str(&p[0], "reason"), Some("ceremony"));
+                            assert!(detail_str(&p[0], "session").is_some());
+                        }
+
+                        // Original session completes its own ceremony -> 200 + operator.step_up (method=passkey).
+                        let cred = m.auth.assert(ORIGIN, &public_key_of(&opts.body), &Fault::default());
+                        let body = json!({ "ceremony_id": id_of(&opts.body).as_str(), "credential": cred }).to_string();
+                        let ok = world.call("POST", t_fin, Some(&join_cookies(&s, &c_cookie)), Some(&body)).await;
+                        assert_eq!(ok.status, 200, "{t_fin} {} {proof:?}: {}", m.account.email, ok.text());
+                        let info: SessionInfo = serde_json::from_slice(&ok.body).expect("SessionInfo");
+                        assert!(info.step_up_until_ms.is_some());
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        assert_eq!(actions(&p), ["operator.step_up"]);
+                        assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                        assert_eq!(detail_str(&p[0], "method"), Some("passkey"));
+                        assert_eq!(detail_str(&p[0], "passkey"), Some(m.passkey_id.as_str()));
+                        assert!(detail_str(&p[0], "session").is_some());
+                    }
+                }
+            }
+
+            // --- Route: GET /api/v1/account/factors ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/account/factors");
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", tmpl, Some(&s), None).await;
+                        assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                        let factors: AccountFactors = serde_json::from_slice(&r.body).expect("AccountFactors");
+                        assert!(factors.password && factors.totp);
+                        assert_eq!(factors.passkeys.len(), 1);
+                        assert_eq!(factors.passkeys[0].id, m.passkey_id);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                    }
+                }
+            }
+
+            // =========================================================================
+            // 2. Own-account Action routes (7 routes: Action::ChangeOwnCredentials,
+            //    ALL 4 roles allowed, StepUp::Always)
+            // =========================================================================
+
+            // --- Route: PUT /api/v1/account/password ---
+            {
+                let (verb, tmpl) = (Verb::Put, "/api/v1/account/password");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let unauth_body = r#"{"new_password":"unauth password change"}"#;
+                assert_unauth(&world.call("PUT", tmpl, None, Some(unauth_body)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for (idx, m) in members.iter_mut().enumerate() {
+                    for (p_idx, proof) in all_proofs.into_iter().enumerate() {
+                        let (s, sibling) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let candidate = format!("rotated-pw-{idx}-{p_idx}-valid");
+                        let body = json!({ "new_password": candidate }).to_string();
+                        let reply = world.call("PUT", tmpl, Some(&s), Some(&body)).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(reply.status, 204, "{tmpl} {} {proof:?}: {}", m.account.email, reply.text());
+                                assert_eq!(actions(&p), ["operator.password_change"]);
+                                assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    p[0].entry.target,
+                                    Some(("operator".to_owned(), Some(m.account.id.clone())))
+                                );
+                                let ended_count: u64 = detail_str(&p[0], "other_sessions_ended")
+                                    .expect("other_sessions_ended")
+                                    .parse()
+                                    .expect("numeric other_sessions_ended");
+                                assert!(ended_count >= 1, "expected >= 1 sibling session ended");
+                                assert_no_secret_leaked(&p, &[&candidate, &m.account.email]);
+                                // State change: sibling session ended, caller alive, new password signs in.
+                                if let Some(sib) = sibling {
+                                    assert_eq!(
+                                        world.call("GET", "/api/v1/session", Some(&sib), None).await.status,
+                                        401
+                                    );
+                                }
+                                assert_eq!(world.call("GET", "/api/v1/session", Some(&s), None).await.status, 200);
+                                m.account.password = candidate;
+                                assert_eq!(world.sign_in(&m.account).await.status, 200);
+                                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                            }
+                            other => {
+                                assert_gate_refusal(&reply, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(p.is_empty(), "refused {tmpl} writes no audit entry");
+                                // Old password still works (state unchanged).
+                                assert_eq!(world.sign_in(&m.account).await.status, 200);
+                                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Routes: POST /api/v1/account/passkeys/options, /passkeys, /passkeys/confirm,
+            //             DELETE /api/v1/account/passkeys/{passkey_id} ---
+            {
+                let (v_opt, t_opt) = (Verb::Post, "/api/v1/account/passkeys/options");
+                let (v_reg, t_reg) = (Verb::Post, "/api/v1/account/passkeys");
+                let (v_cnf, t_cnf) = (Verb::Post, "/api/v1/account/passkeys/confirm");
+                let (v_del, t_del) = (Verb::Delete, "/api/v1/account/passkeys/{passkey_id}");
+                walked_seen.insert((v_opt, t_opt));
+                walked_seen.insert((v_reg, t_reg));
+                walked_seen.insert((v_cnf, t_cnf));
+                walked_seen.insert((v_del, t_del));
+
+                let dummy_cid = Id::from_bytes([11; 16]);
+                assert_unauth(&world.call("POST", t_opt, None, Some("{}")).await, v_opt, t_opt);
+                assert_unauth(
+                    &world
+                        .call(
+                            "POST",
+                            t_reg,
+                            None,
+                            Some(
+                                &json!({"ceremony_id": dummy_cid.as_str(), "label": "K", "credential": {}}).to_string(),
+                            ),
+                        )
+                        .await,
+                    v_reg,
+                    t_reg,
+                );
+                assert_unauth(
+                    &world
+                        .call(
+                            "POST",
+                            t_cnf,
+                            None,
+                            Some(&json!({"ceremony_id": dummy_cid.as_str(), "credential": {}}).to_string()),
+                        )
+                        .await,
+                    v_cnf,
+                    t_cnf,
+                );
+                assert_unauth(
+                    &world
+                        .call("DELETE", &format!("/api/v1/account/passkeys/{}", members[0].passkey_id), None, None)
+                        .await,
+                    v_del,
+                    t_del,
+                );
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // Walk all 5 cast members across never, stale, wrong-session, fresh-TOTP, fresh-passkey.
+                for (m_idx, m) in members.iter_mut().enumerate() {
+                    // Gate refusals with valid resources:
+                    // 1. options with never/stale/wrong-session -> 403 step_up_required, 0 audit.
+                    for proof in [Proof::Never, Proof::Stale, Proof::WrongSession] {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("POST", t_opt, Some(&s), Some("{}")).await;
+                        assert_gate_refusal(
+                            &r,
+                            GateExpect::StepUpRequired,
+                            &format!("{t_opt} {} {proof:?}", m.account.email),
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        // DELETE existing real passkey with never/stale/wrong-session -> 403 step_up_required, 0 audit.
+                        let del_path = format!("/api/v1/account/passkeys/{}", m.passkey_id);
+                        let dr = world.call("DELETE", &del_path, Some(&s), None).await;
+                        assert_gate_refusal(
+                            &dr,
+                            GateExpect::StepUpRequired,
+                            &format!("{t_del} {} {proof:?}", m.account.email),
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                    }
+
+                    // 2. Real ceremony begun while fresh, then step-up goes stale (still inside 600s ceremony):
+                    //    valid /passkeys body and valid /passkeys/confirm body are refused 403 step_up_required
+                    //    without consuming the ceremony (OA-14), then succeed after fresh step-up (both TOTP and passkey)!
+                    for (round, fresh_proof) in [Proof::FreshTotp, Proof::FreshPasskey].into_iter().enumerate() {
+                        let (s, sibling) =
+                            session_in_proof(world, m, fresh_proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let mut extra_auth = Authenticator::new(&format!("p12b-extra-{m_idx}-{round}"));
+
+                        // Step 1: options -> 200, 0 audit.
+                        let opts = world.call("POST", t_opt, Some(&s), Some("{}")).await;
+                        assert_eq!(opts.status, 200, "{t_opt} {} {fresh_proof:?}", m.account.email);
+                        let c_cookie = ceremony_cookie_of(&opts);
+                        let both = join_cookies(&s, &c_cookie);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        // Build a genuinely valid registration body for this ceremony.
+                        let reg_cred = extra_auth.register(ORIGIN, &public_key_of(&opts.body), &Fault::default());
+                        let reg_body = json!({
+                            "ceremony_id": id_of(&opts.body).as_str(),
+                            "label": format!("Extra {m_idx}-{round}"),
+                            "credential": reg_cred,
+                        })
+                        .to_string();
+
+                        // Wrong-session ceremony with fresh step-up -> 400 passkey_refused, 0 audit, s's ceremony intact.
+                        if let Some(sib) = &sibling {
+                            let ws =
+                                world.call("POST", t_reg, Some(&join_cookies(sib, &c_cookie)), Some(&reg_body)).await;
+                            assert_eq!((ws.status, error_code(&ws).as_str()), (400, "passkey_refused"));
+                            let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                            assert!(p.is_empty() && t.is_empty());
+                        }
+
+                        // Let step-up go stale (300s < 600s ceremony life), then create a fresh sibling session
+                        // so `s` tests Stale+WrongSession and `never_s` tests Never+WrongSession against the valid
+                        // /passkeys body — both must be refused 403 step_up_required, 0 audit, unconsumed (OA-14).
+                        world.wall().advance_ms(PROOF_WINDOW_MS);
+                        let _fresh_sib_reg = world.session(&m.account).await;
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+                        let stale_reg = world.call("POST", t_reg, Some(&both), Some(&reg_body)).await;
+                        assert_gate_refusal(
+                            &stale_reg,
+                            GateExpect::StepUpRequired,
+                            "stale+wrong-session /account/passkeys",
+                        );
+                        let never_s = session_without_step_up(world, &m.account.id).await;
+                        let never_reg =
+                            world.call("POST", t_reg, Some(&join_cookies(&never_s, &c_cookie)), Some(&reg_body)).await;
+                        assert_gate_refusal(
+                            &never_reg,
+                            GateExpect::StepUpRequired,
+                            "never+wrong-session /account/passkeys",
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        // Re-prove step-up on `s` using `fresh_proof` and submit the same unconsumed ceremony -> 200, 0 audit!
+                        let reproved = match fresh_proof {
+                            Proof::FreshTotp => prove_step_up_with_totp(world, &s, &m.account).await,
+                            Proof::FreshPasskey => prove_step_up_with_passkey(world, &s, &mut m.auth).await,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(reproved.status, 200);
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+
+                        let reg = world.call("POST", t_reg, Some(&both), Some(&reg_body)).await;
+                        assert_eq!(reg.status, 200, "{t_reg} {} {fresh_proof:?}: {}", m.account.email, reg.text());
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty(), "/account/passkeys writes no audit entry");
+
+                        // Build valid confirming assertion body.
+                        let cnf_cred = extra_auth.assert(ORIGIN, &public_key_of(&reg.body), &Fault::default());
+                        let cnf_body = json!({
+                            "ceremony_id": id_of(&reg.body).as_str(),
+                            "credential": cnf_cred,
+                        })
+                        .to_string();
+
+                        // Wrong-session ceremony on confirm (sibling with fresh step-up) -> 400 passkey_refused, 0 audit.
+                        let fresh_sib = world.session(&m.account).await;
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+                        let ws_cnf = world
+                            .call("POST", t_cnf, Some(&join_cookies(&fresh_sib, &c_cookie)), Some(&cnf_body))
+                            .await;
+                        assert_eq!((ws_cnf.status, error_code(&ws_cnf).as_str()), (400, "passkey_refused"));
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        // Stale + Never + WrongSession proof on confirm -> 403 step_up_required, 0 audit,
+                        // nothing stored, fresh sibling still alive, ceremony unconsumed (OA-14).
+                        world.wall().advance_ms(PROOF_WINDOW_MS);
+                        let fresh_sib_cnf = world.session(&m.account).await;
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+                        let stale_cnf = world.call("POST", t_cnf, Some(&both), Some(&cnf_body)).await;
+                        assert_gate_refusal(
+                            &stale_cnf,
+                            GateExpect::StepUpRequired,
+                            "stale+wrong-session /account/passkeys/confirm",
+                        );
+                        let never_cnf_s = session_without_step_up(world, &m.account.id).await;
+                        let never_cnf = world
+                            .call("POST", t_cnf, Some(&join_cookies(&never_cnf_s, &c_cookie)), Some(&cnf_body))
+                            .await;
+                        assert_gate_refusal(
+                            &never_cnf,
+                            GateExpect::StepUpRequired,
+                            "never+wrong-session /account/passkeys/confirm",
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib), None).await.status, 200);
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib_cnf), None).await.status, 200);
+
+                        // Re-prove step-up on `s`, complete confirm -> 201 PasskeyInfo, 1 operator.passkey_add, siblings ended!
+                        let reproved = match fresh_proof {
+                            Proof::FreshTotp => prove_step_up_with_totp(world, &s, &m.account).await,
+                            Proof::FreshPasskey => prove_step_up_with_passkey(world, &s, &mut m.auth).await,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(reproved.status, 200);
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+
+                        let cnf = world.call("POST", t_cnf, Some(&both), Some(&cnf_body)).await;
+                        assert_eq!(cnf.status, 201, "{t_cnf} {} {fresh_proof:?}: {}", m.account.email, cnf.text());
+                        let added: PasskeyInfo = serde_json::from_slice(&cnf.body).expect("PasskeyInfo");
+                        assert_eq!(added.algorithm, PasskeyAlgorithm::Es256);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        assert_eq!(actions(&p), ["operator.passkey_add"]);
+                        assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                        assert_eq!(detail_str(&p[0], "passkey"), Some(added.id.as_str()));
+                        assert_eq!(detail_str(&p[0], "algorithm"), Some("ES256"));
+                        assert_eq!(detail_bool(&p[0], "backup_eligible"), Some(false));
+                        assert!(detail_int(&p[0], "sessions_ended").unwrap_or(0) >= 2);
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib), None).await.status, 401);
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib_cnf), None).await.status, 401);
+
+                        // Verify factors now lists 2 passkeys.
+                        let factors_r = world.call("GET", "/api/v1/account/factors", Some(&s), None).await;
+                        let factors: AccountFactors = serde_json::from_slice(&factors_r.body).expect("factors");
+                        assert_eq!(factors.passkeys.len(), 2);
+
+                        // Now delete the added passkey -> 204, 1 operator.passkey_remove, sibling ended!
+                        let del_sib = world.session(&m.account).await;
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+                        let del_reply = world
+                            .call("DELETE", &format!("/api/v1/account/passkeys/{}", added.id), Some(&s), None)
+                            .await;
+                        assert_eq!(
+                            del_reply.status,
+                            204,
+                            "{t_del} {} {fresh_proof:?}: {}",
+                            m.account.email,
+                            del_reply.text()
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        assert_eq!(actions(&p), ["operator.passkey_remove"]);
+                        assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                        assert_eq!(detail_str(&p[0], "passkey"), Some(added.id.as_str()));
+                        assert_eq!(detail_str(&p[0], "algorithm"), Some("ES256"));
+                        assert_eq!(detail_bool(&p[0], "backup_eligible"), Some(false));
+                        assert!(detail_int(&p[0], "sessions_ended").unwrap_or(0) >= 1);
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&del_sib), None).await.status, 401);
+
+                        let factors_after: AccountFactors = serde_json::from_slice(
+                            &world.call("GET", "/api/v1/account/factors", Some(&s), None).await.body,
+                        )
+                        .expect("factors");
+                        assert_eq!(factors_after.passkeys.len(), 1);
+                    }
+                }
+
+                // Cross-operator passkey deletion: trying to delete another operator's valid passkey_id -> 404, 0 audit.
+                let admin_s = world.session(&members[0].account).await;
+                let other_pk_id = members[1].passkey_id.clone();
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let cross_del = world
+                    .call("DELETE", &format!("/api/v1/account/passkeys/{other_pk_id}"), Some(&admin_s), None)
+                    .await;
+                assert_eq!((cross_del.status, error_code(&cross_del).as_str()), (404, "not_found"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+                let other_s = world.session(&members[1].account).await;
+                let other_factors: AccountFactors = serde_json::from_slice(
+                    &world.call("GET", "/api/v1/account/factors", Some(&other_s), None).await.body,
+                )
+                .expect("factors");
+                assert_eq!(other_factors.passkeys.len(), 1);
+
+                // OA-67 / OA-69 (P1.2v note): `limit` (11th passkey) is the ONE refusal of registration that is
+                // `409 conflict` (not `400 passkey_refused`), writing 0 audit entries.
+                let limit_op = world.operator("ten-passkeys", false).await;
+                let limit_s = world.session(&limit_op).await;
+                for i in 0..10 {
+                    let mut auth = Authenticator::new(&format!("p12b-limit-{i}"));
+                    let _ = add_passkey(world, &limit_s, &mut auth, &format!("Key {i}")).await;
+                }
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let opts_11 = world.call("POST", t_opt, Some(&limit_s), Some("{}")).await;
+                assert_eq!(opts_11.status, 200);
+                let c_11 = ceremony_cookie_of(&opts_11);
+                let mut auth_11 = Authenticator::new("p12b-limit-11");
+                let cred_11 = auth_11.register(ORIGIN, &public_key_of(&opts_11.body), &Fault::default());
+                let body_11 = json!({
+                    "ceremony_id": id_of(&opts_11.body).as_str(),
+                    "label": "Eleventh",
+                    "credential": cred_11,
+                })
+                .to_string();
+                let reg_11 = world.call("POST", t_reg, Some(&join_cookies(&limit_s, &c_11)), Some(&body_11)).await;
+                assert_eq!((reg_11.status, error_code(&reg_11).as_str()), (409, "conflict"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty(), "OA-69 limit refusal writes no audit entry");
+
+                // OA-38 & OA-39: passkey-only operator cannot remove their last passkey (409, 0 audit) and
+                // cannot begin TOTP replacement without a password (409, 0 audit).
+                let admin_s = world.session(&members[0].account).await;
+                let created_pk_only_r = world
+                    .call(
+                        "POST",
+                        "/api/v1/operators",
+                        Some(&admin_s),
+                        Some(r#"{"email":"pk-only-walk@example.test","display_name":"PK Only","is_super_admin":false,"setup_lifetime_s":3600}"#),
+                    )
+                    .await;
+                assert_eq!(created_pk_only_r.status, 201);
+                let created_pk_only: CreatedOperator =
+                    serde_json::from_slice(&created_pk_only_r.body).expect("CreatedOperator");
+                let mut pk_only_auth = Authenticator::new("p12b-pk-only");
+                let so = world
+                    .call(
+                        "POST",
+                        "/api/v1/setup/passkey/options",
+                        None,
+                        Some(&json!({"setup_token": created_pk_only.setup_token}).to_string()),
+                    )
+                    .await;
+                let sc = ceremony_cookie_of(&so);
+                let sr_cred = pk_only_auth.register(ORIGIN, &public_key_of(&so.body), &Fault::default());
+                let sr = world
+                    .call(
+                        "POST",
+                        "/api/v1/setup/passkey",
+                        Some(&sc),
+                        Some(&json!({"setup_token": created_pk_only.setup_token, "ceremony_id": id_of(&so.body).as_str(), "label": "Sole", "credential": sr_cred}).to_string()),
+                    )
+                    .await;
+                let sc_cred = pk_only_auth.assert(ORIGIN, &public_key_of(&sr.body), &Fault::default());
+                let sc_r = world
+                    .call(
+                        "POST",
+                        "/api/v1/setup/passkey/confirm",
+                        Some(&sc),
+                        Some(&json!({"setup_token": created_pk_only.setup_token, "ceremony_id": id_of(&sr.body).as_str(), "credential": sc_cred}).to_string()),
+                    )
+                    .await;
+                assert_eq!(sc_r.status, 204);
+                let (pk_only_login, pk_only_cookie) = sign_in_with_passkey(world, &mut pk_only_auth).await;
+                assert_eq!(pk_only_login.status, 200);
+                let pk_only_cookie = pk_only_cookie.expect("session");
+                let pk_only_factors: AccountFactors = serde_json::from_slice(
+                    &world.call("GET", "/api/v1/account/factors", Some(&pk_only_cookie), None).await.body,
+                )
+                .expect("factors");
+                let sole_pk_id = pk_only_factors.passkeys[0].id.clone();
+
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let last_del = world
+                    .call("DELETE", &format!("/api/v1/account/passkeys/{sole_pk_id}"), Some(&pk_only_cookie), None)
+                    .await;
+                assert_eq!((last_del.status, error_code(&last_del).as_str()), (409, "conflict"));
+                let no_pw_totp = world.call("POST", "/api/v1/account/totp", Some(&pk_only_cookie), Some("{}")).await;
+                assert_eq!((no_pw_totp.status, error_code(&no_pw_totp).as_str()), (409, "conflict"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+            }
+
+            // --- Routes: POST /api/v1/account/totp and PUT /api/v1/account/totp ---
+            {
+                let (v_beg, t_beg) = (Verb::Post, "/api/v1/account/totp");
+                let (v_cnf, t_cnf) = (Verb::Put, "/api/v1/account/totp");
+                walked_seen.insert((v_beg, t_beg));
+                walked_seen.insert((v_cnf, t_cnf));
+
+                assert_unauth(&world.call("POST", t_beg, None, Some("{}")).await, v_beg, t_beg);
+                assert_unauth(
+                    &world
+                        .call(
+                            "PUT",
+                            t_cnf,
+                            None,
+                            Some(
+                                &json!({"ceremony_id": Id::from_bytes([12; 16]).as_str(), "totp": "123456"})
+                                    .to_string(),
+                            ),
+                        )
+                        .await,
+                    v_cnf,
+                    t_cnf,
+                );
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in [Proof::Never, Proof::Stale, Proof::WrongSession] {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("POST", t_beg, Some(&s), Some("{}")).await;
+                        assert_gate_refusal(
+                            &r,
+                            GateExpect::StepUpRequired,
+                            &format!("{t_beg} {} {proof:?}", m.account.email),
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                    }
+
+                    for fresh_proof in [Proof::FreshTotp, Proof::FreshPasskey] {
+                        let (s, _) =
+                            session_in_proof(world, m, fresh_proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let beg = world.call("POST", t_beg, Some(&s), Some("{}")).await;
+                        assert_eq!(beg.status, 200, "{t_beg} {} {fresh_proof:?}: {}", m.account.email, beg.text());
+                        let c_cookie = ceremony_cookie_of(&beg);
+                        let both = join_cookies(&s, &c_cookie);
+                        let pending: PendingTotp = serde_json::from_slice(&beg.body).expect("PendingTotp");
+                        let new_seed = decode_base32(&pending.totp_secret);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        // Wrong-session ceremony on PUT /account/totp -> 403 step_up_failed, 0 audit, s's ceremony intact.
+                        let fresh_sib = world.session(&m.account).await;
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+                        let code_now = new_seed.code_text_at(TotpSeed::step_at(world.now_ms()));
+                        let valid_body = json!({ "ceremony_id": pending.ceremony_id, "totp": code_now }).to_string();
+                        let ws = world
+                            .call("PUT", t_cnf, Some(&join_cookies(&fresh_sib, &c_cookie)), Some(&valid_body))
+                            .await;
+                        assert_eq!((ws.status, error_code(&ws).as_str()), (403, "step_up_failed"));
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+
+                        // Stale + Never + WrongSession proof with valid PUT /account/totp body -> 403 step_up_required,
+                        // 0 audit, fresh sibling stays alive, ceremony unconsumed (OA-14).
+                        world.wall().advance_ms(PROOF_WINDOW_MS);
+                        let fresh_sib_totp = world.session(&m.account).await;
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+                        let code_stale = new_seed.code_text_at(TotpSeed::step_at(world.now_ms()));
+                        let stale_body = json!({ "ceremony_id": pending.ceremony_id, "totp": code_stale }).to_string();
+                        let stale_r = world.call("PUT", t_cnf, Some(&both), Some(&stale_body)).await;
+                        assert_gate_refusal(
+                            &stale_r,
+                            GateExpect::StepUpRequired,
+                            "stale+wrong-session PUT /account/totp",
+                        );
+                        let never_totp_s = session_without_step_up(world, &m.account.id).await;
+                        let never_r = world
+                            .call("PUT", t_cnf, Some(&join_cookies(&never_totp_s, &c_cookie)), Some(&stale_body))
+                            .await;
+                        assert_gate_refusal(
+                            &never_r,
+                            GateExpect::StepUpRequired,
+                            "never+wrong-session PUT /account/totp",
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib_totp), None).await.status, 200);
+
+                        // Re-prove step-up on `s`; test OA-39 wrong code for pending seed -> 403 step_up_failed,
+                        // writes ZERO audit entries (P1.2v note!), consumes ceremony, keeps old seed!
+                        let reproved = match fresh_proof {
+                            Proof::FreshTotp => prove_step_up_with_totp(world, &s, &m.account).await,
+                            Proof::FreshPasskey => prove_step_up_with_passkey(world, &s, &mut m.auth).await,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(reproved.status, 200);
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+
+                        let right_for_pending = new_seed.code_text_at(TotpSeed::step_at(world.now_ms()));
+                        let bad_code = wrong_totp_code(&new_seed, world.now_ms());
+                        let wrong_code_r = world
+                            .call(
+                                "PUT",
+                                t_cnf,
+                                Some(&both),
+                                Some(&json!({ "ceremony_id": pending.ceremony_id, "totp": bad_code }).to_string()),
+                            )
+                            .await;
+                        assert_eq!((wrong_code_r.status, error_code(&wrong_code_r).as_str()), (403, "step_up_failed"));
+                        // Ceremony was consumed by the wrong code: retrying with the valid code also fails with 0 audit (OA-14, OA-39).
+                        let consumed_totp = world
+                            .call(
+                                "PUT",
+                                t_cnf,
+                                Some(&both),
+                                Some(
+                                    &json!({ "ceremony_id": pending.ceremony_id, "totp": right_for_pending })
+                                        .to_string(),
+                                ),
+                            )
+                            .await;
+                        assert_eq!(
+                            (consumed_totp.status, error_code(&consumed_totp).as_str()),
+                            (403, "step_up_failed")
+                        );
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty(), "OA-39 wrong code for pending seed writes no entry");
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib), None).await.status, 200);
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib_totp), None).await.status, 200);
+
+                        // Re-begin and confirm with right code -> 204, 1 operator.totp_replace, siblings ended!
+                        let beg2 = world.call("POST", t_beg, Some(&both), Some("{}")).await;
+                        assert_eq!(beg2.status, 200);
+                        let pending2: PendingTotp = serde_json::from_slice(&beg2.body).expect("PendingTotp");
+                        let seed2 = decode_base32(&pending2.totp_secret);
+                        let good_code = seed2.code_text_at(TotpSeed::step_at(world.now_ms()));
+                        let ok = world
+                            .call(
+                                "PUT",
+                                t_cnf,
+                                Some(&both),
+                                Some(&json!({ "ceremony_id": pending2.ceremony_id, "totp": good_code }).to_string()),
+                            )
+                            .await;
+                        assert_eq!(ok.status, 204, "{t_cnf} {} {fresh_proof:?}: {}", m.account.email, ok.text());
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        assert_eq!(actions(&p), ["operator.totp_replace"]);
+                        assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(m.account.id.clone()))));
+                        assert!(detail_int(&p[0], "sessions_ended").unwrap_or(0) >= 2);
+                        assert_no_secret_leaked(&p, &[&pending2.totp_secret, &m.account.email]);
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib), None).await.status, 401);
+                        assert_eq!(world.call("GET", "/api/v1/session", Some(&fresh_sib_totp), None).await.status, 401);
+
+                        // Old seed rejected; new seed signs in!
+                        let old_sign_in = world.sign_in(&m.account).await;
+                        assert_eq!(old_sign_in.status, 401);
+                        m.account.seed = seed2;
+                        assert_eq!(world.sign_in(&m.account).await.status, 200);
+                        audit.sync(world, &cast.tenant_a, &admin_account).await;
+                    }
+                }
+            }
+
+            // Keep admin_account synced after admin's password & TOTP rotation above.
+            let admin_account = members[0].account.clone();
+
+            // =========================================================================
+            // 3. Platform Action routes (7 routes)
+            // =========================================================================
+
+            // --- Route: GET /api/v1/operators ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/operators");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", tmpl, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                                let page: Page<OperatorInfo> = serde_json::from_slice(&r.body).expect("Page");
+                                assert!(page.items.iter().any(|op| op.id == managed_subject.id));
+                            }
+                            other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                        }
+                    }
+                }
+            }
+
+            // --- Route: GET /api/v1/operators/{operator_id} ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/operators/{operator_id}");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let target_path = format!("/api/v1/operators/{}", managed_subject.id);
+                assert_unauth(&world.call("GET", &target_path, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        // Non-super_admin is refused 403 even when asking for their own operator_id (MT-87, OA-24).
+                        let path = if m.is_super_admin {
+                            target_path.clone()
+                        } else {
+                            format!("/api/v1/operators/{}", m.account.id)
+                        };
+                        let r = world.call("GET", &path, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                                let info: OperatorInfo = serde_json::from_slice(&r.body).expect("OperatorInfo");
+                                assert_eq!(info.id, managed_subject.id);
+                            }
+                            other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                        }
+                    }
+                }
+                // Unknown operator_id as super_admin -> 404, 0 audit.
+                let admin_s = world.session(&members[0].account).await;
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let missing = world
+                    .call("GET", "/api/v1/operators/00000000-0000-4000-8000-000000000000", Some(&admin_s), None)
+                    .await;
+                assert_eq!((missing.status, error_code(&missing).as_str()), (404, "not_found"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+            }
+
+            // --- Route: POST /api/v1/operators ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/operators");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let unauth_body = r#"{"email":"unauth-op@example.test","display_name":"Unauth","is_super_admin":false,"setup_lifetime_s":null}"#;
+                assert_unauth(&world.call("POST", tmpl, None, Some(unauth_body)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for (m_idx, m) in members.iter_mut().enumerate() {
+                    for (p_idx, proof) in all_proofs.into_iter().enumerate() {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let email = format!("walk-created-{m_idx}-{p_idx}@example.test");
+                        let body = json!({
+                            "email": email,
+                            "display_name": format!("Created {m_idx}-{p_idx}"),
+                            "is_super_admin": false,
+                            "setup_lifetime_s": null,
+                        })
+                        .to_string();
+                        let r = world.call("POST", tmpl, Some(&s), Some(&body)).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let created: CreatedOperator =
+                                    serde_json::from_slice(&r.body).expect("CreatedOperator");
+                                assert_eq!(created.operator.email, email);
+                                assert_eq!(actions(&p), ["operator.create"]);
+                                assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    p[0].entry.target,
+                                    Some(("operator".to_owned(), Some(created.operator.id.clone())))
+                                );
+                                assert_eq!(detail_bool(&p[0], "is_super_admin"), Some(false));
+                                assert!(detail_str(&p[0], "setup_token").is_some());
+                                assert_no_secret_leaked(&p, &[&created.setup_token]);
+                                // State change: operator is immediately visible in GET /operators/{id}.
+                                let show = world
+                                    .call("GET", &format!("/api/v1/operators/{}", created.operator.id), Some(&s), None)
+                                    .await;
+                                assert_eq!(show.status, 200);
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(p.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: PUT /api/v1/operators/{operator_id} ---
+            let no_factor_id = {
+                let (verb, tmpl) = (Verb::Put, "/api/v1/operators/{operator_id}");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let target_path = format!("/api/v1/operators/{}", managed_subject.id);
+                let unauth_body = json!({
+                    "email": managed_subject.email,
+                    "display_name": "Unauth Rename",
+                    "is_super_admin": false,
+                    "disabled": false,
+                })
+                .to_string();
+                assert_unauth(&world.call("PUT", &target_path, None, Some(&unauth_body)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut current_name = "managed-subject".to_owned();
+                for (m_idx, m) in members.iter_mut().enumerate() {
+                    for (p_idx, proof) in all_proofs.into_iter().enumerate() {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let next_name = format!("Renamed {m_idx}-{p_idx}");
+                        let body = json!({
+                            "email": managed_subject.email,
+                            "display_name": next_name,
+                            "is_super_admin": false,
+                            "disabled": false,
+                        })
+                        .to_string();
+                        let r = world.call("PUT", &target_path, Some(&s), Some(&body)).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let updated: OperatorInfo = serde_json::from_slice(&r.body).expect("OperatorInfo");
+                                assert_eq!(updated.display_name, next_name);
+                                assert_eq!(actions(&p), ["operator.change"]);
+                                assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    p[0].entry.target,
+                                    Some(("operator".to_owned(), Some(managed_subject.id.clone())))
+                                );
+                                assert_eq!(detail_strings(&p[0], "changed"), ["display_name"]);
+                                assert_eq!(detail_int(&p[0], "sessions_ended"), Some(0));
+                                current_name = next_name;
+
+                                // No-op PUT with identical fields -> 200, 0 audit entries (MT-72, MT-98, OA-91).
+                                let noop = world.call("PUT", &target_path, Some(&s), Some(&body)).await;
+                                assert_eq!(noop.status, 200);
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty(), "no-op PUT /operators/{{id}} writes no entry");
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(p.is_empty());
+                            }
+                        }
+                    }
+                }
+                // Confirm target's display name matches only the allowed updates.
+                let admin_s = world.session(&members[0].account).await;
+                let shown: OperatorInfo =
+                    serde_json::from_slice(&world.call("GET", &target_path, Some(&admin_s), None).await.body)
+                        .expect("OperatorInfo");
+                assert_eq!(shown.display_name, current_name);
+
+                // Conditional/resource-bound outcomes on PUT /operators/{id}:
+                // 1. Self-disable -> 409 conflict, 0 audit (OA-22).
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let self_disable = json!({
+                    "email": members[0].account.email,
+                    "display_name": "admin",
+                    "is_super_admin": true,
+                    "disabled": true,
+                })
+                .to_string();
+                let sd_r = world
+                    .call(
+                        "PUT",
+                        &format!("/api/v1/operators/{}", members[0].account.id),
+                        Some(&admin_s),
+                        Some(&self_disable),
+                    )
+                    .await;
+                assert_eq!((sd_r.status, error_code(&sd_r).as_str()), (409, "conflict"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                // 2. Disabling an operator who has an unspent setup token ends that token and records
+                //    `setup_token_ended: true` (OA-22, OA-75). Create a fresh operator here so earlier
+                //    wall-clock advances in the walk cannot expire its default 1-hour setup token.
+                let fresh_tok_r = world
+                    .call(
+                        "POST",
+                        "/api/v1/operators",
+                        Some(&admin_s),
+                        Some(r#"{"email":"disable-with-token@example.test","display_name":"Has Token","is_super_admin":false,"setup_lifetime_s":null}"#),
+                    )
+                    .await;
+                assert_eq!(fresh_tok_r.status, 201, "{}", fresh_tok_r.text());
+                let fresh_tok_op: CreatedOperator = serde_json::from_slice(&fresh_tok_r.body).expect("CreatedOperator");
+                let token_op_id = fresh_tok_op.operator.id.clone();
+                assert!(fresh_tok_op.operator.setup_expires_ms.is_some());
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                let disable_with_tok = json!({
+                    "email": fresh_tok_op.operator.email,
+                    "display_name": fresh_tok_op.operator.display_name,
+                    "is_super_admin": false,
+                    "disabled": true,
+                })
+                .to_string();
+                let dt_r = world
+                    .call("PUT", &format!("/api/v1/operators/{token_op_id}"), Some(&admin_s), Some(&disable_with_tok))
+                    .await;
+                assert_eq!(dt_r.status, 200, "{}", dt_r.text());
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(t.is_empty());
+                assert_eq!(actions(&p), ["operator.change"]);
+                assert_eq!(p[0].entry.actor, AuditActor::Operator(members[0].account.id.clone()));
+                assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(token_op_id.clone()))));
+                assert_eq!(detail_strings(&p[0], "changed"), ["disabled"]);
+                assert_eq!(detail_bool(&p[0], "disabled"), Some(true));
+                assert_eq!(detail_int(&p[0], "sessions_ended"), Some(0));
+                assert_eq!(detail_bool(&p[0], "setup_token_ended"), Some(true));
+                // OA-22: the ended setup token is now refused on setup routes even after re-enabling.
+                let dead_setup_r = world
+                    .call(
+                        "POST",
+                        "/api/v1/setup/password",
+                        None,
+                        Some(
+                            &json!({ "setup_token": fresh_tok_op.setup_token, "new_password": "new password 1234" })
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                assert_eq!((dead_setup_r.status, error_code(&dead_setup_r).as_str()), (401, "setup_refused"));
+                // Also verify OA-26: issuing a setup token to a disabled operator is 409 conflict with 0 audit.
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                for recover_flag in [false, true] {
+                    let dis_issue = world
+                        .call(
+                            "POST",
+                            &format!("/api/v1/operators/{token_op_id}/setup-token"),
+                            Some(&admin_s),
+                            Some(&json!({ "recover": recover_flag, "setup_lifetime_s": null }).to_string()),
+                        )
+                        .await;
+                    assert_eq!((dis_issue.status, error_code(&dis_issue).as_str()), (409, "conflict"));
+                    let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                }
+                // Re-enable token_op so it has 0 factors and no setup token for the setup-token route walk.
+                let reenable = json!({
+                    "email": fresh_tok_op.operator.email,
+                    "display_name": fresh_tok_op.operator.display_name,
+                    "is_super_admin": false,
+                    "disabled": false,
+                })
+                .to_string();
+                assert_eq!(
+                    world
+                        .call("PUT", &format!("/api/v1/operators/{token_op_id}"), Some(&admin_s), Some(&reenable))
+                        .await
+                        .status,
+                    200
+                );
+                // Even after re-enabling, the ended token stays dead (OA-22).
+                let still_dead_r = world
+                    .call(
+                        "POST",
+                        "/api/v1/setup/password",
+                        None,
+                        Some(
+                            &json!({ "setup_token": fresh_tok_op.setup_token, "new_password": "new password 1234" })
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                assert_eq!((still_dead_r.status, error_code(&still_dead_r).as_str()), (401, "setup_refused"));
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                token_op_id
+            };
+
+            // --- Route: POST /api/v1/operators/{operator_id}/setup-token ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/operators/{operator_id}/setup-token");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let no_factor_path = format!("/api/v1/operators/{no_factor_id}/setup-token");
+                let issue_body = r#"{"recover":false,"setup_lifetime_s":null}"#;
+                assert_unauth(&world.call("POST", &no_factor_path, None, Some(issue_body)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut issued_before = false;
+                for m in &mut members {
+                    for proof in all_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("POST", &no_factor_path, Some(&s), Some(issue_body)).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let issued: IssuedSetupToken =
+                                    serde_json::from_slice(&r.body).expect("IssuedSetupToken");
+                                assert_eq!(actions(&p), ["operator.setup_issue"]);
+                                assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    p[0].entry.target,
+                                    Some(("operator".to_owned(), Some(no_factor_id.clone())))
+                                );
+                                assert!(detail_str(&p[0], "setup_token").is_some());
+                                assert_eq!(detail_bool(&p[0], "replaced"), Some(issued_before));
+                                assert_eq!(detail_removed(&p[0]), (0, false, false));
+                                assert_eq!(detail_int(&p[0], "sessions_ended"), Some(0));
+                                assert_no_secret_leaked(&p, &[&issued.setup_token]);
+                                issued_before = true;
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(p.is_empty());
+                            }
+                        }
+                    }
+                }
+
+                // Both outcomes of `recover` on an operator who HAS factors, plus OA-33 last usable super_admin guard:
+                let admin_s = world.session(&members[0].account).await;
+                let managed_s = world.session(&managed_subject).await;
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                // OA-33: recovering the sole usable super_admin through the API -> 409 conflict, 0 audit, admin_s alive.
+                let last_sa_rec = world
+                    .call(
+                        "POST",
+                        &format!("/api/v1/operators/{}/setup-token", members[0].account.id),
+                        Some(&admin_s),
+                        Some(r#"{"recover":true,"setup_lifetime_s":3600}"#),
+                    )
+                    .await;
+                assert_eq!((last_sa_rec.status, error_code(&last_sa_rec).as_str()), (409, "conflict"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+                assert_eq!(world.call("GET", "/api/v1/session", Some(&admin_s), None).await.status, 200);
+
+                let managed_tok_path = format!("/api/v1/operators/{}/setup-token", managed_subject.id);
+                // recover=false -> 409 conflict, 0 audit, managed_s stays alive.
+                let ref_r = world
+                    .call(
+                        "POST",
+                        &managed_tok_path,
+                        Some(&admin_s),
+                        Some(r#"{"recover":false,"setup_lifetime_s":null}"#),
+                    )
+                    .await;
+                assert_eq!((ref_r.status, error_code(&ref_r).as_str()), (409, "conflict"));
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+                assert_eq!(world.call("GET", "/api/v1/session", Some(&managed_s), None).await.status, 200);
+                // recover=true -> 201, 1 operator.setup_issue with full OA-75 detail, removes factors and ends managed_s!
+                let rec_r = world
+                    .call(
+                        "POST",
+                        &managed_tok_path,
+                        Some(&admin_s),
+                        Some(r#"{"recover":true,"setup_lifetime_s":3600}"#),
+                    )
+                    .await;
+                assert_eq!(rec_r.status, 201, "{}", rec_r.text());
+                let rec_tok: IssuedSetupToken = serde_json::from_slice(&rec_r.body).expect("IssuedSetupToken");
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(t.is_empty());
+                assert_eq!(actions(&p), ["operator.setup_issue"]);
+                assert_eq!(p[0].entry.actor, AuditActor::Operator(members[0].account.id.clone()));
+                assert_eq!(p[0].entry.target, Some(("operator".to_owned(), Some(managed_subject.id.clone()))));
+                assert!(detail_str(&p[0], "setup_token").is_some());
+                assert_eq!(detail_bool(&p[0], "replaced"), Some(false));
+                assert_eq!(detail_removed(&p[0]), (0, true, true));
+                assert!(detail_int(&p[0], "sessions_ended").unwrap_or(0) >= 1);
+                assert_no_secret_leaked(&p, &[&rec_tok.setup_token, &managed_subject.email]);
+                assert_eq!(world.call("GET", "/api/v1/session", Some(&managed_s), None).await.status, 401);
+                // Old password+TOTP of recovered operator no longer signs in (OA-33).
+                assert_eq!(world.sign_in(&managed_subject).await.status, 401);
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+            }
+
+            // --- Route: POST /api/v1/tenants ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/tenants");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("POST", tmpl, None, Some(r#"{"name":"Unauth Tenant"}"#)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for (m_idx, m) in members.iter_mut().enumerate() {
+                    for (p_idx, proof) in basic_proofs.into_iter().enumerate() {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let name = format!("Walk Tenant {m_idx}-{p_idx}");
+                        let r = world.call("POST", tmpl, Some(&s), Some(&json!({ "name": name }).to_string())).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(t.is_empty(), "creating another tenant writes nothing in tenant A's chain");
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let created: TenantInfo = serde_json::from_slice(&r.body).expect("TenantInfo");
+                                assert_eq!(created.name, name);
+                                // MT-98: tenant creation writes exactly 1 entry in platform chain AND 1 entry in
+                                // the new tenant's own chain!
+                                assert_eq!(actions(&p), ["tenant.create"]);
+                                assert_eq!(p[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(p[0].entry.target, Some(("tenant".to_owned(), Some(created.id.clone()))));
+                                let new_chain = all_tenant_audit(world, &created.id, &admin_account).await;
+                                assert_eq!(actions(&new_chain), ["tenant.create"]);
+                                assert_eq!(new_chain[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    new_chain[0].entry.target,
+                                    Some(("tenant".to_owned(), Some(created.id.clone())))
+                                );
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(p.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: GET /api/v1/audit ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/audit");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                assert_unauth(&world.call("GET", tmpl, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", tmpl, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                                let page: Page<AuditEvent> = serde_json::from_slice(&r.body).expect("Page");
+                                assert!(!page.items.is_empty());
+                            }
+                            other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                        }
+                    }
+                }
+            }
+
+            // =========================================================================
+            // 4. Tenant Action routes (3 routes)
+            // =========================================================================
+
+            // --- Route: GET /api/v1/tenants/{tenant_id} ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let path = format!("/api/v1/tenants/{}", cast.tenant_a);
+                assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", &path, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                                let info: TenantInfo = serde_json::from_slice(&r.body).expect("TenantInfo");
+                                assert_eq!(info.id, cast.tenant_a);
+                                // MT-66: super_admin sees Role::SuperAdmin even with an Auditor row in tenant A!
+                                if m.is_super_admin {
+                                    assert_eq!(info.role, ownrmm_proto::api::Role::SuperAdmin);
+                                }
+                            }
+                            other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                        }
+                    }
+                }
+            }
+
+            // --- Route: PUT /api/v1/tenants/{tenant_id}/roles ---
+            {
+                let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/roles");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let path = format!("/api/v1/tenants/{}/roles", cast.tenant_a);
+                let unauth_body = json!({ "email": role_subject.email, "role": "auditor" }).to_string();
+                assert_unauth(&world.call("PUT", &path, None, Some(&unauth_body)).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut subject_has_role = false;
+                for m in &mut members {
+                    for proof in all_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let desired = if subject_has_role { None } else { Some("auditor") };
+                        let body = json!({ "email": role_subject.email, "role": desired }).to_string();
+                        let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty(), "tenant role change writes nothing in platform chain");
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 204, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let expected_action =
+                                    if desired.is_some() { "tenant.role_give" } else { "tenant.role_remove" };
+                                assert_eq!(actions(&t), [expected_action]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(
+                                    t[0].entry.target,
+                                    Some(("operator".to_owned(), Some(role_subject.id.clone())))
+                                );
+                                subject_has_role = desired.is_some();
+
+                                // Verify state change on role_subject's access to tenant A.
+                                let subj_s = world.session(&role_subject).await;
+                                let seen = world
+                                    .call("GET", &format!("/api/v1/tenants/{}", cast.tenant_a), Some(&subj_s), None)
+                                    .await;
+                                assert_eq!(seen.status, if subject_has_role { 200 } else { 404 });
+                                audit.sync(world, &cast.tenant_a, &admin_account).await;
+
+                                // No-op (same role again) AND unknown email (MT-87) -> 204, 0 audit in both chains!
+                                assert_eq!(world.call("PUT", &path, Some(&s), Some(&body)).await.status, 204);
+                                let unknown_body = r#"{"email":"nobody-here@example.test","role":"auditor"}"#;
+                                assert_eq!(world.call("PUT", &path, Some(&s), Some(unknown_body)).await.status, 204);
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty(), "no-op/unknown role write leaves no entry");
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: GET /api/v1/tenants/{tenant_id}/audit ---
+            {
+                let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/audit");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+                let path = format!("/api/v1/tenants/{}/audit", cast.tenant_a);
+                assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                for m in &mut members {
+                    for proof in basic_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let r = world.call("GET", &path, Some(&s), None).await;
+                        let expect = gate_expect(access, m, proof);
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty() && t.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}", m.account.email);
+                                let page: Page<AuditEvent> = serde_json::from_slice(&r.body).expect("Page");
+                                assert!(!page.items.is_empty());
+                            }
+                            other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                        }
+                    }
+                }
+            }
+
+            // Assert we actually executed every single one of the 24 non-open routes.
+            assert_eq!(walked_seen, non_open_set);
+
+            // Verify every single audit chain written during the walk end-to-end (MT-79).
+            // Exact count: 1 platform + tenant A + tenant B + 4 created tenants = 7 (refused POST /tenants created none).
+            let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify chains");
+            assert_eq!(reports.len(), 7, "platform + tenant A + tenant B + 4 created tenants");
+            assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+            owned.stop().await;
+        });
+    }
+
+    /// Synthetic handler behind `Action::OpenTerminal`: tests both outcomes of `Grant::When(TenantAllowsTechnicianTerminals)`
+    /// combined with `StepUp::Always` over real sockets.
+    async fn test_conditional_terminal(Extension(granted): Extension<Granted>, request: AxumRequest) -> Response {
+        let allowed = request.uri().query() == Some("allowed=true");
+        let facts =
+            if allowed { Facts::none().holds(Condition::TenantAllowsTechnicianTerminals) } else { Facts::none() };
+        match granted.confirm(facts) {
+            Ok(_) => respond::body(StatusCode::OK, &json!({ "ok": true })),
+            Err(refusal) => refusal.response(Listener::Operator),
+        }
+    }
+
+    /// Synthetic handler behind `Action::ManageEnrollmentTokens`: tests both outcomes of
+    /// `StepUp::When(CreatesToken)` over real sockets.
+    async fn test_conditional_tokens(Extension(granted): Extension<Granted>, request: AxumRequest) -> Response {
+        let create = request.uri().query() == Some("create=true");
+        let facts = if create {
+            Facts::none().holds(Condition::CreatesToken)
+        } else {
+            Facts::none().rules_out(Condition::CreatesToken)
+        };
+        match granted.confirm(facts) {
+            Ok(_) => respond::body(StatusCode::OK, &json!({ "ok": true })),
+            Err(refusal) => refusal.response(Listener::Operator),
+        }
+    }
+
+    /// Synthetic handler behind `Action::ReadJobOutput`: tests both outcomes of
+    /// `Grant::When(JobATechnicianCouldStart)` combined with `StepUp::Never` over real sockets.
+    async fn test_conditional_output(Extension(granted): Extension<Granted>, request: AxumRequest) -> Response {
+        let tech_job = request.uri().query() == Some("tech_job=true");
+        let facts = if tech_job { Facts::none().holds(Condition::JobATechnicianCouldStart) } else { Facts::none() };
+        match granted.confirm(facts) {
+            Ok(_) => respond::body(StatusCode::OK, &json!({ "ok": true })),
+            Err(refusal) => refusal.response(Listener::Operator),
+        }
+    }
+
+    /// MT-80, MT-98: proves both outcomes of conditional permission rows (`Grant::When` and `StepUp::When`)
+    /// through the real HTTP route gate and `Granted::confirm(facts)` over real sockets for unauthenticated,
+    /// wrong-role, foreign-tenant, never-proved, stale, wrong-session, and fresh-proof callers.
+    #[test]
+    fn mt_80_mt_98_conditional_rows_prove_both_outcomes_over_real_sockets() {
+        ownrmm_db::testing::run(async {
+            let extra = vec![
+                route(
+                    Verb::Post,
+                    "/api/v1/tenants/{tenant_id}/_test/terminal",
+                    Access::Action(Action::OpenTerminal),
+                    test_conditional_terminal,
+                ),
+                route(
+                    Verb::Post,
+                    "/api/v1/tenants/{tenant_id}/_test/tokens",
+                    Access::Action(Action::ManageEnrollmentTokens),
+                    test_conditional_tokens,
+                ),
+                route(
+                    Verb::Get,
+                    "/api/v1/tenants/{tenant_id}/_test/output",
+                    Access::Action(Action::ReadJobOutput),
+                    test_conditional_output,
+                ),
+            ];
+            let Some(owned) = World::start_on_both(walk_bounds(), Vec::new(), extra).await else { return };
+            let world = &owned;
+            let cast = Cast::assemble(world).await;
+            let t_id = cast.tenant_a.as_str();
+
+            // Register a passkey on each cast member so conditional step-up routes test BOTH TOTP and passkey proofs.
+            let mut auths = Vec::with_capacity(5);
+            for (idx, (account, _)) in cast.members().into_iter().enumerate() {
+                let s = world.session(account).await;
+                let mut auth = Authenticator::new(&format!("p12b-cond-{idx}"));
+                let _ = add_passkey(world, &s, &mut auth, &format!("Cond Key {idx}")).await;
+                auths.push(auth);
+            }
+
+            let mut audit = AuditCursor::start(world, &cast.tenant_a, &cast.admin).await;
+
+            // Unauthenticated -> 401 on all three, both outcomes, 0 audit entries.
+            for (method, path) in [
+                ("POST", format!("/api/v1/tenants/{t_id}/_test/terminal?allowed=false")),
+                ("POST", format!("/api/v1/tenants/{t_id}/_test/terminal?allowed=true")),
+                ("POST", format!("/api/v1/tenants/{t_id}/_test/tokens?create=true")),
+                ("POST", format!("/api/v1/tenants/{t_id}/_test/tokens?create=false")),
+                ("GET", format!("/api/v1/tenants/{t_id}/_test/output?tech_job=false")),
+                ("GET", format!("/api/v1/tenants/{t_id}/_test/output?tech_job=true")),
+            ] {
+                let r = world.call(method, &path, None, None).await;
+                assert_eq!((r.status, error_code(&r).as_str()), (401, "unauthenticated"), "{method} {path}");
+            }
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            async fn assert_conditional_matrix(
+                world: &World,
+                t_id: &str,
+                account: &Account,
+                role_in_a: Option<Role>,
+                proof_name: &str,
+                cookie: &str,
+                is_fresh: bool,
+            ) {
+                let email = &account.email;
+                // 1. OpenTerminal (`Grant::When(TenantAllowsTechnicianTerminals)`, `StepUp::Always`):
+                for allowed in [false, true] {
+                    let path = format!("/api/v1/tenants/{t_id}/_test/terminal?allowed={allowed}");
+                    let r = world.call("POST", &path, Some(cookie), None).await;
+                    // OpenTerminal has StepUp::Always, which the gate enforces before running the handler
+                    // for any role not statically denied (`Grant::Yes` or `Grant::When`). Once fresh
+                    // step-up passes the gate, `granted.confirm(facts)` enforces `allowed` for technicians.
+                    let want = match role_in_a {
+                        None => (404, "not_found"),
+                        Some(Role::Auditor) => (403, "permission_denied"),
+                        Some(Role::SuperAdmin | Role::TenantAdmin | Role::Technician) if !is_fresh => {
+                            (403, "step_up_required")
+                        }
+                        Some(Role::Technician) if !allowed => (403, "permission_denied"),
+                        Some(Role::SuperAdmin | Role::TenantAdmin | Role::Technician) => (200, ""),
+                    };
+                    let got_code = if r.status >= 400 { error_code(&r) } else { String::new() };
+                    assert_eq!(
+                        (r.status, got_code.as_str()),
+                        want,
+                        "terminal allowed={allowed} {email} ({proof_name})"
+                    );
+                }
+
+                // 2. ManageEnrollmentTokens (`ADMINS`, `StepUp::When(CreatesToken)`):
+                for create in [true, false] {
+                    let path = format!("/api/v1/tenants/{t_id}/_test/tokens?create={create}");
+                    let r = world.call("POST", &path, Some(cookie), None).await;
+                    let want = match role_in_a {
+                        None => (404, "not_found"),
+                        Some(Role::Technician | Role::Auditor) => (403, "permission_denied"),
+                        Some(Role::SuperAdmin | Role::TenantAdmin) if create && !is_fresh => (403, "step_up_required"),
+                        Some(Role::SuperAdmin | Role::TenantAdmin) => (200, ""),
+                    };
+                    let got_code = if r.status >= 400 { error_code(&r) } else { String::new() };
+                    assert_eq!((r.status, got_code.as_str()), want, "tokens create={create} {email} ({proof_name})");
+                }
+
+                // 3. ReadJobOutput (`Grant::When(JobATechnicianCouldStart)`, `StepUp::Never`, MT-88):
+                for tech_job in [false, true] {
+                    let path = format!("/api/v1/tenants/{t_id}/_test/output?tech_job={tech_job}");
+                    let r = world.call("GET", &path, Some(cookie), None).await;
+                    let want = match role_in_a {
+                        None => (404, "not_found"),
+                        Some(Role::Auditor) => (403, "permission_denied"),
+                        Some(Role::Technician) if !tech_job => (403, "permission_denied"),
+                        Some(Role::SuperAdmin | Role::TenantAdmin | Role::Technician) => (200, ""),
+                    };
+                    let got_code = if r.status >= 400 { error_code(&r) } else { String::new() };
+                    assert_eq!(
+                        (r.status, got_code.as_str()),
+                        want,
+                        "output tech_job={tech_job} {email} ({proof_name})"
+                    );
+                }
+            }
+
+            for ((account, role_in_a), auth) in cast.members().into_iter().zip(auths.iter_mut()) {
+                // Phase 1: `never` and `stale` BEFORE any fresh session of this operator exists.
+                let stale = world.session(account).await;
+                world.wall().advance_ms(PROOF_WINDOW_MS);
+                let never = session_without_step_up(world, &account.id).await;
+                assert_conditional_matrix(world, t_id, account, role_in_a, "never", &never, false).await;
+                assert_conditional_matrix(world, t_id, account, role_in_a, "stale", &stale, false).await;
+
+                // Phase 2: create a fresh TOTP session, then test `wrong_session` (unproved session while
+                // `fresh_totp` of the exact same operator is live), then `fresh_totp`, then `fresh_passkey`.
+                let fresh_totp = world.session(account).await;
+                assert_conditional_matrix(world, t_id, account, role_in_a, "wrong_session", &never, false).await;
+                assert_conditional_matrix(world, t_id, account, role_in_a, "fresh_totp", &fresh_totp, true).await;
+
+                let fresh_passkey_s = session_without_step_up(world, &account.id).await;
+                let pk_step = prove_step_up_with_passkey(world, &fresh_passkey_s, auth).await;
+                assert_eq!(pk_step.status, 200, "{}", pk_step.text());
+                assert_conditional_matrix(world, t_id, account, role_in_a, "fresh_passkey", &fresh_passkey_s, true)
+                    .await;
+            }
+
+            let (p, t) = audit.delta(world, &cast.tenant_a, &cast.admin).await;
+            // Only the cast sign-ins and passkey step-ups wrote platform entries; zero tenant entries were written.
+            assert!(t.is_empty());
+            assert!(p.iter().all(|e| matches!(e.entry.action.as_str(), "operator.sign_in" | "operator.step_up")));
+            owned.stop().await;
+        });
+    }
+}

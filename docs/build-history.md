@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-14 (after `P1.2b` server-side proofs completed)
+
+**2026-12-14 · `P1.5c` closed: agent loop, OS traits, simulated driver, and atomic durable cache built and verified.**
+
+- Added OS abstraction traits and portable `FsStorage` (`os.rs`), multi-step atomic integrity-tagged offline policy cache and bounded unsent-result spool (`store.rs`; `Q-98` default `max_entries = 256`, `max_bytes = 16 MiB`, reserving `512 B + output_cap_bytes` before accepting work), the protocol-compliant `AgentLoop` and `LiveTransport` (`agent.rs`), an unprivileged `SimulatedDriver` with write-boundary fault injection (`sim.rs`), and wired `ownrmm-agent` with `probe` (default for CI), `self-check`, and `simulated --origin <host>` modes without adding any crate or OS `cfg`.
+- Hardened `ws.rs` so `WsStream::recv_until` persists partial frame/fragment/pong receive state across short poll-slice timeouts and clears/bounds socket timeouts cleanly, preventing WebSocket stream desynchronization or stale tiny write timeouts on live sessions.
+- Ran an independent fresh-context review (`Q-87`) and resolved all 12 findings (6 must-fix + 6 should-fix): resumable `WsStream` partial receives, explicit write deadlines, 512 B + `output_cap_bytes` spool reservation, preserving `output.spool` on `SyncDir` failure, crash-safe two-phase key promotion and cross-device spool/policy isolation on re-enrollment (`PR-41`, `MT-6`), in-session `UncertainResume` vs sleep-counting resume tests, `EINTR` write retries, chunk coalescing, `PR-74`/`PR-117` edge cases, probation heartbeat priority, and `PR-88`/`PR-55`/`PR-100`/corrupt-record test coverage.
+- **Evidence** (owner's Mac, PostgreSQL 18.7, database required): `cargo fmt --check`, workspace + agent `--all-features` clippy, `cargo test --workspace --locked` (`ownrmm-agent-core` 53 unit/fault/real-socket + 1 release-trust, `ownrmm-agent` 3, `ownrmm-proto` 133, `ownrmm-db` 108, `ownrmm-cli` 13, `ownrmm-server` 163+7 with 1 ignored), `cargo test -p ownrmm-agent-core --all-features --locked` (53+1), `ownrmm-agent` (`probe` & `self-check`), and `./scripts/check-workspace.sh`. **Next:** `P1.5d` (Track A, journal and start grant), `P1.3c` or `P1.2b` (Track S, one at a time), and `P1.4b` (Tracks P and D).
+
 ## Step moved from `BUILD.md` on 2026-12-14 (`P1.5d` closed)
 
 - [x] **P1.5d · Journal and start grant** · Track A · Depends on: P1.5c (closed), P1.4a (closed)
