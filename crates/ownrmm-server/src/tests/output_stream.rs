@@ -136,8 +136,18 @@ fn decode_piece(data_b64: &str) -> Vec<u8> {
 }
 
 /// Drives an already-connected agent from `job.offer` -> `job.ack` -> `job.start_request` ->
-/// `job.start_grant` -> `job.status(Running)`, returning the next agent sequence number.
-async fn start_job_on_agent(agent: &mut TestWsClient, job_id: &Id, now_ms: u64, mut seq: u64) -> u64 {
+/// `job.start_grant` -> `job.status(Running)`, and waits until the server commits `JobState::Running`
+/// (since `job.status` has no ack frame), returning the next agent sequence number.
+#[allow(clippy::too_many_arguments)]
+async fn start_job_on_agent(
+    server: &TestServer,
+    cookie: &str,
+    tenant: &Id,
+    agent: &mut TestWsClient,
+    job_id: &Id,
+    now_ms: u64,
+    mut seq: u64,
+) -> u64 {
     let offer = agent.recv_server_frame().await;
     let offer_seq = offer.seq;
     match offer.frame {
@@ -171,6 +181,20 @@ async fn start_job_on_agent(agent: &mut TestWsClient, job_id: &Id, now_ms: u64, 
         )
         .await;
     seq += 1;
+
+    until_async("job reaches Running after job.status", || async {
+        let reply = server
+            .via_proxy(
+                Listener::Operator,
+                World::build("GET", &format!("/api/v1/tenants/{tenant}/jobs/{job_id}"), Some(cookie), None),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "get job while waiting for Running: {}", reply.text());
+        let info: JobInfo = serde_json::from_slice(&reply.body).expect("JobInfo");
+        info.summary.state == JobState::Running
+    })
+    .await;
+
     seq
 }
 
@@ -284,7 +308,7 @@ fn p14f_live_streaming_slow_subscriber_drop_to_catchup_and_leg1_isolation() {
         let mut agent =
             connect_and_hello(world.server.running.agent, &dev, &key, world.now_ms(), Id::from_bytes([0x11; 16])).await;
         let job_id = create_ad_hoc_job_capped(world, &cookie, &tenant, &dev, "Write-Output stream", 65_536).await;
-        let mut seq = start_job_on_agent(&mut agent, &job_id, world.now_ms(), 2).await;
+        let mut seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job_id, world.now_ms(), 2).await;
 
         let path = stream_path(&tenant, &job_id, "");
         let op_addr = world.server.running.operator;
@@ -482,7 +506,7 @@ fn p14f_holes_duplicates_cap_empty_output_final_hash_and_late_correction_eligibi
 
         // --- Job 1: holes, duplicates, exact cap=10, lower-offset over-cap (PR-87), matching final hash ---
         let job1 = create_ad_hoc_job_capped(world, &cookie, &tenant, &dev, "echo cap10", 10).await;
-        seq = start_job_on_agent(&mut agent, &job1, world.now_ms(), seq).await;
+        seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job1, world.now_ms(), seq).await;
 
         let mut ws1 = TestWsClient::connect_operator(op_addr, CLIENT, &stream_path(&tenant, &job1, ""), &cookie).await;
         assert!(matches!(
@@ -639,7 +663,7 @@ fn p14f_holes_duplicates_cap_empty_output_final_hash_and_late_correction_eligibi
 
         // --- Job 2: Final hash mismatch (PR-129) ---
         let job2 = create_ad_hoc_job_capped(world, &cookie, &tenant, &dev, "echo mismatch", 1024).await;
-        seq = start_job_on_agent(&mut agent, &job2, world.now_ms(), seq).await;
+        seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job2, world.now_ms(), seq).await;
         let mut ws2 = TestWsClient::connect_operator(op_addr, CLIENT, &stream_path(&tenant, &job2, ""), &cookie).await;
         assert!(matches!(recv_stream_frame(&mut ws2).await, JobOutputStreamFrame::CaughtUp { .. }));
 
@@ -675,7 +699,7 @@ fn p14f_holes_duplicates_cap_empty_output_final_hash_and_late_correction_eligibi
 
         // --- Job 3: Empty output with output_cap_bytes = 0 ---
         let job3 = create_ad_hoc_job_capped(world, &cookie, &tenant, &dev, "exit 0", 0).await;
-        seq = start_job_on_agent(&mut agent, &job3, world.now_ms(), seq).await;
+        seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job3, world.now_ms(), seq).await;
         let mut ws3 = TestWsClient::connect_operator(op_addr, CLIENT, &stream_path(&tenant, &job3, ""), &cookie).await;
         assert!(matches!(recv_stream_frame(&mut ws3).await, JobOutputStreamFrame::CaughtUp { .. }));
 
@@ -948,7 +972,7 @@ fn p14f_restart_catchup_and_from_offset_semantics() {
         let mut agent =
             connect_and_hello(world.server.running.agent, &dev, &key, world.now_ms(), journal_id.clone()).await;
         let job_id = create_ad_hoc_job_capped(world, &cookie, &tenant, &dev, "echo restart", 4096).await;
-        let mut seq = start_job_on_agent(&mut agent, &job_id, world.now_ms(), 2).await;
+        let mut seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job_id, world.now_ms(), 2).await;
 
         let mut ws1 = TestWsClient::connect_operator(
             world.server.running.operator,
@@ -1141,7 +1165,7 @@ fn p14f_restart_catchup_and_from_offset_semantics() {
         let job_old = serde_json::from_slice::<CreatedJobs>(&old_reply.body).expect("CreatedJobs").jobs[0].id.clone();
         // Drive offer -> ack -> start -> write aged output row + result via TenantTx (3 days old, inside
         // existing partition) and lower tenant retention to 1 day so real `purge_expired_job_output` deletes it.
-        let _ = start_job_on_agent(&mut agent2, &job_old, now_ms, seq2).await;
+        let _ = start_job_on_agent(&server2, &cookie, &tenant, &mut agent2, &job_old, now_ms, seq2).await;
         database.set_output_retention_days(&tenant, 1).await;
         let aged_ms = now_ms - 3 * 86_400_000;
         let old_bytes = b"aged output bytes";
@@ -1313,7 +1337,8 @@ fn p14f_mt_112_revoked_subscribers_all_withdrawal_paths_deadlines_and_upgrade_ra
 
         // Start 3 jobs: ad-hoc, tenant library, global library.
         let job_adhoc = create_ad_hoc_job_capped(world, &admin_cookie, &tenant, &dev, "echo adhoc", 4096).await;
-        seq = start_job_on_agent(&mut agent, &job_adhoc, world.now_ms(), seq).await;
+        seq = start_job_on_agent(&world.server, &admin_cookie, &tenant, &mut agent, &job_adhoc, world.now_ms(), seq)
+            .await;
 
         let run_t_reply = world
             .call(
@@ -1337,7 +1362,8 @@ fn p14f_mt_112_revoked_subscribers_all_withdrawal_paths_deadlines_and_upgrade_ra
             .await;
         assert_eq!(run_t_reply.status, 201, "{}", run_t_reply.text());
         let job_tlib = serde_json::from_slice::<CreatedJobs>(&run_t_reply.body).expect("jobs").jobs[0].id.clone();
-        seq = start_job_on_agent(&mut agent, &job_tlib, world.now_ms(), seq).await;
+        seq =
+            start_job_on_agent(&world.server, &admin_cookie, &tenant, &mut agent, &job_tlib, world.now_ms(), seq).await;
 
         let run_g_reply = world
             .call(
@@ -1361,7 +1387,8 @@ fn p14f_mt_112_revoked_subscribers_all_withdrawal_paths_deadlines_and_upgrade_ra
             .await;
         assert_eq!(run_g_reply.status, 201, "{}", run_g_reply.text());
         let job_glib = serde_json::from_slice::<CreatedJobs>(&run_g_reply.body).expect("jobs").jobs[0].id.clone();
-        seq = start_job_on_agent(&mut agent, &job_glib, world.now_ms(), seq).await;
+        seq =
+            start_job_on_agent(&world.server, &admin_cookie, &tenant, &mut agent, &job_glib, world.now_ms(), seq).await;
 
         let adhoc_path = stream_path(&tenant, &job_adhoc, "");
         let tlib_path = stream_path(&tenant, &job_tlib, "");
@@ -1532,7 +1559,9 @@ fn p14f_mt_112_revoked_subscribers_all_withdrawal_paths_deadlines_and_upgrade_ra
                 .await;
         step_up(world, &admin, &admin_cookie).await;
         let job_arch = create_ad_hoc_job_capped(world, &admin_cookie, &tenant_arch, &dev_a, "echo arch", 1024).await;
-        let mut seq_a = start_job_on_agent(&mut agent_a, &job_arch, world.now_ms(), 2).await;
+        let mut seq_a =
+            start_job_on_agent(&world.server, &admin_cookie, &tenant_arch, &mut agent_a, &job_arch, world.now_ms(), 2)
+                .await;
         assert_eq!(
             send_chunk_and_wait_ack(&mut agent_a, &mut seq_a, &job_arch, 0, Stream::Stdout, b"archived!").await,
             9
@@ -1849,10 +1878,12 @@ fn p14f_auditor_technician_refusal_origin_control_limits_and_admission_bounds() 
 
         step_up(world, &admin, &admin_cookie).await;
         let job_live = create_ad_hoc_job_capped(world, &admin_cookie, &tenant, &dev, "echo live", 4096).await;
-        seq = start_job_on_agent(&mut agent, &job_live, world.now_ms(), seq).await;
+        seq =
+            start_job_on_agent(&world.server, &admin_cookie, &tenant, &mut agent, &job_live, world.now_ms(), seq).await;
 
         let job_done = create_ad_hoc_job_capped(world, &admin_cookie, &tenant, &dev, "echo done", 4096).await;
-        seq = start_job_on_agent(&mut agent, &job_done, world.now_ms(), seq).await;
+        seq =
+            start_job_on_agent(&world.server, &admin_cookie, &tenant, &mut agent, &job_done, world.now_ms(), seq).await;
         assert_eq!(send_chunk_and_wait_ack(&mut agent, &mut seq, &job_done, 0, Stream::Stdout, b"finished").await, 8);
         send_result_and_wait_ack(
             &mut agent,
@@ -1998,7 +2029,8 @@ fn p14f_auditor_technician_refusal_origin_control_limits_and_admission_bounds() 
         // 7. Admission bounds: per_operator=2 (429), per_job=3 (429), total=4 (503).
         until("clean hub before admission test", || world.state().0.output_hub.active_count() == 0).await;
         let job_live2 = create_ad_hoc_job_capped(world, &admin_cookie, &tenant, &dev, "echo live2", 4096).await;
-        let _ = start_job_on_agent(&mut agent, &job_live2, world.now_ms(), seq).await;
+        let _ = start_job_on_agent(&world.server, &admin_cookie, &tenant, &mut agent, &job_live2, world.now_ms(), seq)
+            .await;
         let live2_path = stream_path(&tenant, &job_live2, "");
 
         let mut s1 = TestWsClient::connect_operator(op_addr, CLIENT, &live_path, &admin_cookie).await;

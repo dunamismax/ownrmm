@@ -33,17 +33,19 @@ use ownrmm_proto::sign::SigningKey;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    UNPROTECTED_DACL_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Services::{SERVICE_AUTO_START, SERVICE_WIN32_OWN_PROCESS};
 
 use super::acl::{
-    AclPolicy, AclViolation, CustodyError, OwnedSecurityDescriptor, SDDL_PROGRAM_DIR, SDDL_STATE_DIR,
-    apply_protected_dacl, ensure_protected_dir, open_no_follow, verify_handle_custody, verify_path_custody,
+    AclPolicy, AclViolation, CustodyError, OwnedSecurityDescriptor, SDDL_PROGRAM_DIR, SDDL_STATE_DIR, SidBuf,
+    apply_protected_dacl, ensure_protected_dir, open_no_follow, verify_ancestors, verify_handle_custody,
+    verify_path_custody,
 };
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::driver::{ServiceSignal, WindowsAgentDriver, WindowsMonotonicClock};
@@ -203,6 +205,51 @@ fn p1_6c_tm_39_acl_custody_accepts_hardened_and_rejects_invalid_acls_and_writabl
         verify_path_custody(&inner_exe, AclPolicy::ProgramBinary, true),
         Err(CustodyError::WritableNonAdminAncestor)
     );
+
+    // 7. Standard Windows OS ancestors (`C:\`, `C:\ProgramData`, `C:\Program Files`, owned by TrustedInstaller/SYSTEM)
+    //    pass admin-only ancestor verification (`TM-39`).
+    verify_ancestors(Path::new(r"C:\ProgramData\OwnRMM-nonexistent-check"), true)
+        .expect("C:\\ and C:\\ProgramData must pass ancestor check");
+    verify_ancestors(Path::new(r"C:\Program Files\OwnRMM-nonexistent-check\ownrmm-agent.exe"), true)
+        .expect("C:\\ and C:\\Program Files must pass ancestor check");
+
+    // 8. A file owned by a user SID (neither `SYSTEM` nor `BUILTIN\Administrators`) is rejected as
+    //    `UntrustedOwner` even when its DACL is otherwise protected, and re-hardening with `SDDL_STATE_DIR`
+    //    restores `BUILTIN\Administrators` ownership so it passes.
+    let cur_user = SidBuf::current_process_user().expect("current process user SID");
+    let sys_sid = SidBuf::well_known(WinLocalSystemSid).expect("SYSTEM SID");
+    let admins_sid = SidBuf::well_known(WinBuiltinAdministratorsSid).expect("Administrators SID");
+    if !sys_sid.equals(cur_user.as_psid()) && !admins_sid.equals(cur_user.as_psid()) {
+        let user_owned = state_dir.join("user_owned.json");
+        fs::write(&user_owned, b"{}").expect("write user-owned file");
+        let h = open_no_follow(&user_owned, WRITE_OWNER | WRITE_DAC | READ_CONTROL).expect("open for user owner");
+        let sd = OwnedSecurityDescriptor::from_sddl("D:P(A;;FA;;;SY)(A;;FA;;;BA)").expect("dacl");
+        let dacl = sd.dacl_ptr().expect("dacl ptr");
+        // SAFETY: `h` has `WRITE_OWNER | WRITE_DAC`; `cur_user` is the calling process's own `TokenUser`.
+        let rc = unsafe {
+            SetSecurityInfo(
+                h.raw(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                cur_user.as_psid(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS, "SetSecurityInfo(user owner) failed with {rc}");
+        drop(h);
+        assert_eq!(
+            verify_path_custody(&user_owned, AclPolicy::ProtectedState, false),
+            Err(CustodyError::InvalidAcl(AclViolation::UntrustedOwner))
+        );
+        assert_eq!(
+            verify_path_custody(&user_owned, AclPolicy::ProgramBinary, false),
+            Err(CustodyError::InvalidAcl(AclViolation::UntrustedOwner))
+        );
+        apply_protected_dacl(&user_owned, SDDL_STATE_DIR).expect("restore BA owner");
+        verify_path_custody(&user_owned, AclPolicy::ProtectedState, false).expect("restored BA owner passes");
+    }
 }
 
 #[test]

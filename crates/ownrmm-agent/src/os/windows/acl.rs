@@ -61,18 +61,30 @@ const SHARED_ROOT_FORBIDDEN_MASK: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC |
 
 use super::handle::{OwnedHandle, OwnedLocalAlloc, path_to_wide_null, to_wide_null};
 
-/// SDDL for the agent program directory: `SYSTEM` + `Administrators` Full Control, `Users` Read+Execute only,
-/// protected DACL (`TM-39`).
+/// SDDL for the agent program directory: Owner `BUILTIN\Administrators`, `SYSTEM` + `Administrators`
+/// Full Control, `Users` Read+Execute only, protected DACL (`TM-39`).
 #[cfg(test)]
-pub const SDDL_PROGRAM_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
+pub const SDDL_PROGRAM_DIR: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
 
-/// SDDL for protected state, config, cache, spool, jobs, and logs: `SYSTEM` + `Administrators` Full Control
-/// only, protected DACL (`TM-39`).
-pub const SDDL_STATE_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// SDDL for protected state, config, cache, spool, jobs, and logs: Owner `BUILTIN\Administrators`,
+/// `SYSTEM` + `Administrators` Full Control only, protected DACL (`TM-39`).
+///
+/// Explicit `O:BA` ensures newly created files and directories are owned by `BUILTIN\Administrators`
+/// even when an administrator process has its personal user SID as `TokenOwner` (for example on Windows
+/// Server or hosts with UAC disabled).
+pub const SDDL_STATE_DIR: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
-/// SDDL for the device private key directory and DPAPI key files in `LocalSystem` service mode: `SYSTEM`
-/// Full Control only, protected DACL (`D-11`, `TM-39`).
-pub const SDDL_SYSTEM_ONLY_KEY: &str = "D:P(A;OICI;FA;;;SY)";
+/// SDDL for the device private key directory and DPAPI key files in `LocalSystem` service mode:
+/// Owner `SYSTEM`, `SYSTEM` Full Control only, protected DACL (`D-11`, `TM-39`).
+///
+/// Explicit `O:SY` is required because `LocalSystem`'s default `TokenOwner` is `BUILTIN\Administrators`.
+pub const SDDL_SYSTEM_ONLY_KEY: &str = "O:SYD:P(A;OICI;FA;;;SY)";
+
+/// SDDL for creating the `SYSTEM`-only `keys` directory during `install` by an Administrator:
+/// Owner `BUILTIN\Administrators` (assignable by any Administrator without `SeRestorePrivilege`),
+/// `SYSTEM` Full Control only, protected DACL (`D-11`, `TM-39`). When the `LocalSystem` service starts,
+/// [`ensure_system_owned_key_dir`] verifies `Owner` is `SYSTEM` or `Administrators` and upgrades it to `SYSTEM`.
+const SDDL_SYSTEM_ONLY_KEY_INSTALL: &str = "O:BAD:P(A;OICI;FA;;;SY)";
 
 /// SDDL revision 1 constant (`SDDL_REVISION_1`).
 const SDDL_REVISION_1: u32 = 1;
@@ -359,6 +371,22 @@ impl OwnedSecurityDescriptor {
         }
         Ok(dacl)
     }
+
+    /// Extracts the explicit owner SID pointer from this descriptor (`O:...`), if present, borrowed for the
+    /// lifetime of `self`.
+    pub fn owner_psid(&self) -> Result<Option<PSID>, CustodyError> {
+        let mut defaulted: i32 = 0;
+        let mut owner: PSID = ptr::null_mut();
+        // SAFETY: `self.alloc.as_ptr()` is a valid security descriptor owned by `self`.
+        let ok = unsafe {
+            windows_sys::Win32::Security::GetSecurityDescriptorOwner(self.alloc.as_ptr(), &mut owner, &mut defaulted)
+        };
+        if ok == 0 {
+            // SAFETY: thread-local error code.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        if owner.is_null() { Ok(None) } else { Ok(Some(owner)) }
+    }
 }
 
 /// Returns `true` if the open handle is a reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`).
@@ -617,14 +645,15 @@ pub fn verify_ancestors(path: &Path, require_admin_only_ancestors: bool) -> Resu
 
     // Walk every ancestor strictly above the leaf (the leaf itself is verified with its own policy).
     let ancestor_count = components.len().saturating_sub(1);
-    for (idx, comp) in components.into_iter().take(ancestor_count).enumerate() {
+    for comp in components.into_iter().take(ancestor_count) {
         match comp {
-            Component::Prefix(_) | Component::RootDir => {
+            Component::Prefix(_) => {
                 prefix.push(comp.as_os_str());
-                // Wait until we have both drive prefix and root dir (`C:\`) before opening.
-                if idx == 0 && prefix.as_os_str().len() == 2 {
-                    continue;
-                }
+                // Wait until we have both drive prefix and root dir (`C:\` or `\\?\C:\`) before opening.
+                continue;
+            }
+            Component::RootDir => {
+                prefix.push(comp.as_os_str());
             }
             Component::Normal(seg) => {
                 prefix.push(seg);
@@ -667,9 +696,10 @@ pub fn verify_ancestors(path: &Path, require_admin_only_ancestors: bool) -> Resu
 /// (`X:\ProgramData`), where Windows grants standard users append-only creation of unrelated sibling folders
 /// without granting delete/rename/ACL rights over protected OwnRMM subdirectories.
 fn is_shared_windows_root(path: &Path) -> bool {
-    let Some(text) = path.to_str() else {
+    let Some(raw) = path.to_str() else {
         return false;
     };
+    let text = raw.strip_prefix(r"\\?\").unwrap_or(raw);
     let bytes = text.as_bytes();
     if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
         return true;
@@ -764,10 +794,88 @@ pub fn verify_path_custody(
     verify_handle_custody(handle.raw(), policy)
 }
 
-/// Applies a protected DACL from `sddl` to an existing non-reparse file or directory by handle (no TOCTOU).
+/// Applies the protected DACL (and explicit owner SID, when `O:...` is present in `sddl`) to an existing
+/// non-reparse file or directory by handle (no path-based TOCTOU).
 pub fn apply_protected_dacl(path: &Path, sddl: &str) -> Result<(), CustodyError> {
     let sd = OwnedSecurityDescriptor::from_sddl(sddl)?;
     let dacl = sd.dacl_ptr()?;
+    let desired_owner = sd.owner_psid()?;
+
+    if let Some(owner_sid) = desired_owner {
+        match open_no_follow(path, WRITE_OWNER | WRITE_DAC | READ_CONTROL) {
+            Ok(handle) => {
+                if handle_is_reparse_point(handle.raw())? {
+                    return Err(CustodyError::ReparsePoint);
+                }
+                // SAFETY: `handle` is open with `WRITE_OWNER | WRITE_DAC`; `owner_sid` and `dacl` live in `sd`.
+                let err = unsafe {
+                    SetSecurityInfo(
+                        handle.raw(),
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        owner_sid,
+                        ptr::null_mut(),
+                        dacl,
+                        ptr::null_mut(),
+                    )
+                };
+                if err != ERROR_SUCCESS {
+                    return Err(map_win32_error(err));
+                }
+                return Ok(());
+            }
+            Err(CustodyError::PermissionDenied) => {
+                // An object's existing owner implicitly holds `READ_CONTROL | WRITE_DAC` even when the DACL
+                // strips `WRITE_OWNER`. If the owner already matches `owner_sid`, update the protected DACL only.
+                let handle = open_no_follow(path, WRITE_DAC | READ_CONTROL)?;
+                if handle_is_reparse_point(handle.raw())? {
+                    return Err(CustodyError::ReparsePoint);
+                }
+                let mut cur_owner: PSID = ptr::null_mut();
+                let mut cur_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                // SAFETY: `handle` has `READ_CONTROL`; `cur_sd` is freed by `OwnedLocalAlloc`.
+                let gerr = unsafe {
+                    GetSecurityInfo(
+                        handle.raw(),
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION,
+                        &mut cur_owner,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut cur_sd,
+                    )
+                };
+                if gerr != ERROR_SUCCESS {
+                    return Err(map_win32_error(gerr));
+                }
+                let _cur_guard =
+                    OwnedLocalAlloc::new(cur_sd).ok_or(CustodyError::InvalidAcl(AclViolation::NullDacl))?;
+                // SAFETY: both `cur_owner` and `owner_sid` are valid binary SIDs if non-null.
+                if cur_owner.is_null() || unsafe { EqualSid(cur_owner, owner_sid) } == 0 {
+                    return Err(CustodyError::PermissionDenied);
+                }
+                // SAFETY: `handle` is open with `WRITE_DAC` and `dacl` lives inside `sd`.
+                let err = unsafe {
+                    SetSecurityInfo(
+                        handle.raw(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        dacl,
+                        ptr::null_mut(),
+                    )
+                };
+                if err != ERROR_SUCCESS {
+                    return Err(map_win32_error(err));
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
     let handle = open_no_follow(path, WRITE_DAC | READ_CONTROL)?;
     if handle_is_reparse_point(handle.raw())? {
         return Err(CustodyError::ReparsePoint);
@@ -830,11 +938,12 @@ pub fn ensure_protected_dir(
 }
 
 /// Creates or hardens the `SYSTEM`-only `keys` directory during installation by an Administrator:
-/// once `D:P(A;OICI;FA;;;SY)` is applied, even `Administrators` lose `READ_CONTROL` until the `LocalSystem`
-/// service opens it, so this helper verifies no reparse point and applies the exact protected `SYSTEM`-only DACL.
+/// assigns `Owner = BUILTIN\Administrators` and `DACL = D:P(A;OICI;FA;;;SY)` (`SDDL_SYSTEM_ONLY_KEY_INSTALL`).
+/// Once `D:P(A;OICI;FA;;;SY)` is applied, `Administrators` lose normal open access until the `LocalSystem`
+/// service opens it and upgrades ownership to `SYSTEM` in [`ensure_system_owned_key_dir`].
 pub fn ensure_system_only_dir_for_install(path: &Path, check_ancestors_admin_only: bool) -> Result<(), CustodyError> {
     verify_ancestors(path, check_ancestors_admin_only)?;
-    let sd = OwnedSecurityDescriptor::from_sddl(SDDL_SYSTEM_ONLY_KEY)?;
+    let sd = OwnedSecurityDescriptor::from_sddl(SDDL_SYSTEM_ONLY_KEY_INSTALL)?;
     let sa = sd.security_attributes();
     let wide = path_to_wide_null(path).map_err(|_| CustodyError::InvalidPath)?;
 
@@ -848,8 +957,8 @@ pub fn ensure_system_only_dir_for_install(path: &Path, check_ancestors_admin_onl
         }
         // If already locked down to SYSTEM-only, an Administrator gets ERROR_ACCESS_DENIED on open, which
         // confirms it cannot be opened without SYSTEM; if openable (e.g. freshly created), verify non-reparse
-        // and apply SYSTEM-only DACL now.
-        match open_no_follow(path, WRITE_DAC | READ_CONTROL) {
+        // and apply `Owner = Administrators` + `SYSTEM`-only protected DACL now.
+        match open_no_follow(path, WRITE_OWNER | WRITE_DAC | READ_CONTROL) {
             Ok(h) => {
                 if handle_is_reparse_point(h.raw())? {
                     return Err(CustodyError::ReparsePoint);
@@ -857,14 +966,15 @@ pub fn ensure_system_only_dir_for_install(path: &Path, check_ancestors_admin_onl
                 if !handle_is_directory(h.raw())? {
                     return Err(CustodyError::InvalidPath);
                 }
+                let admins_sid = SidBuf::well_known(WinBuiltinAdministratorsSid)?;
                 let dacl = sd.dacl_ptr()?;
-                // SAFETY: `h` has `WRITE_DAC`, `dacl` is valid inside `sd`.
+                // SAFETY: `h` has `WRITE_OWNER | WRITE_DAC`; `admins_sid` and `dacl` are valid.
                 let err = unsafe {
                     SetSecurityInfo(
                         h.raw(),
                         SE_FILE_OBJECT,
-                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                        ptr::null_mut(),
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        admins_sid.as_psid(),
                         ptr::null_mut(),
                         dacl,
                         ptr::null_mut(),
