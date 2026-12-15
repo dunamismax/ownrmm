@@ -89,6 +89,39 @@ pub struct ScriptVerifyReport {
     pub handles_after: u32,
 }
 
+/// Secret-free report returned by [`verify_inventory_delivery`] (`P1.6f`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryDeliveryReport {
+    /// Whether the current process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Number of real Windows sections delivered and reassembled (must be 7).
+    pub sections_delivered: u32,
+    /// Number of real Windows sections spanning > 1 chunk (> 32 KiB).
+    pub multi_chunk_sections: u32,
+    /// Number of real Windows sections skipped as unchanged on routine re-collection.
+    pub unchanged_routine_skipped: u32,
+    /// Number of real Windows sections acknowledged `unchanged` on daily refresh.
+    pub daily_refresh_unchanged: u32,
+    /// Duplicate history entries written during daily refresh (must be 0).
+    pub daily_refresh_history_duplicates: u32,
+    /// Whether unchanged multi-chunk daily refresh stopped after chunk 0 (`IN-9`).
+    pub multi_chunk_stopped_at_chunk_0: bool,
+    /// Whether a dropped `inventory.ack` recovered cleanly across restart.
+    pub lost_ack_recovered: bool,
+    /// Duplicate history entries after lost-ack + offline double-change coalescing (must be 0).
+    pub offline_double_change_duplicates: u32,
+    /// Listening TCP ports owned by this process (must be 0, `TM-9`).
+    pub listening_tcp_ports: usize,
+    /// Bound UDP ports owned by this process (must be 0, `TM-9`).
+    pub bound_udp_ports: usize,
+    /// OS handle count before running the suite.
+    pub handles_before: u32,
+    /// OS handle count after running the suite.
+    pub handles_after: u32,
+}
+
 /// Runs portable self-checks covering strict `config.json` round-trip, quoted Windows service command-line
 /// validation (`TM-39`), and durable restart throttling (`P1.6c`) without touching the host OS.
 pub fn self_check_portable() -> Result<(), String> {
@@ -414,4 +447,38 @@ pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedS
 #[cfg(not(windows))]
 pub fn collect_inventory(_sections: &[InventorySection]) -> Result<Vec<FinalizedSection>, String> {
     Err("`collect-inventory` is supported only on Windows in 1.0 (macOS/Linux arrive in Phase 8)".to_owned())
+}
+
+/// Runs the native Windows inventory-delivery verification suite (`P1.6f`).
+#[cfg(windows)]
+pub fn verify_inventory_delivery(
+    state_dir: &Path,
+    check_ancestors_admin_only: bool,
+) -> Result<InventoryDeliveryReport, String> {
+    let r = windows::verify_inventory::verify_inventory_delivery(state_dir, check_ancestors_admin_only)?;
+    Ok(InventoryDeliveryReport {
+        running_as_system: r.running_as_system,
+        session_id: r.session_id,
+        sections_delivered: r.sections_delivered,
+        multi_chunk_sections: r.multi_chunk_sections,
+        unchanged_routine_skipped: r.unchanged_routine_skipped,
+        daily_refresh_unchanged: r.daily_refresh_unchanged,
+        daily_refresh_history_duplicates: r.daily_refresh_history_duplicates,
+        multi_chunk_stopped_at_chunk_0: r.multi_chunk_stopped_at_chunk_0,
+        lost_ack_recovered: r.lost_ack_recovered,
+        offline_double_change_duplicates: r.offline_double_change_duplicates,
+        listening_tcp_ports: r.listening_tcp_ports,
+        bound_udp_ports: r.bound_udp_ports,
+        handles_before: r.handles_before,
+        handles_after: r.handles_after,
+    })
+}
+
+/// Runs the native Windows inventory-delivery verification suite (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn verify_inventory_delivery(
+    _state_dir: &Path,
+    _check_ancestors_admin_only: bool,
+) -> Result<InventoryDeliveryReport, String> {
+    Err("`verify-inventory-delivery` is supported only on Windows in 1.0 (macOS/Linux arrive in Phase 8)".to_owned())
 }

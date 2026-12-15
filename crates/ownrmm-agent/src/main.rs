@@ -43,7 +43,7 @@ use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy, TransportConfig};
 use ownrmm_proto::channel::{Capability, OsInfo, Timezone};
 use ownrmm_proto::encoding::{Sha256Hex, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
-use ownrmm_proto::inventory::InventorySection;
+use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 
 /// Agent version compiled into this binary (`PR-17`).
@@ -87,6 +87,7 @@ enum Command {
     Service(ServiceRunArgs),
     VerifyCustody { service_name: String, state_dir: Option<PathBuf>, exe_path: Option<PathBuf> },
     VerifyScripts { state_dir: PathBuf, require_session_0: bool, allow_temp_ancestors: bool },
+    VerifyInventoryDelivery { state_dir: PathBuf, allow_temp_ancestors: bool },
     CollectInventory { sections: Vec<InventorySection> },
 }
 
@@ -235,6 +236,7 @@ where
         "service" => parse_service_run_args(iter),
         "verify-custody" => parse_verify_custody_args(iter),
         "verify-scripts" => parse_verify_scripts_args(iter),
+        "verify-inventory-delivery" => parse_verify_inventory_delivery_args(iter),
         "collect-inventory" => parse_collect_inventory_args(iter),
         other => Err(format!("unknown subcommand: {other}")),
     }
@@ -434,6 +436,30 @@ where
     Ok(Command::VerifyScripts { state_dir, require_session_0, allow_temp_ancestors })
 }
 
+fn parse_verify_inventory_delivery_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut state_dir = PathBuf::from(DEFAULT_WINDOWS_STATE_DIR);
+    let mut allow_temp_ancestors = false;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = PathBuf::from(val);
+            }
+            "--allow-temp-ancestors" => {
+                allow_temp_ancestors = true;
+            }
+            other => return Err(format!("unknown `verify-inventory-delivery` option: {other}")),
+        }
+    }
+    Ok(Command::VerifyInventoryDelivery { state_dir, allow_temp_ancestors })
+}
+
 fn parse_collect_inventory_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -539,9 +565,10 @@ impl EventLog for StderrEventLog {
                 policy_corrupt,
                 spool_corrupt,
                 journal_corrupt,
+                inventory_corrupt,
             } => {
                 eprintln!(
-                    "{{\"event\":\"store_loaded\",\"has_policy\":{has_policy},\"spooled_results\":{spooled_results},\"journal_entries\":{journal_entries},\"stale_temps_removed\":{stale_temps_removed},\"policy_corrupt\":{policy_corrupt},\"spool_corrupt\":{spool_corrupt},\"journal_corrupt\":{journal_corrupt}}}"
+                    "{{\"event\":\"store_loaded\",\"has_policy\":{has_policy},\"spooled_results\":{spooled_results},\"journal_entries\":{journal_entries},\"stale_temps_removed\":{stale_temps_removed},\"policy_corrupt\":{policy_corrupt},\"spool_corrupt\":{spool_corrupt},\"journal_corrupt\":{journal_corrupt},\"inventory_corrupt\":{inventory_corrupt}}}"
                 );
             }
             LogEvent::Enrolled { device_id } => {
@@ -569,6 +596,12 @@ impl EventLog for StderrEventLog {
             }
             LogEvent::IdentityReset => {
                 eprintln!("{{\"event\":\"identity_reset\"}}");
+            }
+            LogEvent::InventoryDelivered { section, generation, unchanged } => {
+                eprintln!(
+                    "{{\"event\":\"inventory_delivered\",\"section\":\"{}\",\"generation\":{generation},\"unchanged\":{unchanged}}}",
+                    section.as_str()
+                );
             }
             LogEvent::StoreFailure { area, error } => {
                 eprintln!("{{\"event\":\"store_failure\",\"area\":\"{area}\",\"error\":\"{error}\"}}");
@@ -840,6 +873,14 @@ impl AgentDriver for DevSimulatedDriver {
             thread::sleep(Duration::from_millis(clamped));
         }
     }
+
+    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
+        self.inner.start_inventory_collection(sections)
+    }
+
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
+        self.inner.poll_inventory_collection()
+    }
 }
 
 fn run_simulated(opts: SimulatedOptions) -> ExitCode {
@@ -910,6 +951,7 @@ fn print_usage() {
          \townrmm-agent service [--state-dir <dir>] [--service-name <name>]\n\
          \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
          \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
+         \townrmm-agent verify-inventory-delivery [--state-dir <dir>] [--allow-temp-ancestors]\n\
          \townrmm-agent collect-inventory [--section hardware|os|network|accounts|software|services|readiness|all]\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
@@ -1010,6 +1052,34 @@ fn main() -> ExitCode {
                         report.handles_after,
                         report.powershell_path.replace('\\', "\\\\"),
                         report.cmd_path.replace('\\', "\\\\"),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(Command::VerifyInventoryDelivery { state_dir, allow_temp_ancestors }) => {
+            match os::verify_inventory_delivery(&state_dir, !allow_temp_ancestors) {
+                Ok(r) => {
+                    println!(
+                        "{{\"running_as_system\":{},\"session_id\":{},\"sections_delivered\":{},\"multi_chunk_sections\":{},\"unchanged_routine_skipped\":{},\"daily_refresh_unchanged\":{},\"daily_refresh_history_duplicates\":{},\"multi_chunk_stopped_at_chunk_0\":{},\"lost_ack_recovered\":{},\"offline_double_change_duplicates\":{},\"listening_tcp_ports\":{},\"bound_udp_ports\":{},\"handles_before\":{},\"handles_after\":{}}}",
+                        r.running_as_system,
+                        r.session_id,
+                        r.sections_delivered,
+                        r.multi_chunk_sections,
+                        r.unchanged_routine_skipped,
+                        r.daily_refresh_unchanged,
+                        r.daily_refresh_history_duplicates,
+                        r.multi_chunk_stopped_at_chunk_0,
+                        r.lost_ack_recovered,
+                        r.offline_double_change_duplicates,
+                        r.listening_tcp_ports,
+                        r.bound_udp_ports,
+                        r.handles_before,
+                        r.handles_after,
                     );
                     ExitCode::SUCCESS
                 }
@@ -1229,5 +1299,17 @@ mod tests {
         );
         assert!(parse_args(vec!["collect-inventory".to_owned(), "--section".to_owned(), "bogus".to_owned()]).is_err());
         assert!(parse_args(vec!["collect-inventory".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
+        assert!(matches!(
+            parse_args(vec![
+                "verify-inventory-delivery".to_owned(),
+                "--state-dir".to_owned(),
+                r"C:\ProgramData\OwnRMM".to_owned(),
+            ]),
+            Ok(Command::VerifyInventoryDelivery { allow_temp_ancestors: false, .. })
+        ));
+        assert!(
+            parse_args(vec!["verify-inventory-delivery".to_owned(), "--token".to_owned(), "secret".to_owned()])
+                .is_err()
+        );
     }
 }

@@ -23,7 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ownrmm_proto::api::{
     CreateEnrollmentTokenRequest, CreateSiteRequest, CreateTenantRequest, CreatedEnrollmentToken, CreatedJobs,
-    DeviceInfo, JobInfo, JobState, RunAdHocScriptRequest, SignInRequest, SiteInfo, TenantInfo,
+    DeviceInfo, DeviceInventory, InventoryHistoryEntry, JobInfo, JobState, Page, RunAdHocScriptRequest, SignInRequest,
+    SiteInfo, SoftwareSearchHit, TenantInfo,
 };
 use ownrmm_proto::channel::{
     Capability, Framed, HeartbeatAck, OsInfo, PolicyRefusal, PolicySet, ServerFrame, Timezone, Welcome, close,
@@ -313,6 +314,8 @@ struct TlsAgentProxy {
     addr: SocketAddr,
     captured_agent_bytes: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
+    drop_server_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    dropped_server_frame: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -323,9 +326,13 @@ impl TlsAgentProxy {
         let addr = listener.local_addr().expect("proxy addr");
         let captured_agent_bytes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let drop_server_frame_matching = Arc::new(Mutex::new(None));
+        let dropped_server_frame = Arc::new(AtomicBool::new(false));
 
         let stop_bg = Arc::clone(&stop);
         let cap_bg = Arc::clone(&captured_agent_bytes);
+        let drop_match_bg = Arc::clone(&drop_server_frame_matching);
+        let dropped_bg = Arc::clone(&dropped_server_frame);
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop_bg.load(Ordering::SeqCst) {
@@ -334,8 +341,10 @@ impl TlsAgentProxy {
                         let cfg = Arc::clone(&server_config);
                         let cap = Arc::clone(&cap_bg);
                         let stop_w = Arc::clone(&stop_bg);
+                        let dm = Arc::clone(&drop_match_bg);
+                        let df = Arc::clone(&dropped_bg);
                         workers.push(thread::spawn(move || {
-                            proxy_one_connection(client_tcp, cfg, upstream, cap, stop_w);
+                            proxy_one_connection(client_tcp, cfg, upstream, cap, stop_w, dm, df);
                         }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -349,11 +358,29 @@ impl TlsAgentProxy {
             }
         });
 
-        Self { addr, captured_agent_bytes, stop, accept_thread: Some(accept_thread) }
+        Self {
+            addr,
+            captured_agent_bytes,
+            stop,
+            drop_server_frame_matching,
+            dropped_server_frame,
+            accept_thread: Some(accept_thread),
+        }
     }
 
     fn captured_bytes(&self) -> Vec<Vec<u8>> {
         self.captured_agent_bytes.lock().expect("lock").clone()
+    }
+
+    /// Arms a one-shot fault that drops the next server->agent packet containing all `needles` and severs
+    /// the TCP connection (simulating a lost receipt after `ownrmm-server` committed to PostgreSQL).
+    fn arm_drop_server_frame_once(&self, needles: Vec<Vec<u8>>) {
+        self.dropped_server_frame.store(false, Ordering::SeqCst);
+        *self.drop_server_frame_matching.lock().expect("lock") = Some(needles);
+    }
+
+    fn did_drop_server_frame(&self) -> bool {
+        self.dropped_server_frame.load(Ordering::SeqCst)
     }
 }
 
@@ -372,6 +399,8 @@ fn proxy_one_connection(
     upstream_addr: SocketAddr,
     captured: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
+    drop_server_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    dropped_server_frame: Arc<AtomicBool>,
 ) {
     let _ = client_tcp.set_nonblocking(false);
     let _ = client_tcp.set_nodelay(true);
@@ -541,6 +570,22 @@ fn proxy_one_connection(
                 }
                 Ok(n) => {
                     progressed = true;
+                    let should_drop = {
+                        let mut guard = drop_server_frame_matching.lock().expect("lock");
+                        if let Some(needles) = guard.as_ref()
+                            && needles.iter().all(|needle| contains_subslice(&tmp[..n], needle))
+                        {
+                            *guard = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_drop {
+                        dropped_server_frame.store(true, Ordering::SeqCst);
+                        // Drop the server's frame and sever the socket without forwarding it to the agent.
+                        break;
+                    }
                     if conn.writer().write_all(&tmp[..n]).is_err() {
                         break;
                     }
@@ -925,6 +970,47 @@ impl RealServerHarness {
         resp.body
     }
 
+    fn get_device_inventory(&self, tenant_id: &Id, device_id: &Id) -> DeviceInventory {
+        let resp = operator_request(
+            self.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory"),
+            Some(&self.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "get device inventory: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 4 * 1024 * 1024).expect("decode DeviceInventory")
+    }
+
+    fn get_device_inventory_history(
+        &self,
+        tenant_id: &Id,
+        device_id: &Id,
+        section: &str,
+    ) -> Page<InventoryHistoryEntry> {
+        let resp = operator_request(
+            self.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}/history"),
+            Some(&self.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "get inventory history: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 8 * 1024 * 1024).expect("decode Page<InventoryHistoryEntry>")
+    }
+
+    fn search_software(&self, tenant_id: &Id, query: &str) -> Page<SoftwareSearchHit> {
+        let resp = operator_request(
+            self.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant_id}/inventory/software?{query}"),
+            Some(&self.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "search software: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 4 * 1024 * 1024).expect("decode Page<SoftwareSearchHit>")
+    }
+
     fn server_log_snapshot(&self) -> String {
         self.server_logs.lock().expect("lock logs").join("\n")
     }
@@ -1082,6 +1168,12 @@ impl AgentDriver for RealFsSimDriver {
         } else {
             thread::sleep(Duration::from_millis(duration_ms.min(50)));
         }
+    }
+    fn start_inventory_collection(&mut self, sections: &[ownrmm_proto::inventory::InventorySection]) -> bool {
+        self.inner.start_inventory_collection(sections)
+    }
+    fn poll_inventory_collection(&mut self) -> Option<Vec<ownrmm_proto::inventory::InventorySectionData>> {
+        self.inner.poll_inventory_collection()
     }
 }
 
@@ -1794,4 +1886,388 @@ fn p1_5_tm_41_measure_simulated_agent_idle_baseline() {
         max_pcpu
     );
     eprintln!("agent stderr + /usr/bin/time -l:\n{stderr_text}");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 4 (`P1.6f`): Real `ownrmm-server` + PostgreSQL 18 inventory delivery, unchanged suppression,
+// 24h daily refresh, and lost-receipt + offline double-change coalescing verified against console API
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p1_6f_real_server_inventory_delivery_unchanged_daily_refresh_and_lost_ack_offline_double_change() {
+    use ownrmm_proto::inventory::{
+        AccountSource, AccountsInventory, InventorySection, InventorySectionData, LastSignedInRecord, LocalAdmin,
+        ObservationStatus, Observed, PrincipalType, SoftwareArch, SoftwareInventory, SoftwarePackage, SoftwareScope,
+        SoftwareSource, UnloadedProfilesSummary, section_hash,
+    };
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    let tenant = harness.create_tenant("P16f Inventory Delivery");
+    let site = harness.create_site(&tenant.id, "Lab Site");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+    let state_dir = TempDir::new("ownrmm-p16f-real");
+
+    let make_sw = |tag: &str, count: usize| -> SoftwareInventory {
+        let mut packages = Vec::with_capacity(count);
+        for i in 0..count {
+            packages.push(SoftwarePackage {
+                name: format!("OwnRMM P16f Package {tag} #{i:04}"),
+                version: format!("4.{i}.0-{tag}"),
+                publisher: Some("OwnRMM Verification Publisher".to_owned()),
+                install_date_ms: Some(1_735_689_600_000),
+                scope: SoftwareScope::Machine,
+                arch: SoftwareArch::X86_64,
+                source: SoftwareSource::RegistryUninstall,
+                account_name: None,
+                account_sid: None,
+            });
+        }
+        let mut data = InventorySectionData::Software(Box::new(SoftwareInventory {
+            packages: Observed::ok(packages),
+            unloaded_profiles: UnloadedProfilesSummary {
+                status: ObservationStatus::Ok,
+                scanned_count: 1,
+                failed_count: 0,
+                detail: None,
+            },
+        }));
+        data.canonicalize();
+        match data {
+            InventorySectionData::Software(sw) => *sw,
+            _ => unreachable!(),
+        }
+    };
+
+    let make_acc = |extra_admin: Option<&str>| -> AccountsInventory {
+        let mut admins = vec![LocalAdmin {
+            name: "Administrator".to_owned(),
+            sid: Some("S-1-5-21-0-0-0-500".to_owned()),
+            principal_type: PrincipalType::LocalUser,
+            enabled: Some(true),
+            source: AccountSource::LocalSam,
+        }];
+        if let Some(name) = extra_admin {
+            admins.push(LocalAdmin {
+                name: name.to_owned(),
+                sid: Some("S-1-5-21-0-0-0-1009".to_owned()),
+                principal_type: PrincipalType::LocalUser,
+                enabled: Some(true),
+                source: AccountSource::LocalSam,
+            });
+        }
+        let mut data = InventorySectionData::Accounts(Box::new(AccountsInventory {
+            local_administrators: Observed::ok(admins),
+            signed_in_users: Observed::ok(Vec::new()),
+            last_signed_in_user: Observed::ok(LastSignedInRecord { user: None }),
+        }));
+        data.canonicalize();
+        match data {
+            InventorySectionData::Accounts(acc) => *acc,
+            _ => unreachable!(),
+        }
+    };
+
+    // Multi-chunk `software` (> 64 KiB -> 3 chunks) so real-server delivery exercises multi-chunk reassembly
+    // and chunk-0 short-circuit on unchanged 24h refresh.
+    let sw_v1 = make_sw("v1", 340);
+    let sw_v1_data = InventorySectionData::Software(Box::new(sw_v1.clone()));
+    let sw_v1_bytes = sw_v1_data.canonical_bytes().expect("v1 canonical");
+    assert!(sw_v1_bytes.len() > 65_536, "v1 software must span >= 3 chunks");
+    let sw_v1_sha = section_hash(InventorySection::Software, &sw_v1_bytes);
+
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.poll_slice_ms = 50;
+    cfg.inventory_collect_interval_ms = 60_000;
+    cfg.inventory_full_refresh_interval_ms = crate::inventory::DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS;
+
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "p16f-agent");
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("valid enrollment token"));
+    driver.inner.set_inventory_section(sw_v1_data);
+    let mut transport = harness.agent_transport();
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open real agent");
+
+    // 1. Enroll against real `ownrmm-server`.
+    let device_id = match agent.step(&mut driver, &mut transport) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("expected Enrolled, got {other:?}"),
+    };
+
+    // 2. Run connected session in background thread -> verify ALL 7 sections arrive in full after enrollment!
+    let shared_inv = Arc::clone(&driver.inner.inventory);
+    let shared_log = driver.inner.log.clone();
+    let (mut agent, mut driver) = {
+        let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+        let mut bg_transport = harness.agent_transport();
+        let bg = thread::spawn(move || {
+            agent.run(&mut driver, &mut bg_transport);
+            (agent, driver)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let initial_inv = loop {
+            let inv = harness.get_device_inventory(&tenant.id, &device_id);
+            let delivered = shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: false, .. }))
+                .count();
+            if delivered == 7
+                && inv.hardware.is_some()
+                && inv.os.is_some()
+                && inv.network.is_some()
+                && inv.software.is_some()
+                && inv.services.is_some()
+                && inv.accounts.is_some()
+                && inv.readiness.is_some()
+            {
+                break inv;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for all 7 initial inventory sections");
+            thread::sleep(Duration::from_millis(40));
+        };
+        assert_eq!(initial_inv.software.as_ref().expect("sw").generation, 1);
+        assert_eq!(initial_inv.software.as_ref().expect("sw").section_sha256, sw_v1_sha);
+        assert_eq!(initial_inv.software.as_ref().expect("sw").data, sw_v1);
+        for sec in InventorySection::ALL {
+            let hist = harness.get_device_inventory_history(&tenant.id, &device_id, sec.as_str());
+            assert_eq!(hist.items.len(), 1, "initial section {sec:?} must have exactly 1 history row");
+        }
+        let search_v1 = harness.search_software(&tenant.id, "name=v1+%230000");
+        assert_eq!(search_v1.items.len(), 1, "indexed software search must find v1 package");
+
+        stop_flag.store(true, Ordering::SeqCst);
+        let (agent, driver) = bg.join().expect("join session 1");
+        driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (agent, driver)
+    };
+
+    // 3. Routine unchanged collection + 24-hour daily full refresh against real `ownrmm-server`:
+    //    verify unchanged sections write ZERO new history rows!
+    assert!(agent.collect_inventory_now(&mut driver, false));
+    assert_eq!(agent.store().inventory().pending_count(), 0, "routine unchanged collection must queue 0 sections");
+
+    let initial_received_at = harness.get_device_inventory(&tenant.id, &device_id).software.expect("sw").received_at_ms;
+    driver.mono.fast_forward_ms(crate::inventory::DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS);
+    let (mut agent, mut driver) = {
+        let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+        let mut bg_transport = harness.agent_transport();
+        let bg = thread::spawn(move || {
+            agent.run(&mut driver, &mut bg_transport);
+            (agent, driver)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let unchanged_count = shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+                .count();
+            if unchanged_count == 7 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for all 7 daily unchanged refreshes");
+            thread::sleep(Duration::from_millis(40));
+        }
+        stop_flag.store(true, Ordering::SeqCst);
+        let (agent, driver) = bg.join().expect("join daily refresh session");
+        driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (agent, driver)
+    };
+    assert_eq!(
+        agent.store().inventory().pending_count(),
+        0,
+        "daily 24h full refresh must complete and acknowledge all 7 sections"
+    );
+    for sec in InventorySection::ALL {
+        let hist = harness.get_device_inventory_history(&tenant.id, &device_id, sec.as_str());
+        assert_eq!(hist.items.len(), 1, "daily unchanged refresh must write 0 new history rows for {sec:?}");
+    }
+    assert_eq!(
+        harness.get_device_inventory(&tenant.id, &device_id).software.expect("sw").received_at_ms,
+        initial_received_at,
+        "exact-duplicate unchanged daily refresh must write nothing to device_inventory_current"
+    );
+
+    // 4. REQUIRED CRITERION 2 (`P1.6f`):
+    //    Lose the server's `inventory.ack` receipt for `software`, then mutate `software` TWICE while offline,
+    //    reconnect to the real `ownrmm-server`, compare the newest complete report with what the console API
+    //    returns, and verify the history holds NO duplicate entry!
+    let sw_v2 = make_sw("v2-ack-lost", 342);
+    shared_inv
+        .lock()
+        .expect("lock")
+        .insert(InventorySection::Software, InventorySectionData::Software(Box::new(sw_v2.clone())));
+    assert!(agent.collect_inventory_now(&mut driver, false));
+    assert_eq!(agent.store().inventory().section(InventorySection::Software).expect("sw").generation, 2);
+
+    // Arm the real TLS 1.3 proxy to drop `ownrmm-server`'s `inventory.ack` (`status: accepted`) for `software`
+    // AFTER PostgreSQL 18 commits gen 2, and sever the connection!
+    harness.proxy.arm_drop_server_frame_once(vec![
+        b"\"t\":\"inventory.ack\"".to_vec(),
+        b"\"section\":\"software\"".to_vec(),
+        b"\"status\":\"accepted\"".to_vec(),
+    ]);
+
+    let (mut agent, mut driver) = {
+        let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+        let mut bg_transport = harness.agent_transport();
+        let bg = thread::spawn(move || {
+            let _ = agent.step(&mut driver, &mut bg_transport);
+            (agent, driver)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !harness.proxy.did_drop_server_frame() {
+            assert!(Instant::now() < deadline, "timed out waiting for proxy to drop software gen-2 inventory.ack");
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop_flag.store(true, Ordering::SeqCst);
+        let (agent, driver) = bg.join().expect("join lost-ack session");
+        driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (agent, driver)
+    };
+
+    // Confirm real `ownrmm-server` committed gen 2 (`v2-ack-lost`) to PostgreSQL 18 while the agent NEVER
+    // received its `inventory.ack` receipt!
+    let inv_after_drop = harness.get_device_inventory(&tenant.id, &device_id);
+    assert_eq!(inv_after_drop.software.as_ref().expect("sw").generation, 2);
+    assert_eq!(inv_after_drop.software.as_ref().expect("sw").data, sw_v2);
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "software").items.len(), 2);
+    assert_eq!(
+        agent.store().inventory().section(InventorySection::Software).expect("sw").acked_generation,
+        Some(1),
+        "agent must still have acked_generation == Some(1) after lost receipt"
+    );
+
+    // Mutate `software` TWICE while the agent is offline (`v3-offline-1` -> `v4-offline-2`), persisting to
+    // real `FsStorage` and restarting a fresh `AgentLoop` from disk before reconnecting!
+    let sw_v3 = make_sw("v3-offline-1", 344);
+    driver.inner.set_inventory_section(InventorySectionData::Software(Box::new(sw_v3)));
+    assert!(agent.collect_inventory_now(&mut driver, false));
+    assert_eq!(agent.store().inventory().section(InventorySection::Software).expect("sw").generation, 3);
+
+    let sw_v4 = make_sw("v4-offline-2", 346);
+    let sw_v4_data = InventorySectionData::Software(Box::new(sw_v4.clone()));
+    let sw_v4_bytes = sw_v4_data.canonical_bytes().expect("v4 canonical");
+    let sw_v4_sha = section_hash(InventorySection::Software, &sw_v4_bytes);
+    driver.inner.set_inventory_section(sw_v4_data);
+    assert!(agent.collect_inventory_now(&mut driver, false));
+    assert_eq!(agent.store().inventory().section(InventorySection::Software).expect("sw").generation, 4);
+
+    // Reopen a brand-new `AgentLoop` from the persisted `FsStorage` directory and reconnect to real `ownrmm-server`!
+    let mut reconnected = AgentLoop::open(cfg.clone(), &driver).expect("reopen agent from FsStorage");
+    assert_eq!(reconnected.store().inventory().section(InventorySection::Software).expect("sw").generation, 4);
+    assert_eq!(
+        reconnected.store().inventory().section(InventorySection::Software).expect("sw").acked_generation,
+        Some(1)
+    );
+
+    let (mut reconnected, mut driver) = {
+        let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+        let mut bg_transport = harness.agent_transport();
+        let bg = thread::spawn(move || {
+            reconnected.run(&mut driver, &mut bg_transport);
+            (reconnected, driver)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let inv = harness.get_device_inventory(&tenant.id, &device_id);
+            if inv.software.as_ref().is_some_and(|s| s.generation == 4) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for coalesced gen-4 software after reconnect");
+            thread::sleep(Duration::from_millis(40));
+        }
+        stop_flag.store(true, Ordering::SeqCst);
+        let (reconnected, driver) = bg.join().expect("join reconnect session");
+        driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (reconnected, driver)
+    };
+
+    // Compare the newest complete report (`sw_v4`) against the real operator console API, and verify history
+    // holds NO duplicate entry!
+    let final_inv = harness.get_device_inventory(&tenant.id, &device_id);
+    let sw_snap = final_inv.software.expect("software snapshot from console API");
+    assert_eq!(sw_snap.generation, 4);
+    assert_eq!(sw_snap.section_sha256, sw_v4_sha);
+    assert_eq!(sw_snap.data, sw_v4, "console API must match the newest complete offline report exactly");
+
+    let sw_hist = harness.get_device_inventory_history(&tenant.id, &device_id, "software");
+    let sw_gens: Vec<u64> = sw_hist.items.iter().map(|e| e.generation).collect();
+    assert_eq!(sw_gens, vec![4, 2, 1], "history must hold [4, 2, 1] with zero duplicates and no stale v3");
+    let unique_hashes: std::collections::BTreeSet<Sha256Hex> = sw_hist.items.iter().map(|e| e.section_sha256).collect();
+    assert_eq!(unique_hashes.len(), sw_hist.items.len(), "history must contain no duplicate hashes");
+
+    let search_v4 = harness.search_software(&tenant.id, "name=v4-offline-2+%230000");
+    assert_eq!(search_v4.items.len(), 1, "software search index must reflect newest coalesced report");
+    let search_v3 = harness.search_software(&tenant.id, "name=v3-offline-1");
+    assert!(search_v3.items.is_empty(), "coalesced intermediate v3 must never appear in indexed software");
+
+    // 5. Also verify the `A -> B (ack lost) -> offline C -> offline B` double-change revert against real
+    //    `ownrmm-server` + PostgreSQL 18: zero duplicate history row when final offline state matches server!
+    let acc_b = make_acc(Some("LabAdminB"));
+    driver.inner.set_inventory_section(InventorySectionData::Accounts(Box::new(acc_b.clone())));
+    assert!(reconnected.collect_inventory_now(&mut driver, false));
+    harness.proxy.arm_drop_server_frame_once(vec![
+        b"\"t\":\"inventory.ack\"".to_vec(),
+        b"\"section\":\"accounts\"".to_vec(),
+        b"\"status\":\"accepted\"".to_vec(),
+    ]);
+    let (mut reconnected, mut driver) = {
+        let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+        let mut bg_transport = harness.agent_transport();
+        let bg = thread::spawn(move || {
+            let _ = reconnected.step(&mut driver, &mut bg_transport);
+            (reconnected, driver)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !harness.proxy.did_drop_server_frame() {
+            assert!(Instant::now() < deadline, "timed out waiting for accounts ack drop");
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop_flag.store(true, Ordering::SeqCst);
+        let (reconnected, driver) = bg.join().expect("join accounts drop");
+        driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (reconnected, driver)
+    };
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "accounts").items.len(), 2);
+
+    // Offline mutation 1 (`C`, gen 3), offline mutation 2 (back to `B`, gen 4):
+    driver.inner.set_inventory_section(InventorySectionData::Accounts(Box::new(make_acc(Some("LabAdminC")))));
+    assert!(reconnected.collect_inventory_now(&mut driver, false));
+    driver.inner.set_inventory_section(InventorySectionData::Accounts(Box::new(acc_b.clone())));
+    assert!(reconnected.collect_inventory_now(&mut driver, false));
+    assert_eq!(reconnected.store().inventory().section(InventorySection::Accounts).expect("acc").generation, 4);
+
+    let (_reconnected, _driver) = {
+        let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+        let mut bg_transport = harness.agent_transport();
+        let bg = thread::spawn(move || {
+            reconnected.run(&mut driver, &mut bg_transport);
+            (reconnected, driver)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let inv = harness.get_device_inventory(&tenant.id, &device_id);
+            if inv.accounts.as_ref().is_some_and(|a| a.generation == 4) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for accounts gen-4 unchanged update");
+            thread::sleep(Duration::from_millis(40));
+        }
+        stop_flag.store(true, Ordering::SeqCst);
+        bg.join().expect("join accounts reconnect")
+    };
+
+    let final_acc_inv = harness.get_device_inventory(&tenant.id, &device_id);
+    assert_eq!(final_acc_inv.accounts.as_ref().expect("acc").generation, 4);
+    assert_eq!(final_acc_inv.accounts.as_ref().expect("acc").data, acc_b);
+    let acc_hist = harness.get_device_inventory_history(&tenant.id, &device_id, "accounts");
+    assert_eq!(
+        acc_hist.items.len(),
+        2,
+        "A -> B (ack lost) -> offline C -> offline B must write NO duplicate history entry in PostgreSQL 18"
+    );
 }

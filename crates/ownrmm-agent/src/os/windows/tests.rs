@@ -1923,3 +1923,27 @@ fn p1_6e_collect_inventory_facade_supports_all_seven_sections_independently() {
         "standalone readiness hash must match cached-hardware readiness hash"
     );
 }
+
+#[test]
+fn p1_6f_windows_driver_delivers_all_seven_sections_suppresses_unchanged_and_recovers_lost_ack() {
+    let _exclusive = handle_measurement_exclusive();
+    let dir = TempTestDir::new("p16f-inv-delivery");
+    let report = super::verify_inventory::verify_inventory_delivery_for_test(dir.path())
+        .expect("native Windows inventory delivery verification must succeed");
+    assert_eq!(report.sections_delivered, 7, "all 7 real Windows inventory sections must be delivered");
+    assert_eq!(report.daily_refresh_history_duplicates, 0, "daily refresh must produce 0 duplicate history rows");
+    assert!(report.multi_chunk_stopped_at_chunk_0, "unchanged multi-chunk daily refresh must stop after chunk 0");
+    assert!(report.lost_ack_recovered, "lost inventory.ack must recover cleanly across AgentLoop restart");
+    assert_eq!(
+        report.offline_double_change_duplicates, 0,
+        "offline double-change coalescing on WindowsStorage must produce 0 duplicate history entries"
+    );
+    assert_eq!(report.listening_tcp_ports, 0, "TM-9: agent must never open a listening TCP port");
+    assert_eq!(report.bound_udp_ports, 0, "TM-9: agent must never open a listening UDP port");
+    assert!(
+        report.handles_after <= report.handles_before.saturating_add(48),
+        "unexpected handle growth during Windows inventory delivery: before={}, after={}",
+        report.handles_before,
+        report.handles_after
+    );
+}

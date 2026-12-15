@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
@@ -567,6 +568,8 @@ pub enum LogEvent {
         spool_corrupt: bool,
         /// Whether the job journal failed integrity or validation and was reset with a new `journal_id`.
         journal_corrupt: bool,
+        /// Whether the inventory sync cache failed integrity or validation and was reset (`P1.6f`).
+        inventory_corrupt: bool,
     },
     /// Startup journal recovery transitioned interrupted jobs and cleaned orphaned job files (`PR-78`, `PR-144`).
     JournalRecovered {
@@ -655,6 +658,15 @@ pub enum LogEvent {
     },
     /// Deliberate local administrator reset discarded device identity, keys, and prior state (`Q-55`, `PR-133`).
     IdentityReset,
+    /// An inventory section was acknowledged by the server (`IN-9`, `P1.6f`; secret-free per `IN-13`).
+    InventoryDelivered {
+        /// Which inventory section was acknowledged.
+        section: InventorySection,
+        /// Acknowledged generation counter.
+        generation: u64,
+        /// `true` when the server answered `unchanged`; `false` when it answered `accepted`.
+        unchanged: bool,
+    },
 }
 
 /// Sink for secret-free structured agent diagnostics.
@@ -744,4 +756,15 @@ pub trait AgentDriver: fmt::Debug {
     ///
     /// Simulated drivers advance their virtual monotonic clock without real wall-clock sleep.
     fn wait_ms(&mut self, duration_ms: u64);
+
+    /// Begins collecting the requested endpoint inventory sections without blocking the agent loop (`P1.6f`).
+    ///
+    /// Returns `true` if collection started (or completed synchronously, as in [`crate::sim::SimulatedDriver`]),
+    /// or `false` if a previous collection is still running.
+    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool;
+
+    /// Non-blocking poll for the result of a collection started by [`Self::start_inventory_collection`].
+    ///
+    /// Returns `Some(sections)` once collection finishes, or `None` while still in progress.
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>>;
 }

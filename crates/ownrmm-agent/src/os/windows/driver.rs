@@ -13,7 +13,8 @@ use std::mem::{self, size_of};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{
@@ -23,6 +24,7 @@ use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::VerifiedPolicy;
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone};
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
@@ -41,9 +43,12 @@ use super::acl::{
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, path_to_wide_null, secure_zero, to_wide_null};
 use super::inventory::{
-    collect_pending_reboot, probe_windows_capabilities, read_windows_hello_os_info, read_windows_hostname,
-    read_windows_timezone_detailed,
+    collect_hardware_and_os, collect_hardware_inventory, collect_os_inventory, collect_pending_reboot,
+    probe_windows_capabilities, read_windows_hello_os_info, read_windows_hostname, read_windows_timezone_detailed,
 };
+use super::inventory_net_accounts::{collect_accounts_inventory, collect_network_inventory};
+use super::inventory_readiness::collect_readiness_inventory;
+use super::inventory_software_services::{collect_services_inventory, collect_software_inventory};
 use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
 
@@ -217,8 +222,9 @@ impl EventLog for ServiceFileEventLog {
                 policy_corrupt,
                 spool_corrupt,
                 journal_corrupt,
+                inventory_corrupt,
             } => format!(
-                "{{\"ts_ms\":{ts},\"event\":\"store_loaded\",\"has_policy\":{has_policy},\"spooled_results\":{spooled_results},\"journal_entries\":{journal_entries},\"stale_temps_removed\":{stale_temps_removed},\"policy_corrupt\":{policy_corrupt},\"spool_corrupt\":{spool_corrupt},\"journal_corrupt\":{journal_corrupt}}}\n"
+                "{{\"ts_ms\":{ts},\"event\":\"store_loaded\",\"has_policy\":{has_policy},\"spooled_results\":{spooled_results},\"journal_entries\":{journal_entries},\"stale_temps_removed\":{stale_temps_removed},\"policy_corrupt\":{policy_corrupt},\"spool_corrupt\":{spool_corrupt},\"journal_corrupt\":{journal_corrupt},\"inventory_corrupt\":{inventory_corrupt}}}\n"
             ),
             LogEvent::Enrolled { device_id } => {
                 format!("{{\"ts_ms\":{ts},\"event\":\"enrolled\",\"device_id\":\"{device_id}\"}}\n")
@@ -238,6 +244,10 @@ impl EventLog for ServiceFileEventLog {
             LogEvent::DeviceRevoked => format!("{{\"ts_ms\":{ts},\"event\":\"device_revoked\"}}\n"),
             LogEvent::RevocationCleared => format!("{{\"ts_ms\":{ts},\"event\":\"revocation_cleared\"}}\n"),
             LogEvent::IdentityReset => format!("{{\"ts_ms\":{ts},\"event\":\"identity_reset\"}}\n"),
+            LogEvent::InventoryDelivered { section, generation, unchanged } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"inventory_delivered\",\"section\":\"{}\",\"generation\":{generation},\"unchanged\":{unchanged}}}\n",
+                section.as_str()
+            ),
             LogEvent::StoreFailure { area, error } => {
                 format!("{{\"ts_ms\":{ts},\"event\":\"store_failure\",\"area\":\"{area}\",\"error\":\"{error}\"}}\n")
             }
@@ -281,6 +291,78 @@ impl EventLog for ServiceFileEventLog {
     }
 }
 
+/// Bounded single-worker background Windows inventory collector (`P1.6f`, `IN-1` to `IN-15`).
+///
+/// Keeps WMI/COM, Registry, SCM, and offline `NTUSER.DAT` collection off the main channel loop so
+/// heartbeats, job offers, cancellations, and SCM shutdown signals are never delayed.
+struct InventoryWorker {
+    rx: mpsc::Receiver<Vec<InventorySectionData>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for InventoryWorker {
+    fn drop(&mut self) {
+        // Reap finished thread handle cleanly without blocking SCM shutdown if WMI is mid-query.
+        if let Some(handle) = self.handle.take()
+            && handle.is_finished()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Collects the requested native Windows inventory sections, reusing `hardware` for both `os` and
+/// `readiness` to avoid duplicate WMI/SMBIOS probes (`P1.6d`, `P1.6e`, `P1.6f`).
+#[must_use]
+pub fn collect_windows_inventory_sections(
+    boot_time_ms: u64,
+    sections: &[InventorySection],
+) -> Vec<InventorySectionData> {
+    let want_hw = sections.contains(&InventorySection::Hardware);
+    let want_os = sections.contains(&InventorySection::Os);
+    let (hw_opt, os_opt) = match (want_hw, want_os) {
+        (true, true) => {
+            let (hw, os) = collect_hardware_and_os(boot_time_ms);
+            (Some(hw), Some(os))
+        }
+        (true, false) => (Some(collect_hardware_inventory()), None),
+        (false, true) => (None, Some(collect_os_inventory(boot_time_ms))),
+        (false, false) => (None, None),
+    };
+
+    let mut out = Vec::with_capacity(sections.len());
+    for &section in sections {
+        match section {
+            InventorySection::Hardware => {
+                if let Some(hw) = hw_opt.clone() {
+                    out.push(InventorySectionData::Hardware(Box::new(hw)));
+                }
+            }
+            InventorySection::Os => {
+                if let Some(os) = os_opt.clone() {
+                    out.push(InventorySectionData::Os(Box::new(os)));
+                }
+            }
+            InventorySection::Network => {
+                out.push(InventorySectionData::Network(Box::new(collect_network_inventory())));
+            }
+            InventorySection::Software => {
+                out.push(InventorySectionData::Software(Box::new(collect_software_inventory())));
+            }
+            InventorySection::Services => {
+                out.push(InventorySectionData::Services(Box::new(collect_services_inventory())));
+            }
+            InventorySection::Accounts => {
+                out.push(InventorySectionData::Accounts(Box::new(collect_accounts_inventory())));
+            }
+            InventorySection::Readiness => {
+                out.push(InventorySectionData::Readiness(Box::new(collect_readiness_inventory(hw_opt.as_ref()))));
+            }
+        }
+    }
+    out
+}
+
 /// Production Windows [`AgentDriver`] wiring `WindowsStorage`, `WindowsDpapiKeyCustody`,
 /// `WindowsMonotonicClock`, `WindowsProcessRunner`, `ServiceSignal`, and `ServiceFileEventLog`.
 pub struct WindowsAgentDriver {
@@ -294,6 +376,7 @@ pub struct WindowsAgentDriver {
     signal: Arc<ServiceSignal>,
     enroll_token_path: PathBuf,
     boot_time_ms: u64,
+    inventory_worker: Option<InventoryWorker>,
 }
 
 impl fmt::Debug for WindowsAgentDriver {
@@ -332,6 +415,7 @@ impl WindowsAgentDriver {
             signal,
             enroll_token_path,
             boot_time_ms,
+            inventory_worker: None,
         }
     }
 
@@ -557,5 +641,47 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn wait_ms(&mut self, duration_ms: u64) {
         self.signal.wait_ms(duration_ms);
+    }
+
+    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
+        if self.inventory_worker.is_some() {
+            return false;
+        }
+        let sections_owned = sections.to_vec();
+        let boot_time_ms = self.boot_time_ms;
+        let (tx, rx) = mpsc::sync_channel(1);
+        match thread::Builder::new().name("ownrmm-inv".to_owned()).spawn(move || {
+            let collected = collect_windows_inventory_sections(boot_time_ms, &sections_owned);
+            let _ = tx.send(collected);
+        }) {
+            Ok(handle) => {
+                self.inventory_worker = Some(InventoryWorker { rx, handle: Some(handle) });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
+        let state = self.inventory_worker.as_ref()?.rx.try_recv();
+        match state {
+            Ok(collected) => {
+                if let Some(mut worker) = self.inventory_worker.take()
+                    && let Some(handle) = worker.handle.take()
+                {
+                    let _ = handle.join();
+                }
+                Some(collected)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(mut worker) = self.inventory_worker.take()
+                    && let Some(handle) = worker.handle.take()
+                {
+                    let _ = handle.join();
+                }
+                Some(Vec::new())
+            }
+        }
     }
 }

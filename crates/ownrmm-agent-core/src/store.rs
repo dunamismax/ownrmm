@@ -18,6 +18,7 @@ use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, POLICY_BYTES};
 use sha2::{Digest, Sha256};
 
 use crate::clock::RandomSource;
+use crate::inventory::InventoryStore;
 use crate::journal::JobJournal;
 use crate::os::{KeyCustody, KeySlot, Storage, StorageError};
 
@@ -937,14 +938,18 @@ pub struct StoreLoadReport {
     pub journal_id_regenerated: bool,
     /// Whether `journal.cache` existed on disk but failed integrity or structural validation (`PR-137`).
     pub journal_corrupt: bool,
+    /// Whether `inventory.cache` existed on disk but failed integrity or structural validation (`P1.6f`).
+    pub inventory_corrupt: bool,
 }
 
-/// Durable offline cache for verified policy, unacknowledged job results, identity state, and job journal.
+/// Durable offline cache for verified policy, unacknowledged job results, identity state, job journal,
+/// and inventory sync state.
 #[derive(Debug)]
 pub struct AgentStore {
     identity: IdentityState,
     journal: JobJournal,
     policy: Option<VerifiedPolicy>,
+    inventory: InventoryStore,
     spool_limits: SpoolLimits,
     spool_next_seq: u64,
     spool_entries: BTreeMap<Id, SpooledResult>,
@@ -1034,7 +1039,24 @@ impl AgentStore {
                 }
             };
 
-        Ok((Self { identity, journal, policy, spool_limits, spool_next_seq, spool_entries, spool_total_bytes }, report))
+        // 5. Inventory sync state (`IN-9`, `P1.6f`).
+        let (inventory, inventory_corrupt, inv_stale_temps) = InventoryStore::open(storage);
+        report.inventory_corrupt = inventory_corrupt;
+        report.stale_temps_removed = report.stale_temps_removed.saturating_add(inv_stale_temps);
+
+        Ok((
+            Self {
+                identity,
+                journal,
+                policy,
+                inventory,
+                spool_limits,
+                spool_next_seq,
+                spool_entries,
+                spool_total_bytes,
+            },
+            report,
+        ))
     }
 
     /// Current non-secret identity state.
@@ -1058,6 +1080,17 @@ impl AgentStore {
     /// Mutably borrows the durable job journal.
     pub fn journal_mut(&mut self) -> &mut JobJournal {
         &mut self.journal
+    }
+
+    /// Durable inventory sync state (`IN-9`, `P1.6f`).
+    #[must_use]
+    pub const fn inventory(&self) -> &InventoryStore {
+        &self.inventory
+    }
+
+    /// Mutably borrows the durable inventory sync state (`IN-9`, `P1.6f`).
+    pub fn inventory_mut(&mut self) -> &mut InventoryStore {
+        &mut self.inventory
     }
 
     /// Last verified policy currently held in memory and on disk (`TM-19`).
@@ -1359,6 +1392,7 @@ impl AgentStore {
             self.spool_total_bytes = 0;
         }
         self.journal.reset_for_new_device(storage, rng);
+        self.inventory.reset(storage);
     }
 
     /// Deliberate local administrator reset (`Q-55`, `PR-133`): discards `device_id`, erases active and
@@ -1395,6 +1429,7 @@ impl AgentStore {
             self.spool_total_bytes = 0;
         }
         self.journal.reset_for_new_device(storage, rng);
+        self.inventory.reset(storage);
         Ok(())
     }
 

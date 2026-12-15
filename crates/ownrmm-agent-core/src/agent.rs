@@ -18,6 +18,7 @@ use ownrmm_proto::channel::{
 };
 use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
+use ownrmm_proto::inventory::{INVENTORY_FEATURE, inventory_negotiated};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, START_GRANT_FEATURE, StartGrant, StartRefusal,
     start_grant_negotiated,
@@ -29,6 +30,10 @@ use ownrmm_proto::sign::{KeyFamily, SigningKey};
 
 use crate::clock::{
     ClockInvalidReason, HeartbeatTimeOutcome, MonotonicClock, RandomSource, ResumeOutcome, ServerTimeEstimator,
+};
+use crate::inventory::{
+    DEFAULT_INVENTORY_ACK_TIMEOUT_MS, DEFAULT_INVENTORY_COLLECT_INTERVAL_MS,
+    DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS, InventoryDeliveryEngine, InventorySessionCtx,
 };
 use crate::jobs::JobEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
@@ -545,9 +550,15 @@ pub struct AgentLoopConfig {
     pub spool_limits: SpoolLimits,
     /// Local policy enforcement interval in milliseconds (`D-17`, default 15 minutes).
     pub enforce_interval_ms: u64,
+    /// Routine inventory change-detection interval in milliseconds (`P1.6f`, default 15 minutes).
+    pub inventory_collect_interval_ms: u64,
+    /// Full inventory refresh interval in milliseconds (`P1.6f`, `IN-9`, default 24 hours).
+    pub inventory_full_refresh_interval_ms: u64,
+    /// Lost `inventory.ack` retry timeout in milliseconds (`IN-9`, default 15 seconds).
+    pub inventory_ack_timeout_ms: u64,
     /// Maximum receive poll slice in milliseconds before checking timers and shutdown.
     pub poll_slice_ms: u64,
-    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`).
+    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`).
     pub features: Vec<String>,
     /// Whether the agent is in post-update probation (`PR-59`, `PR-151`: immediate first heartbeat).
     pub probation_mode: bool,
@@ -562,8 +573,11 @@ impl AgentLoopConfig {
             agent_version,
             spool_limits: SpoolLimits::DEFAULT,
             enforce_interval_ms: DEFAULT_ENFORCE_INTERVAL_MS,
+            inventory_collect_interval_ms: DEFAULT_INVENTORY_COLLECT_INTERVAL_MS,
+            inventory_full_refresh_interval_ms: DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS,
+            inventory_ack_timeout_ms: DEFAULT_INVENTORY_ACK_TIMEOUT_MS,
             poll_slice_ms: DEFAULT_POLL_SLICE_MS,
-            features: vec![START_GRANT_FEATURE.to_owned()],
+            features: vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()],
             probation_mode: false,
         }
     }
@@ -602,6 +616,7 @@ pub struct AgentLoop<H = JobEngine> {
     time_estimator: ServerTimeEstimator,
     backoff: ReconnectBackoff,
     job_handler: H,
+    inventory_engine: InventoryDeliveryEngine,
     next_connection_id: u64,
     next_enforce_mono_ms: u64,
     enforced_count: u64,
@@ -641,14 +656,22 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             policy_corrupt: report.policy_corrupt,
             spool_corrupt: report.spool_corrupt,
             journal_corrupt: report.journal_corrupt,
+            inventory_corrupt: report.inventory_corrupt,
         });
         job_handler.on_startup(driver, &mut store);
+        let mono_now = driver.mono_clock().now_ms();
+        let inventory_engine = InventoryDeliveryEngine::new(
+            mono_now,
+            config.inventory_collect_interval_ms,
+            config.inventory_full_refresh_interval_ms,
+        );
         Ok(Self {
             config,
             store,
             time_estimator: ServerTimeEstimator::new(),
             backoff: ReconnectBackoff::new(),
             job_handler,
+            inventory_engine,
             next_connection_id: 1,
             next_enforce_mono_ms: 0,
             enforced_count: 0,
@@ -690,10 +713,41 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.enforced_count
     }
 
+    /// Triggers an immediate inventory collection pass across all seven sections, updating `inventory.cache`
+    /// and coalescing any changed snapshots on disk (`P1.6f`, `IN-9`).
+    ///
+    /// Returns `true` if collection started (and completed synchronously for simulated drivers), or `false`
+    /// if a background collection is already running.
+    pub fn collect_inventory_now(&mut self, driver: &mut dyn AgentDriver, full_refresh: bool) -> bool {
+        let mono_now = driver.mono_clock().now_ms();
+        self.inventory_engine.collect_now(
+            driver,
+            &mut self.store,
+            &self.time_estimator,
+            full_refresh,
+            mono_now,
+            self.config.inventory_collect_interval_ms,
+            self.config.inventory_full_refresh_interval_ms,
+        )
+    }
+
+    /// Polls any in-flight non-blocking OS inventory collection pass and persists its completed sections
+    /// without starting a new collection (`P1.6f`). Returns `true` if collection is still running.
+    pub fn poll_inventory_now(&mut self, driver: &mut dyn AgentDriver) -> bool {
+        let mono_now = driver.mono_clock().now_ms();
+        self.inventory_engine.poll_now(driver, &mut self.store, &self.time_estimator, mono_now)
+    }
+
+    /// Returns `true` if a non-blocking OS inventory collection pass is currently in flight.
+    #[must_use]
+    pub const fn is_inventory_collecting(&self) -> bool {
+        self.inventory_engine.is_collecting()
+    }
+
     /// Deliberate local administrator reset (`Q-55`, `PR-133`): terminates any running child process trees,
     /// erases active and pending device keys, resets `identity.cache` to `Unenrolled`, clears prior-device
-    /// policy, spool, and job journal state, and resets backoff and server-time estimation so the agent can
-    /// enroll fresh with a new token and new Ed25519 key pair.
+    /// policy, spool, inventory, and job journal state, and resets backoff and server-time estimation so the
+    /// agent can enroll fresh with a new token and new Ed25519 key pair.
     ///
     /// # Errors
     ///
@@ -702,6 +756,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         driver.processes().kill_all();
         self.store.local_reset_identity(driver.storage(), driver.keys(), driver.rng())?;
         self.job_handler.on_new_device_reset();
+        self.inventory_engine.reset(
+            driver.mono_clock().now_ms(),
+            self.config.inventory_collect_interval_ms,
+            self.config.inventory_full_refresh_interval_ms,
+        );
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
         self.next_enforce_mono_ms = 0;
@@ -737,9 +796,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
         }
 
-        // Poll any already-running jobs offline (never starts waiting jobs, `PR-108`) and run local
-        // enforcement of any verified cached policy before dialing (`TM-19`).
+        // Poll any already-running jobs offline (never starts waiting jobs, `PR-108`), collect scheduled
+        // offline inventory changes (`IN-9`, `P1.6f`), and run local enforcement of any verified cached policy
+        // before dialing (`TM-19`).
         self.job_handler.on_offline_tick(driver, &mut self.store);
+        self.poll_inventory_offline(driver);
         self.maybe_enforce_policy(driver, false);
 
         // Determine whether to enroll or open the channel (`PR-41`, `PR-112`, `PR-133`).
@@ -772,8 +833,24 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.next_enforce_mono_ms = mono_now.saturating_add(interval);
     }
 
-    /// Waits for `total_wait_ms` while continuing offline policy enforcement (`PR-108`, `PR-112`) and polling
-    /// already-running jobs without starting any waiting job (`PR-78`, `TM-15`), waking promptly on shutdown.
+    fn poll_inventory_offline(&mut self, driver: &mut dyn AgentDriver) {
+        let enrolled_active = matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. });
+        let inventory_enabled = enrolled_active && self.config.features.iter().any(|f| f == INVENTORY_FEATURE);
+        let mono_now = driver.mono_clock().now_ms();
+        self.inventory_engine.on_offline_tick(
+            driver,
+            &mut self.store,
+            &self.time_estimator,
+            mono_now,
+            self.config.inventory_collect_interval_ms,
+            self.config.inventory_full_refresh_interval_ms,
+            inventory_enabled,
+        );
+    }
+
+    /// Waits for `total_wait_ms` while continuing offline policy enforcement (`PR-108`, `PR-112`), scheduled
+    /// offline inventory coalescing (`IN-9`, `P1.6f`), and polling already-running jobs without starting any
+    /// waiting job (`PR-78`, `TM-15`), waking promptly on shutdown.
     fn wait_offline_enforcing(&mut self, driver: &mut dyn AgentDriver, total_wait_ms: u64) {
         let start = driver.mono_clock().now_ms();
         let target = start.saturating_add(total_wait_ms);
@@ -782,6 +859,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 return;
             }
             self.job_handler.on_offline_tick(driver, &mut self.store);
+            self.poll_inventory_offline(driver);
             self.maybe_enforce_policy(driver, false);
             let now = driver.mono_clock().now_ms();
             if now >= target {
@@ -797,6 +875,18 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             if let Some(job_wake) = self.job_handler.next_wake_mono_ms(now, None, &self.store) {
                 let until_job = job_wake.saturating_sub(now).max(1);
                 slice = slice.min(until_job);
+            }
+            if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. })
+                && self.config.features.iter().any(|f| f == INVENTORY_FEATURE)
+                && let Some(inv_wake) = self.inventory_engine.next_wake_mono_ms(
+                    now,
+                    &self.store,
+                    false,
+                    self.config.inventory_ack_timeout_ms,
+                )
+            {
+                let until_inv = inv_wake.saturating_sub(now).max(1);
+                slice = slice.min(until_inv);
             }
             driver.wait_ms(slice.max(1));
         }
@@ -873,6 +963,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 if prior_device_id.as_ref().is_some_and(|old| old != &resp.device_id) {
                     self.store.clear_for_new_device(driver.storage(), &resp.device_id, driver.rng());
                     self.job_handler.on_new_device_reset();
+                    self.inventory_engine.reset(
+                        driver.mono_clock().now_ms(),
+                        self.config.inventory_collect_interval_ms,
+                        self.config.inventory_full_refresh_interval_ms,
+                    );
                 }
                 driver.erase_enrollment_token();
                 self.backoff.reset();
@@ -1040,6 +1135,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let ending = self.run_authenticated_session(driver, opened, auth_mono_ms);
         // PR-147, PR-153 item 5: unbind every start-grant attempt immediately when a session ends.
         self.job_handler.on_session_ended(driver, &mut self.store);
+        self.inventory_engine.on_session_ended();
         if driver.is_shutdown_requested() {
             driver.processes().kill_all();
             return LoopStep::Shutdown;
@@ -1093,6 +1189,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             .cloned()
             .collect();
         let has_start_grant = start_grant_negotiated(&self.config.features, &opened.welcome.features);
+        let has_inventory = inventory_negotiated(&self.config.features, &opened.welcome.features);
 
         // PR-58: first frame after `welcome` MUST be `hello`.
         let mut last_hello = self.build_hello(driver);
@@ -1170,6 +1267,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return err.to_connection_ending();
         }
 
+        // Start initial post-enrollment full inventory collection or resume pending snapshots (`IN-9`, `P1.6f`).
+        {
+            let mut inv_ctx = InventorySessionCtx {
+                driver,
+                store: &mut self.store,
+                session: opened.session.as_mut(),
+                limits: &opened.effective_limits,
+                send_seq: &mut send_seq,
+                time_estimator: &self.time_estimator,
+                has_inventory,
+                collect_interval_ms: self.config.inventory_collect_interval_ms,
+                full_refresh_interval_ms: self.config.inventory_full_refresh_interval_ms,
+                ack_timeout_ms: self.config.inventory_ack_timeout_ms,
+            };
+            if let Err(err) = self.inventory_engine.on_session_started(&mut inv_ctx, auth_mono_ms) {
+                return err.to_connection_ending();
+            }
+        }
+
         loop {
             if driver.is_shutdown_requested() {
                 let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
@@ -1227,6 +1343,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             // Local policy enforcement continues on schedule while connected (`PR-94`, `PR-108`).
             self.maybe_enforce_policy(driver, true);
 
+            // Drive scheduled/daily inventory collection, chunked upload, and lost-ack retries (`IN-9`, `P1.6f`).
+            {
+                let mut inv_ctx = InventorySessionCtx {
+                    driver,
+                    store: &mut self.store,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                    has_inventory,
+                    collect_interval_ms: self.config.inventory_collect_interval_ms,
+                    full_refresh_interval_ms: self.config.inventory_full_refresh_interval_ms,
+                    ack_timeout_ms: self.config.inventory_ack_timeout_ms,
+                };
+                if let Err(err) = self.inventory_engine.on_session_tick(&mut inv_ctx, mono_now) {
+                    return err.to_connection_ending();
+                }
+            }
+
             // PR-69: resend `hello` if machine facts changed, at most once per minute.
             if mono_now.saturating_sub(last_hello_mono_ms) >= HELLO_RESEND_MIN_INTERVAL_MS {
                 let current_hello = self.build_hello(driver);
@@ -1271,6 +1406,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             let est_now = self.time_estimator.estimate_ms(mono_now);
             if let Some(job_wake) = self.job_handler.next_wake_mono_ms(mono_now, est_now, &self.store) {
                 next_wake = next_wake.min(job_wake);
+            }
+            if let Some(inv_wake) = self.inventory_engine.next_wake_mono_ms(
+                mono_now,
+                &self.store,
+                has_inventory,
+                self.config.inventory_ack_timeout_ms,
+            ) {
+                next_wake = next_wake.min(inv_wake);
             }
             let wait_ms = next_wake.saturating_sub(mono_now).clamp(1, self.config.poll_slice_ms.max(1));
 
@@ -1463,6 +1606,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 &mut flush_states,
                                 connection_id,
                                 has_start_grant,
+                                has_inventory,
                                 last_server_frame_mono_ms,
                                 silence_limit_ms,
                                 frame_mono,
@@ -1489,6 +1633,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         flush_states: &mut BTreeMap<Id, JobFlushState>,
         connection_id: u64,
         has_start_grant: bool,
+        has_inventory: bool,
         last_server_frame_mono_ms: u64,
         silence_limit_ms: u64,
         frame_mono_ms: u64,
@@ -1762,6 +1907,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 // PR-154: `not_allowed` matching a bound `job.start_request` is treated as `ended`.
                 let code = err.code.clone();
                 driver.log().record(LogEvent::ServerError { code: err.code, re: framed.re });
+                self.inventory_engine.on_server_error(framed.re, frame_mono_ms);
                 {
                     let mut ctx = JobSessionCtx {
                         driver,
@@ -1784,7 +1930,24 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     .err()
                     .map(|e| e.to_connection_ending())
             }
-            ServerFrame::InventoryAck(_) => None,
+            ServerFrame::InventoryAck(ack) => {
+                let mut inv_ctx = InventorySessionCtx {
+                    driver,
+                    store: &mut self.store,
+                    session,
+                    limits,
+                    send_seq,
+                    time_estimator: &self.time_estimator,
+                    has_inventory,
+                    collect_interval_ms: self.config.inventory_collect_interval_ms,
+                    full_refresh_interval_ms: self.config.inventory_full_refresh_interval_ms,
+                    ack_timeout_ms: self.config.inventory_ack_timeout_ms,
+                };
+                self.inventory_engine
+                    .on_inventory_ack(&mut inv_ctx, ack, framed.re, frame_mono_ms)
+                    .err()
+                    .map(|e| e.to_connection_ending())
+            }
         }
     }
 

@@ -13,6 +13,17 @@ use std::time::Duration;
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone, Welcome};
 use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
+use ownrmm_proto::inventory::{
+    AccountSource, AccountsInventory, ActivationStatus, AdapterKind, AdapterStatus, BiosInfo,
+    BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo, DirectoryJoin,
+    DiskMediaType, EsuReadiness, EsuStatus, FirmwareInfo, FirmwareKind, HardwareInventory, InventorySection,
+    InventorySectionData, JoinKind, LastSignedInRecord, LicenseChannel, LocalAdmin, MemoryInfo, NetworkAdapter,
+    NetworkInventory, ObservationStatus, Observed, OsActivation, OsDetail, OsInventory, PendingReboot, PhysicalDisk,
+    PrincipalType, ReadinessCheck, ReadinessCheckStatus, ReadinessInventory, SecureBoot2023Readiness,
+    SecureBootServicingStatus, ServiceInfo, ServiceStartType, ServiceState, ServicesInventory, SmartStatus,
+    SoftwareArch, SoftwareInventory, SoftwarePackage, SoftwareScope, SoftwareSource, TpmInfo, TriState,
+    UnloadedProfilesSummary, VolumeInfo, Windows11Checks, Windows11Readiness,
+};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::sign::SigningKey;
 
@@ -984,6 +995,13 @@ pub struct SimulatedDriver {
     pub shutdown_requested: Arc<AtomicBool>,
     /// Total simulated milliseconds waited via `wait_ms`.
     pub total_waited_ms: u64,
+    /// Simulated seven-section endpoint inventory (`P1.6f`, `IN-1`), shared via `Arc<Mutex<...>>` so tests
+    /// running the agent loop on a background thread can mutate sections while online or offline.
+    pub inventory: Arc<Mutex<BTreeMap<InventorySection, InventorySectionData>>>,
+    /// Pending result of the most recent [`AgentDriver::start_inventory_collection`] call.
+    pending_inventory_collection: Option<Vec<InventorySectionData>>,
+    /// Total number of inventory collection passes started.
+    pub inventory_collections: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1021,6 +1039,10 @@ impl SimulatedDriver {
         policy_schemas.insert("defender".to_owned(), 1);
 
         let clock = Arc::new(SimulatedClock::new(10_000, 1_760_000_000_000, true));
+        let hostname = "SIM-WORKSTATION-01".to_owned();
+        let timezone = Timezone { iana: Some("America/New_York".to_owned()), utc_offset_s: -18_000 };
+        let boot_time_ms = 1_759_999_000_000;
+        let default_inventory = default_simulated_inventory(&hostname, &timezone, boot_time_ms, &capabilities);
         Self {
             storage: SimulatedStorage::new(),
             keys: SimulatedKeyCustody::new(),
@@ -1028,7 +1050,7 @@ impl SimulatedDriver {
             clock,
             rng: Arc::new(SimulatedRandom::new(seed)),
             log: RecordingLog::new(),
-            hostname: "SIM-WORKSTATION-01".to_owned(),
+            hostname,
             os_info: OsInfo {
                 family: OsFamily::Windows,
                 name: "Windows 11 Pro".to_owned(),
@@ -1038,8 +1060,8 @@ impl SimulatedDriver {
                 arch: Arch::X86_64,
             },
             agent_target: "x86_64-pc-windows-msvc".to_owned(),
-            timezone: Timezone { iana: Some("America/New_York".to_owned()), utc_offset_s: -18_000 },
-            boot_time_ms: 1_759_999_000_000,
+            timezone,
+            boot_time_ms,
             capabilities,
             policy_schemas,
             telemetry: HostTelemetry {
@@ -1058,7 +1080,29 @@ impl SimulatedDriver {
             resume_pending: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             total_waited_ms: 0,
+            inventory: Arc::new(Mutex::new(default_inventory)),
+            pending_inventory_collection: None,
+            inventory_collections: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Replaces one simulated inventory section payload (`P1.6f`).
+    pub fn set_inventory_section(&self, data: InventorySectionData) {
+        if let Ok(mut inv) = self.inventory.lock() {
+            inv.insert(data.section(), data);
+        }
+    }
+
+    /// Returns a clone of one simulated inventory section payload, if present.
+    #[must_use]
+    pub fn inventory_section(&self, section: InventorySection) -> Option<InventorySectionData> {
+        self.inventory.lock().ok().and_then(|inv| inv.get(&section).cloned())
+    }
+
+    /// Number of inventory collection cycles started so far.
+    #[must_use]
+    pub fn inventory_collection_count(&self) -> u64 {
+        self.inventory_collections.load(Ordering::SeqCst)
     }
 
     /// Requests a clean shutdown of the agent loop.
@@ -1178,6 +1222,237 @@ impl AgentDriver for SimulatedDriver {
         self.clock.advance_mono_ms(duration_ms);
         self.total_waited_ms = self.total_waited_ms.saturating_add(duration_ms);
     }
+
+    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
+        if self.pending_inventory_collection.is_some() {
+            return false;
+        }
+        self.inventory_collections.fetch_add(1, Ordering::SeqCst);
+        let collected = self
+            .inventory
+            .lock()
+            .map(|inv| sections.iter().filter_map(|s| inv.get(s).cloned()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        self.pending_inventory_collection = Some(collected);
+        true
+    }
+
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
+        self.pending_inventory_collection.take()
+    }
+}
+
+/// Builds a valid, canonical seven-section simulated workstation inventory (`P1.6f`, `IN-1`).
+#[must_use]
+pub fn default_simulated_inventory(
+    hostname: &str,
+    timezone: &Timezone,
+    boot_time_ms: u64,
+    capabilities: &BTreeMap<String, Capability>,
+) -> BTreeMap<InventorySection, InventorySectionData> {
+    let mut map = BTreeMap::new();
+
+    map.insert(
+        InventorySection::Hardware,
+        InventorySectionData::Hardware(Box::new(HardwareInventory {
+            manufacturer: Observed::ok("OwnRMM Sim".to_owned()),
+            model: Observed::ok("SimBook Pro 14".to_owned()),
+            serial_number: Observed::ok("SIM-SN-0001".to_owned()),
+            bios: Observed::ok(BiosInfo {
+                vendor: "SimFirmware".to_owned(),
+                version: "1.4.0".to_owned(),
+                release_date_ms: Some(1_735_689_600_000),
+            }),
+            cpu: Observed::ok(CpuInfo {
+                name: "Simulated x86_64 Processor".to_owned(),
+                manufacturer: "GenuineIntel".to_owned(),
+                arch: Arch::X86_64,
+                physical_cores: 4,
+                logical_cores: 8,
+                max_clock_mhz: Some(3_200),
+                family: Some(6),
+                model_id: Some(154),
+                stepping: Some(3),
+            }),
+            memory: Observed::ok(MemoryInfo { total_kib: 16_777_216, slots_total: Some(2), slots_used: Some(2) }),
+            disks: Observed::ok(vec![PhysicalDisk {
+                disk_index: 0,
+                device_id: r"\\.\PHYSICALDRIVE0".to_owned(),
+                model: "Sim NVMe 512GB".to_owned(),
+                serial_number: Some("NVME-0001".to_owned()),
+                interface_type: "NVMe".to_owned(),
+                media_type: DiskMediaType::Nvme,
+                size_kib: 500_000_000,
+                smart_status: SmartStatus::Healthy,
+                smart_detail: None,
+                wear_percent: Some(2),
+            }]),
+            volumes: Observed::ok(vec![VolumeInfo {
+                mount: "C:\\".to_owned(),
+                filesystem: Some("NTFS".to_owned()),
+                total_kib: 499_000_000,
+                bitlocker: Observed::ok(BitLockerVolume {
+                    conversion_status: BitLockerConversionStatus::FullyEncrypted,
+                    protection_status: BitLockerProtectionStatus::On,
+                    encryption_method: Some("XtsAes128".to_owned()),
+                    encryption_percentage: Some(100),
+                    lock_status: BitLockerLockStatus::Unlocked,
+                }),
+            }]),
+            tpm: Observed::ok(TpmInfo {
+                present: true,
+                enabled: TriState::Yes,
+                activated: TriState::Yes,
+                owned: TriState::Yes,
+                spec_version: Some("2.0".to_owned()),
+                manufacturer_id: Some("SIM".to_owned()),
+                firmware_version: Some("1.0".to_owned()),
+            }),
+            firmware: Observed::ok(FirmwareInfo {
+                kind: FirmwareKind::Uefi,
+                secure_boot_capable: TriState::Yes,
+                secure_boot_enabled: TriState::Yes,
+            }),
+        })),
+    );
+
+    map.insert(
+        InventorySection::Os,
+        InventorySectionData::Os(Box::new(OsInventory {
+            hostname: hostname.to_owned(),
+            os: OsDetail {
+                family: OsFamily::Windows,
+                name: "Windows 11 Pro".to_owned(),
+                version: "24H2".to_owned(),
+                display_version: Some("24H2".to_owned()),
+                build: "26100.2314".to_owned(),
+                ubr: Some(2314),
+                edition: "Professional".to_owned(),
+                arch: Arch::X86_64,
+            },
+            activation: Observed::ok(OsActivation {
+                status: ActivationStatus::Licensed,
+                license_channel: LicenseChannel::Oem,
+                description: Some("Windows(R) Operating System, OEM_DM channel".to_owned()),
+            }),
+            join: Observed::ok(DirectoryJoin {
+                kind: JoinKind::Workgroup,
+                domain_name: None,
+                entra_tenant_id: None,
+                workgroup_name: Some("WORKGROUP".to_owned()),
+            }),
+            boot_time_ms: Observed::ok(boot_time_ms),
+            pending_reboot: Observed::ok(PendingReboot { required: false, reasons: Vec::new() }),
+            timezone: timezone.clone(),
+            capabilities: capabilities.clone(),
+        })),
+    );
+
+    map.insert(
+        InventorySection::Network,
+        InventorySectionData::Network(Box::new(NetworkInventory {
+            adapters: Observed::ok(vec![NetworkAdapter {
+                name: "Ethernet".to_owned(),
+                description: Some("Simulated Gigabit Adapter".to_owned()),
+                mac_address: Some("02:00:00:00:00:01".to_owned()),
+                kind: AdapterKind::Ethernet,
+                status: AdapterStatus::Up,
+                dhcp_enabled: Some(true),
+                ipv4_addresses: vec!["192.0.2.10/24".to_owned()],
+                ipv6_addresses: Vec::new(),
+                gateways: vec!["192.0.2.1".to_owned()],
+                dns_servers: vec!["192.0.2.53".to_owned()],
+                metered: Some(false),
+            }]),
+        })),
+    );
+
+    map.insert(
+        InventorySection::Software,
+        InventorySectionData::Software(Box::new(SoftwareInventory {
+            packages: Observed::ok(vec![SoftwarePackage {
+                name: "OwnRMM Test Utility".to_owned(),
+                version: "1.0.0".to_owned(),
+                publisher: Some("OwnRMM".to_owned()),
+                install_date_ms: Some(1_735_689_600_000),
+                scope: SoftwareScope::Machine,
+                arch: SoftwareArch::X86_64,
+                source: SoftwareSource::RegistryUninstall,
+                account_name: None,
+                account_sid: None,
+            }]),
+            unloaded_profiles: UnloadedProfilesSummary {
+                status: ObservationStatus::Ok,
+                scanned_count: 0,
+                failed_count: 0,
+                detail: None,
+            },
+        })),
+    );
+
+    map.insert(
+        InventorySection::Services,
+        InventorySectionData::Services(Box::new(ServicesInventory {
+            services: Observed::ok(vec![ServiceInfo {
+                name: "OwnRMMAgent".to_owned(),
+                display_name: "OwnRMM Agent".to_owned(),
+                state: ServiceState::Running,
+                start_type: ServiceStartType::Auto,
+                account: Some("LocalSystem".to_owned()),
+                executable_path: Some(r"C:\Program Files\OwnRMM\ownrmm-agent.exe".to_owned()),
+            }]),
+        })),
+    );
+
+    map.insert(
+        InventorySection::Accounts,
+        InventorySectionData::Accounts(Box::new(AccountsInventory {
+            local_administrators: Observed::ok(vec![LocalAdmin {
+                name: "Administrator".to_owned(),
+                sid: Some("S-1-5-21-0-0-0-500".to_owned()),
+                principal_type: PrincipalType::LocalUser,
+                enabled: Some(true),
+                source: AccountSource::LocalSam,
+            }]),
+            signed_in_users: Observed::ok(Vec::new()),
+            last_signed_in_user: Observed::ok(LastSignedInRecord { user: None }),
+        })),
+    );
+
+    let na_check = ReadinessCheck { status: ReadinessCheckStatus::NotApplicable, observed: None, detail: None };
+    map.insert(
+        InventorySection::Readiness,
+        InventorySectionData::Readiness(Box::new(ReadinessInventory {
+            windows_11: Windows11Readiness {
+                applicable: false,
+                eligible: TriState::NotApplicable,
+                checks: Windows11Checks {
+                    tpm_2_0: na_check.clone(),
+                    uefi_secure_boot: na_check.clone(),
+                    cpu_supported: na_check.clone(),
+                    memory_4gib: na_check.clone(),
+                    storage_64gb: na_check,
+                },
+                detail: Some("already_windows_11".to_owned()),
+            },
+            esu: EsuReadiness {
+                applicable: false,
+                status: EsuStatus::NotApplicable,
+                licensed_year: None,
+                activation_id: None,
+                detail: Some("already_windows_11".to_owned()),
+            },
+            secure_boot_2023: SecureBoot2023Readiness {
+                firmware_capable: TriState::Yes,
+                certificates_present: TriState::Yes,
+                servicing_status: SecureBootServicingStatus::Updated,
+                error_code: None,
+                detail: None,
+            },
+        })),
+    );
+
+    map
 }
 
 // ---------------------------------------------------------------------------------------------------------

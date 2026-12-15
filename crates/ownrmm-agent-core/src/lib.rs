@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod clock;
+pub mod inventory;
 pub mod jobs;
 pub mod journal;
 pub mod os;

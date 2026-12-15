@@ -16,6 +16,7 @@ pub mod process;
 pub mod registry;
 pub mod service;
 pub mod storage;
+pub mod verify_inventory;
 pub mod wmi;
 
 #[cfg(test)]
