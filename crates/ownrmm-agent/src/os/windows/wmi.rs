@@ -721,20 +721,28 @@ where
     F: FnOnce() -> Result<T, WmiError> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
-    let spawn_res = thread::Builder::new().name("ownrmm-com-wmi".to_owned()).spawn(move || {
+    let Ok(join_handle) = thread::Builder::new().name("ownrmm-com-wmi".to_owned()).spawn(move || {
         let result = match ComApartmentGuard::init_mta() {
             Ok(_guard) => f(),
             Err(err) => Err(err),
         };
         let _ = tx.send(result);
-    });
-    if spawn_res.is_err() {
+    }) else {
         return Err(WmiError::Unavailable(0));
-    }
+    };
     match rx.recv_timeout(timeout) {
-        Ok(res) => res,
+        Ok(res) => {
+            // Wait for the worker thread to finish `CoUninitialize()` and exit so its OS thread handle is
+            // released deterministically before returning (never called on Timeout so a hung provider cannot
+            // block the caller).
+            let _ = join_handle.join();
+            res
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => Err(WmiError::TimedOut),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(WmiError::Unavailable(0)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = join_handle.join();
+            Err(WmiError::Unavailable(0))
+        }
     }
 }
 

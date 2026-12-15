@@ -63,6 +63,20 @@ use crate::os::service_path::verify_quoted_service_command;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Coordinates process-wide `GetProcessHandleCount` assertions against sibling tests running in the same
+/// `ownrmm_agent` test binary: handle-measuring tests take an exclusive write guard so concurrent child
+/// processes, pipes, SCM handles, or COM/WMI threads from other tests never distort the process-wide handle
+/// count, while non-measuring tests take a shared read guard and still execute in parallel with each other.
+static PROCESS_HANDLE_BARRIER: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn handle_measurement_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    PROCESS_HANDLE_BARRIER.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn handle_activity_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    PROCESS_HANDLE_BARRIER.read().unwrap_or_else(|e| e.into_inner())
+}
+
 /// RAII temporary directory that resets ACLs to allow cleanup even after `SYSTEM`-only or restrictive ACL tests.
 struct TempTestDir {
     path: PathBuf,
@@ -147,6 +161,7 @@ fn apply_test_dacl(path: &Path, sddl: Option<&str>, protected: bool) {
 
 #[test]
 fn p1_6c_tm_39_acl_custody_accepts_hardened_and_rejects_invalid_acls_and_writable_ancestors() {
+    let _shared = handle_activity_shared();
     let root = TempTestDir::new("acl");
     let state_dir = root.path().join("state");
     ensure_protected_dir(&state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false)
@@ -257,6 +272,7 @@ fn p1_6c_tm_39_acl_custody_accepts_hardened_and_rejects_invalid_acls_and_writabl
 
 #[test]
 fn p1_6c_tm_39_non_administrator_restricted_token_is_denied_protected_paths() {
+    let _shared = handle_activity_shared();
     let root = TempTestDir::new("nonadmin");
     let state_dir = root.path().join("state");
     ensure_protected_dir(&state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("create protected dir");
@@ -287,6 +303,7 @@ fn p1_6c_tm_39_non_administrator_restricted_token_is_denied_protected_paths() {
 
 #[test]
 fn p1_6c_tm_39_reparse_points_symlinks_and_junctions_are_rejected() {
+    let _shared = handle_activity_shared();
     let root = TempTestDir::new("reparse");
     let state_dir = root.path().join("state");
     let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
@@ -338,6 +355,7 @@ fn p1_6c_tm_39_reparse_points_symlinks_and_junctions_are_rejected() {
 
 #[test]
 fn p1_6c_d11_tm_1_dpapi_key_custody_protects_and_persists_across_restarts() {
+    let _shared = handle_activity_shared();
     let root = TempTestDir::new("dpapi");
     let keys_dir = root.path().join("keys");
 
@@ -381,6 +399,7 @@ fn p1_6c_d11_tm_1_dpapi_key_custody_protects_and_persists_across_restarts() {
 
 #[test]
 fn p1_6c_tm_40_file_pending_deletion_is_detected_and_handled_without_corruption() {
+    let _shared = handle_activity_shared();
     let root = TempTestDir::new("delpend");
     let state_dir = root.path().join("state");
     let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
@@ -489,6 +508,7 @@ fn p1_6c_tm_40_file_pending_deletion_is_detected_and_handled_without_corruption(
 
 #[test]
 fn p1_6c_tm_9_tm_16_handle_hygiene_and_zero_listening_ports() {
+    let _exclusive = handle_measurement_exclusive();
     let root = TempTestDir::new("hygiene");
     let state_dir = root.path().join("state");
     let keys_dir = root.path().join("keys");
@@ -545,6 +565,7 @@ impl Drop for ScmTestServiceGuard {
 
 #[test]
 fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
+    let _shared = handle_activity_shared();
     let root = TempTestDir::new("scm");
     let exe_copy = root.path().join("OwnRMM Service Dir").join("ownrmm-agent.exe");
     fs::create_dir_all(exe_copy.parent().expect("parent")).expect("create dir with space");
@@ -750,6 +771,7 @@ impl ChannelTransport for BootAndStopTransport {
 
 #[test]
 fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
+    let _shared = handle_activity_shared();
     let root = TempTestDir::new("lifecycle");
     let state_dir = root.path().join("state");
     let keys_dir = root.path().join("keys");
@@ -921,6 +943,7 @@ static WINDOWS_PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 fn p1_6g_pr_138_tm_49_resolves_trusted_fixed_interpreters_and_ignores_poisoned_path() {
     use super::process::{resolve_trusted_interpreter, windows_system_directory};
 
+    let _shared = handle_activity_shared();
     let sys_dir = windows_system_directory().expect("GetSystemDirectoryW");
     let ps = resolve_trusted_interpreter(Interpreter::Powershell).expect("PowerShell 5.1 must resolve");
     let cmd = resolve_trusted_interpreter(Interpreter::Cmd).expect("cmd.exe must resolve");
@@ -954,6 +977,7 @@ fn p1_6g_pr_138_tm_49_resolves_trusted_fixed_interpreters_and_ignores_poisoned_p
 fn p1_6g_verify_scripts_proves_powershell_cmd_unicode_metacharacters_flood_descendants_timeout_stop_and_handles() {
     use super::process::verify_scripts;
 
+    let _exclusive = handle_measurement_exclusive();
     let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = TempTestDir::new("p16g-verify");
     let state_dir = root.path().join("state");
@@ -976,6 +1000,7 @@ fn p1_6g_pr_141_tm_16_drop_of_runner_kills_entire_process_tree_via_job_object_ki
     use super::inspect::is_pid_alive;
     use super::process::WindowsProcessRunner;
 
+    let _shared = handle_activity_shared();
     let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = TempTestDir::new("p16g-drop");
     let state_dir = root.path().join("state");
@@ -1062,6 +1087,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
 
     use super::process::WindowsProcessRunner;
 
+    let _shared = handle_activity_shared();
     let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     #[derive(Debug)]
@@ -1357,6 +1383,7 @@ fn p1_6d_hardware_and_os_collectors_produce_valid_canonical_independent_hashed_s
         D9_CAPABILITY_KEYS, contains_product_key_pattern, finalize_hardware_section, finalize_os_section,
     };
 
+    let _exclusive = handle_measurement_exclusive();
     let fixed_boot_ms: u64 = 1_700_000_000_000;
 
     // First cycle warms one-time Windows COM/RPC runtime thread-pool initialization; then measure steady-state handles.
@@ -1429,6 +1456,8 @@ fn p1_6d_in_3_registry_and_wmi_errors_map_explicitly_to_not_applicable_and_unava
     use super::registry::{enum_hklm_subkeys, hklm_key_exists, read_hklm_string};
     use super::wmi::{DEFAULT_WMI_TIMEOUT, WmiError, query_rows};
 
+    let _shared = handle_activity_shared();
+
     // Absent registry keys/values return Ok(false) / Ok(None), never panicking or fabricating data.
     assert_eq!(hklm_key_exists(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_P16d"), Ok(false));
     assert_eq!(read_hklm_string(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_P16d", "MissingValue"), Ok(None));
@@ -1453,6 +1482,7 @@ fn p1_6d_in_3_registry_and_wmi_errors_map_explicitly_to_not_applicable_and_unava
 
 #[test]
 fn p1_6d_driver_hello_and_telemetry_report_real_windows_os_and_capabilities() {
+    let _shared = handle_activity_shared();
     let dir = TempTestDir::new("driver-inv");
     let state_dir = dir.path().join("state");
     let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open storage");
@@ -1492,6 +1522,8 @@ fn p1_6d_network_and_accounts_collectors_produce_valid_canonical_independent_has
 
     use super::inventory_net_accounts::{collect_accounts_inventory, collect_network_inventory};
     use crate::os::inventory_net_accounts_parse::{finalize_accounts_section, finalize_network_section};
+
+    let _exclusive = handle_measurement_exclusive();
 
     // Warm up one-time Win32 COM/RPC/NetAPI runtime initialization, then measure steady-state handle count.
     let net1 = collect_network_inventory();
@@ -1559,6 +1591,8 @@ fn p1_6d_network_and_accounts_collectors_produce_valid_canonical_independent_has
 #[test]
 fn p1_6d_collect_inventory_facade_supports_all_four_implemented_sections_independently() {
     use ownrmm_proto::inventory::InventorySection;
+
+    let _shared = handle_activity_shared();
 
     let all = crate::os::collect_inventory(&[
         InventorySection::Hardware,
