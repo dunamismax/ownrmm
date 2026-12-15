@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT singleton FROM app.platform_state WHERE singleton FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "singleton",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "singleton"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "da7cb2513b55816ef32259bb540efcb6e82f2d66d2a4fba4852c53ecc718aab8"
+}

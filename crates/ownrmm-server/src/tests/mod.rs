@@ -76,6 +76,7 @@ pub(crate) fn config_at(origin: &str, database_url: &str, pool_size: u32) -> Con
         operator_origin: origin.to_owned(),
         agent_origin: AGENT_ORIGIN.to_owned(),
         sealing_keys: ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("sealing keys"),
+        state_dir: None,
     }
 }
 

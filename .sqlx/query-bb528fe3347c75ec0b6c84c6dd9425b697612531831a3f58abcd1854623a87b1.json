@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      secret_env_sealed AS \"secret_env_sealed!\",\n                      secret_key_version AS \"secret_key_version!\"\n               FROM app.jobs\n               WHERE secret_env_sealed IS NOT NULL\n                 AND ($1::uuid IS NULL OR id > $1)\n               ORDER BY id\n               LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "secret_env_sealed!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_env_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "secret_key_version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_key_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "bb528fe3347c75ec0b6c84c6dd9425b697612531831a3f58abcd1854623a87b1"
+}

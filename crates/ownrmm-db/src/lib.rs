@@ -27,6 +27,7 @@ mod listen;
 pub mod maintenance;
 mod migrate;
 pub mod platform;
+pub mod recovery;
 mod roles;
 mod scope;
 mod tenants;

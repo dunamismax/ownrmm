@@ -581,6 +581,8 @@ pub(crate) struct Shared {
     pub(crate) unmarked: [AtomicU64; 2],
     /// When the last log line about unmarked requests was written, on the monotonic clock.
     pub(crate) unmarked_logged_ms: AtomicU64,
+    /// Wakes the background TM-53 platform audit watermark writer when `OWNRMM_STATE_DIR` is configured.
+    pub(crate) watermark_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// The state every handler is given. Cloning it is cheap.
@@ -703,6 +705,7 @@ impl AppState {
             setup_requests: Limiter::new(bounds.setup_requests, bounds.limiter_keys),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
+            watermark_notify: config.state_dir.is_some().then(|| Arc::new(tokio::sync::Notify::new())),
             salt,
         }))
     }

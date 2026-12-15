@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.ceremonies\n         SET consumed_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'\n         WHERE consumed_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "98e9d13a3e5f32404e4872483f4d7f8525e7439dae4fb14f4aec4b6e141840c0"
+}

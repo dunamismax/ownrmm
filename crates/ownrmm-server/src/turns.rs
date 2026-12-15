@@ -496,6 +496,7 @@ impl<T: Ends> Kept<T> {
         let counted = turns.as_ref().map(|turns| Counted::begin(turns, |seen| &seen.committing));
         #[cfg(test)]
         let hook = state.commit_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let watermark_notify = state.watermark_notify.clone();
         let committing = tokio::spawn(async move {
             #[cfg(test)]
             if let Some(hook) = hook {
@@ -504,6 +505,9 @@ impl<T: Ends> Kept<T> {
             let committed = tx.finish().await;
             if committed.is_ok() {
                 on_commit();
+                if let Some(notify) = watermark_notify {
+                    notify.notify_one();
+                }
             }
             // The count goes down before the turn is given back.
             drop(counted);

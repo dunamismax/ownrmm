@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT current_database()::text AS \"db!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "db!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "95636d530c5967b848b9d18340589e3d103d143534ed55d33f05d7f17ea62978"
+}

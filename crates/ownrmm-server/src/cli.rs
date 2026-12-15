@@ -14,13 +14,15 @@ pub const USAGE: &str = "usage: ownrmm-server <serve|migrate>
             Settings are read from the environment (CONTRIBUTING.md lists them):
             OWNRMM_DATABASE_URL, OWNRMM_AGENT_LISTEN, OWNRMM_OPERATOR_LISTEN,
             OWNRMM_AGENT_PROXY_SECRET, OWNRMM_OPERATOR_PROXY_SECRET, OWNRMM_OPERATOR_ORIGIN,
-            OWNRMM_AGENT_ORIGIN, OWNRMM_SEALING_KEYS, and optionally OWNRMM_DATABASE_POOL.
+            OWNRMM_AGENT_ORIGIN, OWNRMM_SEALING_KEYS, and optionally OWNRMM_DATABASE_POOL
+            and OWNRMM_STATE_DIR.
             Stops on SIGTERM or SIGINT, after answering the requests in flight.
 
   migrate   Apply every pending database migration, then exit.
             Reads the migration role's connection string from OWNRMM_MIGRATION_DATABASE_URL.
 
-  Exits 0 when it did what was asked, 1 when it failed, and 2 when it could not start.";
+  Exits 0 when it did what was asked, 1 when it failed, 2 when it could not start,
+  and 3 when the instance is in TM-53 quarantine.";
 
 /// Exit code 2: the program was not told what to do, or was not given what it needs.
 fn cannot_start() -> ExitCode {
@@ -52,6 +54,10 @@ fn serve(lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
     let Some(runtime) = runtime(log) else { return cannot_start() };
     match runtime.block_on(serve::run(&config, Bounds::default(), log.clone())) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error @ serve::StartError::Quarantined { .. }) => {
+            log.error("start_failed", &[("reason", Value::Text(&error.to_string()))]);
+            ExitCode::from(3)
+        }
         Err(error) => {
             log.error("start_failed", &[("reason", Value::Text(&error.to_string()))]);
             ExitCode::FAILURE

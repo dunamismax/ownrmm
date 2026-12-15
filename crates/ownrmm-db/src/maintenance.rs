@@ -1,22 +1,27 @@
 //! Maintenance across tenants as the owner: run by the instance's administrator on the server through
-//! `ownrmm-cli`, never by the running server (MT-22). Read-only checks (verifying audit chains) run in one
-//! `READ ONLY` snapshot; pre-reopen retention reconciliation after a restore (MT-111, TM-53) delegates to
-//! `crate::cross_tenant` (`app.x_roll_partitions` and `app.x_purge_expired_job_output`).
+//! `ownrmm-cli`, never by the running server (MT-22). Read-only checks (verifying audit chains, synchronized
+//! dump snapshots, anchor comparisons and sealing-key checks) run in one `REPEATABLE READ READ ONLY`
+//! transaction; pre-reopen restore quarantine, host withdrawals and retention reconciliation (MT-111, PR-148,
+//! Q-56, TM-53) run as the migration role becoming the owner before listeners reopen.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use ownrmm_proto::audit::{AuditActor, AuditChain, ChainError, ChainVerifier};
+use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
-use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::types::Uuid;
+use sqlx::{Connection, Postgres, Transaction};
 
-use crate::audit::{self, AuditRecord, Row};
+use crate::audit::{self, AuditRecord, ChainHead, Row};
 use crate::convert;
+use crate::credentials::{Sealed, SealedPlace, SealingKeys};
 use crate::cross_tenant;
 use crate::error::{Error, ErrorKind};
 use crate::migrate::become_owner;
+use crate::platform::normalize_email;
+use crate::recovery::AuditAnchor;
 
 /// How many entries a verifier reads at a time.
 const PAGE: i64 = 1000;
@@ -46,6 +51,78 @@ pub struct ChainReport {
     pub head: [u8; 32],
     /// `None` for a chain that verifies end to end.
     pub problem: Option<ChainProblem>,
+}
+
+/// How an [`AuditAnchor`] is compared against a database's verified chains (TM-33, TM-53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorCheckMode {
+    /// Every chain in the database must match the anchor 1:1 (identical chain set, entry count and head hash).
+    /// Used immediately after restoring a dump before quarantine writes new entries.
+    Exact,
+    /// Every chain present in the anchor must exist in the database, verify end to end, have at least as many
+    /// entries as the anchor, and have the exact anchored hash at `anchor.entries`. Used when releasing
+    /// quarantine after `restore quarantine-db` and host withdrawals appended new audit entries.
+    PrefixExtension,
+}
+
+/// One disagreement between a database and an [`AuditAnchor`] (TM-33, R-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorMismatch {
+    /// A chain present in the anchor is absent from the database.
+    MissingChain(AuditChain),
+    /// A chain exists in the database that was not in the anchor (`Exact` mode only).
+    UnexpectedChain(AuditChain),
+    /// The chain's entry count disagrees with the anchor (not equal in `Exact`, or behind in `PrefixExtension`).
+    EntryCount {
+        /// Which chain.
+        chain: AuditChain,
+        /// Anchored entry count.
+        expected: u64,
+        /// Observed entry count in the database.
+        found: u64,
+    },
+    /// The hash at the anchored sequence disagrees with the anchor (rewritten or diverged history, R-10).
+    HashMismatch {
+        /// Which chain.
+        chain: AuditChain,
+        /// Sequence number compared.
+        seq: u64,
+    },
+}
+
+/// Result of verifying every audit chain and comparing against an [`AuditAnchor`] in one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorVerificationReport {
+    /// End-to-end verification report for every chain in the database.
+    pub reports: Vec<ChainReport>,
+    /// Disagreements with the anchor (empty when everything matches).
+    pub mismatches: Vec<AnchorMismatch>,
+}
+
+impl AnchorVerificationReport {
+    /// `true` when every chain verifies intact and zero anchor mismatches occurred.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.reports.iter().all(|report| report.problem.is_none()) && self.mismatches.is_empty()
+    }
+}
+
+/// Whether `snapshot_id` matches PostgreSQL's exported snapshot identifier format (`<hex>-<hex>-<digits>`).
+#[must_use]
+pub fn is_valid_pg_snapshot_id(snapshot_id: &str) -> bool {
+    if snapshot_id.is_empty() || snapshot_id.len() > 128 {
+        return false;
+    }
+    let mut parts = snapshot_id.split('-');
+    let (Some(a), Some(b), Some(c), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    (1..=64).contains(&a.len())
+        && a.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (1..=64).contains(&b.len())
+        && b.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (1..=20).contains(&c.len())
+        && c.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 async fn tenant_page(tx: &mut PgConnection, tenant: Uuid, after_seq: i64) -> Result<Vec<Row>, Error> {
@@ -81,15 +158,18 @@ async fn platform_page(tx: &mut PgConnection, after_seq: i64) -> Result<Vec<Row>
     .await?)
 }
 
-/// Verifies one chain, a page at a time, and compares it with its recorded head.
+/// Verifies one chain, a page at a time, and compares it with its recorded head. When `capture_seq` is
+/// `Some(seq)` with `seq > 0`, also records the verified `entry_hash` observed at `seq`.
 async fn verify_one(
     tx: &mut PgConnection,
     chain: AuditChain,
     tenant: Option<Uuid>,
     recorded: Option<(i64, Vec<u8>)>,
-) -> Result<ChainReport, Error> {
+    capture_seq: Option<u64>,
+) -> Result<(ChainReport, Option<[u8; 32]>), Error> {
     let mut verifier = ChainVerifier::new(chain.clone());
     let mut problem = None;
+    let mut captured_hash = if capture_seq == Some(0) { Some([0u8; 32]) } else { None };
     // Rows are read by position, so a removed entry shows as a gap and an added one as a repeat.
     let mut after_seq = 0i64;
     'pages: loop {
@@ -110,6 +190,9 @@ async fn verify_one(
                 problem = Some(ChainProblem::Chain(error));
                 break 'pages;
             }
+            if capture_seq == Some(stored.entry.seq) {
+                captured_hash = Some(stored.entry_hash);
+            }
         }
     }
     let (entries, head) = verifier.finish();
@@ -120,7 +203,117 @@ async fn verify_one(
             problem = Some(ChainProblem::Head);
         }
     }
-    Ok(ChainReport { chain, entries, head, problem })
+    Ok((ChainReport { chain, entries, head, problem }, captured_hash))
+}
+
+fn chain_key(chain: &AuditChain) -> Option<Id> {
+    match chain {
+        AuditChain::Platform => None,
+        AuditChain::Tenant(id) => Some(id.clone()),
+    }
+}
+
+async fn verify_all_in_tx(
+    tx: &mut PgConnection,
+    capture_seqs: &BTreeMap<Option<Id>, u64>,
+) -> Result<(Vec<ChainReport>, BTreeMap<Option<Id>, [u8; 32]>), Error> {
+    let mut reports = Vec::new();
+    let mut captured = BTreeMap::new();
+
+    let platform = sqlx::query!("SELECT seq, head_hash FROM app.platform_audit_chain_head")
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|row| (row.seq, row.head_hash));
+    let (report, hash) = verify_one(tx, AuditChain::Platform, None, platform, capture_seqs.get(&None).copied()).await?;
+    if let Some(hash) = hash {
+        captured.insert(None, hash);
+    }
+    reports.push(report);
+
+    let tenants = sqlx::query!(
+        r#"SELECT t.id, h.seq AS "seq?", h.head_hash AS "head_hash?"
+           FROM app.tenants AS t
+           LEFT JOIN app.audit_chain_heads AS h ON h.tenant_id = t.id
+           ORDER BY t.id"#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for tenant in tenants {
+        let recorded = tenant.seq.zip(tenant.head_hash);
+        let tenant_id = convert::id(tenant.id);
+        let key = Some(tenant_id.clone());
+        let chain = AuditChain::Tenant(tenant_id);
+        let (report, hash) = verify_one(tx, chain, Some(tenant.id), recorded, capture_seqs.get(&key).copied()).await?;
+        if let Some(hash) = hash {
+            captured.insert(key, hash);
+        }
+        reports.push(report);
+    }
+    Ok((reports, captured))
+}
+
+fn compare_against_anchor(
+    reports: &[ChainReport],
+    captured: &BTreeMap<Option<Id>, [u8; 32]>,
+    anchor: &AuditAnchor,
+    mode: AnchorCheckMode,
+) -> Vec<AnchorMismatch> {
+    let mut mismatches = Vec::new();
+    let by_chain: BTreeMap<Option<Id>, &ChainReport> = reports.iter().map(|r| (chain_key(&r.chain), r)).collect();
+    let anchor_map: BTreeMap<Option<Id>, (u64, [u8; 32])> =
+        anchor.chains.iter().map(|c| (chain_key(&c.chain), (c.entries, c.head))).collect();
+
+    for anchored in &anchor.chains {
+        let key = chain_key(&anchored.chain);
+        let Some(report) = by_chain.get(&key) else {
+            mismatches.push(AnchorMismatch::MissingChain(anchored.chain.clone()));
+            continue;
+        };
+        if report.problem.is_some() {
+            // Chain verification itself already failed; still report entry/hash mismatches if clear.
+            continue;
+        }
+        match mode {
+            AnchorCheckMode::Exact => {
+                if report.entries != anchored.entries {
+                    mismatches.push(AnchorMismatch::EntryCount {
+                        chain: anchored.chain.clone(),
+                        expected: anchored.entries,
+                        found: report.entries,
+                    });
+                } else if report.head != anchored.head {
+                    mismatches
+                        .push(AnchorMismatch::HashMismatch { chain: anchored.chain.clone(), seq: anchored.entries });
+                }
+            }
+            AnchorCheckMode::PrefixExtension => {
+                if report.entries < anchored.entries {
+                    mismatches.push(AnchorMismatch::EntryCount {
+                        chain: anchored.chain.clone(),
+                        expected: anchored.entries,
+                        found: report.entries,
+                    });
+                } else {
+                    let observed_at_anchor = captured.get(&key).copied();
+                    if observed_at_anchor != Some(anchored.head) {
+                        mismatches.push(AnchorMismatch::HashMismatch {
+                            chain: anchored.chain.clone(),
+                            seq: anchored.entries,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // No offline restore command creates a tenant; flag any unexpected chain in both Exact and PrefixExtension modes.
+    for report in reports {
+        if !anchor_map.contains_key(&chain_key(&report.chain)) {
+            mismatches.push(AnchorMismatch::UnexpectedChain(report.chain.clone()));
+        }
+    }
+
+    mismatches
 }
 
 /// Verifies every audit chain end to end: the platform's first, then each tenant's by identifier, archived
@@ -142,31 +335,42 @@ pub async fn verify_audit_chains(url: &str) -> Result<Vec<ChainReport>, Error> {
 }
 
 pub(crate) async fn verify_audit_chains_with(options: PgConnectOptions) -> Result<Vec<ChainReport>, Error> {
+    verify_audit_chains_at_snapshot_with(options, None).await
+}
+
+/// Verifies every audit chain at a synchronized PostgreSQL snapshot exported by `pg_export_snapshot()`
+/// (TM-33, Q-17, `P1.9b`).
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] when `snapshot_id` is not a valid PostgreSQL snapshot identifier, or a database
+/// error.
+pub async fn verify_audit_chains_at_snapshot(url: &str, snapshot_id: &str) -> Result<Vec<ChainReport>, Error> {
+    if !is_valid_pg_snapshot_id(snapshot_id) {
+        return Err(Error::new(ErrorKind::Invalid, "the snapshot identifier is not valid"));
+    }
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    verify_audit_chains_at_snapshot_with(options, Some(snapshot_id)).await
+}
+
+async fn verify_audit_chains_at_snapshot_with(
+    options: PgConnectOptions,
+    snapshot_id: Option<&str>,
+) -> Result<Vec<ChainReport>, Error> {
     let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
     become_owner(&mut connection).await?;
     let mut tx = connection.begin().await?;
     sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
-
-    let mut reports = Vec::new();
-    let platform = sqlx::query!("SELECT seq, head_hash FROM app.platform_audit_chain_head")
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(|row| (row.seq, row.head_hash));
-    reports.push(verify_one(&mut tx, AuditChain::Platform, None, platform).await?);
-
-    let tenants = sqlx::query!(
-        r#"SELECT t.id, h.seq AS "seq?", h.head_hash AS "head_hash?"
-           FROM app.tenants AS t
-           LEFT JOIN app.audit_chain_heads AS h ON h.tenant_id = t.id
-           ORDER BY t.id"#
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    for tenant in tenants {
-        let recorded = tenant.seq.zip(tenant.head_hash);
-        let chain = AuditChain::Tenant(convert::id(tenant.id));
-        reports.push(verify_one(&mut tx, chain, Some(tenant.id), recorded).await?);
+    if let Some(id) = snapshot_id {
+        if !is_valid_pg_snapshot_id(id) {
+            return Err(Error::new(ErrorKind::Invalid, "the snapshot identifier is not valid"));
+        }
+        // `SET TRANSACTION SNAPSHOT` is a PostgreSQL utility statement that accepts only a string literal;
+        // `is_valid_pg_snapshot_id` restricts `id` strictly to `[0-9A-Fa-f-]+`.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET TRANSACTION SNAPSHOT '{id}'"))).execute(&mut *tx).await?;
     }
+    let (reports, _) = verify_all_in_tx(&mut tx, &BTreeMap::new()).await?;
     tx.rollback().await?;
     connection.close().await?;
     Ok(reports)
@@ -183,6 +387,456 @@ pub fn verify_audit_chains_blocking(url: &str) -> Result<Vec<ChainReport>, Error
         .build()
         .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
         .block_on(verify_audit_chains(url))
+}
+
+/// [`verify_audit_chains_at_snapshot`] for a caller with no async runtime of its own: `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`verify_audit_chains_at_snapshot`] returns, and [`ErrorKind::Unavailable`] if no runtime could be
+/// started.
+pub fn verify_audit_chains_at_snapshot_blocking(url: &str, snapshot_id: &str) -> Result<Vec<ChainReport>, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(verify_audit_chains_at_snapshot(url, snapshot_id))
+}
+
+/// Verifies every audit chain end to end and compares the result against an independent [`AuditAnchor`] in
+/// one `REPEATABLE READ READ ONLY` transaction (TM-33, TM-53, R-10).
+///
+/// # Errors
+///
+/// A database error. Broken chains and anchor mismatches are reported inside [`AnchorVerificationReport`].
+pub async fn verify_audit_chains_against_anchor(
+    url: &str,
+    anchor: &AuditAnchor,
+    mode: AnchorCheckMode,
+) -> Result<AnchorVerificationReport, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    verify_audit_chains_against_anchor_with(options, anchor, mode).await
+}
+
+pub(crate) async fn verify_audit_chains_against_anchor_with(
+    options: PgConnectOptions,
+    anchor: &AuditAnchor,
+    mode: AnchorCheckMode,
+) -> Result<AnchorVerificationReport, Error> {
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+    let report = verify_audit_chains_against_anchor_in_tx(&mut tx, anchor, mode).await?;
+    tx.rollback().await?;
+    connection.close().await?;
+    Ok(report)
+}
+
+async fn verify_audit_chains_against_anchor_in_tx(
+    tx: &mut PgConnection,
+    anchor: &AuditAnchor,
+    mode: AnchorCheckMode,
+) -> Result<AnchorVerificationReport, Error> {
+    let capture_seqs: BTreeMap<Option<Id>, u64> =
+        anchor.chains.iter().map(|c| (chain_key(&c.chain), c.entries)).collect();
+    let (reports, captured) = verify_all_in_tx(tx, &capture_seqs).await?;
+    let mismatches = compare_against_anchor(&reports, &captured, anchor, mode);
+    Ok(AnchorVerificationReport { reports, mismatches })
+}
+
+/// [`verify_audit_chains_against_anchor`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`verify_audit_chains_against_anchor`] returns, and [`ErrorKind::Unavailable`] if no runtime could be
+/// started.
+pub fn verify_audit_chains_against_anchor_blocking(
+    url: &str,
+    anchor: &AuditAnchor,
+    mode: AnchorCheckMode,
+) -> Result<AnchorVerificationReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(verify_audit_chains_against_anchor(url, anchor, mode))
+}
+
+/// An open `REPEATABLE READ READ ONLY` transaction holding an exported PostgreSQL snapshot
+/// (`pg_export_snapshot()`) so that `pg_dump --snapshot=<id>` and audit-chain verification read the exact
+/// same point-in-time snapshot even while concurrent writes commit (TM-33, Q-17, `P1.9b`).
+pub struct SnapshotSession {
+    // Dropped before `connection` so sqlx's transaction does not outlive its connection; we keep `connection`
+    // directly with explicit BEGIN/ROLLBACK so no self-referential lifetime is needed.
+    connection: PgConnection,
+    snapshot_id: String,
+    database_name: String,
+}
+
+impl std::fmt::Debug for SnapshotSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotSession")
+            .field("snapshot_id", &self.snapshot_id)
+            .field("database_name", &self.database_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SnapshotSession {
+    /// Opens a `REPEATABLE READ READ ONLY` transaction as `<db>_owner` and exports its snapshot.
+    ///
+    /// # Errors
+    ///
+    /// A database error if connecting, becoming owner, or exporting the snapshot fails.
+    pub async fn open(url: &str) -> Result<Self, Error> {
+        let options = PgConnectOptions::from_str(url)
+            .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+        Self::open_with(options).await
+    }
+
+    pub(crate) async fn open_with(options: PgConnectOptions) -> Result<Self, Error> {
+        let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli-snapshot")).await?;
+        become_owner(&mut connection).await?;
+        let database_name =
+            sqlx::query_scalar!(r#"SELECT current_database()::text AS "db!""#).fetch_one(&mut connection).await?;
+        sqlx::query!("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut connection).await?;
+        // Disable idle-in-transaction timeout for this read-only snapshot transaction so a large
+        // `pg_dump --snapshot=<id>` cannot be aborted by the host's 30 s role timeout (MT-23).
+        if let Err(error) =
+            sqlx::query!("SET LOCAL idle_in_transaction_session_timeout = '0'").execute(&mut connection).await
+        {
+            let _ = sqlx::query!("ROLLBACK").execute(&mut connection).await;
+            let _ = connection.close().await;
+            return Err(error.into());
+        }
+        let snapshot_id = match sqlx::query_scalar!(r#"SELECT pg_catalog.pg_export_snapshot() AS "id!""#)
+            .fetch_one(&mut connection)
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = sqlx::query!("ROLLBACK").execute(&mut connection).await;
+                let _ = connection.close().await;
+                return Err(error.into());
+            }
+        };
+        Ok(Self { connection, snapshot_id, database_name })
+    }
+
+    /// The PostgreSQL snapshot identifier to pass to `pg_dump --snapshot=<id>`.
+    #[must_use]
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    /// The connected database's name (the owner role is `<database_name>_owner`, MT-18).
+    #[must_use]
+    pub fn database_name(&self) -> &str {
+        &self.database_name
+    }
+
+    /// Verifies every audit chain inside this exact exported snapshot.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn verify_audit_chains(&mut self) -> Result<Vec<ChainReport>, Error> {
+        let (reports, _) = verify_all_in_tx(&mut self.connection, &BTreeMap::new()).await?;
+        Ok(reports)
+    }
+
+    /// Ends the read-only snapshot transaction and closes the connection.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn close(mut self) -> Result<(), Error> {
+        let rollback = sqlx::query!("ROLLBACK").execute(&mut self.connection).await;
+        let close = self.connection.close().await;
+        rollback?;
+        close?;
+        Ok(())
+    }
+}
+
+/// Opens a [`SnapshotSession`], verifies every audit chain inside that snapshot, runs `on_snapshot` while
+/// the snapshot remains open (e.g., to invoke `pg_dump --snapshot=<id>`), and closes the session cleanly.
+///
+/// # Errors
+///
+/// A database error or the error returned by `on_snapshot`.
+pub fn with_snapshot_blocking<T, E>(
+    url: &str,
+    on_snapshot: impl FnOnce(&str, &str, &[ChainReport]) -> Result<T, E>,
+) -> Result<Result<T, E>, Error> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?;
+    runtime.block_on(async {
+        let mut session = SnapshotSession::open(url).await?;
+        let reports = match session.verify_audit_chains().await {
+            Ok(reports) => reports,
+            Err(error) => {
+                let _ = session.close().await;
+                return Err(error);
+            }
+        };
+        let outcome = on_snapshot(session.snapshot_id(), session.database_name(), &reports);
+        let _ = session.close().await;
+        Ok(outcome)
+    })
+}
+
+/// One row whose sealed column failed verification (Q-48, R-13, TM-34). Never carries any plaintext or key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedColumnFailure {
+    /// `table.column` name (e.g. `operator_totp.seed_sealed`).
+    pub column: &'static str,
+    /// Primary-key identifier of the failing row.
+    pub row_id: Id,
+    /// Key version stored beside the ciphertext.
+    pub key_version: i32,
+    /// `true` when `OWNRMM_SEALING_KEYS` did not contain `key_version`; `false` when authentication failed.
+    pub missing_key: bool,
+}
+
+/// Summary of verifying every sealed column in the database against `OWNRMM_SEALING_KEYS` (Q-48, R-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedColumnsReport {
+    /// Count of sealed rows checked per `table.column`.
+    pub checked: BTreeMap<&'static str, u64>,
+    /// Rows that failed to open (empty when all rows opened cleanly).
+    pub failures: Vec<SealedColumnFailure>,
+}
+
+impl SealedColumnsReport {
+    /// Total number of sealed rows checked across all columns.
+    #[must_use]
+    pub fn total_checked(&self) -> u64 {
+        self.checked.values().copied().sum()
+    }
+
+    /// `true` when every checked sealed row opened cleanly.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+fn check_sealed_row(
+    keys: &SealingKeys,
+    place: SealedPlace,
+    row_id: Uuid,
+    bytes: Vec<u8>,
+    key_version: i32,
+    failures: &mut Vec<SealedColumnFailure>,
+) {
+    let id = convert::id(row_id);
+    let Ok(version) = u32::try_from(key_version) else {
+        failures.push(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: true });
+        return;
+    };
+    if !keys.has_version(version) {
+        failures.push(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: true });
+        return;
+    }
+    let sealed = Sealed { key_version: version, bytes };
+    // Immediately discard plaintext: verification confirms key availability and AEAD integrity only.
+    if keys.open(place, &id, &sealed).is_err() {
+        failures.push(SealedColumnFailure { column: place.column_name(), row_id: id, key_version, missing_key: false });
+    }
+}
+
+async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) -> Result<SealedColumnsReport, Error> {
+    let mut checked = BTreeMap::from([
+        (SealedPlace::OperatorTotpSeed.column_name(), 0u64),
+        (SealedPlace::CeremonyPendingSeed.column_name(), 0u64),
+        (SealedPlace::JobSecretEnv.column_name(), 0u64),
+        (SealedPlace::AlertRouteSecret.column_name(), 0u64),
+    ]);
+    let mut failures = Vec::new();
+
+    // 1. operator_totp.seed_sealed
+    let mut after: Option<Uuid> = None;
+    loop {
+        let rows = sqlx::query!(
+            "SELECT operator_id, seed_sealed, seed_key_version
+             FROM app.operator_totp
+             WHERE ($1::uuid IS NULL OR operator_id > $1)
+             ORDER BY operator_id
+             LIMIT $2",
+            after,
+            PAGE,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(last.operator_id);
+        let count = checked.entry(SealedPlace::OperatorTotpSeed.column_name()).or_insert(0);
+        for row in rows {
+            *count = count.saturating_add(1);
+            check_sealed_row(
+                keys,
+                SealedPlace::OperatorTotpSeed,
+                row.operator_id,
+                row.seed_sealed,
+                row.seed_key_version,
+                &mut failures,
+            );
+        }
+    }
+
+    // 2. ceremonies.pending_seed_sealed
+    after = None;
+    loop {
+        let rows = sqlx::query!(
+            r#"SELECT id,
+                      pending_seed_sealed AS "pending_seed_sealed!",
+                      pending_seed_key_version AS "pending_seed_key_version!"
+               FROM app.ceremonies
+               WHERE pending_seed_sealed IS NOT NULL
+                 AND ($1::uuid IS NULL OR id > $1)
+               ORDER BY id
+               LIMIT $2"#,
+            after,
+            PAGE,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(last.id);
+        let count = checked.entry(SealedPlace::CeremonyPendingSeed.column_name()).or_insert(0);
+        for row in rows {
+            *count = count.saturating_add(1);
+            check_sealed_row(
+                keys,
+                SealedPlace::CeremonyPendingSeed,
+                row.id,
+                row.pending_seed_sealed,
+                row.pending_seed_key_version,
+                &mut failures,
+            );
+        }
+    }
+
+    // 3. jobs.secret_env_sealed
+    after = None;
+    loop {
+        let rows = sqlx::query!(
+            r#"SELECT id,
+                      secret_env_sealed AS "secret_env_sealed!",
+                      secret_key_version AS "secret_key_version!"
+               FROM app.jobs
+               WHERE secret_env_sealed IS NOT NULL
+                 AND ($1::uuid IS NULL OR id > $1)
+               ORDER BY id
+               LIMIT $2"#,
+            after,
+            PAGE,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(last.id);
+        let count = checked.entry(SealedPlace::JobSecretEnv.column_name()).or_insert(0);
+        for row in rows {
+            *count = count.saturating_add(1);
+            check_sealed_row(
+                keys,
+                SealedPlace::JobSecretEnv,
+                row.id,
+                row.secret_env_sealed,
+                row.secret_key_version,
+                &mut failures,
+            );
+        }
+    }
+
+    // 4. alert_routes.secret_sealed
+    after = None;
+    loop {
+        let rows = sqlx::query!(
+            r#"SELECT id,
+                      secret_sealed AS "secret_sealed!",
+                      secret_key_version AS "secret_key_version!"
+               FROM app.alert_routes
+               WHERE secret_sealed IS NOT NULL
+                 AND ($1::uuid IS NULL OR id > $1)
+               ORDER BY id
+               LIMIT $2"#,
+            after,
+            PAGE,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(last.id);
+        let count = checked.entry(SealedPlace::AlertRouteSecret.column_name()).or_insert(0);
+        for row in rows {
+            *count = count.saturating_add(1);
+            check_sealed_row(
+                keys,
+                SealedPlace::AlertRouteSecret,
+                row.id,
+                row.secret_sealed,
+                row.secret_key_version,
+                &mut failures,
+            );
+        }
+    }
+
+    Ok(SealedColumnsReport { checked, failures })
+}
+
+/// Verifies that every non-null sealed column across the entire database opens cleanly under `keys`, without
+/// returning or logging any plaintext secret (Q-48, R-13, TM-34, TM-53).
+///
+/// # Errors
+///
+/// A database error. Rows that fail decryption or lack their key version are returned in
+/// [`SealedColumnsReport::failures`].
+pub async fn verify_sealed_columns(url: &str, keys: &SealingKeys) -> Result<SealedColumnsReport, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    verify_sealed_columns_with(options, keys).await
+}
+
+pub(crate) async fn verify_sealed_columns_with(
+    options: PgConnectOptions,
+    keys: &SealingKeys,
+) -> Result<SealedColumnsReport, Error> {
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+    let report = verify_sealed_columns_in_tx(&mut tx, keys).await?;
+    tx.rollback().await?;
+    connection.close().await?;
+    Ok(report)
+}
+
+/// [`verify_sealed_columns`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`verify_sealed_columns`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn verify_sealed_columns_blocking(url: &str, keys: &SealingKeys) -> Result<SealedColumnsReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(verify_sealed_columns(url, keys))
 }
 
 /// [`crate::migrate`] for a caller with no async runtime of its own.
@@ -235,13 +889,21 @@ pub(crate) async fn purge_expired_job_output_with(
     }
     let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
     become_owner(&mut connection).await?;
+    let report = purge_expired_job_output_on_conn(&mut connection, batch_limit).await?;
+    connection.close().await?;
+    Ok(report)
+}
 
-    let partitions_changed = cross_tenant::roll_partitions_on(&mut connection).await?;
+async fn purge_expired_job_output_on_conn(
+    connection: &mut PgConnection,
+    batch_limit: u32,
+) -> Result<OutputRetentionReport, Error> {
+    let partitions_changed = cross_tenant::roll_partitions_on(connection).await?;
 
     let mut rows_deleted = 0u64;
     let mut batches = 0u32;
     loop {
-        let deleted = cross_tenant::purge_expired_job_output_on(&mut connection, batch_limit).await?;
+        let deleted = cross_tenant::purge_expired_job_output_on(connection, batch_limit).await?;
         if deleted == 0 {
             break;
         }
@@ -249,7 +911,6 @@ pub(crate) async fn purge_expired_job_output_with(
         batches = batches.saturating_add(1);
     }
 
-    connection.close().await?;
     Ok(OutputRetentionReport { partitions_changed, rows_deleted, batches })
 }
 
@@ -273,6 +934,62 @@ pub struct RestoreQuarantineReport {
     pub tenants_affected: u64,
     /// Total unfinished jobs ended as `lost` across all tenants, with all sealed secrets erased.
     pub jobs_lost: u64,
+}
+
+async fn quarantine_restored_jobs_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    now: i64,
+    now_ms: u64,
+) -> Result<RestoreQuarantineReport, Error> {
+    let tenants =
+        sqlx::query_scalar!("SELECT id FROM app.tenants ORDER BY id FOR NO KEY UPDATE").fetch_all(&mut **tx).await?;
+
+    let mut tenants_affected = 0u64;
+    let mut jobs_lost = 0u64;
+    for tenant in tenants {
+        // Leave `cancel_resolved_at` untouched (matching `TenantTx::quarantine_restored_jobs`, PR-156) so any
+        // job cancelled before the backup still delivers its owed `job.cancel` when the agent reconnects.
+        let ended = sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT j.id
+                 FROM app.jobs AS j
+                 WHERE j.tenant_id = $1
+                   AND j.state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')
+                 ORDER BY j.id
+                 FOR NO KEY UPDATE OF j
+             )
+             UPDATE app.jobs AS j
+             SET state = 'lost',
+                 finished_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 restore_lost_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 restore_reconcile_needed = true,
+                 secret_env_sealed = NULL,
+                 secret_key_version = NULL,
+                 lease_until = NULL
+             FROM targets
+             WHERE j.tenant_id = $1 AND j.id = targets.id",
+            tenant,
+            now,
+        )
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+
+        if ended > 0 {
+            let tenant_id = convert::id(tenant);
+            let record = AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::System,
+                action: "job.restore_quarantined".to_owned(),
+                target: Some(("tenant".to_owned(), Some(tenant_id.clone()))),
+                detail: BTreeMap::from([("jobs_lost".to_owned(), Value::Int(convert::ms(ended)?))]),
+            };
+            audit::append_tenant(tx, tenant, &tenant_id, &[record]).await?;
+            tenants_affected = tenants_affected.saturating_add(1);
+            jobs_lost = jobs_lost.saturating_add(ended);
+        }
+    }
+    Ok(RestoreQuarantineReport { tenants_affected, jobs_lost })
 }
 
 /// Ends every unfinished job (`queued`, `sent`, `acknowledged`, `granted`, `running`) across every tenant in
@@ -300,57 +1017,10 @@ pub(crate) async fn quarantine_restored_jobs_with(
     let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
     become_owner(&mut connection).await?;
     let mut tx = connection.begin().await?;
-
-    let tenants =
-        sqlx::query_scalar!("SELECT id FROM app.tenants ORDER BY id FOR NO KEY UPDATE").fetch_all(&mut *tx).await?;
-
-    let mut tenants_affected = 0u64;
-    let mut jobs_lost = 0u64;
-    for tenant in tenants {
-        let ended = sqlx::query!(
-            "WITH targets AS MATERIALIZED (
-                 SELECT j.id
-                 FROM app.jobs AS j
-                 WHERE j.tenant_id = $1
-                   AND j.state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')
-                 ORDER BY j.id
-                 FOR NO KEY UPDATE OF j
-             )
-             UPDATE app.jobs AS j
-             SET state = 'lost',
-                 finished_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
-                 restore_lost_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
-                 restore_reconcile_needed = true,
-                 secret_env_sealed = NULL,
-                 secret_key_version = NULL,
-                 lease_until = NULL
-             FROM targets
-             WHERE j.tenant_id = $1 AND j.id = targets.id",
-            tenant,
-            now,
-        )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-
-        if ended > 0 {
-            let tenant_id = convert::id(tenant);
-            let record = AuditRecord {
-                time_ms: now_ms,
-                actor: AuditActor::System,
-                action: "job.restore_quarantined".to_owned(),
-                target: Some(("tenant".to_owned(), Some(tenant_id.clone()))),
-                detail: BTreeMap::from([("jobs_lost".to_owned(), Value::Int(convert::ms(ended)?))]),
-            };
-            audit::append_tenant(&mut tx, tenant, &tenant_id, &[record]).await?;
-            tenants_affected = tenants_affected.saturating_add(1);
-            jobs_lost = jobs_lost.saturating_add(ended);
-        }
-    }
-
+    let report = quarantine_restored_jobs_in_tx(&mut tx, now, now_ms).await?;
     tx.commit().await?;
     connection.close().await?;
-    Ok(RestoreQuarantineReport { tenants_affected, jobs_lost })
+    Ok(report)
 }
 
 /// [`quarantine_restored_jobs`] for a caller with no async runtime of its own: `ownrmm-cli`.
@@ -364,4 +1034,626 @@ pub fn quarantine_restored_jobs_blocking(url: &str, now_ms: u64) -> Result<Resto
         .build()
         .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
         .block_on(quarantine_restored_jobs(url, now_ms))
+}
+
+/// Summary of full TM-53 database sanitization on a restored database (`ownrmm-cli restore quarantine-db`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreDatabaseReport {
+    /// Active operator sessions voided (`app.sessions.revoked_at` set).
+    pub sessions_voided: u64,
+    /// Open ceremonies invalidated (`app.ceremonies.consumed_at` set).
+    pub ceremonies_voided: u64,
+    /// Unspent, unreplaced setup tokens invalidated (`app.operator_setup_tokens.replaced_at` set).
+    pub setup_tokens_voided: u64,
+    /// Number of tenants whose unfinished jobs were ended as `lost`.
+    pub tenants_with_lost_jobs: u64,
+    /// Total unfinished jobs ended as `lost` with all `secret_env_sealed` values erased.
+    pub jobs_lost: u64,
+    /// Partitions created or dropped by retention reconciliation.
+    pub partitions_changed: u32,
+    /// Expired `job_output` rows purged by retention reconciliation.
+    pub expired_output_rows_deleted: u64,
+}
+
+/// Sanitizes a restored database before listeners reopen (TM-53, PR-148, Q-56, MT-111):
+///
+/// 1. Voids every active operator session (`app.sessions.revoked_at = now`).
+/// 2. Ends every open ceremony (`app.ceremonies.consumed_at = now`) and live setup token
+///    (`app.operator_setup_tokens.replaced_at = now`).
+/// 3. Ends every unfinished job (`queued`, `sent`, `acknowledged`, `granted`, `running`) across every tenant as
+///    `lost`, erases every `jobs.secret_env_sealed`, and appends `job.restore_quarantined` to each affected
+///    tenant's audit chain.
+/// 4. Appends one `restore.quarantined` entry to the platform audit chain when any row was sanitized.
+/// 5. Reconciles monthly partitions and purges expired `job_output` rows (`MT-111`).
+///
+/// Idempotent: running a second time changes zero rows and writes zero additional audit entries.
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] when `output_batch_limit == 0`, [`ErrorKind::Unavailable`] for a bad URL, or a
+/// database error.
+pub async fn restore_quarantine_db(
+    url: &str,
+    now_ms: u64,
+    output_batch_limit: u32,
+) -> Result<RestoreDatabaseReport, Error> {
+    if output_batch_limit == 0 {
+        return Err(Error::new(ErrorKind::Invalid, "a purge batch limit must be at least 1"));
+    }
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    restore_quarantine_db_with(options, now_ms, output_batch_limit).await
+}
+
+pub(crate) async fn restore_quarantine_db_with(
+    options: PgConnectOptions,
+    now_ms: u64,
+    output_batch_limit: u32,
+) -> Result<RestoreDatabaseReport, Error> {
+    let now = convert::ms(now_ms)?;
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+
+    // Lock platform_state first (place 1) to serialize against any host-side maintenance.
+    sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR NO KEY UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let sessions_voided = sqlx::query!(
+        "UPDATE app.sessions
+         SET revoked_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'
+         WHERE revoked_at IS NULL",
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let ceremonies_voided = sqlx::query!(
+        "UPDATE app.ceremonies
+         SET consumed_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'
+         WHERE consumed_at IS NULL",
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let setup_tokens_voided = sqlx::query!(
+        "UPDATE app.operator_setup_tokens
+         SET replaced_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'
+         WHERE spent_at IS NULL AND replaced_at IS NULL",
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let jobs = quarantine_restored_jobs_in_tx(&mut tx, now, now_ms).await?;
+
+    if sessions_voided > 0 || ceremonies_voided > 0 || setup_tokens_voided > 0 || jobs.jobs_lost > 0 {
+        let record = AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::System,
+            action: "restore.quarantined".to_owned(),
+            target: None,
+            detail: BTreeMap::from([
+                ("ceremonies_voided".to_owned(), Value::Int(convert::ms(ceremonies_voided)?)),
+                ("jobs_lost".to_owned(), Value::Int(convert::ms(jobs.jobs_lost)?)),
+                ("sessions_voided".to_owned(), Value::Int(convert::ms(sessions_voided)?)),
+                ("setup_tokens_voided".to_owned(), Value::Int(convert::ms(setup_tokens_voided)?)),
+                ("tenants_with_lost_jobs".to_owned(), Value::Int(convert::ms(jobs.tenants_affected)?)),
+            ]),
+        };
+        audit::append_platform(&mut tx, &[record]).await?;
+    }
+
+    tx.commit().await?;
+
+    let retention = purge_expired_job_output_on_conn(&mut connection, output_batch_limit).await?;
+    connection.close().await?;
+
+    Ok(RestoreDatabaseReport {
+        sessions_voided,
+        ceremonies_voided,
+        setup_tokens_voided,
+        tenants_with_lost_jobs: jobs.tenants_affected,
+        jobs_lost: jobs.jobs_lost,
+        partitions_changed: retention.partitions_changed,
+        expired_output_rows_deleted: retention.rows_deleted,
+    })
+}
+
+/// [`restore_quarantine_db`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`restore_quarantine_db`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn restore_quarantine_db_blocking(
+    url: &str,
+    now_ms: u64,
+    output_batch_limit: u32,
+) -> Result<RestoreDatabaseReport, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(restore_quarantine_db(url, now_ms, output_batch_limit))
+}
+
+/// Outcome of a host-side device revocation during offline restore reconciliation (TM-53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostDeviceRevoke {
+    /// Device was newly revoked; `jobs_revoked` unfinished jobs were ended as `revoked`.
+    Revoked {
+        /// Unfinished jobs ended as `revoked`.
+        jobs_revoked: u64,
+    },
+    /// Device was already revoked; no audit entry written.
+    AlreadyRevoked,
+    /// Tenant or device was not found.
+    NotFound,
+}
+
+/// Revokes a device directly on the host while the server is offline in quarantine, so post-backup
+/// revocations from the change record are applied before listeners reopen (TM-53, section 6 item 12).
+///
+/// # Errors
+///
+/// [`ErrorKind::Unavailable`] for a bad URL, or a database error.
+pub async fn restore_revoke_device(
+    url: &str,
+    tenant_id: &Id,
+    device_id: &Id,
+    now_ms: u64,
+) -> Result<HostDeviceRevoke, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    restore_revoke_device_with(options, tenant_id, device_id, now_ms).await
+}
+
+pub(crate) async fn restore_revoke_device_with(
+    options: PgConnectOptions,
+    tenant_id: &Id,
+    device_id: &Id,
+    now_ms: u64,
+) -> Result<HostDeviceRevoke, Error> {
+    let tenant_uuid = convert::uuid(tenant_id)?;
+    let device_uuid = convert::uuid(device_id)?;
+    let now = convert::ms(now_ms)?;
+
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+
+    let tenant_exists = sqlx::query_scalar!("SELECT id FROM app.tenants WHERE id = $1 FOR NO KEY UPDATE", tenant_uuid)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if tenant_exists.is_none() {
+        tx.rollback().await?;
+        connection.close().await?;
+        return Ok(HostDeviceRevoke::NotFound);
+    }
+
+    let device = sqlx::query!(
+        r#"SELECT revoked_at IS NOT NULL AS "revoked!"
+           FROM app.devices
+           WHERE tenant_id = $1 AND id = $2
+           FOR NO KEY UPDATE"#,
+        tenant_uuid,
+        device_uuid,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(device) = device else {
+        tx.rollback().await?;
+        connection.close().await?;
+        return Ok(HostDeviceRevoke::NotFound);
+    };
+    if device.revoked {
+        tx.rollback().await?;
+        connection.close().await?;
+        return Ok(HostDeviceRevoke::AlreadyRevoked);
+    }
+
+    sqlx::query!(
+        "UPDATE app.devices
+         SET revoked_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+             connected = false
+         WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL",
+        tenant_uuid,
+        device_uuid,
+        now,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let jobs_revoked = sqlx::query!(
+        "WITH targets AS MATERIALIZED (
+             SELECT j.id
+             FROM app.jobs AS j
+             WHERE j.tenant_id = $1 AND j.device_id = $2
+               AND j.state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')
+             ORDER BY j.id
+             FOR NO KEY UPDATE OF j
+         )
+         UPDATE app.jobs AS j
+         SET state = 'revoked',
+             finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+             secret_env_sealed = NULL,
+             secret_key_version = NULL,
+             lease_until = NULL,
+             cancel_resolved_at = CASE
+                 WHEN j.cancelled_at IS NOT NULL THEN coalesce(j.cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+                 ELSE NULL
+             END,
+             restore_reconcile_needed = false
+         FROM targets
+         WHERE j.tenant_id = $1 AND j.id = targets.id",
+        tenant_uuid,
+        device_uuid,
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    // Also clear any pending post-restore reminder flag on already-quarantined jobs of this revoked device.
+    sqlx::query!(
+        "UPDATE app.jobs
+         SET restore_reconcile_needed = false
+         WHERE tenant_id = $1 AND device_id = $2 AND restore_reconcile_needed",
+        tenant_uuid,
+        device_uuid,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let record = AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::System,
+        action: "device.revoke".to_owned(),
+        target: Some(("device".to_owned(), Some(device_id.clone()))),
+        detail: BTreeMap::from([
+            ("jobs_revoked".to_owned(), Value::Int(convert::ms(jobs_revoked)?)),
+            ("source".to_owned(), Value::Str("restore".to_owned())),
+        ]),
+    };
+    audit::append_tenant(&mut tx, tenant_uuid, tenant_id, &[record]).await?;
+
+    tx.commit().await?;
+    connection.close().await?;
+    Ok(HostDeviceRevoke::Revoked { jobs_revoked })
+}
+
+/// [`restore_revoke_device`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`restore_revoke_device`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn restore_revoke_device_blocking(
+    url: &str,
+    tenant_id: &Id,
+    device_id: &Id,
+    now_ms: u64,
+) -> Result<HostDeviceRevoke, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(restore_revoke_device(url, tenant_id, device_id, now_ms))
+}
+
+/// Outcome of a host-side operator disable during offline restore reconciliation (TM-53).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostOperatorDisable {
+    /// Operator was newly disabled; all sessions and live setup tokens were ended.
+    Disabled {
+        /// Operator identifier.
+        operator: Id,
+        /// Active sessions ended.
+        sessions_ended: u64,
+    },
+    /// Operator was already disabled; no audit entry written.
+    AlreadyDisabled {
+        /// Operator identifier.
+        operator: Id,
+    },
+    /// No operator has that email address.
+    NotFound,
+}
+
+/// Disables an operator directly on the host while the server is offline in quarantine, so post-backup
+/// operator withdrawals from the change record are applied before listeners reopen (TM-53, section 6 item 12).
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] for an invalid email address, [`ErrorKind::Unavailable`] for a bad URL, or a
+/// database error.
+pub async fn restore_disable_operator(url: &str, email: &str, now_ms: u64) -> Result<HostOperatorDisable, Error> {
+    let Some(email) = normalize_email(email) else {
+        return Err(Error::new(ErrorKind::Invalid, "the e-mail address is not valid"));
+    };
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    restore_disable_operator_with(options, &email, now_ms).await
+}
+
+pub(crate) async fn restore_disable_operator_with(
+    options: PgConnectOptions,
+    email: &str,
+    now_ms: u64,
+) -> Result<HostOperatorDisable, Error> {
+    let now = convert::ms(now_ms)?;
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+    let mut tx = connection.begin().await?;
+
+    sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR NO KEY UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let row = sqlx::query!(
+        r#"SELECT id, disabled_at IS NOT NULL AS "disabled!"
+           FROM app.operators
+           WHERE email = $1
+           FOR NO KEY UPDATE"#,
+        email,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        connection.close().await?;
+        return Ok(HostOperatorDisable::NotFound);
+    };
+    let operator = convert::id(row.id);
+    if row.disabled {
+        tx.rollback().await?;
+        connection.close().await?;
+        return Ok(HostOperatorDisable::AlreadyDisabled { operator });
+    }
+
+    sqlx::query!(
+        "UPDATE app.operators
+         SET disabled_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+         WHERE id = $1 AND disabled_at IS NULL",
+        row.id,
+        now,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let sessions_ended = sqlx::query!(
+        "UPDATE app.sessions
+         SET revoked_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+         WHERE operator_id = $1 AND revoked_at IS NULL",
+        row.id,
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    sqlx::query!(
+        "UPDATE app.operator_setup_tokens
+         SET replaced_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+         WHERE operator_id = $1 AND spent_at IS NULL AND replaced_at IS NULL",
+        row.id,
+        now,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let record = AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::System,
+        action: "operator.disable".to_owned(),
+        target: Some(("operator".to_owned(), Some(operator.clone()))),
+        detail: BTreeMap::from([
+            ("sessions_ended".to_owned(), Value::Int(convert::ms(sessions_ended)?)),
+            ("source".to_owned(), Value::Str("restore".to_owned())),
+        ]),
+    };
+    audit::append_platform(&mut tx, &[record]).await?;
+
+    tx.commit().await?;
+    connection.close().await?;
+    Ok(HostOperatorDisable::Disabled { operator, sessions_ended })
+}
+
+/// [`restore_disable_operator`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`restore_disable_operator`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn restore_disable_operator_blocking(url: &str, email: &str, now_ms: u64) -> Result<HostOperatorDisable, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(restore_disable_operator(url, email, now_ms))
+}
+
+/// Pre-release mechanical checks of a restored database (TM-53, TM-33, Q-48, Q-56).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReadinessReport {
+    /// End-to-end audit verification (plus optional anchor prefix-extension mismatches).
+    pub audit: AnchorVerificationReport,
+    /// Sealing-key verification across all four sealed columns.
+    pub sealed: SealedColumnsReport,
+    /// Unrevoked operator sessions remaining in `app.sessions` (must be 0).
+    pub active_sessions: u64,
+    /// Unconsumed ceremonies remaining in `app.ceremonies` (must be 0).
+    pub open_ceremonies: u64,
+    /// Unfinished jobs remaining in `app.jobs` (must be 0).
+    pub unfinished_jobs: u64,
+    /// Non-null `jobs.secret_env_sealed` values remaining (must be 0).
+    pub sealed_job_secrets: u64,
+}
+
+impl RestoreReadinessReport {
+    /// `true` iff every mechanical TM-53 gate is satisfied.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.audit.is_ok()
+            && self.sealed.is_ok()
+            && self.active_sessions == 0
+            && self.open_ceremonies == 0
+            && self.unfinished_jobs == 0
+            && self.sealed_job_secrets == 0
+    }
+}
+
+/// Outcome of [`release_restore_quarantine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreReleaseResult {
+    /// One or more TM-53 gates failed; nothing was written and quarantine MUST remain armed.
+    Blocked(RestoreReadinessReport),
+    /// Every TM-53 gate passed and `restore.quarantine_released` was committed to the platform audit chain.
+    Released {
+        /// New head of the platform audit chain to record in `audit-watermark.json`.
+        platform_head: ChainHead,
+        /// The readiness checks that passed.
+        readiness: RestoreReadinessReport,
+    },
+}
+
+async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<(u64, u64, u64, u64), Error> {
+    let active_sessions =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.sessions WHERE revoked_at IS NULL"#)
+            .fetch_one(&mut *tx)
+            .await?;
+    let open_ceremonies =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.ceremonies WHERE consumed_at IS NULL"#)
+            .fetch_one(&mut *tx)
+            .await?;
+    let unfinished_jobs = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!"
+           FROM app.jobs
+           WHERE state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')"#
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let sealed_job_secrets =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.jobs WHERE secret_env_sealed IS NOT NULL"#)
+            .fetch_one(&mut *tx)
+            .await?;
+    Ok((
+        convert::unsigned(active_sessions)?,
+        convert::unsigned(open_ceremonies)?,
+        convert::unsigned(unfinished_jobs)?,
+        convert::unsigned(sealed_job_secrets)?,
+    ))
+}
+
+/// Mechanically checks all TM-53 release gates (intact audit chains, optional anchor prefix-extension match,
+/// sealing-key verification across all sealed columns, 0 active sessions, 0 unfinished jobs, 0 sealed job
+/// secrets). Only when every gate passes does it append `restore.quarantine_released` to the platform audit
+/// chain and return the new [`ChainHead`] for `audit-watermark.json`.
+///
+/// # Errors
+///
+/// A database error. Failed gates return `Ok(RestoreReleaseResult::Blocked(_))`.
+pub async fn release_restore_quarantine(
+    url: &str,
+    keys: &SealingKeys,
+    anchor: Option<&AuditAnchor>,
+    now_ms: u64,
+) -> Result<RestoreReleaseResult, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    release_restore_quarantine_with(options, keys, anchor, now_ms).await
+}
+
+pub(crate) async fn release_restore_quarantine_with(
+    options: PgConnectOptions,
+    keys: &SealingKeys,
+    anchor: Option<&AuditAnchor>,
+    now_ms: u64,
+) -> Result<RestoreReleaseResult, Error> {
+    let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
+    become_owner(&mut connection).await?;
+
+    // Phase 1: complete read-only verification in one consistent snapshot.
+    let mut read_tx = connection.begin().await?;
+    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *read_tx).await?;
+
+    let audit = match anchor {
+        Some(anchor) => {
+            verify_audit_chains_against_anchor_in_tx(&mut read_tx, anchor, AnchorCheckMode::PrefixExtension).await?
+        }
+        None => {
+            let (reports, _) = verify_all_in_tx(&mut read_tx, &BTreeMap::new()).await?;
+            AnchorVerificationReport { reports, mismatches: Vec::new() }
+        }
+    };
+    let sealed = verify_sealed_columns_in_tx(&mut read_tx, keys).await?;
+    let (active_sessions, open_ceremonies, unfinished_jobs, sealed_job_secrets) =
+        count_quarantine_blockers(&mut read_tx).await?;
+    read_tx.rollback().await?;
+
+    let mut readiness =
+        RestoreReadinessReport { audit, sealed, active_sessions, open_ceremonies, unfinished_jobs, sealed_job_secrets };
+    if !readiness.is_ready() {
+        connection.close().await?;
+        return Ok(RestoreReleaseResult::Blocked(readiness));
+    }
+
+    // Phase 2: lock platform_state, re-check zero active sessions / ceremonies / unfinished jobs, and record release.
+    let mut write_tx = connection.begin().await?;
+    sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR NO KEY UPDATE")
+        .fetch_one(&mut *write_tx)
+        .await?;
+    let (active_now, ceremonies_now, unfinished_now, secrets_now) = count_quarantine_blockers(&mut write_tx).await?;
+    if active_now > 0 || ceremonies_now > 0 || unfinished_now > 0 || secrets_now > 0 {
+        write_tx.rollback().await?;
+        connection.close().await?;
+        readiness.active_sessions = active_now;
+        readiness.open_ceremonies = ceremonies_now;
+        readiness.unfinished_jobs = unfinished_now;
+        readiness.sealed_job_secrets = secrets_now;
+        return Ok(RestoreReleaseResult::Blocked(readiness));
+    }
+
+    let record = AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::System,
+        action: "restore.quarantine_released".to_owned(),
+        target: None,
+        detail: BTreeMap::from([
+            ("anchor_verified".to_owned(), Value::Bool(anchor.is_some())),
+            ("chains_verified".to_owned(), Value::Int(convert::ms(readiness.audit.reports.len() as u64)?)),
+            ("sealed_rows_verified".to_owned(), Value::Int(convert::ms(readiness.sealed.total_checked())?)),
+        ]),
+    };
+    audit::append_platform(&mut write_tx, &[record]).await?;
+
+    let head_row =
+        sqlx::query!("SELECT seq, head_hash FROM app.platform_audit_chain_head").fetch_one(&mut *write_tx).await?;
+    let platform_head =
+        ChainHead { seq: convert::unsigned(head_row.seq)?, hash: convert::bytes32(&head_row.head_hash)? };
+
+    write_tx.commit().await?;
+    connection.close().await?;
+    Ok(RestoreReleaseResult::Released { platform_head, readiness })
+}
+
+/// [`release_restore_quarantine`] for `ownrmm-cli`.
+///
+/// # Errors
+///
+/// What [`release_restore_quarantine`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn release_restore_quarantine_blocking(
+    url: &str,
+    keys: &SealingKeys,
+    anchor: Option<&AuditAnchor>,
+    now_ms: u64,
+) -> Result<RestoreReleaseResult, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
+        .block_on(release_restore_quarantine(url, keys, anchor, now_ms))
 }

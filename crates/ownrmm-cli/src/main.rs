@@ -3,11 +3,13 @@
 //! Today it has three commands: `bootstrap`, `operator recover` and `audit verify`. The others arrive with the
 //! steps that need them (`P1.3`, `P4.5`).
 
+mod recovery;
+
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ownrmm_db::credentials::{PASSWORD_PARAMS, PasswordHash, SealedPlace, SealingKeys, TotpSeed};
-use ownrmm_db::maintenance::{ChainProblem, ChainReport, verify_audit_chains_blocking};
+use ownrmm_db::maintenance::{ChainProblem, ChainReport};
 use ownrmm_db::platform::{
     FirstOperator, HostRecovery, HostToken, IssuedSetup, NewOperator, bootstrap_blocking, normalize_email,
     recover_from_host_blocking,
@@ -17,12 +19,12 @@ use ownrmm_proto::encoding::{Id, b64_encode, hex_encode, sha256};
 
 /// The variable that holds the migration role's connection string. It is a secret, so it is read from the
 /// environment and never from the command line, where every local account could read it.
-const URL_VARIABLE: &str = "OWNRMM_MIGRATION_DATABASE_URL";
+pub(crate) const URL_VARIABLE: &str = "OWNRMM_MIGRATION_DATABASE_URL";
 
 /// The variable that holds the web role's connection string: the server's own setting. A secret.
 const WEB_URL_VARIABLE: &str = "OWNRMM_DATABASE_URL";
 /// The variable that holds the keys of the sealed columns: the server's own setting. A secret.
-const SEALING_KEYS_VARIABLE: &str = "OWNRMM_SEALING_KEYS";
+pub(crate) const SEALING_KEYS_VARIABLE: &str = "OWNRMM_SEALING_KEYS";
 
 /// How long a setup token made here lives: an hour, the server's own default (OA-25).
 const SETUP_TOKEN_LIFETIME_MS: u64 = 3_600_000;
@@ -50,15 +52,50 @@ const USAGE: &str = "usage: ownrmm-cli <command>
                  Exits 0 if it issued the token, 1 if nobody has the address or the operator is
                  disabled, 2 if it could not run.
 
-  audit verify   Verify every audit chain end to end: the platform's and each tenant's.
+  audit verify [--snapshot <ID>] [--anchor <FILE>] [--anchor-prefix <FILE>] [--write-anchor <FILE>]
+                 Verify every audit chain end to end: the platform's and each tenant's.
                  Reads the migration role's connection string from OWNRMM_MIGRATION_DATABASE_URL
                  and only reads the database, in one READ ONLY transaction.
-                 Exits 0 if every chain verifies, 1 if any does not, 2 if it could not run.";
+                 Exits 0 if every chain verifies (and matches any anchor), 1 if any does not,
+                 2 if it could not run.
+
+  backup snapshot <dump-file> <anchor-file>
+                 Open a REPEATABLE READ READ ONLY snapshot, verify every audit chain inside it,
+                 run pg_dump --snapshot against that exact snapshot, and write the dump and
+                 independent audit anchor file atomically. Reads OWNRMM_MIGRATION_DATABASE_URL.
+
+  sealing verify Verify every non-null sealed column opens with OWNRMM_SEALING_KEYS without
+                 printing any secret. Reads OWNRMM_MIGRATION_DATABASE_URL and OWNRMM_SEALING_KEYS.
+
+  restore arm-quarantine --state-dir <abs-dir>
+                 Write quarantine.json so ownrmm-server refuses to bind listeners (TM-53).
+
+  restore quarantine-db
+                 Void active sessions, ceremonies and setup tokens, mark unfinished jobs lost,
+                 erase job secret_env_sealed values, and run expired output retention (TM-53).
+
+  restore revoke-device <tenant-id> <device-id>
+                 Apply a post-backup device revocation on the host while offline in quarantine.
+
+  restore disable-operator <email>
+                 Apply a post-backup operator disable on the host while offline in quarantine.
+
+  restore release --state-dir <abs-dir> --confirm-withdrawals-reconciled [--anchor <FILE>]
+                 Mechanically verify audit chains, anchor, sealing keys, zero active sessions and
+                 zero unfinished jobs, record restore.quarantine_released, update audit-watermark.json
+                 and clear quarantine.json.";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["audit", "verify"] => audit_verify(),
+        ["audit", "verify", rest @ ..] => recovery::audit_verify_args(rest),
+        ["backup", "snapshot", dump_file, anchor_file] => recovery::backup_snapshot(dump_file, anchor_file),
+        ["sealing", "verify"] => recovery::sealing_verify(),
+        ["restore", "arm-quarantine", rest @ ..] => recovery::restore_arm_quarantine(rest),
+        ["restore", "quarantine-db"] => recovery::restore_quarantine_db(),
+        ["restore", "revoke-device", tenant, device] => recovery::restore_revoke_device(tenant, device),
+        ["restore", "disable-operator", email] => recovery::restore_disable_operator(email),
+        ["restore", "release", rest @ ..] => recovery::restore_release(rest),
         ["bootstrap", email, name] => bootstrap(email, name),
         ["operator", "recover", email] => operator_recover(email),
         _ => {
@@ -261,25 +298,6 @@ fn operator_recover(email: &str) -> ExitCode {
     }
 }
 
-fn audit_verify() -> ExitCode {
-    let Ok(url) = std::env::var(URL_VARIABLE) else {
-        eprintln!("ownrmm-cli: {URL_VARIABLE} is not set");
-        return ExitCode::from(2);
-    };
-    match verify_audit_chains_blocking(&url) {
-        Ok(reports) => {
-            let (text, intact) = render(&reports);
-            print!("{text}");
-            if intact { ExitCode::SUCCESS } else { ExitCode::from(1) }
-        }
-        Err(error) => {
-            // The error never carries the connection string or the database's own message.
-            eprintln!("ownrmm-cli: the audit chains could not be read: {error}");
-            ExitCode::from(2)
-        }
-    }
-}
-
 fn describe(problem: ChainProblem) -> String {
     match problem {
         ChainProblem::Chain(ChainError::Sequence { expected, found }) => {
@@ -299,7 +317,7 @@ fn describe(problem: ChainProblem) -> String {
 
 /// One line for each chain, and whether every chain verified. The head's hash is printed so that it can be
 /// compared with the copy anchored off the host (Q-17).
-fn render(reports: &[ChainReport]) -> (String, bool) {
+pub(crate) fn render(reports: &[ChainReport]) -> (String, bool) {
     let mut text = String::new();
     let mut intact = true;
     for report in reports {

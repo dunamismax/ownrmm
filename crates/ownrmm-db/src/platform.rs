@@ -210,6 +210,29 @@ pub async fn session_by_token(db: &Db, token_sha256: &[u8; 32]) -> Result<Option
     .transpose()
 }
 
+/// Reads the current head `(seq, head_hash)` of the platform audit chain on the pool (TM-53 watermark sync).
+///
+/// # Errors
+///
+/// A database error.
+pub async fn platform_audit_head(db: &Db) -> Result<audit::ChainHead, Error> {
+    let row = sqlx::query!("SELECT seq, head_hash FROM app.platform_audit_chain_head").fetch_one(&db.pool).await?;
+    Ok(audit::ChainHead { seq: convert::unsigned(row.seq)?, hash: convert::bytes32(&row.head_hash)? })
+}
+
+/// Reads the `entry_hash` of one platform audit entry by sequence number (TM-53 startup divergence check).
+///
+/// # Errors
+///
+/// A database error.
+pub async fn platform_audit_entry_hash(db: &Db, seq: u64) -> Result<Option<[u8; 32]>, Error> {
+    let hash =
+        sqlx::query_scalar!("SELECT entry_hash FROM app.platform_audit_events WHERE seq = $1", convert::ms(seq)?,)
+            .fetch_optional(&db.pool)
+            .await?;
+    hash.map(|bytes| convert::bytes32(&bytes)).transpose()
+}
+
 /// The first operator of an instance, with the credentials they sign in with. `ownrmm-cli bootstrap` makes
 /// one; no route of the server does (TM-22).
 #[derive(Debug, Clone, PartialEq, Eq)]

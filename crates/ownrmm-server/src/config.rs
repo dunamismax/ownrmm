@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use ownrmm_db::credentials::SealingKeys;
 
@@ -32,6 +33,10 @@ pub const AGENT_ORIGIN: &str = "OWNRMM_AGENT_ORIGIN";
 /// The keys that seal what the database must give back (a TOTP seed): `version:key` entries separated by
 /// commas, each key 32 bytes as 64 lower-case hexadecimal characters. A secret.
 pub const SEALING_KEYS: &str = "OWNRMM_SEALING_KEYS";
+
+/// Optional local state directory kept outside PostgreSQL for the TM-53 platform audit watermark and
+/// quarantine latch (`audit-watermark.json`, `quarantine.json`; e.g. `/var/lib/ownrmm-server`).
+pub const STATE_DIR: &str = "OWNRMM_STATE_DIR";
 
 /// The fewest and the most bytes a proxy mark may have.
 pub const PROXY_SECRET_BYTES: std::ops::RangeInclusive<usize> = 32..=128;
@@ -98,6 +103,8 @@ pub struct Config {
     pub agent_origin: String,
     /// The keys of the sealed columns. Their `Debug` shows versions and no key.
     pub sealing_keys: SealingKeys,
+    /// Optional out-of-database state directory for TM-53 rewind detection and quarantine.
+    pub state_dir: Option<PathBuf>,
 }
 
 fn required(lookup: &impl Fn(&str) -> Option<String>, variable: &'static str) -> Result<String, ConfigError> {
@@ -246,6 +253,19 @@ impl Config {
             problem: "must be version:key entries separated by commas: a number from 1, a colon, and 32 bytes \
                       as 64 lower-case hexadecimal characters",
         })?;
+        let state_dir = match lookup(STATE_DIR) {
+            None => None,
+            Some(text) => {
+                let path = PathBuf::from(&text);
+                if text.is_empty() || text.chars().any(char::is_control) || !path.is_absolute() {
+                    return Err(ConfigError {
+                        variable: STATE_DIR,
+                        problem: "must be an absolute directory path with no control character",
+                    });
+                }
+                Some(path)
+            }
+        };
         Ok(Self {
             database_url,
             pool_size,
@@ -256,6 +276,7 @@ impl Config {
             operator_origin,
             agent_origin,
             sealing_keys,
+            state_dir,
         })
     }
 }
@@ -462,5 +483,16 @@ mod tests {
         }
         let error = with(AGENT_PROXY_SECRET, "too short to be a mark").expect_err("refused");
         assert!(!format!("{error} {error:?}").contains("too short to be a mark"));
+    }
+
+    #[test]
+    fn tm_53_state_dir_must_be_an_absolute_path_when_set() {
+        assert_eq!(read(&complete()).expect("default").state_dir, None);
+        for bad in ["", "relative/state", "state\n/dir"] {
+            assert_eq!(with(STATE_DIR, bad).expect_err("refused").variable, STATE_DIR, "{bad:?}");
+        }
+        let abs = std::env::temp_dir();
+        let abs_str = abs.to_str().expect("utf8");
+        assert_eq!(with(STATE_DIR, abs_str).expect("abs").state_dir, Some(abs));
     }
 }

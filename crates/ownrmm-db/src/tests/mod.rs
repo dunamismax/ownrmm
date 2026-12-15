@@ -17,6 +17,7 @@ mod output_retention;
 mod paths;
 mod platform;
 mod queue;
+mod recovery;
 
 use ownrmm_proto::encoding::Id;
 use sqlx::postgres::PgConnection;

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.operator_setup_tokens\n         SET replaced_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'\n         WHERE spent_at IS NULL AND replaced_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d1708b1ccae00709f0ceb67eb6aa57bd5aab31dc58a5b085ba8718cea7f305d"
+}

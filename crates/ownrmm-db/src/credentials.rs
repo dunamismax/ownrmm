@@ -235,7 +235,13 @@ pub enum SealedPlace {
 }
 
 impl SealedPlace {
-    fn name(self) -> &'static str {
+    /// The canonical `table.column` name bound into associated data and shown in diagnostics.
+    #[must_use]
+    pub const fn column_name(self) -> &'static str {
+        self.name()
+    }
+
+    const fn name(self) -> &'static str {
         match self {
             Self::OperatorTotpSeed => "operator_totp.seed_sealed",
             Self::CeremonyPendingSeed => "ceremonies.pending_seed_sealed",
@@ -331,6 +337,12 @@ impl SealingKeys {
     #[must_use]
     pub fn current_version(&self) -> u32 {
         self.keys.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// Whether this key set contains `version`.
+    #[must_use]
+    pub fn has_version(&self, version: u32) -> bool {
+        self.keys.contains_key(&version)
     }
 
     /// What a sealed value is bound to besides its key: the format, the column, the row and the key's version.

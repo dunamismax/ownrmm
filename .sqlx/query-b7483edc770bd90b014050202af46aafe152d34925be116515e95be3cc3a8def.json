@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      pending_seed_sealed AS \"pending_seed_sealed!\",\n                      pending_seed_key_version AS \"pending_seed_key_version!\"\n               FROM app.ceremonies\n               WHERE pending_seed_sealed IS NOT NULL\n                 AND ($1::uuid IS NULL OR id > $1)\n               ORDER BY id\n               LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pending_seed_sealed!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "pending_seed_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "pending_seed_key_version!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "ceremonies",
+            "name": "pending_seed_key_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "b7483edc770bd90b014050202af46aafe152d34925be116515e95be3cc3a8def"
+}

@@ -1,0 +1,482 @@
+//! Isolated recovery, synchronized snapshots, anchor checks, sealing-key verification and TM-53 quarantine
+//! tests (`P1.9b`: TM-33, TM-34, TM-53, PR-148, Q-48, Q-56).
+
+use std::collections::BTreeMap;
+
+use ownrmm_proto::audit::{AuditActor, AuditChain};
+use ownrmm_proto::encoding::Id;
+use ownrmm_proto::json::Value;
+use sqlx::types::Uuid;
+
+use super::{ADMIN, ADMIN_SESSION, T0, count, fixture_id, id, must, new_id, seed_platform, seed_tenant};
+use crate::credentials::{SealedPlace, SealingKeys, TotpSeed};
+use crate::maintenance::{
+    self, AnchorCheckMode, AnchorMismatch, HostDeviceRevoke, HostOperatorDisable, RestoreReleaseResult,
+    SnapshotSession, is_valid_pg_snapshot_id,
+};
+use crate::platform::{self, NewOperator, PlatformTx};
+use crate::recovery::AuditAnchor;
+use crate::testing::{TestDatabase, run};
+use crate::{AuditRecord, SuperAdminView, TenantScope};
+
+fn keys(version: u32, byte: u8) -> SealingKeys {
+    SealingKeys::parse(&format!("{version}:{}", format!("{byte:02x}").repeat(32))).expect("keys")
+}
+
+#[test]
+fn tm_33_snapshot_session_isolates_concurrent_writes_and_anchor_catches_rewrites() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        seed_platform(&mut admin).await;
+        let db = database.connect(4).await;
+
+        let view = SuperAdminView::for_session(&db, &id(ADMIN), &id(ADMIN_SESSION)).await.expect("view").expect("some");
+        let tenant_a = new_id(101);
+        let scope_a = TenantScope::for_new_tenant(&view, &tenant_a).expect("scope");
+        let mut tx = scope_a.begin(&db).await.expect("tx");
+        tx.create_tenant("Alpha", &id(ADMIN), T0).await.expect("create");
+        tx.commit().await.expect("commit");
+
+        // Open an exported snapshot BEFORE concurrent writes happen.
+        let mut session = SnapshotSession::open_with(database.migration_options()).await.expect("snapshot");
+        assert!(is_valid_pg_snapshot_id(session.snapshot_id()), "{}", session.snapshot_id());
+
+        // Reject malformed snapshot IDs strictly.
+        for bad in ["", "bad", "1-2", "1-2-3; DROP TABLE app.tenants", "zzzz-1-1", "1-2-abc"] {
+            assert!(!is_valid_pg_snapshot_id(bad), "{bad}");
+            assert!(
+                maintenance::verify_audit_chains_at_snapshot(&database.migration_url(), bad).await.is_err(),
+                "{bad}"
+            );
+        }
+
+        // Commit concurrent writes on both chains while the snapshot is open.
+        let mut ptx = PlatformTx::begin(&db).await.expect("ptx");
+        ptx.audit(AuditRecord {
+            time_ms: T0 + 10,
+            actor: AuditActor::System,
+            action: "test.after_snapshot".to_owned(),
+            target: None,
+            detail: BTreeMap::new(),
+        });
+        ptx.commit().await.expect("pcommit");
+
+        let mut ttx = scope_a.begin(&db).await.expect("ttx");
+        ttx.audit(AuditRecord {
+            time_ms: T0 + 11,
+            actor: AuditActor::Operator(id(ADMIN)),
+            action: "test.after_snapshot".to_owned(),
+            target: None,
+            detail: BTreeMap::new(),
+        });
+        ttx.commit().await.expect("tcommit");
+
+        // Both the exporting session AND a second connection joining via SET TRANSACTION SNAPSHOT see the exact
+        // pre-write snapshot (1 platform entry, 1 tenant entry), NOT the 2 entries committed after open().
+        let snap_reports = session.verify_audit_chains().await.expect("snap verify");
+        let joined_reports =
+            maintenance::verify_audit_chains_at_snapshot(&database.migration_url(), session.snapshot_id())
+                .await
+                .expect("joined verify");
+        assert_eq!(snap_reports, joined_reports);
+        assert_eq!(snap_reports.len(), 2);
+        assert_eq!(snap_reports[0].entries, 1);
+        assert_eq!(snap_reports[1].entries, 1);
+
+        let anchor = AuditAnchor::from_reports(&snap_reports, T0 + 5).expect("anchor");
+        session.close().await.expect("close");
+
+        // Now live DB has 2 entries on each chain: Exact fails with EntryCount, PrefixExtension passes!
+        let exact = maintenance::verify_audit_chains_against_anchor_with(
+            database.migration_options(),
+            &anchor,
+            AnchorCheckMode::Exact,
+        )
+        .await
+        .expect("exact");
+        assert!(!exact.is_ok());
+        assert_eq!(exact.mismatches.len(), 2);
+
+        let prefix = maintenance::verify_audit_chains_against_anchor_with(
+            database.migration_options(),
+            &anchor,
+            AnchorCheckMode::PrefixExtension,
+        )
+        .await
+        .expect("prefix");
+        assert!(prefix.is_ok(), "{prefix:?}");
+
+        // R-10 / TM-33: an anchor with a different head hash at seq 1 catches a rewritten chain.
+        let mut tampered_anchor = anchor.clone();
+        tampered_anchor.chains[0].head[0] ^= 0xff;
+        let rewritten = maintenance::verify_audit_chains_against_anchor_with(
+            database.migration_options(),
+            &tampered_anchor,
+            AnchorCheckMode::PrefixExtension,
+        )
+        .await
+        .expect("rewritten");
+        assert!(!rewritten.is_ok());
+        assert_eq!(rewritten.mismatches, vec![AnchorMismatch::HashMismatch { chain: AuditChain::Platform, seq: 1 }]);
+
+        // Missing chain detection.
+        let mut extra_anchor = anchor.clone();
+        let phantom = Id::from_bytes([0xee; 16]);
+        extra_anchor.chains.push(crate::recovery::AnchorChain {
+            chain: AuditChain::Tenant(phantom.clone()),
+            entries: 0,
+            head: [0; 32],
+        });
+        let missing = maintenance::verify_audit_chains_against_anchor_with(
+            database.migration_options(),
+            &extra_anchor,
+            AnchorCheckMode::PrefixExtension,
+        )
+        .await
+        .expect("missing");
+        assert_eq!(missing.mismatches, vec![AnchorMismatch::MissingChain(AuditChain::Tenant(phantom))]);
+
+        // Unexpected chain detection in PrefixExtension mode (a forged/extra tenant chain must be rejected).
+        let mut trimmed_anchor = anchor.clone();
+        trimmed_anchor.chains.retain(|c| c.chain == AuditChain::Platform);
+        let unexpected = maintenance::verify_audit_chains_against_anchor_with(
+            database.migration_options(),
+            &trimmed_anchor,
+            AnchorCheckMode::PrefixExtension,
+        )
+        .await
+        .expect("unexpected");
+        assert_eq!(unexpected.mismatches, vec![AnchorMismatch::UnexpectedChain(AuditChain::Tenant(tenant_a))]);
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn q_48_tm_34_verify_sealed_columns_checks_every_sealed_column_and_catches_wrong_or_missing_keys() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        seed_platform(&mut admin).await;
+        let tenant = id(&fixture_id(1, 1));
+        seed_tenant(&mut admin, 1).await;
+        let db = database.connect(2).await;
+
+        let good_keys = keys(1, 0x5a);
+        let wrong_keys = keys(1, 0x6b);
+        let other_version_keys = keys(2, 0x7c);
+
+        // Seal a TOTP seed for ADMIN with good_keys (v1).
+        let seed = TotpSeed::new([0x11; 20]);
+        let sealed_totp =
+            good_keys.seal(SealedPlace::OperatorTotpSeed, &id(ADMIN), [0x22; 24], seed.bytes()).expect("seal totp");
+        let mut ptx = PlatformTx::begin(&db).await.expect("ptx");
+        ptx.set_totp(&id(ADMIN), &sealed_totp, true, T0).await.expect("set totp");
+        ptx.commit().await.expect("commit");
+
+        // Also seed a sealed job secret and a sealed alert route secret directly via superuser.
+        let tenant_uuid = Uuid::parse_str(tenant.as_str()).expect("u");
+        let actual_job_id: Uuid = sqlx::query_scalar("SELECT id FROM app.jobs WHERE tenant_id = $1 LIMIT 1")
+            .bind(tenant_uuid)
+            .fetch_one(&mut admin)
+            .await
+            .expect("job id");
+        let actual_job_sealed = good_keys
+            .seal(
+                SealedPlace::JobSecretEnv,
+                &Id::from_bytes(*actual_job_id.as_bytes()),
+                [0x34; 24],
+                b"{\"TOKEN\":\"s3cr3t\"}",
+            )
+            .expect("seal");
+        sqlx::query("UPDATE app.jobs SET secret_env_sealed = $1, secret_key_version = 1 WHERE id = $2")
+            .bind(&actual_job_sealed.bytes)
+            .bind(actual_job_id)
+            .execute(&mut admin)
+            .await
+            .expect("update job");
+
+        let actual_route_id: Uuid = sqlx::query_scalar("SELECT id FROM app.alert_routes WHERE tenant_id = $1 LIMIT 1")
+            .bind(tenant_uuid)
+            .fetch_one(&mut admin)
+            .await
+            .expect("route id");
+        let actual_route_sealed = good_keys
+            .seal(
+                SealedPlace::AlertRouteSecret,
+                &Id::from_bytes(*actual_route_id.as_bytes()),
+                [0x35; 24],
+                b"webhook-secret",
+            )
+            .expect("seal route");
+        sqlx::query("UPDATE app.alert_routes SET secret_sealed = $1, secret_key_version = 1 WHERE id = $2")
+            .bind(&actual_route_sealed.bytes)
+            .bind(actual_route_id)
+            .execute(&mut admin)
+            .await
+            .expect("update route");
+
+        // Good keys open all 3 sealed rows cleanly.
+        let ok = maintenance::verify_sealed_columns_with(database.migration_options(), &good_keys).await.expect("ok");
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(ok.total_checked(), 3);
+        assert_eq!(ok.checked.get("operator_totp.seed_sealed"), Some(&1));
+        assert_eq!(ok.checked.get("jobs.secret_env_sealed"), Some(&1));
+        assert_eq!(ok.checked.get("alert_routes.secret_sealed"), Some(&1));
+
+        // Wrong key bytes (same version 1) fail authentication on all 3 rows (`missing_key: false`).
+        let bad =
+            maintenance::verify_sealed_columns_with(database.migration_options(), &wrong_keys).await.expect("bad");
+        assert!(!bad.is_ok());
+        assert_eq!(bad.failures.len(), 3);
+        assert!(bad.failures.iter().all(|f| !f.missing_key && f.key_version == 1));
+        // No secret ever appears in Debug output.
+        let dbg = format!("{bad:?}");
+        assert!(!dbg.contains("s3cr3t") && !dbg.contains("webhook-secret"));
+
+        // Missing key version fails on all 3 rows (`missing_key: true`).
+        let missing = maintenance::verify_sealed_columns_with(database.migration_options(), &other_version_keys)
+            .await
+            .expect("missing");
+        assert!(!missing.is_ok());
+        assert_eq!(missing.failures.len(), 3);
+        assert!(missing.failures.iter().all(|f| f.missing_key && f.key_version == 1));
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        seed_platform(&mut admin).await;
+        let db = database.connect(4).await;
+
+        let good_keys = keys(1, 0x5a);
+        let wrong_keys = keys(1, 0x99);
+
+        // Create a real tenant (so its audit chain is valid) and a second operator to disable offline.
+        let view = SuperAdminView::for_session(&db, &id(ADMIN), &id(ADMIN_SESSION)).await.expect("view").expect("some");
+        let tenant = new_id(301);
+        let scope = TenantScope::for_new_tenant(&view, &tenant).expect("scope");
+        let mut ttx = scope.begin(&db).await.expect("tx");
+        ttx.create_tenant("RestoreCo", &id(ADMIN), T0).await.expect("create");
+        ttx.commit().await.expect("commit");
+
+        // Add TOTP sealed under good_keys for ADMIN, and create a second operator.
+        let bob = new_id(302);
+        let mut ptx = PlatformTx::begin(&db).await.expect("ptx");
+        let seed = TotpSeed::new([0x44; 20]);
+        let sealed_totp =
+            good_keys.seal(SealedPlace::OperatorTotpSeed, &id(ADMIN), [0x45; 24], seed.bytes()).expect("seal");
+        ptx.set_totp(&id(ADMIN), &sealed_totp, true, T0 + 1).await.expect("totp");
+        ptx.create_operator(&NewOperator {
+            id: bob.clone(),
+            email: "bob@example.test".to_owned(),
+            display_name: "Bob".to_owned(),
+            is_super_admin: false,
+            created_ms: T0 + 1,
+        })
+        .await
+        .expect("bob");
+        ptx.audit(AuditRecord {
+            time_ms: T0 + 1,
+            actor: AuditActor::System,
+            action: "operator.create".to_owned(),
+            target: Some(("operator".to_owned(), Some(bob.clone()))),
+            detail: BTreeMap::from([("test".to_owned(), Value::Bool(true))]),
+        });
+        ptx.commit().await.expect("pcommit");
+
+        // Seed a site, device, an open ceremony, a queued job with sealed secret, and a cancelled-in-flight
+        // job (PR-156) in RestoreCo.
+        let site_id = new_id(303);
+        let device_id = new_id(304);
+        let job_id = new_id(305);
+        let cancelled_job_id = new_id(306);
+        let ceremony_id = new_id(307);
+        let sealed_job = good_keys
+            .seal(SealedPlace::JobSecretEnv, &job_id, [0x46; 24], b"{\"SECRET\":\"topsecret\"}")
+            .expect("seal job");
+        sqlx::query(
+            "INSERT INTO app.ceremonies (id, purpose, challenge, browser_sha256, begun_at, expires_at)
+             VALUES ($1, 'sign_in', $2, $3, '2026-12-10T00:00:00Z', '2026-12-11T00:00:00Z')",
+        )
+        .bind(Uuid::parse_str(ceremony_id.as_str()).expect("c"))
+        .bind(&[0x51_u8; 32][..])
+        .bind(&[0x52_u8; 32][..])
+        .execute(&mut admin)
+        .await
+        .expect("insert ceremony");
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.sites (id, tenant_id, name, created_at)
+                 VALUES ('{}', '{}', 'HQ', '2026-12-10T00:00:00Z')",
+                site_id.as_str(),
+                tenant.as_str(),
+            ),
+        )
+        .await;
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, connected, presence_epoch)
+                 VALUES ('{}', '{}', '{}', '2026-12-10T00:00:00Z', true, 1)",
+                device_id.as_str(),
+                tenant.as_str(),
+                site_id.as_str(),
+            ),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO app.jobs
+                 (id, tenant_id, device_id, author_operator_id, interpreter, body, body_sha256,
+                  secret_env, secret_env_sealed, secret_key_version,
+                  timeout_s, output_cap_bytes, state, created_at, expires_at)
+             VALUES ($1, $2, $3, $4, 'powershell', 'echo hi', $5, ARRAY['SECRET'], $6, 1,
+                     60, 4096, 'queued', '2026-12-10T00:00:00Z', '2026-12-11T00:00:00Z')",
+        )
+        .bind(Uuid::parse_str(job_id.as_str()).expect("j"))
+        .bind(Uuid::parse_str(tenant.as_str()).expect("t"))
+        .bind(Uuid::parse_str(device_id.as_str()).expect("d"))
+        .bind(Uuid::parse_str(ADMIN).expect("a"))
+        .bind(&[0xaa_u8; 32][..])
+        .bind(&sealed_job.bytes)
+        .execute(&mut admin)
+        .await
+        .expect("insert job");
+        sqlx::query(
+            "INSERT INTO app.jobs
+                 (id, tenant_id, device_id, author_operator_id, interpreter, body, body_sha256,
+                  timeout_s, output_cap_bytes, state, created_at, expires_at,
+                  sent_at, cancelled_by, cancelled_at)
+             VALUES ($1, $2, $3, $4, 'powershell', 'echo cancel', $5,
+                     60, 4096, 'sent', '2026-12-10T00:00:00Z', '2026-12-11T00:00:00Z',
+                     '2026-12-10T00:00:01Z', $4, '2026-12-10T00:00:02Z')",
+        )
+        .bind(Uuid::parse_str(cancelled_job_id.as_str()).expect("cj"))
+        .bind(Uuid::parse_str(tenant.as_str()).expect("t"))
+        .bind(Uuid::parse_str(device_id.as_str()).expect("d"))
+        .bind(Uuid::parse_str(ADMIN).expect("a"))
+        .bind(&[0xbb_u8; 32][..])
+        .execute(&mut admin)
+        .await
+        .expect("insert cancelled job");
+
+        // Capture anchor of this exact snapshot.
+        let reports = maintenance::verify_audit_chains_with(database.migration_options()).await.expect("verify");
+        let anchor = AuditAnchor::from_reports(&reports, T0 + 10).expect("anchor");
+
+        // Attempt to release quarantine BEFORE sanitizing DB: must be BLOCKED (active session + open ceremony
+        // + unfinished jobs + sealed job secret).
+        let blocked = maintenance::release_restore_quarantine_with(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            T0 + 20,
+        )
+        .await
+        .expect("blocked check");
+        let RestoreReleaseResult::Blocked(readiness) = blocked else {
+            panic!("release must be blocked before quarantine-db");
+        };
+        assert_eq!(readiness.active_sessions, 1);
+        assert_eq!(readiness.open_ceremonies, 1);
+        assert_eq!(readiness.unfinished_jobs, 2);
+        assert_eq!(readiness.sealed_job_secrets, 1);
+
+        // Run restore_quarantine_db: voids sessions and ceremonies, ends jobs as lost, erases secret_env_sealed,
+        // and preserves cancel_resolved_at IS NULL on the pre-backup cancelled job (PR-156).
+        let sanitized =
+            maintenance::restore_quarantine_db_with(database.migration_options(), T0 + 30, 1000).await.expect("qdb");
+        assert_eq!(sanitized.sessions_voided, 1);
+        assert_eq!(sanitized.ceremonies_voided, 1);
+        assert_eq!(sanitized.jobs_lost, 2);
+        assert_eq!(sanitized.tenants_with_lost_jobs, 1);
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.sessions WHERE revoked_at IS NULL").await, 0);
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.ceremonies WHERE consumed_at IS NULL").await, 0);
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.jobs WHERE state = 'lost' AND secret_env_sealed IS NULL AND restore_reconcile_needed").await, 2);
+        assert_eq!(
+            count(
+                &mut admin,
+                "SELECT count(*) FROM app.jobs WHERE state = 'lost' AND cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL"
+            )
+            .await,
+            1
+        );
+        // Verify device_reconnect_work still owes job.cancel for the cancelled-in-flight job after quarantine.
+        let mut rtx = scope.begin(&db).await.expect("rtx");
+        let work = rtx.device_reconnect_work(&device_id, T0 + 35, &good_keys).await.expect("reconnect work");
+        assert_eq!(work.owed_cancels, vec![cancelled_job_id]);
+        let _ = rtx.rollback().await;
+
+        // Idempotent second run changes nothing.
+        let again =
+            maintenance::restore_quarantine_db_with(database.migration_options(), T0 + 31, 1000).await.expect("again");
+        assert_eq!((again.sessions_voided, again.jobs_lost), (0, 0));
+
+        // Apply post-backup withdrawals offline while quarantined.
+        assert_eq!(
+            maintenance::restore_revoke_device_with(database.migration_options(), &tenant, &device_id, T0 + 40)
+                .await
+                .expect("revoke"),
+            HostDeviceRevoke::Revoked { jobs_revoked: 0 }
+        );
+        assert_eq!(
+            maintenance::restore_revoke_device_with(database.migration_options(), &tenant, &device_id, T0 + 41)
+                .await
+                .expect("revoke repeat"),
+            HostDeviceRevoke::AlreadyRevoked
+        );
+        assert_eq!(
+            maintenance::restore_disable_operator_with(database.migration_options(), "bob@example.test", T0 + 42)
+                .await
+                .expect("disable"),
+            HostOperatorDisable::Disabled { operator: bob.clone(), sessions_ended: 0 }
+        );
+        assert_eq!(
+            maintenance::restore_disable_operator_with(database.migration_options(), "bob@example.test", T0 + 43)
+                .await
+                .expect("disable repeat"),
+            HostOperatorDisable::AlreadyDisabled { operator: bob }
+        );
+
+        // Release with WRONG sealing keys is BLOCKED.
+        let blocked_keys = maintenance::release_restore_quarantine_with(
+            database.migration_options(),
+            &wrong_keys,
+            Some(&anchor),
+            T0 + 50,
+        )
+        .await
+        .expect("wrong keys");
+        assert!(matches!(blocked_keys, RestoreReleaseResult::Blocked(r) if !r.sealed.is_ok()));
+
+        // Release with GOOD sealing keys and anchor (prefix-extension!) SUCCEEDS and returns the new platform head!
+        let released = maintenance::release_restore_quarantine_with(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            T0 + 60,
+        )
+        .await
+        .expect("released");
+        let RestoreReleaseResult::Released { platform_head, readiness } = released else {
+            panic!("expected Released");
+        };
+        assert!(readiness.is_ready());
+        let db_head = platform::platform_audit_head(&db).await.expect("head");
+        assert_eq!(platform_head, db_head);
+        let entry_at_anchor = platform::platform_audit_entry_hash(&db, anchor.chains[0].entries).await.expect("entry");
+        assert_eq!(entry_at_anchor, Some(anchor.chains[0].head));
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

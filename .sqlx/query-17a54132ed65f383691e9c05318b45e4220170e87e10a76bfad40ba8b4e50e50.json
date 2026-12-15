@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n         SET restore_reconcile_needed = false\n         WHERE tenant_id = $1 AND device_id = $2 AND restore_reconcile_needed",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "17a54132ed65f383691e9c05318b45e4220170e87e10a76bfad40ba8b4e50e50"
+}

@@ -19,7 +19,7 @@ const AGENT_MARK: &str = "program-agent-mark-0123456789abcdef0123456";
 const OPERATOR_MARK: &str = "program-operator-mark-0123456789abcdef012";
 const NO_DATABASE: &str = "postgres://nobody:not-a-real-password@127.0.0.1:1/ownrmm";
 const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
-const VARIABLES: [&str; 10] = [
+const VARIABLES: [&str; 11] = [
     "OWNRMM_DATABASE_URL",
     "OWNRMM_MIGRATION_DATABASE_URL",
     "OWNRMM_DATABASE_POOL",
@@ -30,6 +30,7 @@ const VARIABLES: [&str; 10] = [
     "OWNRMM_OPERATOR_ORIGIN",
     "OWNRMM_AGENT_ORIGIN",
     "OWNRMM_SEALING_KEYS",
+    "OWNRMM_STATE_DIR",
 ];
 
 /// The program, with none of its settings inherited from whoever runs the tests.
@@ -94,6 +95,7 @@ fn serve_names_the_setting_it_lacks_and_never_prints_a_secret() {
         ("OWNRMM_OPERATOR_ORIGIN", "https://rmm.example.test/console", "origin"),
         ("OWNRMM_AGENT_ORIGIN", "https://rmm-agent.example.test", "hostname"),
         ("OWNRMM_DATABASE_POOL", "64", "1 to 10"),
+        ("OWNRMM_STATE_DIR", "relative/path", "absolute"),
     ] {
         let output = serve_command(NO_DATABASE).env(variable, value).output().expect("the program runs");
         assert_eq!(output.status.code(), Some(2), "{variable}");
@@ -170,6 +172,29 @@ fn migrate_applies_the_migrations_and_can_be_run_again() {
         db.close().await;
         database.destroy().await;
     });
+}
+
+#[test]
+fn tm_53_latched_quarantine_exits_3_without_binding_listeners() {
+    let dir = std::env::temp_dir().join(format!("ownrmm-prog-q-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = ownrmm_db::recovery::StateDir::new(dir.clone()).expect("abs");
+    state_dir
+        .write_quarantine(&ownrmm_db::recovery::QuarantineState {
+            reason: ownrmm_db::recovery::QuarantineReason::Restore,
+            entered_at_ms: 1_800_000_000_000,
+            watermark_seq: None,
+            observed_seq: None,
+        })
+        .expect("write quarantine");
+
+    let output = serve_command(NO_DATABASE).env("OWNRMM_STATE_DIR", &dir).output().expect("runs");
+    assert_eq!(output.status.code(), Some(3), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines = log_lines(&output.stderr);
+    let names = events(&lines);
+    assert!(names.contains(&"quarantine_active"), "{names:?}");
+    assert!(!names.contains(&"listening"), "neither listener may bind in quarantine: {names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `serve` as a running program, stopped by a signal. Signals are how systemd stops the server on the owner's
@@ -315,6 +340,70 @@ mod serving {
         run(async {
             let Some(database) = TestDatabase::create().await else { return };
             serve_answers_and_stops(&database.web_url(), "-TERM", "SIGTERM", true).await;
+            database.destroy().await;
+        });
+    }
+
+    #[test]
+    fn tm_53_watermark_detects_rewind_divergence_corruption_and_db_outage_before_binding() {
+        run(async {
+            let Some(database) = TestDatabase::create().await else { return };
+            let dir = std::env::temp_dir().join(format!("ownrmm-prog-wm-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let state_dir = ownrmm_db::recovery::StateDir::new(dir.clone()).expect("abs");
+
+            // 1. First clean start writes audit-watermark.json at seq 0.
+            let mut served = Served::spawn({
+                let mut cmd = serve_command(&database.web_url());
+                cmd.env("OWNRMM_STATE_DIR", &dir);
+                cmd
+            });
+            served.wait_for("started");
+            send_signal(&served.child, "-TERM");
+            let (status, _) = served.finish();
+            assert_eq!(status.code(), Some(0));
+            let wm = state_dir.read_watermark().expect("read").expect("watermark written");
+            assert_eq!(wm.platform_seq, 0);
+
+            // 2. Simulate database rewind: watermark at seq 5 while DB is at seq 0.
+            state_dir
+                .write_watermark(ownrmm_db::recovery::AuditWatermark { platform_seq: 5, platform_head: [0x55; 32] })
+                .expect("write higher wm");
+            let output = serve_command(&database.web_url()).env("OWNRMM_STATE_DIR", &dir).output().expect("runs");
+            assert_eq!(output.status.code(), Some(3), "{}", String::from_utf8_lossy(&output.stderr));
+            let lines = super::log_lines(&output.stderr);
+            let names = events(&lines);
+            assert!(names.contains(&"quarantine_entered") && names.contains(&"quarantine_active"), "{names:?}");
+            assert!(!names.contains(&"listening"), "{names:?}");
+            // Quarantine is now durably latched on disk (`database_rewind`).
+            let q = state_dir.read_quarantine().expect("read q").expect("latched");
+            assert_eq!(q.reason, ownrmm_db::recovery::QuarantineReason::DatabaseRewind);
+            assert_eq!(q.watermark_seq, Some(5));
+            assert_eq!(q.observed_seq, Some(0));
+
+            // 3. Even if DB matches again, restart stays quarantined until explicitly released.
+            let output = serve_command(&database.web_url()).env("OWNRMM_STATE_DIR", &dir).output().expect("runs");
+            assert_eq!(output.status.code(), Some(3));
+
+            // 4. Corrupt watermark triggers fail-safe state_corrupt quarantine.
+            state_dir.remove_quarantine().expect("remove q");
+            std::fs::write(state_dir.watermark_path(), b"{corrupt").expect("corrupt");
+            let output = serve_command(&database.web_url()).env("OWNRMM_STATE_DIR", &dir).output().expect("runs");
+            assert_eq!(output.status.code(), Some(3));
+            let q = state_dir.read_quarantine().expect("read q").expect("latched");
+            assert_eq!(q.reason, ownrmm_db::recovery::QuarantineReason::StateCorrupt);
+
+            // 5. Valid watermark + unreachable DB refuses to bind listeners (exit 1).
+            state_dir.remove_quarantine().expect("remove q");
+            state_dir.write_watermark(wm).expect("restore wm");
+            let output = serve_command(NO_DATABASE).env("OWNRMM_STATE_DIR", &dir).output().expect("runs");
+            assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+            let lines = super::log_lines(&output.stderr);
+            let names = events(&lines);
+            assert!(names.contains(&"database_unavailable_for_watermark_check"), "{names:?}");
+            assert!(!names.contains(&"listening"), "{names:?}");
+
+            let _ = std::fs::remove_dir_all(&dir);
             database.destroy().await;
         });
     }

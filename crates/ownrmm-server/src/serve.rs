@@ -3,16 +3,23 @@
 //! [`start`] brings up both listeners and returns at once with where they are; [`Running::stop`] ends them
 //! and waits for requests in flight. [`run`] is what `ownrmm-server serve` does: start, wait for `SIGTERM`
 //! or `SIGINT`, stop.
+//!
+//! When `OWNRMM_STATE_DIR` is configured, startup checks the TM-53 quarantine latch (`quarantine.json`) and
+//! compares PostgreSQL's platform audit chain against the local out-of-database watermark
+//! (`audit-watermark.json`) BEFORE binding either listener, taking a presence epoch or starting any worker.
+//! If quarantine is armed or a database rewind/divergence is detected, both listeners stay closed (including
+//! `GET /healthz`) and startup returns [`StartError::Quarantined`] (exit code 3).
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ownrmm_db::credentials::{Decoy, PasswordHash};
-use ownrmm_db::{Db, cross_tenant};
+use ownrmm_db::recovery::{AuditWatermark, QuarantineReason, QuarantineState, StateDir};
+use ownrmm_db::{Db, cross_tenant, platform};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::client::Salt;
@@ -47,6 +54,17 @@ pub enum StartError {
     Signals,
     /// The password parameters cannot make a hash.
     Password,
+    /// `OWNRMM_STATE_DIR` could not be created or accessed.
+    StateDir(&'static str),
+    /// `audit-watermark.json` exists in `OWNRMM_STATE_DIR`, so listeners cannot open until PostgreSQL
+    /// answers the startup rewind check (TM-53).
+    WatermarkDatabaseUnavailable,
+    /// The instance is in TM-53 quarantine: both listeners stay closed and no worker starts until released
+    /// by `ownrmm-cli restore release`.
+    Quarantined {
+        /// Why quarantine is active.
+        reason: QuarantineReason,
+    },
 }
 
 impl fmt::Display for StartError {
@@ -59,6 +77,15 @@ impl fmt::Display for StartError {
             }
             Self::Signals => f.write_str("the signal handlers could not be installed"),
             Self::Password => f.write_str("the password parameters cannot make a hash"),
+            Self::StateDir(problem) => write!(f, "state directory error: {problem}"),
+            Self::WatermarkDatabaseUnavailable => {
+                f.write_str("database unavailable during TM-53 audit watermark check; refusing to open listeners")
+            }
+            Self::Quarantined { reason } => write!(
+                f,
+                "instance is in TM-53 quarantine ({}); listeners and workers remain closed until released by ownrmm-cli restore release",
+                reason.as_str()
+            ),
         }
     }
 }
@@ -77,6 +104,9 @@ pub struct Running {
     scheduler_tasks: Vec<JoinHandle<()>>,
     presence_stop: watch::Sender<bool>,
     presence_flusher: JoinHandle<()>,
+    watermark_stop: watch::Sender<bool>,
+    watermark_task: Option<JoinHandle<()>>,
+    state_dir: Option<StateDir>,
     db: Db,
     log: Log,
     drain_timeout: Duration,
@@ -92,6 +122,10 @@ impl fmt::Debug for Running {
     }
 }
 
+fn system_now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
 async fn bound(listener: Listener, address: SocketAddr) -> Result<(tokio::net::TcpListener, SocketAddr), StartError> {
     let failed = |error: std::io::Error| StartError::Bind { listener, kind: error.kind() };
     let socket = listener::bind(address).await.map_err(failed)?;
@@ -99,14 +133,216 @@ async fn bound(listener: Listener, address: SocketAddr) -> Result<(tokio::net::T
     Ok((socket, local))
 }
 
-/// Brings the server up: the pool, then both listeners.
+async fn latch_quarantine(
+    state_dir: &StateDir,
+    reason: QuarantineReason,
+    watermark_seq: Option<u64>,
+    observed_seq: Option<u64>,
+    log: &Log,
+) {
+    let dir = state_dir.clone();
+    let quarantine = QuarantineState { reason, entered_at_ms: system_now_ms(), watermark_seq, observed_seq };
+    let write_res = tokio::task::spawn_blocking(move || dir.write_quarantine(&quarantine)).await;
+    if !matches!(write_res, Ok(Ok(()))) {
+        log.error("quarantine_latch_write_failed", &[("reason", Value::Text(reason.as_str()))]);
+    }
+    log.error(
+        "quarantine_entered",
+        &[
+            ("reason", Value::Text(reason.as_str())),
+            ("watermark_seq", Value::Number(watermark_seq.unwrap_or(0))),
+            ("observed_seq", Value::Number(observed_seq.unwrap_or(0))),
+        ],
+    );
+    log.error("quarantine_active", &[("reason", Value::Text(reason.as_str()))]);
+}
+
+/// Checks `OWNRMM_STATE_DIR` for a latched TM-53 quarantine or a database rewind/divergence against
+/// `audit-watermark.json` BEFORE binding listeners or starting any worker.
+async fn verify_state_dir_at_start(
+    state_dir: &StateDir,
+    db: &Db,
+    bounds: &Bounds,
+    log: &Log,
+) -> Result<(), StartError> {
+    let dir = state_dir.clone();
+    let init = tokio::task::spawn_blocking(move || -> Result<Option<QuarantineReason>, &'static str> {
+        dir.ensure_dir().map_err(|_| "directory could not be prepared")?;
+        if dir.has_quarantine_file() {
+            let reason = match dir.read_quarantine() {
+                Ok(Some(state)) => state.reason,
+                Ok(None) | Err(_) => QuarantineReason::StateCorrupt,
+            };
+            return Ok(Some(reason));
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|_| StartError::StateDir("state directory check failed"))?
+    .map_err(StartError::StateDir)?;
+
+    if let Some(reason) = init {
+        log.error("quarantine_active", &[("reason", Value::Text(reason.as_str()))]);
+        return Err(StartError::Quarantined { reason });
+    }
+
+    let dir = state_dir.clone();
+    let watermark = tokio::task::spawn_blocking(move || dir.read_watermark())
+        .await
+        .map_err(|_| StartError::StateDir("watermark read failed"))?;
+
+    let watermark = match watermark {
+        Ok(watermark) => watermark,
+        Err(_) => {
+            latch_quarantine(state_dir, QuarantineReason::StateCorrupt, None, None, log).await;
+            return Err(StartError::Quarantined { reason: QuarantineReason::StateCorrupt });
+        }
+    };
+
+    if let Some(expected) = watermark {
+        let db_head = match tokio::time::timeout(bounds.health_timeout, platform::platform_audit_head(db)).await {
+            Ok(Ok(head)) => head,
+            Ok(Err(error)) => {
+                log.error(
+                    "database_unavailable_for_watermark_check",
+                    &[("kind", Value::Text(&format!("{:?}", error.kind())))],
+                );
+                return Err(StartError::WatermarkDatabaseUnavailable);
+            }
+            Err(_) => {
+                log.error("database_unavailable_for_watermark_check", &[("kind", Value::Text("Timeout"))]);
+                return Err(StartError::WatermarkDatabaseUnavailable);
+            }
+        };
+
+        if db_head.seq < expected.platform_seq {
+            latch_quarantine(
+                state_dir,
+                QuarantineReason::DatabaseRewind,
+                Some(expected.platform_seq),
+                Some(db_head.seq),
+                log,
+            )
+            .await;
+            return Err(StartError::Quarantined { reason: QuarantineReason::DatabaseRewind });
+        }
+
+        if db_head.seq == expected.platform_seq {
+            if db_head.hash != expected.platform_head {
+                latch_quarantine(
+                    state_dir,
+                    QuarantineReason::DatabaseDiverged,
+                    Some(expected.platform_seq),
+                    Some(db_head.seq),
+                    log,
+                )
+                .await;
+                return Err(StartError::Quarantined { reason: QuarantineReason::DatabaseDiverged });
+            }
+            return Ok(());
+        }
+
+        // db_head.seq > expected.platform_seq: confirm history at expected.platform_seq matches (not rewritten).
+        if expected.platform_seq > 0 {
+            let hash_at_mark = match tokio::time::timeout(
+                bounds.health_timeout,
+                platform::platform_audit_entry_hash(db, expected.platform_seq),
+            )
+            .await
+            {
+                Ok(Ok(found)) => found,
+                Ok(Err(error)) => {
+                    log.error(
+                        "database_unavailable_for_watermark_check",
+                        &[("kind", Value::Text(&format!("{:?}", error.kind())))],
+                    );
+                    return Err(StartError::WatermarkDatabaseUnavailable);
+                }
+                Err(_) => {
+                    log.error("database_unavailable_for_watermark_check", &[("kind", Value::Text("Timeout"))]);
+                    return Err(StartError::WatermarkDatabaseUnavailable);
+                }
+            };
+            if hash_at_mark != Some(expected.platform_head) {
+                latch_quarantine(
+                    state_dir,
+                    QuarantineReason::DatabaseDiverged,
+                    Some(expected.platform_seq),
+                    Some(db_head.seq),
+                    log,
+                )
+                .await;
+                return Err(StartError::Quarantined { reason: QuarantineReason::DatabaseDiverged });
+            }
+        }
+
+        let dir = state_dir.clone();
+        let next = AuditWatermark::from_head(db_head);
+        if !matches!(tokio::task::spawn_blocking(move || dir.advance_watermark(next)).await, Ok(Ok(_))) {
+            log.error("audit_watermark_write_failed", &[]);
+            return Err(StartError::StateDir("watermark could not be written"));
+        }
+    } else if let Ok(Ok(head)) = tokio::time::timeout(bounds.health_timeout, platform::platform_audit_head(db)).await {
+        let dir = state_dir.clone();
+        let initial = AuditWatermark::from_head(head);
+        if !matches!(tokio::task::spawn_blocking(move || dir.advance_watermark(initial)).await, Ok(Ok(_))) {
+            log.error("audit_watermark_write_failed", &[]);
+            return Err(StartError::StateDir("watermark could not be written"));
+        }
+    }
+
+    Ok(())
+}
+
+async fn sync_watermark_once(db: &Db, state_dir: &StateDir, log: &Log) {
+    let Ok(Ok(head)) = tokio::time::timeout(Duration::from_secs(2), platform::platform_audit_head(db)).await else {
+        return;
+    };
+    let dir = state_dir.clone();
+    let watermark = AuditWatermark::from_head(head);
+    if !matches!(tokio::task::spawn_blocking(move || dir.advance_watermark(watermark)).await, Ok(Ok(_))) {
+        log.warn("audit_watermark_sync_failed", &[]);
+    }
+}
+
+async fn run_watermark_sync(
+    db: Db,
+    state_dir: StateDir,
+    notify: Arc<Notify>,
+    mut stop: watch::Receiver<bool>,
+    log: Log,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(30));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick; startup already wrote the initial watermark.
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            () = notify.notified() => {
+                sync_watermark_once(&db, &state_dir, &log).await;
+            }
+            _ = interval.tick() => {
+                sync_watermark_once(&db, &state_dir, &log).await;
+            }
+        }
+    }
+}
+
+/// Brings the server up: verifies TM-53 quarantine/watermark if `OWNRMM_STATE_DIR` is set, then binds both
+/// listeners and starts background tasks.
 ///
-/// The pool opens no connection here. A database that is down does not stop the server from starting: it
-/// starts, says so in the log, and answers `503` on `GET /healthz` until the database answers.
+/// Without `OWNRMM_STATE_DIR`, a database that is down does not stop the server from starting: it starts,
+/// says so in the log, and answers `503` on `GET /healthz` until the database answers.
 ///
 /// # Errors
 ///
-/// A [`StartError`] when the server cannot listen.
+/// A [`StartError`] when the server cannot listen or is quarantined.
 pub async fn start(config: &Config, bounds: Bounds, log: Log) -> Result<Running, StartError> {
     start_with_routes(config, bounds, log, routes::agent_routes(), routes::operator_routes()).await
 }
@@ -121,6 +357,21 @@ pub(crate) async fn start_with_routes(
 ) -> Result<Running, StartError> {
     let salt = Salt::new(random_bytes().map_err(StartError::Entropy)?);
     let db = Db::connect_lazy(config.database_url.expose(), config.pool_size).map_err(StartError::Database)?;
+
+    // TM-53: check quarantine latch and out-of-database audit watermark BEFORE binding either listener,
+    // advancing presence_epoch, or starting any worker.
+    let state_dir = match &config.state_dir {
+        Some(path) => {
+            let dir = StateDir::new(path.clone()).map_err(|_| StartError::StateDir("path must be absolute"))?;
+            if let Err(error) = verify_state_dir_at_start(&dir, &db, &bounds, &log).await {
+                let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+                return Err(error);
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+
     // A sign-in that names no account is checked against the hash of a password nobody knows: 32 random
     // bytes that are dropped here. Hashing is slow by design, so it runs off the async runtime.
     let decoy_password: [u8; 32] = random_bytes().map_err(StartError::Entropy)?;
@@ -220,6 +471,19 @@ pub(crate) async fn start_with_routes(
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
     let presence_flusher = tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen));
+
+    let (watermark_stop, watermark_stop_seen) = watch::channel(false);
+    let watermark_task = match (&state_dir, &state.0.watermark_notify) {
+        (Some(dir), Some(notify)) => Some(tokio::spawn(run_watermark_sync(
+            db.clone(),
+            dir.clone(),
+            notify.clone(),
+            watermark_stop_seen,
+            log.clone(),
+        ))),
+        _ => None,
+    };
+
     log.info("started", &[("revision", Value::Text(build_revision()))]);
 
     Ok(Running {
@@ -231,6 +495,9 @@ pub(crate) async fn start_with_routes(
         scheduler_tasks,
         presence_stop,
         presence_flusher,
+        watermark_stop,
+        watermark_task,
+        state_dir,
         db,
         log,
         drain_timeout: bounds.drain_timeout,
@@ -243,8 +510,9 @@ pub(crate) async fn start_with_routes(
 
 impl Running {
     /// Stops the server: no new connection is accepted, every request in flight is answered, pending presence
-    /// disconnects are flushed, and the pool is closed. Returns `true` when every connection finished inside
-    /// the drain timeout, and `false` when the wait ran out and the rest were cut off.
+    /// disconnects are flushed, the TM-53 audit watermark is synced, and the pool is closed. Returns `true`
+    /// when every connection finished inside the drain timeout, and `false` when the wait ran out and the
+    /// rest were cut off.
     pub async fn stop(self) -> bool {
         let Self {
             closing,
@@ -253,6 +521,9 @@ impl Running {
             scheduler_tasks,
             presence_stop,
             presence_flusher,
+            watermark_stop,
+            watermark_task,
+            state_dir,
             db,
             log,
             drain_timeout,
@@ -295,6 +566,17 @@ impl Running {
         if tokio::time::timeout(Duration::from_secs(5), presence_flusher).await.is_err() {
             flusher_abort.abort();
         }
+        // Stop background watermark sync and perform one final flush before closing the pool (TM-53).
+        let _ = watermark_stop.send(true);
+        if let Some(task) = watermark_task {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(5), task).await.is_err() {
+                abort.abort();
+            }
+        }
+        if let Some(dir) = &state_dir {
+            sync_watermark_once(&db, dir, &log).await;
+        }
         // Closing the pool waits for connections that are in use, so it is bounded too.
         let _ = tokio::time::timeout(Duration::from_secs(5), db.close()).await;
         log.info("stopped", &[("drained", Value::Flag(drained))]);
@@ -323,7 +605,7 @@ async fn stop_signal() -> Result<&'static str, StartError> {
 ///
 /// # Errors
 ///
-/// A [`StartError`] when the server could not start.
+/// A [`StartError`] when the server could not start or is in quarantine.
 pub async fn run(config: &Config, bounds: Bounds, log: Log) -> Result<(), StartError> {
     let running = start(config, bounds, log.clone()).await?;
     let signal = stop_signal().await;
