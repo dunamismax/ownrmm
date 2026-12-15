@@ -55,8 +55,9 @@ use super::driver::{ServiceSignal, WindowsAgentDriver, WindowsMonotonicClock};
 use super::handle::{OwnedHandle, path_to_wide_null};
 use super::inspect::{current_pid, current_process_handle_count, process_listening_ports, verify_non_admin_denied};
 use super::service::{
-    FAILURE_RESET_PERIOD_S, FAILURE_RESTART_DELAYS_MS, InstallOptions, install_service, query_service_config,
-    uninstall_service,
+    ENROLL_TOKEN_FILE_NAME, FAILURE_RESET_PERIOD_S, FAILURE_RESTART_DELAYS_MS, InstallOptions,
+    RESET_IDENTITY_REQUEST_PATH, install_service, process_pending_identity_reset, query_service_config,
+    request_identity_reset, stage_enrollment_token, uninstall_service,
 };
 use super::storage::WindowsStorage;
 use crate::os::service_path::verify_quoted_service_command;
@@ -590,6 +591,7 @@ fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
             #[cfg(feature = "dev-ca")]
             connect_addr: None,
         }),
+        enroll_token: None,
         check_ancestors_admin_only: false,
     };
 
@@ -1947,4 +1949,90 @@ fn p1_6f_windows_driver_delivers_all_seven_sections_suppresses_unchanged_and_rec
         report.handles_before,
         report.handles_after
     );
+}
+
+#[test]
+fn p1_6h_pr_133_tm_39_protected_token_staging_wipe_and_local_identity_reset() {
+    let _shared = handle_activity_shared();
+    let root = TempTestDir::new("p16h-token-reset");
+    let state_dir = root.path().join("state");
+    let logs_dir = state_dir.join("logs");
+    let keys_dir = state_dir.join("keys");
+    ensure_protected_dir(&state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("state dir");
+    ensure_protected_dir(&logs_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("logs dir");
+
+    let tok1 = EnrollmentToken::from_random(&[0x61u8; 32]);
+    let tok2 = EnrollmentToken::from_random(&[0x62u8; 32]);
+    let tok1_raw = tok1.expose().to_owned();
+    let tok2_raw = tok2.expose().to_owned();
+
+    // 1. Stage enrollment token atomically with `SE_DACL_PROTECTED` (`TM-39`, `TM-40`, `PR-133`).
+    stage_enrollment_token(&state_dir, &tok1, false).expect("stage protected token");
+    let token_path = state_dir.join(ENROLL_TOKEN_FILE_NAME);
+    verify_path_custody(&token_path, AclPolicy::ProtectedState, false)
+        .expect("enroll.token must carry SE_DACL_PROTECTED and ProtectedState ACL");
+    assert!(
+        verify_non_admin_denied(&token_path, GENERIC_READ).expect("restricted read check"),
+        "standard user must be denied READ on enroll.token"
+    );
+    assert!(
+        verify_non_admin_denied(&token_path, GENERIC_WRITE).expect("restricted write check"),
+        "standard user must be denied WRITE on enroll.token"
+    );
+
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("storage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(keys_dir).expect("dpapi keys");
+    let log_path = logs_dir.join("agent.log");
+    let signal = Arc::new(ServiceSignal::new().expect("signal"));
+    let mut driver = WindowsAgentDriver::new(storage, keys, log_path.clone(), token_path.clone(), signal);
+
+    // 2. Driver reads the protected token, then erases (wipes + unlinks) it cleanly (`PR-133`).
+    assert_eq!(driver.pending_enrollment_token().as_ref().map(EnrollmentToken::expose), Some(tok1_raw.as_str()));
+    driver.erase_enrollment_token();
+    assert!(!token_path.exists(), "erase_enrollment_token must remove enroll.token from disk");
+    assert!(driver.pending_enrollment_token().is_none());
+
+    // 3. Seed an enrolled DPAPI identity, then stage a protected `reset-identity` request + replacement token
+    //    and execute `process_pending_identity_reset` (`PR-133`, `Q-55`).
+    let mut active_seed = [0u8; 32];
+    OsRandom.fill_bytes(&mut active_seed).expect("seed");
+    let active_key = SigningKey::from_seed(ownrmm_proto::sign::KeyFamily::Device, &active_seed);
+    driver.keys().store_seed(KeySlot::Active, &active_seed).expect("store active dpapi key");
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open agent");
+    let dev_id = Id::parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").expect("uuid");
+    agent
+        .store_mut()
+        .save_identity(
+            driver.storage(),
+            IdentityState::Enrolled {
+                device_id: dev_id,
+                public_key: active_key.public_key().to_bytes(),
+                revoked: false,
+                pending_reenroll: None,
+            },
+            &OsRandom,
+        )
+        .expect("save enrolled identity");
+
+    assert!(!process_pending_identity_reset(&mut agent, &mut driver).expect("no reset pending"));
+    assert!(matches!(agent.store().identity(), IdentityState::Enrolled { .. }));
+
+    request_identity_reset(&state_dir, Some(&tok2), false).expect("stage identity reset + replacement token");
+    let reset_req_path = state_dir.join(RESET_IDENTITY_REQUEST_PATH);
+    verify_path_custody(&reset_req_path, AclPolicy::ProtectedState, false)
+        .expect("reset-identity.request must carry ProtectedState ACL");
+    assert!(process_pending_identity_reset(&mut agent, &mut driver).expect("execute pending identity reset"));
+
+    assert_eq!(agent.store().identity(), &IdentityState::Unenrolled, "identity must reset to Unenrolled");
+    assert_eq!(driver.keys().load_seed(KeySlot::Active).expect("active key erased"), None);
+    assert!(!reset_req_path.exists(), "reset-identity.request must be removed after reset");
+    // Replacement token staged alongside reset-identity must remain ready for fresh enrollment!
+    assert_eq!(driver.pending_enrollment_token().as_ref().map(EnrollmentToken::expose), Some(tok2_raw.as_str()));
+
+    // 4. Verify agent.log recorded `identity_reset` and ZERO occurrences of either token (`PR-8`, `PR-133`).
+    let log_text = fs::read_to_string(&log_path).expect("read agent.log");
+    assert!(log_text.contains("\"event\":\"identity_reset\""), "expected identity_reset event in {log_text}");
+    assert!(!log_text.contains(&tok1_raw), "token 1 leaked into agent.log");
+    assert!(!log_text.contains(&tok2_raw), "token 2 leaked into agent.log");
 }

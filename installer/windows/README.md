@@ -1,0 +1,36 @@
+# OwnRMM Windows Scripted Installer
+
+PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (`P1.6h`; the signed MSI arrives in `P4.4`).
+
+## Security invariants
+
+- **Protected enrollment token input only (`PR-8`, `PR-133`, `TM-39`).** `install.ps1` never accepts a plaintext `-Token` string parameter and never passes the token in child process command-line arguments, environment variables, registry values, or log output.
+- **Supported token input paths:**
+  1. **Standard input pipe (`-TokenStdin`)** for automated deployments:
+     ```powershell
+     $tokenSecure | ... # or pipe from a protected secret store:
+     Get-Secret -Name OwnRMMEnrollToken -AsPlainText | .\install.ps1 -Origin agent.example.com -TokenStdin
+     ```
+  2. **PowerShell `SecureString` (`-EnrollmentToken`)** from an in-memory secret.
+  3. **Protected local file (`-TokenFile <path> [-DeleteTokenFile]`)** whose DACL is protected (`SE_DACL_PROTECTED`) and readable only by `SYSTEM` and `Administrators` (reparse points and user-readable files are refused).
+  4. **Interactive prompt** (`Read-Host -AsSecureString`) when no token switch is given.
+- **Custody (`TM-39`, `TM-40`, `D-11`).** Installs into `C:\Program Files\OwnRMM` with a protected DACL (`SYSTEM` + `Administrators` full control, `Users` read+execute only), delegates protected `C:\ProgramData\OwnRMM` (`SYSTEM` + `Administrators`), `keys\` (`SYSTEM`-only DPAPI), `config.json`, `enroll.token`, and quoted SCM registration with crash recovery to `ownrmm-agent.exe install --enroll-token-stdin`, then starts the service and runs `ownrmm-agent.exe verify-custody`.
+- **TLS (`D-10`, `PR-1`, `PR-3`).** Release builds of `ownrmm-agent.exe` trust only compiled-in Mozilla roots on port 443 and refuse `-Port`, `-DevCaPath`, and `-ConnectAddr`.
+
+## Uninstall
+
+```powershell
+.\uninstall.ps1
+```
+
+Pass `-KeepState` to remove the service and program binary while keeping `C:\ProgramData\OwnRMM`.
+
+## Deliberate local identity reset (`PR-133`, `Q-55`)
+
+If a server backup restore forgets an enrolled device (handshake `4401`), an enrolled agent does not re-enroll on a new token alone. A local administrator resets identity explicitly by piping a replacement token to `reset-identity`:
+
+```powershell
+# Stages a protected reset-identity.request + new enroll.token and restarts the service so LocalSystem
+# erases its SYSTEM-only DPAPI keys and enrolls fresh as a new device:
+<protected-token-pipe> | & 'C:\Program Files\OwnRMM\ownrmm-agent.exe' reset-identity --enroll-token-stdin --restart
+```

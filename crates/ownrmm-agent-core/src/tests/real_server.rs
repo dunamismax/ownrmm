@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,7 +51,7 @@ use crate::store::{
     IDENTITY_CACHE_PATH, IdentityState, POLICY_CACHE_PATH, SpooledOutputChunk, VerifiedPolicy, validate_policy_set,
 };
 use crate::tls::{TlsPinSet, TlsTrust};
-use crate::transport::{AgentOrigin, EnrollResult, Resolver, TransportConfig, enroll};
+use crate::transport::{AgentOrigin, EnrollResult, HttpProxy, Resolver, TransportConfig, enroll};
 
 const AGENT_ORIGIN: &str = "agent.ownrmm.test";
 const OPERATOR_ORIGIN: &str = "https://rmm.ownrmm.test";
@@ -2270,4 +2270,332 @@ fn p1_6f_real_server_inventory_delivery_unchanged_daily_refresh_and_lost_ack_off
         2,
         "A -> B (ack lost) -> offline C -> offline B must write NO duplicate history entry in PostgreSQL 18"
     );
+}
+
+/// Minimal unauthenticated HTTP `CONNECT` proxy for real-socket `PR-6` / `R-7` tests (`P1.6h`).
+///
+/// Maps `CONNECT <agent-origin>:<port>` to `upstream_tls_addr`, records every `CONNECT` request head,
+/// counts tunnels established, and supports forcibly severing active tunnels to test reconnect resilience.
+struct TestHttpConnectProxy {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    drop_active_tunnels: Arc<AtomicUsize>,
+    connect_requests: Arc<Mutex<Vec<String>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TestHttpConnectProxy {
+    fn start(upstream_tls_addr: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP CONNECT proxy");
+        listener.set_nonblocking(true).expect("proxy nonblocking");
+        let addr = listener.local_addr().expect("proxy addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let drop_active_tunnels = Arc::new(AtomicUsize::new(0));
+        let connect_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let stop_bg = Arc::clone(&stop);
+        let drop_bg = Arc::clone(&drop_active_tunnels);
+        let reqs_bg = Arc::clone(&connect_requests);
+        let thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_nodelay(true);
+                        let stop_w = Arc::clone(&stop_bg);
+                        let drop_w = Arc::clone(&drop_bg);
+                        let reqs_w = Arc::clone(&reqs_bg);
+                        workers.push(thread::spawn(move || {
+                            handle_http_connect_tunnel(client, upstream_tls_addr, stop_w, drop_w, reqs_w);
+                        }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        Self { addr, stop, drop_active_tunnels, connect_requests, thread: Some(thread) }
+    }
+
+    fn connect_count(&self) -> usize {
+        self.connect_requests.lock().expect("lock").len()
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.connect_requests.lock().expect("lock").clone()
+    }
+
+    fn sever_active_tunnels(&self) {
+        self.drop_active_tunnels.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for TestHttpConnectProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn handle_http_connect_tunnel(
+    mut client: TcpStream,
+    upstream_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    drop_epoch: Arc<AtomicUsize>,
+    connect_requests: Arc<Mutex<Vec<String>>>,
+) {
+    let my_epoch = drop_epoch.load(Ordering::SeqCst);
+    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut head = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if head.len() > 8192 || stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match client.read(&mut tmp) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => head.extend_from_slice(&tmp[..n]),
+        }
+    };
+    let head_str = String::from_utf8_lossy(&head[..head_end]).into_owned();
+    if !head_str.starts_with("CONNECT ") {
+        let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    connect_requests.lock().expect("lock").push(head_str);
+
+    let Ok(mut upstream) = TcpStream::connect(upstream_addr) else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    let _ = upstream.set_nodelay(true);
+    if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+        return;
+    }
+    if head.len() > head_end && upstream.write_all(&head[head_end..]).is_err() {
+        return;
+    }
+    if client.set_nonblocking(true).is_err() || upstream.set_nonblocking(true).is_err() {
+        return;
+    }
+
+    let mut to_upstream: Vec<u8> = Vec::new();
+    let mut to_client: Vec<u8> = Vec::new();
+    let mut u_pos = 0usize;
+    let mut c_pos = 0usize;
+    while !stop.load(Ordering::SeqCst) && drop_epoch.load(Ordering::SeqCst) == my_epoch {
+        let mut progressed = false;
+        match client.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                to_upstream.extend_from_slice(&tmp[..n]);
+                progressed = true;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        if u_pos < to_upstream.len() {
+            match upstream.write(&to_upstream[u_pos..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    u_pos += n;
+                    if u_pos == to_upstream.len() {
+                        to_upstream.clear();
+                        u_pos = 0;
+                    }
+                    progressed = true;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        match upstream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                to_client.extend_from_slice(&tmp[..n]);
+                progressed = true;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        if c_pos < to_client.len() {
+            match client.write(&to_client[c_pos..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    c_pos += n;
+                    if c_pos == to_client.len() {
+                        to_client.clear();
+                        c_pos = 0;
+                    }
+                    progressed = true;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+        if !progressed {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn p1_6h_pr_133_interrupted_enrollment_and_http_connect_proxy_reconnect() {
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    let tenant = harness.create_tenant("P16h Install Reconnect Corp");
+    let site = harness.create_site(&tenant.id, "Lab HQ");
+
+    // 1. PR-133 interrupted enrollment on a SINGLE-USE token (`max_uses = 1`):
+    //    `ownrmm-server` commits the device and spends the token's only use, then the proxy drops the HTTP 200
+    //    response before it reaches the agent (simulating mid-flight network drop or power cut).
+    let single_use = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+    let parsed_tok1 = EnrollmentToken::parse(&single_use.token).expect("valid tok1");
+
+    let state_dir = TempDir::new("ownrmm-p16h-agent");
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "P16H-LAB-01");
+    driver.inner.enrollment_token = Some(parsed_tok1.clone());
+
+    let loop_cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(loop_cfg.clone(), &driver).expect("open agent");
+
+    // Start real unauthenticated HTTP CONNECT proxy in front of the TLS 1.3 reverse proxy (`PR-6`, `R-7`).
+    let http_proxy = TestHttpConnectProxy::start(harness.proxy.addr);
+    let make_proxied_transport = || {
+        let mut cfg = TransportConfig::new(AgentOrigin::with_port(AGENT_ORIGIN, harness.proxy.addr.port()).unwrap());
+        cfg.trust = TlsTrust::DevRoots(vec![harness.ca.cert_der.clone()]);
+        cfg.pins = TlsPinSet::new(vec![harness.server_pin]).expect("pin");
+        cfg.proxy = Some(HttpProxy::new("127.0.0.1", http_proxy.addr.port()).expect("http proxy"));
+        LiveTransport::new(cfg)
+    };
+    let mut transport = make_proxied_transport();
+
+    harness.proxy.arm_drop_server_frame_once(vec![b"\"device_id\"".to_vec(), b"\"server_time_ms\"".to_vec()]);
+    let first_step = agent.step(&mut driver, &mut transport);
+    assert!(
+        matches!(first_step, LoopStep::EnrollmentRetryWait { .. }),
+        "dropped HTTP 200 enroll response must back off cleanly: {first_step:?}"
+    );
+    assert!(harness.proxy.did_drop_server_frame(), "proxy must have dropped the committed enroll response");
+
+    // Verify PR-133 durable pending state: PendingEnrollment + KeySlot::Pending saved, token still staged,
+    // and the server already committed exactly 1 device for that public key.
+    let pending_pk = match agent.store().identity() {
+        IdentityState::PendingEnrollment(attempt) => {
+            assert_eq!(attempt.token_sha256, parsed_tok1.sha256());
+            attempt.public_key
+        }
+        other => panic!("expected PendingEnrollment after dropped response, got {other:?}"),
+    };
+    assert!(driver.keys().load_seed(KeySlot::Pending).expect("pending key").is_some());
+    assert!(driver.keys().load_seed(KeySlot::Active).expect("active key").is_none());
+    assert!(driver.inner.enrollment_token.is_some());
+
+    // Simulate process restart / reboot from disk (`FsStorage`), then retry with the SAME single-use token
+    // through the HTTP CONNECT proxy -> PR-35 returns the EXACT same `device_id` without spending a 2nd use!
+    drop(agent);
+    let mut restarted = AgentLoop::open(loop_cfg.clone(), &driver).expect("reopen agent after crash");
+    let second_step = restarted.step(&mut driver, &mut transport);
+    let device_id = match second_step {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("PR-35/PR-133 repeat with same pending key must succeed, got {other:?}"),
+    };
+    assert!(driver.inner.enrollment_token.is_none(), "PR-133: token must be erased immediately after enroll");
+    assert!(driver.keys().load_seed(KeySlot::Pending).expect("pending cleared").is_none());
+    let active_seed = driver.keys().load_seed(KeySlot::Active).expect("active promoted").expect("active seed");
+    assert_eq!(SigningKey::from_seed(KeyFamily::Device, &active_seed).public_key().to_bytes(), pending_pk);
+
+    // 2. Stray token on an enrolled unrevoked device must be erased without re-enrolling (`PR-133`).
+    let tok_stray = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok_stray.token).expect("stray token"));
+
+    // 3. Open authenticated channel through HTTP CONNECT proxy, sever tunnel mid-session, and prove
+    //    automatic reconnect through the HTTP CONNECT proxy (`PR-6`, `R-7`).
+    let connects_before_channel = http_proxy.connect_count();
+    let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+    let bg_transport = make_proxied_transport();
+    let (mut restarted, mut driver) = {
+        let mut t = bg_transport;
+        let bg = thread::spawn(move || {
+            restarted.run(&mut driver, &mut t);
+            (restarted, driver)
+        });
+
+        // Wait until first authenticated channel through proxy is live on the server.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let dev = harness.get_device(&tenant.id, &device_id);
+            if dev.connected && http_proxy.connect_count() > connects_before_channel {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for initial proxied channel");
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        // Sever the active CONNECT tunnel abruptly and verify the agent dials a NEW CONNECT tunnel and reconnects!
+        let count_after_first = http_proxy.connect_count();
+        http_proxy.sever_active_tunnels();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let dev = harness.get_device(&tenant.id, &device_id);
+            if http_proxy.connect_count() > count_after_first && dev.connected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for reconnect through HTTP CONNECT proxy");
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        stop_flag.store(true, Ordering::SeqCst);
+        let (agent_out, drv_out) = bg.join().expect("join proxied agent");
+        drv_out.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (agent_out, drv_out)
+    };
+
+    assert!(driver.inner.enrollment_token.is_none(), "PR-133: stray token must be erased while enrolled");
+    let proxy_reqs = http_proxy.requests();
+    assert!(proxy_reqs.len() >= connects_before_channel + 2, "must have dialed >= 2 CONNECT tunnels for channel");
+    for req in &proxy_reqs {
+        let lower = req.to_ascii_lowercase();
+        assert!(req.starts_with(&format!("CONNECT {AGENT_ORIGIN}:")), "unexpected CONNECT request: {req}");
+        assert!(!lower.contains("proxy-authorization:"), "PR-6/PR-8: no proxy credentials");
+        assert!(!lower.contains("authorization:"), "PR-7/PR-8: no Authorization header");
+        assert!(!lower.contains("cookie:"), "PR-7/PR-8: no Cookie header");
+        assert!(!req.contains(&single_use.token), "PR-8: token must never appear in CONNECT headers");
+    }
+
+    // 4. Deliberate local administrator reset (`Q-55`, `PR-133`) discards old identity & key and enrolls fresh
+    //    as a brand-new `device_id` with a distinct Ed25519 key pair.
+    restarted.local_reset_identity(&mut driver).expect("local_reset_identity");
+    assert_eq!(restarted.store().identity(), &IdentityState::Unenrolled);
+    assert!(driver.keys().load_seed(KeySlot::Active).expect("active erased").is_none());
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok_stray.token).expect("fresh token"));
+    let reset_step = restarted.step(&mut driver, &mut transport);
+    let new_device_id = match reset_step {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("expected fresh enrollment after local_reset_identity, got {other:?}"),
+    };
+    assert_ne!(new_device_id, device_id, "local reset must enroll as a brand-new device");
+    let new_seed = driver.keys().load_seed(KeySlot::Active).expect("new active").expect("new seed");
+    assert_ne!(new_seed, active_seed, "local reset must generate a brand-new Ed25519 key pair");
+    assert!(driver.inner.enrollment_token.is_none(), "fresh token must be erased after enroll");
+
+    // 5. Verify zero token leaks in server logs or agent logs (`PR-8`, `PR-133`).
+    let server_logs = harness.server_log_snapshot();
+    assert!(!server_logs.contains(&single_use.token), "token 1 leaked in server logs");
+    assert!(!server_logs.contains(&tok_stray.token), "token 2 leaked in server logs");
+    assert!(!driver.inner.log.contains_text(&single_use.token), "token 1 leaked in agent logs");
+    assert!(!driver.inner.log.contains_text(&tok_stray.token), "token 2 leaked in agent logs");
 }

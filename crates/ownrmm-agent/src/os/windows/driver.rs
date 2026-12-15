@@ -524,10 +524,18 @@ fn erase_protected_enroll_token(path: &Path) {
     }
     if let Some(handle) = OwnedHandle::new(raw) {
         if !handle_is_reparse_point(handle.raw()).unwrap_or(true) {
-            let mut zeroes = [0u8; 256];
+            let mut zeroes = [0u8; MAX_ENROLL_TOKEN_FILE_BYTES];
             let mut written: u32 = 0;
-            // SAFETY: overwrite token bytes with zeroes before unlinking.
-            let _ = unsafe { WriteFile(handle.raw(), zeroes.as_ptr(), 256, &mut written, ptr::null_mut()) };
+            // SAFETY: overwrite up to `MAX_ENROLL_TOKEN_FILE_BYTES` with zeroes before unlinking (`PR-133`).
+            let _ = unsafe {
+                WriteFile(
+                    handle.raw(),
+                    zeroes.as_ptr(),
+                    u32::try_from(zeroes.len()).unwrap_or(0),
+                    &mut written,
+                    ptr::null_mut(),
+                )
+            };
             let _ = unsafe { FlushFileBuffers(handle.raw()) };
             secure_zero(&mut zeroes);
         }

@@ -1505,6 +1505,10 @@ pub struct SessionTranscript {
     pub sent_frames: Arc<Mutex<Vec<Vec<u8>>>>,
     /// Close frames sent by the agent `(code, reason)`.
     pub sent_closes: Arc<Mutex<Vec<(u16, String)>>>,
+    /// Ping control frames sent by the agent (`PR-64`).
+    pub sent_pings: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// If `true`, `send_ping` fails with `UnexpectedEof` (simulating a dead socket after sleep/resume).
+    pub fail_ping: Arc<AtomicBool>,
 }
 
 impl SessionTranscript {
@@ -1518,6 +1522,12 @@ impl SessionTranscript {
     #[must_use]
     pub fn sent_closes(&self) -> Vec<(u16, String)> {
         self.sent_closes.lock().map_or_else(|_| Vec::new(), |v| v.clone())
+    }
+
+    /// Snapshot of all Ping payloads sent by the agent (`PR-64`).
+    #[must_use]
+    pub fn sent_pings(&self) -> Vec<Vec<u8>> {
+        self.sent_pings.lock().map_or_else(|_| Vec::new(), |v| v.clone())
     }
 }
 
@@ -1599,6 +1609,17 @@ impl ChannelSession for SimulatedSession {
         self.open.store(false, Ordering::SeqCst);
         if let Ok(mut closes) = self.transcript.sent_closes.lock() {
             closes.push((code, reason.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn send_ping(&mut self, payload: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        if !self.open.load(Ordering::SeqCst) || self.transcript.fail_ping.load(Ordering::SeqCst) {
+            self.open.store(false, Ordering::SeqCst);
+            return Err(TransportError::WebSocket(WsError::UnexpectedEof));
+        }
+        if let Ok(mut pings) = self.transcript.sent_pings.lock() {
+            pings.push(payload.to_vec());
         }
         Ok(())
     }

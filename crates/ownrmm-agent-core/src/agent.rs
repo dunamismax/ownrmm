@@ -98,6 +98,16 @@ pub trait ChannelSession: fmt::Debug {
     /// Returns [`TransportError`] if sending fails.
     fn send_close(&mut self, code: u16, reason: &str, rng: &dyn RandomSource) -> Result<(), TransportError>;
 
+    /// Sends a WebSocket Ping control frame (`PR-64`) to probe liveness (for example immediately after
+    /// OS resume from sleep/hibernate on platforms whose monotonic clock counts sleep).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if writing the Ping frame fails (indicating a dead connection).
+    fn send_ping(&mut self, _payload: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Returns `true` while the underlying authenticated connection is still open (`PR-153` item 4).
     fn is_open(&self) -> bool {
         true
@@ -209,6 +219,18 @@ impl ChannelSession for LiveChannelSession {
         self.closed = true;
         let deadline = Instant::now().checked_add(self.write_timeout).unwrap_or_else(Instant::now);
         self.ws.send_close_until(code, reason, Some(deadline), rng).map_err(TransportError::WebSocket)
+    }
+
+    fn send_ping(&mut self, payload: &[u8], rng: &dyn RandomSource) -> Result<(), TransportError> {
+        if self.closed {
+            return Err(TransportError::WebSocket(WsError::UnexpectedEof));
+        }
+        let deadline = Instant::now().checked_add(self.write_timeout).unwrap_or_else(Instant::now);
+        let res = self.ws.send_ping_until(payload, Some(deadline), rng).map_err(TransportError::WebSocket);
+        if res.is_err() {
+            self.closed = true;
+        }
+        res
     }
 
     fn is_open(&self) -> bool {
@@ -1119,6 +1141,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             heartbeat_interval_s: opened.welcome.heartbeat_interval_s,
         });
 
+        // PR-133: once authenticated, erase any lingering enrollment token left behind by a crash between
+        // storing `device_id` and erasing `enroll.token` (while preserving a staged token before `local_reset_identity`
+        // if an unrevoked device is receiving `4401` after a server restore, `Q-55`).
+        if driver.pending_enrollment_token().is_some() {
+            driver.erase_enrollment_token();
+        }
+
         // PR-112: if a previously revoked device is welcomed again, return to normal service.
         if was_revoked
             && let IdentityState::Enrolled { device_id, public_key, revoked: true, .. } = self.store.identity().clone()
@@ -1294,15 +1323,26 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             let mono_now = driver.mono_clock().now_ms();
 
-            // Check machine resume (`PR-53`, `PR-146`, `TM-52`).
-            if driver.take_resume_event()
-                && let ResumeOutcome::UncertainMustResync(reason) = self.time_estimator.on_resume(mono_now)
-            {
-                if reason == ClockInvalidReason::UncertainResume {
-                    driver.log().record(LogEvent::UncertainResume);
+            // Check machine resume (`PR-53`, `PR-64`, `PR-146`, `TM-52`).
+            if driver.take_resume_event() {
+                match self.time_estimator.on_resume(mono_now) {
+                    ResumeOutcome::UncertainMustResync(reason) => {
+                        if reason == ClockInvalidReason::UncertainResume {
+                            driver.log().record(LogEvent::UncertainResume);
+                        }
+                        let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
+                        return ConnectionEnding::Timeout;
+                    }
+                    ResumeOutcome::Kept { .. } => {
+                        // Sleep-counting clock (e.g. Windows `GetTickCount64`): probe the socket immediately
+                        // with a `PR-64` WebSocket Ping so a dead/half-open connection after sleep/hibernate
+                        // triggers prompt reconnect without violating `PR-59` heartbeat spacing.
+                        if let Err(err) = opened.session.send_ping(b"resume", driver.rng()) {
+                            return err.to_connection_ending();
+                        }
+                    }
+                    ResumeOutcome::NotSynchronized => {}
                 }
-                let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
-                return ConnectionEnding::Timeout;
             }
 
             // PR-62: silence for two heartbeat intervals means the connection is dead.
@@ -1443,15 +1483,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 Ok(ChannelEvent::Text(bytes)) => {
                     let frame_mono = driver.mono_clock().now_ms();
                     // Check for machine resume while blocked in `recv_timeout` BEFORE acting on any buffered
-                    // frame (`PR-53`, `PR-146`, `TM-52`).
-                    if driver.take_resume_event()
-                        && let ResumeOutcome::UncertainMustResync(reason) = self.time_estimator.on_resume(frame_mono)
-                    {
-                        if reason == ClockInvalidReason::UncertainResume {
-                            driver.log().record(LogEvent::UncertainResume);
+                    // frame (`PR-53`, `PR-64`, `PR-146`, `TM-52`).
+                    if driver.take_resume_event() {
+                        match self.time_estimator.on_resume(frame_mono) {
+                            ResumeOutcome::UncertainMustResync(reason) => {
+                                if reason == ClockInvalidReason::UncertainResume {
+                                    driver.log().record(LogEvent::UncertainResume);
+                                }
+                                let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
+                                return ConnectionEnding::Timeout;
+                            }
+                            ResumeOutcome::Kept { .. } => {
+                                if let Err(err) = opened.session.send_ping(b"resume", driver.rng()) {
+                                    return err.to_connection_ending();
+                                }
+                            }
+                            ResumeOutcome::NotSynchronized => {}
                         }
-                        let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
-                        return ConnectionEnding::Timeout;
                     }
                     // PR-62: if two heartbeat intervals elapsed before this frame arrived, close `4408`
                     // instead of reviving a dead connection.

@@ -282,10 +282,25 @@ impl<S: DeadlineIo> WsStream<S> {
     ///
     /// Returns [`WsError::MessageTooLarge`] if `payload.len() > 125`, or a transport error.
     pub fn send_ping(&mut self, payload: &[u8], rng: &dyn RandomSource) -> Result<(), WsError> {
+        self.send_ping_until(payload, None, rng)
+    }
+
+    /// Sends a WebSocket Ping control frame (`PR-64`), bounded by an optional `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WsError::MessageTooLarge`] if `payload.len() > 125`, [`WsError::Timeout`], or a
+    /// transport error.
+    pub fn send_ping_until(
+        &mut self,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        rng: &dyn RandomSource,
+    ) -> Result<(), WsError> {
         if payload.len() > MAX_CONTROL_PAYLOAD {
             return Err(WsError::MessageTooLarge);
         }
-        self.write_frame_until(0x9, payload, None, rng)
+        self.write_frame_until(0x9, payload, deadline, rng)
     }
 
     /// Sends a WebSocket Pong control frame (`PR-64`), bounded by an optional `deadline`.

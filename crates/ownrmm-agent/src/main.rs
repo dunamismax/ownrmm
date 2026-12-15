@@ -16,8 +16,7 @@ use std::collections::BTreeMap;
 use std::env;
 #[cfg(feature = "dev-ca")]
 use std::fs::File;
-#[cfg(feature = "dev-ca")]
-use std::io::Read as _;
+use std::io::{self, Read as _};
 #[cfg(feature = "dev-ca")]
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -81,6 +80,8 @@ enum Command {
     Help,
     Simulated(SimulatedOptions),
     Install(ServiceInstallArgs),
+    StageToken { state_dir: PathBuf },
+    ResetIdentity { service_name: String, state_dir: PathBuf, enroll_token_stdin: bool, restart: bool },
     Uninstall { service_name: String },
     Start { service_name: String },
     Stop { service_name: String },
@@ -228,6 +229,8 @@ where
             }))
         }
         "install" => parse_install_args(iter),
+        "stage-token" => parse_stage_token_args(iter),
+        "reset-identity" => parse_reset_identity_args(iter),
         "uninstall" => {
             parse_named_service_arg("uninstall", iter).map(|service_name| Command::Uninstall { service_name })
         }
@@ -280,6 +283,13 @@ where
     let mut origin_host: Option<String> = None;
     let mut pin_list: Vec<Sha256Hex> = Vec::new();
     let mut proxy: Option<HttpProxy> = None;
+    let mut enroll_token_stdin = false;
+    #[cfg(feature = "dev-ca")]
+    let mut port_override: Option<u16> = None;
+    #[cfg(feature = "dev-ca")]
+    let mut dev_ca_path: Option<PathBuf> = None;
+    #[cfg(feature = "dev-ca")]
+    let mut connect_addr: Option<SocketAddr> = None;
 
     while let Some(flag) = iter.next() {
         match flag.as_str() {
@@ -319,12 +329,48 @@ where
                 let port: u16 = port_s.parse().map_err(|_| "--proxy port must be a valid TCP port".to_owned())?;
                 proxy = Some(HttpProxy::new(host, port).map_err(|e| e.to_string())?);
             }
+            "--enroll-token-stdin" => {
+                enroll_token_stdin = true;
+            }
+            #[cfg(feature = "dev-ca")]
+            "--port" => {
+                let val = iter.next().ok_or_else(|| "--port requires a TCP port".to_owned())?;
+                let port: u16 = val.parse().map_err(|_| "--port must be a valid TCP port".to_owned())?;
+                if port == 0 {
+                    return Err("--port must be non-zero".to_owned());
+                }
+                port_override = Some(port);
+            }
+            #[cfg(feature = "dev-ca")]
+            "--dev-ca" => {
+                let val = iter.next().ok_or_else(|| "--dev-ca requires a path to a DER or PEM file".to_owned())?;
+                if val.is_empty() {
+                    return Err("--dev-ca path cannot be empty".to_owned());
+                }
+                dev_ca_path = Some(PathBuf::from(val));
+            }
+            #[cfg(feature = "dev-ca")]
+            "--connect" => {
+                let val = iter.next().ok_or_else(|| "--connect requires <ip>:<port>".to_owned())?;
+                let addr: SocketAddr =
+                    val.parse().map_err(|_| "--connect must be a valid <ip>:<port> socket address".to_owned())?;
+                if !addr.ip().is_loopback() {
+                    return Err("--connect accepts loopback addresses only".to_owned());
+                }
+                connect_addr = Some(addr);
+            }
             other => return Err(format!("unknown `install` option: {other}")),
         }
     }
 
     let config = match origin_host {
         Some(host) => {
+            #[cfg(feature = "dev-ca")]
+            let origin = match port_override {
+                Some(port) => AgentOrigin::with_port(&host, port).map_err(|e| e.to_string())?,
+                None => AgentOrigin::new(&host).map_err(|e| e.to_string())?,
+            };
+            #[cfg(not(feature = "dev-ca"))]
             let origin = AgentOrigin::new(&host).map_err(|e| e.to_string())?;
             let pins = TlsPinSet::new(pin_list).map_err(|e| e.to_string())?;
             Some(ServiceConfig {
@@ -332,20 +378,107 @@ where
                 pins,
                 proxy,
                 #[cfg(feature = "dev-ca")]
-                dev_ca_path: None,
+                dev_ca_path,
                 #[cfg(feature = "dev-ca")]
-                connect_addr: None,
+                connect_addr,
             })
         }
         None => {
-            if !pin_list.is_empty() || proxy.is_some() {
-                return Err("`--pin` and `--proxy` require `--origin <hostname>`".to_owned());
+            #[cfg(feature = "dev-ca")]
+            let has_dev = port_override.is_some() || dev_ca_path.is_some() || connect_addr.is_some();
+            #[cfg(not(feature = "dev-ca"))]
+            let has_dev = false;
+            if !pin_list.is_empty() || proxy.is_some() || has_dev {
+                return Err("`--pin`, `--proxy`, and lab transport options require `--origin <hostname>`".to_owned());
             }
             None
         }
     };
 
-    Ok(Command::Install(ServiceInstallArgs { service_name, exe_path, state_dir, config }))
+    Ok(Command::Install(ServiceInstallArgs { service_name, exe_path, state_dir, config, enroll_token_stdin }))
+}
+
+fn parse_stage_token_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut state_dir = PathBuf::from(DEFAULT_WINDOWS_STATE_DIR);
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = PathBuf::from(val);
+            }
+            other => return Err(format!("unknown `stage-token` option: {other}")),
+        }
+    }
+    Ok(Command::StageToken { state_dir })
+}
+
+fn parse_reset_identity_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    let mut state_dir = PathBuf::from(DEFAULT_WINDOWS_STATE_DIR);
+    let mut enroll_token_stdin = false;
+    let mut restart = false;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--service-name" => {
+                let val = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&val)?;
+                service_name = val;
+            }
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = PathBuf::from(val);
+            }
+            "--enroll-token-stdin" => {
+                enroll_token_stdin = true;
+            }
+            "--restart" => {
+                restart = true;
+            }
+            other => return Err(format!("unknown `reset-identity` option: {other}")),
+        }
+    }
+    Ok(Command::ResetIdentity { service_name, state_dir, enroll_token_stdin, restart })
+}
+
+/// Reads and strictly validates one enrollment token from `reader` (up to 1 KiB), wiping the temporary buffer
+/// before returning and never echoing any input bytes in error messages (`PR-8`, `PR-27`, `PR-133`).
+fn parse_enrollment_token_reader<R: io::Read>(reader: R) -> Result<EnrollmentToken, String> {
+    const MAX_STDIN_TOKEN_BYTES: u64 = 1024;
+    let mut raw = Vec::new();
+    let read_res = reader.take(MAX_STDIN_TOKEN_BYTES + 1).read_to_end(&mut raw);
+    let result = match read_res {
+        Err(_) => Err("failed to read enrollment token from standard input".to_owned()),
+        Ok(_) if raw.len() as u64 > MAX_STDIN_TOKEN_BYTES => {
+            Err("standard input exceeded 1 KiB enrollment token limit".to_owned())
+        }
+        Ok(_) => {
+            // Strip optional UTF-8 BOM and surrounding whitespace/line endings.
+            let slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+            std::str::from_utf8(slice)
+                .ok()
+                .and_then(|text| EnrollmentToken::parse(text.trim()).ok())
+                .ok_or_else(|| "standard input did not contain a valid OwnRMM enrollment token".to_owned())
+        }
+    };
+    raw.fill(0);
+    std::hint::black_box(&raw);
+    result
+}
+
+fn read_enrollment_token_from_stdin() -> Result<EnrollmentToken, String> {
+    parse_enrollment_token_reader(io::stdin().lock())
 }
 
 fn parse_service_run_args<I>(mut iter: I) -> Result<Command, String>
@@ -645,7 +778,7 @@ impl EventLog for StderrEventLog {
 
 #[cfg(feature = "dev-ca")]
 #[derive(Debug)]
-struct FixedLoopbackResolver(SocketAddr);
+pub(crate) struct FixedLoopbackResolver(pub(crate) SocketAddr);
 
 #[cfg(feature = "dev-ca")]
 impl Resolver for FixedLoopbackResolver {
@@ -655,7 +788,7 @@ impl Resolver for FixedLoopbackResolver {
 }
 
 #[cfg(feature = "dev-ca")]
-fn load_dev_ca_der(path: &PathBuf) -> Result<Vec<u8>, String> {
+pub(crate) fn load_dev_ca_der(path: &PathBuf) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|err| format!("failed to open --dev-ca file: {err}"))?;
     let mut raw = Vec::new();
     file.take(MAX_DEV_CA_FILE_BYTES + 1)
@@ -946,7 +1079,9 @@ fn print_usage() {
          \townrmm-agent [probe]\n\
          \townrmm-agent self-check\n\
          \townrmm-agent simulated --origin <hostname> [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--reset-identity] [--duration-s <seconds>]{dev_flags}\n\
-         \townrmm-agent install [--origin <hostname>] [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--exe <path>] [--service-name <name>]\n\
+         \townrmm-agent install [--origin <hostname>] [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--exe <path>] [--service-name <name>] [--enroll-token-stdin]{dev_flags}\n\
+         \townrmm-agent stage-token [--state-dir <dir>]  (reads enrollment token from stdin)\n\
+         \townrmm-agent reset-identity [--state-dir <dir>] [--service-name <name>] [--enroll-token-stdin] [--restart]\n\
          \townrmm-agent start|stop|uninstall [--service-name <name>]\n\
          \townrmm-agent service [--state-dir <dir>] [--service-name <name>]\n\
          \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
@@ -966,16 +1101,71 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Simulated(opts)) => run_simulated(opts),
-        Ok(Command::Install(args)) => match os::install_service(args) {
-            Ok(()) => {
-                println!("service installed");
-                ExitCode::SUCCESS
+        Ok(Command::Install(args)) => {
+            let enroll_token = if args.enroll_token_stdin {
+                match read_enrollment_token_from_stdin() {
+                    Ok(token) => Some(token),
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            match os::install_service(args, enroll_token) {
+                Ok(()) => {
+                    println!("service installed");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(message) => {
-                eprintln!("error: {message}");
-                ExitCode::FAILURE
+        }
+        Ok(Command::StageToken { state_dir }) => {
+            let token = match read_enrollment_token_from_stdin() {
+                Ok(token) => token,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match os::stage_token(&state_dir, &token) {
+                Ok(()) => {
+                    println!("enrollment token staged");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
+        Ok(Command::ResetIdentity { service_name, state_dir, enroll_token_stdin, restart }) => {
+            let new_token = if enroll_token_stdin {
+                match read_enrollment_token_from_stdin() {
+                    Ok(token) => Some(token),
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            match os::reset_identity(&service_name, &state_dir, new_token.as_ref(), restart) {
+                Ok(()) => {
+                    println!("identity reset staged");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(Command::Uninstall { service_name }) => match os::uninstall_service(&service_name) {
             Ok(()) => {
                 println!("service uninstalled");
@@ -1178,9 +1368,13 @@ mod tests {
     #[test]
     fn pr_1_pr_3_release_build_refuses_dev_ca_port_and_connect_flags() {
         for flag in [vec!["--dev-ca", "/tmp/ca.der"], vec!["--port", "8443"], vec!["--connect", "127.0.0.1:8443"]] {
-            let mut args = vec!["simulated".to_owned(), "--origin".to_owned(), "agent.example.test".to_owned()];
-            args.extend(flag.into_iter().map(str::to_owned));
-            assert!(parse_args(args).is_err(), "release build must refuse dev-ca flag");
+            let mut sim_args = vec!["simulated".to_owned(), "--origin".to_owned(), "agent.example.test".to_owned()];
+            sim_args.extend(flag.iter().map(|s| (*s).to_owned()));
+            assert!(parse_args(sim_args).is_err(), "release build must refuse dev-ca flag on simulated");
+
+            let mut inst_args = vec!["install".to_owned(), "--origin".to_owned(), "agent.example.test".to_owned()];
+            inst_args.extend(flag.iter().map(|s| (*s).to_owned()));
+            assert!(parse_args(inst_args).is_err(), "release build must refuse dev-ca flag on install");
         }
     }
 
@@ -1311,5 +1505,57 @@ mod tests {
             parse_args(vec!["verify-inventory-delivery".to_owned(), "--token".to_owned(), "secret".to_owned()])
                 .is_err()
         );
+
+        // P1.6h: protected stdin token staging and local identity reset CLI flags (PR-8, PR-133, Q-55).
+        assert!(matches!(
+            parse_args(vec![
+                "install".to_owned(),
+                "--origin".to_owned(),
+                "agent.example.test".to_owned(),
+                "--enroll-token-stdin".to_owned(),
+            ]),
+            Ok(Command::Install(ServiceInstallArgs { enroll_token_stdin: true, .. }))
+        ));
+        assert!(matches!(
+            parse_args(vec!["stage-token".to_owned(), "--state-dir".to_owned(), r"C:\ProgramData\OwnRMM".to_owned()]),
+            Ok(Command::StageToken { .. })
+        ));
+        assert!(parse_args(vec!["stage-token".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
+        assert!(matches!(
+            parse_args(vec![
+                "reset-identity".to_owned(),
+                "--service-name".to_owned(),
+                "OwnRMMAgent".to_owned(),
+                "--state-dir".to_owned(),
+                r"C:\ProgramData\OwnRMM".to_owned(),
+                "--enroll-token-stdin".to_owned(),
+                "--restart".to_owned(),
+            ]),
+            Ok(Command::ResetIdentity { enroll_token_stdin: true, restart: true, .. })
+        ));
+        assert!(parse_args(vec!["reset-identity".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn p1_6h_pr_8_pr_133_stdin_token_parser_validates_strips_bom_and_never_echoes_secret() {
+        let valid = EnrollmentToken::from_random(&[0x5Au8; 32]);
+        let mut with_bom_and_crlf = vec![0xEF, 0xBB, 0xBF];
+        with_bom_and_crlf.extend_from_slice(valid.expose().as_bytes());
+        with_bom_and_crlf.extend_from_slice(b"\r\n");
+
+        let parsed = parse_enrollment_token_reader(with_bom_and_crlf.as_slice()).expect("valid stdin token");
+        assert_eq!(parsed.expose(), valid.expose());
+
+        // Malformed secret-looking input must be rejected WITHOUT echoing any input characters.
+        let bad_marker = "ownrmm-enroll-v1.SUPER_SECRET_MARKER_NOT_VALID!!!";
+        let err = parse_enrollment_token_reader(bad_marker.as_bytes()).expect_err("malformed token must fail");
+        assert!(!err.contains("SUPER_SECRET_MARKER"), "error leaked token bytes: {err}");
+
+        // Oversized input (> 1 KiB) must be refused cleanly.
+        let huge = vec![b'a'; 2048];
+        assert!(parse_enrollment_token_reader(huge.as_slice()).is_err());
+
+        // Empty input must be refused cleanly.
+        assert!(parse_enrollment_token_reader(b"   \r\n".as_slice()).is_err());
     }
 }

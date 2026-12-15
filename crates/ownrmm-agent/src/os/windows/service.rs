@@ -24,10 +24,11 @@ use std::time::{Duration, Instant};
 
 use ownrmm_agent_core::agent::{AgentLoop, AgentLoopConfig, LiveTransport};
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, SystemWallClock, WallClock};
-use ownrmm_agent_core::os::{AgentDriver, Storage};
+use ownrmm_agent_core::os::{AgentDriver, Storage, StorageError};
 use ownrmm_agent_core::store::write_atomic;
 use ownrmm_agent_core::transport::TransportConfig;
 use ownrmm_proto::encoding::Version;
+use ownrmm_proto::enroll::EnrollmentToken;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
     ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
@@ -66,6 +67,10 @@ pub const DEFAULT_SERVICE_DISPLAY_NAME: &str = "OwnRMM Agent";
 pub const DEFAULT_SERVICE_DESCRIPTION: &str = "OwnRMM remote monitoring and management agent";
 /// Default protected state root directory on Windows.
 pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\OwnRMM";
+/// Relative filename inside `state_dir` for the protected one-time enrollment token (`PR-133`, `TM-39`).
+pub const ENROLL_TOKEN_FILE_NAME: &str = "enroll.token";
+/// Relative filename inside `state_dir` signaling a deliberate local administrator identity reset (`PR-133`, `Q-55`).
+pub const RESET_IDENTITY_REQUEST_PATH: &str = "reset-identity.request";
 
 /// Win32 `WM_POWERBROADCAST` resume event codes (Microsoft Docs: `WM_POWERBROADCAST`).
 const PBT_APMRESUMESUSPEND: u32 = 0x0007;
@@ -111,6 +116,9 @@ pub struct InstallOptions {
     pub state_dir: PathBuf,
     /// Optional service configuration to write atomically to `<state_dir>\config.json`.
     pub config: Option<ServiceConfig>,
+    /// Optional enrollment token read from protected input (never CLI argv) to stage atomically into
+    /// `<state_dir>\enroll.token` with `SE_DACL_PROTECTED` (`PR-8`, `PR-133`, `TM-39`).
+    pub enroll_token: Option<EnrollmentToken>,
     /// Whether to enforce admin-only ancestors on `exe_path` and `state_dir` (`true` in production; `false`
     /// only in `%TEMP%`-rooted tests).
     pub check_ancestors_admin_only: bool,
@@ -153,24 +161,18 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
     ensure_system_only_dir_for_install(&opts.state_dir.join("keys"), opts.check_ancestors_admin_only)
         .map_err(|e| format!("failed to secure SYSTEM-only keys directory: {e}"))?;
 
-    // Write `config.json` atomically inside the protected state directory if supplied.
-    if let Some(cfg) = &opts.config {
-        let storage = if opts.check_ancestors_admin_only {
-            WindowsStorage::for_service(opts.state_dir.clone())
-        } else {
-            #[cfg(test)]
-            {
-                WindowsStorage::for_test_dir(opts.state_dir.clone())
-            }
-            #[cfg(not(test))]
-            {
-                WindowsStorage::for_service(opts.state_dir.clone())
-            }
+    // Write `config.json` and optional `enroll.token` atomically inside the protected state directory.
+    if opts.config.is_some() || opts.enroll_token.is_some() {
+        let storage = open_install_storage(&opts.state_dir, opts.check_ancestors_admin_only)?;
+        if let Some(cfg) = &opts.config {
+            let bytes = cfg.to_canonical_bytes().map_err(|e| format!("failed to encode config.json: {e}"))?;
+            write_atomic(&storage, "config.json", &bytes, &OsRandom)
+                .map_err(|e| format!("failed to write config.json atomically: {e}"))?;
         }
-        .map_err(|e| format!("failed to open protected state storage: {e}"))?;
-        let bytes = cfg.to_canonical_bytes().map_err(|e| format!("failed to encode config.json: {e}"))?;
-        write_atomic(&storage, "config.json", &bytes, &OsRandom)
-            .map_err(|e| format!("failed to write config.json atomically: {e}"))?;
+        if let Some(token) = &opts.enroll_token {
+            write_atomic(&storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), &OsRandom)
+                .map_err(|e| format!("failed to stage protected enrollment token: {e}"))?;
+        }
     }
 
     let scm = open_scm(SC_MANAGER_ALL_ACCESS)?;
@@ -220,6 +222,77 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
 
     configure_service_metadata_and_recovery(svc.raw())?;
     query_service_config_handle(svc.raw())
+}
+
+fn open_install_storage(state_dir: &Path, check_ancestors_admin_only: bool) -> Result<WindowsStorage, String> {
+    if check_ancestors_admin_only {
+        WindowsStorage::for_service(state_dir.to_path_buf())
+    } else {
+        WindowsStorage::for_dir_unchecked_ancestors(state_dir.to_path_buf())
+    }
+    .map_err(|e| format!("failed to open protected state storage: {e}"))
+}
+
+/// Atomically stages a one-time protected enrollment token inside `state_dir\enroll.token` using
+/// [`WindowsStorage`] (`SDDL_STATE_DIR`, `SE_DACL_PROTECTED`, zero reparse-point traversal; `PR-8`,
+/// `PR-133`, `TM-39`, `TM-40`).
+///
+/// # Errors
+///
+/// Returns a secret-free error string if custody verification or atomic write fails.
+pub fn stage_enrollment_token(
+    state_dir: &Path,
+    token: &EnrollmentToken,
+    check_ancestors_admin_only: bool,
+) -> Result<(), String> {
+    let storage = open_install_storage(state_dir, check_ancestors_admin_only)?;
+    write_atomic(&storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), &OsRandom)
+        .map_err(|e| format!("failed to stage protected enrollment token: {e}"))
+}
+
+/// Stages a protected local administrator identity-reset request (`PR-133`, `Q-55`, `TM-39`) and optional
+/// replacement enrollment token inside `state_dir`.
+///
+/// On the next `OwnRMMAgent` service startup (running as `LocalSystem`), [`process_pending_identity_reset`]
+/// verifies custody of `reset-identity.request`, erases the `SYSTEM`-only DPAPI keys and prior identity/cache
+/// state, removes the request file, and enrolls fresh if a token was staged.
+///
+/// # Errors
+///
+/// Returns a secret-free error string if custody verification or atomic write fails.
+pub fn request_identity_reset(
+    state_dir: &Path,
+    new_token: Option<&EnrollmentToken>,
+    check_ancestors_admin_only: bool,
+) -> Result<(), String> {
+    let storage = open_install_storage(state_dir, check_ancestors_admin_only)?;
+    write_atomic(&storage, RESET_IDENTITY_REQUEST_PATH, b"reset\n", &OsRandom)
+        .map_err(|e| format!("failed to write protected identity reset request: {e}"))?;
+    if let Some(token) = new_token {
+        write_atomic(&storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), &OsRandom)
+            .map_err(|e| format!("failed to stage replacement enrollment token: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Executes any pending administrator identity-reset request (`PR-133`, `Q-55`) before entering the channel
+/// loop, removing `reset-identity.request` after `local_reset_identity` succeeds.
+///
+/// Returns `Ok(true)` if an identity reset was performed, or `Ok(false)` if none was requested.
+///
+/// # Errors
+///
+/// Returns an error if reading a present request fails custody checks or if erasing identity/keys fails.
+pub fn process_pending_identity_reset<D: AgentDriver>(agent: &mut AgentLoop, driver: &mut D) -> Result<bool, String> {
+    match driver.storage().read_file(RESET_IDENTITY_REQUEST_PATH, 64) {
+        Ok(_) => {
+            agent.local_reset_identity(driver).map_err(|e| format!("failed to execute local identity reset: {e}"))?;
+            let _ = driver.storage().remove_file(RESET_IDENTITY_REQUEST_PATH);
+            Ok(true)
+        }
+        Err(StorageError::NotFound) => Ok(false),
+        Err(err) => Err(format!("failed to read identity reset request: {err}")),
+    }
 }
 
 fn configure_service_metadata_and_recovery(svc: windows_sys::Win32::System::Services::SC_HANDLE) -> Result<(), String> {
@@ -688,6 +761,10 @@ fn run_service_body(
     );
     let mut agent = AgentLoop::open(loop_cfg, &driver).map_err(|_| CustodyError::Win32(1))?;
 
+    // Execute any administrator-staged local identity reset (`PR-133`, `Q-55`) as `LocalSystem` before
+    // entering the loop so `SYSTEM`-only DPAPI keys are erased cleanly without relaxing `keys\` ACLs.
+    process_pending_identity_reset(&mut agent, &mut driver).map_err(|_| CustodyError::PermissionDenied)?;
+
     // 6. Report `SERVICE_RUNNING` now so SCM knows startup succeeded and can deliver `STOP` immediately even
     //    if restart throttling or offline boot-before-network waits are active!
     report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR, 0, 0);
@@ -705,6 +782,15 @@ fn run_service_body(
     let mut transport_cfg = TransportConfig::new(service_cfg.origin);
     transport_cfg.pins = service_cfg.pins;
     transport_cfg.proxy = service_cfg.proxy;
+    #[cfg(feature = "dev-ca")]
+    if let Some(ca_path) = service_cfg.dev_ca_path {
+        let der = crate::load_dev_ca_der(&ca_path).map_err(|_| CustodyError::InvalidPath)?;
+        transport_cfg.trust = ownrmm_agent_core::tls::TlsTrust::from_dev_der(vec![der]);
+    }
+    #[cfg(feature = "dev-ca")]
+    if let Some(addr) = service_cfg.connect_addr {
+        transport_cfg.resolver = Arc::new(crate::FixedLoopbackResolver(addr));
+    }
     let mut transport = LiveTransport::new(transport_cfg);
 
     // Spawn a lightweight stop-checkpoint watcher so if SCM stops the service while work or a dial is

@@ -18,6 +18,7 @@ pub mod windows;
 use std::path::{Path, PathBuf};
 
 use ownrmm_proto::encoding::Version;
+use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::inventory::InventorySection;
 
 use self::config::ServiceConfig;
@@ -40,6 +41,9 @@ pub struct ServiceInstallArgs {
     pub state_dir: PathBuf,
     /// Optional service configuration written atomically to `<state_dir>\config.json`.
     pub config: Option<ServiceConfig>,
+    /// Read one enrollment token from standard input and stage it atomically inside `<state_dir>\enroll.token`
+    /// (`PR-8`, `PR-133`, `TM-39`).
+    pub enroll_token_stdin: bool,
 }
 
 /// Arguments for running under the Windows Service Control Manager.
@@ -263,9 +267,9 @@ pub fn self_check_portable() -> Result<(), String> {
     Ok(())
 }
 
-/// Installs the OwnRMM Windows service (`P1.6c`).
+/// Installs the OwnRMM Windows service (`P1.6c`, `P1.6h`).
 #[cfg(windows)]
-pub fn install_service(args: ServiceInstallArgs) -> Result<(), String> {
+pub fn install_service(args: ServiceInstallArgs, enroll_token: Option<EnrollmentToken>) -> Result<(), String> {
     let exe_path = match args.exe_path {
         Some(p) => p,
         None => std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?,
@@ -276,6 +280,7 @@ pub fn install_service(args: ServiceInstallArgs) -> Result<(), String> {
         exe_path,
         state_dir: args.state_dir,
         config: args.config,
+        enroll_token,
         check_ancestors_admin_only: true,
     };
     let _info = windows::service::install_service(&opts)?;
@@ -284,8 +289,48 @@ pub fn install_service(args: ServiceInstallArgs) -> Result<(), String> {
 
 /// Installs the OwnRMM Windows service (unsupported on non-Windows platforms).
 #[cfg(not(windows))]
-pub fn install_service(_args: ServiceInstallArgs) -> Result<(), String> {
+pub fn install_service(_args: ServiceInstallArgs, _enroll_token: Option<EnrollmentToken>) -> Result<(), String> {
     Err("Windows service commands (`install`, `uninstall`, `start`, `stop`, `service`, `verify-custody`) are supported only on Windows".to_owned())
+}
+
+/// Atomically stages a one-time protected enrollment token into `<state_dir>\enroll.token` (`P1.6h`, `PR-133`).
+#[cfg(windows)]
+pub fn stage_token(state_dir: &Path, token: &EnrollmentToken) -> Result<(), String> {
+    windows::service::stage_enrollment_token(state_dir, token, true)
+}
+
+/// Atomically stages a one-time protected enrollment token (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn stage_token(_state_dir: &Path, _token: &EnrollmentToken) -> Result<(), String> {
+    Err("`stage-token` is supported only on Windows".to_owned())
+}
+
+/// Requests a deliberate local administrator identity reset (`PR-133`, `Q-55`), optionally staging a
+/// replacement enrollment token and restarting the Windows service.
+#[cfg(windows)]
+pub fn reset_identity(
+    service_name: &str,
+    state_dir: &Path,
+    new_token: Option<&EnrollmentToken>,
+    restart: bool,
+) -> Result<(), String> {
+    windows::service::request_identity_reset(state_dir, new_token, true)?;
+    if restart {
+        let _ = windows::service::stop_service(service_name);
+        windows::service::start_service(service_name)?;
+    }
+    Ok(())
+}
+
+/// Requests a deliberate local administrator identity reset (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn reset_identity(
+    _service_name: &str,
+    _state_dir: &Path,
+    _new_token: Option<&EnrollmentToken>,
+    _restart: bool,
+) -> Result<(), String> {
+    Err("`reset-identity` is supported only on Windows".to_owned())
 }
 
 /// Starts the installed OwnRMM Windows service.

@@ -1664,3 +1664,69 @@ fn pr_55_pr_69_pr_100_pr_117_seq_error_hello_update_malformed_error_and_update_o
         .collect();
     assert_eq!(hellos, vec!["RENAMED-WORKSTATION-02"]);
 }
+
+#[test]
+fn p1_6h_pr_64_pr_146_resume_on_sleep_counting_clock_probes_ping_and_reconnects_on_dead_socket() {
+    let mut driver = SimulatedDriver::new(1681);
+    driver.clock.set_counts_sleep(true);
+    let dev = test_id(0x81);
+    let _ = enroll_driver_directly(&driver, &dev, 0x81);
+
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+
+    // Session 1: healthy socket after 20 s sleep on sleep-counting clock (`GetTickCount64`):
+    // estimate stays valid, agent probes with `PR-64` Ping, and stays connected cleanly!
+    let t1 = transport.push_session(
+        make_welcome(1_760_060_000_000, 60, true),
+        vec![
+            ScriptedRecv::Resume { advance_ms: 20_000, flag: Arc::clone(&driver.resume_pending) },
+            ScriptedRecv::Tick { advance_ms: 1_000 },
+            ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() },
+        ],
+    );
+    let step1 = agent.step(&mut driver, &mut transport);
+    assert!(matches!(step1, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }));
+    assert_eq!(t1.sent_pings(), vec![b"resume".to_vec()], "must send PR-64 Ping on sleep-counting resume");
+    assert!(
+        agent.time_estimator().estimate_ms(driver.clock.now_ms()).is_some(),
+        "sleep-counting clock keeps valid server-time estimate"
+    );
+
+    // Session 2: dead/half-open socket after 10 s sleep -> Ping write fails -> immediate NetworkError reconnect!
+    let t2 = transport.push_session(
+        make_welcome(1_760_060_100_000, 60, true),
+        vec![
+            ScriptedRecv::Resume { advance_ms: 10_000, flag: Arc::clone(&driver.resume_pending) },
+            ScriptedRecv::Tick { advance_ms: 1_000 },
+        ],
+    );
+    t2.fail_ping.store(true, std::sync::atomic::Ordering::SeqCst);
+    let step2 = agent.step(&mut driver, &mut transport);
+    assert!(matches!(step2, LoopStep::SessionEnded { ending: ConnectionEnding::NetworkError, .. }));
+}
+
+#[test]
+fn p1_6h_pr_133_lingering_token_after_enrolled_is_erased_without_reenrolling() {
+    let mut driver = SimulatedDriver::new(1682);
+    let dev = test_id(0x82);
+    let _ = enroll_driver_directly(&driver, &dev, 0x82);
+    // Simulate a crash between `save_identity(Enrolled)` and `erase_enrollment_token()` (or a stray token).
+    let stray = EnrollmentToken::from_random(&[0x99u8; 32]);
+    driver.enrollment_token = Some(stray);
+
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let _transcript = transport.push_session(
+        make_welcome(1_760_060_200_000, 60, true),
+        vec![ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() }],
+    );
+
+    let step = agent.step(&mut driver, &mut transport);
+    assert!(matches!(step, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }));
+    assert!(driver.enrollment_token.is_none(), "PR-133: lingering token must be erased once authenticated");
+    assert!(transport.enroll_attempts.is_empty(), "PR-133: enrolled unrevoked device must never re-enroll");
+    assert_eq!(transport.channel_attempts.len(), 1);
+}
