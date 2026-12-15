@@ -19,15 +19,15 @@ trap 'rm -rf "$SCRATCH"' EXIT
 cases=0
 failures=0
 
-# Turns three true/false words (rust, web, ops) into the filter's output on one line.
+# Turns five true/false words (rust, server, agent, web, ops) into the filter's output on one line.
 as_output() {
-  local r w o
-  read -r r w o <<< "$1"
-  printf 'rust=%s web=%s ops=%s ' "$r" "$w" "$o"
+  local r s a w o
+  read -r r s a w o <<< "$1"
+  printf 'rust=%s server=%s agent=%s web=%s ops=%s ' "$r" "$s" "$a" "$w" "$o"
 }
 
 # Expects the filter's answer for the given paths (the remaining arguments,
-# one path each) to be `rust web ops`, written as three true/false words.
+# one path each) to be `rust server agent web ops`, written as five true/false words.
 expect_jobs() {
   local label="$1" want="$2" got
   shift 2
@@ -44,66 +44,77 @@ expect_jobs() {
   fi
 }
 
-nothing="false false false"
-everything="true true true"
+nothing="false false false false false"
+everything="true true true true true"
 
 # Prose: no job.
 expect_jobs "prose at the root" "$nothing" README.md BUILD.md AGENTS.md CONTRIBUTING.md LICENSE
-expect_jobs "docs, specs and the license ledger" "$nothing" docs/build-history.md docs/spec/protocol.md licenses/rust-crates.md
-expect_jobs "a scoped manual inside a crate" "$nothing" crates/ownrmm-agent/AGENTS.md web/AGENTS.md
+expect_jobs "docs, specs, decisions, roadmap and the license ledger" "$nothing" docs/build-history.md docs/decisions.md docs/road-to-2.0.md docs/spec/protocol.md licenses/rust-crates.md
+expect_jobs "scoped manuals inside crates and web" "$nothing" crates/ownrmm-db/AGENTS.md crates/ownrmm-server/AGENTS.md crates/ownrmm-agent/AGENTS.md web/AGENTS.md
 expect_jobs "no path at all" "$nothing" ""
 
-# One area each.
-expect_jobs "a crate source file" "true false false" crates/ownrmm-server/src/main.rs
-expect_jobs "a crate manifest" "true false false" crates/ownrmm-db/Cargo.toml
-expect_jobs "a migration" "true false false" crates/ownrmm-db/migrations/0001_tenants.sql
-expect_jobs "the root manifest" "true false false" Cargo.toml
-expect_jobs "the lockfile" "true false false" Cargo.lock
-expect_jobs "the toolchain pin, which the workflow check reads too" "true false true" rust-toolchain.toml
-expect_jobs "the formatter settings" "true false false" rustfmt.toml
-expect_jobs "the root clippy settings" "true false false" clippy.toml
-expect_jobs "cargo's settings, where the Windows builds' static C runtime is" "true false false" .cargo/config.toml
-expect_jobs "a pure crate's clippy settings" "true false false" crates/ownrmm-policy/clippy.toml
-expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-abc.json
-expect_jobs "a console source file" "false true false" web/src/routes/+page.svelte
-expect_jobs "the console's Node pin, which the workflow check reads too" "false true true" web/.node-version
-expect_jobs "the console's manifest, where the workflow check reads the pnpm pin" "false true true" web/package.json
-expect_jobs "the site's pins, which only the web gate reads" "false true false" site/.node-version site/package.json
-expect_jobs "the console's lockfile" "false true false" web/pnpm-lock.yaml
-expect_jobs "the public site" "false true false" site/src/routes/+page.svelte
-expect_jobs "a repository script" "false false true" scripts/ci-filter.sh
-expect_jobs "a deploy script" "false false true" deploy/update.sh
-expect_jobs "an installer file" "false false true" installer/windows/install.ps1
+# Server/CLI/DB only: rust + server, never agent-windows.
+expect_jobs "a server source file does not start agent-windows" "true true false false false" crates/ownrmm-server/src/main.rs
+expect_jobs "a cli source file does not start agent-windows" "true true false false false" crates/ownrmm-cli/src/main.rs
+expect_jobs "a db crate manifest does not start agent-windows" "true true false false false" crates/ownrmm-db/Cargo.toml
+expect_jobs "a migration does not start agent-windows" "true true false false false" crates/ownrmm-db/migrations/0001_tenants.sql
+expect_jobs "sqlx offline metadata does not start agent-windows" "true true false false false" .sqlx/query-abc.json
+expect_jobs "the provisioning templates do not start agent-windows" "true true false false false" crates/ownrmm-db/provision/cluster.sql
+
+# Agent-only: rust + agent, never console-server.
+expect_jobs "an agent source file does not start console-server" "true false true false false" crates/ownrmm-agent/src/main.rs
+expect_jobs "an agent-core source file does not start console-server" "true false true false false" crates/ownrmm-agent-core/src/lib.rs
+expect_jobs "an agent manifest does not start console-server" "true false true false false" crates/ownrmm-agent/Cargo.toml
+
+# Shared Rust crates and workspace-wide Rust configuration: rust + server + agent.
+expect_jobs "the policy crate reaches both server and agent" "true true true false false" crates/ownrmm-policy/src/lib.rs
+expect_jobs "a pure crate's clippy settings" "true true true false false" crates/ownrmm-policy/clippy.toml
+expect_jobs "the root manifest" "true true true false false" Cargo.toml
+expect_jobs "the lockfile" "true true true false false" Cargo.lock
+expect_jobs "the toolchain pin, which the workflow check reads too" "true true true false true" rust-toolchain.toml
+expect_jobs "the formatter settings" "true true true false false" rustfmt.toml
+expect_jobs "the root clippy settings" "true true true false false" clippy.toml
+expect_jobs "cargo's settings, where the Windows builds' static C runtime is" "true true true false false" .cargo/config.toml
+
+# Web and ops areas.
+expect_jobs "a console source file" "false false false true false" web/src/routes/+page.svelte
+expect_jobs "the console's Node pin, which the workflow check reads too" "false false false true true" web/.node-version
+expect_jobs "the console's manifest, where the workflow check reads the pnpm pin" "false false false true true" web/package.json
+expect_jobs "the site's pins, which only the web gate reads" "false false false true false" site/.node-version site/package.json
+expect_jobs "the console's lockfile" "false false false true false" web/pnpm-lock.yaml
+expect_jobs "the public site" "false false false true false" site/src/routes/+page.svelte
+expect_jobs "a repository script" "false false false false true" scripts/ci-filter.sh
+expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
+expect_jobs "a deploy script" "false false false false true" deploy/update.sh
+expect_jobs "an installer file" "false false false false true" installer/windows/install.ps1
 
 # More than one area.
-expect_jobs "the wire types reach both sides" "true true false" crates/ownrmm-proto/src/lib.rs
-expect_jobs "the workspace check is run by the Rust gate" "true false true" scripts/check-workspace.sh
-expect_jobs "the workspace check's own test" "true false true" scripts/test-check-workspace.sh
-expect_jobs "the sqlx metadata check is run by the Rust gate" "true false true" scripts/sqlx-prepare.sh
-expect_jobs "the installer of the tool it needs" "true false true" scripts/ci-install-sqlx-cli.sh
-expect_jobs "the toolchain installer every Rust job runs" "true false true" scripts/ci-rust-toolchain.sh
-expect_jobs "the PE header reader the agent builds run" "true false true" scripts/pe-machine.sh
-expect_jobs "the PE header reader's test, which only the ops job runs" "false false true" scripts/test-pe-machine.sh
-expect_jobs "the script the agent builds run" "true false true" scripts/ci-agent-build.sh
-expect_jobs "the PE import reader, which that build runs" "true false true" scripts/pe-imports.sh
-expect_jobs "the PE import reader's test, which only the ops job runs" "false false true" scripts/test-pe-imports.sh
-expect_jobs "the check of the test database's version, which each job with the service runs" "true false true" scripts/ci-postgres-version.sh
-expect_jobs "that check's own test, which only the ops job runs" "false false true" scripts/test-ci-postgres-version.sh
-expect_jobs "sqlx's offline metadata" "true false false" .sqlx/query-0000.json
-expect_jobs "a migration" "true false false" crates/ownrmm-db/migrations/0001_platform.sql
-expect_jobs "the provisioning templates" "true false false" crates/ownrmm-db/provision/cluster.sql
+expect_jobs "the wire types reach rust, server, agent and web" "true true true true false" crates/ownrmm-proto/src/lib.rs
+expect_jobs "the workspace check is run by the Rust gate" "true false false false true" scripts/check-workspace.sh
+expect_jobs "the workspace check's own test" "true false false false true" scripts/test-check-workspace.sh
+expect_jobs "the sqlx metadata check is run by the Rust gate and console-server" "true true false false true" scripts/sqlx-prepare.sh
+expect_jobs "the installer of sqlx-cli is run by the Rust gate and console-server" "true true false false true" scripts/ci-install-sqlx-cli.sh
+expect_jobs "the toolchain installer every Rust, server and agent job runs" "true true true false true" scripts/ci-rust-toolchain.sh
+expect_jobs "the PE header reader the agent builds run" "false false true false true" scripts/pe-machine.sh
+expect_jobs "the PE header reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-machine.sh
+expect_jobs "the script the agent builds run" "false false true false true" scripts/ci-agent-build.sh
+expect_jobs "the PE import reader, which that build runs" "false false true false true" scripts/pe-imports.sh
+expect_jobs "the PE import reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-imports.sh
+expect_jobs "the check of the test database's version, which each job with the service runs" "true true false false true" scripts/ci-postgres-version.sh
+expect_jobs "that check's own test, which only the ops job runs" "false false false false true" scripts/test-ci-postgres-version.sh
 # Files outside crates/ that Rust code embeds: a test in the crate compares
 # each with the code, so the Rust gate answers for them too.
-expect_jobs "the tenancy spec, whose permission table authz.rs embeds" "true false false" docs/spec/multi-tenancy.md
-expect_jobs "the generated API types, which api.rs embeds" "true true false" web/src/lib/api/types.ts
-expect_jobs "the console's header list, which headers.rs embeds" "true true false" web/scripts/lib/security-headers.js
+expect_jobs "the tenancy spec, whose permission table authz.rs embeds" "true true false false false" docs/spec/multi-tenancy.md
+expect_jobs "the generated API types, which api.rs embeds" "true true false true false" web/src/lib/api/types.ts
+expect_jobs "the console's header list, which headers.rs embeds" "true true false true false" web/scripts/lib/security-headers.js
 expect_jobs "a spec no Rust code embeds is still prose" "$nothing" docs/spec/protocol.md
 # A document a web test reads: web/src/lib/design/tokens.spec.ts compares the
 # design document's tables with the console's tokens, so the web gate answers
 # for it. The scan of the Rust sources does not see a file a web test opens.
-expect_jobs "the design document, whose tables a web test compares with the tokens" "false true false" docs/design.md
-expect_jobs "areas add up across paths" "true true false" crates/ownrmm-cli/src/main.rs web/src/app.css README.md
-expect_jobs "prose beside code does not hide the code" "false false true" BUILD.md scripts/ci-filter.sh docs/schema.md
+expect_jobs "the design document, whose tables a web test compares with the tokens" "false false false true false" docs/design.md
+expect_jobs "areas add up across paths" "true true false true false" crates/ownrmm-cli/src/main.rs web/src/app.css README.md
+expect_jobs "server plus agent paths add up to both without web" "true true true false false" crates/ownrmm-server/src/main.rs crates/ownrmm-agent/src/main.rs
+expect_jobs "prose beside code does not hide the code" "false false false false true" BUILD.md scripts/ci-filter.sh docs/schema.md
 
 # Everything.
 expect_jobs "a workflow" "$everything" .github/workflows/ci.yml
@@ -115,7 +126,7 @@ expect_jobs "prose in a directory nobody classified" "$everything" tools/README.
 expect_jobs "an unknown path beside prose" "$everything" README.md mystery/file
 
 cases=$((cases + 1))
-if [[ "$("$FILTER" --all 2> /dev/null | tr '\n' ' ')" == "rust=true web=true ops=true " ]]; then
+if [[ "$("$FILTER" --all 2> /dev/null | tr '\n' ' ')" == "rust=true server=true agent=true web=true ops=true " ]]; then
   echo "ok    --all selects every job"
 else
   failures=$((failures + 1))
@@ -182,10 +193,10 @@ expect_base "--base at HEAD: nothing changed" "$first" "$nothing"
 second="$(commit_file "$REPO" docs/notes.md)"
 expect_base "--base: a prose commit" "$first" "$nothing"
 third="$(commit_file "$REPO" web/src/app.css)"
-expect_base "--base: a web commit" "$second" "false true false"
-expect_base "--base: several commits are read together" "$first" "false true false"
+expect_base "--base: a web commit" "$second" "false false false true false"
+expect_base "--base: several commits are read together" "$first" "false false false true false"
 commit_file "$REPO" BUILD.md > /dev/null
-expect_base "--base: a failing push is not forgotten by the prose push after it" "$second" "false true false"
+expect_base "--base: a failing push is not forgotten by the prose push after it" "$second" "false false false true false"
 expect_base "--base: prose since the last passing run" "$third" "$nothing"
 
 # The base is whatever GitHub's list of runs called the last to pass, and that
@@ -193,7 +204,7 @@ expect_base "--base: prose since the last passing run" "$third" "$nothing"
 # with 96b1677, though the run for 2c0692c, between them, had passed four
 # minutes earlier. An answer that is behind is an older commit of the same
 # history, so the comparison reads more commits and can only start more jobs.
-# Here: a Rust commit passes, a web commit follows, and the list still names
+# Here: a DB commit passes, a web commit follows, and the list still names
 # the commit before both.
 STALE="$SCRATCH/stale"
 mkdir -p "$STALE"
@@ -201,17 +212,17 @@ git_in "$STALE" init --quiet --initial-branch=main
 stale_listed="$(commit_file "$STALE" README.md)"
 stale_passed="$(commit_file "$STALE" crates/ownrmm-db/src/lib.rs)"
 commit_file "$STALE" web/src/app.css > /dev/null
-REPO="$STALE" expect_base "--base: the run that really passed last" "$stale_passed" "false true false"
-REPO="$STALE" expect_base "--base: a list of runs that is one run behind starts more jobs, never fewer" "$stale_listed" "true true false"
+REPO="$STALE" expect_base "--base: the run that really passed last" "$stale_passed" "false false false true false"
+REPO="$STALE" expect_base "--base: a list of runs that is one run behind starts more jobs, never fewer" "$stale_listed" "true true false true false"
 
 git_in "$REPO" mv web/src/app.css docs/app.css
 git_in "$REPO" commit --quiet -m "move a file out of web"
 moved="$(git_in "$REPO" rev-parse HEAD)"
-expect_base "--base: a file moved out of an area still counts for it" "$(git_in "$REPO" rev-parse "$moved~1")" "false true false"
+expect_base "--base: a file moved out of an area still counts for it" "$(git_in "$REPO" rev-parse "$moved~1")" "false false false true false"
 added="$(commit_file "$REPO" crates/ownrmm-db/src/lib.rs)"
 git_in "$REPO" rm --quiet crates/ownrmm-db/src/lib.rs
 git_in "$REPO" commit --quiet -m "delete a source file"
-expect_base "--base: a deleted source file counts" "$added" "true false false"
+expect_base "--base: a deleted source file counts" "$added" "true true false false false"
 
 expect_base "--base: no earlier run" "" "$everything"
 expect_base "--base: the all-zero id of a new branch" "0000000000000000000000000000000000000000" "$everything"
@@ -779,9 +790,9 @@ job mixed: cannot tell which areas start this job" \
   "$(job_scripts_without_their_job "$RUNS")"
 
 # The console's real-server tests are about the server and the console
-# together, so the job that runs them starts when either side changed. The
-# workflow is read as it is: the job that runs `pnpm e2e:server` has exactly
-# that condition.
+# together, so the job that runs them starts when either side changed (and not
+# on agent-only changes). The workflow is read as it is: the job that runs
+# `pnpm e2e:server` has exactly that condition.
 cases=$((cases + 1))
 condition="$(perl -e '
   my ($job, %if, %runs);
@@ -793,14 +804,36 @@ condition="$(perl -e '
   }
   print join("\n", map { "$_: " . ($if{$_} // "always") } sort keys %runs), "\n";
 ' < "$ROOT/.github/workflows/ci.yml")"
-want_condition="console-server: needs.filter.outputs.rust == 'true' || needs.filter.outputs.web == 'true'"
+want_condition="console-server: needs.filter.outputs.server == 'true' || needs.filter.outputs.web == 'true'"
 if [[ "$condition" == "$want_condition" ]]; then
-  echo "ok    the console's real-server tests start when the filter says rust or web"
+  echo "ok    the console's real-server tests start when the filter says server or web"
 else
   failures=$((failures + 1))
-  echo "FAIL  the console's real-server tests start when the filter says rust or web"
+  echo "FAIL  the console's real-server tests start when the filter says server or web"
   echo "      wanted: $want_condition"
   echo "      got:    ${condition//$'\n'/$'\n'              }"
+fi
+
+# The Windows agent builds start on agent changes, not server-only changes.
+cases=$((cases + 1))
+agent_condition="$(perl -e '
+  my ($job, %if, %runs);
+  while (my $line = <STDIN>) {
+    $job = $1 if $line =~ /^  ([A-Za-z0-9_-]+):\s*$/;
+    next unless defined $job;
+    $if{$job} = $1 if $line =~ /^    if:\s*(.*?)\s*$/;
+    $runs{$job} = 1 if $line =~ m{^\s+run:\s+\./scripts/ci-agent-build\.sh\b};
+  }
+  print join("\n", map { "$_: " . ($if{$_} // "always") } sort keys %runs), "\n";
+' < "$ROOT/.github/workflows/ci.yml")"
+want_agent_condition="agent-windows: needs.filter.outputs.agent == 'true'"
+if [[ "$agent_condition" == "$want_agent_condition" ]]; then
+  echo "ok    the Windows agent builds start when the filter says agent"
+else
+  failures=$((failures + 1))
+  echo "FAIL  the Windows agent builds start when the filter says agent"
+  echo "      wanted: $want_agent_condition"
+  echo "      got:    ${agent_condition//$'\n'/$'\n'              }"
 fi
 
 # The workflow check, which the ops job runs, reads files outside scripts/:

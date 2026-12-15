@@ -1,0 +1,88 @@
+# Working on `ownrmm-agent` (and `ownrmm-agent-core`)
+
+Scoped manual for `crates/ownrmm-agent/` and `crates/ownrmm-agent-core/` (TLS 1.3 transport, agent loop, job engine, Windows `LocalSystem` backend, local Windows pre-push checks and lab VM workflow). Read the root [AGENTS.md](../../AGENTS.md) first.
+
+## Commands
+
+On a developer's machine the agent runs without privilege, against a local server, with the simulated driver, and never enforces anything on the machine you are sitting at (`P1.5`). The agent has no plaintext mode in any build, so a local run uses a development CA certificate with the `dev-ca` feature (never enabled in release builds, `PR-3`):
+
+```sh
+cargo run -p ownrmm-agent --locked -- probe             # default: TLS 1.3 ClientHello self-check (CI)
+cargo run -p ownrmm-agent --locked -- self-check        # offline core loop, store and simulated driver check
+
+# Unprivileged simulated agent against a local TLS 1.3 reverse proxy in front of ownrmm-server (dev-ca only):
+OWNRMM_ENROLL_TOKEN=ownrmm-enroll-v1.<token> \
+  cargo run -p ownrmm-agent --locked --features dev-ca -- simulated \
+    --origin agent.localhost --port 8443 --connect 127.0.0.1:8443 \
+    --dev-ca /path/to/dev-ca.der --state-dir artifacts/sim-agent
+
+# Deliberate local identity reset after a server restore forgot the device (Q-55, PR-133):
+cargo run -p ownrmm-agent --locked --features dev-ca -- simulated \
+  --origin agent.localhost --port 8443 --connect 127.0.0.1:8443 \
+  --dev-ca /path/to/dev-ca.der --state-dir artifacts/sim-agent --reset-identity
+
+# Reproducible 120-second release idle CPU and memory baseline against real ownrmm-server (TM-41, docs/security.md §17):
+cargo build --release --locked -p ownrmm-agent --features dev-ca
+OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test OWNRMM_TEST_DATABASE_REQUIRED=1 \
+  OWNRMM_MEASURE_AGENT_IDLE=1 OWNRMM_IDLE_DURATION_S=120 \
+  cargo test -p ownrmm-agent-core --locked p1_5_tm_41_measure_simulated_agent_idle_baseline -- --ignored --nocapture
+```
+
+### Local Windows compile/clippy check (on macOS or Linux, before pushing)
+
+Run `./scripts/check-windows-agent.sh` before pushing any change to `crates/ownrmm-agent/` or `crates/ownrmm-agent-core/`:
+
+```sh
+./scripts/check-windows-agent.sh
+```
+
+- Requires the `x86_64-pc-windows-msvc` rustup target (`rustup target add x86_64-pc-windows-msvc`) and `jq`.
+- Runs `SQLX_OFFLINE=true cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` over `ownrmm-proto`, `ownrmm-policy`, `ownrmm-agent-core` and `ownrmm-agent` (default features and `--features dev-ca`), using Cargo's `[target.<triple>.<links>]` build-script override to skip only `aws-lc-sys`'s C/assembly build while keeping full Windows Rust/Win32 checking intact.
+- Catches `#[cfg(windows)]` syntax, type, trait, borrow-checker, dead-code and clippy errors in `src/os/windows/` and `tests.rs` locally in seconds before pushing to Windows CI.
+- **What it does not replace:** compiling `aws-lc-sys` C/assembly, linking `.exe`, and executing Windows runtime tests still require native Windows (CI's `Rust gate (Windows)` / `Agent build` and lab VMs).
+
+### Windows lab VM workflow (`scripts/lab-windows.sh`)
+
+`scripts/lab-windows.sh` automates fetching CI-built `+crt-static` Windows executables, pushing them via `scp -O` (compatible with Windows 10 Win32-OpenSSH as well as Windows 11 and Server 2019), resetting Hyper-V checkpoints, and checking clean VM state. It accepts every host alias, VM name and checkpoint via CLI flags or environment variables — **never hardcode lab aliases, hostnames, IPs or usernames anywhere in the repository**.
+
+```sh
+./scripts/lab-windows.sh fetch [--run <id>] [--out artifacts/lab-builds]
+./scripts/lab-windows.sh push <vm-ssh-alias> <local-exe> <remote-path>
+./scripts/lab-windows.sh reset <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
+./scripts/lab-windows.sh check-clean <vm-ssh-alias>
+```
+
+## Agent invariants
+
+- **One codebase.** No fork per Windows version and no `cfg` for one: the agent finds out what the machine can do at run time and reports it (D-9).
+- **Capabilities, not errors.** A feature the machine lacks is reported as not applicable with the reason. An error means something that should have worked did not.
+- **Fail safe.** When the agent cannot reach the server, cannot verify something or does not understand a message, it keeps its last verified policy and does nothing new. It never weakens a protection because it is unsure.
+- **TLS or nothing.** The agent has no plaintext mode and no switch that skips certificate checks, in any build. Tests use a development certificate.
+- **Small and quiet.** The agent has a memory and CPU budget set by measurement (`P1.5`), does not poll in a tight loop, and backs off with jitter.
+- **Child processes are contained.** A timeout ends the whole process tree (a Job Object on Windows), output is capped, and handles are not inherited.
+- **Files are written atomically** (a temporary file, a sync, a rename) into a directory only the service account can write.
+- **Never run an enforcing agent on a machine you are not prepared to rebuild.** On a developer's machine the agent runs without privilege with the simulated driver. Real backends run on CI runners and lab machines.
+- **Higher dependency bar.** Every crate in the agent's dependency tree runs as `SYSTEM` on every endpoint: each direct dependency of `ownrmm-agent-core` or `ownrmm-agent` gets a justification line in `licenses/agent-dependencies.md`, the tree is kept as small as the work allows, and `scripts/check-workspace.sh` forbids OS TLS stacks (`native-tls`, `openssl`, `schannel`, `security-framework`, `rustls-native-certs`, `rustls-platform-verifier`), `ownrmm-db`, `sqlx`, `ownrmm-server`, `p256` and `rsa`.
+- **`unsafe` and OS `cfg` live only under `crates/ownrmm-agent/src/os/`.** Every `unsafe` block has a `// SAFETY:` comment and wraps each foreign call in a safe function. `ownrmm-agent/Cargo.toml` repeats `[workspace.lints]` with `unsafe_code = "deny"` as the only difference; keep both tables in step.
+
+## Windows invariants
+
+- **The C runtime is linked statically,** so the agent needs no redistributable installed (R-2). `.cargo/config.toml` sets `+crt-static` for both Windows targets, for every build, and CI reads each agent executable's import table and fails on a runtime DLL (`scripts/pe-imports.sh --no-c-runtime`; `P1.5a`). An environment that sets `RUSTFLAGS` replaces those flags: never set it for a build that ships. `scripts/ci-agent-build.sh --dynamic-crt` does it once, on purpose, to build the executable the check must refuse. `P1.6` repeats the proof on lab machines.
+- **Prefer the operating system's own interface to starting PowerShell.** Where Windows offers COM or WMI for a task, use it: it is typed, faster, and does not depend on the PowerShell version. Starting a PowerShell process for the agent's own work is the fallback, and the spec says why.
+- **A script's parameters reach PowerShell and `cmd` through the environment, never the command line.** Windows hands a child one command-line string, and no quoting is safe for every interpreter (`docs/spec/protocol.md`, PR-135). The agent starts an interpreter from a fixed absolute path and never searches `PATH` for one (PR-138).
+- **Anything the agent itself runs through PowerShell must work on Windows PowerShell 5.1,** which every supported Windows ships with. PowerShell 7 may be absent from an endpoint.
+- **COM runs on its own thread** with an explicit apartment, timeouts and cancellation.
+- **The service's files are a security boundary.** The program, its configuration and its key are writable only by `SYSTEM` and Administrators. The service path is quoted. Nothing is loaded from a directory a standard user can write.
+- **Time is stored in UTC with the device's zone beside it.** Maintenance windows are computed in the device's local time by a pure function with the clock passed in.
+
+## Testing pitfalls
+
+- **CI's Windows runners are Windows Server, run as an administrator, and have Defender and Windows Update set up by the image.** A Defender or update test that passes there proves the code path, not the behaviour of a Windows 10 or 11 workstation. Lab machines prove that.
+- **A test never changes the security posture of the machine it runs on** unless that machine is a lab machine and the test says so by an environment variable. A test that turns off real-time protection on a developer's laptop is a bug in the test.
+- **Windows PowerShell 5.1 is not PowerShell 7.** A script the agent runs that has only been tried under `pwsh` has not been tested.
+- **Line endings, path separators and command-line length differ on Windows.** Trim input with `trim()`, build paths with `Path::join`, and remember the 32,767-character command-line limit.
+- **A build of the whole workspace gives a shared crate the features every member asks of it.** After `P1.2n`, `cargo build --workspace` compiles `signature` and `crypto-common` with `rand_core`, and `digest`, `sha2`, `block-buffer` and `hybrid-array` with `zeroize`, because the server's crates ask for them, and links those copies into the agent too (`cargo tree --workspace -e no-dev,features`). `scripts/check-workspace.sh` reads each crate's own tree. Build an agent that is measured or shipped with `-p ownrmm-agent`, as CI's agent job does: that tree was the same line for line before and after the pin.
+- **Code that only a `#[cfg(unix)]` test uses is dead code on Windows,** and `-D warnings` fails CI's Windows job on it. Put the helpers and their imports in a `#[cfg(unix)]` module. Check before pushing with `./scripts/check-windows-agent.sh` (or `SQLX_OFFLINE=true cargo clippy -p <crate> --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings` for pure/non-`aws-lc-sys` crates).
+- **A Windows program built against the C runtime's DLLs imports the Universal CRT as `api-ms-win-crt-*.dll`, and never names `ucrtbase.dll`.** `api-ms-win-core-*.dll` is Windows itself. A check for runtime imports that looks for `ucrtbase.dll` and `vcruntime*.dll` alone misses most of them (`P1.5a`).
+- **On macOS/BSD, a `TcpStream` accepted from a nonblocking `TcpListener` inherits `O_NONBLOCK`.** Explicitly call `set_nonblocking(false)` before running a synchronous TLS handshake on an accepted socket (`P1.5`).
+- **`aws-lc-sys` on Windows x86-64 needs NASM** because `.cargo/config.toml` sets `AWS_LC_SYS_PREBUILT_NASM=0` (Q-92).

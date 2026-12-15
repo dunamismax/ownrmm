@@ -9,14 +9,14 @@ set -euo pipefail
 #   scripts/ci-filter.sh --all           every job
 #   scripts/ci-filter.sh --explain       prints the rule each path on standard input matched
 #
-# It prints three lines, `rust=`, `web=` and `ops=`, each `true` or `false`:
+# It prints five lines, `rust=`, `server=`, `agent=`, `web=` and `ops=`, each
+# `true` or `false`:
 #
-#   rust   the Rust gate on Linux, Windows and macOS, and the Windows agent builds
-#   web    the web gate
-#   ops    shellcheck, actionlint, and the checks of the workflows themselves
-#
-# The console's real-server tests start when either `rust` or `web` is true:
-# they run the server and the console together, so they have no line of their own.
+#   rust    the Rust gate on Linux, Windows and macOS
+#   server  server/CLI/DB changes: starts the console's real-server tests (alongside `web`)
+#   agent   agent/agent-core/shared-agent changes: starts the three Windows agent builds
+#   web     the web gate (`web/` and `site/`) and the console's real-server tests
+#   ops     shellcheck, actionlint, and the checks of the workflows themselves
 #
 # It fails safe. A path no rule names, a base commit that is missing or is not
 # an ancestor of HEAD, a comparison that git cannot make, and a change to the
@@ -47,40 +47,42 @@ classify() {
     # for it wherever it sits. These rules come first: every later rule would
     # call the file prose or web. scripts/test-ci-filter.sh reads the Rust
     # sources and fails while an embedded file has no rule that names rust.
-    docs/spec/multi-tenancy.md) echo rust ;;                  # crates/ownrmm-server/src/authz.rs
-    web/src/lib/api/types.ts) echo "rust web" ;;              # crates/ownrmm-proto/src/api.rs
-    web/scripts/lib/security-headers.js) echo "rust web" ;;   # crates/ownrmm-server/src/headers.rs
+    docs/spec/multi-tenancy.md) echo "rust server" ;;                # crates/ownrmm-server/src/authz.rs
+    web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs
+    web/scripts/lib/security-headers.js) echo "rust server web" ;;   # crates/ownrmm-server/src/headers.rs
     # A document a web test reads: it compares the design document's tables with
     # the console's tokens, so the web gate answers for it. Before `docs/*`, which
     # would call it prose. Nothing scans for this: a test that opens another file
     # outside web/ needs its own rule here.
-    docs/design.md) echo web ;;                               # web/src/lib/design/tokens.spec.ts
+    docs/design.md) echo web ;;                                      # web/src/lib/design/tokens.spec.ts
     # The pin files that scripts/check-workflows.sh compares the workflows with,
     # in the ops job, beside the gate each belongs to. scripts/test-ci-filter.sh
     # runs that check in a tree of the files that start the ops job, and fails
     # while it reads any other.
-    rust-toolchain.toml) echo "rust ops" ;;
+    rust-toolchain.toml) echo "rust server agent ops" ;;
     web/.node-version | web/package.json) echo "web ops" ;;
     # The working manuals, wherever they sit, and the documents no job reads.
     AGENTS.md | */AGENTS.md | LICENSE | docs/* | licenses/*) echo prose ;;
     # What decides how every job runs or what every checkout holds.
     .github/* | .gitattributes | .gitignore) echo everything ;;
-    # The wire types generate web/src/lib/api/, so a change there is a change to both sides.
-    crates/ownrmm-proto/*) echo "rust web" ;;
+    # Shared wire contract: reaches server, agent and console.
+    crates/ownrmm-proto/*) echo "rust server agent web" ;;
+    # Shared policy crate: used by both server and agent.
+    crates/ownrmm-policy/*) echo "rust server agent" ;;
+    # Agent-only crates: do not trigger `console-server`.
+    crates/ownrmm-agent/* | crates/ownrmm-agent-core/*) echo "rust agent" ;;
+    # Server/CLI/DB crates and sqlx metadata: do not trigger Windows `agent-windows`.
+    crates/ownrmm-server/* | crates/ownrmm-cli/* | crates/ownrmm-db/* | .sqlx/*) echo "rust server" ;;
+    # Any other crate directory and workspace-wide Rust configuration.
     # .cargo/config.toml decides how every crate is compiled and linked: the
     # Windows builds' static C runtime is there.
-    crates/* | .sqlx/* | .cargo/* | Cargo.toml | Cargo.lock | rustfmt.toml | clippy.toml) echo rust ;;
-    # Scripts the Rust jobs run. scripts/test-ci-filter.sh reads the workflows
+    crates/* | .cargo/* | Cargo.toml | Cargo.lock | rustfmt.toml | clippy.toml) echo "rust server agent" ;;
+    # Scripts the CI jobs run. scripts/test-ci-filter.sh reads the workflows
     # and fails while a job runs a script that would not start it.
+    scripts/ci-rust-toolchain.sh) echo "rust server agent ops" ;;
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
-    scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh) echo "rust ops" ;;
-    scripts/ci-rust-toolchain.sh | scripts/pe-machine.sh) echo "rust ops" ;;
-    # The agent builds' script, and the two readers of a Windows executable it runs.
-    scripts/ci-agent-build.sh | scripts/pe-imports.sh) echo "rust ops" ;;
-    # Run by the Rust gate and by the console's real-server tests, wherever a job
-    # has the PostgreSQL service. Those tests start on rust or on web, so a rule
-    # that names rust starts both jobs.
-    scripts/ci-postgres-version.sh) echo "rust ops" ;;
+    scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh | scripts/ci-postgres-version.sh) echo "rust server ops" ;;
+    scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh) echo "agent ops" ;;
     web/* | site/*) echo web ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.
@@ -91,11 +93,15 @@ classify() {
 }
 
 rust=false
+server=false
+agent=false
 web=false
 ops=false
 
 select_all() {
   rust=true
+  server=true
+  agent=true
   web=true
   ops=true
 }
@@ -122,6 +128,8 @@ note_path() {
       for job in $rule; do
         case "$job" in
           rust) rust=true ;;
+          server) server=true ;;
+          agent) agent=true ;;
           web) web=true ;;
           ops) ops=true ;;
           *) fail "classify() named an unknown job '$job' for $path" ;;
@@ -192,5 +200,5 @@ case "$mode" in
 esac
 
 if [[ "$explain" == false ]]; then
-  printf 'rust=%s\nweb=%s\nops=%s\n' "$rust" "$web" "$ops"
+  printf 'rust=%s\nserver=%s\nagent=%s\nweb=%s\nops=%s\n' "$rust" "$server" "$agent" "$web" "$ops"
 fi

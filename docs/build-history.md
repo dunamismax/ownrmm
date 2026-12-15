@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-15 (repo velocity & de-bloat refactor)
+
+**2026-12-15 · CI fixes (`P1.6c` Windows delete-pending + `webkit-phone` `jobs-server`) and `P1.9b` closed on `ubuntu-vm`.**
+
+- Checked CI run `49458586494` on `03bcc62`: 6/8 jobs passed (`Rust gate (Linux)`, `Rust gate (macOS)`, all three Windows `Agent build` jobs, and 20/21 Windows tests); fixed both remaining failures.
+- **Windows `TM-40` delete-pending test (`crates/ownrmm-agent/src/os/windows/tests.rs`):** On Windows Server 2025, `DeleteFileW` uses POSIX unlink semantics when a handle shares delete access, freeing the filename immediately while marking the open handle `DeletePending`. Updated `p1_6c_tm_40_file_pending_deletion_is_detected_and_handled_without_corruption` to exercise both classic Win32 `SetFileInformationByHandle(FileDispositionInfo)` delete-pending (verifying `DeletePending` detection, clean read refusal, `InterruptedReplace`, zero leftover `.tmp` files, and recovery after handle close) and modern `DeleteFileW` (`DeletePending` detection + corruption-free atomic replace).
+- **WebKit `jobs-server` console-error race (`web/src/routes/jobs/[tenantId]/[jobId]/+page.svelte`, `web/e2e/jobs-server.e2e.ts`):** Skipped redundant `onJobEnded` `loadJob` refreshes when `job` is already final or the component is destroyed, avoided refetching already-loaded tenant/device metadata during quiet refreshes, asserted `refusal_reason` (`unsupported`) populates before navigating away, and awaited settled fetches before full-page navigation or tab close (6/6 on `webkit`/`webkit-phone` + 155/155 across all 5 browsers with `OWNRMM_E2E_STACK_REQUIRED=1`).
+- **`P1.9b` closed on `ubuntu-vm`:** Extended `deploy/check-backup-separation.sh` to match shell globs in `paths.txt` and `secrets.txt`, then verified `/var/lib/ownrmm-keys/sealing.env` (`0700`/`0600 root:root`, disposable synthetic marker removed cleanly afterwards) on `ubuntu-vm` against live `ubuntu-vm-backup` (`da7073a`): unchanged `bin/coverage` output, zero `paths.txt` glob or `/etc`/`/root` collector hits, `check-backup-separation.sh` pass across live config + 5 archive/inventory targets, and failing negative leak check. Moved `P1.9b` to `docs/build-history.md`; passed full local Rust, ops (`shellcheck`, `actionlint`, `check-workflows.sh`, `test-ci-filter.sh` 94/94, `./deploy/verify-isolated-recovery.sh`), and 5-browser `web/` gates. **Next:** confirm CI green on `Rust gate (Windows)` and `Console against a real server`, then proceed with `P1.6d`/`P1.6g` (and lab VM verification for `P1.6c`).
+
 ## Handoff moved from `BUILD.md` on 2026-12-15 (after `P1.6g` closed)
 
 **2026-12-15 · `P1.6c` (partial — awaiting Windows CI + lab VMs): Windows `LocalSystem` SCM service, ACL/reparse-point custody, DPAPI key protection, delete-pending handling, handle/listening-port inspection, and restart throttling implemented.**

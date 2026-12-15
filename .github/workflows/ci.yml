@@ -44,6 +44,8 @@ jobs:
       actions: read
     outputs:
       rust: ${{ steps.decide.outputs.rust }}
+      server: ${{ steps.decide.outputs.server }}
+      agent: ${{ steps.decide.outputs.agent }}
       web: ${{ steps.decide.outputs.web }}
       ops: ${{ steps.decide.outputs.ops }}
     steps:
@@ -250,7 +252,7 @@ jobs:
   agent-windows:
     name: Agent build (${{ matrix.target }}, on ${{ matrix.os }})
     needs: filter
-    if: needs.filter.outputs.rust == 'true'
+    if: needs.filter.outputs.agent == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -307,7 +309,7 @@ jobs:
   console-server:
     name: Console against a real server
     needs: filter
-    if: needs.filter.outputs.rust == 'true' || needs.filter.outputs.web == 'true'
+    if: needs.filter.outputs.server == 'true' || needs.filter.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -400,6 +402,12 @@ jobs:
       - name: Build the server and the operator tool
         run: cargo build --locked -p ownrmm-server -p ownrmm-cli
 
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('web/pnpm-lock.yaml') }}
+
       - name: Install the browsers
         working-directory: web
         run: pnpm exec playwright install --with-deps
@@ -473,6 +481,12 @@ jobs:
 
       - name: pnpm build
         run: pnpm build
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('web/pnpm-lock.yaml') }}
 
       - name: Install the browsers
         run: pnpm exec playwright install --with-deps
