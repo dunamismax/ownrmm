@@ -230,7 +230,7 @@ fn collect_hardware_with_bitlocker_cap() -> (HardwareInventory, Capability) {
 // SMBIOS, BIOS, CPU, Memory
 // ---------------------------------------------------------------------------------------------------------
 
-fn read_smbios_data() -> Option<SmbiosData> {
+pub(crate) fn read_smbios_data() -> Option<SmbiosData> {
     // SAFETY: passing null buffer queries the required byte length of the raw SMBIOS table.
     let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, ptr::null_mut(), 0) };
     if needed < 8 || (needed as usize) > MAX_SMBIOS_TABLE_BYTES {
@@ -350,7 +350,7 @@ fn read_core_counts() -> Option<(u32, u32)> {
     if physical_cores > 0 && logical_cores > 0 { Some((physical_cores, logical_cores)) } else { None }
 }
 
-fn collect_cpu_info(smbios: Option<&SmbiosData>) -> Observed<CpuInfo> {
+pub(crate) fn collect_cpu_info(smbios: Option<&SmbiosData>) -> Observed<CpuInfo> {
     const CPU0_KEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
     let arch = read_native_arch();
 
@@ -412,7 +412,7 @@ fn collect_cpu_info(smbios: Option<&SmbiosData>) -> Observed<CpuInfo> {
     })
 }
 
-fn collect_memory_info(smbios: Option<&SmbiosData>) -> Observed<MemoryInfo> {
+pub(crate) fn collect_memory_info(smbios: Option<&SmbiosData>) -> Observed<MemoryInfo> {
     let mut phys_kib: u64 = 0;
     // SAFETY: `phys_kib` is a valid output pointer.
     let got_phys = unsafe { GetPhysicallyInstalledSystemMemory(&mut phys_kib) } != 0 && phys_kib > 0;
@@ -780,7 +780,7 @@ fn probe_tbs_device_info() -> TbsProbe {
     }
 }
 
-fn collect_tpm_info() -> Observed<TpmInfo> {
+pub(crate) fn collect_tpm_info() -> Observed<TpmInfo> {
     let tbs = probe_tbs_device_info();
 
     let wmi_res = wmi::query_rows(
@@ -871,7 +871,7 @@ fn collect_tpm_info() -> Observed<TpmInfo> {
     }
 }
 
-fn collect_firmware_info() -> Observed<FirmwareInfo> {
+pub(crate) fn collect_firmware_info() -> Observed<FirmwareInfo> {
     let mut fw_type: FIRMWARE_TYPE = 0;
     // SAFETY: `fw_type` is a valid output pointer.
     let ok = unsafe { GetFirmwareType(&mut fw_type) } != 0;

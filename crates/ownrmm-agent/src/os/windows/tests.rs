@@ -1821,7 +1821,72 @@ fn p1_6d_unloaded_profile_ntuser_hive_inspection_reads_real_and_synthetic_hives_
 }
 
 #[test]
-fn p1_6d_collect_inventory_facade_supports_all_six_implemented_sections_independently() {
+fn p1_6e_collect_readiness_inventory_matches_host_invariants_and_is_hash_and_handle_stable() {
+    use ownrmm_proto::inventory::{EsuStatus, InventorySection, ReadinessCheckStatus, TriState};
+
+    use super::inspect::current_process_handle_count;
+    use super::inventory_readiness::collect_readiness_inventory;
+    use crate::os::inventory_parse::contains_product_key_pattern;
+    use crate::os::inventory_readiness_parse::finalize_readiness_section;
+
+    let _exclusive = handle_measurement_exclusive();
+
+    // Warm up COM/WMI + registry once so steady-state handle checks reflect collection itself.
+    let warmup = collect_readiness_inventory(None);
+    let warmup_fin = finalize_readiness_section(warmup).expect("warmup readiness finalization");
+    assert_eq!(warmup_fin.section, InventorySection::Readiness);
+
+    let handles_before = current_process_handle_count().expect("handles before readiness");
+    let rd1 = collect_readiness_inventory(None);
+    let rd2 = collect_readiness_inventory(None);
+    let handles_after = current_process_handle_count().expect("handles after readiness");
+
+    // No handle leaks across back-to-back readiness collections (allow small COM/WMI pool jitter).
+    assert!(
+        handles_after <= handles_before.saturating_add(16),
+        "readiness collector leaked handles: before={handles_before}, after={handles_after}"
+    );
+
+    let fin1 = finalize_readiness_section(rd1.clone()).expect("first readiness finalization");
+    let fin2 = finalize_readiness_section(rd2).expect("second readiness finalization");
+    assert_eq!(fin1.section_sha256, fin2.section_sha256, "readiness canonical hash must be deterministic");
+    assert_eq!(fin1.canonical_bytes, fin2.canonical_bytes);
+
+    // IN-12: canonical readiness JSON must never contain any 5x5 Windows or ESU product key pattern.
+    let json_text = String::from_utf8(fin1.canonical_bytes.clone()).expect("canonical UTF-8");
+    assert!(!contains_product_key_pattern(&json_text), "readiness JSON leaked a product key pattern");
+
+    // IN-11 consistency invariants on the live Windows host:
+    if rd1.windows_11.applicable {
+        assert_eq!(rd1.windows_11.eligible, rd1.windows_11.checks.derive_eligible());
+        for check in [
+            &rd1.windows_11.checks.tpm_2_0,
+            &rd1.windows_11.checks.uefi_secure_boot,
+            &rd1.windows_11.checks.cpu_supported,
+            &rd1.windows_11.checks.memory_4gib,
+            &rd1.windows_11.checks.storage_64gb,
+        ] {
+            assert_ne!(check.status, ReadinessCheckStatus::NotApplicable);
+        }
+    } else {
+        assert_eq!(rd1.windows_11.eligible, TriState::NotApplicable);
+        assert!(matches!(rd1.windows_11.detail.as_deref(), Some("already_windows_11" | "windows_server")));
+    }
+
+    if !rd1.esu.applicable {
+        assert_eq!(rd1.esu.status, EsuStatus::NotApplicable);
+        assert_eq!(rd1.esu.licensed_year, None);
+        assert_eq!(rd1.esu.activation_id, None);
+    }
+
+    if matches!(rd1.secure_boot_2023.firmware_capable, TriState::No | TriState::NotApplicable) {
+        assert_ne!(rd1.secure_boot_2023.certificates_present, TriState::Yes);
+    }
+    assert_ne!(rd1.secure_boot_2023.error_code, Some(0));
+}
+
+#[test]
+fn p1_6e_collect_inventory_facade_supports_all_seven_sections_independently() {
     use ownrmm_proto::inventory::InventorySection;
 
     let _shared = handle_activity_shared();
@@ -1833,20 +1898,28 @@ fn p1_6d_collect_inventory_facade_supports_all_six_implemented_sections_independ
         InventorySection::Accounts,
         InventorySection::Software,
         InventorySection::Services,
+        InventorySection::Readiness,
     ])
-    .expect("collect-inventory facade must succeed for all six P1.6d sections");
-    assert_eq!(all.len(), 6);
+    .expect("collect-inventory facade must succeed for all seven inventory sections");
+    assert_eq!(all.len(), 7);
     assert_eq!(all[0].section, InventorySection::Hardware);
     assert_eq!(all[1].section, InventorySection::Os);
     assert_eq!(all[2].section, InventorySection::Network);
     assert_eq!(all[3].section, InventorySection::Accounts);
     assert_eq!(all[4].section, InventorySection::Software);
     assert_eq!(all[5].section, InventorySection::Services);
+    assert_eq!(all[6].section, InventorySection::Readiness);
 
     // Every section produces a distinct domain-separated SHA-256 digest.
     let hashes: std::collections::BTreeSet<_> = all.iter().map(|s| s.section_sha256).collect();
-    assert_eq!(hashes.len(), 6, "all six inventory sections must have distinct domain-separated hashes");
+    assert_eq!(hashes.len(), 7, "all seven inventory sections must have distinct domain-separated hashes");
 
-    // `readiness` belongs to P1.6e and still fails cleanly with an explicit error.
-    assert!(crate::os::collect_inventory(&[InventorySection::Readiness]).is_err());
+    // Standalone `readiness` collection matches cached-hardware `all` collection byte-for-byte.
+    let standalone = crate::os::collect_inventory(&[InventorySection::Readiness])
+        .expect("standalone readiness collection must succeed");
+    assert_eq!(standalone.len(), 1);
+    assert_eq!(
+        standalone[0].section_sha256, all[6].section_sha256,
+        "standalone readiness hash must match cached-hardware readiness hash"
+    );
 }

@@ -6,6 +6,7 @@
 pub mod config;
 pub mod inventory_net_accounts_parse;
 pub mod inventory_parse;
+pub mod inventory_readiness_parse;
 pub mod inventory_software_services_parse;
 pub mod process_env;
 pub mod service_path;
@@ -200,6 +201,32 @@ pub fn self_check_portable() -> Result<(), String> {
         inventory_software_services_parse::finalize_services_section(ownrmm_proto::inventory::ServicesInventory {
             services: ownrmm_proto::inventory::Observed::ok(Vec::new()),
         })?;
+    let _rd = inventory_readiness_parse::finalize_readiness_section(ownrmm_proto::inventory::ReadinessInventory {
+        windows_11: inventory_readiness_parse::evaluate_windows_11_readiness(
+            &inventory_readiness_parse::Windows11HardwareInputs {
+                os_kind: inventory_readiness_parse::WindowsOsKind::Windows11Client,
+                tpm: ownrmm_proto::inventory::Observed::not_applicable(None),
+                firmware: ownrmm_proto::inventory::Observed::not_applicable(None),
+                cpu: ownrmm_proto::inventory::Observed::not_applicable(None),
+                cpu_is_64_bit: None,
+                intel_platform_id: None,
+                arm_v81_atomics_api: None,
+                arm_cp_4030: None,
+                system_model: None,
+                memory: ownrmm_proto::inventory::Observed::not_applicable(None),
+                storage: inventory_readiness_parse::SystemStorageProbe::Unavailable { detail: String::new() },
+            },
+        ),
+        esu: inventory_readiness_parse::evaluate_esu_readiness(
+            inventory_readiness_parse::WindowsOsKind::Windows11Client,
+            &inventory_readiness_parse::EsuQueryOutcome::Rows(Vec::new()),
+        ),
+        secure_boot_2023: inventory_readiness_parse::evaluate_secure_boot_2023_readiness(
+            &ownrmm_proto::inventory::Observed::not_applicable(None),
+            &inventory_readiness_parse::UefiDbProbeOutcome::Skipped,
+            &inventory_readiness_parse::SecureBootServicingProbe::default(),
+        ),
+    })?;
     Ok(())
 }
 
@@ -325,29 +352,13 @@ pub fn verify_scripts(
     Err("`verify-scripts` is supported only on Windows".to_owned())
 }
 
-/// Collects, canonicalizes, validates, and hashes the requested Windows inventory sections (`P1.6d`).
+/// Collects, canonicalizes, validates, and hashes the requested Windows inventory sections (`P1.6d`, `P1.6e`).
 #[cfg(windows)]
 pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedSection>, String> {
     use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
 
     let want_hw = sections.contains(&InventorySection::Hardware);
     let want_os = sections.contains(&InventorySection::Os);
-    for &section in sections {
-        if !matches!(
-            section,
-            InventorySection::Hardware
-                | InventorySection::Os
-                | InventorySection::Network
-                | InventorySection::Accounts
-                | InventorySection::Software
-                | InventorySection::Services
-        ) {
-            return Err(format!(
-                "inventory section `{}` is not yet implemented on Windows (P1.6d covers `hardware`, `os`, `network`, `accounts`, `software`, and `services`; `readiness` arrives in P1.6e)",
-                section.as_str()
-            ));
-        }
-    }
     let mono = windows::driver::WindowsMonotonicClock;
     let boot_time_ms = SystemWallClock.unix_ms().saturating_sub(mono.now_ms());
 
@@ -390,7 +401,10 @@ pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedS
                 let svc = windows::inventory_software_services::collect_services_inventory();
                 out.push(inventory_software_services_parse::finalize_services_section(svc)?);
             }
-            _ => {}
+            InventorySection::Readiness => {
+                let rd = windows::inventory_readiness::collect_readiness_inventory(hw_opt.as_ref());
+                out.push(inventory_readiness_parse::finalize_readiness_section(rd)?);
+            }
         }
     }
     Ok(out)

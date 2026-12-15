@@ -438,20 +438,21 @@ fn parse_collect_inventory_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
-    const IMPLEMENTED_SECTIONS: [InventorySection; 6] = [
+    const IMPLEMENTED_SECTIONS: [InventorySection; 7] = [
         InventorySection::Hardware,
         InventorySection::Os,
         InventorySection::Network,
         InventorySection::Accounts,
         InventorySection::Software,
         InventorySection::Services,
+        InventorySection::Readiness,
     ];
     let mut sections: Vec<InventorySection> = Vec::new();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "--section" => {
                 let val = iter.next().ok_or_else(|| {
-                    "--section requires `hardware`, `os`, `network`, `accounts`, `software`, `services`, or `all`"
+                    "--section requires `hardware`, `os`, `network`, `accounts`, `software`, `services`, `readiness`, or `all`"
                         .to_owned()
                 })?;
                 if val == "all" {
@@ -909,7 +910,7 @@ fn print_usage() {
          \townrmm-agent service [--state-dir <dir>] [--service-name <name>]\n\
          \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
          \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
-         \townrmm-agent collect-inventory [--section hardware|os|network|accounts|software|services|all]\n\
+         \townrmm-agent collect-inventory [--section hardware|os|network|accounts|software|services|readiness|all]\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
 }
@@ -1183,7 +1184,7 @@ mod tests {
         // Reject malformed service name with spaces or quotes.
         assert!(parse_args(vec!["start".to_owned(), "--service-name".to_owned(), "bad name".to_owned()]).is_err());
 
-        // `collect-inventory` defaults to all six P1.6d sections, accepts explicit sections, and rejects unknown flags.
+        // `collect-inventory` defaults to all seven inventory sections, accepts explicit sections, and rejects unknown flags.
         assert_eq!(
             parse_args(vec!["collect-inventory".to_owned()]),
             Ok(Command::CollectInventory {
@@ -1194,6 +1195,7 @@ mod tests {
                     InventorySection::Accounts,
                     InventorySection::Software,
                     InventorySection::Services,
+                    InventorySection::Readiness,
                 ],
             })
         );
@@ -1207,8 +1209,13 @@ mod tests {
                     InventorySection::Accounts,
                     InventorySection::Software,
                     InventorySection::Services,
+                    InventorySection::Readiness,
                 ],
             })
+        );
+        assert_eq!(
+            parse_args(vec!["collect-inventory".to_owned(), "--section".to_owned(), "readiness".to_owned(),]),
+            Ok(Command::CollectInventory { sections: vec![InventorySection::Readiness] })
         );
         assert_eq!(
             parse_args(vec![

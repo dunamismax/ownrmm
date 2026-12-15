@@ -15,7 +15,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
-    REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
 
 use super::handle::to_wide_null;
@@ -201,6 +201,29 @@ pub fn read_hklm_u32(subkey: &str, value_name: &str) -> Result<Option<u32>, RegR
         return Ok(None);
     };
     read_key_u32(&hkey, value_name)
+}
+
+/// Reads a `REG_QWORD` value from an already-opened [`OwnedHkey`].
+///
+/// Returns `Ok(None)` if the value is absent or not `REG_QWORD`.
+pub fn read_key_u64(hkey: &OwnedHkey, value_name: &str) -> Result<Option<u64>, RegReadError> {
+    let Some((val_type, bytes)) = query_raw_value(hkey, value_name, 16)? else {
+        return Ok(None);
+    };
+    if val_type != REG_QWORD || bytes.len() < 8 {
+        return Ok(None);
+    }
+    Ok(Some(u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])))
+}
+
+/// Reads a `REG_QWORD` value from an `HKLM` subkey.
+///
+/// Returns `Ok(None)` if the key or value is absent or not `REG_QWORD`.
+pub fn read_hklm_u64(subkey: &str, value_name: &str) -> Result<Option<u64>, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(None);
+    };
+    read_key_u64(&hkey, value_name)
 }
 
 /// Reads a `REG_MULTI_SZ` value from an `HKLM` subkey, returning all non-empty entries.
