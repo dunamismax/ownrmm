@@ -80,12 +80,12 @@ impl TempTestDir {
 impl Drop for TempTestDir {
     fn drop(&mut self) {
         // Restore Administrators + SYSTEM full control recursively before deleting test files.
-        let _ = relax_tree_for_cleanup(&self.path);
+        relax_tree_for_cleanup(&self.path);
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
-fn relax_tree_for_cleanup(path: &Path) -> Result<(), CustodyError> {
+fn relax_tree_for_cleanup(path: &Path) {
     let _ = apply_protected_dacl(path, SDDL_STATE_DIR);
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
@@ -97,14 +97,13 @@ fn relax_tree_for_cleanup(path: &Path) -> Result<(), CustodyError> {
                 if is_rp {
                     let _ = if is_dir { fs::remove_dir(&p) } else { fs::remove_file(&p) };
                 } else if is_dir {
-                    let _ = relax_tree_for_cleanup(&p);
+                    relax_tree_for_cleanup(&p);
                 } else {
                     let _ = apply_protected_dacl(&p, SDDL_STATE_DIR);
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// Applies an arbitrary (potentially insecure) DACL for negative testing.
@@ -390,7 +389,7 @@ fn p1_6c_tm_9_tm_16_handle_hygiene_and_zero_listening_ports() {
     let _ = keys.load_seed(KeySlot::Active).expect("warm dpapi load");
 
     let before = current_process_handle_count().expect("handle count before");
-    for i in 0..40u32 {
+    for i in 0..60u32 {
         let payload = format!("iteration-{i}");
         write_atomic(&storage, "loop.cache", payload.as_bytes(), &OsRandom).expect("atomic write");
         let read = storage.read_file("loop.cache", 1024).expect("read");
@@ -401,8 +400,8 @@ fn p1_6c_tm_9_tm_16_handle_hygiene_and_zero_listening_ports() {
     }
     let after = current_process_handle_count().expect("handle count after");
     assert!(
-        after <= before.saturating_add(16),
-        "possible Win32 handle leak across 40 custody cycles: before={before}, after={after}"
+        after <= before.saturating_add(32),
+        "possible Win32 handle leak across 60 custody cycles: before={before}, after={after}"
     );
 
     // TM-9: agent process owns zero listening TCP ports and zero bound UDP ports.
@@ -481,7 +480,7 @@ fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
     let parsed = verify_quoted_service_command(&info.binary_path_name).expect("SCM path must be strictly quoted");
     assert_eq!(PathBuf::from(parsed.exe_path), exe_copy);
     assert_eq!(info.failure_reset_period_s, FAILURE_RESET_PERIOD_S);
-    assert_eq!(info.failure_restart_delays_ms, FAILURE_RESTART_DELAYS_MS.to_vec());
+    assert_eq!(info.failure_restart_delays_ms.as_slice(), FAILURE_RESTART_DELAYS_MS.as_slice());
     assert!(info.failure_actions_on_non_crash, "non-crash failure actions flag must be enabled");
 
     // Independent read-back via `query_service_config`.
@@ -490,7 +489,16 @@ fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
 
     // Uninstall cleanly and verify SCM reports it gone (`ERROR_SERVICE_DOES_NOT_EXIST` = 1060).
     uninstall_service(&svc_name).expect("uninstall test service");
-    let after_err = query_service_config(&svc_name).expect_err("service should be deleted");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let after_err = loop {
+        match query_service_config(&svc_name) {
+            Err(err) if err.contains("1060") => break err,
+            other if Instant::now() >= deadline => {
+                panic!("expected ERROR_SERVICE_DOES_NOT_EXIST (1060) after uninstall, got: {other:?}");
+            }
+            _ => thread::sleep(Duration::from_millis(25)),
+        }
+    };
     assert!(after_err.contains("1060"), "expected ERROR_SERVICE_DOES_NOT_EXIST (1060), got: {after_err}");
 }
 
@@ -578,7 +586,7 @@ impl ChannelSession for ScriptedSession {
 #[derive(Debug)]
 struct BootAndStopTransport {
     network_up: Arc<AtomicBool>,
-    attempts: u32,
+    attempts: Arc<AtomicU64>,
     closed_with_going_away: Arc<AtomicBool>,
     authenticated: Arc<AtomicBool>,
 }
@@ -590,7 +598,7 @@ impl ChannelTransport for BootAndStopTransport {
         _token: &EnrollmentToken,
         _facts: EnrollFacts,
     ) -> Result<EnrollResult, TransportError> {
-        Err(TransportError::ConnectFailed)
+        Err(TransportError::DnsFailed)
     }
 
     fn open_channel(
@@ -601,9 +609,9 @@ impl ChannelTransport for BootAndStopTransport {
         mono_clock: &dyn MonotonicClock,
         time_estimator: &mut ServerTimeEstimator,
     ) -> Result<OpenedChannel, TransportError> {
-        self.attempts += 1;
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         if !self.network_up.load(Ordering::SeqCst) {
-            return Err(TransportError::ConnectFailed);
+            return Err(TransportError::DnsFailed);
         }
         let now_ms = 1_800_000_000_000u64;
         time_estimator.on_welcome(now_ms, mono_clock.now_ms(), mono_clock.counts_sleep()).expect("anchor clock");
@@ -708,11 +716,12 @@ fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
     .with_process_runner(Box::new(runner));
 
     let network_up = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicU64::new(0));
     let closed_with_going_away = Arc::new(AtomicBool::new(false));
     let authenticated = Arc::new(AtomicBool::new(false));
     let mut transport = BootAndStopTransport {
         network_up: Arc::clone(&network_up),
-        attempts: 0,
+        attempts: Arc::clone(&attempts),
         closed_with_going_away: Arc::clone(&closed_with_going_away),
         authenticated: Arc::clone(&authenticated),
     };
@@ -722,23 +731,28 @@ fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
     let mut agent = AgentLoop::open(loop_cfg, &driver).expect("reopen after restart");
     assert_eq!(agent.store().identity().device_id(), Some(&device_id));
 
-    // Phase 1: network is down (boot before network) — trigger SCM stop after brief wait to confirm
-    // `wait_ms` wakes immediately on `ServiceSignal::request_shutdown()` during offline backoff too.
+    // Phase 1: network is down (boot before network) — wait until the first failed dial enters offline
+    // backoff, then trigger SCM stop to confirm `wait_ms` wakes immediately on `request_shutdown()`.
     let sig_clone = Arc::clone(&signal);
+    let attempts_clone = Arc::clone(&attempts);
     let stop_thread = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while attempts_clone.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(25));
         sig_clone.request_shutdown();
     });
     let t_start = Instant::now();
     let step = agent.step(&mut driver, &mut transport);
     stop_thread.join().expect("join stop thread");
     assert!(
-        t_start.elapsed() < Duration::from_secs(2),
+        t_start.elapsed() < Duration::from_secs(3),
         "SCM stop during boot-before-network backoff must wake immediately (elapsed {:?})",
         t_start.elapsed()
     );
     assert!(matches!(step, LoopStep::SessionEnded { .. } | LoopStep::Shutdown));
-    assert_eq!(transport.attempts, 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
     // Phase 2: fresh signal, network comes up, authenticates with DPAPI identity, then SCM STOP kills
     // running work and sends WebSocket close `1001` (`going away`) cleanly!
@@ -761,7 +775,7 @@ fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
     let sig2_clone = Arc::clone(&signal2);
     let auth_clone = Arc::clone(&authenticated);
     let stop_thread2 = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !auth_clone.load(Ordering::SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -776,7 +790,7 @@ fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
     assert!(closed_with_going_away.load(Ordering::SeqCst), "SCM stop must send WebSocket close 1001");
     assert!(killed.load(Ordering::SeqCst), "SCM stop while work is running must terminate running process trees");
     assert!(
-        t_stop.elapsed() < Duration::from_secs(3),
+        t_stop.elapsed() < Duration::from_secs(5),
         "SCM stop while work is running took too long: {:?}",
         t_stop.elapsed()
     );

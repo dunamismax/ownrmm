@@ -504,7 +504,11 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
         AclPolicy::SystemOnlyKey => system_sid.equals(owner_sid),
         #[cfg(test)]
         AclPolicy::CurrentUserOnlyForTest => {
-            current_user_sid.as_ref().is_some_and(|u| u.equals(owner_sid)) || system_sid.equals(owner_sid)
+            // Elevated Windows Administrator processes default `TokenOwner` to `BUILTIN\Administrators`
+            // even when the DACL grants access exclusively to `SYSTEM` and the current user SID.
+            current_user_sid.as_ref().is_some_and(|u| u.equals(owner_sid))
+                || system_sid.equals(owner_sid)
+                || admins_sid.equals(owner_sid)
         }
     };
     if !owner_ok {
