@@ -62,7 +62,7 @@ use crate::os::inventory_parse::{
     decode_tpm_manufacturer_id_u32, normalize_drive_letter_key, normalize_volume_guid_key, normalize_volume_mount,
     normalize_wear_percent, parse_bios_release_date_ms, parse_cpu_identifier, parse_smbios_table,
     parse_tpm_spec_version, sanitize_capabilities, sanitize_opt_text, sanitize_text, select_windows_activation,
-    synthesize_windows_product_name, synthesize_windows_version,
+    synthesize_windows_product_name, synthesize_windows_version, windows_activation_wql,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -1114,10 +1114,7 @@ pub fn read_windows_hello_os_info() -> OsInfo {
 
 fn collect_os_activation() -> Observed<OsActivation> {
     // IN-12: NEVER select PartialProductKey, ProductKeyID, or DigitalProductId.
-    const WINDOWS_APP_ID: &str = "55c92734-d682-4d71-98e3-d6ec3f16059f";
-    let wql = format!(
-        "SELECT Name, Description, LicenseStatus, ProductKeyChannel FROM SoftwareLicensingProduct WHERE ApplicationID = '{WINDOWS_APP_ID}'"
-    );
+    let wql = windows_activation_wql();
     match wmi::query_rows(
         r"root\cimv2",
         &wql,

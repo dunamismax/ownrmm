@@ -38,6 +38,7 @@ use windows_sys::Win32::System::Wmi::{
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR};
 
 use super::handle::to_wide_null;
+use crate::os::inventory_parse::select_wmi_method_object_path;
 
 /// Default wall-clock timeout for a single WMI / COM collection batch.
 pub const DEFAULT_WMI_TIMEOUT: Duration = Duration::from_secs(15);
@@ -888,27 +889,27 @@ pub fn query_bitlocker_volumes(max_volumes: usize, timeout: Duration) -> Result<
     run_on_com_thread(timeout, move || {
         let svc = WmiServices::connect(r"root\CIMV2\Security\MicrosoftVolumeEncryption")?;
         let rows = svc.exec_query(
-            "SELECT DeviceID, DriveLetter, ProtectionStatus FROM Win32_EncryptableVolume",
-            &["__PATH", "DeviceID", "DriveLetter", "ProtectionStatus"],
+            "SELECT DeviceID, DriveLetter, ProtectionStatus, ConversionStatus FROM Win32_EncryptableVolume",
+            &["__RELPATH", "__PATH", "DeviceID", "DriveLetter", "ProtectionStatus", "ConversionStatus"],
             max_volumes,
         )?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut conversion_status = None;
+            let mut conversion_status = row.get_u32("ConversionStatus");
             let mut encryption_percentage = None;
             let mut protection_status = row.get_u32("ProtectionStatus");
             let mut encryption_method = None;
             let mut lock_status = None;
 
-            if let Some(path) = row.get_str("__PATH") {
+            if let Some(path) = select_wmi_method_object_path(row.get_str("__RELPATH"), row.get_str("__PATH")) {
                 if let Ok(conv) = svc.exec_method_no_args(
                     path,
                     "GetConversionStatus",
                     &["ReturnValue", "ConversionStatus", "EncryptionPercentage"],
                 ) && conv.get_u32("ReturnValue").unwrap_or(1) == 0
                 {
-                    conversion_status = conv.get_u32("ConversionStatus");
+                    conversion_status = conv.get_u32("ConversionStatus").or(conversion_status);
                     encryption_percentage = conv.get_u32("EncryptionPercentage");
                 }
                 if let Ok(prot) =

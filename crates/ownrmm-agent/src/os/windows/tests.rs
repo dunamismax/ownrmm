@@ -1415,6 +1415,22 @@ fn p1_6d_hardware_and_os_collectors_produce_valid_canonical_independent_hashed_s
     assert!(mem.total_kib > 0);
     let vols = hw1.volumes.value.as_ref().expect("volumes observed on Windows");
     assert!(vols.iter().any(|v| v.mount.eq_ignore_ascii_case(r"C:\")), "C:\\ missing from volumes: {vols:?}");
+    for vol in vols {
+        if let Some(bl) = vol.bitlocker.value.as_ref() {
+            assert_ne!(
+                bl.conversion_status,
+                ownrmm_proto::inventory::BitLockerConversionStatus::Unknown,
+                "BitLocker conversion_status must be populated via GetConversionStatus on {}: {bl:?}",
+                vol.mount
+            );
+            assert_ne!(
+                bl.lock_status,
+                ownrmm_proto::inventory::BitLockerLockStatus::Unknown,
+                "BitLocker lock_status must be populated via GetLockStatus on {}: {bl:?}",
+                vol.mount
+            );
+        }
+    }
     assert!(hw1.firmware.value.is_some(), "firmware must be observed");
 
     // Core OS facts and all 7 D-9 / PR-67 capability flags must populate cleanly.
@@ -1422,6 +1438,12 @@ fn p1_6d_hardware_and_os_collectors_produce_valid_canonical_independent_hashed_s
     assert_eq!(os1.os.family, OsFamily::Windows);
     assert!(!os1.os.build.is_empty(), "Windows CurrentBuildNumber should be populated");
     assert!(!os1.os.edition.is_empty(), "Windows EditionID should be populated");
+    assert_eq!(
+        os1.activation.status,
+        ObservationStatus::Ok,
+        "Windows host must observe os.activation cleanly (got {:?})",
+        os1.activation
+    );
     assert_eq!(os1.boot_time_ms.status, ObservationStatus::Ok);
     assert_eq!(os1.boot_time_ms.value, Some(fixed_boot_ms));
     assert!(os1.join.value.is_some(), "directory join must be observed");

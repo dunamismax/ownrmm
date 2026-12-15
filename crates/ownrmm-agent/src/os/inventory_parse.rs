@@ -780,6 +780,38 @@ pub fn synthesize_windows_version(major: Option<u32>, minor: Option<u32>, build:
     }
 }
 
+/// Microsoft Windows Software Licensing Application ID (`SoftwareLicensingProduct.ApplicationID`).
+///
+/// Used by `os.activation` (`P1.6d`) to query only Windows OS licensing rows while excluding Office and
+/// unrelated licensing products (`IN-12`).
+pub const WINDOWS_LICENSING_APP_ID: &str = "55c92734-d682-4d71-983e-d6ec3f16059f";
+
+/// Builds the `IN-12`-safe WQL query for Windows OS activation rows (`P1.6d`).
+///
+/// Filters out dormant uninstalled SKU templates (`LicenseStatus == 0` with no `ProductKeyChannel`) on the
+/// WMI provider side so hosts with more than 64 dormant SKU rows (e.g. Windows 10 Pro) never truncate the
+/// active license row, and never selects `PartialProductKey`, `ProductKeyID`, or `DigitalProductId`.
+#[must_use]
+pub fn windows_activation_wql() -> String {
+    format!(
+        "SELECT Name, Description, LicenseStatus, ProductKeyChannel FROM SoftwareLicensingProduct \
+         WHERE ApplicationID = '{WINDOWS_LICENSING_APP_ID}' AND (LicenseStatus <> 0 OR ProductKeyChannel IS NOT NULL)"
+    )
+}
+
+/// Picks the object path to pass to `IWbemServices::ExecMethod` from a projected WMI row (`P1.6d`).
+///
+/// WMI projection queries (`SELECT <cols> ...`) leave `__PATH` as `VT_NULL` while populating `__RELPATH`,
+/// so `__RELPATH` is preferred when non-empty and `__PATH` is used as fallback.
+#[must_use]
+pub fn select_wmi_method_object_path<'a>(relpath: Option<&'a str>, full_path: Option<&'a str>) -> Option<&'a str> {
+    let clean = |s: &'a str| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t) }
+    };
+    relpath.and_then(clean).or_else(|| full_path.and_then(clean))
+}
+
 /// Non-secret row read from WMI `SoftwareLicensingProduct` (never includes product key fields, `IN-12`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawLicenseRow {
@@ -1495,5 +1527,36 @@ mod tests {
 
         let unavail = combine_pending_reboot(&[(PendingRebootReason::Cbs, Err(ProbeError::Unavailable))]);
         assert_eq!(unavail.status, ObservationStatus::Unavailable);
+    }
+
+    #[test]
+    fn p1_6d_in_12_activation_wql_and_wmi_method_path_helpers() {
+        // Exact Microsoft Windows Software Licensing Application ID (guards against hex transposition).
+        assert_eq!(WINDOWS_LICENSING_APP_ID, "55c92734-d682-4d71-983e-d6ec3f16059f");
+        let wql = windows_activation_wql();
+        assert!(wql.contains("55c92734-d682-4d71-983e-d6ec3f16059f"));
+        assert!(wql.contains("LicenseStatus <> 0 OR ProductKeyChannel IS NOT NULL"));
+        // IN-12: never select any product-key property.
+        for forbidden in ["PartialProductKey", "ProductKeyID", "DigitalProductId", "*"] {
+            assert!(!wql.contains(forbidden), "activation WQL must not select {forbidden}: {wql}");
+        }
+
+        // WMI projection queries leave `__PATH` null while populating `__RELPATH`.
+        assert_eq!(
+            select_wmi_method_object_path(Some(r#"Win32_EncryptableVolume.DeviceID="\\?\Volume{1}\""#), None),
+            Some(r#"Win32_EncryptableVolume.DeviceID="\\?\Volume{1}\""#)
+        );
+        assert_eq!(
+            select_wmi_method_object_path(
+                Some(r#"Win32_EncryptableVolume.DeviceID="rel""#),
+                Some(r#"\\HOST\ns:Win32_EncryptableVolume.DeviceID="full""#),
+            ),
+            Some(r#"Win32_EncryptableVolume.DeviceID="rel""#)
+        );
+        assert_eq!(
+            select_wmi_method_object_path(Some("   "), Some(r#"\\HOST\ns:Win32_EncryptableVolume.DeviceID="full""#)),
+            Some(r#"\\HOST\ns:Win32_EncryptableVolume.DeviceID="full""#)
+        );
+        assert_eq!(select_wmi_method_object_path(None, None), None);
     }
 }
