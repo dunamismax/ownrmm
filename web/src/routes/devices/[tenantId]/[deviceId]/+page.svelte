@@ -1483,6 +1483,8 @@
 
 	.section-grid {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		gap: 1rem;
 	}
 
@@ -1492,6 +1494,11 @@
 		align-items: flex-start;
 		justify-content: space-between;
 		gap: 1rem;
+	}
+
+	.heading-row > * {
+		min-width: 0;
+		max-width: 100%;
 	}
 
 	.title-row {
@@ -1514,6 +1521,8 @@
 
 	.subpanel {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		gap: 0.875rem;
 		border-top: 1px solid var(--line);
 		padding-top: 1rem;
@@ -1524,16 +1533,23 @@
 		font-weight: 650;
 		letter-spacing: -0.03em;
 		line-height: 1.2;
+		overflow-wrap: anywhere;
 	}
 
 	h2 {
 		font-size: 1.25rem;
 		font-weight: 650;
 		line-height: 1.3;
+		overflow-wrap: anywhere;
 	}
 
 	h3 {
 		font-size: 1rem;
 		font-weight: 650;
+		overflow-wrap: anywhere;
+	}
+
+	p {
+		overflow-wrap: anywhere;
 	}
 </style>

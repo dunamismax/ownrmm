@@ -223,6 +223,7 @@
 	}
 
 	.panel {
+		min-width: 0;
 		border: 1px solid var(--line);
 		border-radius: var(--radius-panel);
 		background-color: var(--surface-raised);
@@ -231,6 +232,8 @@
 
 	/* A wide table scrolls inside its own region, which the keyboard can reach, never the page. */
 	.table-scroll {
+		min-width: 0;
+		max-width: 100%;
 		overflow-x: auto;
 		border: 1px solid var(--line);
 		border-radius: var(--radius-panel);
@@ -471,12 +474,13 @@
 
 	.kv-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
 		gap: 0.875rem 1.25rem;
 	}
 
 	.kv-item {
 		display: grid;
+		min-width: 0;
 		gap: 0.25rem;
 		align-content: start;
 	}
@@ -488,9 +492,11 @@
 	}
 
 	.kv-value {
+		min-width: 0;
 		color: var(--ink);
 		font-size: 0.9375rem;
 		font-variant-numeric: tabular-nums;
+		overflow-wrap: anywhere;
 		word-break: break-word;
 	}
 }

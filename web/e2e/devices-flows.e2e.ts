@@ -528,20 +528,31 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 		for (const scheme of ['light', 'dark'] as const) {
 			await page.emulateMedia({ colorScheme: scheme });
 
+			const viewportWidth = page.viewportSize()?.width ?? 1280;
+
 			await page.goto('/sites', { waitUntil: 'networkidle' });
 			await expect(page.getByRole('heading', { name: 'Sites & enrollment tokens' })).toBeVisible();
+			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+				viewportWidth
+			);
 			await expectAccessible(page);
 
 			await page.goto('/devices', { waitUntil: 'networkidle' });
 			await expect(page.getByRole('heading', { name: 'Devices', exact: true })).toBeVisible();
 			await expect(page.getByText(xssHostname)).toBeVisible();
 			await expect(page.getByText('Awaiting inventory')).toBeVisible();
+			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+				viewportWidth
+			);
 			await expectAccessible(page);
 
 			await page.goto('/software', { waitUntil: 'networkidle' });
 			await expect(page.getByRole('heading', { name: 'Software inventory' })).toBeVisible();
 			await expect(page.locator('tbody').getByText(xssSoftware)).toBeVisible();
 			await expect(page.locator('tbody').getByText('Harbour Street')).toBeVisible();
+			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+				viewportWidth
+			);
 			await expectAccessible(page);
 
 			await page.goto(`/devices/${TENANT_A}/${DEV_A1}`, { waitUntil: 'networkidle' });
@@ -550,6 +561,9 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 			await expect(page.getByText('This device is currently offline.')).toBeVisible();
 			await expect(page.getByText('Print Spooler')).toBeVisible();
 			await expect(page.getByText(xssService)).toBeVisible();
+			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+				viewportWidth
+			);
 			await expectAccessible(page);
 		}
 

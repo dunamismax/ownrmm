@@ -192,6 +192,7 @@
 	.shell {
 		min-height: 100dvh;
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		grid-template-rows: auto 1fr;
 	}
 
@@ -271,9 +272,11 @@
 
 	.shell-main {
 		width: min(100%, 72rem);
+		min-width: 0;
 		margin-inline: auto;
 		padding: 2rem 1.25rem 4rem;
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 1.5rem;
 		align-content: start;
 	}
