@@ -271,6 +271,7 @@ test.describe(
 				).toEqual({ xss: undefined, imgs: 0 });
 
 				// 7. Close the technician's page and reopen in a brand-new tab -> persisted state & output!
+				await techPage.waitForLoadState('networkidle');
 				await techPage.close();
 				const reopenedTechPage = await techCtx.newPage();
 				const reopenedSeen = watch(reopenedTechPage);
@@ -282,6 +283,7 @@ test.describe(
 				await expect(reopenedTechPage.getByTestId('job-output-sha256')).toContainText(outputSha);
 
 				// 8. Queue a run on the OFFLINE device, observe Queued, then cancel it cleanly!
+				await reopenedTechPage.waitForLoadState('networkidle');
 				await reopenedTechPage.goto(`${activeStack.origin}/scripts`, { waitUntil: 'networkidle' });
 				await reopenedTechPage.getByRole('button', { name: 'Inspect & run' }).first().click();
 				await reopenedTechPage.locator('#run-param-TARGET_SVC').fill('Spooler');
@@ -292,6 +294,7 @@ test.describe(
 				await reopenedTechPage.getByRole('button', { name: 'Cancel job' }).click();
 				await expect(reopenedTechPage.getByText('Job cancelled before starting.')).toBeVisible();
 				await expect(reopenedTechPage.getByTestId('job-state-badge')).toHaveText('Cancelled');
+				await reopenedTechPage.waitForLoadState('networkidle');
 
 				// 9. Refused job + Lost job (PR-137 / PR-139 journal change).
 				await reopenedTechPage.goto(`${activeStack.origin}/scripts`, { waitUntil: 'networkidle' });
@@ -305,6 +308,10 @@ test.describe(
 				const refusedOffer = await refusedOfferPromise;
 				onlineAgent.sendJobAckRefused(String(refusedOffer.job_id), 'unsupported');
 				await expect(reopenedTechPage.getByTestId('job-state-badge')).toHaveText('Refused');
+				await expect(reopenedTechPage.getByTestId('job-state-description')).toContainText(
+					'unsupported'
+				);
+				await reopenedTechPage.waitForLoadState('networkidle');
 
 				// Now trigger a lost job via PR-137 journal_id change after acceptance.
 				await reopenedTechPage.goto(`${activeStack.origin}/scripts`, { waitUntil: 'networkidle' });
@@ -316,12 +323,21 @@ test.describe(
 				const lostOfferPromise = onlineAgent.waitForFrame((f) => f.t === 'job.offer');
 				await reopenedTechPage.getByRole('button', { name: 'Run script' }).click();
 				const lostOffer = await lostOfferPromise;
+				await expect(reopenedTechPage.getByTestId('job-state-badge')).toBeVisible();
 				onlineAgent.sendJobAckAccepted(String(lostOffer.job_id));
 				await onlineAgent.disconnect();
+				const lostRefreshPromise = reopenedTechPage.waitForResponse(
+					(res) =>
+						res.url().endsWith(`/jobs/${String(lostOffer.job_id)}`) &&
+						res.request().method() === 'GET' &&
+						res.status() === 200
+				);
 				// Reconnect with a fresh journal_id -> server ends unresulted offered jobs as `lost` (PR-137, PR-139).
 				await onlineAgent.connect();
 				await expect(reopenedTechPage.getByTestId('job-state-badge')).toHaveText('Lost');
 				await expect(reopenedTechPage.getByTestId('job-state-description')).toContainText('PR-139');
+				await lostRefreshPromise;
+				await reopenedTechPage.waitForLoadState('networkidle');
 
 				// 10. Sign in as auditor -> verify MT-88 output denial + audit hash & secret names only!
 				const auditorPage = await auditorCtx.newPage();

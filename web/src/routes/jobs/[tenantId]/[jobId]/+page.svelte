@@ -47,6 +47,7 @@
 
 	let loadSeq = 0;
 	let syncedRouteTenantId: string | null = null;
+	let destroyed = false;
 
 	const routeTenantId = $derived(page.params.tenantId ?? '');
 	const routeJobId = $derived(page.params.jobId ?? '');
@@ -97,6 +98,7 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		stopStream();
 	});
 
@@ -175,7 +177,11 @@
 				consoleStore.handleUnauthorized();
 			},
 			onJobEnded: () => {
-				// Refresh full JobInfo once the stream reaches `end` so all final timestamps populate.
+				// Refresh full JobInfo once a live stream reaches `end` so final timestamps and
+				// refusal/cancel details populate. Skip when `job` was already fetched in a final
+				// state (e.g. reopening a completed job or right after cancelJob) or after unmount.
+				if (destroyed) return;
+				if (job && isFinalJobState(job.state)) return;
 				if (routeTenantId && routeJobId) {
 					void loadJob(routeTenantId, routeJobId, true);
 				}
@@ -193,20 +199,24 @@
 			errorMessage = null;
 		}
 		try {
+			const needTenant = !quiet || tenantInfo?.id !== tenantId;
 			const [loadedJob, loadedTenant] = await Promise.all([
 				consoleStore.api.getJob(tenantId, jobId),
-				consoleStore.api.getTenant(tenantId).catch(() => null)
+				needTenant ? consoleStore.api.getTenant(tenantId).catch(() => null) : Promise.resolve(null)
 			]);
-			if (seq !== loadSeq || routeTenantId !== tenantId || routeJobId !== jobId) return;
+			if (destroyed || seq !== loadSeq || routeTenantId !== tenantId || routeJobId !== jobId)
+				return;
 			job = loadedJob;
 			if (loadedTenant) tenantInfo = loadedTenant;
-			try {
-				const loadedDevice = await consoleStore.api.getDevice(tenantId, loadedJob.device_id);
-				if (seq === loadSeq && routeTenantId === tenantId && routeJobId === jobId) {
-					device = loadedDevice;
+			if (!quiet || device?.id !== loadedJob.device_id) {
+				try {
+					const loadedDevice = await consoleStore.api.getDevice(tenantId, loadedJob.device_id);
+					if (!destroyed && seq === loadSeq && routeTenantId === tenantId && routeJobId === jobId) {
+						device = loadedDevice;
+					}
+				} catch {
+					// Device details are supplementary; keep job view functional even if unavailable.
 				}
-			} catch {
-				// Device details are supplementary; keep job view functional even if unavailable.
 			}
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;

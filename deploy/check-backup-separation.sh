@@ -119,9 +119,32 @@ if [[ "$CHECK_PERMS" == true ]]; then
   [[ "$key_mode" == "600" ]] || die "key file $KEY_PATH has mode $key_mode, expected 600"
 fi
 
-# 3. Optional backup configuration check (ubuntu-vm-backup config/paths.txt and config/applications.json).
-#    Check the key path, its directory, and every ancestor directory up to / so broad entries like
-#    /var/lib or /var cannot silently sweep the key file into the database backup archive.
+# 3. Optional backup configuration check (ubuntu-vm-backup config/paths.txt, config/secrets.txt,
+#    and config/applications.json). Check the key path, its directory, and every ancestor directory
+#    up to / (both literal lines and shell glob patterns) so broad entries like /var/lib or /var/*
+#    cannot silently sweep the key file into the database backup archive.
+check_pattern_list() {
+  local cfg="$1"
+  local raw line anc
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    line="${raw%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "$line" ]] || continue
+    for anc in "${ANCESTORS[@]}"; do
+      # shellcheck disable=SC2254
+      case "$anc" in
+        $line | ${line%/} | ${line%/}/*)
+          die "backup configuration $cfg covers sealing-key path $anc (violates Q-48)"
+          ;;
+      esac
+    done
+  done < "$cfg"
+  if grep -Fq "$KEY_DIR" "$cfg" || grep -Fq "$KEY_PATH" "$cfg"; then
+    die "backup configuration $cfg references sealing key path $KEY_DIR (violates Q-48)"
+  fi
+}
+
 if [[ -n "$BACKUP_CONFIG_DIR" ]]; then
   [[ -d "$BACKUP_CONFIG_DIR" ]] || die "backup config directory does not exist: $BACKUP_CONFIG_DIR"
   ANCESTORS=()
@@ -132,15 +155,11 @@ if [[ -n "$BACKUP_CONFIG_DIR" ]]; then
   done
 
   if [[ -f "$BACKUP_CONFIG_DIR/paths.txt" ]]; then
-    cfg="$BACKUP_CONFIG_DIR/paths.txt"
-    for anc in "${ANCESTORS[@]}"; do
-      if grep -Fxq "$anc" "$cfg" || grep -Fxq "${anc}/" "$cfg"; then
-        die "backup configuration $cfg covers sealing-key ancestor $anc (violates Q-48)"
-      fi
-    done
-    if grep -Fq "$KEY_DIR" "$cfg" || grep -Fq "$KEY_PATH" "$cfg"; then
-      die "backup configuration $cfg references sealing key path $KEY_DIR (violates Q-48)"
-    fi
+    check_pattern_list "$BACKUP_CONFIG_DIR/paths.txt"
+  fi
+
+  if [[ -f "$BACKUP_CONFIG_DIR/secrets.txt" ]]; then
+    check_pattern_list "$BACKUP_CONFIG_DIR/secrets.txt"
   fi
 
   if [[ -f "$BACKUP_CONFIG_DIR/applications.json" ]]; then

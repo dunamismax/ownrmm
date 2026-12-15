@@ -5,7 +5,9 @@
 #![expect(unsafe_code, reason = "Windows tests construct real NTFS reparse points, ACLs, and delete-pending handles")]
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::fs;
+use std::mem::size_of;
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -37,8 +39,9 @@ use windows_sys::Win32::Security::{
     UNPROTECTED_DACL_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DeleteFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    CreateFileW, DELETE, DeleteFileW, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Services::{SERVICE_AUTO_START, SERVICE_WIN32_OWN_PROCESS};
 
@@ -386,13 +389,15 @@ fn p1_6c_tm_40_file_pending_deletion_is_detected_and_handled_without_corruption(
     let target = state_dir.join("policy.cache");
     let target_w = path_to_wide_null(&target).expect("wide target");
 
-    // Open target with FILE_SHARE_DELETE and mark it deleted while holding the handle open:
-    // this puts `policy.cache` into Windows' real NTFS `DeletePending` state!
+    // Part A: Classic Win32 `FileDispositionInfo` (non-POSIX) delete-pending state.
+    // Unlike `DeleteFileW` on Windows 10 1903+/Server 2022+ (which uses POSIX unlink semantics when the
+    // handle shares delete access), `FileDispositionInfo` keeps the directory entry blocked in
+    // `STATUS_DELETE_PENDING` until the last open handle closes.
     // SAFETY: valid wide path, handle wrapped in `OwnedHandle`.
     let raw_holder = unsafe {
         CreateFileW(
             target_w.as_ptr(),
-            GENERIC_READ | READ_CONTROL,
+            GENERIC_READ | READ_CONTROL | DELETE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -403,22 +408,83 @@ fn p1_6c_tm_40_file_pending_deletion_is_detected_and_handled_without_corruption(
     assert_ne!(raw_holder, INVALID_HANDLE_VALUE, "open holder failed: {}", unsafe { GetLastError() });
     let holder = OwnedHandle::new(raw_holder).expect("holder handle");
 
-    // SAFETY: marks `policy.cache` pending deletion while `holder` keeps the inode alive.
-    assert_ne!(unsafe { DeleteFileW(target_w.as_ptr()) }, 0, "DeleteFileW failed");
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `holder` is open with `DELETE` and `disp` matches `FileDispositionInfo`.
+    let set_ok = unsafe {
+        SetFileInformationByHandle(
+            holder.raw(),
+            FileDispositionInfo,
+            (&disp as *const FILE_DISPOSITION_INFO).cast::<c_void>(),
+            u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
+        )
+    };
+    assert_ne!(set_ok, 0, "SetFileInformationByHandle(FileDispositionInfo) failed: {}", unsafe { GetLastError() });
 
     // 1. `verify_handle_custody` on the open handle detects `DeletePending` explicitly!
     assert_eq!(verify_handle_custody(holder.raw(), AclPolicy::ProtectedState), Err(CustodyError::DeletePending));
 
-    // 2. Attempting an atomic replace while `policy.cache` is delete-pending fails cleanly with
-    //    `InterruptedReplace` (after bounded retries) rather than hanging or panicking, and cleans up temp.
+    // 2. Reading a delete-pending path fails cleanly (Win32 maps `STATUS_DELETE_PENDING` to `ERROR_ACCESS_DENIED`),
+    //    never returning truncated or corrupt bytes.
+    assert!(matches!(
+        storage.read_file("policy.cache", 1024),
+        Err(StorageError::PermissionDenied | StorageError::InterruptedReplace)
+    ));
+
+    // 3. Attempting an atomic replace while the namespace entry is blocked in classic `DeletePending` fails
+    //    cleanly with `InterruptedReplace` (after bounded retries) rather than hanging or panicking, and
+    //    removes its temporary file cleanly.
     let err =
         write_atomic(&storage, "policy.cache", b"version-2", &OsRandom).expect_err("replace while delete-pending");
     assert_eq!(err, ownrmm_agent_core::store::StoreError::Storage(StorageError::InterruptedReplace));
+    let remaining = storage.list_dir("").expect("list state dir after interrupted replace");
+    assert!(
+        !remaining.iter().any(|name| name.contains(".tmp")),
+        "interrupted replace left temporary files behind: {remaining:?}"
+    );
 
-    // 3. Release the holder handle: NTFS finalizes deletion and the very next atomic write succeeds!
+    // 4. Release the holder handle: NTFS finalizes deletion and the very next atomic write succeeds!
     drop(holder);
     write_atomic(&storage, "policy.cache", b"version-2", &OsRandom).expect("write v2 after holder closed");
     assert_eq!(storage.read_file("policy.cache", 1024).expect("read v2"), b"version-2");
+
+    // Part B: Modern `DeleteFileW` while a `FILE_SHARE_DELETE` handle stays open.
+    // On Windows 10 1903+ / Server 2022+ NTFS this uses POSIX unlink semantics (the handle reports
+    // `DeletePending` while the directory name is freed immediately); on older NTFS it behaves like Part A.
+    // In both cases `verify_handle_custody` detects `DeletePending` and atomic replace never corrupts state.
+    // SAFETY: valid wide path, handle wrapped in `OwnedHandle`.
+    let raw_holder2 = unsafe {
+        CreateFileW(
+            target_w.as_ptr(),
+            GENERIC_READ | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(raw_holder2, INVALID_HANDLE_VALUE, "open holder2 failed: {}", unsafe { GetLastError() });
+    let holder2 = OwnedHandle::new(raw_holder2).expect("holder2 handle");
+
+    // SAFETY: marks `policy.cache` for deletion while `holder2` keeps the old inode alive.
+    assert_ne!(unsafe { DeleteFileW(target_w.as_ptr()) }, 0, "DeleteFileW failed");
+    assert_eq!(verify_handle_custody(holder2.raw(), AclPolicy::ProtectedState), Err(CustodyError::DeletePending));
+
+    match write_atomic(&storage, "policy.cache", b"version-3", &OsRandom) {
+        Ok(()) => {
+            // POSIX-delete NTFS: replacement succeeded atomically without corrupting the new target.
+            assert_eq!(storage.read_file("policy.cache", 1024).expect("read v3 while holder2 open"), b"version-3");
+            drop(holder2);
+        }
+        Err(ownrmm_agent_core::store::StoreError::Storage(StorageError::InterruptedReplace)) => {
+            // Classic NTFS: replacement refused cleanly until the last handle closes.
+            drop(holder2);
+            write_atomic(&storage, "policy.cache", b"version-3", &OsRandom).expect("write v3 after holder2 closed");
+        }
+        Err(other) => panic!("unexpected error replacing after DeleteFileW: {other:?}"),
+    }
+    assert_eq!(storage.read_file("policy.cache", 1024).expect("read final v3"), b"version-3");
+    assert_eq!(storage.list_dir("").expect("list final state dir"), vec!["policy.cache".to_owned()]);
 }
 
 #[test]
