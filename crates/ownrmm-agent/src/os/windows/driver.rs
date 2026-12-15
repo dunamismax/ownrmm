@@ -17,8 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{
-    AgentDriver, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, ProcessError, ProcessExit,
-    ProcessHandle, ProcessRunner, ProcessSpec, Storage,
+    AgentDriver, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, ProcessRunner, Storage,
 };
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::VerifiedPolicy;
@@ -45,6 +44,7 @@ use super::acl::{
 };
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, path_to_wide_null, secure_zero, to_wide_null};
+use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
 
 /// Maximum log file size before rotating `agent.log` -> `agent.log.1` (`4 MiB`).
@@ -54,27 +54,10 @@ const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ENROLL_TOKEN_FILE_BYTES: usize = 1024;
 
 /// Reserved Windows environment variable names that script parameters may never override (`PR-150`).
-pub const WINDOWS_RESERVED_ENV_NAMES: &[&str] = &[
-    "COMSPEC",
-    "PATH",
-    "PATHEXT",
-    "PSMODULEPATH",
-    "SYSTEMROOT",
-    "WINDIR",
-    "SYSTEMDRIVE",
-    "PROGRAMDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "USERNAME",
-    "USERDOMAIN",
-    "COMPUTERNAME",
-    "OWNRMM_ENROLL_TOKEN",
-];
+///
+/// Mirrors `ownrmm_proto::job::RESERVED_ENV_NAMES` (plus `RESERVED_ENV_PREFIXES` enforced by
+/// `ownrmm_proto::job::is_reserved_env_name` in both `AgentLoop` and `WindowsProcessRunner`).
+pub const WINDOWS_RESERVED_ENV_NAMES: &[&str] = ownrmm_proto::job::RESERVED_ENV_NAMES;
 
 /// Windows monotonic clock backed by `GetTickCount64()`.
 ///
@@ -298,35 +281,8 @@ impl EventLog for ServiceFileEventLog {
     }
 }
 
-/// Fail-closed placeholder process runner until `P1.6g` lands the Session 0 Windows Job Object runner.
-#[derive(Debug, Default)]
-pub struct UnavailableProcessRunner;
-
-impl ProcessRunner for UnavailableProcessRunner {
-    fn spawn(&mut self, _spec: ProcessSpec) -> Result<ProcessHandle, ProcessError> {
-        Err(ProcessError::InterpreterUnavailable)
-    }
-
-    fn drain_output(
-        &mut self,
-        _handle: ProcessHandle,
-    ) -> Result<Vec<ownrmm_agent_core::store::SpooledOutputChunk>, ProcessError> {
-        Err(ProcessError::UnknownHandle)
-    }
-
-    fn try_wait(&mut self, _handle: ProcessHandle) -> Result<Option<ProcessExit>, ProcessError> {
-        Err(ProcessError::UnknownHandle)
-    }
-
-    fn kill_tree(&mut self, _handle: ProcessHandle) -> Result<(), ProcessError> {
-        Err(ProcessError::UnknownHandle)
-    }
-
-    fn kill_all(&mut self) {}
-}
-
 /// Production Windows [`AgentDriver`] wiring `WindowsStorage`, `WindowsDpapiKeyCustody`,
-/// `WindowsMonotonicClock`, `ServiceSignal`, and `ServiceFileEventLog`.
+/// `WindowsMonotonicClock`, `WindowsProcessRunner`, `ServiceSignal`, and `ServiceFileEventLog`.
 pub struct WindowsAgentDriver {
     storage: WindowsStorage,
     keys: WindowsDpapiKeyCustody,
@@ -364,6 +320,7 @@ impl WindowsAgentDriver {
         let mono = WindowsMonotonicClock;
         let wall = SystemWallClock;
         let boot_time_ms = wall.unix_ms().saturating_sub(mono.now_ms());
+        let processes = Box::new(WindowsProcessRunner::for_service(storage.clone()));
         Self {
             storage,
             keys,
@@ -371,7 +328,7 @@ impl WindowsAgentDriver {
             wall,
             rng: OsRandom,
             log: ServiceFileEventLog::new(log_path),
-            processes: Box::new(UnavailableProcessRunner),
+            processes,
             signal,
             enroll_token_path,
             boot_time_ms,
@@ -610,9 +567,8 @@ impl AgentDriver for WindowsAgentDriver {
         MeteredState::Unmetered
     }
 
-    fn supports_interpreter(&self, _interpreter: Interpreter) -> bool {
-        // Script execution in Session 0 lands in P1.6g; fail safe (`AckReason::Unsupported`) until then.
-        false
+    fn supports_interpreter(&self, interpreter: Interpreter) -> bool {
+        resolve_trusted_interpreter(interpreter).is_ok()
     }
 
     fn reserved_env_names(&self) -> &[&str] {

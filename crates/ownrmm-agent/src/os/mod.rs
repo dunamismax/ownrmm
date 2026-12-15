@@ -4,6 +4,7 @@
 //! under `crates/ownrmm-agent/src/os/`. `main.rs` calls only the portable types and functions exported here.
 
 pub mod config;
+pub mod process_env;
 pub mod service_path;
 pub mod throttle;
 
@@ -63,6 +64,25 @@ pub struct CustodyCheckReport {
     pub process_handle_count: u32,
 }
 
+/// Secret-free report returned by [`verify_scripts`] (`P1.6g`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptVerifyReport {
+    /// Whether the current process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Verified fixed PowerShell 5.1 executable path.
+    pub powershell_path: String,
+    /// Verified fixed `cmd.exe` executable path.
+    pub cmd_path: String,
+    /// Number of built-in Session 0 script-runner checks passed.
+    pub checks_passed: u32,
+    /// OS handle count before running the suite.
+    pub handles_before: u32,
+    /// OS handle count after running the suite.
+    pub handles_after: u32,
+}
+
 /// Runs portable self-checks covering strict `config.json` round-trip, quoted Windows service command-line
 /// validation (`TM-39`), and durable restart throttling (`P1.6c`) without touching the host OS.
 pub fn self_check_portable() -> Result<(), String> {
@@ -108,6 +128,45 @@ pub fn self_check_portable() -> Result<(), String> {
     }
     let _ = throttle.maybe_mark_healthy(throttle::ThrottleConfig::DEFAULT.healthy_reset_ms, &storage, &rng);
     throttle.on_clean_shutdown(&storage, &rng);
+
+    let ps_exe =
+        process_env::fixed_interpreter_path(r"C:\Windows\System32", ownrmm_proto::job::Interpreter::Powershell)
+            .map_err(|e| e.to_string())?;
+    let cmd_exe = process_env::fixed_interpreter_path(r"C:\Windows\System32", ownrmm_proto::job::Interpreter::Cmd)
+        .map_err(|e| e.to_string())?;
+    let _ = process_env::format_powershell_command_line(&ps_exe, r"C:\ProgramData\OwnRMM\jobs\self\run.ps1")
+        .map_err(|e| e.to_string())?;
+    let _ = process_env::format_cmd_command_line(&cmd_exe, r"C:\ProgramData\OwnRMM\jobs\self\run.cmd")
+        .map_err(|e| e.to_string())?;
+    let ps_bytes =
+        process_env::prepare_staged_script_bytes(ownrmm_proto::job::Interpreter::Powershell, b"Write-Output 1\n")
+            .map_err(|e| e.to_string())?;
+    if !ps_bytes.starts_with(&process_env::UTF8_BOM) {
+        return Err("PowerShell staged script missing UTF-8 BOM".to_owned());
+    }
+    let cmd_bytes = process_env::prepare_staged_script_bytes(ownrmm_proto::job::Interpreter::Cmd, b"echo 1\n")
+        .map_err(|e| e.to_string())?;
+    if cmd_bytes != b"echo 1\r\n" {
+        return Err("CMD staged script missing CRLF normalization".to_owned());
+    }
+    let base_env = process_env::build_windows_base_env(
+        r"C:\Windows\System32",
+        "SELF-CHECK",
+        r"C:\ProgramData\OwnRMM\jobs\self\tmp",
+        r"C:\Windows\System32\config\systemprofile",
+        "AMD64",
+        2,
+    )
+    .map_err(|e| e.to_string())?;
+    process_env::validate_windows_process_params(
+        ownrmm_proto::job::Interpreter::Powershell,
+        &[],
+        &std::collections::BTreeMap::new(),
+        &base_env,
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = process_env::build_unicode_environment_block(&base_env, &std::collections::BTreeMap::new())
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -202,4 +261,33 @@ pub fn verify_custody(
     _exe_path: Option<&Path>,
 ) -> Result<CustodyCheckReport, String> {
     Err("`verify-custody` is supported only on Windows".to_owned())
+}
+
+/// Runs the built-in Session 0 Windows script-runner verification suite (`P1.6g`).
+#[cfg(windows)]
+pub fn verify_scripts(
+    state_dir: &Path,
+    require_session_0: bool,
+    check_ancestors_admin_only: bool,
+) -> Result<ScriptVerifyReport, String> {
+    let r = windows::process::verify_scripts(state_dir, require_session_0, check_ancestors_admin_only)?;
+    Ok(ScriptVerifyReport {
+        running_as_system: r.running_as_system,
+        session_id: r.session_id,
+        powershell_path: r.powershell_path,
+        cmd_path: r.cmd_path,
+        checks_passed: r.checks_passed,
+        handles_before: r.handles_before,
+        handles_after: r.handles_after,
+    })
+}
+
+/// Runs the built-in Session 0 Windows script-runner verification suite (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn verify_scripts(
+    _state_dir: &Path,
+    _require_session_0: bool,
+    _check_ancestors_admin_only: bool,
+) -> Result<ScriptVerifyReport, String> {
+    Err("`verify-scripts` is supported only on Windows".to_owned())
 }

@@ -102,8 +102,9 @@ rustls = { version = "=0.23.49", default-features = false, features = ["std", "a
 # tree) and zero C code. License is CDLA-Permissive-2.0.
 webpki-roots = "=1.0.12"
 # Windows operating-system bindings for the Windows agent service, ACL/custody
-# verification, DPAPI device-key protection, and handle/socket inspection (P1.6c,
-# D-11, TM-9, TM-39, TM-40). Used solely under `[target.'cfg(windows)'.dependencies]`
+# verification, DPAPI device-key protection, Session 0 Job Object process/pipe
+# containment, and handle/socket inspection (P1.6c, P1.6g, D-11, TM-9, TM-16,
+# TM-39, TM-40, TM-49). Used solely under `[target.'cfg(windows)'.dependencies]`
 # in `ownrmm-agent`; already present in Cargo.lock alongside `windows-link` (MIT OR Apache-2.0).
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
@@ -114,6 +115,9 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",

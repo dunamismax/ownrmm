@@ -30,6 +30,18 @@ pub fn secure_zero(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Overwrites every UTF-16 code unit in `buf` with zero using volatile writes and a compiler fence
+/// (used to erase UTF-16 child environment blocks that may contain secret script parameters, `PR-144`).
+pub fn secure_zero_u16(buf: &mut [u16]) {
+    for unit in buf.iter_mut() {
+        // SAFETY: `unit` is a valid, aligned, mutable reference inside `buf`.
+        unsafe {
+            ptr::write_volatile(unit, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Converts a UTF-8 string to a NUL-terminated UTF-16 vector, rejecting embedded NUL characters.
 pub fn to_wide_null(s: &str) -> Result<Vec<u16>, &'static str> {
     if s.contains('\0') {

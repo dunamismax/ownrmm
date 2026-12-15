@@ -85,6 +85,7 @@ enum Command {
     Stop { service_name: String },
     Service(ServiceRunArgs),
     VerifyCustody { service_name: String, state_dir: Option<PathBuf>, exe_path: Option<PathBuf> },
+    VerifyScripts { state_dir: PathBuf, require_session_0: bool, allow_temp_ancestors: bool },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -231,6 +232,7 @@ where
         "stop" => parse_named_service_arg("stop", iter).map(|service_name| Command::Stop { service_name }),
         "service" => parse_service_run_args(iter),
         "verify-custody" => parse_verify_custody_args(iter),
+        "verify-scripts" => parse_verify_scripts_args(iter),
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -399,6 +401,34 @@ where
         }
     }
     Ok(Command::VerifyCustody { service_name, state_dir, exe_path })
+}
+
+fn parse_verify_scripts_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut state_dir = PathBuf::from(DEFAULT_WINDOWS_STATE_DIR);
+    let mut require_session_0 = false;
+    let mut allow_temp_ancestors = false;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = PathBuf::from(val);
+            }
+            "--require-session-0" => {
+                require_session_0 = true;
+            }
+            "--allow-temp-ancestors" => {
+                allow_temp_ancestors = true;
+            }
+            other => return Err(format!("unknown `verify-scripts` option: {other}")),
+        }
+    }
+    Ok(Command::VerifyScripts { state_dir, require_session_0, allow_temp_ancestors })
 }
 
 fn run_probe() -> ExitCode {
@@ -832,6 +862,7 @@ fn print_usage() {
          \townrmm-agent start|stop|uninstall [--service-name <name>]\n\
          \townrmm-agent service [--state-dir <dir>] [--service-name <name>]\n\
          \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
+         \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
 }
@@ -912,6 +943,27 @@ fn main() -> ExitCode {
                     } else {
                         ExitCode::FAILURE
                     }
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(Command::VerifyScripts { state_dir, require_session_0, allow_temp_ancestors }) => {
+            match os::verify_scripts(&state_dir, require_session_0, !allow_temp_ancestors) {
+                Ok(report) => {
+                    println!(
+                        "{{\"running_as_system\":{},\"session_id\":{},\"checks_passed\":{},\"handles_before\":{},\"handles_after\":{},\"powershell_path\":\"{}\",\"cmd_path\":\"{}\"}}",
+                        report.running_as_system,
+                        report.session_id,
+                        report.checks_passed,
+                        report.handles_before,
+                        report.handles_after,
+                        report.powershell_path.replace('\\', "\\\\"),
+                        report.cmd_path.replace('\\', "\\\\"),
+                    );
+                    ExitCode::SUCCESS
                 }
                 Err(message) => {
                     eprintln!("error: {message}");
@@ -1049,6 +1101,16 @@ mod tests {
         assert!(matches!(parse_args(vec!["uninstall".to_owned()]), Ok(Command::Uninstall { .. })));
         assert!(matches!(parse_args(vec!["service".to_owned()]), Ok(Command::Service(_))));
         assert!(matches!(parse_args(vec!["verify-custody".to_owned()]), Ok(Command::VerifyCustody { .. })));
+        assert!(matches!(
+            parse_args(vec![
+                "verify-scripts".to_owned(),
+                "--state-dir".to_owned(),
+                r"C:\ProgramData\OwnRMM".to_owned(),
+                "--require-session-0".to_owned(),
+            ]),
+            Ok(Command::VerifyScripts { require_session_0: true, allow_temp_ancestors: false, .. })
+        ));
+        assert!(parse_args(vec!["verify-scripts".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
 
         // Reject malformed service name with spaces or quotes.
         assert!(parse_args(vec!["start".to_owned(), "--service-name".to_owned(), "bad name".to_owned()]).is_err());

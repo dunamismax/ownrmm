@@ -551,9 +551,13 @@ pub fn delete_params_file(storage: &dyn Storage, job_id: &Id) {
     let _ = storage.remove_file(&job_params_path(job_id));
 }
 
-/// Best-effort deletion of `jobs/<job_id>/script` (`PR-138`).
+/// Best-effort deletion of `jobs/<job_id>/script` and any backend-staged execution copies (`PR-138`).
 pub fn delete_script_file(storage: &dyn Storage, job_id: &Id) {
+    let dir = job_dir_path(job_id);
     let _ = storage.remove_file(&job_script_path(job_id));
+    let _ = storage.remove_file(&format!("{dir}/run.ps1"));
+    let _ = storage.remove_file(&format!("{dir}/run.cmd"));
+    let _ = storage.remove_dir(&format!("{dir}/tmp"));
 }
 
 /// Sweeps `jobs/*` at startup (`PR-138`, `PR-144` item 4):
@@ -576,6 +580,15 @@ pub fn sweep_orphan_job_files(storage: &dyn Storage, journal: &JobJournal, spool
                 cleaned = cleaned.saturating_add(1);
             }
             if storage.remove_file(&format!("{dir_rel}/script")).is_ok() {
+                cleaned = cleaned.saturating_add(1);
+            }
+            if storage.remove_file(&format!("{dir_rel}/run.ps1")).is_ok() {
+                cleaned = cleaned.saturating_add(1);
+            }
+            if storage.remove_file(&format!("{dir_rel}/run.cmd")).is_ok() {
+                cleaned = cleaned.saturating_add(1);
+            }
+            if storage.remove_dir(&format!("{dir_rel}/tmp")).is_ok() {
                 cleaned = cleaned.saturating_add(1);
             }
         }

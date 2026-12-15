@@ -12,7 +12,7 @@ use std::ptr;
 use std::thread;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, STILL_ACTIVE,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -28,8 +28,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount, OpenProcessToken,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessHandleCount, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use super::acl::{CustodyError, SidBuf, map_win32_error};
@@ -69,6 +71,36 @@ pub fn current_process_handle_count() -> Result<u32, CustodyError> {
 pub fn current_pid() -> u32 {
     // SAFETY: `GetCurrentProcessId` takes no parameters and has no preconditions.
     unsafe { GetCurrentProcessId() }
+}
+
+/// Returns the Windows Terminal Services session ID for `pid` (`0` for Session 0 services, `P1.6g`).
+pub fn process_session_id(pid: u32) -> Result<u32, CustodyError> {
+    let mut session_id: u32 = u32::MAX;
+    // SAFETY: `session_id` is a valid output pointer.
+    if unsafe { ProcessIdToSessionId(pid, &mut session_id) } == 0 {
+        // SAFETY: thread-local error code.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    Ok(session_id)
+}
+
+/// Returns `true` if the Windows process with `pid` still exists and has not exited (`STILL_ACTIVE`).
+#[must_use]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: opens the process with query-limited permission only; non-inheritable handle.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let Some(handle) = OwnedHandle::new(raw) else {
+        return false;
+    };
+    let mut code: u32 = 0;
+    // SAFETY: `handle` has `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is valid.
+    if unsafe { GetExitCodeProcess(handle.raw(), &mut code) } == 0 {
+        return false;
+    }
+    code == (STILL_ACTIVE as u32)
 }
 
 fn port_from_network_u32(raw: u32) -> u16 {

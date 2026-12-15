@@ -481,6 +481,33 @@ impl JobEngine {
         result
     }
 
+    fn drain_process_output(
+        driver: &mut dyn AgentDriver,
+        job_id: &Id,
+        handle: ProcessHandle,
+        running: &mut BTreeMap<Id, RunningProcess>,
+    ) {
+        let mut dirty = false;
+        if let Ok(chunks) = driver.processes().drain_output(handle)
+            && !chunks.is_empty()
+            && let Some(proc) = running.get_mut(job_id)
+            && proc.ingest_chunks(chunks)
+        {
+            dirty = true;
+        }
+        let discarded = driver.processes().drain_discarded_bytes(handle);
+        if discarded > 0
+            && let Some(proc) = running.get_mut(job_id)
+        {
+            proc.output_bytes = proc.output_bytes.saturating_add(discarded);
+            dirty = true;
+        }
+        if dirty && let Some(proc) = running.get(job_id) {
+            let _ =
+                write_live_output_spool(driver.storage(), job_id, &proc.kept_chunks, proc.output_bytes, driver.rng());
+        }
+    }
+
     /// Polls all currently running child processes: drains output into `jobs/<id>/output.spool` (`PR-85`),
     /// enforces monotonic `timeout_s` (`PR-77`, `PR-146`), and reaps exited processes.
     ///
@@ -500,24 +527,13 @@ impl JobEngine {
             };
 
             // 1. Drain any available output BEFORE checking timeout or exit (`PR-85`).
-            if let Ok(chunks) = driver.processes().drain_output(handle)
-                && !chunks.is_empty()
-                && let Some(proc) = self.running.get_mut(&job_id)
-                && proc.ingest_chunks(chunks)
-            {
-                let _ = write_live_output_spool(
-                    driver.storage(),
-                    &job_id,
-                    &proc.kept_chunks,
-                    proc.output_bytes,
-                    driver.rng(),
-                );
-            }
+            Self::drain_process_output(driver, &job_id, handle, &mut self.running);
 
             // 2. Enforce monotonic timeout (`PR-77`, `PR-146`, `PR-157`: denies at equality).
             let timed_out = self.running.get(&job_id).is_some_and(|p| mono_now >= p.deadline_mono_ms());
             if timed_out {
                 let _ = driver.processes().kill_tree(handle);
+                Self::drain_process_output(driver, &job_id, handle, &mut self.running);
                 if let Some(proc) = self.running.remove(&job_id) {
                     let _ = Self::record_running_final(
                         driver,
@@ -534,6 +550,7 @@ impl JobEngine {
 
             // 3. Check if process exited normally or was killed.
             if let Ok(Some(exit)) = driver.processes().try_wait(handle) {
+                Self::drain_process_output(driver, &job_id, handle, &mut self.running);
                 let (final_state, exit_code) = match exit {
                     ProcessExit::Exited(code) => (AgentJobState::Finished, Some(code)),
                     ProcessExit::TimedOut => (AgentJobState::TimedOut, None),
@@ -1087,10 +1104,31 @@ impl JobOfferHandler for JobEngine {
     fn on_job_cancel(&mut self, job_id: &Id, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
         // Case 1: process is currently running (`PR-82`, `PR-156` item 5).
         if let Some(mut proc) = self.running.remove(job_id) {
+            let mut spool_dirty = false;
             if let Ok(chunks) = ctx.driver.processes().drain_output(proc.handle)
                 && !chunks.is_empty()
                 && proc.ingest_chunks(chunks)
             {
+                spool_dirty = true;
+            }
+            let discarded_before = ctx.driver.processes().drain_discarded_bytes(proc.handle);
+            if discarded_before > 0 {
+                proc.output_bytes = proc.output_bytes.saturating_add(discarded_before);
+                spool_dirty = true;
+            }
+            let _ = ctx.driver.processes().kill_tree(proc.handle);
+            if let Ok(chunks) = ctx.driver.processes().drain_output(proc.handle)
+                && !chunks.is_empty()
+                && proc.ingest_chunks(chunks)
+            {
+                spool_dirty = true;
+            }
+            let discarded_after = ctx.driver.processes().drain_discarded_bytes(proc.handle);
+            if discarded_after > 0 {
+                proc.output_bytes = proc.output_bytes.saturating_add(discarded_after);
+                spool_dirty = true;
+            }
+            if spool_dirty {
                 let _ = write_live_output_spool(
                     ctx.driver.storage(),
                     job_id,
@@ -1099,7 +1137,6 @@ impl JobOfferHandler for JobEngine {
                     ctx.driver.rng(),
                 );
             }
-            let _ = ctx.driver.processes().kill_tree(proc.handle);
             let res = Self::record_running_final(
                 ctx.driver,
                 ctx.store,

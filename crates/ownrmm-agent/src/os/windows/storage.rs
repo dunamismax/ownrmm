@@ -89,10 +89,10 @@ impl WindowsStorage {
         })
     }
 
-    /// Test-only constructor scoped to a temporary test directory (skips `%TEMP%` ancestor admin check while
-    /// still enforcing reparse-point refusal and strict protected DACLs on `root` and every entry inside it).
-    #[cfg(test)]
-    pub fn for_test_dir(root: PathBuf) -> Result<Self, CustodyError> {
+    /// Opens or creates a protected directory whose ancestors are not required to be admin-only (used for
+    /// `%TEMP%`-rooted tests and `verify-scripts --allow-temp-ancestors`), while still enforcing reparse-point
+    /// refusal and strict protected DACLs on `root` and every entry inside it.
+    pub fn for_dir_unchecked_ancestors(root: PathBuf) -> Result<Self, CustodyError> {
         ensure_protected_dir(&root, SDDL_STATE_DIR, AclPolicy::ProtectedState, false)?;
         Ok(Self {
             root,
@@ -100,6 +100,12 @@ impl WindowsStorage {
             policy: AclPolicy::ProtectedState,
             check_ancestors_admin_only: false,
         })
+    }
+
+    /// Test-only constructor scoped to a temporary test directory.
+    #[cfg(test)]
+    pub fn for_test_dir(root: PathBuf) -> Result<Self, CustodyError> {
+        Self::for_dir_unchecked_ancestors(root)
     }
 
     /// Root directory of this storage.

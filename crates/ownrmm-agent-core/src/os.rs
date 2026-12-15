@@ -520,6 +520,14 @@ pub trait ProcessRunner: fmt::Debug + Send + Sync {
     /// Returns [`ProcessError::UnknownHandle`] if `handle` is unknown.
     fn drain_output(&mut self, handle: ProcessHandle) -> Result<Vec<SpooledOutputChunk>, ProcessError>;
 
+    /// Non-blocking drain of excess output bytes read and discarded past `output_cap_bytes` (`PR-85`).
+    ///
+    /// Allows OS backends to bound live pipe-reader memory to `output_cap_bytes` while still reporting exact
+    /// total bytes produced in `JobResult.output_bytes` (`PR-79`). Default returns `0`.
+    fn drain_discarded_bytes(&mut self, _handle: ProcessHandle) -> u64 {
+        0
+    }
+
     /// Non-blocking check for whether `handle` has finished.
     ///
     /// # Errors

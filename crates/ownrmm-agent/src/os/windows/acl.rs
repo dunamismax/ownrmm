@@ -31,13 +31,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
-    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation,
     IsValidSecurityDescriptor, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
-#[cfg(test)]
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -46,7 +44,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
-#[cfg(test)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// `INHERIT_ONLY_ACE` flag (`0x08` in WinNT `ACE_HEADER.AceFlags`): an ACE with this bit set does NOT apply
@@ -146,6 +143,10 @@ pub enum AclPolicy {
     /// owner may be `SYSTEM`, `Administrators`, or `TrustedInstaller`; inherit-only ACEs are ignored; no
     /// non-admin principal may have any write, append, delete, or ACL-modification access (`TM-39`).
     AncestorDirectory,
+    /// Built-in Windows system executable (e.g., `System32\cmd.exe`, `WindowsPowerShell\v1.0\powershell.exe`):
+    /// owner must be `SYSTEM`, `Administrators`, or `TrustedInstaller`; DACL may inherit from `System32`
+    /// (`SE_DACL_PROTECTED` not required); no non-admin principal may have any write/modify access (`PR-138`, `TM-49`).
+    SystemBinary,
     /// Agent program binary and program directory: protected DACL, owner `SYSTEM` or `Administrators`,
     /// no non-admin write/modify access (standard users may have read/execute).
     ProgramBinary,
@@ -256,7 +257,6 @@ impl SidBuf {
     }
 
     /// Reads the current process token's user SID (`OpenProcessToken` + `GetTokenInformation(TokenUser)`).
-    #[cfg(test)]
     pub fn current_process_user() -> Result<Self, CustodyError> {
         let mut raw_token: HANDLE = ptr::null_mut();
         // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `raw_token` receives a real handle wrapped below.
@@ -503,8 +503,9 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
         return Err(CustodyError::InvalidAcl(AclViolation::NullDacl));
     }
 
-    // Check `SE_DACL_PROTECTED` on all OwnRMM-owned policies (system ancestors like `C:\` need not be protected).
-    if !matches!(policy, AclPolicy::AncestorDirectory | AclPolicy::SharedOsRootAncestor) {
+    // Check `SE_DACL_PROTECTED` on all OwnRMM-owned policies (system ancestors and built-in OS binaries
+    // under `C:\Windows\System32` inherit from their OS parents and need not set `SE_DACL_PROTECTED`).
+    if !matches!(policy, AclPolicy::AncestorDirectory | AclPolicy::SharedOsRootAncestor | AclPolicy::SystemBinary) {
         let mut control: u16 = 0;
         let mut revision: u32 = 0;
         // SAFETY: `sd_guard.as_ptr()` is a valid security descriptor.
@@ -523,7 +524,7 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
 
     // Verify owner SID.
     let owner_ok = match policy {
-        AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory => {
+        AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory | AclPolicy::SystemBinary => {
             system_sid.equals(owner_sid) || admins_sid.equals(owner_sid) || trusted_installer_sid.equals(owner_sid)
         }
         AclPolicy::ProgramBinary | AclPolicy::ProtectedState => {
@@ -573,9 +574,14 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
             continue;
         }
         let is_inherit_only = (header.AceFlags & INHERIT_ONLY_ACE_FLAG) != 0;
-        // On OS ancestor directories, `INHERIT_ONLY_ACE` entries do not apply to the ancestor itself and
-        // cannot propagate into OwnRMM's `SE_DACL_PROTECTED` directories.
-        if is_inherit_only && matches!(policy, AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory) {
+        // On OS ancestor directories and system binaries, `INHERIT_ONLY_ACE` entries do not apply to the object
+        // itself and cannot propagate into OwnRMM's `SE_DACL_PROTECTED` directories.
+        if is_inherit_only
+            && matches!(
+                policy,
+                AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory | AclPolicy::SystemBinary
+            )
+        {
             continue;
         }
         // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` guarantees an `ACCESS_ALLOWED_ACE` layout with the
@@ -594,7 +600,7 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
                     return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
                 }
             }
-            AclPolicy::AncestorDirectory => {
+            AclPolicy::AncestorDirectory | AclPolicy::SystemBinary => {
                 if !(is_system || is_admins || is_trusted_installer) && (mask & WRITE_OR_MODIFY_MASK) != 0 {
                     return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
                 }
@@ -999,6 +1005,13 @@ pub fn ensure_system_only_dir_for_install(path: &Path, check_ancestors_admin_onl
         }
     }
     Ok(())
+}
+
+/// Returns `true` if the current process token user SID is `NT AUTHORITY\SYSTEM` (`WinLocalSystemSid`).
+pub fn is_current_process_local_system() -> Result<bool, CustodyError> {
+    let user = SidBuf::current_process_user()?;
+    let system = SidBuf::well_known(WinLocalSystemSid)?;
+    Ok(system.equals(user.as_psid()))
 }
 
 /// Builds a test-only SDDL granting Full Control strictly to `SYSTEM` and the current process user SID.

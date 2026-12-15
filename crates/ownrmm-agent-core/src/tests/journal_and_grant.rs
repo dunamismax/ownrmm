@@ -2701,3 +2701,62 @@ fn p1_5d_real_tls13_socket_full_job_offer_start_grant_output_and_result_ack() {
     assert!(agent.store().journal().get(&job_id).expect("entry").result_acked);
     assert!(driver.storage.raw_file(&job_params_path(&job_id)).is_none());
 }
+
+#[test]
+fn p1_6g_pr_150_agent_refuses_proto_reserved_env_prefixes_and_sweeps_staged_windows_scripts() {
+    let base = 1_760_700_000_000;
+    let mut driver = SimulatedDriver::new(1610);
+    let dev = test_id(0xf1);
+    enroll_driver(&driver, &dev, 0xf1);
+
+    // Seed orphaned staged `run.ps1`, `run.cmd`, and `tmp/x` files inside an unknown job directory;
+    // startup recovery must clean all of them (`PR-138`, `PR-144`).
+    let orphan_id = test_id(0xf2);
+    let orphan_dir = job_dir_path(&orphan_id);
+    driver.storage.overwrite_raw(format!("{orphan_dir}/run.ps1"), b"Write-Output orphan".to_vec());
+    driver.storage.overwrite_raw(format!("{orphan_dir}/run.cmd"), b"echo orphan".to_vec());
+    driver.storage.overwrite_raw(format!("{orphan_dir}/tmp/scratch.txt"), b"scratch".to_vec());
+
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    assert!(driver.storage.raw_file(&format!("{orphan_dir}/run.ps1")).is_none(), "orphan run.ps1 swept");
+    assert!(driver.storage.raw_file(&format!("{orphan_dir}/run.cmd")).is_none(), "orphan run.cmd swept");
+    assert!(driver.storage.raw_file(&format!("{orphan_dir}/tmp/scratch.txt")).is_none(), "orphan tmp swept");
+
+    // Offers carrying `PR-150` reserved prefixes (case-insensitive) must be refused as `AckReason::Invalid`
+    // even when `driver.reserved_env_names()` only lists exact names.
+    let core = MockServerCore::new();
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let bad_names = [
+        "COR_ENABLE_PROFILING",
+        "complus_profapi",
+        "DOTNET_STARTUP_HOOKS",
+        "POWERSHELL_TELEMETRY_OPTOUT",
+        "ownrmm_secret",
+    ];
+    let mut ids = Vec::new();
+    {
+        let mut sess =
+            MockJobSession::new(Arc::clone(&core), Arc::clone(&driver.clock), base, Arc::new(AtomicBool::new(true)));
+        for (i, &name) in bad_names.iter().enumerate() {
+            let jid = test_id(0xf3 + u8::try_from(i).expect("idx"));
+            let mut offer = make_offer(jid.clone(), base - 1_000, base + 600_000);
+            offer.script.env.insert(name.to_owned(), "1".to_owned());
+            sess.enqueue_offer(offer);
+            ids.push(jid);
+        }
+        sess.max_idle_ticks = 3;
+        transport.push_custom_session(make_welcome(base, 60, true), Box::new(sess));
+        let _ = agent.step(&mut driver, &mut transport);
+    }
+
+    let cg = core.lock().expect("lock");
+    for (jid, &name) in ids.iter().zip(&bad_names) {
+        let acks = &cg.jobs.get(jid).expect("job").acks;
+        assert!(
+            matches!(acks.as_slice(), [JobAck::Refused { reason: AckReason::Invalid, .. }]),
+            "expected PR-150 Invalid refusal for {name}, got {acks:?}"
+        );
+    }
+    assert_eq!(driver.processes.spawn_count, 0);
+}

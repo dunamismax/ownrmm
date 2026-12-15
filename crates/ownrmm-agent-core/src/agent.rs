@@ -1996,6 +1996,9 @@ fn is_raw_error_frame(bytes: &[u8], max_len: u64) -> bool {
 
 fn has_reserved_env(env: &BTreeMap<String, String>, reserved: &[&str], case_insensitive: bool) -> bool {
     for key in env.keys() {
+        if ownrmm_proto::job::is_reserved_env_name(key) {
+            return true;
+        }
         for &res in reserved {
             let clash = if case_insensitive { key.eq_ignore_ascii_case(res) } else { key == res };
             if clash {

@@ -908,3 +908,394 @@ fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
         t_stop.elapsed()
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// P1.6g · Run scripts in Session 0: Windows Job Object, dual-pipe streaming/cap, handle & PATH hygiene
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p1_6g_pr_138_tm_49_resolves_trusted_fixed_interpreters_and_ignores_poisoned_path() {
+    use super::process::{resolve_trusted_interpreter, windows_system_directory};
+
+    let sys_dir = windows_system_directory().expect("GetSystemDirectoryW");
+    let ps = resolve_trusted_interpreter(Interpreter::Powershell).expect("PowerShell 5.1 must resolve");
+    let cmd = resolve_trusted_interpreter(Interpreter::Cmd).expect("cmd.exe must resolve");
+    assert!(
+        ps.to_string_lossy().to_ascii_lowercase().starts_with(&sys_dir.to_ascii_lowercase()),
+        "powershell path must live under System32: {ps:?}"
+    );
+    assert!(
+        cmd.to_string_lossy().to_ascii_lowercase().starts_with(&sys_dir.to_ascii_lowercase()),
+        "cmd path must live under System32: {cmd:?}"
+    );
+    assert_eq!(resolve_trusted_interpreter(Interpreter::Bash), Err(ProcessError::InterpreterUnavailable));
+    assert_eq!(resolve_trusted_interpreter(Interpreter::Sh), Err(ProcessError::InterpreterUnavailable));
+    assert_eq!(resolve_trusted_interpreter(Interpreter::Python3), Err(ProcessError::InterpreterUnavailable));
+
+    // WindowsAgentDriver::supports_interpreter reports true ONLY for verified Windows interpreters.
+    let root = TempTestDir::new("p16g-interp");
+    let state_dir = root.path().join("state");
+    let keys_dir = root.path().join("keys");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open storage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(keys_dir).expect("open keys");
+    let signal = Arc::new(ServiceSignal::new().expect("signal"));
+    let driver = WindowsAgentDriver::new(storage, keys, state_dir.join("agent.log"), state_dir.join("tok"), signal);
+    assert!(driver.supports_interpreter(Interpreter::Powershell));
+    assert!(driver.supports_interpreter(Interpreter::Cmd));
+    assert!(!driver.supports_interpreter(Interpreter::Bash));
+    assert!(!driver.supports_interpreter(Interpreter::Osascript));
+}
+
+#[test]
+fn p1_6g_verify_scripts_proves_powershell_cmd_unicode_metacharacters_flood_descendants_timeout_stop_and_handles() {
+    use super::process::verify_scripts;
+
+    let root = TempTestDir::new("p16g-verify");
+    let state_dir = root.path().join("state");
+    let report = verify_scripts(&state_dir, false, false).expect("verify_scripts suite must pass on Windows");
+    assert_eq!(report.checks_passed, 8, "all 8 built-in P1.6g script verification checks must pass");
+    assert!(report.powershell_path.to_ascii_lowercase().ends_with(r"\windowspowershell\v1.0\powershell.exe"));
+    assert!(report.cmd_path.to_ascii_lowercase().ends_with(r"\cmd.exe"));
+    let drift = report.handles_after.saturating_sub(report.handles_before);
+    assert!(
+        drift <= 16,
+        "handle count must stay stable across script runs (before={}, after={}, drift={})",
+        report.handles_before,
+        report.handles_after,
+        drift
+    );
+}
+
+#[test]
+fn p1_6g_pr_141_tm_16_drop_of_runner_kills_entire_process_tree_via_job_object_kill_on_close() {
+    use super::inspect::is_pid_alive;
+    use super::process::WindowsProcessRunner;
+
+    let root = TempTestDir::new("p16g-drop");
+    let state_dir = root.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir).expect("open storage");
+
+    storage.ensure_dir("jobs/drop-tree").expect("ensure_dir");
+    let body = r#"
+$p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d /c ping -n 60 127.0.0.1 >nul' -NoNewWindow -PassThru
+Write-Output "DROP_GPID=$($p.Id)"
+[Console]::Out.Flush()
+Start-Sleep -Seconds 60
+"#;
+    write_atomic(&storage, "jobs/drop-tree/script", body.as_bytes(), &OsRandom).expect("write script");
+
+    let mut runner = WindowsProcessRunner::for_dir(storage.clone(), false);
+    let handle = runner
+        .spawn(ProcessSpec {
+            job_id: Id::parse("01960000-0000-7000-8000-0000000000c1").expect("id"),
+            interpreter: Interpreter::Powershell,
+            script_rel_path: "jobs/drop-tree/script".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            timeout_s: 30,
+            output_cap_bytes: 65_536,
+        })
+        .expect("spawn");
+    let child_pid = runner.child_pid(handle).expect("child pid");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut gpid = None;
+    let mut out_bytes = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(chunks) = runner.drain_output(handle) {
+            for c in chunks {
+                out_bytes.extend_from_slice(&c.data);
+            }
+        }
+        let text = String::from_utf8_lossy(&out_bytes);
+        if let Some(line) = text.lines().find(|l| l.starts_with("DROP_GPID="))
+            && let Ok(pid) = line["DROP_GPID=".len()..].trim().parse::<u32>()
+        {
+            gpid = Some(pid);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let grandchild_pid = gpid.expect("grandchild PID must be reported before drop");
+    assert!(is_pid_alive(child_pid), "child should be running before drop");
+    assert!(is_pid_alive(grandchild_pid), "grandchild should be running before drop");
+
+    // Dropping the runner closes the Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and kills the tree.
+    drop(runner);
+
+    let kill_deadline = Instant::now() + Duration::from_secs(5);
+    while (is_pid_alive(child_pid) || is_pid_alive(grandchild_pid)) && Instant::now() < kill_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!is_pid_alive(child_pid), "child PID {child_pid} must not survive runner drop");
+    assert!(!is_pid_alive(grandchild_pid), "grandchild PID {grandchild_pid} must not survive runner drop");
+}
+
+#[test]
+fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_start_grant() {
+    use ownrmm_proto::channel::{AgentFrame, JobOutputAck, JobRef};
+    use ownrmm_proto::encoding::Sha256Hex;
+    use ownrmm_proto::job::{AgentJobState, FullOffer, JobAck, JobResult, Script, StartGrant};
+
+    use super::process::WindowsProcessRunner;
+
+    #[derive(Debug)]
+    struct JobScriptSession {
+        offers: Vec<FullOffer>,
+        offers_sent: bool,
+        outputs: Arc<std::sync::Mutex<BTreeMap<Id, Vec<u8>>>>,
+        results: Vec<JobResult>,
+        inbound: std::collections::VecDeque<Vec<u8>>,
+        seq: u64,
+        closed: bool,
+    }
+
+    impl ChannelSession for JobScriptSession {
+        fn send_text(&mut self, text: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+            let framed = ownrmm_proto::channel::decode_agent_frame(text, &EffectiveLimits::BUILT_IN)
+                .map_err(|_| TransportError::ProtocolEncode)?;
+            match framed.frame {
+                AgentFrame::Hello(_) => {
+                    if !self.offers_sent {
+                        self.offers_sent = true;
+                        for offer in self.offers.clone() {
+                            self.seq += 1;
+                            let enc = Framed {
+                                seq: self.seq,
+                                re: None,
+                                frame: ServerFrame::JobOffer(JobOffer::Full(Box::new(offer))),
+                            }
+                            .encode(&EffectiveLimits::BUILT_IN)
+                            .expect("encode offer");
+                            self.inbound.push_back(enc);
+                        }
+                    }
+                }
+                AgentFrame::JobAck(ack) => {
+                    assert!(matches!(ack, JobAck::Accepted { .. }), "expected Accepted ack, got {ack:?}");
+                }
+                AgentFrame::JobStartRequest(req) => {
+                    self.seq += 1;
+                    let enc = Framed {
+                        seq: self.seq,
+                        re: Some(framed.seq),
+                        frame: ServerFrame::JobStartGrant(StartGrant { job_id: req.job_id, nonce: req.nonce }),
+                    }
+                    .encode(&EffectiveLimits::BUILT_IN)
+                    .expect("encode grant");
+                    self.inbound.push_back(enc);
+                }
+                AgentFrame::JobOutput(piece) => {
+                    let new_len = {
+                        let mut guard = self.outputs.lock().expect("outputs lock");
+                        let buf = guard.entry(piece.job_id.clone()).or_default();
+                        if piece.offset == buf.len() as u64 {
+                            buf.extend_from_slice(&piece.data.0);
+                        }
+                        buf.len() as u64
+                    };
+                    self.seq += 1;
+                    let enc = Framed {
+                        seq: self.seq,
+                        re: None,
+                        frame: ServerFrame::JobOutputAck(JobOutputAck { job_id: piece.job_id, received: new_len }),
+                    }
+                    .encode(&EffectiveLimits::BUILT_IN)
+                    .expect("encode output_ack");
+                    self.inbound.push_back(enc);
+                }
+                AgentFrame::JobResult(res) => {
+                    let jid = res.job_id.clone();
+                    self.results.push(res);
+                    self.seq += 1;
+                    let enc =
+                        Framed { seq: self.seq, re: None, frame: ServerFrame::JobResultAck(JobRef { job_id: jid }) }
+                            .encode(&EffectiveLimits::BUILT_IN)
+                            .expect("encode result_ack");
+                    self.inbound.push_back(enc);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn recv_event(&mut self, timeout_ms: u64) -> Result<ChannelEvent, TransportError> {
+            if let Some(frame) = self.inbound.pop_front() {
+                return Ok(ChannelEvent::Text(frame));
+            }
+            if self.results.len() >= self.offers.len() && !self.closed {
+                self.closed = true;
+                return Ok(ChannelEvent::Closed(close::GOING_AWAY));
+            }
+            if timeout_ms > 0 {
+                thread::sleep(Duration::from_millis(timeout_ms.min(25)));
+            }
+            Ok(ChannelEvent::Timeout)
+        }
+
+        fn send_pong(&mut self, _payload: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn send_close(&mut self, _code: u16, _reason: &str, _rng: &dyn RandomSource) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct SingleSessionTransport {
+        session: Option<JobScriptSession>,
+        now_ms: u64,
+    }
+
+    impl ChannelTransport for SingleSessionTransport {
+        fn enroll(
+            &mut self,
+            _signing_key: &SigningKey,
+            _token: &EnrollmentToken,
+            _facts: EnrollFacts,
+        ) -> Result<EnrollResult, TransportError> {
+            Err(TransportError::ConnectFailed)
+        }
+
+        fn open_channel(
+            &mut self,
+            _device_id: &Id,
+            _signing_key: &SigningKey,
+            _rng: &dyn RandomSource,
+        ) -> Result<OpenedChannel, TransportError> {
+            let sess = self.session.take().ok_or(TransportError::ConnectFailed)?;
+            let welcome = Welcome {
+                session_id: Id::parse("01960000-0000-7000-8000-0000000000d0").expect("sid"),
+                server_time_ms: self.now_ms,
+                heartbeat_interval_s: 60,
+                limits: Limits::default(),
+                features: vec![START_GRANT_FEATURE.to_owned()],
+            };
+            Ok(OpenedChannel { welcome, session: Box::new(sess) })
+        }
+    }
+
+    let root = TempTestDir::new("p16g-loop");
+    let state_dir = root.path().join("state");
+    let keys_dir = root.path().join("keys");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open storage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(keys_dir).expect("open dpapi");
+
+    let mut seed = [0u8; 32];
+    OsRandom.fill_bytes(&mut seed).expect("seed");
+    let signing_key = SigningKey::from_seed(ownrmm_proto::sign::KeyFamily::Device, &seed);
+    let device_id = Id::parse("01960000-0000-7000-8000-0000000000d1").expect("dev id");
+    keys.store_seed(KeySlot::Active, &seed).expect("store seed");
+
+    let signal = Arc::new(ServiceSignal::new().expect("signal"));
+    let mut driver = WindowsAgentDriver::new(
+        storage.clone(),
+        keys,
+        state_dir.join("agent.log"),
+        state_dir.join("enroll.token"),
+        signal,
+    )
+    .with_process_runner(Box::new(WindowsProcessRunner::for_dir(storage.clone(), false)));
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.poll_slice_ms = 25;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    agent
+        .store_mut()
+        .save_identity(
+            driver.storage(),
+            IdentityState::Enrolled {
+                device_id,
+                public_key: signing_key.public_key().to_bytes(),
+                revoked: false,
+                pending_reenroll: None,
+            },
+            &OsRandom,
+        )
+        .expect("save identity");
+
+    let now_ms = 1_760_800_000_000u64;
+    let ps_job_id = Id::parse("01960000-0000-7000-8000-0000000000d2").expect("ps job id");
+    let cmd_job_id = Id::parse("01960000-0000-7000-8000-0000000000d3").expect("cmd job id");
+
+    let mut ps_script = Script::new(
+        Interpreter::Powershell,
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\nWrite-Output \"PS=$($env:P_TOKEN)\"\n"
+            .to_owned(),
+    );
+    ps_script.env.insert("P_TOKEN".to_owned(), "café-Ω-&|<>".to_owned());
+    ps_script.secret_env.push("P_TOKEN".to_owned());
+
+    let mut cmd_script =
+        Script::new(Interpreter::Cmd, "setlocal EnableDelayedExpansion\necho CMD=!C_TOKEN!\nexit /b 7\n".to_owned());
+    cmd_script.env.insert("C_TOKEN".to_owned(), "safe&meta".to_owned());
+
+    let offers = vec![
+        FullOffer {
+            job_id: ps_job_id.clone(),
+            created_ms: now_ms - 1_000,
+            expires_ms: now_ms + 300_000,
+            timeout_s: 30,
+            output_cap_bytes: 65_536,
+            script: ps_script,
+        },
+        FullOffer {
+            job_id: cmd_job_id.clone(),
+            created_ms: now_ms - 1_000,
+            expires_ms: now_ms + 300_000,
+            timeout_s: 30,
+            output_cap_bytes: 65_536,
+            script: cmd_script,
+        },
+    ];
+
+    let captured_outputs = Arc::new(std::sync::Mutex::new(BTreeMap::<Id, Vec<u8>>::new()));
+    let mut transport = SingleSessionTransport {
+        session: Some(JobScriptSession {
+            offers,
+            offers_sent: false,
+            outputs: Arc::clone(&captured_outputs),
+            results: Vec::new(),
+            inbound: std::collections::VecDeque::new(),
+            seq: 1,
+            closed: false,
+        }),
+        now_ms,
+    };
+
+    let _step = agent.step(&mut driver, &mut transport);
+
+    // Both jobs must be durably finished, result-acked, with exact streamed output & SHA-256 (`PR-129`, `PR-138`, `PR-144`).
+    let outputs_guard = captured_outputs.lock().expect("outputs lock");
+    let ps_out = outputs_guard.get(&ps_job_id).expect("ps streamed output");
+    let ps_out_str = String::from_utf8_lossy(ps_out);
+    assert!(ps_out_str.contains("PS=café-Ω-&|<>"), "PowerShell streamed output mismatch: {ps_out_str}");
+
+    let ps_entry = agent.store().journal().get(&ps_job_id).expect("ps journal entry");
+    let ps_res = ps_entry.result.as_ref().expect("ps result");
+    assert_eq!(ps_res.state, AgentJobState::Finished);
+    assert_eq!(ps_res.exit_code, Some(0));
+    assert_eq!(ps_res.output_kept_bytes, ps_out.len() as u64);
+    assert_eq!(ps_res.output_sha256, Sha256Hex::of(ps_out));
+    assert!(ps_entry.result_acked);
+
+    let cmd_out = outputs_guard.get(&cmd_job_id).expect("cmd streamed output");
+    let cmd_out_str = String::from_utf8_lossy(cmd_out);
+    assert!(cmd_out_str.contains("CMD=safe&meta"), "CMD streamed output mismatch: {cmd_out_str}");
+
+    let cmd_entry = agent.store().journal().get(&cmd_job_id).expect("cmd journal entry");
+    let cmd_res = cmd_entry.result.as_ref().expect("cmd result");
+    assert_eq!(cmd_res.state, AgentJobState::Finished);
+    assert_eq!(cmd_res.exit_code, Some(7));
+    assert_eq!(cmd_res.output_kept_bytes, cmd_out.len() as u64);
+    assert_eq!(cmd_res.output_sha256, Sha256Hex::of(cmd_out));
+    assert!(cmd_entry.result_acked);
+
+    // Confirm parameter files and script files were erased from protected storage (`PR-138`, `PR-144`, `TM-50`).
+    assert!(storage.read_file(&format!("jobs/{ps_job_id}/params.bin"), 4096).is_err());
+    assert!(storage.read_file(&format!("jobs/{ps_job_id}/script"), 4096).is_err());
+    assert!(storage.read_file(&format!("jobs/{cmd_job_id}/params.bin"), 4096).is_err());
+    assert!(storage.read_file(&format!("jobs/{cmd_job_id}/script"), 4096).is_err());
+}
