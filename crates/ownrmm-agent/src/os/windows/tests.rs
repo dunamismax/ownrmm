@@ -1034,9 +1034,9 @@ Start-Sleep -Seconds 60
 
 #[test]
 fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_start_grant() {
-    use ownrmm_proto::channel::{AgentFrame, JobOutputAck, JobRef};
+    use ownrmm_proto::channel::AgentFrame;
     use ownrmm_proto::encoding::Sha256Hex;
-    use ownrmm_proto::job::{AgentJobState, FullOffer, JobAck, JobResult, Script, StartGrant};
+    use ownrmm_proto::job::{AgentJobState, FullOffer, JobAck, JobOutputAck, JobRef, JobResult, Script, StartGrant};
 
     use super::process::WindowsProcessRunner;
 
@@ -1048,7 +1048,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
         results: Vec<JobResult>,
         inbound: std::collections::VecDeque<Vec<u8>>,
         seq: u64,
-        closed: bool,
+        open: bool,
     }
 
     impl ChannelSession for JobScriptSession {
@@ -1120,26 +1120,27 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             Ok(())
         }
 
-        fn recv_event(&mut self, timeout_ms: u64) -> Result<ChannelEvent, TransportError> {
+        fn recv_timeout(&mut self, timeout: Duration, _rng: &dyn RandomSource) -> Result<ChannelEvent, TransportError> {
             if let Some(frame) = self.inbound.pop_front() {
                 return Ok(ChannelEvent::Text(frame));
             }
-            if self.results.len() >= self.offers.len() && !self.closed {
-                self.closed = true;
-                return Ok(ChannelEvent::Closed(close::GOING_AWAY));
+            if self.results.len() >= self.offers.len() && self.open {
+                self.open = false;
+                return Ok(ChannelEvent::Closed { code: close::GOING_AWAY, reason: String::new() });
             }
-            if timeout_ms > 0 {
-                thread::sleep(Duration::from_millis(timeout_ms.min(25)));
+            if !timeout.is_zero() {
+                thread::sleep(timeout.min(Duration::from_millis(25)));
             }
             Ok(ChannelEvent::Timeout)
         }
 
-        fn send_pong(&mut self, _payload: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        fn send_close(&mut self, _code: u16, _reason: &str, _rng: &dyn RandomSource) -> Result<(), TransportError> {
+            self.open = false;
             Ok(())
         }
 
-        fn send_close(&mut self, _code: u16, _reason: &str, _rng: &dyn RandomSource) -> Result<(), TransportError> {
-            Ok(())
+        fn is_open(&self) -> bool {
+            self.open
         }
     }
 
@@ -1156,16 +1157,21 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             _token: &EnrollmentToken,
             _facts: EnrollFacts,
         ) -> Result<EnrollResult, TransportError> {
-            Err(TransportError::ConnectFailed)
+            Err(TransportError::DnsFailed)
         }
 
         fn open_channel(
             &mut self,
-            _device_id: &Id,
             _signing_key: &SigningKey,
-            _rng: &dyn RandomSource,
+            _device_id: &Id,
+            _agent_version: Version,
+            mono_clock: &dyn MonotonicClock,
+            time_estimator: &mut ServerTimeEstimator,
         ) -> Result<OpenedChannel, TransportError> {
-            let sess = self.session.take().ok_or(TransportError::ConnectFailed)?;
+            let sess = self.session.take().ok_or(TransportError::DnsFailed)?;
+            time_estimator
+                .on_welcome(self.now_ms, mono_clock.now_ms(), mono_clock.counts_sleep())
+                .expect("anchor clock");
             let welcome = Welcome {
                 session_id: Id::parse("01960000-0000-7000-8000-0000000000d0").expect("sid"),
                 server_time_ms: self.now_ms,
@@ -1173,7 +1179,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
                 limits: Limits::default(),
                 features: vec![START_GRANT_FEATURE.to_owned()],
             };
-            Ok(OpenedChannel { welcome, session: Box::new(sess) })
+            Ok(OpenedChannel { welcome, effective_limits: EffectiveLimits::BUILT_IN, session: Box::new(sess) })
         }
     }
 
@@ -1260,7 +1266,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             results: Vec::new(),
             inbound: std::collections::VecDeque::new(),
             seq: 1,
-            closed: false,
+            open: true,
         }),
         now_ms,
     };
