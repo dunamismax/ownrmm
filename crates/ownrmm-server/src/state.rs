@@ -31,6 +31,7 @@ use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::registry::ChannelRegistry;
 use crate::room::{Room, Stage};
+use crate::scheduler::JobScheduler;
 use crate::turns::Turns;
 
 /// Which of the two listeners a request arrived on (D-16).
@@ -271,6 +272,23 @@ pub struct Bounds {
     pub inventory_history_page: u32,
     /// Software hits in one page of `GET .../inventory/software` (MT-107, MT-109: 100).
     pub software_search_page: u32,
+    /// Periodic per-tenant job reconcile interval (PR-145, PR-157: 30 seconds).
+    pub job_reconcile_interval: Duration,
+    /// Retry backoff after an agent refuses an offer with `busy` if no result frees a slot sooner
+    /// (PR-76, PR-157: 5 minutes).
+    pub job_busy_retry_interval: Duration,
+    /// Retry backoff after an agent refuses an offer with `journal_full` (PR-145, PR-157: 5 minutes).
+    pub job_journal_full_retry_interval: Duration,
+    /// Periodic sweep cadence for ungranted job expiry and 30-day granted reconciliation
+    /// (PR-84, PR-144, PR-157: 60 seconds, well within the 5-minute ceiling).
+    pub job_expiry_sweep_interval: Duration,
+    /// Server-wide concurrency cap on simultaneous per-device `claim_queued_jobs` transactions so a burst
+    /// of wakeups never starves operator requests or handshakes (MT-23, PR-145: 4).
+    pub job_dispatch_concurrency: usize,
+    /// Initial backoff before reconnecting the single dedicated `LISTEN` connection after a failure (PR-145).
+    pub job_listen_reconnect_initial: Duration,
+    /// Maximum backoff before reconnecting the single dedicated `LISTEN` connection after repeated failures.
+    pub job_listen_reconnect_max: Duration,
 }
 
 impl Bounds {
@@ -399,6 +417,13 @@ impl Default for Bounds {
             inventory_history_per_section: INVENTORY_HISTORY_PER_SECTION,
             inventory_history_page: INVENTORY_HISTORY_PAGE,
             software_search_page: SOFTWARE_SEARCH_PAGE,
+            job_reconcile_interval: Duration::from_secs(30),
+            job_busy_retry_interval: Duration::from_secs(300),
+            job_journal_full_retry_interval: Duration::from_secs(300),
+            job_expiry_sweep_interval: Duration::from_secs(60),
+            job_dispatch_concurrency: 4,
+            job_listen_reconnect_initial: Duration::from_millis(200),
+            job_listen_reconnect_max: Duration::from_secs(5),
         }
     }
 }
@@ -467,9 +492,16 @@ pub(crate) struct Shared {
     pub(crate) channels: Arc<ChannelRegistry>,
     /// In-memory device presence table flushed to PostgreSQL in batches (MT-40, MT-104).
     pub(crate) presence: Arc<PresenceTracker>,
+    /// Job dispatch scheduler, startup expiry gate, and per-tenant reconcile coordinator (PR-145, PR-146).
+    pub(crate) scheduler: Arc<JobScheduler>,
+    /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
+    pub(crate) job_dispatch_slots: Arc<tokio::sync::Semaphore>,
     /// Test-only deterministic synchronization hook for proving `PR-134` revocation races.
     #[cfg(test)]
     pub(crate) handshake_hook: std::sync::Mutex<Option<crate::channel::HandshakeHook>>,
+    /// Test-only deterministic synchronization hook for proving `P1.4e` cancel-vs-grant and restart races.
+    #[cfg(test)]
+    pub(crate) job_hook: std::sync::Mutex<Option<crate::channel::JobHook>>,
     /// Test-only deterministic synchronization hook for proving enrollment vs revoke/archive races.
     #[cfg(test)]
     pub(crate) enroll_hook: std::sync::Mutex<Option<crate::enroll::EnrollHook>>,
@@ -604,8 +636,12 @@ impl AppState {
                 bounds.channel_rapid_replace_entries,
             ),
             presence: PresenceTracker::new(bounds.presence_flush_interval, bounds.presence_batch_max),
+            scheduler: JobScheduler::new(),
+            job_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(bounds.job_dispatch_concurrency.max(1))),
             #[cfg(test)]
             handshake_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            job_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             enroll_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -787,6 +823,16 @@ mod tests {
         assert_eq!(
             (bounds.inventory_history_per_section, bounds.inventory_history_page, bounds.software_search_page),
             (100, 100, 100)
+        );
+        // `docs/spec/protocol.md`, PR-76, PR-84, PR-144, PR-145, PR-157.
+        assert_eq!(bounds.job_reconcile_interval, Duration::from_secs(30));
+        assert_eq!(bounds.job_busy_retry_interval, Duration::from_secs(300));
+        assert_eq!(bounds.job_journal_full_retry_interval, Duration::from_secs(300));
+        assert_eq!(bounds.job_expiry_sweep_interval, Duration::from_secs(60));
+        assert_eq!(bounds.job_dispatch_concurrency, 4);
+        assert_eq!(
+            (bounds.job_listen_reconnect_initial, bounds.job_listen_reconnect_max),
+            (Duration::from_millis(200), Duration::from_secs(5))
         );
     }
 

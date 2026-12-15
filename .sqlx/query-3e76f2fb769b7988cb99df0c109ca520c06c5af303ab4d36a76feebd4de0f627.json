@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT q.device_id AS \"device_id!\"\n               FROM (\n                   SELECT DISTINCT j.device_id\n                   FROM app.jobs AS j\n                   JOIN app.tenants AS t ON t.id = j.tenant_id\n                   JOIN app.devices AS d ON d.tenant_id = j.tenant_id AND d.id = j.device_id\n                   WHERE j.tenant_id = $1\n                     AND t.archived_at IS NULL\n                     AND d.revoked_at IS NULL\n                     AND j.state = 'queued'\n                     AND j.cancelled_at IS NULL\n                     AND j.expires_at > 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'\n                     AND j.device_id = ANY($3)\n               ) AS q\n               WHERE (\n                   SELECT count(*)\n                   FROM app.jobs AS a\n                   WHERE a.tenant_id = $1\n                     AND a.device_id = q.device_id\n                     AND a.state IN ('sent', 'acknowledged', 'granted', 'running')\n               ) < 4\n               ORDER BY q.device_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "device_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3e76f2fb769b7988cb99df0c109ca520c06c5af303ab4d36a76feebd4de0f627"
+}

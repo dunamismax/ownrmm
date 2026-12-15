@@ -2737,3 +2737,133 @@ fn mt_70_mt_37_global_script_versions_page_and_platform_read_operator_tenants() 
         database.destroy().await;
     });
 }
+
+#[test]
+fn pr_81_pr_145_mt_23_wake_listener_reconcile_query_and_journal_full_alert() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else {
+            return;
+        };
+        must(&mut admin, "DELETE FROM app.job_output; DELETE FROM app.jobs; DELETE FROM app.audit_events").await;
+        let _ = sqlx::Connection::close(admin).await;
+        let db = database.connect(4).await;
+        let keys = keys_v1();
+        let tenant_a = id(&fixture_id(1, 1));
+        let dev_a = id(&fixture_id(1, 6));
+        let dev_b = new_id(901);
+        let site_a = id(&fixture_id(1, 2));
+        let scope = TenantScope::for_device(&db, &dev_a).await.expect("scope").expect("found");
+
+        // Add a second device in tenant A so reconcile can test connected-device filtering & 4-slot cap.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        assert!(
+            tx.insert_device(&crate::NewDevice {
+                id: dev_b.clone(),
+                site: site_a,
+                enrollment_token: None,
+                public_key: [0x91; 32],
+                hostname: Some("host-b".to_owned()),
+                os_family: Some(OsFamily::Linux),
+                os_version: None,
+                arch: None,
+                agent_version: None,
+                enrolled_ms: T0,
+            })
+            .await
+            .expect("dev_b")
+        );
+        tx.commit().await.expect("commit");
+
+        // 1. One dedicated LISTEN connection outside the pool (MT-23, PR-145).
+        let mut listener = crate::JobWakeListener::connect(&database.web_url()).await.expect("listener");
+        assert_eq!(database.listener_backend_count().await, 1);
+
+        // A rolled-back enqueue emits NO notification; a committed enqueue wakes `dev_a`.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        tx.enqueue_job(&base_job(910, &dev_a, T0)).await.expect("enqueue rb");
+        let _ = tx.rollback().await;
+
+        let job_a = new_id(911);
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        tx.enqueue_job(&NewJob { expires_ms: T0 + 60_000, ..base_job(911, &dev_a, T0) }).await.expect("enqueue");
+        tx.commit().await.expect("commit");
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), listener.next())
+            .await
+            .expect("notify in time")
+            .expect("notify ok");
+        assert_eq!(ev, crate::WakeEvent::Device(dev_a.clone()));
+
+        // 2. Single-statement per-tenant reconcile respects connected filter, expiry, cancel and 4-slot cap.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        for i in 0..5u32 {
+            tx.enqueue_job(&NewJob { expires_ms: T0 + 60_000, ..base_job(920 + i, &dev_b, T0 + u64::from(i)) })
+                .await
+                .expect("enqueue b");
+        }
+        // Fill all 4 active slots on dev_b, leaving the 5th job queued.
+        let claimed = tx.claim_queued_jobs(&dev_b, 4, T0 + 10, &keys).await.expect("claim b");
+        assert_eq!(claimed.claimed.len(), 4);
+        tx.commit().await.expect("commit");
+
+        // Drain the queued notification from dev_b's enqueue.
+        let _ = tokio::time::timeout(Duration::from_millis(500), listener.next()).await;
+
+        let mut rtx = scope.begin_read(&db).await.expect("read");
+        assert!(rtx.devices_with_eligible_queued_jobs(&[], T0 + 20).await.expect("empty").is_empty());
+        // dev_a has 1 queued job and 0 occupied slots; dev_b has 1 queued job and 4 occupied slots (excluded!).
+        let due = rtx.devices_with_eligible_queued_jobs(&[dev_a.clone(), dev_b.clone()], T0 + 20).await.expect("due");
+        assert_eq!(due, vec![dev_a.clone()]);
+        // Past expiry, dev_a is excluded too.
+        let expired_due = rtx
+            .devices_with_eligible_queued_jobs(&[dev_a.clone(), dev_b.clone()], T0 + 60_000)
+            .await
+            .expect("expired due");
+        assert!(expired_due.is_empty());
+        let _ = rtx.rollback().await;
+
+        // 3. `record_journal_full_alert` runs after `record_job_ack` in the same transaction (Place 12 -> 13)
+        // and deduplicates open alerts per device (PR-81).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        let claimed_a = tx.claim_queued_jobs(&dev_a, 1, T0 + 30, &keys).await.expect("claim a");
+        assert_eq!(claimed_a.claimed.len(), 1);
+        tx.commit().await.expect("commit");
+
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        let ack = tx
+            .record_job_ack(&dev_a, &JobAck::Refused { job_id: job_a.clone(), reason: AckReason::JournalFull }, T0 + 31)
+            .await
+            .expect("ack");
+        assert_eq!(ack, JobAckOutcome::Requeued);
+        let opened = tx.record_journal_full_alert(&new_id(940), &dev_a, &job_a, T0 + 31).await.expect("alert 1");
+        assert!(opened);
+        tx.commit().await.expect("commit");
+
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        let opened2 = tx.record_journal_full_alert(&new_id(941), &dev_a, &job_a, T0 + 32).await.expect("alert 2");
+        assert!(!opened2, "deduplicated against existing open alert");
+        tx.commit().await.expect("commit");
+
+        let alerts = database.alerts_of_kind(&tenant_a, &dev_a, "device_journal_full").await;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].1, "high");
+        assert_eq!(alerts[0].2, 2);
+
+        // 4. Terminating the listener backend surfaces either Reconnected or Err cleanly.
+        assert_eq!(database.terminate_listener_backends().await, 1);
+        let after_kill =
+            tokio::time::timeout(Duration::from_secs(5), listener.next()).await.expect("kill observed in time");
+        assert!(matches!(after_kill, Ok(crate::WakeEvent::Disconnected) | Err(_)));
+        listener.close().await;
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

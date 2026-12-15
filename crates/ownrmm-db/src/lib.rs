@@ -23,6 +23,7 @@ mod error;
 mod inventory;
 mod jobs;
 mod library;
+mod listen;
 pub mod maintenance;
 mod migrate;
 pub mod platform;
@@ -66,6 +67,7 @@ pub use library::{
     ApprovalChange, NewScript, NewScriptVersion, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, ScriptApprovalResult,
     ScriptRecord, ScriptVersionRecord,
 };
+pub use listen::{JOB_WAKE_CHANNEL, JobWakeListener, LISTENER_APPLICATION_NAME, WakeEvent};
 pub use migrate::migrate;
 pub use platform::PlatformTx;
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};

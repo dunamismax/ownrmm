@@ -70,6 +70,7 @@ pub mod registry;
 pub mod respond;
 pub mod room;
 pub mod routes;
+pub mod scheduler;
 pub mod serve;
 pub mod session;
 pub mod setup;

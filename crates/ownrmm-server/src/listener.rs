@@ -198,6 +198,12 @@ impl Pending {
     pub async fn closing(&self) {
         closed(self.closing.clone()).await;
     }
+
+    /// Whether the server has already begun stopping.
+    #[must_use]
+    pub fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
 }
 
 /// A response's body, and the moment the connection is free again: when hyper drops it, the response has

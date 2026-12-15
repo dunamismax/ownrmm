@@ -34,7 +34,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::channel::{Framed, ServerFrame};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, b64_decode, b64_encode, hex_encode, sha256};
-use ownrmm_proto::job::{FullOffer, JobOffer, Script};
+use ownrmm_proto::job::{FullOffer, JobOffer, JobRef, Reminder, Script};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
 
@@ -899,12 +899,12 @@ async fn try_cancel(
     };
 
     let outcome = change.tx.cancel_job(&job_id, &actor, now_ms).await.map_err(failed)?;
-    let (cancel_owed, changed) = match outcome {
+    let (cancel_owed, changed, slot_freed) = match outcome {
         CancelJobOutcome::NotFound => return Err(Refusal::NotFound),
-        CancelJobOutcome::AlreadyFinal { .. } => (false, false),
-        CancelJobOutcome::AlreadyRequested { cancel_owed, .. } => (cancel_owed, false),
-        CancelJobOutcome::CancelledBeforeGrant { cancel_owed, .. } => (cancel_owed, true),
-        CancelJobOutcome::CancelRequestedAfterGrant { .. } => (true, true),
+        CancelJobOutcome::AlreadyFinal { .. } => (false, false, false),
+        CancelJobOutcome::AlreadyRequested { cancel_owed, .. } => (cancel_owed, false, false),
+        CancelJobOutcome::CancelledBeforeGrant { cancel_owed, .. } => (cancel_owed, true, cancel_owed),
+        CancelJobOutcome::CancelRequestedAfterGrant { .. } => (true, true, false),
     };
 
     // Place 13: lock script version exclusively and confirm it is still approved for technicians before commit.
@@ -920,7 +920,31 @@ async fn try_cancel(
     }
 
     let updated = change.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
-    change.commit(state).await?;
+    let channels = state.channels.clone();
+    let device_for_wire = updated.device.clone();
+    let job_for_wire = updated.id.clone();
+    let expires_ms = updated.expires_ms;
+    let received = updated.output_kept_bytes;
+    change
+        .commit_then(state, move || {
+            // PR-156 item 4: send owed `job.cancel` followed by its reminder in the commit step if the
+            // device is connected; non-blocking and guaranteed to run even if the HTTP client drops mid-commit.
+            if cancel_owed {
+                let _ = channels
+                    .send_frame(&device_for_wire, ServerFrame::JobCancel(JobRef { job_id: job_for_wire.clone() }));
+                let _ = channels.send_frame(
+                    &device_for_wire,
+                    ServerFrame::JobOffer(JobOffer::Reminder(Reminder { job_id: job_for_wire, expires_ms, received })),
+                );
+            }
+            // PR-156 item 1 / PR-145: cancelling a `sent`/`acknowledged` job before grant frees one
+            // of the device's 4 slots immediately, so wake it for the next queued job (respecting any
+            // active `busy` or `journal_full` backoff per PR-76/PR-145).
+            if slot_freed {
+                let _ = channels.wake_device(&device_for_wire);
+            }
+        })
+        .await?;
     Ok(respond::body(StatusCode::OK, &CancelJobResponse { job: job_info(updated), cancel_owed, changed }))
 }
 

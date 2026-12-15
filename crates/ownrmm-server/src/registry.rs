@@ -15,10 +15,12 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ownrmm_db::TenantScope;
 use ownrmm_proto::channel::ServerFrame;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::job::{JobOffer, START_GRANT_FEATURE};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::Instant;
 
 /// Out-of-band control signal for one live or displaced channel connection.
 ///
@@ -189,8 +191,20 @@ pub enum ChannelSendError {
     QueueFull,
 }
 
+/// Result of polling a connection's `busy` and `journal_full` backoff timers (`PR-76`, `PR-145`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackoffStatus {
+    /// No backoff timer is active.
+    None,
+    /// At least one backoff timer is still active; dispatch remains paused until this instant.
+    Pending(Instant),
+    /// A previously active backoff timer just expired at or before `now` and has been cleared.
+    ExpiredNow,
+}
+
 struct LiveEntry {
     session_id: Id,
+    scope: TenantScope,
     tenant_id: Id,
     protocol_version: u32,
     hello_received: bool,
@@ -198,6 +212,10 @@ struct LiveEntry {
     last_seen_ms: u64,
     outbound: mpsc::Sender<QueuedFrame>,
     signal: Arc<ChannelSignal>,
+    job_wake: Arc<Notify>,
+    busy_until: Option<Instant>,
+    journal_full_until: Option<Instant>,
+    replay_sent: bool,
 }
 
 struct SupersededEntry {
@@ -317,24 +335,28 @@ impl ChannelRegistry {
 
     /// Registers a newly verified connection before its `PR-134` second read and `welcome`.
     ///
-    /// Returns the connection's bounded outbound receiver, its prioritized [`ChannelSignal`], and any
-    /// displaced connection details (`PR-51`, `PR-160`). If an older connection `C1` was active for
-    /// `device_id`, `C1` is moved into `superseded` and immediately signalled [`ControlSignal::Displaced`].
+    /// Returns the connection's bounded outbound receiver, its prioritized [`ChannelSignal`], its coalescing
+    /// job-dispatch [`Notify`] handle (`PR-145`), and any displaced connection details (`PR-51`, `PR-160`).
+    /// If an older connection `C1` was active for `device_id`, `C1` is moved into `superseded` and
+    /// immediately signalled [`ControlSignal::Displaced`].
     #[must_use]
     pub fn register(
         &self,
-        tenant_id: Id,
+        scope: TenantScope,
         device_id: Id,
         session_id: Id,
         protocol_version: u32,
         now_wall_ms: u64,
         now_mono_ms: u64,
-    ) -> (mpsc::Receiver<QueuedFrame>, Arc<ChannelSignal>, RegisteredChannel) {
+    ) -> (mpsc::Receiver<QueuedFrame>, Arc<ChannelSignal>, Arc<Notify>, RegisteredChannel) {
         let (outbound_tx, outbound_rx) = mpsc::channel(self.outbound_capacity);
         let signal = ChannelSignal::new();
+        let job_wake = Arc::new(Notify::new());
+        let tenant_id = scope.tenant().clone();
 
         let entry = LiveEntry {
             session_id: session_id.clone(),
+            scope,
             tenant_id: tenant_id.clone(),
             protocol_version,
             hello_received: false,
@@ -342,6 +364,10 @@ impl ChannelRegistry {
             last_seen_ms: now_wall_ms,
             outbound: outbound_tx,
             signal: signal.clone(),
+            job_wake: job_wake.clone(),
+            busy_until: None,
+            journal_full_until: None,
+            replay_sent: false,
         };
 
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -368,7 +394,7 @@ impl ChannelRegistry {
         });
 
         drop(inner);
-        (outbound_rx, signal, RegisteredChannel { generation, displaced })
+        (outbound_rx, signal, job_wake, RegisteredChannel { generation, displaced })
     }
 
     /// Marks `hello` as received and stores the negotiated feature intersection on the active connection
@@ -556,6 +582,169 @@ impl ChannelRegistry {
         })
     }
 
+    /// Wakes `device_id`'s live channel in memory to check for eligible queued jobs (`PR-145`).
+    ///
+    /// Never blocks. Returns `false` if the device is not connected, has not sent `hello`, has not
+    /// negotiated `job.start-grant`, or is currently backed off after `busy` or `journal_full`.
+    pub fn wake_device(&self, device_id: &Id) -> bool {
+        let now = Instant::now();
+        let wake = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = inner.active.get(device_id) else {
+                return false;
+            };
+            if !entry.hello_received || !entry.negotiated_features.contains(START_GRANT_FEATURE) {
+                return false;
+            }
+            if entry.busy_until.is_some_and(|until| until > now)
+                || entry.journal_full_until.is_some_and(|until| until > now)
+            {
+                return false;
+            }
+            entry.job_wake.clone()
+        };
+        wake.notify_one();
+        true
+    }
+
+    /// Marks the currently active connection for `device_id` to replay unacknowledged `sent` offers and wakes
+    /// it if it has already completed `hello` with `job.start-grant`.
+    ///
+    /// Used when a displaced connection committed `claim_queued_jobs` just before observing displacement so
+    /// the replacement connection never strands a newly `sent` job even if its own `replay_after_hello` ran
+    /// before that commit.
+    pub fn request_sent_replay(&self, device_id: &Id) {
+        let wake = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = inner.active.get_mut(device_id) else {
+                return;
+            };
+            entry.replay_sent = true;
+            if entry.hello_received && entry.negotiated_features.contains(START_GRANT_FEATURE) {
+                Some(entry.job_wake.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
+    }
+
+    /// Atomically takes and clears a pending `replay_sent` flag on the active connection matching
+    /// `(device_id, session_id)`.
+    #[must_use]
+    pub fn take_sent_replay(&self, device_id: &Id, session_id: &Id) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = inner.active.get_mut(device_id) else {
+            return false;
+        };
+        if entry.session_id != *session_id {
+            return false;
+        }
+        std::mem::take(&mut entry.replay_sent)
+    }
+
+    /// Records a `busy` backoff deadline on the active connection matching `(device_id, session_id)` (`PR-76`).
+    pub fn set_busy_until(&self, device_id: &Id, session_id: &Id, until: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.active.get_mut(device_id)
+            && entry.session_id == *session_id
+        {
+            entry.busy_until = Some(until);
+        }
+    }
+
+    /// Records a `journal_full` backoff deadline on the active connection matching `(device_id, session_id)`
+    /// (`PR-145`).
+    pub fn set_journal_full_until(&self, device_id: &Id, session_id: &Id, until: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.active.get_mut(device_id)
+            && entry.session_id == *session_id
+        {
+            entry.journal_full_until = Some(until);
+        }
+    }
+
+    /// Clears `busy` backoff on the active connection matching `(device_id, session_id)` (`PR-76`).
+    pub fn clear_busy_for_session(&self, device_id: &Id, session_id: &Id) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.active.get_mut(device_id)
+            && entry.session_id == *session_id
+        {
+            entry.busy_until = None;
+        }
+    }
+
+    /// Whether the active connection matching `(device_id, session_id)` is currently backed off after `busy`
+    /// or `journal_full` at `now`.
+    #[must_use]
+    pub fn is_job_dispatch_backed_off(&self, device_id: &Id, session_id: &Id, now: Instant) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.active.get(device_id).is_some_and(|entry| {
+            entry.session_id == *session_id
+                && (entry.busy_until.is_some_and(|until| until > now)
+                    || entry.journal_full_until.is_some_and(|until| until > now))
+        })
+    }
+
+    /// Polls and clears any expired `busy` or `journal_full` backoff deadline on the active connection
+    /// matching `(device_id, session_id)` relative to `now` (`PR-76`, `PR-145`).
+    #[must_use]
+    pub fn poll_job_backoff(&self, device_id: &Id, session_id: &Id, now: Instant) -> BackoffStatus {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = inner.active.get_mut(device_id) else {
+            return BackoffStatus::None;
+        };
+        if entry.session_id != *session_id {
+            return BackoffStatus::None;
+        }
+        let mut cleared_any = false;
+        if entry.busy_until.is_some_and(|u| u <= now) {
+            entry.busy_until = None;
+            cleared_any = true;
+        }
+        if entry.journal_full_until.is_some_and(|u| u <= now) {
+            entry.journal_full_until = None;
+            cleared_any = true;
+        }
+        // Only ready to dispatch again once BOTH `busy_until` and `journal_full_until` have elapsed.
+        let pending = match (entry.busy_until, entry.journal_full_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match pending {
+            Some(deadline) => BackoffStatus::Pending(deadline),
+            None if cleared_any => BackoffStatus::ExpiredNow,
+            None => BackoffStatus::None,
+        }
+    }
+
+    /// Groups all currently connected, dispatch-eligible devices (`hello` received, `job.start-grant`
+    /// negotiated, not backed off at `now`) by tenant for the single-statement-per-tenant reconcile (`PR-145`).
+    #[must_use]
+    pub fn connected_tenants_for_reconcile(&self, now: Instant) -> Vec<(TenantScope, Vec<Id>)> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut by_tenant: HashMap<Id, (TenantScope, Vec<Id>)> = HashMap::new();
+        for (device_id, entry) in &inner.active {
+            if !entry.hello_received
+                || !entry.negotiated_features.contains(START_GRANT_FEATURE)
+                || entry.busy_until.is_some_and(|until| until > now)
+                || entry.journal_full_until.is_some_and(|until| until > now)
+            {
+                continue;
+            }
+            by_tenant
+                .entry(entry.tenant_id.clone())
+                .or_insert_with(|| (entry.scope.clone(), Vec::new()))
+                .1
+                .push(device_id.clone());
+        }
+        by_tenant.into_values().collect()
+    }
+
     /// Number of currently registered active device connections.
     #[must_use]
     pub fn active_count(&self) -> usize {
@@ -589,6 +778,7 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use ownrmm_db::cross_tenant::Claimed;
     use ownrmm_proto::channel::{HeartbeatAck, ServerFrame};
     use ownrmm_proto::encoding::FixedBytes;
     use ownrmm_proto::job::{JobRef, StartGrant, StartNonce};
@@ -599,17 +789,21 @@ mod tests {
         Id::from_bytes([n; 16])
     }
 
+    fn scope(tenant: &Id, device: &Id) -> TenantScope {
+        TenantScope::for_claimed(&Claimed { tenant: tenant.clone(), id: device.clone() }).expect("scope")
+    }
+
     #[test]
     fn pr_51_pr_160_late_unregister_of_displaced_connection_preserves_new_live_mapping() {
         let reg = ChannelRegistry::new(64, 600_000, 3, 16);
         let (tenant, device) = (id(1), id(2));
         let (s1, s2) = (id(10), id(11));
 
-        let (_rx1, sig1, r1) = reg.register(tenant.clone(), device.clone(), s1.clone(), 1, 1000, 100);
+        let (_rx1, sig1, _w1, r1) = reg.register(scope(&tenant, &device), device.clone(), s1.clone(), 1, 1000, 100);
         assert!(r1.displaced.is_none());
         assert_eq!((reg.active_count(), reg.superseded_count()), (1, 0));
 
-        let (_rx2, sig2, r2) = reg.register(tenant.clone(), device.clone(), s2.clone(), 1, 2000, 200);
+        let (_rx2, sig2, _w2, r2) = reg.register(scope(&tenant, &device), device.clone(), s2.clone(), 1, 2000, 200);
         let disp = r2.displaced.expect("displaced");
         assert_eq!(disp.previous_session_id, s1);
         assert_eq!((disp.replacements_in_window, disp.rapid_replace_triggered), (1, false));
@@ -629,8 +823,8 @@ mod tests {
         let (tenant, device) = (id(1), id(2));
         let (s1, s2) = (id(10), id(11));
 
-        let (_rx1, sig1, _) = reg.register(tenant.clone(), device.clone(), s1.clone(), 1, 1000, 100);
-        let (_rx2, sig2, _) = reg.register(tenant.clone(), device.clone(), s2.clone(), 1, 2000, 200);
+        let (_rx1, sig1, _w1, _) = reg.register(scope(&tenant, &device), device.clone(), s1.clone(), 1, 1000, 100);
+        let (_rx2, sig2, _w2, _) = reg.register(scope(&tenant, &device), device.clone(), s2.clone(), 1, 2000, 200);
         assert!(matches!(sig1.current(), Some(ControlSignal::Displaced { .. })));
 
         // Wrong tenant cannot revoke.
@@ -648,25 +842,25 @@ mod tests {
         let reg = ChannelRegistry::new(64, 600_000, 3, 2);
         let tenant = id(1);
         let device = id(2);
-        let _ = reg.register(tenant.clone(), device.clone(), id(10), 1, 1000, 0);
-        let (_, _, r1) = reg.register(tenant.clone(), device.clone(), id(11), 1, 1000, 1_000);
+        let _ = reg.register(scope(&tenant, &device), device.clone(), id(10), 1, 1000, 0);
+        let (_, _, _, r1) = reg.register(scope(&tenant, &device), device.clone(), id(11), 1, 1000, 1_000);
         assert_eq!(
             r1.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
             Some((1, false))
         );
-        let (_, _, r2) = reg.register(tenant.clone(), device.clone(), id(12), 1, 1000, 2_000);
+        let (_, _, _, r2) = reg.register(scope(&tenant, &device), device.clone(), id(12), 1, 1000, 2_000);
         assert_eq!(
             r2.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
             Some((2, false))
         );
-        let (_, _, r3) = reg.register(tenant.clone(), device.clone(), id(13), 1, 1000, 599_999);
+        let (_, _, _, r3) = reg.register(scope(&tenant, &device), device.clone(), id(13), 1, 1000, 599_999);
         assert_eq!(
             r3.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
             Some((3, true))
         );
 
         // After 10 minutes pass since all three replacements, the window resets cleanly.
-        let (_, _, r4) = reg.register(tenant.clone(), device.clone(), id(14), 1, 1000, 1_200_000);
+        let (_, _, _, r4) = reg.register(scope(&tenant, &device), device.clone(), id(14), 1, 1000, 1_200_000);
         assert_eq!(
             r4.displaced.as_ref().map(|d| (d.replacements_in_window, d.rapid_replace_triggered)),
             Some((1, false))
@@ -674,8 +868,8 @@ mod tests {
 
         // Capacity bound (2 devices) never grows past 2.
         for dev in [id(3), id(4), id(5)] {
-            let _ = reg.register(tenant.clone(), dev.clone(), id(20), 1, 1000, 1_200_001);
-            let _ = reg.register(tenant.clone(), dev, id(21), 1, 1000, 1_200_002);
+            let _ = reg.register(scope(&tenant, &dev), dev.clone(), id(20), 1, 1000, 1_200_001);
+            let _ = reg.register(scope(&tenant, &dev), dev, id(21), 1, 1000, 1_200_002);
         }
         assert!(reg.inner.lock().unwrap_or_else(PoisonError::into_inner).replacements.entries.len() <= 2);
     }
@@ -684,7 +878,7 @@ mod tests {
     fn pr_58_pr_115_pr_122_pr_149_send_frame_checks_hello_features_and_queue_overflow() {
         let reg = ChannelRegistry::new(2, 600_000, 3, 16);
         let (tenant, device, session) = (id(1), id(2), id(10));
-        let (_rx, sig, _) = reg.register(tenant, device.clone(), session.clone(), 1, 1000, 100);
+        let (_rx, sig, _w, _) = reg.register(scope(&tenant, &device), device.clone(), session.clone(), 1, 1000, 100);
 
         // PR-56: reply frames must use `send_reply`, not `send_frame`.
         assert_eq!(
@@ -727,10 +921,10 @@ mod tests {
     fn pr_160_replacement_tracker_bounds_per_device_queue_length() {
         let reg = ChannelRegistry::new(64, 600_000, 3, 16);
         let (tenant, device) = (id(1), id(2));
-        let _ = reg.register(tenant.clone(), device.clone(), id(10), 1, 1000, 0);
+        let _ = reg.register(scope(&tenant, &device), device.clone(), id(10), 1, 1000, 0);
         for i in 1u64..=200 {
             let sid = Id::from_bytes(u128::from(i).to_be_bytes());
-            let (_, _, r) = reg.register(tenant.clone(), device.clone(), sid, 1, 1000, i);
+            let (_, _, _, r) = reg.register(scope(&tenant, &device), device.clone(), sid, 1, 1000, i);
             if i >= 3 {
                 assert!(r.displaced.expect("disp").rapid_replace_triggered);
             }

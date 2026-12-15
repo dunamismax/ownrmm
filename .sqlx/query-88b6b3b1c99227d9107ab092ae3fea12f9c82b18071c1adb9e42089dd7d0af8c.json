@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.alerts\n                   (id, tenant_id, device_id, kind, severity, dedup_key, state, title, detail,\n                    occurrences, opened_at, last_seen_at, notify_due_at)\n               VALUES ($1, $2, $3, 'device_journal_full', 'high', $4, 'open',\n                       'Agent job journal is full', $5::text::jsonb,\n                       1,\n                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond')\n               ON CONFLICT (tenant_id, dedup_key) WHERE state <> 'resolved'\n               DO UPDATE SET\n                   occurrences = CASE\n                       WHEN app.alerts.occurrences < 2147483647 THEN app.alerts.occurrences + 1\n                       ELSE 2147483647\n                   END,\n                   last_seen_at = EXCLUDED.last_seen_at,\n                   detail = EXCLUDED.detail\n               RETURNING id, (xmax = 0) AS \"opened!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "opened!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "88b6b3b1c99227d9107ab092ae3fea12f9c82b18071c1adb9e42089dd7d0af8c"
+}

@@ -11,6 +11,7 @@ mod baseline;
 mod channel;
 pub(crate) mod client;
 mod devices_fleet_presence;
+mod dispatch_recover;
 mod enroll;
 mod factors;
 mod health;

@@ -24,6 +24,7 @@ use crate::log::{Log, Value};
 use crate::presence;
 use crate::room::Stage;
 use crate::routes;
+use crate::scheduler;
 use crate::state::{AppState, Bounds, Listener, build_revision};
 use crate::turns::Turns;
 
@@ -71,6 +72,8 @@ pub struct Running {
     pub operator: SocketAddr,
     closing: watch::Sender<bool>,
     listeners: Vec<JoinHandle<()>>,
+    scheduler_stop: watch::Sender<bool>,
+    scheduler_tasks: Vec<JoinHandle<()>>,
     presence_stop: watch::Sender<bool>,
     presence_flusher: JoinHandle<()>,
     db: Db,
@@ -139,6 +142,9 @@ pub(crate) async fn start_with_routes(
     let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
     let (operator_socket, operator) = bound(Listener::Operator, config.operator_listen).await?;
 
+    let (scheduler_stop, scheduler_stop_seen) = watch::channel(false);
+    let mut scheduler_tasks = Vec::with_capacity(3);
+
     // Acquire a fresh presence epoch BEFORE spawning listeners so devices left connected by a crashed prior
     // process never appear connected during startup (MT-40).
     match tokio::time::timeout(bounds.health_timeout, db.ping()).await {
@@ -156,11 +162,19 @@ pub(crate) async fn start_with_routes(
                     log.warn("presence_epoch_deferred", &[("kind", Value::Text("Timeout"))]);
                 }
             }
+            // PR-146, PR-157: record any jobs that expired while the server was stopped BEFORE dispatching.
+            // Run in a dedicated non-cancelable task so a `health_timeout` wait never cancels an active sweep.
+            scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
+            let _ = scheduler::wait_for_startup_expiry(&state.0, bounds.health_timeout).await;
         }
         Ok(Err(error)) => {
             log.error("database_unavailable_at_start", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+            scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
         }
-        Err(_) => log.error("database_unavailable_at_start", &[("kind", Value::Text("Timeout"))]),
+        Err(_) => {
+            log.error("database_unavailable_at_start", &[("kind", Value::Text("Timeout"))]);
+            scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
+        }
     }
 
     let (closing, closing_seen) = watch::channel(false);
@@ -195,6 +209,13 @@ pub(crate) async fn start_with_routes(
         );
     }
 
+    scheduler_tasks.push(tokio::spawn(scheduler::run_listener(
+        state.clone(),
+        config.database_url.clone(),
+        scheduler_stop_seen.clone(),
+    )));
+    scheduler_tasks.push(tokio::spawn(scheduler::run_periodic(state.clone(), scheduler_stop_seen)));
+
     let (presence_stop, presence_stop_seen) = watch::channel(false);
     let presence_flusher = tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen));
     log.info("started", &[("revision", Value::Text(build_revision()))]);
@@ -204,6 +225,8 @@ pub(crate) async fn start_with_routes(
         operator,
         closing,
         listeners,
+        scheduler_stop,
+        scheduler_tasks,
         presence_stop,
         presence_flusher,
         db,
@@ -220,8 +243,21 @@ impl Running {
     /// disconnects are flushed, and the pool is closed. Returns `true` when every connection finished inside
     /// the drain timeout, and `false` when the wait ran out and the rest were cut off.
     pub async fn stop(self) -> bool {
-        let Self { closing, listeners, presence_stop, presence_flusher, db, log, drain_timeout, turns, .. } = self;
+        let Self {
+            closing,
+            listeners,
+            scheduler_stop,
+            scheduler_tasks,
+            presence_stop,
+            presence_flusher,
+            db,
+            log,
+            drain_timeout,
+            turns,
+            ..
+        } = self;
         let _ = closing.send(true);
+        let _ = scheduler_stop.send(true);
         // A request that waits for its operator's turn is answered now: a drain is for what is in flight.
         turns.stop();
         let aborts: Vec<_> = listeners.iter().map(JoinHandle::abort_handle).collect();
@@ -233,6 +269,18 @@ impl Running {
         let drained = tokio::time::timeout(drain_timeout, all).await.is_ok();
         if !drained {
             for abort in aborts {
+                abort.abort();
+            }
+        }
+        // Wait for the scheduler and its dedicated LISTEN connection to close cleanly before closing the pool.
+        let sched_aborts: Vec<_> = scheduler_tasks.iter().map(JoinHandle::abort_handle).collect();
+        let sched_all = async {
+            for task in scheduler_tasks {
+                let _ = task.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), sched_all).await.is_err() {
+            for abort in sched_aborts {
                 abort.abort();
             }
         }

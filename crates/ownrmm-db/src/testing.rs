@@ -343,6 +343,21 @@ impl TestDatabase {
         tenant: &ownrmm_proto::encoding::Id,
         device: &ownrmm_proto::encoding::Id,
     ) -> Vec<(ownrmm_proto::encoding::Id, String, i32, String)> {
+        self.alerts_of_kind(tenant, device, "duplicate_identity").await
+    }
+
+    /// Reads every alert row of `kind` for one device, ordered by `opened_at ASC`:
+    /// `(alert_id, severity, occurrences, detail_json)`. Test-only inspection helper.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn alerts_of_kind(
+        &self,
+        tenant: &ownrmm_proto::encoding::Id,
+        device: &ownrmm_proto::encoding::Id,
+        kind: &str,
+    ) -> Vec<(ownrmm_proto::encoding::Id, String, i32, String)> {
         let mut connection = self.connect_as_superuser(true).await;
         let tenant_uuid = match crate::convert::uuid(tenant) {
             Ok(uuid) => uuid,
@@ -355,17 +370,159 @@ impl TestDatabase {
         let rows: Result<Vec<(sqlx::types::Uuid, String, i32, String)>, sqlx::Error> = sqlx::query_as(
             "SELECT id, severity, occurrences, detail::text
              FROM app.alerts
-             WHERE tenant_id = $1 AND device_id = $2 AND kind = 'duplicate_identity'
+             WHERE tenant_id = $1 AND device_id = $2 AND kind = $3
              ORDER BY opened_at ASC",
         )
         .bind(tenant_uuid)
         .bind(device_uuid)
+        .bind(kind)
         .fetch_all(&mut connection)
         .await;
         let _ = connection.close().await;
         match rows {
             Ok(rows) => rows.into_iter().map(|(id, sev, occ, det)| (crate::convert::id(id), sev, occ, det)).collect(),
-            Err(error) => panic!("querying duplicate_identity alerts failed: {}", crate::Error::from(error)),
+            Err(error) => panic!("querying {kind} alerts failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Returns the number of active PostgreSQL backends connected to this test database with
+    /// [`crate::LISTENER_APPLICATION_NAME`] (`MT-23`, `PR-145`).
+    ///
+    /// # Panics
+    ///
+    /// If querying `pg_stat_activity` fails.
+    pub async fn listener_backend_count(&self) -> u64 {
+        let mut connection = self.connect_as_superuser(true).await;
+        let count: Result<i64, sqlx::Error> = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity
+             WHERE datname = current_database() AND application_name = $1",
+        )
+        .bind(crate::listen::LISTENER_APPLICATION_NAME)
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match count {
+            Ok(n) => u64::try_from(n).unwrap_or(0),
+            Err(error) => panic!("counting listener backends failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Terminates every PostgreSQL backend connected to this test database with
+    /// [`crate::LISTENER_APPLICATION_NAME`] (`pg_terminate_backend`), returning how many backends were
+    /// signalled (`PR-145` dropped-listener test helper).
+    ///
+    /// # Panics
+    ///
+    /// If querying `pg_stat_activity` fails.
+    pub async fn terminate_listener_backends(&self) -> u64 {
+        let mut connection = self.connect_as_superuser(true).await;
+        let terminated: Result<i64, sqlx::Error> = sqlx::query_scalar(
+            "WITH targets AS MATERIALIZED (
+                 SELECT pid FROM pg_catalog.pg_stat_activity
+                 WHERE datname = current_database()
+                   AND pid <> pg_backend_pid()
+                   AND application_name = $1
+             )
+             SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM targets",
+        )
+        .bind(crate::listen::LISTENER_APPLICATION_NAME)
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match terminated {
+            Ok(n) => u64::try_from(n).unwrap_or(0),
+            Err(error) => panic!("terminating listener backends failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Moves a job's `expires_at` backward in PostgreSQL so `app.x_due_job_expiry` sees it immediately
+    /// against PostgreSQL's own `now()` (`MT-93`, `PR-84`, `PR-146`). Test-only helper.
+    ///
+    /// # Panics
+    ///
+    /// If the update fails or matches no row.
+    pub async fn set_job_expires_ms(
+        &self,
+        tenant: &ownrmm_proto::encoding::Id,
+        job: &ownrmm_proto::encoding::Id,
+        expires_ms: u64,
+    ) {
+        let statement = format!(
+            "UPDATE app.jobs
+             SET created_at = LEAST(created_at, 'epoch'::timestamptz + {} * interval '1 millisecond'),
+                 expires_at = 'epoch'::timestamptz + {expires_ms} * interval '1 millisecond'
+             WHERE tenant_id = '{}' AND id = '{}'",
+            expires_ms.saturating_sub(1_000),
+            tenant.as_str(),
+            job.as_str(),
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Rewrites `secret_key_version` on a job row to test unreadable sealed secrets (`PR-148`).
+    ///
+    /// # Panics
+    ///
+    /// If the update fails or matches no row.
+    pub async fn set_job_secret_key_version(
+        &self,
+        tenant: &ownrmm_proto::encoding::Id,
+        job: &ownrmm_proto::encoding::Id,
+        key_version: i32,
+    ) {
+        let statement = format!(
+            "UPDATE app.jobs SET secret_key_version = {key_version} WHERE tenant_id = '{}' AND id = '{}'",
+            tenant.as_str(),
+            job.as_str(),
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Marks a device revoked directly in `app.devices` without triggering the live channel signal, so a
+    /// socket test can prove that in-flight `job.start_request` still enforces `PR-154` and closes `4403`.
+    ///
+    /// # Panics
+    ///
+    /// If the update fails or matches no row.
+    pub async fn revoke_device_in_db(
+        &self,
+        tenant: &ownrmm_proto::encoding::Id,
+        device: &ownrmm_proto::encoding::Id,
+        now_ms: u64,
+    ) {
+        let statement = format!(
+            "UPDATE app.devices
+             SET revoked_at = 'epoch'::timestamptz + {now_ms} * interval '1 millisecond'
+             WHERE tenant_id = '{}' AND id = '{}' AND revoked_at IS NULL",
+            tenant.as_str(),
+            device.as_str(),
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Returns `true` if any row in `app.audit_events` contains `needle` (case-insensitive) in its `detail`,
+    /// `action`, or `target_id` text (`TM-50` secret non-leakage check).
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn audit_contains_substring(&self, needle: &str) -> bool {
+        let mut connection = self.connect_as_superuser(true).await;
+        let result: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM app.audit_events
+                 WHERE position(lower($1) in lower(detail::text)) > 0
+                    OR position(lower($1) in lower(action)) > 0
+                    OR position(lower($1) in lower(coalesce(target_id::text, ''))) > 0
+             )",
+        )
+        .bind(needle)
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match result {
+            Ok(found) => found,
+            Err(error) => panic!("checking audit_events for substring failed: {}", crate::Error::from(error)),
         }
     }
 

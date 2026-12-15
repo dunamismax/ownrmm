@@ -22,9 +22,7 @@ use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::channel::{AgentFrame, Auth, Challenge, SUBPROTOCOL_V1, ServerFrame, close};
 use ownrmm_proto::encoding::{Arch, FixedBytes, Id, OsFamily, Sha256Hex, Version, sha256};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollResponse, EnrollmentToken, build_enroll_request};
-use ownrmm_proto::job::{
-    AgentJobState, Interpreter, JobAck, JobResult, JobStatus, START_GRANT_FEATURE, StartNonce, StartRequest,
-};
+use ownrmm_proto::job::{AgentJobState, Interpreter, JobAck, JobResult, JobStatus, StartNonce, StartRequest};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use serde_json::json as sjson;
 use tokio::sync::Notify;
@@ -110,7 +108,9 @@ async fn connect_and_hello(world: &World, device_id: &Id, key: &SigningKey, from
     let addr = world.server.address(Listener::Agent);
     let mut ws = TestWsClient::connect(addr, from, SUBPROTOCOL_V1).await;
     let _welcome = ws.authenticate(device_id, key, world.now_ms()).await;
-    ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
+    // Omit `job.start-grant` so P1.4e live dispatch does not mutate the deterministic seeded job states or
+    // interleave unsolicited `JobOffer::Full` frames ahead of `HeartbeatAck` / `Close(4403)` (`PR-149`).
+    ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[])))).await;
     until("hello registered", || {
         world.state().0.channels.connection_info(device_id).is_some_and(|info| info.hello_received)
     })

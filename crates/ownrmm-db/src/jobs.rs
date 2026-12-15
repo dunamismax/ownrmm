@@ -1156,6 +1156,11 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
+        // PR-145, MT-23: transactional wakeup hint delivered by PostgreSQL only if and after this
+        // transaction commits; identical (channel, payload) notifications in one transaction are coalesced.
+        sqlx::query!("SELECT pg_notify($1, $2)", crate::listen::JOB_WAKE_CHANNEL, job.device.as_str())
+            .execute(&mut *self.tx)
+            .await?;
         Ok(())
     }
 
@@ -1510,6 +1515,121 @@ impl TenantTx {
         .await?;
         self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
         Ok(row.opened)
+    }
+
+    /// Records a deduplicated high-severity `device_journal_full` alert when an agent refuses an offer with
+    /// `journal_full` (PR-81). Takes `Place::Alert` at place 13 by `dedup_key`, so it may run right after
+    /// [`TenantTx::record_job_ack`] (place 12) in the same transaction.
+    ///
+    /// Returns `true` when a new open alert was created, `false` when an open alert already existed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] when the tenant row is not held or locks are out of order, or a database error.
+    pub async fn record_journal_full_alert(
+        &mut self,
+        alert_id: &Id,
+        device: &Id,
+        job: &Id,
+        now_ms: u64,
+    ) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Alert)?;
+        let alert_uuid = convert::uuid(alert_id)?;
+        let device_uuid = convert::uuid(device)?;
+        let dedup_key = format!("device_journal_full:{device}");
+        let detail = String::from_utf8(json::to_canonical(&Value::Object(BTreeMap::from([
+            ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
+            ("job_id".to_owned(), Value::Str(job.as_str().to_owned())),
+        ]))))
+        .map_err(|_| Error::new(ErrorKind::Invalid, "an alert detail is not UTF-8"))?;
+        let now = convert::ms(now_ms)?;
+
+        let row = sqlx::query!(
+            r#"INSERT INTO app.alerts
+                   (id, tenant_id, device_id, kind, severity, dedup_key, state, title, detail,
+                    occurrences, opened_at, last_seen_at, notify_due_at)
+               VALUES ($1, $2, $3, 'device_journal_full', 'high', $4, 'open',
+                       'Agent job journal is full', $5::text::jsonb,
+                       1,
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond')
+               ON CONFLICT (tenant_id, dedup_key) WHERE state <> 'resolved'
+               DO UPDATE SET
+                   occurrences = CASE
+                       WHEN app.alerts.occurrences < 2147483647 THEN app.alerts.occurrences + 1
+                       ELSE 2147483647
+                   END,
+                   last_seen_at = EXCLUDED.last_seen_at,
+                   detail = EXCLUDED.detail
+               RETURNING id, (xmax = 0) AS "opened!""#,
+            alert_uuid,
+            self.tenant,
+            device_uuid,
+            dedup_key,
+            detail,
+            now,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        Ok(row.opened)
+    }
+
+    /// Returns the subset of `connected_devices` in this tenant that currently have at least one eligible
+    /// unexpired, uncancelled `queued` job AND fewer than 4 active slots (`sent`, `acknowledged`, `granted`,
+    /// `running`), in a single read-only statement over `jobs_queue` (PR-145, MT-42).
+    ///
+    /// Designed for `begin_read` (takes no locks). Returns an empty list if the tenant is archived or if
+    /// `connected_devices` is empty.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Invalid`] if any device identifier is malformed, or a database error.
+    pub async fn devices_with_eligible_queued_jobs(
+        &mut self,
+        connected_devices: &[Id],
+        now_ms: u64,
+    ) -> Result<Vec<Id>, Error> {
+        if connected_devices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut uuids = Vec::with_capacity(connected_devices.len());
+        for id in connected_devices {
+            uuids.push(convert::uuid(id)?);
+        }
+        let now = convert::ms(now_ms)?;
+        let rows = sqlx::query_scalar!(
+            r#"SELECT q.device_id AS "device_id!"
+               FROM (
+                   SELECT DISTINCT j.device_id
+                   FROM app.jobs AS j
+                   JOIN app.tenants AS t ON t.id = j.tenant_id
+                   JOIN app.devices AS d ON d.tenant_id = j.tenant_id AND d.id = j.device_id
+                   WHERE j.tenant_id = $1
+                     AND t.archived_at IS NULL
+                     AND d.revoked_at IS NULL
+                     AND j.state = 'queued'
+                     AND j.cancelled_at IS NULL
+                     AND j.expires_at > 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+                     AND j.device_id = ANY($3)
+               ) AS q
+               WHERE (
+                   SELECT count(*)
+                   FROM app.jobs AS a
+                   WHERE a.tenant_id = $1
+                     AND a.device_id = q.device_id
+                     AND a.state IN ('sent', 'acknowledged', 'granted', 'running')
+               ) < 4
+               ORDER BY q.device_id"#,
+            self.tenant,
+            now,
+            &uuids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        Ok(rows.into_iter().map(convert::id).collect())
     }
 
     /// Reads the work owed to one device after `hello` in PR-156 item 4 order: owed `job.cancel` frames

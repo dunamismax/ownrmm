@@ -18,12 +18,14 @@ use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
-    CommitInventoryInput, CommitInventoryOutcome, DuplicateIdentityEvent, DuplicateTrigger,
-    HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, SectionCheck, TenantScope,
+    CommitInventoryInput, CommitInventoryOutcome, DEVICE_MAX_ACTIVE_JOBS, DuplicateIdentityEvent, DuplicateTrigger,
+    HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, JobAckOutcome,
+    JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, SectionCheck, StartGrantOutcome,
+    TenantScope,
 };
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
-    HeartbeatAck, PROTOCOL_V1, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close, decode_agent_frame,
+    HeartbeatAck, Hello, PROTOCOL_V1, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close, decode_agent_frame,
 };
 use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::enroll::ErrorBody;
@@ -31,9 +33,13 @@ use ownrmm_proto::inventory::{
     AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
     InventoryRejectReason, InventorySection, InventorySectionData, SectionAssembler,
 };
+use ownrmm_proto::job::{
+    AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, START_GRANT_FEATURE,
+    StartRequest,
+};
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
 use ownrmm_proto::sign::{KeyFamily, PublicKey};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
 use crate::client::ClientKey;
@@ -41,8 +47,9 @@ use crate::entropy::{new_id, random_bytes};
 use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
 use crate::ratelimit::{Decision, FrameRateLimiter};
-use crate::registry::{ChannelRegistry, ChannelSignal, ControlSignal, QueuedFrame};
+use crate::registry::{BackoffStatus, ChannelRegistry, ChannelSignal, ControlSignal, QueuedFrame};
 use crate::respond::{self, Refusal};
+use crate::scheduler;
 use crate::state::{AppState, Listener, Shared};
 use crate::ws::{EarlyFrame, ServerWs, WsError, WsEvent, compute_accept_key, validate_client_key};
 
@@ -271,6 +278,34 @@ async fn fire_hook(state: &Shared, point: HandshakeHookPoint, device_id: &Id) {
     }
 }
 
+/// Test-only deterministic synchronization points for proving `P1.4e` cancel-vs-grant and restart races
+/// without sleeps (`PR-147`, `PR-153`, `PR-156`).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobHookPoint {
+    /// Inside `handle_job_start_request`, right before opening the grant transaction.
+    BeforeStartGrantTx,
+    /// Inside `handle_job_start_request`, after `request_job_start` committed `Granted` and right before
+    /// `job.start_grant` is written on the socket.
+    AfterStartGrantCommitBeforeSend,
+    /// Inside `replay_after_hello`, right after owed cancels + reminders and before `sent_offers` are written.
+    BeforeReconnectOfferSend,
+    /// Inside `dispatch_device_jobs`, after `claim_queued_jobs` committed `sent` and before writing offers.
+    AfterClaimBeforeOfferSend,
+}
+
+#[cfg(test)]
+pub(crate) type JobHook =
+    Arc<dyn Fn(JobHookPoint, &Id) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+async fn fire_job_hook(state: &Shared, point: JobHookPoint, id: &Id) {
+    let hook = state.job_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(hook) = hook {
+        hook(point, id).await;
+    }
+}
+
 /// Executes the full lifecycle of one upgraded agent channel connection inside the listener's own task.
 async fn run_channel(state: AppState, client: ClientKey, protocol_version: u32, stream: Stream, pending: Pending) {
     let shared = state.0.clone();
@@ -302,6 +337,7 @@ struct AuthenticatedCtx {
     generation: u64,
     outbound_rx: mpsc::Receiver<QueuedFrame>,
     signal: Arc<ChannelSignal>,
+    job_wake: Arc<Notify>,
     effective_limits: EffectiveLimits,
     _registration: RegistrationGuard,
 }
@@ -559,8 +595,8 @@ async fn run_handshake(
     fire_hook(state, HandshakeHookPoint::BeforeRegister, &device.id).await;
 
     // PR-51, PR-134, PR-160: register the new connection BEFORE the second revocation check.
-    let (outbound_rx, signal, registered) = state.channels.register(
-        tenant_id.clone(),
+    let (outbound_rx, signal, job_wake, registered) = state.channels.register(
+        scope.clone(),
         device.id.clone(),
         session_id.clone(),
         protocol_version,
@@ -686,6 +722,7 @@ async fn run_handshake(
         generation: registered.generation,
         outbound_rx,
         signal,
+        job_wake,
         effective_limits,
         _registration: registration,
     })
@@ -955,6 +992,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     let mut errors_sent: VecDeque<u64> = VecDeque::new();
     let mut hello_received = false;
     let mut negotiated_features: BTreeSet<String> = BTreeSet::new();
+    let mut last_journal_id: Option<Id> = None;
     let mut last_hello_mono_ms: Option<u64> = None;
     let mut last_heartbeat_mono_ms: Option<u64> = None;
     let mut assembler = SectionAssembler::new();
@@ -971,11 +1009,27 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     let mut silence_deadline = Instant::now() + state.bounds.channel_silence_timeout;
 
     loop {
+        let now_inst = Instant::now();
         let base_deadline = if hello_received { silence_deadline } else { hello_deadline.min(silence_deadline) };
-        let active_deadline = match assembly_deadline {
+        let backoff_deadline = if hello_received && negotiated_features.contains(START_GRANT_FEATURE) {
+            match state.channels.poll_job_backoff(&ctx.device_id, &ctx.session_id, now_inst) {
+                BackoffStatus::None => None,
+                BackoffStatus::Pending(deadline) => Some(deadline),
+                BackoffStatus::ExpiredNow => {
+                    ctx.job_wake.notify_one();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut active_deadline = match assembly_deadline {
             Some(ad) => base_deadline.min(ad),
             None => base_deadline,
         };
+        if let Some(bd) = backoff_deadline {
+            active_deadline = active_deadline.min(bd);
+        }
         let timer = tokio::time::sleep_until(active_deadline);
         tokio::pin!(timer);
 
@@ -1032,19 +1086,41 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                 return;
             }
             outbound = ctx.outbound_rx.recv() => {
-                if let Some(queued) = outbound
-                    && send_server_frame(
-                        ws,
-                        &ctx.effective_limits,
-                        &mut send_seq,
-                        queued.re,
-                        queued.frame,
-                        state.bounds.channel_write_timeout,
-                    )
-                    .await
-                    .is_err()
-                {
-                    return;
+                if let Some(queued) = outbound {
+                    let feature_ok = queued
+                        .frame
+                        .feature()
+                        .is_none_or(|feature| negotiated_features.contains(feature))
+                        && (!matches!(queued.frame, ServerFrame::JobOffer(JobOffer::Full(_)))
+                            || negotiated_features.contains(START_GRANT_FEATURE));
+                    if feature_ok
+                        && send_server_frame(
+                            ws,
+                            &ctx.effective_limits,
+                            &mut send_seq,
+                            queued.re,
+                            queued.frame,
+                            state.bounds.channel_write_timeout,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            () = ctx.job_wake.notified(), if hello_received && negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() => {
+                match dispatch_device_jobs(state, &ctx, ws, pending, &mut send_seq).await {
+                    JobStep::Continue => {}
+                    JobStep::CloseRevoked => {
+                        close_with(ws, close::REVOKED, "revoked").await;
+                        return;
+                    }
+                    JobStep::CloseGoingAway => {
+                        close_with(ws, close::GOING_AWAY, "going away").await;
+                        return;
+                    }
+                    JobStep::Closed => return,
                 }
             }
             () = &mut timer => {
@@ -1061,6 +1137,15 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     assembly_permit = None;
                     assembly_active_key = None;
                     assembly_deadline = None;
+                }
+                // PR-76, PR-145: busy or journal_full 5-minute retry backoff expired; clear and wake dispatch.
+                if backoff_deadline.is_some_and(|bd| now_inst >= bd)
+                    && matches!(
+                        state.channels.poll_job_backoff(&ctx.device_id, &ctx.session_id, now_inst),
+                        BackoffStatus::ExpiredNow
+                    )
+                {
+                    ctx.job_wake.notify_one();
                 }
                 continue;
             }
@@ -1178,15 +1263,33 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     // PR-58: the first frame after `welcome` must be `hello`.
                     if !hello_received {
                         if let AgentFrame::Hello(hello) = framed.frame {
-                            negotiated_features = intersect_features(state.bounds.channel_features, &hello.features);
-                            state.channels.mark_hello(
-                                &ctx.device_id,
-                                &ctx.session_id,
-                                negotiated_features.clone(),
+                            match handle_hello(
+                                state,
+                                &ctx,
+                                ws,
+                                pending,
+                                &mut send_seq,
+                                &hello,
+                                &mut negotiated_features,
+                                &mut last_journal_id,
                                 now_wall,
-                            );
-                            hello_received = true;
-                            last_hello_mono_ms = Some(now_mono);
+                            )
+                            .await
+                            {
+                                JobStep::Continue => {
+                                    hello_received = true;
+                                    last_hello_mono_ms = Some(now_mono);
+                                }
+                                JobStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                JobStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                                JobStep::Closed => return,
+                            }
                         } else if !send_error_bounded(
                             ws,
                             &ctx.effective_limits,
@@ -1252,21 +1355,38 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                     return;
                                 }
                             } else {
-                                negotiated_features =
-                                    intersect_features(state.bounds.channel_features, &hello.features);
-                                if !negotiated_features.contains(INVENTORY_FEATURE) {
-                                    assembler.clear();
-                                    assembly_permit = None;
-                                    assembly_active_key = None;
-                                    assembly_deadline = None;
-                                }
-                                state.channels.mark_hello(
-                                    &ctx.device_id,
-                                    &ctx.session_id,
-                                    negotiated_features.clone(),
+                                match handle_hello(
+                                    state,
+                                    &ctx,
+                                    ws,
+                                    pending,
+                                    &mut send_seq,
+                                    &hello,
+                                    &mut negotiated_features,
+                                    &mut last_journal_id,
                                     now_wall,
-                                );
-                                last_hello_mono_ms = Some(now_mono);
+                                )
+                                .await
+                                {
+                                    JobStep::Continue => {
+                                        if !negotiated_features.contains(INVENTORY_FEATURE) {
+                                            assembler.clear();
+                                            assembly_permit = None;
+                                            assembly_active_key = None;
+                                            assembly_deadline = None;
+                                        }
+                                        last_hello_mono_ms = Some(now_mono);
+                                    }
+                                    JobStep::CloseRevoked => {
+                                        close_with(ws, close::REVOKED, "revoked").await;
+                                        return;
+                                    }
+                                    JobStep::CloseGoingAway => {
+                                        close_with(ws, close::GOING_AWAY, "going away").await;
+                                        return;
+                                    }
+                                    JobStep::Closed => return,
+                                }
                             }
                         }
                         AgentFrame::Heartbeat(_hb) => {
@@ -1349,14 +1469,137 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
-                        AgentFrame::JobAck(_)
-                        | AgentFrame::JobStatus(_)
-                        | AgentFrame::JobOutput(_)
-                        | AgentFrame::JobResult(_)
-                        | AgentFrame::JobStartRequest(_)
-                        | AgentFrame::PolicyAck(_)
-                        | AgentFrame::UpdateStatus(_) => {
-                            // PR-116: valid frame type not permitted for this connection yet (no job/policy/update held).
+                        AgentFrame::JobAck(ack) => {
+                            match handle_job_ack(
+                                state,
+                                &ctx,
+                                ws,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                framed.seq,
+                                &ack,
+                            )
+                            .await
+                            {
+                                JobStep::Continue => {}
+                                JobStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                JobStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                                JobStep::Closed => return,
+                            }
+                        }
+                        AgentFrame::JobStartRequest(req) => {
+                            match handle_job_start_request(
+                                state,
+                                &ctx,
+                                ws,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                framed.seq,
+                                &req,
+                            )
+                            .await
+                            {
+                                JobStep::Continue => {}
+                                JobStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                JobStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                                JobStep::Closed => return,
+                            }
+                        }
+                        AgentFrame::JobStatus(status) => {
+                            match handle_job_status(
+                                state,
+                                &ctx,
+                                ws,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                framed.seq,
+                                &status,
+                            )
+                            .await
+                            {
+                                JobStep::Continue => {}
+                                JobStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                JobStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                                JobStep::Closed => return,
+                            }
+                        }
+                        AgentFrame::JobOutput(output) => {
+                            match handle_job_output(
+                                state,
+                                &ctx,
+                                ws,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                framed.seq,
+                                &output,
+                            )
+                            .await
+                            {
+                                JobStep::Continue => {}
+                                JobStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                JobStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                                JobStep::Closed => return,
+                            }
+                        }
+                        AgentFrame::JobResult(result) => {
+                            match handle_job_result(
+                                state,
+                                &ctx,
+                                ws,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                &result,
+                            )
+                            .await
+                            {
+                                JobStep::Continue => {}
+                                JobStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                JobStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                                JobStep::Closed => return,
+                            }
+                        }
+                        AgentFrame::PolicyAck(_) | AgentFrame::UpdateStatus(_) => {
+                            // PR-116: valid frame type not permitted for this connection yet (no policy/update held).
                             if !send_error_bounded(
                                 ws,
                                 &ctx.effective_limits,
@@ -1659,6 +1902,1002 @@ async fn handle_inventory_chunk(
     }
 }
 
+/// Outcome of processing one job lifecycle step on an established connection (`P1.4e`).
+enum JobStep {
+    Continue,
+    CloseRevoked,
+    CloseGoingAway,
+    Closed,
+}
+
+/// Processes a `hello` frame: records `journal_id` (`PR-137`), stores negotiated features (`PR-122`,
+/// `PR-149`), replays owed cancels -> reminders -> full offers in `PR-156` item 4 order, and wakes
+/// queued-job dispatch when `job.start-grant` is in force.
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection hello and replay state explicit")]
+async fn handle_hello(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    pending: &Pending,
+    send_seq: &mut u64,
+    hello: &Hello,
+    negotiated_features: &mut BTreeSet<String>,
+    last_journal_id: &mut Option<Id>,
+    now_wall: u64,
+) -> JobStep {
+    // PR-137: persist `journal_id` and mark offered unfinished jobs `lost` if the agent's journal changed.
+    if last_journal_id.as_ref() != Some(&hello.journal_id) {
+        if ctx.scope.is_read_only() {
+            return JobStep::CloseRevoked;
+        }
+        let mut tx = match ctx.scope.begin(&state.db).await {
+            Ok(tx) => tx,
+            Err(err) => {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        match tx.lock_tenant(Hold::Shared).await {
+            Ok(Some(false)) => {}
+            Ok(Some(true)) | Ok(None) => {
+                let _ = tx.rollback().await;
+                return JobStep::CloseRevoked;
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        }
+        let outcome = match tx.record_journal_id(&ctx.device_id, &hello.journal_id, state.wall.now_ms()).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        match outcome {
+            JournalIdOutcome::DeviceRevoked => {
+                let _ = tx.rollback().await;
+                return JobStep::CloseRevoked;
+            }
+            JournalIdOutcome::Unchanged => {
+                let _ = tx.rollback().await;
+            }
+            JournalIdOutcome::Initialized | JournalIdOutcome::Changed { .. } => {
+                if let Err(err) = tx.commit().await {
+                    state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                    return JobStep::CloseGoingAway;
+                }
+            }
+        }
+        *last_journal_id = Some(hello.journal_id.clone());
+    }
+
+    *negotiated_features = intersect_features(state.bounds.channel_features, &hello.features);
+    state.channels.mark_hello(&ctx.device_id, &ctx.session_id, negotiated_features.clone(), now_wall);
+
+    // PR-156 item 4: write owed cancels, then reminders, then full offers of still-unacknowledged `sent` jobs.
+    let step = replay_after_hello(state, ctx, ws, pending, send_seq, negotiated_features).await;
+    if !matches!(step, JobStep::Continue) {
+        return step;
+    }
+
+    // Wake queued-job dispatch after reconnect replay so newly eligible queued jobs arrive strictly after
+    // owed cancels, reminders, and `sent` offers.
+    if negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() {
+        ctx.job_wake.notify_one();
+    }
+    JobStep::Continue
+}
+
+/// Waits for startup expiry without blocking revocation, displacement, queue overflow, or server shutdown.
+/// Returns `None` if interrupted by a channel control signal or server shutdown.
+async fn await_startup_expiry(state: &Arc<Shared>, ctx: &AuthenticatedCtx, pending: &Pending) -> Option<bool> {
+    if state.scheduler.is_startup_expiry_done() {
+        return Some(true);
+    }
+    tokio::select! {
+        biased;
+        _ = ctx.signal.wait_any() => None,
+        () = pending.closing() => None,
+        done = scheduler::wait_for_startup_expiry(state, state.bounds.health_timeout) => Some(done),
+    }
+}
+
+/// Reads and writes reconnect work in `PR-156` item 4 order: owed cancels, then reminders, then full offers
+/// (only when `job.start-grant` is negotiated and the server is not quarantined, `PR-145`, `PR-149`).
+async fn replay_after_hello(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    pending: &Pending,
+    send_seq: &mut u64,
+    negotiated_features: &BTreeSet<String>,
+) -> JobStep {
+    let can_full_offer = negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined();
+    if can_full_offer {
+        match await_startup_expiry(state, ctx, pending).await {
+            Some(true) => {}
+            Some(false) => return JobStep::CloseGoingAway,
+            None => return JobStep::Continue,
+        }
+    }
+
+    let mut tx = match ctx.scope.begin_read(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    let work = match tx.device_reconnect_work(&ctx.device_id, state.wall.now_ms(), &state.sealing_keys).await {
+        Ok(work) => {
+            let _ = tx.rollback().await;
+            work
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+
+    if !work.unreadable_sent.is_empty() {
+        scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &work.unreadable_sent).await;
+    }
+
+    // 1. Owed `job.cancel` frames first (PR-82, PR-156 item 4).
+    for job_id in work.owed_cancels {
+        if ctx.signal.current().is_some() || pending.is_closing() {
+            return JobStep::Continue;
+        }
+        if send_server_frame(
+            ws,
+            &ctx.effective_limits,
+            send_seq,
+            None,
+            ServerFrame::JobCancel(JobRef { job_id }),
+            state.bounds.channel_write_timeout,
+        )
+        .await
+        .is_err()
+        {
+            return JobStep::Closed;
+        }
+    }
+
+    // 2. Reminders second, including one for every unresolved cancel and restore-lost job (PR-136, PR-148).
+    for reminder in work.reminders {
+        if ctx.signal.current().is_some() || pending.is_closing() {
+            return JobStep::Continue;
+        }
+        if send_server_frame(
+            ws,
+            &ctx.effective_limits,
+            send_seq,
+            None,
+            ServerFrame::JobOffer(JobOffer::Reminder(reminder)),
+            state.bounds.channel_write_timeout,
+        )
+        .await
+        .is_err()
+        {
+            return JobStep::Closed;
+        }
+    }
+
+    // 3. Unexpired, uncancelled `sent` full offers third, strictly gated on `job.start-grant` (PR-75, PR-149).
+    if can_full_offer {
+        for claimed in work.sent_offers {
+            #[cfg(test)]
+            fire_job_hook(state, JobHookPoint::BeforeReconnectOfferSend, &claimed.job_id).await;
+            if ctx.signal.current().is_some() || pending.is_closing() {
+                state.channels.request_sent_replay(&ctx.device_id);
+                return JobStep::Continue;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobOffer(JobOffer::Full(Box::new(claimed.offer))),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                state.channels.request_sent_replay(&ctx.device_id);
+                return JobStep::Closed;
+            }
+        }
+    }
+
+    JobStep::Continue
+}
+
+/// Replays still-unacknowledged `sent` offers when a displaced predecessor connection committed
+/// `claim_queued_jobs` after this connection's initial `replay_after_hello` snapshot.
+async fn replay_sent_offers_only(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    pending: &Pending,
+    send_seq: &mut u64,
+) -> JobStep {
+    let mut tx = match ctx.scope.begin_read(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Continue;
+        }
+    };
+    let work = match tx.device_reconnect_work(&ctx.device_id, state.wall.now_ms(), &state.sealing_keys).await {
+        Ok(work) => {
+            let _ = tx.rollback().await;
+            work
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Continue;
+        }
+    };
+    if !work.unreadable_sent.is_empty() {
+        scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &work.unreadable_sent).await;
+    }
+    for claimed in work.sent_offers {
+        if ctx.signal.current().is_some() || pending.is_closing() {
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Continue;
+        }
+        if send_server_frame(
+            ws,
+            &ctx.effective_limits,
+            send_seq,
+            None,
+            ServerFrame::JobOffer(JobOffer::Full(Box::new(claimed.offer))),
+            state.bounds.channel_write_timeout,
+        )
+        .await
+        .is_err()
+        {
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Closed;
+        }
+    }
+    JobStep::Continue
+}
+
+/// Claims up to 4 eligible queued jobs for this device under `(Tenant Shared, Device Exclusive, Job Exclusive)`,
+/// commits first (`PR-155`), and then writes each [`JobOffer::Full`] to the socket (`PR-145`).
+async fn dispatch_device_jobs(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    pending: &Pending,
+    send_seq: &mut u64,
+) -> JobStep {
+    if state.scheduler.is_quarantined() {
+        return JobStep::Continue;
+    }
+    if !matches!(await_startup_expiry(state, ctx, pending).await, Some(true)) {
+        return JobStep::Continue;
+    }
+    if state.channels.take_sent_replay(&ctx.device_id, &ctx.session_id) {
+        let step = replay_sent_offers_only(state, ctx, ws, pending, send_seq).await;
+        if !matches!(step, JobStep::Continue) || ctx.signal.current().is_some() || pending.is_closing() {
+            return step;
+        }
+    }
+    if state.channels.is_job_dispatch_backed_off(&ctx.device_id, &ctx.session_id, Instant::now()) {
+        return JobStep::Continue;
+    }
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+
+    // Bound simultaneous claim transactions server-wide without blocking revocation, displacement, or shutdown.
+    let permit = tokio::select! {
+        biased;
+        _ = ctx.signal.wait_any() => return JobStep::Continue,
+        () = pending.closing() => return JobStep::Continue,
+        acquired = state.job_dispatch_slots.clone().acquire_owned() => match acquired {
+            Ok(permit) => permit,
+            Err(_) => return JobStep::Continue,
+        }
+    };
+
+    if ctx.signal.current().is_some() || pending.is_closing() {
+        drop(permit);
+        return JobStep::Continue;
+    }
+
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            drop(permit);
+            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::Continue;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            drop(permit);
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            drop(permit);
+            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::Continue;
+        }
+    }
+
+    let claimed = match tx
+        .claim_queued_jobs(&ctx.device_id, DEVICE_MAX_ACTIVE_JOBS, state.wall.now_ms(), &state.sealing_keys)
+        .await
+    {
+        Ok(claimed) => claimed,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            drop(permit);
+            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::Continue;
+        }
+    };
+
+    if claimed.claimed.is_empty() {
+        let _ = tx.rollback().await;
+        drop(permit);
+        if !claimed.unreadable.is_empty() {
+            scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &claimed.unreadable).await;
+        }
+        return JobStep::Continue;
+    }
+
+    // Avoid committing `sent` on an already-displaced, revoked, or shutting-down connection.
+    if ctx.signal.current().is_some() || pending.is_closing() {
+        let _ = tx.rollback().await;
+        drop(permit);
+        return JobStep::Continue;
+    }
+
+    // PR-155: commit `sent` state BEFORE writing any full offer to the wire.
+    if let Err(err) = tx.commit().await {
+        drop(permit);
+        state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        return JobStep::Continue;
+    }
+    drop(permit);
+
+    if !claimed.unreadable.is_empty() {
+        scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &claimed.unreadable).await;
+    }
+
+    for item in claimed.claimed {
+        #[cfg(test)]
+        fire_job_hook(state, JobHookPoint::AfterClaimBeforeOfferSend, &item.job_id).await;
+        if ctx.signal.current().is_some() || pending.is_closing() {
+            // A replacement connection may have already completed `replay_after_hello` before our commit;
+            // ask it to replay unacknowledged `sent` offers so this job is never stranded.
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Continue;
+        }
+        if send_server_frame(
+            ws,
+            &ctx.effective_limits,
+            send_seq,
+            None,
+            ServerFrame::JobOffer(JobOffer::Full(Box::new(item.offer))),
+            state.bounds.channel_write_timeout,
+        )
+        .await
+        .is_err()
+        {
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Closed;
+        }
+    }
+
+    JobStep::Continue
+}
+
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection job.ack handler state explicit")]
+async fn handle_job_ack(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    errors_sent: &mut VecDeque<u64>,
+    max_errors_per_minute: usize,
+    now_mono: u64,
+    re_seq: u64,
+    ack: &JobAck,
+) -> JobStep {
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+
+    let now_ms = state.wall.now_ms();
+    let outcome = match tx.record_job_ack(&ctx.device_id, ack, now_ms).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+
+    match outcome {
+        JobAckOutcome::DeviceRevoked => {
+            let _ = tx.rollback().await;
+            JobStep::CloseRevoked
+        }
+        JobAckOutcome::NotAllowed => {
+            let _ = tx.rollback().await;
+            if send_error_bounded(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                errors_sent,
+                max_errors_per_minute,
+                now_mono,
+                re_seq,
+                ErrorFrame::NOT_ALLOWED,
+                "job not offered to this device",
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            {
+                JobStep::Continue
+            } else {
+                JobStep::Closed
+            }
+        }
+        JobAckOutcome::Requeued => {
+            // PR-81: raise a deduplicated high-severity alert on `journal_full` in the same tx (Place 12 -> 13).
+            if let JobAck::Refused { job_id, reason: AckReason::JournalFull } = ack
+                && let Ok(alert_id) = new_id()
+                && let Err(err) = tx.record_journal_full_alert(&alert_id, &ctx.device_id, job_id, now_ms).await
+            {
+                let _ = tx.rollback().await;
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            if let Err(err) = tx.commit().await {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            match ack {
+                JobAck::Refused { reason: AckReason::Busy, .. } => {
+                    state.channels.set_busy_until(
+                        &ctx.device_id,
+                        &ctx.session_id,
+                        Instant::now() + state.bounds.job_busy_retry_interval,
+                    );
+                }
+                JobAck::Refused { reason: AckReason::JournalFull, .. } => {
+                    state.channels.set_journal_full_until(
+                        &ctx.device_id,
+                        &ctx.session_id,
+                        Instant::now() + state.bounds.job_journal_full_retry_interval,
+                    );
+                }
+                _ => {}
+            }
+            JobStep::Continue
+        }
+        JobAckOutcome::Acknowledged | JobAckOutcome::Unchanged | JobAckOutcome::Resolved => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            JobStep::Continue
+        }
+        JobAckOutcome::Expired
+        | JobAckOutcome::Refused { .. }
+        | JobAckOutcome::Lost
+        | JobAckOutcome::Finalized { .. } => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            // Slot freed: wake dispatch only if neither `busy` nor `journal_full` backoff is active
+            // (`PR-76` clears `busy` on `job.result` or after 5 minutes; `PR-145` clears `journal_full` after 5 minutes).
+            let _ = state.channels.wake_device(&ctx.device_id);
+            JobStep::Continue
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection job.start_request handler state explicit")]
+async fn handle_job_start_request(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    errors_sent: &mut VecDeque<u64>,
+    max_errors_per_minute: usize,
+    now_mono: u64,
+    re_seq: u64,
+    req: &StartRequest,
+) -> JobStep {
+    #[cfg(test)]
+    fire_job_hook(state, JobHookPoint::BeforeStartGrantTx, &req.job_id).await;
+
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+
+    let outcome = match tx.request_job_start(&ctx.device_id, req, state.wall.now_ms()).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+
+    match outcome {
+        StartGrantOutcome::DeviceRevoked => {
+            let _ = tx.rollback().await;
+            JobStep::CloseRevoked
+        }
+        StartGrantOutcome::NotAllowed => {
+            let _ = tx.rollback().await;
+            if send_error_bounded(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                errors_sent,
+                max_errors_per_minute,
+                now_mono,
+                re_seq,
+                ErrorFrame::NOT_ALLOWED,
+                "job not offered to this device",
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            {
+                JobStep::Continue
+            } else {
+                JobStep::Closed
+            }
+        }
+        StartGrantOutcome::Granted(grant) => {
+            // PR-153 item 3: durably commit the single-use grant BEFORE sending `job.start_grant`.
+            if let Err(err) = tx.commit().await {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            #[cfg(test)]
+            fire_job_hook(state, JobHookPoint::AfterStartGrantCommitBeforeSend, &grant.job_id).await;
+            if ctx.signal.current().is_some() {
+                return JobStep::Continue;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                Some(re_seq),
+                ServerFrame::JobStartGrant(grant),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            JobStep::Continue
+        }
+        StartGrantOutcome::GrantedAgain(grant) => {
+            let _ = tx.rollback().await;
+            if ctx.signal.current().is_some() {
+                return JobStep::Continue;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                Some(re_seq),
+                ServerFrame::JobStartGrant(grant),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            JobStep::Continue
+        }
+        StartGrantOutcome::Refused(refusal) => {
+            // PR-154: a refusal changes nothing in the job's record.
+            let _ = tx.rollback().await;
+            if ctx.signal.current().is_some() {
+                return JobStep::Continue;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                Some(re_seq),
+                ServerFrame::JobStartRefusal(refusal),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            JobStep::Continue
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection job.status handler state explicit")]
+async fn handle_job_status(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    errors_sent: &mut VecDeque<u64>,
+    max_errors_per_minute: usize,
+    now_mono: u64,
+    re_seq: u64,
+    status: &JobStatus,
+) -> JobStep {
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+    match tx.record_job_status(&ctx.device_id, status, state.wall.now_ms()).await {
+        Ok(JobStatusOutcome::DeviceRevoked) => {
+            let _ = tx.rollback().await;
+            JobStep::CloseRevoked
+        }
+        Ok(JobStatusOutcome::NotAllowed) => {
+            let _ = tx.rollback().await;
+            if send_error_bounded(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                errors_sent,
+                max_errors_per_minute,
+                now_mono,
+                re_seq,
+                ErrorFrame::NOT_ALLOWED,
+                "job not offered to this device",
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            {
+                JobStep::Continue
+            } else {
+                JobStep::Closed
+            }
+        }
+        Ok(JobStatusOutcome::Accepted { .. }) => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            JobStep::Continue
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            JobStep::CloseGoingAway
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection job.output handler state explicit")]
+async fn handle_job_output(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    errors_sent: &mut VecDeque<u64>,
+    max_errors_per_minute: usize,
+    now_mono: u64,
+    re_seq: u64,
+    output: &JobOutput,
+) -> JobStep {
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+    let Ok(chunk_id) = new_id() else {
+        return JobStep::CloseGoingAway;
+    };
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+    match tx.append_job_output(&ctx.device_id, &chunk_id, output, state.wall.now_ms()).await {
+        Ok(JobOutputOutcome::DeviceRevoked) => {
+            let _ = tx.rollback().await;
+            JobStep::CloseRevoked
+        }
+        Ok(JobOutputOutcome::NotAllowed) => {
+            let _ = tx.rollback().await;
+            if send_error_bounded(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                errors_sent,
+                max_errors_per_minute,
+                now_mono,
+                re_seq,
+                ErrorFrame::NOT_ALLOWED,
+                "job output not permitted",
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            {
+                JobStep::Continue
+            } else {
+                JobStep::Closed
+            }
+        }
+        Ok(JobOutputOutcome::Invalid) => {
+            let _ = tx.rollback().await;
+            if send_error_bounded(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                errors_sent,
+                max_errors_per_minute,
+                now_mono,
+                re_seq,
+                ErrorFrame::INVALID,
+                "invalid job output",
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            {
+                JobStep::Continue
+            } else {
+                JobStep::Closed
+            }
+        }
+        Ok(JobOutputOutcome::Duplicate { received } | JobOutputOutcome::Stored { received, .. }) => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobOutputAck(JobOutputAck { job_id: output.job_id.clone(), received }),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            JobStep::Continue
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            JobStep::CloseGoingAway
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection job.result handler state explicit")]
+async fn handle_job_result(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    errors_sent: &mut VecDeque<u64>,
+    max_errors_per_minute: usize,
+    now_mono: u64,
+    result: &JobResult,
+) -> JobStep {
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+
+    match tx.record_job_result(&ctx.device_id, result, state.wall.now_ms()).await {
+        Ok(JobResultOutcome::DeviceRevoked) => {
+            let _ = tx.rollback().await;
+            JobStep::CloseRevoked
+        }
+        Ok(JobResultOutcome::IgnoredForeign) => {
+            let _ = tx.rollback().await;
+            // PR-80: foreign `job.result` counts against the 10/min `error` limit, and still answers
+            // `job.result_ack` within that budget so an agent learns nothing about foreign job IDs.
+            if !consume_error_budget(errors_sent, max_errors_per_minute, now_mono) {
+                close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
+                return JobStep::Closed;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobResultAck(JobRef { job_id: result.job_id.clone() }),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            JobStep::Continue
+        }
+        Ok(
+            JobResultOutcome::IgnoredNeverOffered
+            | JobResultOutcome::IgnoredAlreadyHasResult
+            | JobResultOutcome::IgnoredNotEligible { .. },
+        ) => {
+            let _ = tx.rollback().await;
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobResultAck(JobRef { job_id: result.job_id.clone() }),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            JobStep::Continue
+        }
+        Ok(JobResultOutcome::Recorded { .. }) => {
+            // PR-80: commit result + audit entry BEFORE sending `job.result_ack`.
+            if let Err(err) = tx.commit().await {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobResultAck(JobRef { job_id: result.job_id.clone() }),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            // PR-76, PR-145: a result frees a device slot and clears `busy` backoff (keeping `journal_full`
+            // backoff intact until its 5-minute timer expires).
+            state.channels.clear_busy_for_session(&ctx.device_id, &ctx.session_id);
+            ctx.job_wake.notify_one();
+            JobStep::Continue
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            JobStep::CloseGoingAway
+        }
+    }
+}
+
+/// Accounts one error-budget event in the rolling 60-second window (protocol section 16: 10/min).
+/// Returns `false` when the budget is exceeded and the caller must close the connection with `4400`.
+fn consume_error_budget(errors_sent: &mut VecDeque<u64>, max_errors_per_minute: usize, now_mono_ms: u64) -> bool {
+    while let Some(&oldest) = errors_sent.front() {
+        if now_mono_ms.saturating_sub(oldest) >= ERROR_WINDOW_MS {
+            let _ = errors_sent.pop_front();
+        } else {
+            break;
+        }
+    }
+    if errors_sent.len() >= max_errors_per_minute {
+        return false;
+    }
+    errors_sent.push_back(now_mono_ms);
+    true
+}
+
 /// Sends an `error` frame unless the server has already sent `max_errors_per_minute` (10) within 60 seconds,
 /// in which case it closes the connection with `4400` and returns `false` (protocol section 16).
 #[expect(clippy::too_many_arguments, reason = "bounded error-frame sender keeps state explicit in the session loop")]
@@ -1674,18 +2913,10 @@ async fn send_error_bounded(
     message: &str,
     write_timeout: Duration,
 ) -> bool {
-    while let Some(&oldest) = errors_sent.front() {
-        if now_mono_ms.saturating_sub(oldest) >= ERROR_WINDOW_MS {
-            let _ = errors_sent.pop_front();
-        } else {
-            break;
-        }
-    }
-    if errors_sent.len() >= max_errors_per_minute {
+    if !consume_error_budget(errors_sent, max_errors_per_minute, now_mono_ms) {
         close_with(ws, close::PROTOCOL_ERROR, "protocol error").await;
         return false;
     }
-    errors_sent.push_back(now_mono_ms);
     let err = ErrorFrame { code: code.to_owned(), message: message.to_owned() };
     send_server_frame(ws, limits, send_seq, Some(re_seq), ServerFrame::Error(err), write_timeout).await.is_ok()
 }
