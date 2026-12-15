@@ -383,7 +383,7 @@ fn verify_inventory_delivery_with(
         state: Arc::clone(&server_state),
         device_id: device_id.clone(),
         next_min_acks: 7,
-        session_deadline: Duration::from_secs(90),
+        session_deadline: Duration::from_secs(45),
     };
 
     let mut cfg = AgentLoopConfig::new("lab-verify.invalid", Version::new(0, 1, 0));
@@ -468,17 +468,26 @@ fn verify_inventory_delivery_with(
     }
 
     // 4. 24-hour daily full refresh across all 7 real Windows sections (driven by AgentLoop's own 24h
-    //    `due_by_server_time` trigger when server time advances by 24 hours)!
+    //    `due_by_server_time` trigger when server time advances by 24 hours + 60s margin for elapsed
+    //    session time since `Welcome`)!
     {
         let mut st = server_state.lock().map_err(|_| "lock poisoned".to_owned())?;
         st.chunks_received.clear();
-        st.server_now_ms = st.server_now_ms.saturating_add(86_400_000);
+        st.server_now_ms = st.server_now_ms.saturating_add(86_400_000 + 60_000);
     }
     transport.next_min_acks = 7;
     let _ = agent.step(&mut driver, &mut transport);
 
     let (daily_refresh_unchanged, daily_refresh_history_duplicates, multi_chunk_stopped_at_chunk_0) = {
         let st = server_state.lock().map_err(|_| "lock poisoned".to_owned())?;
+        let daily_sections_sent: std::collections::BTreeSet<InventorySection> =
+            st.chunks_received.iter().map(|c| c.section).collect();
+        if daily_sections_sent.len() != 7 {
+            return Err(format!(
+                "24h daily full refresh must transmit all 7 sections, saw {} ({daily_sections_sent:?})",
+                daily_sections_sent.len()
+            ));
+        }
         let mut dup_count = 0u32;
         let mut unchanged_count = 0u32;
         for sec in InventorySection::ALL {
