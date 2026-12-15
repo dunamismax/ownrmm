@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-15 (P1.6d Session 3)
+
+**2026-12-15 · Track O · CI and Windows iteration for P1.6d**
+
+- The owner approved nightly and manual macOS Rust checks. `macos.yml` runs the same steps as Windows independently of the push comparison base. Public-site-only changes keep the web gate and skip the real-server suite.
+- The designated Windows 11 Enterprise LTSC 2024 build VM passed all 30 agent tests. With the same sources as `5710740`, the final warm run took 14.9 s over SSH (8.0 s in tests, Mac load 4.60). A backdated compile-error fixture failed as expected and the clean retry passed. Defender stayed on.
+- The local Windows clippy check and ops checks passed, including 102 filter cases, 51 workflow cases and offline lab tests. No other lab guest was changed. Keep using clean guests and Windows CI for acceptance.
+- Next is `P1.6d` hardware + OS, then network + accounts, then software + services. Read [the agent manual](crates/ownrmm-agent/AGENTS.md#native-windows-tests) before reserving the build VM.
+
 ## Handoff moved from `BUILD.md` on 2026-12-15 (P1.6d Session 2)
 
 **2026-12-15 · Track `O` · Repo velocity & de-bloat refactor: split `BUILD.md` & `AGENTS.md`, tightened CI `server`/`agent` filtering + Playwright caching, and added local Windows check & lab scripts.**
