@@ -230,6 +230,12 @@
 					<option>Broad</option>
 				</select>
 			</div>
+			<div class="field">
+				<label for="kit-script">Diagnostic script</label>
+				<textarea id="kit-script" class="code-input" rows="3" readonly
+					>Get-Service WinDefend | Select-Object Name, Status</textarea
+				>
+			</div>
 		</form>
 	</section>
 
@@ -350,6 +356,24 @@
 					<dd class="kv-value">2.0</dd>
 				</div>
 			</dl>
+		</div>
+	</section>
+
+	<section aria-labelledby="code-and-output">
+		<h2 id="code-and-output">Script text and job output</h2>
+		<p>
+			Endpoint output and script text render strictly as plain text inside keyboard-focusable
+			monospace regions; stderr is marked in words as well as colour.
+		</p>
+		<div class="specimens">
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<pre class="code-block" tabindex="0">Write-Output "Synthetic diagnostic check"</pre>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="output-log" role="region" aria-label="Sample job output" tabindex="0">
+				<span class="output-stdout">Service WinDefend: Running </span><span class="output-stderr">
+					[stderr] Warning: synthetic sample warning line
+				</span>
+			</div>
 		</div>
 	</section>
 </main>

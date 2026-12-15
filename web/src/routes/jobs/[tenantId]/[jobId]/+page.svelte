@@ -1,0 +1,652 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import type { DeviceInfo, JobInfo, TenantInfo } from '#lib/api/types.ts';
+	import {
+		ConsoleApiError,
+		DuplicateSubmissionError,
+		RequestCancelledError
+	} from '#lib/console/api.ts';
+	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
+	import {
+		badgeClass,
+		deviceStatus,
+		formatBytes,
+		formatDateTime,
+		interpreterLabel,
+		isFinalJobState,
+		jobStateBadge,
+		jobStateDescription,
+		shortId
+	} from '#lib/console/format.ts';
+	import {
+		JobOutputStreamClient,
+		type OutputBufferSnapshot,
+		type StreamPhase
+	} from '#lib/console/job-stream.ts';
+	import { canCancelJob, canReadJobOutput, canReadTenantAudit } from '#lib/console/permissions.ts';
+	import SignInView from '#lib/console/SignInView.svelte';
+	import { consoleStore } from '#lib/console/store.svelte.ts';
+
+	let ready = $state(false);
+	let tenantInfo = $state<TenantInfo | null>(null);
+	let job = $state<JobInfo | null>(null);
+	let device = $state<DeviceInfo | null>(null);
+	let loading = $state(false);
+	let errorMessage = $state<string | null>(null);
+	let cancelNotice = $state<string | null>(null);
+	let cancelError = $state<string | null>(null);
+	let cancelling = $state(false);
+	let loadingStoredFallback = $state(false);
+
+	let streamSnap = $state<OutputBufferSnapshot | null>(null);
+	let activeStream: JobOutputStreamClient | null = null;
+	let activeStreamKey: string | null = null;
+
+	let loadSeq = 0;
+	let syncedRouteTenantId: string | null = null;
+
+	const routeTenantId = $derived(page.params.tenantId ?? '');
+	const routeJobId = $derived(page.params.jobId ?? '');
+	const session = $derived(consoleStore.session);
+	const isTenantArchived = $derived(tenantInfo?.archived ?? false);
+	const allowOutput = $derived(job !== null && canReadJobOutput(session, routeTenantId, job));
+	const allowCancel = $derived(
+		job !== null && canCancelJob(session, routeTenantId, isTenantArchived, job)
+	);
+	const allowAudit = $derived(canReadTenantAudit(session, routeTenantId));
+
+	const effectiveState = $derived(
+		streamSnap?.endSummary
+			? streamSnap.endSummary.state
+			: job && isFinalJobState(job.state)
+				? job.state
+				: (streamSnap?.jobState ?? job?.state ?? null)
+	);
+	const effectiveExitCode = $derived(
+		streamSnap?.endSummary ? streamSnap.endSummary.exit_code : (job?.exit_code ?? null)
+	);
+	const effectiveOutputBytes = $derived(
+		streamSnap?.endSummary ? streamSnap.endSummary.output_bytes : (job?.output_bytes ?? null)
+	);
+	const effectiveKeptBytes = $derived(
+		streamSnap?.endSummary
+			? streamSnap.endSummary.output_kept_bytes
+			: Math.max(job?.output_kept_bytes ?? 0, streamSnap?.totalDecodedBytes ?? 0)
+	);
+	const effectiveOutputSha = $derived(
+		streamSnap?.endSummary ? streamSnap.endSummary.output_sha256 : (job?.output_sha256 ?? null)
+	);
+	const effectiveMismatch = $derived(
+		streamSnap?.endSummary ? streamSnap.endSummary.output_mismatch : (job?.output_mismatch ?? false)
+	);
+
+	function stopStream() {
+		if (activeStream) {
+			activeStream.close();
+			activeStream = null;
+		}
+		activeStreamKey = null;
+	}
+
+	onMount(() => {
+		ready = true;
+		void consoleStore.ensureLoaded({ forceCheck: true });
+	});
+
+	onDestroy(() => {
+		stopStream();
+	});
+
+	// If the operator switches tenants in the top bar while viewing this job, close any open
+	// WebSocket stream immediately and navigate back to /jobs so no prior-tenant job stays visible.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in') return;
+		const currentSelected = consoleStore.selectedTenantId;
+		if (
+			syncedRouteTenantId === routeTenantId &&
+			currentSelected !== null &&
+			currentSelected !== routeTenantId
+		) {
+			stopStream();
+			void goto(resolve('/jobs'));
+		}
+	});
+
+	// Load job, tenant, and target device metadata when route parameters or session change.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in') {
+			loadSeq += 1;
+			syncedRouteTenantId = null;
+			stopStream();
+			streamSnap = null;
+			tenantInfo = null;
+			job = null;
+			device = null;
+			loading = false;
+			errorMessage = null;
+			cancelNotice = null;
+			cancelError = null;
+			return;
+		}
+		const tenantId = routeTenantId;
+		const jobId = routeJobId;
+		if (!tenantId || !jobId) return;
+
+		if (
+			consoleStore.selectedTenantId !== tenantId &&
+			consoleStore.tenants.some((t) => t.tenant_id === tenantId)
+		) {
+			consoleStore.switchTenant(tenantId);
+		}
+		syncedRouteTenantId = tenantId;
+		stopStream();
+		streamSnap = null;
+		cancelNotice = null;
+		cancelError = null;
+		void loadJob(tenantId, jobId);
+	});
+
+	// Open the read-only `ownrmm.operator.v1` live output stream whenever the operator is permitted
+	// to read output for this job. Never opens for auditors (MT-88) or technicians on ad-hoc jobs.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in' || !job || !allowOutput) {
+			stopStream();
+			return;
+		}
+		const key = `${routeTenantId}:${job.id}`;
+		if (activeStreamKey === key) return;
+		stopStream();
+		activeStreamKey = key;
+
+		const client = new JobOutputStreamClient({
+			locationOrigin: window.location.origin,
+			tenantId: routeTenantId,
+			jobId: job.id,
+			onUpdate: (snap) => {
+				if (activeStream === client) {
+					streamSnap = snap;
+				}
+			},
+			onUnauthorized: () => {
+				stopStream();
+				consoleStore.handleUnauthorized();
+			},
+			onJobEnded: () => {
+				// Refresh full JobInfo once the stream reaches `end` so all final timestamps populate.
+				if (routeTenantId && routeJobId) {
+					void loadJob(routeTenantId, routeJobId, true);
+				}
+			}
+		});
+		activeStream = client;
+		streamSnap = client.buffer.snapshot();
+		client.start();
+	});
+
+	async function loadJob(tenantId: string, jobId: string, quiet = false) {
+		const seq = ++loadSeq;
+		if (!quiet) {
+			loading = true;
+			errorMessage = null;
+		}
+		try {
+			const [loadedJob, loadedTenant] = await Promise.all([
+				consoleStore.api.getJob(tenantId, jobId),
+				consoleStore.api.getTenant(tenantId).catch(() => null)
+			]);
+			if (seq !== loadSeq || routeTenantId !== tenantId || routeJobId !== jobId) return;
+			job = loadedJob;
+			if (loadedTenant) tenantInfo = loadedTenant;
+			try {
+				const loadedDevice = await consoleStore.api.getDevice(tenantId, loadedJob.device_id);
+				if (seq === loadSeq && routeTenantId === tenantId && routeJobId === jobId) {
+					device = loadedDevice;
+				}
+			} catch {
+				// Device details are supplementary; keep job view functional even if unavailable.
+			}
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (seq !== loadSeq) return;
+			errorMessage = error instanceof ConsoleApiError ? error.message : 'Could not load job.';
+		} finally {
+			if (seq === loadSeq) loading = false;
+		}
+	}
+
+	async function handleCancelJob() {
+		if (!job || cancelling || !routeTenantId) return;
+		cancelError = null;
+		cancelNotice = null;
+		cancelling = true;
+		try {
+			const result = await consoleStore.api.cancelJob(routeTenantId, job.id);
+			job = result.job;
+			if (!result.changed) {
+				cancelNotice = 'Cancellation was already recorded or the job had already finished.';
+			} else if (result.cancel_owed) {
+				cancelNotice = 'Cancellation requested. A cancel command will be delivered to the device.';
+			} else {
+				cancelNotice = 'Job cancelled before starting.';
+			}
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			cancelError = error instanceof ConsoleApiError ? error.message : 'Could not cancel this job.';
+		} finally {
+			cancelling = false;
+		}
+	}
+
+	async function handleReloadStoredOutput() {
+		if (!job || !allowOutput || loadingStoredFallback || !routeTenantId) return;
+		loadingStoredFallback = true;
+		try {
+			let offset = activeStream?.buffer.nextOffset ?? 0;
+			for (let guard = 0; guard < 10; guard += 1) {
+				const pageResult = await consoleStore.api.getJobOutput(routeTenantId, job.id, offset);
+				if (activeStream) {
+					streamSnap = activeStream.buffer.applyPage(pageResult);
+				}
+				if (pageResult.next_offset === null || pageResult.items.length === 0) break;
+				offset = pageResult.next_offset;
+			}
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (activeStream && error instanceof ConsoleApiError && error.status === 403) {
+				stopStream();
+				streamSnap = {
+					pieces: [],
+					nextOffset: 0,
+					totalDecodedBytes: 0,
+					phase: 'forbidden',
+					jobState: job.state,
+					lagEvents: 0,
+					lastLaggedOffset: null,
+					endSummary: null,
+					notice: error.message
+				};
+			}
+		} finally {
+			loadingStoredFallback = false;
+		}
+	}
+
+	function streamStatusBadge(phase: StreamPhase): {
+		label: string;
+		tone: 'ok' | 'warn' | 'critical' | 'info' | 'neutral';
+	} {
+		switch (phase) {
+			case 'live':
+				return { label: 'Live stream', tone: 'ok' };
+			case 'connecting':
+			case 'replaying':
+				return { label: 'Connecting…', tone: 'info' };
+			case 'catching_up':
+				return { label: 'Catching up…', tone: 'warn' };
+			case 'reconnecting':
+				return { label: 'Reconnecting…', tone: 'warn' };
+			case 'ended':
+				return { label: 'Stream complete', tone: 'neutral' };
+			case 'forbidden':
+				return { label: 'Output restricted', tone: 'warn' };
+			case 'disconnected':
+				return { label: 'Disconnected', tone: 'critical' };
+			case 'idle':
+				return { label: 'Idle', tone: 'neutral' };
+		}
+	}
+</script>
+
+<svelte:head>
+	<title>{job ? `Job ${shortId(job.id)} · ` : ''}Job · OwnRMM</title>
+</svelte:head>
+
+{#if consoleStore.status === 'signed_in' && session}
+	<ConsoleShell current="/jobs">
+		<div class="breadcrumb">
+			<a href={resolve('/jobs')}>&larr; Back to jobs</a>
+		</div>
+
+		{#if errorMessage}
+			<div class="notice notice-critical" role="alert">{errorMessage}</div>
+		{:else if loading && !job}
+			<p class="text-muted" role="status">Loading job details…</p>
+		{:else if job && effectiveState}
+			{@const badge = jobStateBadge(effectiveState, effectiveExitCode)}
+			{@const explanation = jobStateDescription(effectiveState, {
+				refusal_reason: job.refusal_reason,
+				restore_lost_ms: job.restore_lost_ms,
+				cancelled_ms: job.cancelled_ms,
+				cancel_resolved_ms: job.cancel_resolved_ms
+			})}
+			<section class="panel section-grid" aria-labelledby="job-heading">
+				<div class="heading-row">
+					<div>
+						<div class="title-row">
+							<h1 id="job-heading">Job <code>{shortId(job.id)}</code></h1>
+							<span class={badgeClass(badge.tone)} role="status" data-testid="job-state-badge">
+								{badge.label}
+							</span>
+						</div>
+						<p class="text-muted">
+							Full ID <code>{job.id}</code>
+							{#if tenantInfo}
+								· Tenant <strong>{tenantInfo.name}</strong>
+							{/if}
+						</p>
+					</div>
+					<div class="row-actions">
+						<button
+							type="button"
+							class="button"
+							disabled={loading}
+							onclick={() => void loadJob(routeTenantId, routeJobId, false)}
+						>
+							Refresh
+						</button>
+						{#if allowAudit}
+							<a href={resolve('/audit')} class="button">View audit log</a>
+						{/if}
+						{#if allowCancel && !isFinalJobState(effectiveState)}
+							<button
+								type="button"
+								class="button button-danger"
+								disabled={cancelling}
+								onclick={handleCancelJob}
+							>
+								{cancelling ? 'Cancelling…' : 'Cancel job'}
+							</button>
+						{/if}
+					</div>
+				</div>
+
+				<p class="state-summary" data-testid="job-state-description">{explanation}</p>
+
+				{#if cancelError}
+					<div class="notice notice-critical" role="alert">{cancelError}</div>
+				{/if}
+				{#if cancelNotice}
+					<div class="notice notice-ok" role="status">{cancelNotice}</div>
+				{/if}
+				{#if effectiveMismatch}
+					<div class="notice notice-critical" role="alert">
+						<strong>Output integrity mismatch (PR-129):</strong> The server-computed SHA-256 or byte count
+						of stored output differed from the agent’s result frame. The server-computed hash is recorded
+						as authoritative in the audit log.
+					</div>
+				{/if}
+
+				<dl class="kv-grid">
+					<div class="kv-item">
+						<dt class="kv-label">Target device</dt>
+						<dd class="kv-value">
+							<a
+								href={resolve('/devices/[tenantId]/[deviceId]', {
+									tenantId: routeTenantId,
+									deviceId: job.device_id
+								})}
+							>
+								{device?.hostname ?? shortId(job.device_id)}
+							</a>
+							{#if device}
+								{@const devSt = deviceStatus(device)}
+								<span class={badgeClass(devSt.tone)}>{devSt.label}</span>
+							{/if}
+						</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Script version</dt>
+						<dd class="kv-value">
+							{#if job.tenant_script_version_id}
+								Tenant library · <code>{job.tenant_script_version_id}</code>
+							{:else if job.global_script_version_id}
+								Global library · <code>{job.global_script_version_id}</code>
+							{:else}
+								Ad-hoc script
+							{/if}
+						</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Interpreter</dt>
+						<dd class="kv-value">{interpreterLabel(job.interpreter)}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Script body SHA-256</dt>
+						<dd class="kv-value"><code>{job.body_sha256}</code></dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Exit code</dt>
+						<dd class="kv-value" data-testid="job-exit-code">{effectiveExitCode ?? '—'}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Output kept / produced</dt>
+						<dd class="kv-value">
+							{formatBytes(effectiveKeptBytes)} /
+							{effectiveOutputBytes !== null ? formatBytes(effectiveOutputBytes) : '—'}
+							(cap {formatBytes(job.output_cap_bytes)})
+						</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Server output SHA-256</dt>
+						<dd class="kv-value" data-testid="job-output-sha256">
+							{#if effectiveOutputSha}
+								<code>{effectiveOutputSha}</code>
+							{:else}
+								—
+							{/if}
+						</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Declared secret parameters</dt>
+						<dd class="kv-value" data-testid="job-secret-names">
+							{#if job.secret_env.length > 0}
+								{job.secret_env.join(', ')} (names only; values erased)
+							{:else}
+								None
+							{/if}
+						</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Created</dt>
+						<dd class="kv-value">{formatDateTime(job.created_ms)}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Queue expires</dt>
+						<dd class="kv-value">{formatDateTime(job.expires_ms)}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Started</dt>
+						<dd class="kv-value">{formatDateTime(job.started_ms)}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Finished</dt>
+						<dd class="kv-value">{formatDateTime(job.finished_ms)}</dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Author operator</dt>
+						<dd class="kv-value"><code>{job.author_operator_id}</code></dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Timeout</dt>
+						<dd class="kv-value">{job.timeout_s} s</dd>
+					</div>
+					{#if job.refusal_reason}
+						<div class="kv-item">
+							<dt class="kv-label">Refusal reason</dt>
+							<dd class="kv-value"><code>{job.refusal_reason}</code></dd>
+						</div>
+					{/if}
+					{#if job.cancelled_ms !== null}
+						<div class="kv-item">
+							<dt class="kv-label">Cancelled at</dt>
+							<dd class="kv-value">{formatDateTime(job.cancelled_ms)}</dd>
+						</div>
+					{/if}
+				</dl>
+			</section>
+
+			<section class="panel section-grid" aria-labelledby="output-heading">
+				<div class="heading-row">
+					<div class="title-row">
+						<h2 id="output-heading">Script output</h2>
+						{#if allowOutput && streamSnap}
+							{@const stBadge = streamStatusBadge(streamSnap.phase)}
+							<span class={badgeClass(stBadge.tone)} role="status" data-testid="stream-status">
+								{stBadge.label}
+							</span>
+						{/if}
+					</div>
+					{#if allowOutput}
+						<div class="row-actions">
+							{#if streamSnap && !isFinalJobState(effectiveState) && (streamSnap.phase === 'disconnected' || streamSnap.phase === 'reconnecting')}
+								<button type="button" class="button" onclick={() => activeStream?.reconnectNow()}>
+									Reconnect stream
+								</button>
+							{/if}
+							<button
+								type="button"
+								class="button"
+								disabled={loadingStoredFallback}
+								onclick={handleReloadStoredOutput}
+							>
+								{loadingStoredFallback ? 'Loading…' : 'Reload stored output'}
+							</button>
+						</div>
+					{/if}
+				</div>
+
+				{#if !allowOutput}
+					<div class="notice notice-info" role="status" data-testid="output-restricted-notice">
+						<strong>Output restricted (MT-88):</strong> Your role can inspect job status,
+						timestamps, declared secret parameter names, and the server-computed output hash above,
+						but cannot read raw script output.
+						{#if allowAudit}
+							Inspect the immutable audit record on <a href={resolve('/audit')}>Audit log</a>.
+						{/if}
+					</div>
+				{:else}
+					{#if streamSnap?.notice}
+						<div
+							class="notice {streamSnap.phase === 'forbidden' ? 'notice-warn' : 'notice-info'}"
+							role="status"
+							data-testid="stream-notice"
+						>
+							{streamSnap.notice}
+						</div>
+					{/if}
+
+					{#if streamSnap && streamSnap.lagEvents > 0}
+						<p class="field-hint" data-testid="stream-lag-count">
+							Catch-up recoveries: {streamSnap.lagEvents} (last lagged at byte
+							{streamSnap.lastLaggedOffset ?? 0}).
+						</p>
+					{/if}
+
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						class="output-log"
+						role="region"
+						aria-labelledby="output-heading"
+						tabindex="0"
+						data-testid="job-output-log"
+					>
+						{#if streamSnap && streamSnap.pieces.length > 0}
+							{#each streamSnap.pieces as piece (piece.offset_bytes)}
+								{#if piece.stream === 'stderr'}<span class="output-stderr">
+										[stderr] {piece.text}
+									</span>{:else}<span>{piece.text}</span>{/if}
+							{/each}
+						{:else if streamSnap?.phase === 'forbidden'}
+							<span class="text-muted">Output unavailable for your role.</span>
+						{:else if isFinalJobState(effectiveState)}
+							<span class="text-muted">No output bytes were recorded for this job.</span>
+						{:else}
+							<span class="text-muted">Waiting for output from the device…</span>
+						{/if}
+					</div>
+				{/if}
+			</section>
+		{/if}
+	</ConsoleShell>
+{:else if consoleStore.status === 'loading'}
+	<main class="loading-page" data-ready={ready}>
+		<p class="text-muted" role="status">Checking session…</p>
+	</main>
+{:else}
+	<main data-ready={ready}>
+		<SignInView />
+	</main>
+{/if}
+
+<style>
+	.loading-page {
+		min-height: 100dvh;
+		display: grid;
+		place-items: center;
+		padding: 2rem;
+	}
+
+	.breadcrumb {
+		font-size: 0.875rem;
+	}
+
+	.section-grid {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 1rem;
+	}
+
+	.heading-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 1rem;
+		min-width: 0;
+	}
+
+	.heading-row > div {
+		min-width: 0;
+		max-width: 100%;
+		overflow-wrap: anywhere;
+	}
+
+	.title-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.625rem;
+	}
+
+	.row-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.75rem;
+	}
+
+	.state-summary {
+		margin: 0;
+		color: var(--ink);
+	}
+
+	h1 {
+		font-size: 2rem;
+		font-weight: 650;
+		letter-spacing: -0.03em;
+		line-height: 1.2;
+	}
+
+	h2 {
+		font-size: 1.25rem;
+		font-weight: 650;
+		line-height: 1.3;
+	}
+</style>

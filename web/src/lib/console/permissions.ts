@@ -1,4 +1,4 @@
-import type { AccountFactors, Role, SessionInfo } from '#lib/api/types.ts';
+import type { AccountFactors, JobState, Role, SessionInfo } from '#lib/api/types.ts';
 
 /**
  * UI control gating derived from the permission table (docs/spec/multi-tenancy.md, section 10,
@@ -103,6 +103,118 @@ export function canReadTenantAudit(session: SessionInfo | null, tenantId: string
 
 export function canSeeAnyAudit(session: SessionInfo | null, tenantId: string | null): boolean {
 	return canReadPlatformAudit(session) || canReadTenantAudit(session, tenantId);
+}
+
+/** MT-80: every role in a tenant may see job metadata (who, script hash, timestamps, status, output hash). */
+export function canSeeJobs(session: SessionInfo | null, tenantId: string | null): boolean {
+	return effectiveTenantRole(session, tenantId) !== null;
+}
+
+/** MT-70, MT-88: auditors cannot read script text; super_admin, tenant_admin and technician can. */
+export function canReadScriptLibrary(
+	session: SessionInfo | null,
+	tenantId: string | null
+): boolean {
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
+}
+
+/** MT-37, MT-70, P1.4l: global library reads require super_admin or at least one active admin/technician tenant role. */
+export function canReadGlobalScriptLibrary(session: SessionInfo | null): boolean {
+	if (!session) return false;
+	if (session.operator.is_super_admin) return true;
+	return session.tenants.some((t) => t.role === 'tenant_admin' || t.role === 'technician');
+}
+
+/** MT-70, MT-71: editing or approving scripts in a tenant library requires admin role on an active tenant. */
+export function canEditTenantLibrary(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/** MT-71, P1.4l: editing or approving global library scripts is super_admin only. */
+export function canEditGlobalLibrary(session: SessionInfo | null): boolean {
+	return session?.operator.is_super_admin === true;
+}
+
+/** MT-70: technicians may run approved library scripts; admins may run any library script. */
+export function canRunLibraryScript(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
+}
+
+/** MT-71: ad-hoc runs and unapproved library versions are admin-only (with step-up). */
+export function canRunUnapprovedOrAdHoc(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+type JobRefShape = {
+	tenant_script_version_id: string | null;
+	global_script_version_id: string | null;
+};
+
+/**
+ * MT-88: auditors may never read job output; technicians may only read output of jobs they could
+ * have started (library-backed jobs; server also enforces live technician approval on read).
+ */
+export function canReadJobOutput(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	job?: JobRefShape | null
+): boolean {
+	const role = effectiveTenantRole(session, tenantId);
+	if (role === 'super_admin' || role === 'tenant_admin') return true;
+	if (role === 'technician') {
+		if (!job) return true;
+		return job.tenant_script_version_id !== null || job.global_script_version_id !== null;
+	}
+	return false;
+}
+
+const FINAL_STATES = new Set<JobState>([
+	'finished',
+	'timed_out',
+	'cancelled',
+	'failed_to_start',
+	'interrupted',
+	'expired',
+	'refused',
+	'lost',
+	'revoked'
+]);
+
+/** MT-80, PR-156: admins cancel any unfinished job on active tenants; technicians cancel library jobs only. */
+export function canCancelJob(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false,
+	job?: (JobRefShape & { state: JobState; cancelled_ms: number | null }) | null
+): boolean {
+	if (archived) return false;
+	if (job && (FINAL_STATES.has(job.state) || job.cancelled_ms !== null)) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	if (role === 'super_admin' || role === 'tenant_admin') return true;
+	if (role === 'technician') {
+		if (!job) return true;
+		return job.tenant_script_version_id !== null || job.global_script_version_id !== null;
+	}
+	return false;
 }
 
 /** OA-22: an operator cannot disable or demote themself. */

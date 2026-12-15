@@ -1,11 +1,14 @@
+import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect, type AddressInfo } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	createConsoleOrigin,
 	HOST,
+	isApiPath,
 	isForwarded,
 	readUpstream,
 	SECRET_VARIABLE,
@@ -17,7 +20,8 @@ import {
 	clientAddressOf,
 	downstreamResponseHeaders,
 	PROXY_MARK,
-	upstreamRequestHeaders
+	upstreamRequestHeaders,
+	upstreamUpgradeHeaders
 } from './forward.js';
 import { SECURITY_HEADERS } from './security-headers.js';
 
@@ -255,6 +259,47 @@ describe('the headers the server is sent', () => {
 		expect(values(sent, 'transfer-encoding')).toEqual(['chunked']);
 	});
 
+	it('preserves Upgrade, Origin, Cookie and Sec-WebSocket-* on upgrade requests while replacing proxy headers', () => {
+		const sent = upstreamUpgradeHeaders(
+			[
+				'Host',
+				'localhost:4197',
+				'Connection',
+				'keep-alive, Upgrade, X-Drop-Me',
+				'Upgrade',
+				'websocket',
+				'X-Drop-Me',
+				'gone',
+				'Origin',
+				'https://localhost:4197',
+				'Cookie',
+				'__Host-ownrmm_session=live-token',
+				'Sec-WebSocket-Key',
+				'dGhlIHNhbXBsZSBub25jZQ==',
+				'Sec-WebSocket-Version',
+				'13',
+				'Sec-WebSocket-Protocol',
+				'ownrmm.operator.v1',
+				'X-OwnRMM-Proxy',
+				'forged-mark',
+				'X-OwnRMM-Client-Address',
+				'198.51.100.7'
+			],
+			proxy
+		);
+		expect(values(sent, PROXY_MARK)).toEqual([SECRET]);
+		expect(values(sent, CLIENT_ADDRESS)).toEqual(['127.0.0.1']);
+		expect(values(sent, 'connection')).toEqual(['Upgrade']);
+		expect(values(sent, 'upgrade')).toEqual(['websocket']);
+		expect(values(sent, 'origin')).toEqual(['https://localhost:4197']);
+		expect(values(sent, 'cookie')).toEqual(['__Host-ownrmm_session=live-token']);
+		expect(values(sent, 'sec-websocket-protocol')).toEqual(['ownrmm.operator.v1']);
+		expect(values(sent, 'x-drop-me')).toEqual([]);
+		expect(isApiPath('/api/v1/tenants/t/jobs/j/output/stream?from_offset=0')).toBe(true);
+		expect(isApiPath('/healthz')).toBe(false);
+		expect(isApiPath('/')).toBe(false);
+	});
+
 	it('take the peer’s address as one address, with no zone, or not at all', () => {
 		expect(clientAddressOf('127.0.0.1')).toBe('127.0.0.1');
 		expect(clientAddressOf('::1')).toBe('::1');
@@ -430,15 +475,15 @@ describe('the console origin, on real sockets', () => {
 		expect(post.headers.allow).toBe('GET, HEAD');
 	});
 
-	it('refuses an upgrade and a request for another host, and tells the server nothing', async () => {
+	it('refuses a malformed upgrade without Connection: Upgrade and a request for another host, and tells the server nothing', async () => {
 		upstream.seen.length = 0;
 		const upgrade = await raw(port, [
 			'GET /api/v1/live HTTP/1.1',
 			`Host: ${HOST}`,
 			'Upgrade: websocket'
 		]);
-		expect(upgrade.status).toBe(501);
-		expect(JSON.parse(upgrade.body)).toMatchObject({ error: 'not_implemented' });
+		expect(upgrade.status).toBe(400);
+		expect(JSON.parse(upgrade.body)).toMatchObject({ error: 'bad_request' });
 		expect(upgrade.headers['content-security-policy']).toBe(
 			SECURITY_HEADERS['content-security-policy']
 		);
@@ -450,6 +495,200 @@ describe('the console origin, on real sockets', () => {
 		expect(absolute.status).toBe(400);
 		expect(JSON.parse(absolute.body)).toMatchObject({ error: 'bad_request' });
 		expect(upstream.seen).toEqual([]);
+	});
+
+	it('forwards /api/* WebSocket upgrades with proxy headers replaced and Origin/Cookie/subprotocol preserved', async () => {
+		const seenUpgrades: Array<{ url: string; rawHeaders: string[] }> = [];
+		const wsUpstream = createServer((_req, res) => {
+			res.writeHead(404);
+			res.end();
+		});
+		wsUpstream.on('upgrade', (req, socket) => {
+			seenUpgrades.push({ url: req.url ?? '', rawHeaders: req.rawHeaders });
+			if ((req.url ?? '').includes('deny')) {
+				const body = JSON.stringify({ error: 'permission_denied', message: 'Denied.' });
+				socket.write(
+					`HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+				);
+				socket.end();
+				return;
+			}
+			const key = req.headers['sec-websocket-key'] ?? '';
+			const accept = createHash('sha1')
+				.update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+				.digest('base64');
+			socket.write(
+				[
+					'HTTP/1.1 101 Switching Protocols',
+					'Upgrade: websocket',
+					'Connection: Upgrade',
+					`Sec-WebSocket-Accept: ${accept}`,
+					'Sec-WebSocket-Protocol: ownrmm.operator.v1',
+					'',
+					''
+				].join('\r\n')
+			);
+			// Echo back whatever raw bytes the client writes after upgrade.
+			socket.on('data', (chunk) => {
+				socket.write(Buffer.concat([Buffer.from('echo:'), chunk]));
+				socket.end();
+			});
+			socket.on('end', () => socket.end());
+			socket.on('error', () => socket.destroy());
+		});
+
+		const wsUpstreamPort = await listen(wsUpstream);
+		const tls = createDevelopmentCertificate();
+		const wsOrigin = createConsoleOrigin({
+			build: BUILD,
+			upstream: { host: HOST, port: wsUpstreamPort, secret: SECRET },
+			tls
+		});
+		const wsOriginPort = await listen(wsOrigin);
+		try {
+			// 1. Successful 101 upgrade over TLS + bidirectional payload relay.
+			const echoed = await new Promise<{ statusLine: string; headers: string; body: string }>(
+				(resolve, reject) => {
+					const sock = tlsConnect({ host: HOST, port: wsOriginPort, ca: tls.cert });
+					let buf = '';
+					let sentPayload = false;
+					sock.on('error', reject);
+					sock.on('data', (chunk) => {
+						buf += chunk.toString('utf8');
+						const sep = buf.indexOf('\r\n\r\n');
+						if (sep >= 0 && !sentPayload) {
+							sentPayload = true;
+							sock.write('ping-frame');
+						}
+					});
+					sock.on('end', () => {
+						const sep = buf.indexOf('\r\n\r\n');
+						const head = buf.slice(0, sep);
+						const body = buf.slice(sep + 4);
+						resolve({
+							statusLine: head.split('\r\n')[0] ?? '',
+							headers: head,
+							body
+						});
+					});
+					sock.write(
+						[
+							'GET /api/v1/tenants/t1/jobs/j1/output/stream?from_offset=0 HTTP/1.1',
+							`Host: localhost:${wsOriginPort}`,
+							'Connection: Upgrade',
+							'Upgrade: websocket',
+							'Sec-WebSocket-Version: 13',
+							'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+							'Sec-WebSocket-Protocol: ownrmm.operator.v1',
+							`Origin: https://localhost:${wsOriginPort}`,
+							'Cookie: __Host-ownrmm_session=secret-cookie',
+							'X-OwnRMM-Proxy: forged',
+							'X-OwnRMM-Client-Address: 203.0.113.55',
+							'',
+							''
+						].join('\r\n')
+					);
+				}
+			);
+			expect(echoed.statusLine).toBe('HTTP/1.1 101 Switching Protocols');
+			expect(echoed.headers).toContain('Sec-WebSocket-Protocol: ownrmm.operator.v1');
+			expect(echoed.body).toBe('echo:ping-frame');
+
+			expect(seenUpgrades).toHaveLength(1);
+			const forwarded = seenUpgrades[0]!;
+			expect(forwarded.url).toBe('/api/v1/tenants/t1/jobs/j1/output/stream?from_offset=0');
+			expect(values(forwarded.rawHeaders, PROXY_MARK)).toEqual([SECRET]);
+			expect(values(forwarded.rawHeaders, CLIENT_ADDRESS)).toEqual(['127.0.0.1']);
+			expect(values(forwarded.rawHeaders, 'origin')).toEqual([`https://localhost:${wsOriginPort}`]);
+			expect(values(forwarded.rawHeaders, 'cookie')).toEqual([
+				'__Host-ownrmm_session=secret-cookie'
+			]);
+			expect(values(forwarded.rawHeaders, 'sec-websocket-protocol')).toEqual([
+				'ownrmm.operator.v1'
+			]);
+
+			// 2. Non-101 upstream HTTP refusal (403) passes back cleanly to client.
+			const refused = await new Promise<string>((resolve, reject) => {
+				const sock = tlsConnect({ host: HOST, port: wsOriginPort, ca: tls.cert });
+				let buf = '';
+				sock.on('error', reject);
+				sock.on('data', (chunk) => (buf += chunk.toString('utf8')));
+				sock.on('end', () => resolve(buf));
+				sock.write(
+					[
+						'GET /api/v1/tenants/t1/jobs/deny/output/stream HTTP/1.1',
+						`Host: localhost:${wsOriginPort}`,
+						'Connection: Upgrade',
+						'Upgrade: websocket',
+						'Sec-WebSocket-Version: 13',
+						'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+						'',
+						''
+					].join('\r\n')
+				);
+			});
+			expect(refused).toContain('HTTP/1.1 403 Forbidden');
+			expect(refused).toContain('"permission_denied"');
+
+			// 3. Upgrade on a non-/api/ path is refused 404 without hitting upstream.
+			const nonApi = await new Promise<string>((resolve, reject) => {
+				const sock = tlsConnect({ host: HOST, port: wsOriginPort, ca: tls.cert });
+				let buf = '';
+				sock.on('error', reject);
+				sock.on('data', (chunk) => (buf += chunk.toString('utf8')));
+				sock.on('end', () => resolve(buf));
+				sock.write(
+					[
+						'GET /healthz HTTP/1.1',
+						`Host: localhost:${wsOriginPort}`,
+						'Connection: Upgrade',
+						'Upgrade: websocket',
+						'Sec-WebSocket-Version: 13',
+						'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+						'',
+						''
+					].join('\r\n')
+				);
+			});
+			expect(nonApi).toContain('HTTP/1.1 404 Not Found');
+			expect(seenUpgrades).toHaveLength(2);
+
+			// 4. Closing the origin while an upgraded tunnel is still open tears down promptly.
+			const lingering = await new Promise<ReturnType<typeof tlsConnect>>((resolve, reject) => {
+				const sock = tlsConnect({ host: HOST, port: wsOriginPort, ca: tls.cert });
+				let head = '';
+				sock.on('error', reject);
+				sock.on('data', (chunk) => {
+					head += chunk.toString('utf8');
+					if (head.includes('\r\n\r\n')) resolve(sock);
+				});
+				sock.write(
+					[
+						'GET /api/v1/tenants/t1/jobs/lingering/output/stream HTTP/1.1',
+						`Host: localhost:${wsOriginPort}`,
+						'Connection: Upgrade',
+						'Upgrade: websocket',
+						'Sec-WebSocket-Version: 13',
+						'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+						'Sec-WebSocket-Protocol: ownrmm.operator.v1',
+						'',
+						''
+					].join('\r\n')
+				);
+			});
+			lingering.on('error', () => {
+				// Expected when server tears down the upgraded socket.
+			});
+			const closedPromise = new Promise<void>((resolve) =>
+				lingering.once('close', () => resolve())
+			);
+			await close(wsOrigin);
+			await closedPromise;
+			lingering.destroy();
+		} finally {
+			if (wsOrigin.listening) await close(wsOrigin);
+			await close(wsUpstream);
+		}
 	});
 });
 

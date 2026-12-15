@@ -16,7 +16,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
-import { answer, forward } from './forward.js';
+import { answer, answerSocket, forward, forwardUpgrade } from './forward.js';
 import { SECURITY_HEADERS } from './security-headers.js';
 
 export const HOST = '127.0.0.1';
@@ -53,6 +53,16 @@ function isFile(path) {
 export function isForwarded(requestUrl) {
 	const path = requestUrl.split('?', 1)[0] ?? '';
 	return path === '/healthz' || path.startsWith('/api/');
+}
+
+/**
+ * Whether a WebSocket upgrade target belongs to the operator API (`/api/*`).
+ *
+ * @param {string} requestUrl The request target, as it arrived.
+ */
+export function isApiPath(requestUrl) {
+	const path = requestUrl.split('?', 1)[0] ?? '';
+	return path.startsWith('/api/');
 }
 
 /**
@@ -138,9 +148,9 @@ export function createConsoleOrigin({ build, upstream = null, tls = null }) {
 			return;
 		}
 		if (request.headers.upgrade !== undefined) {
-			// Turning an upgrade into a plain request would change what was asked. The operator API
-			// has no upgraded route yet; the step that adds one forwards it here.
-			answer(response, 501, 'not_implemented', 'This origin does not forward an upgrade yet.');
+			// Turning an upgrade without `Connection: Upgrade` into a plain request would change
+			// what was asked; real WebSocket upgrades arrive on the server's `upgrade` event below.
+			answer(response, 400, 'bad_request', 'An upgrade request must include Connection: Upgrade.');
 			return;
 		}
 		if (upstream === null) {
@@ -150,7 +160,41 @@ export function createConsoleOrigin({ build, upstream = null, tls = null }) {
 		forward(request, response, upstream);
 	};
 
-	return tls === null ? createHttpServer(handle) : createHttpsServer(tls, handle);
+	const server = tls === null ? createHttpServer(handle) : createHttpsServer(tls, handle);
+	/** @type {Set<import('node:stream').Duplex>} */
+	const upgradedSockets = new Set();
+	const closeAllConnections = server.closeAllConnections.bind(server);
+	server.closeAllConnections = () => {
+		for (const socket of upgradedSockets) {
+			socket.destroy();
+		}
+		upgradedSockets.clear();
+		closeAllConnections();
+	};
+	server.on('upgrade', (request, socket, head) => {
+		upgradedSockets.add(socket);
+		socket.once('close', () => upgradedSockets.delete(socket));
+		const url = request.url ?? '';
+		if (!url.startsWith('/')) {
+			answerSocket(socket, 400, 'bad_request', 'The request target must be a path.');
+			return;
+		}
+		if (!isApiPath(url)) {
+			answerSocket(socket, 404, 'not_found', 'This path does not accept WebSocket upgrades.');
+			return;
+		}
+		if (upstream === null) {
+			answerSocket(
+				socket,
+				502,
+				'unavailable',
+				'No OwnRMM server is configured behind this origin.'
+			);
+			return;
+		}
+		forwardUpgrade(request, socket, head, upstream);
+	});
+	return server;
 }
 
 /**

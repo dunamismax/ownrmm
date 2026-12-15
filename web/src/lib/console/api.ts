@@ -3,13 +3,18 @@ import type {
 	ApiError,
 	ArchivedTenant,
 	AuditEvent,
+	CancelJobResponse,
 	ChangeOperatorRequest,
 	ChangePasswordRequest,
 	ConfirmTotpRequest,
 	CreatedEnrollmentToken,
+	CreatedJobs,
 	CreatedOperator,
+	CreatedScript,
 	CreateEnrollmentTokenRequest,
 	CreateOperatorRequest,
+	CreateScriptRequest,
+	CreateScriptVersionRequest,
 	CreateSiteRequest,
 	CreateTenantRequest,
 	DeviceInfo,
@@ -22,6 +27,9 @@ import type {
 	InventorySection,
 	IssuedSetupToken,
 	IssueSetupTokenRequest,
+	JobInfo,
+	JobOutputPage,
+	JobSummary,
 	OperatorInfo,
 	Page,
 	PasskeyAssertionCeremony,
@@ -31,7 +39,12 @@ import type {
 	PasskeyRegistrationRequest,
 	PendingTotp,
 	RenameSiteRequest,
+	RunAdHocScriptRequest,
+	RunLibraryScriptRequest,
+	ScriptInfo,
+	ScriptVersionInfo,
 	SessionInfo,
+	SetScriptApprovalRequest,
 	SetTenantRoleRequest,
 	SetupPasskeyConfirmRequest,
 	SetupPasskeyRegistrationRequest,
@@ -866,6 +879,283 @@ export class ApiClient {
 		return this.#send({
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/inventory/software${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	// ---- Tenant script library (MT-70, MT-71, PR-150) ----
+
+	listTenantScripts(tenantId: string, after?: string): Promise<Page<ScriptInfo>> {
+		const query = buildQuery({ after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createTenantScript(tenantId: string, body: CreateScriptRequest): Promise<CreatedScript> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'create a script in this tenant library',
+			submissionKey: `create-tenant-script:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	getTenantScript(tenantId: string, scriptId: string): Promise<ScriptInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts/${encodeURIComponent(scriptId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	listTenantScriptVersions(
+		tenantId: string,
+		scriptId: string,
+		before?: number
+	): Promise<Page<ScriptVersionInfo>> {
+		const query = buildQuery({ before: before !== undefined ? String(before) : undefined });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts/${encodeURIComponent(scriptId)}/versions${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createTenantScriptVersion(
+		tenantId: string,
+		scriptId: string,
+		body: CreateScriptVersionRequest
+	): Promise<ScriptVersionInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts/${encodeURIComponent(scriptId)}/versions`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'add a new script version',
+			submissionKey: `create-tenant-script-version:${scriptId}`,
+			tenantScoped: true
+		});
+	}
+
+	getTenantScriptVersion(
+		tenantId: string,
+		scriptId: string,
+		versionId: string
+	): Promise<ScriptVersionInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(versionId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	setTenantScriptVersionApproval(
+		tenantId: string,
+		scriptId: string,
+		versionId: string,
+		body: SetScriptApprovalRequest
+	): Promise<ScriptVersionInfo> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(versionId)}/approval`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: body.approved_for_technicians
+				? 'approve this script version for technicians'
+				: 'withdraw technician approval for this script version',
+			submissionKey: `tenant-script-approval:${versionId}`,
+			tenantScoped: true
+		});
+	}
+
+	archiveTenantScript(tenantId: string, scriptId: string): Promise<ScriptInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/scripts/${encodeURIComponent(scriptId)}/archive`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'archive this script',
+			submissionKey: `archive-tenant-script:${scriptId}`,
+			tenantScoped: true
+		});
+	}
+
+	// ---- Global script library (MT-45, MT-70, MT-71, MT-99) ----
+
+	listGlobalScripts(after?: string): Promise<Page<ScriptInfo>> {
+		const query = buildQuery({ after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/scripts${query}`,
+			authenticated: true
+		});
+	}
+
+	createGlobalScript(body: CreateScriptRequest): Promise<CreatedScript> {
+		return this.#send({
+			method: 'POST',
+			path: '/api/v1/scripts',
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'create a script in the global library',
+			submissionKey: 'create-global-script'
+		});
+	}
+
+	getGlobalScript(scriptId: string): Promise<ScriptInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/scripts/${encodeURIComponent(scriptId)}`,
+			authenticated: true
+		});
+	}
+
+	listGlobalScriptVersions(scriptId: string, before?: number): Promise<Page<ScriptVersionInfo>> {
+		const query = buildQuery({ before: before !== undefined ? String(before) : undefined });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions${query}`,
+			authenticated: true
+		});
+	}
+
+	createGlobalScriptVersion(
+		scriptId: string,
+		body: CreateScriptVersionRequest
+	): Promise<ScriptVersionInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'add a new global script version',
+			submissionKey: `create-global-script-version:${scriptId}`
+		});
+	}
+
+	getGlobalScriptVersion(scriptId: string, versionId: string): Promise<ScriptVersionInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(versionId)}`,
+			authenticated: true
+		});
+	}
+
+	setGlobalScriptVersionApproval(
+		scriptId: string,
+		versionId: string,
+		body: SetScriptApprovalRequest
+	): Promise<ScriptVersionInfo> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(versionId)}/approval`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: body.approved_for_technicians
+				? 'approve this global script version for technicians'
+				: 'withdraw technician approval for this global script version',
+			submissionKey: `global-script-approval:${versionId}`
+		});
+	}
+
+	archiveGlobalScript(scriptId: string): Promise<ScriptInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/scripts/${encodeURIComponent(scriptId)}/archive`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'archive this global script',
+			submissionKey: `archive-global-script:${scriptId}`
+		});
+	}
+
+	// ---- Tenant jobs (MT-70, MT-88, MT-99, PR-155, PR-156, PR-158) ----
+
+	listJobs(
+		tenantId: string,
+		options: { deviceId?: string; after?: string } = {}
+	): Promise<Page<JobSummary>> {
+		const query = buildQuery({ device_id: options.deviceId, after: options.after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/jobs${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	getJob(tenantId: string, jobId: string): Promise<JobInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/jobs/${encodeURIComponent(jobId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	runLibraryScript(tenantId: string, body: RunLibraryScriptRequest): Promise<CreatedJobs> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/jobs`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'run this library script',
+			submissionKey: `run-library-script:${body.request_id}`,
+			tenantScoped: true
+		});
+	}
+
+	runAdHocScript(tenantId: string, body: RunAdHocScriptRequest): Promise<CreatedJobs> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/jobs/ad-hoc`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'run an ad-hoc script',
+			submissionKey: `run-ad-hoc-script:${body.request_id}`,
+			tenantScoped: true
+		});
+	}
+
+	cancelJob(tenantId: string, jobId: string): Promise<CancelJobResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/jobs/${encodeURIComponent(jobId)}/cancel`,
+			body: {},
+			authenticated: true,
+			submissionKey: `cancel-job:${jobId}`,
+			tenantScoped: true
+		});
+	}
+
+	getJobOutput(tenantId: string, jobId: string, fromOffset?: number): Promise<JobOutputPage> {
+		const query = buildQuery({
+			from_offset: fromOffset !== undefined ? String(fromOffset) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/jobs/${encodeURIComponent(jobId)}/output${query}`,
 			authenticated: true,
 			tenantScoped: true
 		});

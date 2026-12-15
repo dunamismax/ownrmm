@@ -13,7 +13,23 @@
 	let nextCursor = $state<string | null>(null);
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
+	let filterText = $state('');
 	let loadSeq = 0;
+
+	const filteredEvents = $derived.by(() => {
+		const q = filterText.trim().toLowerCase();
+		if (q === '') return events;
+		return events.filter((entry) => {
+			const detailText = JSON.stringify(entry.detail).toLowerCase();
+			return (
+				entry.action.toLowerCase().includes(q) ||
+				(entry.target_kind?.toLowerCase().includes(q) ?? false) ||
+				(entry.target_id?.toLowerCase().includes(q) ?? false) ||
+				entry.entry_hash.toLowerCase().includes(q) ||
+				detailText.includes(q)
+			);
+		});
+	});
 
 	const session = $derived(consoleStore.session);
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
@@ -42,6 +58,7 @@
 			nextCursor = null;
 			loading = false;
 			errorMessage = null;
+			filterText = '';
 			return;
 		}
 		const activeScope = effectiveScope;
@@ -137,9 +154,21 @@
 			{/if}
 
 			<section class="section-grid" aria-labelledby="audit-table-heading">
-				<h2 id="audit-table-heading">
-					{effectiveScope === 'platform' ? 'Platform audit entries' : 'Tenant audit entries'}
-				</h2>
+				<div class="heading-row">
+					<h2 id="audit-table-heading">
+						{effectiveScope === 'platform' ? 'Platform audit entries' : 'Tenant audit entries'}
+					</h2>
+					<div class="field filter-field">
+						<label for="audit-filter">Filter loaded entries</label>
+						<input
+							id="audit-filter"
+							type="search"
+							placeholder="Action, job ID, hash…"
+							autocomplete="off"
+							bind:value={filterText}
+						/>
+					</div>
+				</div>
 
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div class="table-scroll" role="region" aria-labelledby="audit-table-heading" tabindex="0">
@@ -152,10 +181,11 @@
 								<th scope="col">Actor</th>
 								<th scope="col">Target</th>
 								<th scope="col">Detail</th>
+								<th scope="col">Entry hash</th>
 							</tr>
 						</thead>
 						<tbody>
-							{#each events as entry (entry.seq)}
+							{#each filteredEvents as entry (entry.seq)}
 								<tr>
 									<th scope="row" class="numeric">{entry.seq}</th>
 									<td class="numeric">{formatTime(entry.time_ms)}</td>
@@ -164,12 +194,17 @@
 									<td>
 										{entry.target_kind ?? '—'}{entry.target_id ? ` · ${entry.target_id}` : ''}
 									</td>
-									<td><code>{JSON.stringify(entry.detail)}</code></td>
+									<td class="detail-cell"><code>{JSON.stringify(entry.detail)}</code></td>
+									<td><code>{entry.entry_hash}</code></td>
 								</tr>
 							{:else}
 								<tr>
-									<td colspan="6" class="text-muted">
-										{loading ? 'Loading audit entries…' : 'No audit entries yet.'}
+									<td colspan="7" class="text-muted">
+										{loading
+											? 'Loading audit entries…'
+											: events.length > 0
+												? 'No loaded audit entries match that filter.'
+												: 'No audit entries yet.'}
 									</td>
 								</tr>
 							{/each}
@@ -240,5 +275,16 @@
 		font-size: 1.25rem;
 		font-weight: 650;
 		line-height: 1.3;
+	}
+
+	.filter-field {
+		min-width: min(100%, 16rem);
+	}
+
+	.detail-cell {
+		white-space: normal;
+		min-width: 18rem;
+		max-width: 34rem;
+		overflow-wrap: anywhere;
 	}
 </style>

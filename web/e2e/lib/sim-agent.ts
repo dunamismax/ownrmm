@@ -181,8 +181,14 @@ export class SimulatedAgent {
 		return { status: result.status, deviceId: this.deviceId, body: parsed };
 	}
 
-	async connect(options: { sendHello?: boolean } = {}): Promise<void> {
+	async connect(
+		options: { sendHello?: boolean; journalId?: string; features?: string[] } = {}
+	): Promise<void> {
 		if (!this.deviceId) throw new Error('SimulatedAgent must enroll before connecting');
+		if (this.#socket && !this.#socket.destroyed) {
+			this.#socket.destroy();
+		}
+		this.#socket = null;
 		this.#seq = 0;
 		this.#recvBuf = Buffer.alloc(0);
 		this.#queue = [];
@@ -229,10 +235,13 @@ export class SimulatedAgent {
 		);
 
 		this.#socket = socket;
-		socket.on('data', (chunk) =>
-			this.#onData(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
-		);
+		socket.on('data', (chunk) => {
+			if (this.#socket !== socket) return;
+			this.#onData(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+		});
 		socket.on('close', () => {
+			if (this.#socket !== socket) return;
+			this.#socket = null;
 			if (!this.#closed) {
 				this.#closed = true;
 				this.#pushEvent({ kind: 'close', code: this.#closeCode });
@@ -297,15 +306,150 @@ export class SimulatedAgent {
 					boot_time_ms: Date.now() - 3_600_000,
 					policy_sha256: null,
 					policy_schemas: {},
-					journal_id: randomUUID(),
+					journal_id: options.journalId ?? randomUUID(),
 					capabilities: {
 						conpty: { available: true },
 						defender_modern: { available: true }
 					},
-					features: ['inventory.v1']
+					features: options.features ?? ['inventory.v1', 'job.start-grant']
 				})
 			);
 		}
+	}
+
+	async waitForFrame(
+		predicate: (frame: Record<string, unknown>) => boolean,
+		timeoutMs = 15_000
+	): Promise<Record<string, unknown>> {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				throw new Error('Timed out waiting for matching agent WebSocket frame');
+			}
+			const event = await this.#nextEvent(remaining);
+			if (event.kind === 'close') {
+				throw new Error(`Agent channel closed while waiting for frame (code ${event.code})`);
+			}
+			const parsed = JSON.parse(event.text) as Record<string, unknown>;
+			if (parsed.t === 'error') {
+				throw new Error(`Server returned protocol error: ${JSON.stringify(parsed)}`);
+			}
+			if (predicate(parsed)) return parsed;
+		}
+	}
+
+	sendJobAckAccepted(jobId: string): void {
+		this.#seq += 1;
+		this.#sendText(
+			JSON.stringify({
+				t: 'job.ack',
+				seq: this.#seq,
+				job_id: jobId,
+				accepted: true
+			})
+		);
+	}
+
+	sendJobAckRefused(
+		jobId: string,
+		reason: 'unknown' | 'expired' | 'unsupported' | 'invalid' | 'busy' | 'journal_full'
+	): void {
+		this.#seq += 1;
+		this.#sendText(
+			JSON.stringify({
+				t: 'job.ack',
+				seq: this.#seq,
+				job_id: jobId,
+				accepted: false,
+				reason
+			})
+		);
+	}
+
+	async requestJobStart(
+		jobId: string,
+		nonce: Buffer = randomBytes(32)
+	): Promise<{ granted: boolean; frame: Record<string, unknown> }> {
+		this.#seq += 1;
+		const reqSeq = this.#seq;
+		this.#sendText(
+			JSON.stringify({
+				t: 'job.start_request',
+				seq: reqSeq,
+				job_id: jobId,
+				nonce: nonce.toString('base64url')
+			})
+		);
+		const frame = await this.waitForFrame(
+			(f) => (f.t === 'job.start_grant' || f.t === 'job.start_refusal') && f.re === reqSeq
+		);
+		return { granted: frame.t === 'job.start_grant', frame };
+	}
+
+	sendJobStatusRunning(jobId: string, startedMs: number = Date.now()): void {
+		this.#seq += 1;
+		this.#sendText(
+			JSON.stringify({
+				t: 'job.status',
+				seq: this.#seq,
+				job_id: jobId,
+				state: 'running',
+				started_ms: startedMs
+			})
+		);
+	}
+
+	async sendJobOutput(
+		jobId: string,
+		stream: 'stdout' | 'stderr',
+		offset: number,
+		data: Buffer
+	): Promise<void> {
+		this.#seq += 1;
+		const reqSeq = this.#seq;
+		this.#sendText(
+			JSON.stringify({
+				t: 'job.output',
+				seq: reqSeq,
+				job_id: jobId,
+				stream,
+				offset,
+				data: data.toString('base64url')
+			})
+		);
+		await this.waitForFrame((f) => f.t === 'job.output_ack' && f.job_id === jobId);
+	}
+
+	async sendJobResult(
+		jobId: string,
+		result: {
+			state: 'finished' | 'timed_out' | 'cancelled' | 'failed_to_start' | 'interrupted' | 'expired';
+			exitCode: number | null;
+			startedMs: number | null;
+			finishedMs: number;
+			outputBytes: number;
+			outputKeptBytes: number;
+			outputSha256: string;
+		}
+	): Promise<void> {
+		this.#seq += 1;
+		const reqSeq = this.#seq;
+		this.#sendText(
+			JSON.stringify({
+				t: 'job.result',
+				seq: reqSeq,
+				job_id: jobId,
+				state: result.state,
+				exit_code: result.exitCode,
+				started_ms: result.startedMs,
+				finished_ms: result.finishedMs,
+				output_bytes: result.outputBytes,
+				output_kept_bytes: result.outputKeptBytes,
+				output_sha256: result.outputSha256
+			})
+		);
+		await this.waitForFrame((f) => f.t === 'job.result_ack' && f.job_id === jobId);
 	}
 
 	async sendInventory(
@@ -373,18 +517,35 @@ export class SimulatedAgent {
 
 	async disconnect(): Promise<void> {
 		const socket = this.#socket;
-		if (!socket || this.#closed) return;
-		const closePayload = Buffer.alloc(2);
-		closePayload.writeUInt16BE(1000, 0);
-		try {
-			socket.write(encodeClientFrame(0x8, closePayload));
-			socket.end();
-		} catch {
-			// Socket already closing.
-		}
-		await this.waitForClose(5_000).catch(() => {
-			socket.destroy();
+		if (!socket) return;
+		const closedPromise = new Promise<void>((resolve) => {
+			if (socket.destroyed) {
+				resolve();
+				return;
+			}
+			const timer = setTimeout(() => {
+				socket.destroy();
+				resolve();
+			}, 3_000);
+			socket.once('close', () => {
+				clearTimeout(timer);
+				resolve();
+			});
 		});
+		if (!this.#closed) {
+			const closePayload = Buffer.alloc(2);
+			closePayload.writeUInt16BE(1000, 0);
+			try {
+				socket.write(encodeClientFrame(0x8, closePayload));
+				socket.end();
+			} catch {
+				socket.destroy();
+			}
+		} else {
+			socket.destroy();
+		}
+		await closedPromise;
+		if (this.#socket === socket) this.#socket = null;
 	}
 
 	#sendText(text: string): void {

@@ -280,4 +280,48 @@ describe('ApiClient invariants (P1.8b)', () => {
 		expect(onStepUpRequired).toHaveBeenCalledTimes(3);
 		expect(calls).toHaveLength(6);
 	});
+
+	it('preserves PR-158 request_id on step-up replay and formats script/job query parameters (P1.8d)', async () => {
+		const seenBodies: string[] = [];
+		const seenUrls: string[] = [];
+		let runAttempts = 0;
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			seenUrls.push(url);
+			if (typeof init?.body === 'string') seenBodies.push(init.body);
+			if (url.endsWith('/jobs')) {
+				runAttempts += 1;
+				if (runAttempts === 1) {
+					return jsonResponse(403, { error: 'step_up_required', message: 'Step-up required.' });
+				}
+				return jsonResponse(201, { request_id: 'req-1', jobs: [] });
+			}
+			return jsonResponse(200, { items: [], next_cursor: null });
+		});
+		const onStepUpRequired = vi.fn(async () => true);
+		const client = new ApiClient({ fetchFn, onStepUpRequired });
+
+		await client.listTenantScriptVersions('t1', 's1', 5);
+		await client.listJobs('t1', { deviceId: 'd1', after: 'j9' });
+		await client.getJobOutput('t1', 'j1', 128);
+		await client.runLibraryScript('t1', {
+			request_id: 'req-1',
+			library: 'tenant',
+			script_version_id: 'v1',
+			device_ids: ['d1'],
+			parameters: { MODE: 'quick' },
+			timeout_s: null,
+			output_cap_bytes: null,
+			expires_in_s: 3600
+		});
+
+		expect(seenUrls.slice(0, 3)).toEqual([
+			'/api/v1/tenants/t1/scripts/s1/versions?before=5',
+			'/api/v1/tenants/t1/jobs?device_id=d1&after=j9',
+			'/api/v1/tenants/t1/jobs/j1/output?from_offset=128'
+		]);
+		expect(onStepUpRequired).toHaveBeenCalledTimes(1);
+		expect(seenBodies).toHaveLength(2);
+		expect(seenBodies[0]).toBe(seenBodies[1]);
+	});
 });

@@ -9,10 +9,14 @@ import type {
 	EnrollmentTokenInfo,
 	EsuStatus,
 	FirmwareKind,
+	Interpreter,
 	InventoryTimeSource,
+	JobState,
 	JoinKind,
 	ObservationStatus,
+	OsFamily,
 	ReadinessCheckStatus,
+	ScriptParameter,
 	SecureBootServicingStatus,
 	ServiceStartType,
 	ServiceState,
@@ -303,4 +307,257 @@ export function serviceStartTypeLabel(startType: ServiceStartType): string {
 		case 'unknown':
 			return 'Unknown';
 	}
+}
+
+export const FINAL_JOB_STATES: ReadonlySet<JobState> = new Set<JobState>([
+	'finished',
+	'timed_out',
+	'cancelled',
+	'failed_to_start',
+	'interrupted',
+	'expired',
+	'refused',
+	'lost',
+	'revoked'
+]);
+
+export function isFinalJobState(state: JobState): boolean {
+	return FINAL_JOB_STATES.has(state);
+}
+
+export function jobStateBadge(
+	state: JobState,
+	exitCode: number | null = null
+): { label: string; tone: BadgeTone } {
+	switch (state) {
+		case 'queued':
+			return { label: 'Queued', tone: 'neutral' };
+		case 'sent':
+			return { label: 'Sent', tone: 'info' };
+		case 'acknowledged':
+			return { label: 'Acknowledged', tone: 'info' };
+		case 'granted':
+			return { label: 'Start granted', tone: 'info' };
+		case 'running':
+			return { label: 'Running', tone: 'info' };
+		case 'finished':
+			if (exitCode !== null && exitCode !== 0) {
+				return { label: `Finished (exit ${exitCode})`, tone: 'warn' };
+			}
+			return { label: 'Finished', tone: 'ok' };
+		case 'timed_out':
+			return { label: 'Timed out', tone: 'critical' };
+		case 'cancelled':
+			return { label: 'Cancelled', tone: 'warn' };
+		case 'failed_to_start':
+			return { label: 'Failed to start', tone: 'critical' };
+		case 'interrupted':
+			return { label: 'Interrupted', tone: 'critical' };
+		case 'expired':
+			return { label: 'Expired', tone: 'warn' };
+		case 'refused':
+			return { label: 'Refused', tone: 'critical' };
+		case 'lost':
+			return { label: 'Lost', tone: 'critical' };
+		case 'revoked':
+			return { label: 'Revoked', tone: 'critical' };
+	}
+}
+
+export function jobStateDescription(
+	state: JobState,
+	details: {
+		refusal_reason?: string | null;
+		restore_lost_ms?: number | null;
+		cancelled_ms?: number | null;
+		cancel_resolved_ms?: number | null;
+	} = {}
+): string {
+	switch (state) {
+		case 'queued':
+			return 'Queued on the server and waiting for the target device to connect and accept the offer.';
+		case 'sent':
+			return 'Offered to the device and waiting for durable acknowledgement.';
+		case 'acknowledged':
+			return 'Accepted into the device journal and waiting for a single-use start grant.';
+		case 'granted':
+			return 'Single-use start grant issued; waiting for process startup confirmation.';
+		case 'running':
+			if (details.cancelled_ms !== null && details.cancelled_ms !== undefined) {
+				return 'Cancellation has been requested and sent to the device; waiting for final confirmation.';
+			}
+			return 'Running on the target device.';
+		case 'finished':
+			return 'Completed on the target device.';
+		case 'timed_out':
+			return 'Exceeded its timeout; the agent terminated the process tree.';
+		case 'cancelled':
+			return 'Cancelled by an operator before completing.';
+		case 'failed_to_start':
+			return 'The device could not start the requested interpreter or load its parameters.';
+		case 'interrupted':
+			return 'The device or agent stopped while the job was running, or its start grant could not be verified after restart.';
+		case 'expired':
+			return 'Reached its queue expiry deadline before receiving a start grant and will not run.';
+		case 'refused':
+			return details.refusal_reason
+				? `Refused by the device (${details.refusal_reason}).`
+				: 'Refused by the device.';
+		case 'lost':
+			if (details.restore_lost_ms !== null && details.restore_lost_ms !== undefined) {
+				return 'Ended as lost during restore quarantine so uncertain work cannot run twice (PR-139, PR-148).';
+			}
+			return 'Result was lost after a device journal change, unknown reminder, or 30-day window (PR-139).';
+		case 'revoked':
+			return 'Ended because the target device or tenant was revoked.';
+	}
+}
+
+export function interpreterLabel(interpreter: Interpreter): string {
+	switch (interpreter) {
+		case 'powershell':
+			return 'PowerShell';
+		case 'cmd':
+			return 'CMD';
+		case 'bash':
+			return 'Bash';
+		case 'sh':
+			return 'sh';
+		case 'zsh':
+			return 'Zsh';
+		case 'python3':
+			return 'Python 3';
+		case 'osascript':
+			return 'AppleScript';
+	}
+}
+
+export function compatibleOsFamilies(interpreter: Interpreter): OsFamily[] {
+	switch (interpreter) {
+		case 'powershell':
+		case 'cmd':
+			return ['windows'];
+		case 'osascript':
+			return ['macos'];
+		case 'bash':
+		case 'sh':
+		case 'zsh':
+		case 'python3':
+			return ['macos', 'linux'];
+	}
+}
+
+export function osFamilyLabel(os: OsFamily): string {
+	switch (os) {
+		case 'windows':
+			return 'Windows';
+		case 'macos':
+			return 'macOS';
+		case 'linux':
+			return 'Linux';
+	}
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+	if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '—';
+	if (bytes < 1024) return `${bytes} B`;
+	const kib = bytes / 1024;
+	if (kib < 1024) return `${kib.toFixed(1)} KiB`;
+	return `${(kib / 1024).toFixed(2)} MiB`;
+}
+
+/** Decodes unpadded base64url bytes into a Uint8Array without crashing on malformed input. */
+export function decodeBase64UrlToBytes(b64url: string): Uint8Array {
+	if (b64url === '') return new Uint8Array(0);
+	const normalized = b64url.replace(/-/g, '+').replace(/_/g, '/');
+	const padLen = (4 - (normalized.length % 4)) % 4;
+	const padded = normalized + '='.repeat(padLen);
+	try {
+		const binary = atob(padded);
+		const out = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i += 1) {
+			out[i] = binary.charCodeAt(i);
+		}
+		return out;
+	} catch {
+		return new Uint8Array(0);
+	}
+}
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+const utf8Encoder = new TextEncoder();
+
+export function decodeOutputChunk(b64url: string): { text: string; byteLength: number } {
+	const bytes = decodeBase64UrlToBytes(b64url);
+	return {
+		text: utf8Decoder.decode(bytes),
+		byteLength: bytes.byteLength
+	};
+}
+
+/** Validates a single typed script parameter value against PR-71 / P1.4d rules before submission. */
+export function validateScriptParameterValue(
+	param: ScriptParameter,
+	rawValue: string
+): string | null {
+	if (rawValue.includes('\0')) {
+		return `${param.name} must not contain NUL bytes.`;
+	}
+	if (rawValue === '') {
+		if (param.required && (param.default === null || param.default === undefined)) {
+			return `${param.name} is required.`;
+		}
+		return null;
+	}
+	switch (param.type) {
+		case 'string': {
+			const maxLen = param.max_len ?? 4096;
+			const bytes = utf8Encoder.encode(rawValue).byteLength;
+			if (bytes > maxLen) {
+				return `${param.name} must be at most ${maxLen} bytes (currently ${bytes}).`;
+			}
+			return null;
+		}
+		case 'integer': {
+			if (!/^-?\d+$/.test(rawValue.trim())) {
+				return `${param.name} must be a whole integer.`;
+			}
+			const parsed = Number(rawValue.trim());
+			if (!Number.isSafeInteger(parsed)) {
+				return `${param.name} is outside safe integer range.`;
+			}
+			if (param.min !== null && param.min !== undefined && parsed < param.min) {
+				return `${param.name} must be at least ${param.min}.`;
+			}
+			if (param.max !== null && param.max !== undefined && parsed > param.max) {
+				return `${param.name} must be at most ${param.max}.`;
+			}
+			return null;
+		}
+		case 'boolean': {
+			if (rawValue !== 'true' && rawValue !== 'false') {
+				return `${param.name} must be true or false.`;
+			}
+			return null;
+		}
+		case 'choice': {
+			if (param.choices && !param.choices.includes(rawValue)) {
+				return `${param.name} must be one of: ${param.choices.join(', ')}.`;
+			}
+			return null;
+		}
+	}
+}
+
+/** Generates a UUID v4 request_id for PR-158 job idempotency. */
+export function generateRequestId(): string {
+	if (typeof globalThis.crypto?.randomUUID === 'function') {
+		return globalThis.crypto.randomUUID();
+	}
+	const bytes = new Uint8Array(16);
+	globalThis.crypto.getRandomValues(bytes);
+	bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+	bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+	const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }

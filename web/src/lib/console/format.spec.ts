@@ -1,12 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import type { EnrollmentTokenInfo } from '#lib/api/types.ts';
+import type { EnrollmentTokenInfo, JobState, ScriptParameter } from '#lib/api/types.ts';
 import {
 	badgeClass,
 	bitLockerSummary,
+	compatibleOsFamilies,
+	decodeOutputChunk,
 	deviceStatus,
 	esuStatusBadge,
+	formatBytes,
 	formatKib,
 	formatUtcDate,
+	generateRequestId,
+	isFinalJobState,
+	jobStateBadge,
+	jobStateDescription,
 	observationBadge,
 	readinessCheckBadge,
 	serviceStateBadge,
@@ -14,7 +21,8 @@ import {
 	smartBadge,
 	timeSourceLabel,
 	tokenStatus,
-	triStateBadge
+	triStateBadge,
+	validateScriptParameterValue
 } from './format.ts';
 
 function makeToken(overrides: Partial<EnrollmentTokenInfo> = {}): EnrollmentTokenInfo {
@@ -103,5 +111,79 @@ describe('console formatters (P1.8c)', () => {
 		);
 		expect(timeSourceLabel('server_estimate')).toBe('server-estimated time');
 		expect(timeSourceLabel('device_wall_clock')).toBe('device clock');
+	});
+
+	it('classifies all 14 PR-155 job states, decodes base64url chunks, and validates typed script parameters (P1.8d)', () => {
+		const nonFinal: JobState[] = ['queued', 'sent', 'acknowledged', 'granted', 'running'];
+		const finalStates: JobState[] = [
+			'finished',
+			'timed_out',
+			'cancelled',
+			'failed_to_start',
+			'interrupted',
+			'expired',
+			'refused',
+			'lost',
+			'revoked'
+		];
+		for (const state of nonFinal) {
+			expect(isFinalJobState(state), state).toBe(false);
+			expect(jobStateBadge(state).label.length).toBeGreaterThan(0);
+			expect(jobStateDescription(state).length).toBeGreaterThan(0);
+		}
+		for (const state of finalStates) {
+			expect(isFinalJobState(state), state).toBe(true);
+			expect(jobStateBadge(state).label.length).toBeGreaterThan(0);
+			expect(jobStateDescription(state).length).toBeGreaterThan(0);
+		}
+		expect(jobStateBadge('finished', 0)).toEqual({ label: 'Finished', tone: 'ok' });
+		expect(jobStateBadge('finished', 2)).toEqual({ label: 'Finished (exit 2)', tone: 'warn' });
+		expect(jobStateDescription('refused', { refusal_reason: 'unsupported' })).toContain(
+			'unsupported'
+		);
+		expect(jobStateDescription('lost', { restore_lost_ms: 1 })).toContain('restore quarantine');
+		expect(jobStateDescription('lost')).toContain('PR-139');
+
+		expect(compatibleOsFamilies('powershell')).toEqual(['windows']);
+		expect(compatibleOsFamilies('osascript')).toEqual(['macos']);
+		expect(compatibleOsFamilies('bash')).toEqual(['macos', 'linux']);
+		expect(formatBytes(512)).toBe('512 B');
+		expect(formatBytes(2048)).toBe('2.0 KiB');
+		expect(formatBytes(2 * 1024 * 1024)).toBe('2.00 MiB');
+
+		const encoded = Buffer.from('<script>alert(1)</script>\n✓', 'utf8').toString('base64url');
+		expect(decodeOutputChunk(encoded)).toEqual({
+			text: '<script>alert(1)</script>\n✓',
+			byteLength: 29
+		});
+
+		const intParam: ScriptParameter = {
+			name: 'COUNT',
+			type: 'integer',
+			description: 'Count',
+			required: true,
+			secret: false,
+			min: 1,
+			max: 10
+		};
+		expect(validateScriptParameterValue(intParam, '')).toContain('required');
+		expect(validateScriptParameterValue(intParam, 'abc')).toContain('integer');
+		expect(validateScriptParameterValue(intParam, '11')).toContain('at most 10');
+		expect(validateScriptParameterValue(intParam, '5')).toBeNull();
+
+		const choiceParam: ScriptParameter = {
+			name: 'MODE',
+			type: 'choice',
+			description: 'Mode',
+			required: true,
+			secret: false,
+			choices: ['quick', 'full']
+		};
+		expect(validateScriptParameterValue(choiceParam, 'invalid')).toContain('quick, full');
+		expect(validateScriptParameterValue(choiceParam, 'quick')).toBeNull();
+
+		expect(generateRequestId()).toMatch(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+		);
 	});
 });

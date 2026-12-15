@@ -124,7 +124,7 @@ Each is a class in `kit.css` and is shown on `/style`.
 | Component | Classes | Notes |
 | --- | --- | --- |
 | Button | `button`, with `button-primary` or `button-danger` | One primary action on a view. The plain button is the quiet one. A destructive button says what it destroys. `disabled` is the attribute, not a class |
-| Field | `field` around a `label`, an `input` or `select`, then `field-hint` or `field-error` | The label is above and always visible. An error is words, joined to the input with `aria-describedby`, and the input carries `aria-invalid="true"`, which thickens its edge in `critical` |
+| Field | `field` around a `label`, an `input`, `select` or `textarea` (optional `code-input`), then `field-hint` or `field-error` | The label is above and always visible. An error is words, joined to the input with `aria-describedby`, and the input carries `aria-invalid="true"`, which thickens its edge in `critical` |
 | Status badge | `badge`, with `badge-ok`, `badge-warn`, `badge-critical` or `badge-info` | The plain badge is for offline and unknown. The word is the status |
 | Panel | `panel` | A raised surface with a decorative edge |
 | Table | `data-table` inside `table-scroll` | `table-scroll` is a `role="region"` with a name and `tabindex="0"`, so a table too wide for a phone scrolls inside it and the keyboard can reach it. Row headings are `th scope="row"`. A selected row carries `aria-selected="true"` |
@@ -137,6 +137,8 @@ Each is a class in `kit.css` and is shown on `/style`.
 | Checkbox | `check` around an `input[type="checkbox"]` | Labelled checkbox with a 2.5rem target height |
 | Tabs | `tabs` (`role="tablist"`) around `tab` (`role="tab"`) | Section switcher; `aria-selected="true"` marks the active tab |
 | Key-value grid | `kv-grid` on `<dl>` with `kv-item`, `kv-label` (`<dt>`) and `kv-value` (`<dd>`) | Responsive structured metadata layout for device and inventory details |
+| Code block | `code-block` on `<pre>` | Read-only monospace block on `surface-sunken` for script bodies and structured text (`tabindex="0"` when scrollable) |
+| Job output log | `output-log` with `output-stderr` | Scrollable, keyboard-focusable (`tabindex="0"`) monospace plain-text viewer for live and stored script output; stderr carries an explicit text prefix beside `critical` on `surface-sunken` |
 
 ## 7. Rules
 
@@ -164,7 +166,7 @@ Each is a class in `kit.css` and is shown on `/style`.
 ## 9. What remains
 
 - **The owner has not reviewed the kit.** `P1.8a` built it for that review.
-- **The remaining console pages arrive in `P1.8d`.** `P1.8b` added sign-in, operator setup, operator management, account factor management, audit log, navigation, notices, secret boxes, checkboxes and modal dialogs; `P1.8c` added sites, enrollment tokens, the live fleet and tenant device tables, tenant software search, the device detail and inventory viewer, tenant archiving, tabs and key-value grids; the script library and live job output arrive in `P1.8d`.
+- **The core Phase 1 console pages are built.** `P1.8b` added sign-in, operator setup, operator management, account factor management, audit log, navigation, notices, secret boxes, checkboxes and modal dialogs; `P1.8c` added sites, enrollment tokens, the live fleet and tenant device tables, tenant software search, the device detail and inventory viewer, tenant archiving, tabs and key-value grids; `P1.8d` added the tenant and global script libraries, job creation and cancellation, live `ownrmm.operator.v1` job output streaming, auditor output restriction, code blocks and job output logs.
 - **No icons.** The kit has no icon set. One is chosen when a page needs an icon, drawn as SVG in the repository, and recorded in `licenses/`.
 - **Checks by hand** of focus order, zoom to 200% and 400%, and a screen reader's announcements are `P1.8`'s, on real pages.
 - **A destructive button's hover** is an underline, not a second colour: the palette has one `critical`.

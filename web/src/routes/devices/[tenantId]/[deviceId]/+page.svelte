@@ -42,7 +42,7 @@
 		timeSourceLabel,
 		triStateBadge
 	} from '#lib/console/format.ts';
-	import { canRevokeDevice } from '#lib/console/permissions.ts';
+	import { canRevokeDevice, canRunLibraryScript } from '#lib/console/permissions.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -104,6 +104,11 @@
 		device !== null &&
 			device.revoked_ms === null &&
 			canRevokeDevice(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
+	const allowRunScript = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			canRunLibraryScript(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
 	const awaitingFirstInventory = $derived(
 		inventory !== null &&
@@ -400,6 +405,17 @@
 					</div>
 
 					<div class="row-actions">
+						{#if allowRunScript}
+							<a
+								href="{resolve('/scripts')}?deviceId={encodeURIComponent(device.id)}"
+								class="button button-primary"
+							>
+								Run script
+							</a>
+						{/if}
+						<a href="{resolve('/jobs')}?deviceId={encodeURIComponent(device.id)}" class="button">
+							Device jobs
+						</a>
 						<button
 							type="button"
 							class="button"

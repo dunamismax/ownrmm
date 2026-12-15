@@ -3,20 +3,29 @@ import type { AccountFactors, SessionInfo } from '#lib/api/types.ts';
 import {
 	canAddPasskey,
 	canArchiveTenant,
+	canCancelJob,
 	canCreateTenant,
+	canEditGlobalLibrary,
+	canEditTenantLibrary,
 	canManageEnrollmentTokens,
 	canManageOperators,
 	canManageSites,
 	canManageTenantRoles,
 	canManageTotp,
 	canModifyOperatorAuthority,
+	canReadGlobalScriptLibrary,
+	canReadJobOutput,
 	canReadPlatformAudit,
+	canReadScriptLibrary,
 	canReadTenantAudit,
 	canRemovePasskey,
 	canRevokeDevice,
+	canRunLibraryScript,
+	canRunUnapprovedOrAdHoc,
 	canSeeAnyAudit,
 	canSeeDevices,
 	canSeeEnrollmentTokens,
+	canSeeJobs,
 	canSeeOperators,
 	effectiveTenantRole,
 	MAX_PASSKEYS,
@@ -180,5 +189,71 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		};
 		expect(canAddPasskey(tenKeys)).toBe(false);
 		expect(canRemovePasskey(tenKeys)).toBe(true);
+	});
+
+	it('gates script libraries, job creation, job cancellation and output reading per MT-70, MT-71 and MT-88', () => {
+		const sa = makeSession({ is_super_admin: true });
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+		const auditorOnly = makeSession({}, [
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		const libraryJob = {
+			tenant_script_version_id: 'v-1',
+			global_script_version_id: null,
+			state: 'running' as const,
+			cancelled_ms: null
+		};
+		const adHocJob = {
+			tenant_script_version_id: null,
+			global_script_version_id: null,
+			state: 'running' as const,
+			cancelled_ms: null
+		};
+		const finishedJob = {
+			tenant_script_version_id: 'v-1',
+			global_script_version_id: null,
+			state: 'finished' as const,
+			cancelled_ms: null
+		};
+
+		// Global library: super_admin edits; tenant_admin/technician read; auditor-only refused.
+		expect(canEditGlobalLibrary(sa)).toBe(true);
+		expect(canEditGlobalLibrary(multi)).toBe(false);
+		expect(canReadGlobalScriptLibrary(sa)).toBe(true);
+		expect(canReadGlobalScriptLibrary(multi)).toBe(true);
+		expect(canReadGlobalScriptLibrary(auditorOnly)).toBe(false);
+
+		// Tenant admin: full library edit/run/output/cancel on active tenant, none on archived.
+		expect(canSeeJobs(multi, 't-admin')).toBe(true);
+		expect(canReadScriptLibrary(multi, 't-admin')).toBe(true);
+		expect(canEditTenantLibrary(multi, 't-admin', false)).toBe(true);
+		expect(canEditTenantLibrary(multi, 't-admin', true)).toBe(false);
+		expect(canRunUnapprovedOrAdHoc(multi, 't-admin', false)).toBe(true);
+		expect(canReadJobOutput(multi, 't-admin', adHocJob)).toBe(true);
+		expect(canCancelJob(multi, 't-admin', false, adHocJob)).toBe(true);
+		expect(canCancelJob(multi, 't-admin', false, finishedJob)).toBe(false);
+
+		// Technician: reads approved scripts, runs library scripts, reads/cancels library jobs ONLY.
+		expect(canReadScriptLibrary(multi, 't-tech')).toBe(true);
+		expect(canEditTenantLibrary(multi, 't-tech', false)).toBe(false);
+		expect(canRunLibraryScript(multi, 't-tech', false)).toBe(true);
+		expect(canRunUnapprovedOrAdHoc(multi, 't-tech', false)).toBe(false);
+		expect(canReadJobOutput(multi, 't-tech', libraryJob)).toBe(true);
+		expect(canReadJobOutput(multi, 't-tech', adHocJob)).toBe(false);
+		expect(canCancelJob(multi, 't-tech', false, libraryJob)).toBe(true);
+		expect(canCancelJob(multi, 't-tech', false, adHocJob)).toBe(false);
+
+		// MT-88: Auditor sees jobs metadata, NEVER script library text, NEVER job output, NEVER runs/cancels.
+		expect(canSeeJobs(multi, 't-audit')).toBe(true);
+		expect(canReadScriptLibrary(multi, 't-audit')).toBe(false);
+		expect(canRunLibraryScript(multi, 't-audit', false)).toBe(false);
+		expect(canReadJobOutput(multi, 't-audit', libraryJob)).toBe(false);
+		expect(canReadJobOutput(multi, 't-audit', adHocJob)).toBe(false);
+		expect(canCancelJob(multi, 't-audit', false, libraryJob)).toBe(false);
 	});
 });

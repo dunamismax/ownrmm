@@ -5,6 +5,8 @@
 	import ThemeSwitch from '#lib/design/ThemeSwitch.svelte';
 	import Wordmark from '#lib/design/Wordmark.svelte';
 	import {
+		canReadGlobalScriptLibrary,
+		canReadScriptLibrary,
 		canSeeAnyAudit,
 		canSeeEnrollmentTokens,
 		canSeeOperators,
@@ -14,7 +16,16 @@
 	import StepUpDialog from './StepUpDialog.svelte';
 	import { consoleStore } from './store.svelte.ts';
 
-	type NavRoute = '/' | '/devices' | '/software' | '/sites' | '/operators' | '/audit' | '/account';
+	type NavRoute =
+		| '/'
+		| '/devices'
+		| '/software'
+		| '/scripts'
+		| '/jobs'
+		| '/sites'
+		| '/operators'
+		| '/audit'
+		| '/account';
 
 	let { current, children }: { current: NavRoute; children: Snippet } = $props();
 
@@ -24,6 +35,10 @@
 
 	const session = $derived(consoleStore.session);
 	const tenants = $derived(consoleStore.tenants);
+	const showScripts = $derived(
+		canReadScriptLibrary(session, consoleStore.selectedTenantId) ||
+			canReadGlobalScriptLibrary(session)
+	);
 	const showOperators = $derived(canSeeOperators(session));
 	const showAudit = $derived(canSeeAnyAudit(session, consoleStore.selectedTenantId));
 	const showTokenLabel = $derived(canSeeEnrollmentTokens(session, consoleStore.selectedTenantId));
@@ -107,6 +122,22 @@
 						aria-current={current === '/software' ? 'page' : undefined}
 					>
 						Software
+					</a>
+					{#if showScripts}
+						<a
+							href={resolve('/scripts')}
+							class="nav-link"
+							aria-current={current === '/scripts' ? 'page' : undefined}
+						>
+							Scripts
+						</a>
+					{/if}
+					<a
+						href={resolve('/jobs')}
+						class="nav-link"
+						aria-current={current === '/jobs' ? 'page' : undefined}
+					>
+						Jobs
 					</a>
 					<a
 						href={resolve('/sites')}

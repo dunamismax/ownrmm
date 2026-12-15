@@ -81,6 +81,30 @@ export function upstreamRequestHeaders(rawHeaders, { secret, clientAddress }) {
 }
 
 /**
+ * The headers of an upgraded (WebSocket) request the server is sent: preserves `Upgrade`,
+ * `Sec-WebSocket-*`, `Origin` (and any repeats), `Cookie` and all end-to-end headers, replaces the
+ * proxy's two headers, and marks `Connection: Upgrade`.
+ *
+ * @param {readonly string[]} rawHeaders
+ * @param {{ secret: string, clientAddress: string }} proxy
+ * @returns {string[]} Names and values in turn.
+ */
+export function upstreamUpgradeHeaders(rawHeaders, { secret, clientAddress }) {
+	const named = namedByConnection(rawHeaders);
+	named.delete('upgrade');
+	const headers = [];
+	for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+		const name = rawHeaders[index] ?? '';
+		const lower = name.toLowerCase();
+		if (lower !== 'upgrade' && (HOP_BY_HOP.has(lower) || named.has(lower))) continue;
+		if (lower === PROXY_MARK || lower === CLIENT_ADDRESS) continue;
+		headers.push(name, rawHeaders[index + 1] ?? '');
+	}
+	headers.push(PROXY_MARK, secret, CLIENT_ADDRESS, clientAddress, 'connection', 'Upgrade');
+	return headers;
+}
+
+/**
  * The headers of the answer the browser is sent: the server's, without those of its connection.
  *
  * @param {readonly string[]} rawHeaders
@@ -179,4 +203,150 @@ export function forward(request, response, upstream) {
 		if (!response.writableFinished) outgoing.destroy();
 	});
 	request.pipe(outgoing);
+}
+
+/** @type {Record<number, string>} */
+const STATUS_TEXT = {
+	400: 'Bad Request',
+	404: 'Not Found',
+	502: 'Bad Gateway'
+};
+
+/**
+ * Writes a plain HTTP/1.1 JSON error response directly to a raw socket during a refused upgrade.
+ *
+ * @param {import('node:stream').Duplex} socket
+ * @param {number} status
+ * @param {string} error
+ * @param {string} message
+ */
+export function answerSocket(socket, status, error, message) {
+	if (socket.destroyed) return;
+	const body = Buffer.from(`${JSON.stringify({ error, message })}\n`, 'utf8');
+	const lines = [
+		`HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? 'Error'}`,
+		...Object.entries(SECURITY_HEADERS).map(([name, value]) => `${name}: ${value}`),
+		'cache-control: no-store',
+		'content-type: application/json; charset=utf-8',
+		`content-length: ${body.byteLength}`,
+		'connection: close'
+	];
+	socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+	socket.end(body);
+}
+
+/**
+ * Formats a raw header list (`[name, value, ...]`) into HTTP/1.1 header lines.
+ *
+ * @param {readonly string[]} rawHeaders
+ */
+function formatHeaderLines(rawHeaders) {
+	const lines = [];
+	for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+		lines.push(`${rawHeaders[index] ?? ''}: ${rawHeaders[index + 1] ?? ''}`);
+	}
+	return lines;
+}
+
+/**
+ * Forwards a WebSocket upgrade request to the operator listener of ownrmm-server, replacing the
+ * proxy's two headers while preserving `Origin`, `Cookie`, `Upgrade` and `Sec-WebSocket-*`.
+ *
+ * @param {import('node:http').IncomingMessage} request
+ * @param {import('node:stream').Duplex} socket
+ * @param {Buffer} head
+ * @param {{ host: string, port: number, secret: string }} upstream
+ */
+export function forwardUpgrade(request, socket, head, upstream) {
+	const clientAddress = clientAddressOf(request.socket.remoteAddress);
+	if (clientAddress === null) {
+		socket.destroy();
+		return;
+	}
+
+	let settled = false;
+	const outgoing = httpRequest({
+		host: upstream.host,
+		port: upstream.port,
+		method: request.method,
+		path: request.url,
+		headers: upstreamUpgradeHeaders(request.rawHeaders, {
+			secret: upstream.secret,
+			clientAddress
+		}),
+		agent: false
+	});
+	outgoing.setTimeout(UPSTREAM_TIMEOUT_MS, () => outgoing.destroy(new Error('timeout')));
+
+	outgoing.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
+		settled = true;
+		outgoing.setTimeout(0);
+		upstreamSocket.setTimeout(0);
+		if (socket.destroyed) {
+			upstreamSocket.destroy();
+			return;
+		}
+		const status = upstreamRes.statusCode ?? 101;
+		const reason = upstreamRes.statusMessage || 'Switching Protocols';
+		const responseHead = [
+			`HTTP/1.1 ${status} ${reason}`,
+			...formatHeaderLines(upstreamRes.rawHeaders)
+		].join('\r\n');
+		socket.write(`${responseHead}\r\n\r\n`);
+		if (upstreamHead.length > 0) socket.write(upstreamHead);
+		if (head.length > 0) upstreamSocket.write(head);
+
+		socket.pipe(upstreamSocket);
+		upstreamSocket.pipe(socket);
+
+		const tearDown = () => {
+			if (!socket.destroyed) socket.destroy();
+			if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+		};
+		socket.on('error', tearDown);
+		upstreamSocket.on('error', tearDown);
+		socket.on('close', () => {
+			if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+		});
+		upstreamSocket.on('close', () => {
+			if (!socket.destroyed) socket.end();
+		});
+	});
+
+	outgoing.on('response', (upstreamRes) => {
+		settled = true;
+		outgoing.setTimeout(0);
+		if (socket.destroyed) {
+			upstreamRes.resume();
+			return;
+		}
+		const status = upstreamRes.statusCode ?? 502;
+		const reason = upstreamRes.statusMessage ?? '';
+		const filtered = downstreamResponseHeaders(upstreamRes.rawHeaders);
+		const lines = [
+			`HTTP/1.1 ${status} ${reason}`,
+			...formatHeaderLines(filtered),
+			'connection: close'
+		];
+		socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+		upstreamRes.pipe(socket);
+		upstreamRes.on('error', () => {
+			if (!socket.destroyed) socket.destroy();
+		});
+	});
+
+	outgoing.on('error', () => {
+		if (settled) return;
+		settled = true;
+		answerSocket(socket, 502, 'unavailable', 'No OwnRMM server answers behind this origin.');
+	});
+
+	socket.on('error', () => {
+		if (!settled) outgoing.destroy();
+	});
+	socket.on('close', () => {
+		if (!settled) outgoing.destroy();
+	});
+
+	outgoing.end();
 }

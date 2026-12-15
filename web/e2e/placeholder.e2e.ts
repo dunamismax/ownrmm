@@ -103,6 +103,8 @@ test('every response carries the security headers', async ({ request }) => {
 		'/setup',
 		'/devices',
 		'/software',
+		'/scripts',
+		'/jobs',
 		'/sites',
 		'/operators',
 		'/account',

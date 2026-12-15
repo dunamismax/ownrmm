@@ -12,6 +12,8 @@
 		canArchiveTenant,
 		canCreateTenant,
 		canManageTenantRoles,
+		canReadGlobalScriptLibrary,
+		canReadScriptLibrary,
 		effectiveTenantRole,
 		roleLabel
 	} from '#lib/console/permissions.ts';
@@ -61,6 +63,9 @@
 	);
 	const showArchiveTenant = $derived(
 		selectedTenantId !== null && canArchiveTenant(session, isSelectedArchived)
+	);
+	const showScriptsLink = $derived(
+		canReadScriptLibrary(session, selectedTenantId) || canReadGlobalScriptLibrary(session)
 	);
 	const selectedRole = $derived(effectiveTenantRole(session, selectedTenantId));
 	const allSuperAdminTenants = $derived(consoleStore.superAdminTenants);
@@ -353,6 +358,10 @@
 				<div class="row-actions">
 					<a href={resolve('/devices')} class="button">Browse devices</a>
 					<a href={resolve('/software')} class="button">Search software</a>
+					{#if showScriptsLink}
+						<a href={resolve('/scripts')} class="button">Script library</a>
+					{/if}
+					<a href={resolve('/jobs')} class="button">Jobs</a>
 					<a href={resolve('/sites')} class="button">Sites &amp; tokens</a>
 					{#if showArchiveTenant && activeTenant}
 						<button

@@ -134,16 +134,23 @@
 
 	.field {
 		display: grid;
+		min-width: 0;
+		max-width: 100%;
 		gap: 0.375rem;
 	}
 
 	.field > label {
 		font-size: 0.875rem;
 		font-weight: 600;
+		overflow-wrap: anywhere;
 	}
 
 	.field > input,
-	.field > select {
+	.field > select,
+	.field > textarea {
+		min-width: 0;
+		width: 100%;
+		max-width: 100%;
 		min-height: 2.5rem;
 		padding: 0 0.75rem;
 		border: 1px solid var(--line-strong);
@@ -153,12 +160,26 @@
 		font-size: 1rem;
 	}
 
-	.field input::placeholder {
+	.field > textarea {
+		min-height: 6rem;
+		padding: 0.625rem 0.75rem;
+		line-height: 1.5;
+		resize: vertical;
+	}
+
+	.field > textarea.code-input {
+		font-family: var(--font-mono);
+		font-size: 0.875rem;
+	}
+
+	.field input::placeholder,
+	.field textarea::placeholder {
 		color: var(--muted);
 		opacity: 1;
 	}
 
-	.field input[aria-invalid='true'] {
+	.field input[aria-invalid='true'],
+	.field textarea[aria-invalid='true'] {
 		border-width: 2px;
 		border-color: var(--critical);
 	}
@@ -166,6 +187,7 @@
 	.field-hint {
 		color: var(--muted);
 		font-size: 0.8125rem;
+		overflow-wrap: anywhere;
 	}
 
 	.field-error {
@@ -364,11 +386,14 @@
 
 	.check {
 		display: inline-flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.5rem;
+		max-width: 100%;
 		min-height: 2.5rem;
 		font-size: 0.875rem;
 		font-weight: 600;
+		overflow-wrap: anywhere;
 		cursor: pointer;
 	}
 
@@ -498,5 +523,49 @@
 		font-variant-numeric: tabular-nums;
 		overflow-wrap: anywhere;
 		word-break: break-word;
+	}
+
+	/* Read-only script body or structured text block on surface-sunken. */
+	.code-block {
+		min-width: 0;
+		max-width: 100%;
+		max-height: 24rem;
+		overflow: auto;
+		margin: 0;
+		padding: 0.875rem 1rem;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-panel);
+		background-color: var(--surface-sunken);
+		color: var(--ink);
+		font-family: var(--font-mono);
+		font-size: 0.875rem;
+		line-height: 1.5;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	/* Scrollable, keyboard-focusable live or stored job output region (plain text only). */
+	.output-log {
+		min-width: 0;
+		max-width: 100%;
+		min-height: 8rem;
+		max-height: 30rem;
+		overflow: auto;
+		margin: 0;
+		padding: 0.875rem 1rem;
+		border: 1px solid var(--line-strong);
+		border-radius: var(--radius-panel);
+		background-color: var(--surface-sunken);
+		color: var(--ink);
+		font-family: var(--font-mono);
+		font-size: 0.875rem;
+		line-height: 1.5;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	/* Verified contrast pairing: critical on surface-sunken (5.87 light / 8.58 dark). */
+	.output-stderr {
+		color: var(--critical);
 	}
 }
