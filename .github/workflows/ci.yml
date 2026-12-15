@@ -287,6 +287,14 @@ jobs:
       - name: Build ownrmm-agent, run it, and check its header and imports
         run: ./scripts/ci-agent-build.sh "$TARGET"
 
+      - name: Upload built ownrmm-agent executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ownrmm-agent-${{ matrix.target }}-${{ matrix.os }}
+          path: target/${{ matrix.target }}/release/ownrmm-agent.exe
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Build the executable the import check must fail on, and see it fail
         run: ./scripts/ci-agent-build.sh --dynamic-crt "$TARGET"
 
