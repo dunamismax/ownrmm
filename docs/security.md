@@ -22,6 +22,7 @@ Contents:
 14. [Roles and the permission table](#14-roles-and-the-permission-table)
 15. [Secrets at rest](#15-secrets-at-rest)
 16. [Reporting a vulnerability](#16-reporting-a-vulnerability)
+17. [Agent core baseline and resource budget](#17-agent-core-baseline-and-resource-budget)
 
 ## 1. Two listeners
 
@@ -647,6 +648,25 @@ Proved by the tests in `crates/ownrmm-db/src/credentials.rs` (RFC 9106's Argon2i
 ## 16. Reporting a vulnerability
 
 Report a vulnerability in private, through GitHub's private vulnerability reporting for this repository: on [github.com/dunamismax/ownrmm](https://github.com/dunamismax/ownrmm), open **Security**, then **Report a vulnerability** (Q-36). Please do not open a public issue for one.
+
+## 17. Agent core baseline and resource budget
+
+`P1.5` proves the agent core (`ownrmm-agent-core` and `ownrmm-agent`) end to end over live TLS 1.3 (`rustls` + `aws-lc-rs`) against a real `ownrmm-server` backed by PostgreSQL 18 (`TM-1`, `TM-6`, `TM-8`, `TM-15`, `TM-19`, `TM-41`, `TM-52`, `PR-1` to `PR-61`, `PR-104`, `PR-110` to `PR-112`, `PR-133`, `PR-144` to `PR-156`, `Q-55`) and sets the agent's idle resource budget from measurement (`D-25`).
+
+- **Real-server identity, handshake, revocation and re-enrollment (`crates/ownrmm-agent-core/src/tests/real_server.rs`).** `p1_5_tm_1_real_server_identity_enrollment_handshake_jobs_revocation_and_reenrollment` enrolls two independent agents with `OsRandom`-generated Ed25519 keys into a real `ownrmm-server` through a TLS 1.3 reverse proxy (SPKI pinned), proves distinct keys and `device_id`s, completes real challenge-response handshakes and ad-hoc jobs, revokes Agent 1 mid-job via the operator API (immediate `4403` close, running process tree killed, cached policy kept per `PR-112`), proves the revoked credential cannot reconnect (`4403`) or re-enroll (`403`) while Agent 2 continues running jobs, re-enrolls Agent 1 with a new token and brand-new key pair (`PR-41`), verifies persistence across restart, and sweeps every captured wire byte, server log line and tenant/platform audit chain to prove no private key seed (raw, base64url or hex) ever left the machine (`TM-1`) and no enrollment token leaked (`PR-8`, `TM-34`). `p1_5_q_55_local_reset_and_tm_52_six_month_resume_with_changed_zone_stale_schema_and_corrupt_cache` proves deliberate local identity reset (`Q-55`, `PR-133`) and 180-day suspend/resume handling (`TM-52`).
+- **Idle baseline measurement (`P1.5`, `TM-41`, measured 2026-12-15).** Taken on the owner's Mac (`aarch64-apple-darwin`, Apple M5, 10 cores, 32 GiB RAM, macOS 27.2.1 build `26B131`, load average `3.38 / 3.91 / 3.82`, Rust `1.99.1`), running the release-compiled `ownrmm-agent` (`cargo build --release --locked -p ownrmm-agent --features dev-ca`, `4,329,568` bytes; shipping no-feature release binary `4,310,160` bytes) in `simulated` mode connected over live TLS 1.3 (`X25519MLKEM768` + SPKI pin) to a real `ownrmm-server` + PostgreSQL 18.7 with 60-second heartbeats and `DEFAULT_POLL_SLICE_MS = 500 ms`:
+
+| Metric | Measured (`120.54 s` connected idle) | Budget (simulated driver) | Windows service target (`P1.6h` verifies) |
+| --- | --- | --- | --- |
+| Average CPU use | `0.025%` (`0.02 s` user + `0.01 s` sys, incl. startup, keygen and two TLS 1.3 handshakes) | `<= 0.5%` | `<= 1.0%` |
+| Steady-state sampled `%CPU` | `0.0%` (`0.20%` startup peak across 106 `ps` samples) | `<= 0.5%` | `<= 1.0%` |
+| Kernel peak RSS (`maximum resident set size`) | `4.55 MiB` (`4,767,744` bytes; median `3.70 MiB` / `3,792 KiB`) | `<= 24 MiB` | `<= 32 MiB` working set |
+| Peak physical footprint (`ri_phys_footprint`) | `1.91 MiB` (`1,999,280` bytes; `0` major page faults, `0` swaps) | `<= 16 MiB` | — |
+| Voluntary context switches (idle wakeups) | `2.36 / s` (`285` over `120.54 s`) | `<= 5 / s` | `<= 5 / s` |
+
+- **Command to reproduce:** `cargo build --release --locked -p ownrmm-agent --features dev-ca && OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test OWNRMM_TEST_DATABASE_REQUIRED=1 OWNRMM_MEASURE_AGENT_IDLE=1 OWNRMM_IDLE_DURATION_S=120 cargo test -p ownrmm-agent-core --locked p1_5_tm_41_measure_simulated_agent_idle_baseline -- --ignored --nocapture`.
+- **`dev-ca` build gate (`PR-1`, `PR-3`).** Release builds of `ownrmm-agent` never enable `dev-ca` and refuse `--dev-ca`, `--port` and `--connect` (`pr_1_pr_3_release_build_refuses_dev_ca_port_and_connect_flags` and `crates/ownrmm-agent-core/tests/release_trust.rs`).
+
 
 - Say what you found, how to reproduce it on a lab instance, and what it lets someone do. A report needs no exploit.
 - Do not test against an instance or a machine that is not yours. OwnRMM's agent runs as `SYSTEM` and `root`.

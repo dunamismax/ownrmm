@@ -106,6 +106,14 @@ pub enum TlsTrust {
 }
 
 impl TlsTrust {
+    /// Constructs a development trust store from DER-encoded CA certificates (`PR-3`, `dev-ca` feature or
+    /// tests only).
+    #[cfg(any(test, feature = "dev-ca"))]
+    #[must_use]
+    pub fn from_dev_der(certs_der: Vec<Vec<u8>>) -> Self {
+        Self::DevRoots(certs_der.into_iter().map(CertificateDer::from).collect())
+    }
+
     fn to_root_store(&self) -> Result<RootCertStore, TlsConfigError> {
         match self {
             Self::MozillaRoots => {

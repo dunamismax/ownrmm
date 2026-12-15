@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::clock::RandomSource;
 use crate::journal::JobJournal;
-use crate::os::{Storage, StorageError};
+use crate::os::{KeyCustody, KeySlot, Storage, StorageError};
 
 /// Logical path for the atomic verified policy cache file.
 pub const POLICY_CACHE_PATH: &str = "policy.cache";
@@ -1359,6 +1359,43 @@ impl AgentStore {
             self.spool_total_bytes = 0;
         }
         self.journal.reset_for_new_device(storage, rng);
+    }
+
+    /// Deliberate local administrator reset (`Q-55`, `PR-133`): discards `device_id`, erases active and
+    /// pending private keys, and clears prior-device policy, unsent results, and job journal state so the
+    /// agent can enroll fresh with a new token and key pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if erasing keys or atomically writing `IdentityState::Unenrolled` fails.
+    pub fn local_reset_identity(
+        &mut self,
+        storage: &dyn Storage,
+        keys: &dyn KeyCustody,
+        rng: &dyn RandomSource,
+    ) -> Result<(), StoreError> {
+        self.save_identity(storage, IdentityState::Unenrolled, rng)?;
+        keys.erase_seed(KeySlot::Active)?;
+        keys.erase_seed(KeySlot::Pending)?;
+        self.policy = None;
+        let _ = storage.remove_file(POLICY_CACHE_PATH);
+        if !self.spool_entries.is_empty() {
+            let old_ids: Vec<(Id, bool)> =
+                self.spool_entries.iter().map(|(id, e)| (id.clone(), e.has_output_file)).collect();
+            let empty_map = BTreeMap::new();
+            if let Ok(encoded) = encode_results_spool(self.spool_next_seq, &empty_map) {
+                let _ = write_atomic(storage, RESULTS_SPOOL_PATH, &encoded, rng);
+            }
+            for (job_id, has_out) in old_ids {
+                if has_out {
+                    let _ = storage.remove_file(&job_output_spool_path(&job_id));
+                }
+            }
+            self.spool_entries.clear();
+            self.spool_total_bytes = 0;
+        }
+        self.journal.reset_for_new_device(storage, rng);
+        Ok(())
     }
 
     /// Reloads `results.spool` from `storage` to verify its integrity tag on disk.

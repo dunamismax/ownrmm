@@ -645,6 +645,8 @@ pub enum LogEvent {
         /// Sequence number referenced by `re`, if present.
         re: Option<u64>,
     },
+    /// Deliberate local administrator reset discarded device identity, keys, and prior state (`Q-55`, `PR-133`).
+    IdentityReset,
 }
 
 /// Sink for secret-free structured agent diagnostics.

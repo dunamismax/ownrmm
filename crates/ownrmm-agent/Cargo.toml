@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Allows local developer and lab runs to supply a development certificate authority and port
+# explicitly (`PR-1`, `PR-3`). No release build enables it.
+dev-ca = ["ownrmm-agent-core/dev-ca"]
+
 [dependencies]
 ownrmm-proto.workspace = true
 ownrmm-agent-core.workspace = true

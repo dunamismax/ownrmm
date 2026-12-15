@@ -49,8 +49,10 @@ const ERROR_WINDOW_MS: u64 = 60_000;
 const HELLO_RESEND_MIN_INTERVAL_MS: u64 = 60_000;
 /// Default local policy enforcement interval (`D-17`: 15 minutes).
 pub const DEFAULT_ENFORCE_INTERVAL_MS: u64 = 15 * 60 * 1_000;
-/// Default poll slice while waiting for incoming frames or shutdown (100 ms).
-pub const DEFAULT_POLL_SLICE_MS: u64 = 100;
+/// Default poll slice while waiting for incoming frames or shutdown (500 ms; running jobs wake every 50 ms
+/// via [`JobOfferHandler::next_wake_mono_ms`], and incoming server frames wake immediately on socket
+/// readiness, `TM-41`).
+pub const DEFAULT_POLL_SLICE_MS: u64 = 500;
 
 /// Event returned by [`ChannelSession::recv_timeout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,6 +688,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     #[must_use]
     pub const fn enforced_count(&self) -> u64 {
         self.enforced_count
+    }
+
+    /// Deliberate local administrator reset (`Q-55`, `PR-133`): terminates any running child process trees,
+    /// erases active and pending device keys, resets `identity.cache` to `Unenrolled`, clears prior-device
+    /// policy, spool, and job journal state, and resets backoff and server-time estimation so the agent can
+    /// enroll fresh with a new token and new Ed25519 key pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if persisting the unenrolled state or erasing stored keys fails.
+    pub fn local_reset_identity(&mut self, driver: &mut dyn AgentDriver) -> Result<(), StoreError> {
+        driver.processes().kill_all();
+        self.store.local_reset_identity(driver.storage(), driver.keys(), driver.rng())?;
+        self.job_handler.on_new_device_reset();
+        self.backoff.reset();
+        self.time_estimator = ServerTimeEstimator::new();
+        self.next_enforce_mono_ms = 0;
+        driver.log().record(LogEvent::IdentityReset);
+        Ok(())
     }
 
     /// Runs the agent loop until `driver.is_shutdown_requested()` becomes `true`.

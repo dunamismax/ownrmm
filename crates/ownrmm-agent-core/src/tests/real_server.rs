@@ -1,0 +1,1797 @@
+//! End-to-end integration tests running the real `ownrmm-agent-core` (`AgentLoop`, `JobEngine`,
+//! `LiveTransport`, `FsStorage`, `SimulatedFsKeyCustody`, `OsRandom`, TLS 1.3 with `aws-lc-rs`) against a
+//! real `ownrmm-server` process backed by PostgreSQL 18 (`P1.5`, `TM-1`, `TM-6`, `TM-8`, `TM-15`, `TM-19`,
+//! `TM-52`, `PR-1` to `PR-61`, `PR-110` to `PR-112`, `PR-133`, `PR-144` to `PR-156`, `Q-55`).
+//!
+//! Respects workspace dependency walls (`scripts/check-workspace.sh`): `ownrmm-agent-core` never links
+//! `ownrmm-db`, `ownrmm-server`, or `ownrmm-cli`. Instead, the test provisions a throwaway database via
+//! `psql` (when `OWNRMM_TEST_DATABASE_URL` is set) and spawns the compiled `ownrmm-server` and `ownrmm-cli`
+//! binaries, placing a TLS 1.3 reverse proxy in front of `ownrmm-server`'s agent listener that injects the
+//! proxy headers (`TM-48`) and captures every wire byte sent by every agent (`TM-1`).
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ownrmm_proto::api::{
+    CreateEnrollmentTokenRequest, CreateSiteRequest, CreateTenantRequest, CreatedEnrollmentToken, CreatedJobs,
+    DeviceInfo, JobInfo, JobState, RunAdHocScriptRequest, SignInRequest, SiteInfo, TenantInfo,
+};
+use ownrmm_proto::channel::{
+    Capability, Framed, HeartbeatAck, OsInfo, PolicyRefusal, PolicySet, ServerFrame, Timezone, Welcome, close,
+};
+use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, Version, b64_encode, hex_encode};
+use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
+use ownrmm_proto::job::{FullOffer, Interpreter, Script, Stream};
+use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::limits::{EffectiveLimits, Limits};
+use ownrmm_proto::sign::{KeyFamily, SigningKey};
+use rustls::{ServerConfig, ServerConnection};
+use sha1::{Digest as _, Sha1};
+
+use super::pki::TestCa;
+use crate::agent::{AgentLoop, AgentLoopConfig, LiveTransport, LoopStep};
+use crate::clock::{MonotonicClock, OsRandom, RandomSource, StdMonotonicClock, SystemWallClock, WallClock};
+use crate::os::{
+    AgentDriver, EnforcementReport, EventLog, FsStorage, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessExit,
+    ProcessRunner, Storage,
+};
+use crate::retry::{ConnectionEnding, MeteredState};
+use crate::sim::{ScriptedRecv, SimulatedDriver, SimulatedFsKeyCustody, SimulatedProcessPlan, SimulatedTransport};
+use crate::store::{
+    IDENTITY_CACHE_PATH, IdentityState, POLICY_CACHE_PATH, SpooledOutputChunk, VerifiedPolicy, validate_policy_set,
+};
+use crate::tls::{TlsPinSet, TlsTrust};
+use crate::transport::{AgentOrigin, EnrollResult, Resolver, TransportConfig, enroll};
+
+const AGENT_ORIGIN: &str = "agent.ownrmm.test";
+const OPERATOR_ORIGIN: &str = "https://rmm.ownrmm.test";
+const AGENT_MARK: &str = "p15-real-server-agent-proxy-mark-0123456789abcdef";
+const OPERATOR_MARK: &str = "p15-real-server-operator-proxy-mark-0123456789abc";
+const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+// ---------------------------------------------------------------------------------------------------------
+// Helpers: TOTP (RFC 6238 using `sha1`), temp directories, and HTTP/1.1 client
+// ---------------------------------------------------------------------------------------------------------
+
+fn decode_base32(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b.to_ascii_uppercase() {
+            b'A'..=b'Z' => u32::from(b.to_ascii_uppercase() - b'A'),
+            b'2'..=b'7' => u32::from(b - b'2') + 26,
+            other => panic!("unexpected base32 byte: {other}"),
+        };
+        buf = (buf << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha1::digest(key);
+        key_block[..20].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha1::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha1::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn totp_code_now(base32_secret: &str) -> String {
+    let key = decode_base32(base32_secret);
+    let now_s = SystemTime::now().duration_since(UNIX_EPOCH).expect("unix time").as_secs();
+    let step = now_s / 30;
+    let mac = hmac_sha1(&key, &step.to_be_bytes());
+    let offset = usize::from(mac[19] & 0x0f);
+    let binary = (u32::from(mac[offset] & 0x7f) << 24)
+        | (u32::from(mac[offset + 1]) << 16)
+        | (u32::from(mac[offset + 2]) << 8)
+        | u32::from(mac[offset + 3]);
+    format!("{:06}", binary % 1_000_000)
+}
+
+fn random_hex(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
+    OsRandom.fill_bytes(&mut bytes).expect("OS random");
+    hex_encode(&bytes)
+}
+
+fn random_uuid() -> Id {
+    let mut bytes = [0u8; 16];
+    OsRandom.fill_bytes(&mut bytes).expect("OS random");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Id::from_bytes(bytes)
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = env::temp_dir().join(format!("{prefix}-{}", random_hex(8)));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug)]
+struct FixedResolver(SocketAddr);
+
+impl Resolver for FixedResolver {
+    fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(vec![self.0])
+    }
+}
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn cookie(&self, name: &str) -> Option<String> {
+        let prefix = format!("{name}=");
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("set-cookie")
+                && let Some(rest) = v.strip_prefix(&prefix)
+            {
+                let value = rest.split(';').next().unwrap_or(rest);
+                return Some(value.to_owned());
+            }
+        }
+        None
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream) -> HttpResponse {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut tmp).expect("read http response head");
+        assert!(n > 0, "EOF before HTTP response head");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head = std::str::from_utf8(&buf[..head_end]).expect("utf8 head");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line.split_whitespace().nth(1).expect("status code").parse().expect("u16 status");
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim().to_owned();
+            let v = v.trim().to_owned();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = Some(v.parse().expect("content-length"));
+            }
+            if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            headers.push((k, v));
+        }
+    }
+
+    let mut rest = buf[head_end..].to_vec();
+    let body = if let Some(len) = content_length {
+        while rest.len() < len {
+            let n = stream.read(&mut tmp).expect("read http body");
+            assert!(n > 0, "EOF mid-body");
+            rest.extend_from_slice(&tmp[..n]);
+        }
+        rest.truncate(len);
+        rest
+    } else if chunked {
+        let mut decoded = Vec::new();
+        let mut cursor = 0usize;
+        loop {
+            while !rest[cursor..].windows(2).any(|w| w == b"\r\n") {
+                let n = stream.read(&mut tmp).expect("read chunk size");
+                assert!(n > 0, "EOF in chunked");
+                rest.extend_from_slice(&tmp[..n]);
+            }
+            let rel = rest[cursor..].windows(2).position(|w| w == b"\r\n").expect("crlf");
+            let size_str = std::str::from_utf8(&rest[cursor..cursor + rel]).expect("chunk size utf8").trim();
+            let size = usize::from_str_radix(size_str.split(';').next().expect("hex"), 16).expect("chunk hex");
+            cursor += rel + 2;
+            if size == 0 {
+                break;
+            }
+            while rest.len() < cursor + size + 2 {
+                let n = stream.read(&mut tmp).expect("read chunk data");
+                assert!(n > 0, "EOF in chunk data");
+                rest.extend_from_slice(&tmp[..n]);
+            }
+            decoded.extend_from_slice(&rest[cursor..cursor + size]);
+            cursor += size + 2;
+        }
+        decoded
+    } else {
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => rest.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => break,
+                Err(e) => panic!("read body: {e}"),
+            }
+        }
+        rest
+    };
+
+    HttpResponse { status, headers, body }
+}
+
+fn operator_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<&[u8]>,
+) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).expect("connect operator listener");
+    stream.set_read_timeout(Some(Duration::from_secs(15))).expect("timeout");
+    stream.set_write_timeout(Some(Duration::from_secs(15))).expect("timeout");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: rmm.ownrmm.test\r\n\
+         Connection: close\r\n\
+         x-ownrmm-proxy: {OPERATOR_MARK}\r\n\
+         x-ownrmm-client-address: 127.0.0.1\r\n"
+    );
+    if method != "GET" && method != "HEAD" {
+        req.push_str(&format!("Origin: {OPERATOR_ORIGIN}\r\n"));
+    }
+    if let Some(c) = cookie {
+        req.push_str(&format!("Cookie: __Host-ownrmm_session={c}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).expect("write req head");
+    if let Some(b) = body {
+        stream.write_all(b).expect("write req body");
+    }
+    stream.flush().expect("flush");
+    read_http_response(&mut stream)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// TLS 1.3 reverse proxy in front of `ownrmm-server`'s agent listener (captures all client wire bytes)
+// ---------------------------------------------------------------------------------------------------------
+
+struct TlsAgentProxy {
+    addr: SocketAddr,
+    captured_agent_bytes: Arc<Mutex<Vec<Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl TlsAgentProxy {
+    fn start(server_config: Arc<ServerConfig>, upstream: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS proxy");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let addr = listener.local_addr().expect("proxy addr");
+        let captured_agent_bytes = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let stop_bg = Arc::clone(&stop);
+        let cap_bg = Arc::clone(&captured_agent_bytes);
+        let accept_thread = thread::spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client_tcp, _)) => {
+                        let cfg = Arc::clone(&server_config);
+                        let cap = Arc::clone(&cap_bg);
+                        let stop_w = Arc::clone(&stop_bg);
+                        workers.push(thread::spawn(move || {
+                            proxy_one_connection(client_tcp, cfg, upstream, cap, stop_w);
+                        }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        Self { addr, captured_agent_bytes, stop, accept_thread: Some(accept_thread) }
+    }
+
+    fn captured_bytes(&self) -> Vec<Vec<u8>> {
+        self.captured_agent_bytes.lock().expect("lock").clone()
+    }
+}
+
+impl Drop for TlsAgentProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn proxy_one_connection(
+    mut client_tcp: TcpStream,
+    server_config: Arc<ServerConfig>,
+    upstream_addr: SocketAddr,
+    captured: Arc<Mutex<Vec<Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = client_tcp.set_nonblocking(false);
+    let _ = client_tcp.set_nodelay(true);
+    let _ = client_tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = client_tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    let Ok(mut conn) = ServerConnection::new(server_config) else {
+        return;
+    };
+
+    // Complete TLS 1.3 handshake synchronously (flush any trailing server messages too).
+    while conn.is_handshaking() || conn.wants_write() {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        while conn.wants_write() {
+            if conn.write_tls(&mut client_tcp).is_err() {
+                return;
+            }
+        }
+        if conn.is_handshaking() && conn.wants_read() {
+            match conn.read_tls(&mut client_tcp) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if conn.process_new_packets().is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Read HTTP/1.1 request head from the TLS client so we can inject the reverse-proxy headers (`TM-48`).
+    let mut head_buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if head_buf.len() > 16 * 1024 || stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match conn.reader().read(&mut tmp) {
+            Ok(0) => match conn.read_tls(&mut client_tcp) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if conn.process_new_packets().is_err() {
+                        return;
+                    }
+                }
+            },
+            Ok(n) => head_buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => match conn.read_tls(&mut client_tcp) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if conn.process_new_packets().is_err() {
+                        return;
+                    }
+                }
+            },
+            Err(_) => return,
+        }
+    };
+
+    // Record raw request head + any pipelined body/WS bytes already read.
+    captured.lock().expect("lock").push(head_buf.clone());
+
+    let Ok(head_str) = std::str::from_utf8(&head_buf[..head_end]) else {
+        return;
+    };
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let mut rewritten = format!("{req_line}\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once(':')
+            && (name.eq_ignore_ascii_case("x-ownrmm-proxy") || name.eq_ignore_ascii_case("x-ownrmm-client-address"))
+        {
+            continue;
+        }
+        rewritten.push_str(line);
+        rewritten.push_str("\r\n");
+    }
+    rewritten.push_str(&format!("x-ownrmm-proxy: {AGENT_MARK}\r\nx-ownrmm-client-address: 127.0.0.1\r\n\r\n"));
+
+    let Ok(mut upstream_tcp) = TcpStream::connect(upstream_addr) else {
+        return;
+    };
+    let _ = upstream_tcp.set_nodelay(true);
+    if upstream_tcp.write_all(rewritten.as_bytes()).is_err() {
+        return;
+    }
+    let mut to_upstream: Vec<u8> = head_buf[head_end..].to_vec();
+
+    // Switch both sockets to nonblocking and pump full-duplex bytes until either side closes.
+    if client_tcp.set_nonblocking(true).is_err() || upstream_tcp.set_nonblocking(true).is_err() {
+        return;
+    }
+
+    let mut client_eof = false;
+    let mut upstream_eof = false;
+    let mut to_upstream_pos = 0usize;
+
+    while !stop.load(Ordering::SeqCst) {
+        let mut progressed = false;
+
+        // 1. Read TLS bytes from client and feed into rustls.
+        if !client_eof {
+            match conn.read_tls(&mut client_tcp) {
+                Ok(0) => {
+                    client_eof = true;
+                    progressed = true;
+                }
+                Ok(_) => {
+                    progressed = true;
+                    if conn.process_new_packets().is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            loop {
+                match conn.reader().read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        progressed = true;
+                        captured.lock().expect("lock").push(tmp[..n].to_vec());
+                        to_upstream.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        client_eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Write plaintext client bytes to upstream `ownrmm-server`.
+        if to_upstream_pos < to_upstream.len() {
+            match upstream_tcp.write(&to_upstream[to_upstream_pos..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    progressed = true;
+                    to_upstream_pos += n;
+                    if to_upstream_pos == to_upstream.len() {
+                        to_upstream.clear();
+                        to_upstream_pos = 0;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+
+        // 3. Read plaintext response / WebSocket frames from upstream `ownrmm-server`.
+        if !upstream_eof {
+            match upstream_tcp.read(&mut tmp) {
+                Ok(0) => {
+                    upstream_eof = true;
+                    conn.send_close_notify();
+                    progressed = true;
+                }
+                Ok(n) => {
+                    progressed = true;
+                    if conn.writer().write_all(&tmp[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    upstream_eof = true;
+                    conn.send_close_notify();
+                }
+            }
+        }
+
+        // 4. Flush TLS bytes back to client.
+        while conn.wants_write() {
+            match conn.write_tls(&mut client_tcp) {
+                Ok(0) => break,
+                Ok(_) => progressed = true,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return,
+            }
+        }
+
+        if upstream_eof && !conn.wants_write() {
+            break;
+        }
+        if client_eof && to_upstream_pos >= to_upstream.len() && upstream_eof {
+            break;
+        }
+        if !progressed {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Real `ownrmm-server` + throwaway PostgreSQL 18 harness (no crate dependency on `ownrmm-db`/`ownrmm-server`)
+// ---------------------------------------------------------------------------------------------------------
+
+fn find_workspace_bin(name: &str) -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let deps_dir = exe.parent()?;
+    let profile_dir = deps_dir.parent()?;
+    [profile_dir.join(name), profile_dir.join(format!("{name}.exe"))].into_iter().find(|candidate| candidate.is_file())
+}
+
+fn replace_db_name_in_url(base_url: &str, new_db: &str, role_and_pass: Option<(&str, &str)>) -> String {
+    let without_query = base_url.split('?').next().unwrap_or(base_url);
+    let (scheme, rest) = without_query.split_once("://").expect("postgres URL scheme");
+    let (authority, _old_db) = rest.rsplit_once('/').expect("postgres URL /db");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    match role_and_pass {
+        Some((role, pass)) => format!("{scheme}://{role}:{pass}@{host_port}/{new_db}"),
+        None => format!("{scheme}://{authority}/{new_db}"),
+    }
+}
+
+fn validate_test_database_url(url: &str) {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let db_name = without_query.rsplit_once('/').map_or("", |(_, db)| db);
+    assert!(
+        db_name.to_ascii_lowercase().contains("test"),
+        "refusing to use OWNRMM_TEST_DATABASE_URL whose database name ({db_name}) does not contain 'test'"
+    );
+}
+
+fn run_psql(url: &str, sql: &str) {
+    let mut child = Command::new("psql")
+        .args(["-v", "ON_ERROR_STOP=1", "-q", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn psql (required when OWNRMM_TEST_DATABASE_URL is set)");
+    child.stdin.take().expect("stdin").write_all(sql.as_bytes()).expect("write sql");
+    let out = child.wait_with_output().expect("wait psql");
+    assert!(
+        out.status.success(),
+        "psql failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct RealServerHarness {
+    admin_url: String,
+    db_name: String,
+    server_child: Child,
+    server_logs: Arc<Mutex<Vec<String>>>,
+    _log_thread: JoinHandle<()>,
+    operator_addr: SocketAddr,
+    proxy: TlsAgentProxy,
+    ca: TestCa,
+    server_pin: Sha256Hex,
+    session_cookie: String,
+}
+
+impl RealServerHarness {
+    fn start() -> Option<Self> {
+        let required = env::var("OWNRMM_TEST_DATABASE_REQUIRED").ok().as_deref() == Some("1");
+        let Ok(admin_url) = env::var("OWNRMM_TEST_DATABASE_URL") else {
+            assert!(!required, "OWNRMM_TEST_DATABASE_REQUIRED=1 but OWNRMM_TEST_DATABASE_URL is unset");
+            eprintln!("SKIPPED: OWNRMM_TEST_DATABASE_URL is not set");
+            return None;
+        };
+        if admin_url.is_empty() {
+            assert!(!required, "OWNRMM_TEST_DATABASE_REQUIRED=1 but OWNRMM_TEST_DATABASE_URL is empty");
+            eprintln!("SKIPPED: OWNRMM_TEST_DATABASE_URL is empty");
+            return None;
+        }
+        validate_test_database_url(&admin_url);
+
+        let server_bin =
+            env::var("OWNRMM_SERVER_BIN").ok().map(PathBuf::from).or_else(|| find_workspace_bin("ownrmm-server"));
+        let cli_bin = env::var("OWNRMM_CLI_BIN").ok().map(PathBuf::from).or_else(|| find_workspace_bin("ownrmm-cli"));
+        let (Some(server_bin), Some(cli_bin)) = (server_bin, cli_bin) else {
+            assert!(
+                !required,
+                "OWNRMM_TEST_DATABASE_REQUIRED=1 but ownrmm-server/ownrmm-cli binaries were not found beside test binary; run `cargo test --workspace --locked` or build both binaries first"
+            );
+            eprintln!("SKIPPED: ownrmm-server / ownrmm-cli binaries not found beside test binary");
+            return None;
+        };
+
+        let db_name = format!("ownrmm_agent_test_{}", random_hex(6));
+        let web_pass = random_hex(16);
+        let mig_pass = random_hex(16);
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cluster_sql = fs::read_to_string(manifest_dir.join("../ownrmm-db/provision/cluster.sql"))
+            .expect("read cluster.sql")
+            .replace("{db}", &db_name)
+            .replace("{web_password}", &web_pass)
+            .replace("{migration_password}", &mig_pass);
+        let database_sql = fs::read_to_string(manifest_dir.join("../ownrmm-db/provision/database.sql"))
+            .expect("read database.sql")
+            .replace("{db}", &db_name);
+
+        run_psql(&admin_url, &cluster_sql);
+        let target_admin_url = replace_db_name_in_url(&admin_url, &db_name, None);
+        run_psql(&target_admin_url, &database_sql);
+
+        let web_url = replace_db_name_in_url(&admin_url, &db_name, Some((&format!("{db_name}_web"), &web_pass)));
+        let mig_url = replace_db_name_in_url(&admin_url, &db_name, Some((&format!("{db_name}_migration"), &mig_pass)));
+
+        // Migrate throwaway database.
+        let mig = Command::new(&server_bin)
+            .arg("migrate")
+            .env_remove("DATABASE_URL")
+            .env("OWNRMM_MIGRATION_DATABASE_URL", &mig_url)
+            .output()
+            .expect("run ownrmm-server migrate");
+        assert!(mig.status.success(), "ownrmm-server migrate failed: {}", String::from_utf8_lossy(&mig.stderr));
+
+        // Bootstrap first super_admin operator.
+        let boot = Command::new(&cli_bin)
+            .args(["bootstrap", "admin@example.test", "P15 Admin"])
+            .env_remove("DATABASE_URL")
+            .env("OWNRMM_DATABASE_URL", &web_url)
+            .env("OWNRMM_SEALING_KEYS", SEALING_KEYS)
+            .output()
+            .expect("run ownrmm-cli bootstrap");
+        assert!(boot.status.success(), "ownrmm-cli bootstrap failed: {}", String::from_utf8_lossy(&boot.stderr));
+        let boot_out = String::from_utf8(boot.stdout).expect("bootstrap utf8");
+        let password = boot_out
+            .lines()
+            .find_map(|l| l.strip_prefix("Password (shown once):"))
+            .expect("bootstrap password")
+            .trim()
+            .to_owned();
+        let totp_secret = boot_out
+            .lines()
+            .find_map(|l| l.strip_prefix("TOTP secret (shown once):"))
+            .expect("bootstrap totp")
+            .trim()
+            .to_owned();
+
+        // Spawn real `ownrmm-server serve`.
+        let mut server_child = Command::new(&server_bin)
+            .arg("serve")
+            .env_remove("DATABASE_URL")
+            .env_remove("OWNRMM_STATE_DIR")
+            .env("OWNRMM_DATABASE_URL", &web_url)
+            .env("OWNRMM_AGENT_LISTEN", "127.0.0.1:0")
+            .env("OWNRMM_OPERATOR_LISTEN", "127.0.0.1:0")
+            .env("OWNRMM_AGENT_PROXY_SECRET", AGENT_MARK)
+            .env("OWNRMM_OPERATOR_PROXY_SECRET", OPERATOR_MARK)
+            .env("OWNRMM_OPERATOR_ORIGIN", OPERATOR_ORIGIN)
+            .env("OWNRMM_AGENT_ORIGIN", AGENT_ORIGIN)
+            .env("OWNRMM_SEALING_KEYS", SEALING_KEYS)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ownrmm-server serve");
+
+        let stderr = server_child.stderr.take().expect("server stderr");
+        let server_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logs_bg = Arc::clone(&server_logs);
+        let log_thread = thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                logs_bg.lock().expect("lock logs").push(line);
+            }
+        });
+
+        // Wait until `ownrmm-server` logs both `listening` addresses and `started`.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (agent_addr, operator_addr) = loop {
+            assert!(Instant::now() < deadline, "ownrmm-server did not log started in time: {:?}", server_logs.lock());
+            let snapshot = server_logs.lock().expect("lock logs").clone();
+            let mut agent: Option<SocketAddr> = None;
+            let mut operator: Option<SocketAddr> = None;
+            let mut started = false;
+            for line in &snapshot {
+                if let Ok(Value::Object(map)) = json::parse(line.as_bytes(), 8192) {
+                    if map.get("event") == Some(&Value::Str("started".to_owned())) {
+                        started = true;
+                    }
+                    if map.get("event") == Some(&Value::Str("listening".to_owned()))
+                        && let (Some(Value::Str(kind)), Some(Value::Str(addr_s))) =
+                            (map.get("listener"), map.get("address"))
+                        && let Ok(parsed) = addr_s.parse::<SocketAddr>()
+                    {
+                        if kind == "agent" {
+                            agent = Some(parsed);
+                        } else if kind == "operator" {
+                            operator = Some(parsed);
+                        }
+                    }
+                }
+            }
+            if started && let (Some(a), Some(o)) = (agent, operator) {
+                break (a, o);
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        // Sign in as super_admin (gets a fresh 5-minute step-up session cookie under Q-44).
+        let sign_in_body = json::encode(
+            &SignInRequest { email: "admin@example.test".to_owned(), password, totp: totp_code_now(&totp_secret) },
+            4096,
+        )
+        .expect("encode sign-in");
+        let resp = operator_request(operator_addr, "POST", "/api/v1/session", None, Some(&sign_in_body));
+        assert_eq!(resp.status, 200, "operator sign-in failed: {}", String::from_utf8_lossy(&resp.body));
+        let session_cookie = resp.cookie("__Host-ownrmm_session").expect("session cookie");
+
+        // Start TLS 1.3 reverse proxy in front of `ownrmm-server`'s agent listener.
+        let ca = TestCa::generate([0x31; 32], "OwnRMM P1.5 Dev CA");
+        let leaf = ca.issue_server_cert([0x32; 32], &[AGENT_ORIGIN], "200101000000Z", "350101000000Z");
+        let server_pin = leaf.spki_pin;
+        let proxy = TlsAgentProxy::start(leaf.server_config(), agent_addr);
+
+        Some(Self {
+            admin_url,
+            db_name,
+            server_child,
+            server_logs,
+            _log_thread: log_thread,
+            operator_addr,
+            proxy,
+            ca,
+            server_pin,
+            session_cookie,
+        })
+    }
+
+    fn agent_transport(&self) -> LiveTransport {
+        let origin = AgentOrigin::with_port(AGENT_ORIGIN, self.proxy.addr.port()).expect("dev origin");
+        let mut cfg = TransportConfig::new(origin);
+        cfg.trust = TlsTrust::DevRoots(vec![self.ca.cert_der.clone()]);
+        cfg.pins = TlsPinSet::new(vec![self.server_pin]).expect("pin");
+        cfg.resolver = Arc::new(FixedResolver(self.proxy.addr));
+        LiveTransport::new(cfg)
+    }
+
+    fn create_tenant(&self, name: &str) -> TenantInfo {
+        let body = json::encode(&CreateTenantRequest { name: name.to_owned() }, 4096).expect("encode");
+        let resp =
+            operator_request(self.operator_addr, "POST", "/api/v1/tenants", Some(&self.session_cookie), Some(&body));
+        assert_eq!(resp.status, 201, "create tenant: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 16_384).expect("decode TenantInfo")
+    }
+
+    fn create_site(&self, tenant_id: &Id, name: &str) -> SiteInfo {
+        let body = json::encode(&CreateSiteRequest { name: name.to_owned() }, 4096).expect("encode");
+        let resp = operator_request(
+            self.operator_addr,
+            "POST",
+            &format!("/api/v1/tenants/{tenant_id}/sites"),
+            Some(&self.session_cookie),
+            Some(&body),
+        );
+        assert_eq!(resp.status, 201, "create site: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 16_384).expect("decode SiteInfo")
+    }
+
+    fn create_enrollment_token(&self, tenant_id: &Id, site_id: &Id, max_uses: u32) -> CreatedEnrollmentToken {
+        let body = json::encode(
+            &CreateEnrollmentTokenRequest {
+                site_id: site_id.clone(),
+                lifetime_s: Some(3600),
+                max_uses: Some(max_uses),
+            },
+            4096,
+        )
+        .expect("encode");
+        let resp = operator_request(
+            self.operator_addr,
+            "POST",
+            &format!("/api/v1/tenants/{tenant_id}/enrollment-tokens"),
+            Some(&self.session_cookie),
+            Some(&body),
+        );
+        assert_eq!(resp.status, 201, "create token: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 16_384).expect("decode CreatedEnrollmentToken")
+    }
+
+    fn get_device(&self, tenant_id: &Id, device_id: &Id) -> DeviceInfo {
+        let resp = operator_request(
+            self.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant_id}/devices/{device_id}"),
+            Some(&self.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "get device: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 65_536).expect("decode DeviceInfo")
+    }
+
+    fn revoke_device(&self, tenant_id: &Id, device_id: &Id) -> DeviceInfo {
+        let resp = operator_request(
+            self.operator_addr,
+            "POST",
+            &format!("/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke"),
+            Some(&self.session_cookie),
+            Some(b"{}"),
+        );
+        assert_eq!(resp.status, 200, "revoke device: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 65_536).expect("decode DeviceInfo")
+    }
+
+    fn run_adhoc_job(&self, tenant_id: &Id, device_id: &Id, script_body: &str) -> CreatedJobs {
+        let req = RunAdHocScriptRequest {
+            request_id: random_uuid(),
+            device_ids: vec![device_id.clone()],
+            interpreter: Interpreter::Powershell,
+            body: script_body.to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            secret_env: Vec::new(),
+            stdin: None,
+            timeout_s: 30,
+            output_cap_bytes: 65_536,
+            expires_in_s: Some(3600),
+        };
+        let body = json::encode(&req, 65_536).expect("encode RunAdHocScriptRequest");
+        let resp = operator_request(
+            self.operator_addr,
+            "POST",
+            &format!("/api/v1/tenants/{tenant_id}/jobs/ad-hoc"),
+            Some(&self.session_cookie),
+            Some(&body),
+        );
+        assert_eq!(resp.status, 201, "run ad-hoc job: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 65_536).expect("decode CreatedJobs")
+    }
+
+    fn get_job(&self, tenant_id: &Id, job_id: &Id) -> JobInfo {
+        let resp = operator_request(
+            self.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant_id}/jobs/{job_id}"),
+            Some(&self.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "get job: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 65_536).expect("decode JobInfo")
+    }
+
+    fn get_audit_raw(&self, path: &str) -> Vec<u8> {
+        let resp = operator_request(self.operator_addr, "GET", path, Some(&self.session_cookie), None);
+        assert_eq!(resp.status, 200, "get audit {path}: {}", String::from_utf8_lossy(&resp.body));
+        resp.body
+    }
+
+    fn server_log_snapshot(&self) -> String {
+        self.server_logs.lock().expect("lock logs").join("\n")
+    }
+}
+
+impl Drop for RealServerHarness {
+    fn drop(&mut self) {
+        self.proxy.stop.store(true, Ordering::SeqCst);
+        let _ = self.server_child.kill();
+        let _ = self.server_child.wait();
+        let drop_db = format!("DROP DATABASE IF EXISTS {} WITH (FORCE);", self.db_name);
+        let drop_web = format!("DROP ROLE IF EXISTS {}_web;", self.db_name);
+        let drop_mig = format!("DROP ROLE IF EXISTS {}_migration;", self.db_name);
+        let drop_owner = format!("DROP ROLE IF EXISTS {}_owner;", self.db_name);
+        let _ = Command::new("psql")
+            .args(["-q", &self.admin_url, "-c", &drop_db, "-c", &drop_web, "-c", &drop_mig, "-c", &drop_owner])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Real-OS-random, filesystem-backed simulated driver for live real-server integration tests
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct OffsetMonotonicClock {
+    inner: StdMonotonicClock,
+    offset_ms: std::sync::atomic::AtomicU64,
+}
+
+impl OffsetMonotonicClock {
+    fn new() -> Self {
+        Self { inner: StdMonotonicClock::new(), offset_ms: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    fn fast_forward_ms(&self, delta_ms: u64) {
+        self.offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl MonotonicClock for OffsetMonotonicClock {
+    fn now_ms(&self) -> u64 {
+        self.inner.now_ms().saturating_add(self.offset_ms.load(Ordering::SeqCst))
+    }
+
+    fn counts_sleep(&self) -> bool {
+        self.inner.counts_sleep()
+    }
+}
+
+#[derive(Debug)]
+struct RealFsSimDriver {
+    inner: SimulatedDriver,
+    storage: Arc<FsStorage>,
+    keys: SimulatedFsKeyCustody,
+    mono: OffsetMonotonicClock,
+    wall: SystemWallClock,
+    rng: OsRandom,
+    skip_sleep: bool,
+}
+
+impl RealFsSimDriver {
+    fn new(root: PathBuf, hostname: &str) -> Self {
+        let mut inner = SimulatedDriver::new(1);
+        inner.hostname = hostname.to_owned();
+        let storage = Arc::new(FsStorage::new(root));
+        let keys = SimulatedFsKeyCustody::new(Arc::clone(&storage) as Arc<dyn Storage>, Arc::new(OsRandom));
+        Self {
+            inner,
+            storage,
+            keys,
+            mono: OffsetMonotonicClock::new(),
+            wall: SystemWallClock,
+            rng: OsRandom,
+            skip_sleep: true,
+        }
+    }
+}
+
+impl AgentDriver for RealFsSimDriver {
+    fn storage(&self) -> &dyn Storage {
+        self.storage.as_ref()
+    }
+    fn keys(&self) -> &dyn KeyCustody {
+        &self.keys
+    }
+    fn mono_clock(&self) -> &dyn MonotonicClock {
+        &self.mono
+    }
+    fn wall_clock(&self) -> &dyn WallClock {
+        &self.wall
+    }
+    fn rng(&self) -> &dyn RandomSource {
+        &self.rng
+    }
+    fn log(&self) -> &dyn EventLog {
+        self.inner.log()
+    }
+    fn processes(&mut self) -> &mut dyn ProcessRunner {
+        self.inner.processes()
+    }
+    fn hostname(&self) -> String {
+        self.inner.hostname()
+    }
+    fn os_info(&self) -> OsInfo {
+        self.inner.os_info()
+    }
+    fn agent_target(&self) -> String {
+        self.inner.agent_target()
+    }
+    fn timezone(&self) -> Timezone {
+        self.inner.timezone()
+    }
+    fn boot_time_ms(&self) -> u64 {
+        self.inner.boot_time_ms()
+    }
+    fn capabilities(&self) -> BTreeMap<String, Capability> {
+        self.inner.capabilities()
+    }
+    fn policy_schemas(&self) -> BTreeMap<String, u16> {
+        self.inner.policy_schemas()
+    }
+    fn telemetry(&self) -> HostTelemetry {
+        self.inner.telemetry()
+    }
+    fn metered_state(&self) -> MeteredState {
+        self.inner.metered_state()
+    }
+    fn supports_interpreter(&self, interpreter: Interpreter) -> bool {
+        self.inner.supports_interpreter(interpreter)
+    }
+    fn reserved_env_names(&self) -> &[&str] {
+        self.inner.reserved_env_names()
+    }
+    fn enforce_policy(&mut self, policy: &VerifiedPolicy) -> EnforcementReport {
+        self.inner.enforce_policy(policy)
+    }
+    fn pending_enrollment_token(&self) -> Option<EnrollmentToken> {
+        self.inner.pending_enrollment_token()
+    }
+    fn erase_enrollment_token(&mut self) {
+        self.inner.erase_enrollment_token();
+    }
+    fn take_resume_event(&mut self) -> bool {
+        self.inner.take_resume_event()
+    }
+    fn is_shutdown_requested(&self) -> bool {
+        self.inner.is_shutdown_requested()
+    }
+    fn wait_ms(&mut self, duration_ms: u64) {
+        if self.skip_sleep {
+            self.mono.fast_forward_ms(duration_ms);
+        } else {
+            thread::sleep(Duration::from_millis(duration_ms.min(50)));
+        }
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn make_verified_policy_for(device_id: &Id, version: u64, marker: &str) -> VerifiedPolicy {
+    let doc = format!(
+        "{{\"device_id\":\"{device_id}\",\"format\":1,\"marker\":\"{marker}\",\"schemas\":{{\"defender\":\"1.0\"}}}}"
+    )
+    .into_bytes();
+    let sha256 = Sha256Hex::of(&doc);
+    let ps = PolicySet { version, sha256, document: Bytes(doc) };
+    let schemas = BTreeMap::from([("defender".to_owned(), 1u16)]);
+    validate_policy_set(&ps, Some(device_id), &schemas, ownrmm_proto::limits::POLICY_BYTES).expect("valid policy")
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 1: Full real-server TLS 1.3 integration test (`P1.5`, `TM-1`, `TM-6`, `PR-29`..`PR-61`, `PR-110`..`PR-112`)
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p1_5_tm_1_real_server_identity_enrollment_handshake_jobs_revocation_and_reenrollment() {
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    let tenant = harness.create_tenant("P15 Lab Tenant");
+    let site = harness.create_site(&tenant.id, "Main Lab");
+    let token_initial = harness.create_enrollment_token(&tenant.id, &site.id, 5);
+    let parsed_initial_token = EnrollmentToken::parse(&token_initial.token).expect("valid enrollment token");
+
+    let dir1 = TempDir::new("ownrmm-p15-agent1");
+    let dir2 = TempDir::new("ownrmm-p15-agent2");
+
+    let mut driver1 = RealFsSimDriver::new(dir1.path.clone(), "lab-agent-1");
+    let mut driver2 = RealFsSimDriver::new(dir2.path.clone(), "lab-agent-2");
+    driver1.inner.enrollment_token = Some(parsed_initial_token.clone());
+    driver2.inner.enrollment_token = Some(parsed_initial_token);
+
+    let mut cfg1 = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg1.poll_slice_ms = 20;
+    let mut cfg2 = cfg1.clone();
+    cfg2.poll_slice_ms = 20;
+
+    let mut agent1 = AgentLoop::open(cfg1, &driver1).expect("open agent1");
+    let mut agent2 = AgentLoop::open(cfg2, &driver2).expect("open agent2");
+    let mut transport1 = harness.agent_transport();
+    let mut transport2 = harness.agent_transport();
+
+    // 1. First-run identity generation & enrollment against real `ownrmm-server` over TLS 1.3 (`TM-1`, `PR-29`).
+    let did1 = match agent1.step(&mut driver1, &mut transport1) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!(
+            "expected Agent 1 Enrolled, got {other:?}\nagent1 log: {:?}\nserver logs:\n{}",
+            driver1.inner.log.events(),
+            harness.server_log_snapshot()
+        ),
+    };
+    let did2 = match agent2.step(&mut driver2, &mut transport2) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("expected Agent 2 Enrolled, got {other:?}"),
+    };
+    assert_ne!(did1, did2, "TM-1: two agents must receive distinct device_ids");
+
+    let seed1 = driver1.keys.load_seed(KeySlot::Active).expect("load seed1").expect("seed1 present");
+    let seed2 = driver2.keys.load_seed(KeySlot::Active).expect("load seed2").expect("seed2 present");
+    assert_ne!(seed1, seed2, "TM-1: each agent must generate its own distinct Ed25519 private key");
+    assert!(driver1.keys.load_seed(KeySlot::Pending).expect("pending1").is_none(), "PR-133: pending key erased");
+    assert!(driver2.keys.load_seed(KeySlot::Pending).expect("pending2").is_none(), "PR-133: pending key erased");
+    assert!(driver1.inner.enrollment_token.is_none(), "PR-133: enrollment token erased after enrollment");
+    assert!(driver2.inner.enrollment_token.is_none(), "PR-133: enrollment token erased after enrollment");
+
+    // Verify SimulatedFsKeyCustody Debug never prints key material.
+    let debug_keys = format!("{:?}", driver1.keys);
+    assert!(!debug_keys.contains(&hex_encode(&seed1)) && !debug_keys.contains(&b64_encode(&seed1)));
+
+    // Cache a verified policy on Agent 1 so we prove PR-112 retains policy across revocation and MT-6 clears it
+    // on re-enrollment as a new device_id.
+    let policy1 = make_verified_policy_for(&did1, 1, "defender-baseline-v1");
+    agent1.store_mut().save_policy(driver1.storage(), policy1.clone(), driver1.rng()).expect("save policy1");
+
+    // Script Agent 1's simulated process runner for Job 1 (quick success) and Job 2 (long running, killed by 4403).
+    driver1.inner.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"agent1-real-server-ok\n".to_vec() }],
+        exit: ProcessExit::Exited(0),
+        exit_after_ms: Some(0),
+    });
+    driver1.inner.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"long-running-before-revoke\n".to_vec() }],
+        exit: ProcessExit::Exited(0),
+        exit_after_ms: None, // stays running until killed by 4403 revocation!
+    });
+
+    // Script Agent 2's simulated process runner for a job run while Agent 1 is revoked.
+    driver2.inner.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"agent2-unaffected\n".to_vec() }],
+        exit: ProcessExit::Exited(0),
+        exit_after_ms: Some(0),
+    });
+
+    // 2. Open real TLS 1.3 authenticated channels for both agents (`PR-42`..`PR-61`).
+    let shutdown2 = Arc::clone(&driver2.inner.shutdown_requested);
+    let agent1_handle = thread::spawn(move || {
+        let step = agent1.step(&mut driver1, &mut transport1);
+        (agent1, driver1, transport1, step)
+    });
+    let agent2_handle = thread::spawn(move || {
+        let step = agent2.step(&mut driver2, &mut transport2);
+        (agent2, driver2, transport2, step)
+    });
+
+    // Wait until real `ownrmm-server` reports both devices connected.
+    let wait_connected = |did: &Id| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let info = harness.get_device(&tenant.id, did);
+            if info.connected {
+                return info;
+            }
+            assert!(Instant::now() < deadline, "device {did} did not become connected on ownrmm-server");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let info1 = wait_connected(&did1);
+    let info2 = wait_connected(&did2);
+    assert_eq!(info1.hostname.as_deref(), Some("lab-agent-1"));
+    assert_eq!(info2.hostname.as_deref(), Some("lab-agent-2"));
+    assert_eq!(info1.last_protocol_version, Some(1));
+
+    // 3. Dispatch real ad-hoc job to Agent 1 and verify full start-grant -> output -> result lifecycle.
+    let created1 = harness.run_adhoc_job(&tenant.id, &did1, "Write-Output 'ok'");
+    let job1_id = created1.jobs[0].id.clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let finished1 = loop {
+        let j = harness.get_job(&tenant.id, &job1_id);
+        if j.summary.state == JobState::Finished {
+            break j;
+        }
+        assert!(Instant::now() < deadline, "job1 did not finish; last state: {:?}", j.summary.state);
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(finished1.summary.exit_code, Some(0));
+    assert_eq!(finished1.summary.output_kept_bytes, 22);
+    assert!(!finished1.summary.output_mismatch);
+
+    // 4. Start a long-running job on Agent 1, wait until `running`, then REVOKE Agent 1 (`PR-110`..`PR-112`).
+    let created_long = harness.run_adhoc_job(&tenant.id, &did1, "Start-Sleep 300");
+    let long_job_id = created_long.jobs[0].id.clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = harness.get_job(&tenant.id, &long_job_id);
+        if j.summary.state == JobState::Running {
+            break;
+        }
+        assert!(Instant::now() < deadline, "long job did not enter running; state: {:?}", j.summary.state);
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let revoked_info = harness.revoke_device(&tenant.id, &did1);
+    assert!(revoked_info.revoked_ms.is_some(), "PR-110: device marked revoked");
+    let revoked_long = harness.get_job(&tenant.id, &long_job_id);
+    assert_eq!(revoked_long.summary.state, JobState::Revoked, "PR-156: running job marked revoked on server");
+
+    // Agent 1's live TLS 1.3 session MUST end immediately with `4403`, killing its running process tree and
+    // keeping its last verified policy (`PR-110`, `PR-112`).
+    let (mut agent1, mut driver1, mut transport1, revoke_step) = agent1_handle.join().expect("agent1 thread");
+    assert!(
+        matches!(revoke_step, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(close::REVOKED), .. }),
+        "expected immediate 4403 close on revocation, got {revoke_step:?}"
+    );
+    assert_eq!(driver1.inner.processes.spawn_count, 2, "only job1 and long_job ever launched");
+    assert!(driver1.inner.processes.kill_all_count >= 1, "PR-112: running process tree killed on 4403");
+    assert!(
+        matches!(agent1.store().identity(), IdentityState::Enrolled { device_id, revoked: true, .. } if device_id == &did1),
+        "agent1 must persist revoked=true identity"
+    );
+    assert_eq!(
+        agent1.store().policy().map(|p| p.sha256),
+        Some(policy1.sha256),
+        "PR-112: last verified policy kept intact on revocation"
+    );
+    assert!(driver1.inner.log.events().iter().any(|e| matches!(e, LogEvent::DeviceRevoked)));
+
+    // 5. Revoked credential CANNOT resume work (`P1.5` criterion 3, `PR-49`, `PR-111`, `PR-36`):
+    //    (a) Reconnect attempt with revoked key is denied with `4403` by real `ownrmm-server`.
+    let denied_reconnect = agent1.step(&mut driver1, &mut transport1);
+    assert!(
+        matches!(denied_reconnect, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(close::REVOKED), .. }),
+        "PR-49/PR-111: revoked credential reconnect MUST end in 4403, got {denied_reconnect:?}"
+    );
+    assert_eq!(driver1.inner.processes.spawn_count, 2, "revoked agent cannot resume or launch work");
+
+    //    (b) Attempting to re-enroll the SAME revoked key with a brand-new valid token is refused (`PR-36`, `PR-111`).
+    let token_reenroll = harness.create_enrollment_token(&tenant.id, &site.id, 2);
+    let parsed_reenroll_token = EnrollmentToken::parse(&token_reenroll.token).expect("valid re-enroll token");
+    let revoked_key = SigningKey::from_seed(KeyFamily::Device, &seed1);
+    let reuse_res = enroll(
+        transport1.config(),
+        &revoked_key,
+        &parsed_reenroll_token,
+        EnrollFacts {
+            audience: AGENT_ORIGIN.to_owned(),
+            hostname: "lab-agent-1".to_owned(),
+            os_family: ownrmm_proto::encoding::OsFamily::Windows,
+            arch: ownrmm_proto::encoding::Arch::X86_64,
+            agent_version: Version::new(0, 1, 0),
+            time_ms: SystemWallClock.unix_ms(),
+        },
+    )
+    .expect("enroll HTTP request completes");
+    assert_eq!(
+        reuse_res,
+        EnrollResult::Refused,
+        "PR-36/PR-111: revoked key MUST be refused (403) even with valid token"
+    );
+
+    // Verify Agent 2 (unrevoked) is completely unaffected and completes a real job right now.
+    let created2 = harness.run_adhoc_job(&tenant.id, &did2, "Write-Output 'agent2'");
+    let job2_id = created2.jobs[0].id.clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = harness.get_job(&tenant.id, &job2_id);
+        if j.summary.state == JobState::Finished {
+            assert_eq!(j.summary.exit_code, Some(0));
+            assert_eq!(j.summary.output_kept_bytes, 18);
+            break;
+        }
+        assert!(Instant::now() < deadline, "agent2 job did not finish; state: {:?}", j.summary.state);
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 6. Re-enrollment after revocation with a new token generates a BRAND-NEW key pair & new device_id (`PR-41`).
+    driver1.inner.enrollment_token = Some(parsed_reenroll_token);
+    let did1_new = match agent1.step(&mut driver1, &mut transport1) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("expected re-enrollment Enrolled, got {other:?}"),
+    };
+    assert_ne!(did1_new, did1, "PR-41: re-enrollment creates a new device record");
+    let seed1_new = driver1.keys.load_seed(KeySlot::Active).expect("load seed1_new").expect("new seed present");
+    assert_ne!(seed1_new, seed1, "PR-41: re-enrollment MUST generate a fresh Ed25519 key pair");
+    assert!(driver1.inner.enrollment_token.is_none(), "PR-133: replacement token erased after re-enrollment");
+    assert!(agent1.store().policy().is_none(), "MT-6: prior-device policy cache cleared on new device_id");
+
+    // Confirm persistence across a simulated restart (re-opening AgentLoop from `dir1` on disk loads `did1_new`!).
+    let mut cfg1_reopen = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg1_reopen.poll_slice_ms = 20;
+    let mut agent1_reopened = AgentLoop::open(cfg1_reopen, &driver1).expect("reopen agent1 from disk");
+    assert_eq!(agent1_reopened.store().identity().device_id(), Some(&did1_new));
+    assert!(agent1_reopened.store().identity().is_active_enrolled());
+
+    driver1.inner.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"reenrolled-ok\n".to_vec() }],
+        exit: ProcessExit::Exited(0),
+        exit_after_ms: Some(0),
+    });
+    let shutdown1_new = Arc::clone(&driver1.inner.shutdown_requested);
+    let agent1_new_handle = thread::spawn(move || {
+        let step = agent1_reopened.step(&mut driver1, &mut transport1);
+        (agent1_reopened, driver1, step)
+    });
+
+    let info1_new = wait_connected(&did1_new);
+    assert!(info1_new.revoked_ms.is_none());
+    let old_still_revoked = harness.get_device(&tenant.id, &did1);
+    assert!(old_still_revoked.revoked_ms.is_some(), "PR-41: revoked record stays for audit trail");
+
+    // Run a job on the newly re-enrolled device to prove full recovery.
+    let created3 = harness.run_adhoc_job(&tenant.id, &did1_new, "Write-Output 'reenrolled'");
+    let job3_id = created3.jobs[0].id.clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = harness.get_job(&tenant.id, &job3_id);
+        if j.summary.state == JobState::Finished {
+            assert_eq!(j.summary.exit_code, Some(0));
+            assert_eq!(j.summary.output_kept_bytes, 14);
+            break;
+        }
+        assert!(Instant::now() < deadline, "job3 on re-enrolled device did not finish; state: {:?}", j.summary.state);
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Shut down both live agents cleanly.
+    shutdown1_new.store(true, Ordering::SeqCst);
+    shutdown2.store(true, Ordering::SeqCst);
+    let (_, _, step1_end) = agent1_new_handle.join().expect("agent1_new thread");
+    let (_, _, _, step2_end) = agent2_handle.join().expect("agent2 thread");
+    assert_eq!(step1_end, LoopStep::Shutdown);
+    assert_eq!(step2_end, LoopStep::Shutdown);
+
+    // 7. TM-1 / PR-8 / PR-29 / TM-34 secret sweep: NO private key seed (raw, base64url, or hex) may appear
+    //    in any captured wire byte, server stderr log, or tenant/platform audit chain!
+    let captured_wire: Vec<u8> = harness.proxy.captured_bytes().into_iter().flatten().collect();
+    assert!(!captured_wire.is_empty(), "TLS proxy must have captured agent wire traffic");
+    let server_logs = harness.server_log_snapshot();
+    let tenant_audit = harness.get_audit_raw(&format!("/api/v1/tenants/{}/audit", tenant.id));
+    let platform_audit = harness.get_audit_raw("/api/v1/audit");
+
+    for (label, seed) in [("agent1_initial", seed1), ("agent2", seed2), ("agent1_reenrolled", seed1_new)] {
+        let seed_b64 = b64_encode(&seed);
+        let seed_hex = hex_encode(&seed);
+        for (where_name, haystack) in [
+            ("captured_wire", captured_wire.as_slice()),
+            ("server_logs", server_logs.as_bytes()),
+            ("tenant_audit", tenant_audit.as_slice()),
+            ("platform_audit", platform_audit.as_slice()),
+        ] {
+            assert!(
+                !contains_subslice(haystack, &seed),
+                "TM-1 VIOLATION: raw private key {label} appeared in {where_name}"
+            );
+            assert!(
+                !contains_subslice(haystack, seed_b64.as_bytes()),
+                "TM-1 VIOLATION: base64url private key {label} appeared in {where_name}"
+            );
+            assert!(
+                !contains_subslice(haystack, seed_hex.as_bytes()),
+                "TM-1 VIOLATION: hex private key {label} appeared in {where_name}"
+            );
+        }
+    }
+    // Enrollment tokens must never appear in server logs or audit chains (PR-8, TM-34).
+    for token_str in [&token_initial.token, &token_reenroll.token] {
+        assert!(!server_logs.contains(token_str), "PR-8: enrollment token leaked to server logs");
+        assert!(
+            !contains_subslice(&tenant_audit, token_str.as_bytes()),
+            "TM-34: enrollment token leaked to tenant audit"
+        );
+        assert!(
+            !contains_subslice(&platform_audit, token_str.as_bytes()),
+            "TM-34: enrollment token leaked to platform audit"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 2: Offline proof of `Q-55` local identity reset and `TM-52` 6-month resume / stale schema / corrupt cache
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p1_5_q_55_local_reset_and_tm_52_six_month_resume_with_changed_zone_stale_schema_and_corrupt_cache() {
+    // Part A: Q-55 / PR-133 — a device the server forgot (`4401`) NEVER enrolls on a new token alone,
+    // and recovers ONLY via deliberate `local_reset_identity`.
+    {
+        let mut driver = SimulatedDriver::new(5055);
+        let orig_id = Id::from_bytes([0xaa; 16]);
+        let orig_seed = [0x19u8; 32];
+        let orig_key = SigningKey::from_seed(KeyFamily::Device, &orig_seed);
+        driver.keys.store_seed(KeySlot::Active, &orig_seed).expect("store active key");
+        let (mut store, _) = crate::store::AgentStore::open(
+            &driver.storage,
+            &driver.policy_schemas,
+            crate::store::SpoolLimits::DEFAULT,
+            &*driver.rng,
+        )
+        .expect("open store");
+        store
+            .save_identity(
+                &driver.storage,
+                IdentityState::Enrolled {
+                    device_id: orig_id.clone(),
+                    public_key: orig_key.public_key().to_bytes(),
+                    revoked: false,
+                    pending_reenroll: None,
+                },
+                &*driver.rng,
+            )
+            .expect("save identity");
+        let pol = make_verified_policy_for(&orig_id, 1, "pre-reset");
+        store.save_policy(&driver.storage, pol, &*driver.rng).expect("save policy");
+
+        let cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+        let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+        let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+
+        // Give the enrolled agent a new enrollment token while the server returns 4401 (restored DB forgot it).
+        let fresh_token =
+            EnrollmentToken::parse(&format!("ownrmm-enroll-v1.{}", b64_encode(&[0x77; 32]))).expect("tok");
+        driver.enrollment_token = Some(fresh_token);
+        transport.push_channel_error(crate::transport::TransportError::ChannelClosed {
+            code: Some(close::NOT_AUTHENTICATED),
+        });
+
+        let step = agent.step(&mut driver, &mut transport);
+        assert!(matches!(
+            step,
+            LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(close::NOT_AUTHENTICATED), .. }
+        ));
+        assert_eq!(
+            transport.enroll_attempts.len(),
+            0,
+            "Q-55/PR-133: token alone MUST NOT re-enroll an unrevoked device"
+        );
+        assert_eq!(agent.store().identity().device_id(), Some(&orig_id));
+
+        // Now administrator runs deliberate local identity reset (`Q-55`).
+        agent.local_reset_identity(&mut driver).expect("local reset");
+        assert_eq!(agent.store().identity(), &IdentityState::Unenrolled);
+        assert!(driver.keys.load_seed(KeySlot::Active).expect("active").is_none());
+        assert!(driver.keys.load_seed(KeySlot::Pending).expect("pending").is_none());
+        assert!(agent.store().policy().is_none());
+        assert!(driver.log.events().iter().any(|e| matches!(e, LogEvent::IdentityReset)));
+
+        // Next step enrolls cleanly with a brand-new key pair and new device_id!
+        let replacement_id = Id::from_bytes([0xbb; 16]);
+        transport.push_enroll(Ok(EnrollResult::Enrolled(ownrmm_proto::enroll::EnrollResponse {
+            device_id: replacement_id.clone(),
+            server_time_ms: 1_765_000_000_000,
+        })));
+        let enrolled_step = agent.step(&mut driver, &mut transport);
+        assert_eq!(enrolled_step, LoopStep::Enrolled(replacement_id.clone()));
+        let new_seed = driver.keys.load_seed(KeySlot::Active).expect("new active").expect("present");
+        assert_ne!(new_seed, orig_seed, "Q-55: local reset generates a brand-new Ed25519 key pair");
+        assert!(driver.storage.read_file(IDENTITY_CACHE_PATH, 8192).is_ok());
+    }
+
+    // Part B: TM-52 — 6-month (180-day) suspend/resume with changed timezone, corrupt policy cache,
+    // stale/unsupported schema, and backward server time blocking jobs until a fresh `welcome`.
+    {
+        let mut driver = SimulatedDriver::new(5052);
+        let dev = Id::from_bytes([0xcc; 16]);
+        let seed = [0x22u8; 32];
+        let key = SigningKey::from_seed(KeyFamily::Device, &seed);
+        driver.keys.store_seed(KeySlot::Active, &seed).expect("store key");
+        let (mut store, _) = crate::store::AgentStore::open(
+            &driver.storage,
+            &driver.policy_schemas,
+            crate::store::SpoolLimits::DEFAULT,
+            &*driver.rng,
+        )
+        .expect("open store");
+        store
+            .save_identity(
+                &driver.storage,
+                IdentityState::Enrolled {
+                    device_id: dev.clone(),
+                    public_key: key.public_key().to_bytes(),
+                    revoked: false,
+                    pending_reenroll: None,
+                },
+                &*driver.rng,
+            )
+            .expect("save id");
+
+        // Corrupt `policy.cache` on disk before boot after 6-month dormancy -> rejected, never enforced!
+        driver.storage.overwrite_raw(
+            POLICY_CACHE_PATH,
+            b"{\"v\":1,\"kind\":\"policy\",\"payload\":\"AAAA\",\"tag\":\"0000000000000000000000000000000000000000000000000000000000000000\"}".to_vec(),
+        );
+        let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+        cfg.probation_mode = true;
+        let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+        assert!(agent.store().policy().is_none(), "TM-52: corrupt policy cache MUST NOT load");
+        assert_eq!(agent.enforced_count(), 0, "TM-52: corrupt policy cache MUST NOT be enforced");
+
+        // Simulate 6 months (180 days) passing + timezone change (UTC -> Asia/Tokyo +9h) + uncertain resume.
+        let six_months_ms: u64 = 180 * 24 * 60 * 60 * 1_000;
+        driver.clock.set_counts_sleep(false);
+        driver.clock.advance_both_ms(six_months_ms);
+        driver.timezone = Timezone { iana: Some("Asia/Tokyo".to_owned()), utc_offset_s: 32_400 };
+        driver.resume_pending.store(true, Ordering::SeqCst);
+
+        // Offer a stale/unsupported schema (`defender: 99.0`), followed by a backward server time `heartbeat.ack`,
+        // followed by a job offer that MUST NOT start while the clock is unanchored!
+        let base_ms: u64 = 1_780_000_000_000;
+        let bad_schema_doc =
+            format!("{{\"device_id\":\"{dev}\",\"format\":1,\"schemas\":{{\"defender\":\"99.0\"}}}}").into_bytes();
+        let bad_policy =
+            PolicySet { version: 2, sha256: Sha256Hex::of(&bad_schema_doc), document: Bytes(bad_schema_doc) };
+        let offer = FullOffer {
+            job_id: Id::from_bytes([0xcd; 16]),
+            created_ms: base_ms - 1_000,
+            expires_ms: base_ms + 600_000,
+            timeout_s: 30,
+            output_cap_bytes: 65_536,
+            script: Script::new(Interpreter::Powershell, "Write-Output 'must-not-run'".to_owned()),
+        };
+
+        let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+        let welcome = Welcome {
+            session_id: Id::from_bytes([0xce; 16]),
+            server_time_ms: base_ms,
+            heartbeat_interval_s: 60,
+            limits: Limits::defaults(),
+            features: vec![ownrmm_proto::job::START_GRANT_FEATURE.to_owned()],
+        };
+        let transcript = transport.push_session(
+            welcome,
+            vec![
+                ScriptedRecv::Text(
+                    Framed { seq: 1, re: None, frame: ServerFrame::PolicySet(bad_policy) }
+                        .encode(&EffectiveLimits::BUILT_IN)
+                        .expect("encode bad policy"),
+                ),
+                ScriptedRecv::Text(
+                    Framed {
+                        seq: 2,
+                        re: Some(2),
+                        frame: ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: base_ms - 180_000 }),
+                    }
+                    .encode(&EffectiveLimits::BUILT_IN)
+                    .expect("encode backward heartbeat"),
+                ),
+                ScriptedRecv::Text(
+                    Framed {
+                        seq: 3,
+                        re: None,
+                        frame: ServerFrame::JobOffer(ownrmm_proto::job::JobOffer::Full(Box::new(offer))),
+                    }
+                    .encode(&EffectiveLimits::BUILT_IN)
+                    .expect("encode offer"),
+                ),
+            ],
+        );
+
+        let step = agent.step(&mut driver, &mut transport);
+        assert!(matches!(step, LoopStep::SessionEnded { ending: ConnectionEnding::ClockBackwardJump, .. }));
+        assert_eq!(driver.processes.spawn_count, 0, "TM-52: backward server time must prevent any job start");
+        assert!(agent.store().policy().is_none(), "TM-52: unsupported schema policy must be refused");
+        assert!(
+            driver
+                .log
+                .events()
+                .iter()
+                .any(|e| matches!(e, LogEvent::PolicyRefused { reason: PolicyRefusal::UnsupportedSchema, .. })),
+            "TM-52: stale/unsupported schema refused with UnsupportedSchema"
+        );
+        // Verify changed timezone was reported in `hello`.
+        let sent_frames: Vec<_> = transcript
+            .sent_frames()
+            .iter()
+            .map(|raw| {
+                ownrmm_proto::channel::decode_agent_frame(raw, &EffectiveLimits::BUILT_IN).expect("decode agent frame")
+            })
+            .collect();
+        let saw_tokyo_hello = sent_frames.iter().any(|f| {
+            matches!(
+                &f.frame,
+                ownrmm_proto::channel::AgentFrame::Hello(h)
+                    if h.timezone.iana.as_deref() == Some("Asia/Tokyo") && h.timezone.utc_offset_s == 32_400
+            )
+        });
+        assert!(saw_tokyo_hello, "TM-52: changed timezone must be reported in hello after 6-month resume");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 3 (opt-in): Release `ownrmm-agent simulated` idle CPU and peak memory baseline (`P1.5`, `TM-41`)
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in idle resource baseline measurement; set OWNRMM_MEASURE_AGENT_IDLE=1 and build release ownrmm-agent with --features dev-ca"]
+fn p1_5_tm_41_measure_simulated_agent_idle_baseline() {
+    assert_eq!(
+        env::var("OWNRMM_MEASURE_AGENT_IDLE").ok().as_deref(),
+        Some("1"),
+        "set OWNRMM_MEASURE_AGENT_IDLE=1 to run the idle resource baseline measurement"
+    );
+    let harness = RealServerHarness::start().expect("OWNRMM_TEST_DATABASE_URL required for idle baseline");
+    let duration_s: u64 = env::var("OWNRMM_IDLE_DURATION_S").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+
+    let agent_bin = env::var("OWNRMM_AGENT_BIN").map(PathBuf::from).unwrap_or_else(|_| {
+        let exe = env::current_exe().expect("current_exe");
+        let target_dir = exe.parent().expect("deps").parent().expect("debug").parent().expect("target");
+        target_dir.join("release").join("ownrmm-agent")
+    });
+    assert!(
+        agent_bin.is_file(),
+        "release ownrmm-agent binary not found at {}; build with `cargo build --release --locked -p ownrmm-agent --features dev-ca`",
+        agent_bin.display()
+    );
+    let bin_size_bytes = fs::metadata(&agent_bin).expect("agent binary metadata").len();
+
+    let tenant = harness.create_tenant("P15 Idle Baseline");
+    let site = harness.create_site(&tenant.id, "Baseline Site");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+
+    let work_dir = TempDir::new("ownrmm-p15-idle");
+    let ca_path = work_dir.path.join("dev-ca.der");
+    let state_dir = work_dir.path.join("state");
+    fs::write(&ca_path, harness.ca.cert_der.as_ref()).expect("write dev CA");
+
+    let proxy_port = harness.proxy.addr.port().to_string();
+    let connect_arg = harness.proxy.addr.to_string();
+    let pin_arg = harness.server_pin.to_string();
+    let dur_arg = duration_s.to_string();
+
+    let use_usr_bin_time = Path::new("/usr/bin/time").is_file();
+    let mut cmd = if use_usr_bin_time {
+        let mut c = Command::new("/usr/bin/time");
+        c.args(["-l", agent_bin.to_str().expect("utf8 path")]);
+        c
+    } else {
+        Command::new(&agent_bin)
+    };
+    cmd.args([
+        "simulated",
+        "--origin",
+        AGENT_ORIGIN,
+        "--port",
+        &proxy_port,
+        "--connect",
+        &connect_arg,
+        "--dev-ca",
+        ca_path.to_str().expect("utf8 ca path"),
+        "--pin",
+        &pin_arg,
+        "--state-dir",
+        state_dir.to_str().expect("utf8 state dir"),
+        "--duration-s",
+        &dur_arg,
+    ])
+    .env("OWNRMM_ENROLL_TOKEN", &tok.token)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let started = Instant::now();
+    let mut child = cmd.spawn().expect("spawn release ownrmm-agent");
+
+    // Sample child RSS and CPU% once per second via `ps` while connected and idle.
+    let mut rss_kib_samples: Vec<u64> = Vec::new();
+    let mut pcpu_samples: Vec<f64> = Vec::new();
+    let mut enrolled_device_id: Option<Id> = None;
+
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            break;
+        }
+        // Poll server to confirm the release binary enrolled & connected.
+        if enrolled_device_id.is_none() {
+            let resp = operator_request(
+                harness.operator_addr,
+                "GET",
+                &format!("/api/v1/tenants/{}/devices", tenant.id),
+                Some(&harness.session_cookie),
+                None,
+            );
+            if resp.status == 200
+                && let Ok(Value::Object(map)) = json::parse(&resp.body, 65_536)
+                && let Some(Value::Array(items)) = map.get("items")
+                && let Some(Value::Object(first)) = items.first()
+                && let Some(Value::Str(id_s)) = first.get("id")
+                && let Ok(id) = Id::parse(id_s)
+            {
+                let dev = harness.get_device(&tenant.id, &id);
+                if dev.connected {
+                    enrolled_device_id = Some(id);
+                }
+            }
+        }
+        // Sample `ownrmm-agent` process directly via `pgrep`/`ps` matching our unique state_dir.
+        if let Ok(ps_out) = Command::new("ps").args(["-axo", "pid=,rss=,pcpu=,args="]).output()
+            && ps_out.status.success()
+        {
+            let text = String::from_utf8_lossy(&ps_out.stdout);
+            let needle = state_dir.to_string_lossy();
+            for line in text.lines() {
+                if line.contains(needle.as_ref()) && !line.contains("/usr/bin/time") {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 3
+                        && let (Ok(rss), Ok(cpu)) = (parts[1].parse::<u64>(), parts[2].parse::<f64>())
+                    {
+                        rss_kib_samples.push(rss);
+                        pcpu_samples.push(cpu);
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    let wall_elapsed = started.elapsed();
+    let output = child.wait_with_output().expect("wait_with_output");
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "release ownrmm-agent exited non-zero:\n{stderr_text}");
+
+    let did = enrolled_device_id.expect("release ownrmm-agent must have enrolled and connected to ownrmm-server");
+    let final_dev = harness.get_device(&tenant.id, &did);
+    assert!(final_dev.last_seen_ms.is_some(), "server must record presence/heartbeats from release agent");
+
+    // Verify private key persisted into state_dir and never crossed the wire (`TM-1`).
+    let storage = Arc::new(FsStorage::new(state_dir));
+    let custody = SimulatedFsKeyCustody::new(storage as Arc<dyn Storage>, Arc::new(OsRandom));
+    let seed = custody.load_seed(KeySlot::Active).expect("load seed").expect("active seed persisted");
+    let captured_wire: Vec<u8> = harness.proxy.captured_bytes().into_iter().flatten().collect();
+    assert!(!contains_subslice(&captured_wire, &seed));
+    assert!(!contains_subslice(&captured_wire, b64_encode(&seed).as_bytes()));
+    assert!(!contains_subslice(&captured_wire, hex_encode(&seed).as_bytes()));
+
+    let peak_sampled_rss_kib = rss_kib_samples.iter().copied().max().unwrap_or(0);
+    let median_rss_kib = if rss_kib_samples.is_empty() {
+        0
+    } else {
+        let mut sorted = rss_kib_samples.clone();
+        sorted.sort_unstable();
+        sorted[sorted.len() / 2]
+    };
+    let max_pcpu = pcpu_samples.iter().copied().fold(0.0_f64, f64::max);
+
+    eprintln!("=== P1.5 IDLE BASELINE SUMMARY ===");
+    eprintln!("binary: {} ({} bytes)", agent_bin.display(), bin_size_bytes);
+    eprintln!("device_id: {did}");
+    eprintln!("wall_elapsed_s: {:.2}", wall_elapsed.as_secs_f64());
+    eprintln!(
+        "ps_samples: {}, median_rss_kib: {}, peak_sampled_rss_kib: {}, max_sampled_pcpu: {:.2}%",
+        rss_kib_samples.len(),
+        median_rss_kib,
+        peak_sampled_rss_kib,
+        max_pcpu
+    );
+    eprintln!("agent stderr + /usr/bin/time -l:\n{stderr_text}");
+}

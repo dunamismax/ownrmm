@@ -624,6 +624,77 @@ impl KeyCustody for SimulatedKeyCustody {
     }
 }
 
+/// Filesystem-backed [`KeyCustody`] for unprivileged local developer and simulated runs (`TM-1`, `PR-133`).
+///
+/// Stores integrity-tagged key seeds inside a `keys/` subdirectory of the given [`Storage`] root. This is
+/// exclusively for unprivileged simulated/development runs: production Windows endpoints use DPAPI under
+/// `SYSTEM` in `ownrmm-agent/src/os/windows` (`P1.6c`). `Debug` never prints key bytes.
+pub struct SimulatedFsKeyCustody {
+    storage: Arc<dyn Storage>,
+    rng: Arc<dyn RandomSource>,
+}
+
+impl fmt::Debug for SimulatedFsKeyCustody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let has_active = self.load_seed(KeySlot::Active).ok().flatten().is_some();
+        let has_pending = self.load_seed(KeySlot::Pending).ok().flatten().is_some();
+        f.debug_struct("SimulatedFsKeyCustody")
+            .field("active", if has_active { &"present" } else { &"absent" })
+            .field("pending", if has_pending { &"present" } else { &"absent" })
+            .finish()
+    }
+}
+
+impl SimulatedFsKeyCustody {
+    const KIND_DEV_KEY: &'static str = "dev_device_key";
+    const MAX_RECORD_BYTES: usize = 512;
+
+    /// Creates a filesystem-backed simulated key custody over `storage` and `rng`.
+    #[must_use]
+    pub fn new(storage: Arc<dyn Storage>, rng: Arc<dyn RandomSource>) -> Self {
+        Self { storage, rng }
+    }
+
+    const fn slot_path(slot: KeySlot) -> &'static str {
+        match slot {
+            KeySlot::Active => "keys/active.key",
+            KeySlot::Pending => "keys/pending.key",
+        }
+    }
+}
+
+impl KeyCustody for SimulatedFsKeyCustody {
+    fn load_seed(&self, slot: KeySlot) -> Result<Option<[u8; 32]>, StorageError> {
+        let raw = match self.storage.read_file(Self::slot_path(slot), Self::MAX_RECORD_BYTES) {
+            Ok(bytes) => bytes,
+            Err(StorageError::NotFound) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let payload = crate::store::open_record(Self::KIND_DEV_KEY, &raw, Self::MAX_RECORD_BYTES, 32)
+            .map_err(|_| StorageError::Io(std::io::ErrorKind::InvalidData))?;
+        let seed: [u8; 32] = payload.try_into().map_err(|_| StorageError::Io(std::io::ErrorKind::InvalidData))?;
+        Ok(Some(seed))
+    }
+
+    fn store_seed(&self, slot: KeySlot, seed: &[u8; 32]) -> Result<(), StorageError> {
+        let record = crate::store::seal_record(Self::KIND_DEV_KEY, seed, Self::MAX_RECORD_BYTES)
+            .map_err(|_| StorageError::Io(std::io::ErrorKind::InvalidData))?;
+        crate::store::write_atomic(self.storage.as_ref(), Self::slot_path(slot), &record, self.rng.as_ref()).map_err(
+            |err| match err {
+                crate::store::StoreError::Storage(se) => se,
+                _ => StorageError::Io(std::io::ErrorKind::Other),
+            },
+        )
+    }
+
+    fn erase_seed(&self, slot: KeySlot) -> Result<(), StorageError> {
+        match self.storage.remove_file(Self::slot_path(slot)) {
+            Ok(()) | Err(StorageError::NotFound) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Scripted outcome for the next [`SimulatedProcessRunner::spawn`] call.
 #[derive(Debug, Clone)]
 pub enum SimulatedProcessPlan {
