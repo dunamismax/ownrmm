@@ -12,10 +12,10 @@ set -euo pipefail
 # It prints five lines, `rust=`, `server=`, `agent=`, `web=` and `ops=`, each
 # `true` or `false`:
 #
-#   rust    the Rust gate on Linux, Windows and macOS
-#   server  server/CLI/DB changes: starts the console's real-server tests (alongside `web`)
+#   rust    the Rust gate on Linux and Windows
+#   server  the real-server suite for server/CLI/DB or console changes
 #   agent   agent/agent-core/shared-agent changes: starts the three Windows agent builds
-#   web     the web gate (`web/` and `site/`) and the console's real-server tests
+#   web     the web gate for both the console and public site
 #   ops     shellcheck, actionlint, and the checks of the workflows themselves
 #
 # It fails safe. A path no rule names, a base commit that is missing or is not
@@ -60,7 +60,7 @@ classify() {
     # runs that check in a tree of the files that start the ops job, and fails
     # while it reads any other.
     rust-toolchain.toml) echo "rust server agent ops" ;;
-    web/.node-version | web/package.json) echo "web ops" ;;
+    web/.node-version | web/package.json) echo "server web ops" ;;
     # The working manuals, wherever they sit, and the documents no job reads.
     AGENTS.md | */AGENTS.md | LICENSE | docs/* | licenses/*) echo prose ;;
     # What decides how every job runs or what every checkout holds.
@@ -83,7 +83,8 @@ classify() {
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh | scripts/ci-postgres-version.sh) echo "rust server ops" ;;
     scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh) echo "agent ops" ;;
-    web/* | site/*) echo web ;;
+    web/*) echo "server web" ;;
+    site/*) echo web ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.
     */*) echo unknown ;;

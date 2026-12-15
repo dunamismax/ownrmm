@@ -41,13 +41,26 @@ Run `./scripts/check-windows-agent.sh` before pushing any change to `crates/ownr
 - Catches `#[cfg(windows)]` syntax, type, trait, borrow-checker, dead-code and clippy errors in `src/os/windows/` and `tests.rs` locally in seconds before pushing to Windows CI.
 - **What it does not replace:** compiling `aws-lc-sys` C/assembly, linking `.exe`, and executing Windows runtime tests still require native Windows (CI's `Rust gate (Windows)` / `Agent build` and lab VMs).
 
+### Native Windows tests
+
+Reserve **Windows 11 Enterprise** under **In progress** before using the dedicated build VM (Q-21). Use its privately confirmed SSH alias. Keep the other four guests compiler-free. Reserve those separately for clean Windows 10/11/Server proofs and restore their clean checkpoints afterwards.
+
+```sh
+./scripts/check-windows-agent.sh
+./scripts/lab-windows.sh test <dev-vm-ssh-alias>
+```
+
+The second command runs `cargo test --locked -p ownrmm-agent` on Windows. Review local edits first, including other sessions' changes. Only send trusted sources. Stage new Rust modules and file removals explicitly. The helper copies tracked Rust files, Cargo manifests, the lockfile, toolchain and Cargo config from the working tree. It checks the archive digest, extracts into a new directory, removes that directory after testing and keeps Cargo's target cache. File timestamps are reused only for matching hashes after a successful run. A failed test fails the command. If an interrupted run leaves `OwnRMMDev/testing`, confirm that no worker or build is active before moving that scratch directory aside. Never use this guest for clean installation or resource baselines.
+
+The owner designated the Windows 11 Enterprise LTSC 2024 x64 VM on 2026-12-15. If it needs rebuilding, confirm its identity and recovery checkpoint first. Install Microsoft Build Tools 2022 with MSVC x64/x86 (14.44.35207), Windows SDK 10.0.26100.0 and C++ CMake tools (3.31.6-msvc6). Install the MSVC toolchain in `rust-toolchain.toml` via rustup and NASM 2.16.01. Verify `rustc`, `cargo`, `nasm` and `cmake` on the SSH user's PATH. Create the opt-in file `OwnRMMDev/native-test-box` under that user's home only on this VM. Keep Defender enabled and use the repository's static CRT and source assembly settings.
+
 ### Windows lab VM workflow (`scripts/lab-windows.sh`)
 
-`scripts/lab-windows.sh` automates fetching CI-built `+crt-static` Windows executables, pushing them via `scp -O` (compatible with Windows 10 Win32-OpenSSH as well as Windows 11 and Server 2019), resetting Hyper-V checkpoints, and checking clean VM state. It accepts every host alias, VM name and checkpoint via CLI flags or environment variables — **never hardcode lab aliases, hostnames, IPs or usernames anywhere in the repository**.
+`scripts/lab-windows.sh` automates fetching CI-built `+crt-static` Windows executables, pushing them via `scp -O` (compatible with Windows 10 Win32-OpenSSH as well as Windows 11 and Server 2019), resetting Hyper-V checkpoints, and checking clean VM state. It accepts every host alias, VM name and checkpoint via arguments or reset environment variables — **never hardcode lab aliases, hostnames, IPs or usernames anywhere in the repository**.
 
 ```sh
 ./scripts/lab-windows.sh fetch [--run <id>] [--out artifacts/lab-builds]
-./scripts/lab-windows.sh push <vm-ssh-alias> <local-exe> <remote-path>
+./scripts/lab-windows.sh push <vm-ssh-alias> <local-exe> <remote-path>  # e.g. C:/Windows/Temp/ownrmm-agent.exe
 ./scripts/lab-windows.sh reset <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
 ./scripts/lab-windows.sh check-clean <vm-ssh-alias>
 ```

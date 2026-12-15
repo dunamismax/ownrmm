@@ -1,20 +1,20 @@
 # OwnRMM — Road to 2.0
 
-Phases 7 through 17 and the 2.0 release checklist, moved verbatim from [BUILD.md](../BUILD.md) so `BUILD.md` stays focused on 1.0 execution. See [BUILD.md](../BUILD.md#phase-overview) for the phase overview and [Settled decisions](../BUILD.md#settled-decisions) (D-27).
+Phases 7 through 17 and the 2.0 release checklist, moved from [BUILD.md](../BUILD.md) so `BUILD.md` stays focused on 1.0 execution. See [BUILD.md](../BUILD.md#phase-overview) for the phase overview and [Settled decisions](../BUILD.md#settled-decisions) (D-27).
 
 ## Road to 2.0
 
-1.0 replaces Datto RMM and Kaseya on the owner's Windows fleet. 2.0 makes OwnRMM a complete RMM for the businesses, managed service providers (MSPs) and sysadmins that 1.0 does not yet serve. The owner chose every phase below, one decision at a time, on 2026-12-11 (D-27), from the research recorded in [docs/community-priorities.md](docs/community-priorities.md#beyond-10-the-road-to-20).
+1.0 replaces Datto RMM and Kaseya on the owner's Windows fleet. 2.0 makes OwnRMM a complete RMM for the businesses, managed service providers (MSPs) and sysadmins that 1.0 does not yet serve. The owner chose every phase below, one decision at a time, on 2026-12-11 (D-27), from the research recorded in [docs/community-priorities.md](community-priorities.md#beyond-10-the-road-to-20).
 
 **How it works.** No step below starts before `v1.0.0`. Phases 7 to 16 are completed and shipped in order, each as a `1.x` release, before Phase 17 starts. Every step depends on the previous phase having shipped, even though its row does not say so. The dependencies a row lists are in addition to that. When a phase opens, recheck the sources it relies on and add the phase's safe waves.
 
-**Session order within each step.** Each lettered subject on a step's `Sessions:` line is a separate session, and the sessions land in order. For example, P7.1a, P7.1b and P7.1c land in that order, all before P7.1's integration session. Record each session's result before moving on to the next. The first work writes the feature's rules and refusal fixtures in the spec the step names, and someone who did not write them reads them a second time. Then contracts, the database and their consumers land as [Parallel tracks](#parallel-execution-tracks) says. A subject that repeats is split into one session for each adapter, OS, tool, role or report. The last session runs the step's original integration checks and a cross-tenant refusal through the real interface. Every claim about an operating system needs a run on its native lab machine, plus CI where CI has that system. Each owner gate applies to its action even when that action falls in an earlier session.
+**Session order within each step.** Each lettered subject on a step's `Sessions:` line is a separate session, and the sessions land in order. For example, P7.1a, P7.1b and P7.1c land in that order, all before P7.1's integration session. Record each session's result before moving on to the next. The first work writes the feature's rules and refusal fixtures in the spec the step names, and someone who did not write them reads them a second time. Then contracts, the database and their consumers land as [Parallel tracks](../BUILD.md#parallel-execution-tracks) says. A subject that repeats is split into one session for each adapter, OS, tool, role or report. The last session runs the step's original integration checks and a cross-tenant refusal through the real interface. Every claim about an operating system needs a run on its native lab machine, plus CI where CI has that system. Each owner gate applies to its action even when that action falls in an earlier session.
 
 **Out of scope, even for 2.0:** mobile device management for phones and tablets, a ticketing or billing system of OwnRMM's own (it connects to one instead, `P12.4`), a remote desktop of its own (D-19), a hosted service for other people's fleets, and any AI model hosted by OwnRMM.
 
 ### Phase 7 · Software and vulnerabilities
 
-The [priorities](docs/community-priorities.md) explain why third-party patching leads Phase 7.
+The [priorities](community-priorities.md) explain why third-party patching leads Phase 7.
 
 - [ ] **P7.1 · Packages and deployment** · Track P, D, S, A, W · Depends on: v1.0.0, P2.4, P4.6
   - Spec: TM-23, TM-38, TM-40, TM-49; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/software.md`. Touches: package store and targets.
@@ -32,7 +32,7 @@ The [priorities](docs/community-priorities.md) explain why third-party patching 
   - [ ] Application updates follow `P3.2`'s rings, approvals, holds and maintenance windows. A policy says what happens when an application is running: wait, close it after notifying the user (`P3.2`'s notice mode), or skip it until the next window.
   - [ ] Application patch state and patch latency appear in `P3.3`'s dashboard and exports, and they reconcile to the same device totals.
   - [ ] The applications OwnRMM can patch are listed plainly, each with how its updates are found. An application OwnRMM cannot patch is shown as one it cannot patch, never as up to date.
-  - Note: before choosing the catalog, ask which packages, release channels and exceptions block a switch ([community priorities](docs/community-priorities.md#ranked-decisions), rank 6).
+  - Note: before choosing the catalog, ask which packages, release channels and exceptions block a switch ([community priorities](community-priorities.md#ranked-decisions), rank 6).
   - [ ] Tests cover each running-application policy, a missed window and a failed restart, and also a hold and a notice the user refuses. Each test compares the installed versions before and after.
 
 - [ ] **P7.3 · Vulnerabilities** · Track P, D, S, W · Depends on: P7.1

@@ -21,11 +21,10 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 
 </div>
 
-> **In development. There is no installable RMM release yet.** The repository
-> has the protocol and release-manifest checks, PostgreSQL tenant isolation,
-> a hash-chained audit log, and operator sign-in with password and TOTP,
-> sessions, roles and step-up. The agent is a placeholder, and the console has
-> its design kit but no sign-in page yet.
+> **In development. There is no installable RMM release yet.** The console
+> supports operator sign-in, passkeys, inventory views and live job output.
+> The Windows service and script runner have passed lab tests. Native Windows
+> inventory collection and the complete installation workflow are still open.
 > The first usable milestone is a Windows 10 and a Windows 11 lab machine
 > reporting inventory, running a diagnostic with live output, and showing
 > who ran it. The features below describe the planned product. [Build tracker](BUILD.md)
@@ -203,7 +202,7 @@ why Windows patch evidence, reliable job results and recovery come first.
 | Phase | What | Status |
 | --- | --- | --- |
 | 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
-| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | In progress: the server's security baseline, operator sign-in with a password and TOTP, sessions, step-up and the permission table are in, and an administrator manages operators, who set their own credentials with a single-use setup token; signing in with a passkey is next |
+| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | In progress. Windows inventory collection is next. See [Phase 1](BUILD.md#phase-1--the-core-slice) for outstanding checks. |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |
@@ -216,7 +215,7 @@ why Windows patch evidence, reliable job results and recovery come first.
 1.0 replaces the owner's own RMMs on a Windows fleet. 2.0 makes OwnRMM a
 complete RMM for other businesses, MSPs and sysadmins. Each phase below ships as
 a `1.x` release, in this order, and 2.0 is declared when all of them are done.
-[The road to 2.0](BUILD.md#road-to-20) has every step and what it must prove.
+[The road to 2.0](docs/road-to-2.0.md) has every step and what it must prove.
 
 | Phase | What |
 | --- | --- |
@@ -254,7 +253,7 @@ ownrmm/
 ├── deploy/                          systemd units, Caddy configuration, the Docker Compose kit
 ├── docs/                            Specs, threat model, self-hosting guide
 ├── scripts/                         Repository checks, such as the dependency walls between crates
-├── .github/                         The checks every push gets, on Linux, Windows and macOS
+├── .github/                         Filtered push CI and the nightly or manual macOS Rust gate
 └── licenses/                        Every third-party crate and package, with its license
 ```
 

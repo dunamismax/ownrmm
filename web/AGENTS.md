@@ -1,6 +1,6 @@
 # Working on `web/` (and `site/`)
 
-Scoped manual for `web/` (the static SvelteKit 3 + Svelte 5 console) and `site/` (the prerendered, zero-JavaScript public site at https://ownrmm.com). Read the root [AGENTS.md](../../AGENTS.md) first.
+Scoped manual for `web/` (the static SvelteKit 3 + Svelte 5 console) and `site/` (the prerendered, zero-JavaScript public site at https://ownrmm.com). Read the root [AGENTS.md](../AGENTS.md) first.
 
 ## Commands
 

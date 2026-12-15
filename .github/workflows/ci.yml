@@ -1,5 +1,5 @@
 # The checks every push to main gets. AGENTS.md section 4 lists the same gates
-# for a developer's machine; this file runs them on Linux, Windows and macOS.
+# for a developer's machine; macos.yml runs the macOS gate separately.
 #
 # The first job is the path filter (scripts/ci-filter.sh). It compares the push
 # with the commit of the last run that passed, so a failure is not forgotten by
@@ -103,6 +103,9 @@ jobs:
       - name: Prove that check fails when it should
         run: ./scripts/test-check-workflows.sh
 
+      - name: Test the Windows lab helper offline
+        run: ./scripts/test-lab-windows.sh
+
       - name: Test the PE header reader
         run: ./scripts/test-pe-machine.sh
 
@@ -201,18 +204,10 @@ jobs:
         run: ./scripts/test-check-workspace.sh
 
   rust-desktop:
-    name: Rust gate (${{ matrix.name }})
+    name: Rust gate (Windows)
     needs: filter
     if: needs.filter.outputs.rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-          - name: macOS
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - name: Check out
@@ -309,7 +304,7 @@ jobs:
   console-server:
     name: Console against a real server
     needs: filter
-    if: needs.filter.outputs.server == 'true' || needs.filter.outputs.web == 'true'
+    if: needs.filter.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:

@@ -8,6 +8,7 @@ set -euo pipefail
 # `OWNRMM_LAB_CHECKPOINT`, `OWNRMM_LAB_VM_SSH`).
 #
 # Subcommands:
+#   test <dev-vm-ssh-alias>
 #   fetch [--run <id>] [--out <dir>] [--artifact <name>]
 #   push <vm-ssh-alias> <local-exe> <remote-path>
 #   reset <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
@@ -28,6 +29,9 @@ usage() {
 Usage: scripts/lab-windows.sh <subcommand> [options]
 
 Subcommands:
+  test <dev-vm-ssh-alias>
+      Run the current tracked agent sources with native Windows cargo test.
+
   fetch [--run <id>] [--out <dir>] [--artifact <name>]
       Download the CI-built static-CRT Windows agent artifact via `gh run download`
       into artifacts/lab-builds/ (or --out <dir>) and print its SHA-256 and size.
@@ -62,10 +66,15 @@ require_cmd() {
 validate_safe_arg() {
   local label="$1" value="$2"
   [[ -n "$value" ]] || die "$label must not be empty"
-  # Reject CR/LF and NUL bytes; PowerShell single-quote escaping handles the rest.
-  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
-    die "$label must not contain newline characters"
-  fi
+  case "$label" in
+    *-alias) [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die "invalid SSH alias" ;;
+    remote-path)
+      # Legacy scp passes the path through a remote command interpreter.
+      [[ "$value" =~ ^([Cc]:/)?[a-zA-Z0-9_.][a-zA-Z0-9_./-]*$ && "/$value/" != */../* ]] ||
+        die "use a simple path with forward slashes and no spaces"
+      ;;
+    *) [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9._\ -]*$ ]] || die "expected a literal $label" ;;
+  esac
 }
 
 ps_single_quote() {
@@ -88,6 +97,84 @@ file_size_bytes() {
   local file="$1"
   wc -c < "$file" | tr -d '[:space:]'
 }
+
+# Only the designated build VM has the opt-in marker. Keep Cargo's target
+# directory warm, but never overlay an older checkout (deleted modules matter).
+cmd_test() (
+  [[ $# -eq 1 ]] || die "test requires the dedicated build VM's SSH alias"
+  local host="$1" tmp digest remote script encoded file
+  validate_safe_arg vm-ssh-alias "$host"
+  cd "$ROOT"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  # Include working-tree edits, but never .git, local config, output or
+  # untracked files. Refuse to silently test without a newly added module.
+  local inputs=(Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml
+    'crates/*/Cargo.toml' 'crates/*.rs')
+  git ls-files --others --exclude-standard -- "${inputs[@]}" > "$tmp/untracked"
+  [[ ! -s "$tmp/untracked" ]] || die "stage new Rust sources and manifests before testing"
+  git ls-files -z -- "${inputs[@]}" > "$tmp/files"
+  while IFS= read -r -d '' file; do
+    [[ -f "$file" && ! -L "$file" ]] || die "expected a regular tracked file (stage deletions first)"
+  done < "$tmp/files"
+  COPYFILE_DISABLE=1 tar -czf "$tmp/src.tgz" --null -T "$tmp/files"
+  digest="$(sha256_file "$tmp/src.tgz")"
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || die "invalid source digest"
+  remote="OwnRMMDev/$digest.tgz"
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -- "$host" \
+    'powershell.exe -NoProfile -NonInteractive -OutputFormat Text -Command "if (!(Test-Path -LiteralPath OwnRMMDev/native-test-box -PathType Leaf)) { exit 1 }"' \
+    || die "unavailable or not the dedicated build VM"
+  scp -O -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -- "$tmp/src.tgz" "$host:$remote"
+  script="$(cat << 'PS1'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$base = Join-Path $HOME 'OwnRMMDev'
+$archive = Join-Path $base 'DIGEST.tgz'
+if ((Get-FileHash $archive).Hash -ne 'DIGEST') { throw 'Source digest mismatch' }
+# Exclusive directory doubles as the reservation for the shared build cache.
+$src = New-Item -ItemType Directory (Join-Path $base 'testing')
+try {
+  tar.exe -xmzf $archive -C $src.FullName
+  if ($LASTEXITCODE) { throw 'Source extraction failed' }
+  Set-Location $src.FullName
+  $env:CARGO_TARGET_DIR = Join-Path $base 'target'
+  foreach ($tool in 'nasm','cmake','rustc','cargo') {
+    & $tool --version
+    if ($LASTEXITCODE) { throw "Missing tool: $tool" }
+  }
+  # Cargo uses mtimes. Give changed files the VM's extraction time even
+  # after a revert or clock skew. Reuse timestamps only for identical bytes
+  # from the last successful run. A failed build invalidates this record.
+  $record = Join-Path $base 'tested.json'
+  $old = @{}
+  if (Test-Path $record) {
+    $old = Get-Content $record -Raw | ConvertFrom-Json
+    Remove-Item $record
+  }
+  $new = @{}
+  foreach ($f in Get-ChildItem -File -Recurse -Force) {
+    $key = $f.FullName.Substring($src.FullName.Length + 1)
+    $hash = (Get-FileHash -LiteralPath $f.FullName).Hash
+    if ($old.$key.hash -eq $hash) {
+      $f.LastWriteTimeUtc = [datetime]::FromFileTimeUtc($old.$key.time)
+    }
+    $new[$key] = @{hash=$hash; time=$f.LastWriteTimeUtc.ToFileTimeUtc()}
+  }
+  cargo test --locked -p ownrmm-agent
+  $result = $LASTEXITCODE
+  if (!$result) { $new | ConvertTo-Json | Set-Content $record -Encoding UTF8 }
+} finally {
+  Set-Location $base
+  Remove-Item -LiteralPath $archive
+  Remove-Item -LiteralPath $src.FullName -Recurse -Force
+}
+exit $result
+PS1
+)"
+  encoded="$(printf '%s' "${script//DIGEST/$digest}" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -- "$host" \
+    "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $encoded"
+)
 
 cmd_fetch() {
   require_cmd gh
@@ -123,6 +210,7 @@ cmd_fetch() {
     esac
   done
 
+  [[ "$artifact" =~ ^[a-zA-Z0-9._-]+$ ]] || die "invalid artifact name"
   if [[ -z "$run_id" ]]; then
     local candidate_ids candidate found=""
     candidate_ids="$(gh run list --workflow ci.yml --branch main --status success --limit 20 --json databaseId --jq '.[].databaseId')"
@@ -139,6 +227,7 @@ cmd_fetch() {
     run_id="$found"
   fi
 
+  [[ "$run_id" =~ ^[0-9]+$ ]] || die "invalid run id"
   local dest="$out_dir/run-${run_id}"
   mkdir -p "$dest"
   rm -f "$dest/ownrmm-agent.exe"
@@ -172,7 +261,7 @@ cmd_push() {
   digest="$(sha256_file "$local_exe")"
   size="$(file_size_bytes "$local_exe")"
   echo "Pushing ${local_exe} (${size} B, sha256=${digest}) to ${ssh_alias}:${remote_path} via scp -O..."
-  scp -O -o BatchMode=yes -o ConnectTimeout=15 -- "$local_exe" "${ssh_alias}:${remote_path}"
+  scp -O -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -- "$local_exe" "${ssh_alias}:${remote_path}"
   echo "Push complete."
 }
 
@@ -188,6 +277,7 @@ cmd_check_clean() {
   local ps_script encoded
   ps_script="$(cat << 'PS1'
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $svc = (Get-Service -Name 'OwnRMMAgent' -ErrorAction SilentlyContinue) -ne $null
 $prog = Test-Path -LiteralPath 'C:\Program Files\OwnRMM'
 $state = Test-Path -LiteralPath 'C:\ProgramData\OwnRMM'
@@ -207,13 +297,15 @@ PS1
 )"
   encoded="$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
 
-  ssh -o BatchMode=yes -o ConnectTimeout=15 -- "$ssh_alias" \
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -- "$ssh_alias" \
     "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}"
 }
 
 cmd_reset() {
   require_cmd ssh
 
+  [[ $# -le 4 ]] || die "reset takes at most four arguments"
+  [[ "$SSH_WAIT_TIMEOUT_S" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid SSH wait timeout"
   local hyperv_alias="${1:-${OWNRMM_LAB_HYPERV_HOST:-}}"
   local vm_name="${2:-${OWNRMM_LAB_VM_NAME:-}}"
   local checkpoint="${3:-${OWNRMM_LAB_CHECKPOINT:-}}"
@@ -231,7 +323,11 @@ cmd_reset() {
 \$ErrorActionPreference = 'Stop'
 \$vm = ${q_vm}
 \$cp = ${q_cp}
-Restore-VMSnapshot -VMName \$vm -Name \$cp -Confirm:\$false
+\$machine = @(Get-VM -Name \$vm | Where-Object { \$_.Name -ceq \$vm })
+if (\$machine.Count -ne 1) { throw 'Expected exactly one VM' }
+\$snap = @(Get-VMSnapshot -VM \$machine[0] | Where-Object { \$_.Name -ceq \$cp })
+if (\$snap.Count -ne 1) { throw 'Expected exactly one checkpoint' }
+Restore-VMSnapshot -VMSnapshot \$snap[0] -Confirm:\$false
 \$state = (Get-VM -Name \$vm).State
 if (\$state -ne 'Running') {
   Start-VM -Name \$vm
@@ -242,13 +338,13 @@ PS1
   encoded="$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
 
   echo "Restoring Hyper-V checkpoint '${checkpoint}' on VM '${vm_name}' via ${hyperv_alias}..."
-  ssh -o BatchMode=yes -o ConnectTimeout=20 -- "$hyperv_alias" \
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -- "$hyperv_alias" \
     "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}"
 
   echo "Waiting up to ${SSH_WAIT_TIMEOUT_S}s for non-interactive SSH on ${vm_ssh_alias}..."
   local deadline=$((SECONDS + SSH_WAIT_TIMEOUT_S))
   while true; do
-    if ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 -- "$vm_ssh_alias" "cmd /c echo ready" > /dev/null 2>&1; then
+    if ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 -- "$vm_ssh_alias" "cmd /c echo ready" > /dev/null 2>&1; then
       break
     fi
     if (( SECONDS >= deadline )); then
@@ -269,6 +365,7 @@ main() {
   local sub="$1"
   shift
   case "$sub" in
+    test) cmd_test "$@" ;;
     fetch) cmd_fetch "$@" ;;
     push) cmd_push "$@" ;;
     reset) cmd_reset "$@" ;;

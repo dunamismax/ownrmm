@@ -77,12 +77,13 @@ expect_jobs "the root clippy settings" "true true true false false" clippy.toml
 expect_jobs "cargo's settings, where the Windows builds' static C runtime is" "true true true false false" .cargo/config.toml
 
 # Web and ops areas.
-expect_jobs "a console source file" "false false false true false" web/src/routes/+page.svelte
-expect_jobs "the console's Node pin, which the workflow check reads too" "false false false true true" web/.node-version
-expect_jobs "the console's manifest, where the workflow check reads the pnpm pin" "false false false true true" web/package.json
+expect_jobs "a console source file" "false true false true false" web/src/routes/+page.svelte
+expect_jobs "the console's Node pin, which the workflow check reads too" "false true false true true" web/.node-version
+expect_jobs "the console's manifest, where the workflow check reads the pnpm pin" "false true false true true" web/package.json
 expect_jobs "the site's pins, which only the web gate reads" "false false false true false" site/.node-version site/package.json
-expect_jobs "the console's lockfile" "false false false true false" web/pnpm-lock.yaml
+expect_jobs "the console's lockfile" "false true false true false" web/pnpm-lock.yaml
 expect_jobs "the public site" "false false false true false" site/src/routes/+page.svelte
+expect_jobs "a public site edit beside a console edit still starts server tests" "false true false true false" site/package.json web/src/app.css
 expect_jobs "a repository script" "false false false false true" scripts/ci-filter.sh
 expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
 expect_jobs "a deploy script" "false false false false true" deploy/update.sh
@@ -193,10 +194,10 @@ expect_base "--base at HEAD: nothing changed" "$first" "$nothing"
 second="$(commit_file "$REPO" docs/notes.md)"
 expect_base "--base: a prose commit" "$first" "$nothing"
 third="$(commit_file "$REPO" web/src/app.css)"
-expect_base "--base: a web commit" "$second" "false false false true false"
-expect_base "--base: several commits are read together" "$first" "false false false true false"
+expect_base "--base: a web commit" "$second" "false true false true false"
+expect_base "--base: several commits are read together" "$first" "false true false true false"
 commit_file "$REPO" BUILD.md > /dev/null
-expect_base "--base: a failing push is not forgotten by the prose push after it" "$second" "false false false true false"
+expect_base "--base: a failing push is not forgotten by the prose push after it" "$second" "false true false true false"
 expect_base "--base: prose since the last passing run" "$third" "$nothing"
 
 # The base is whatever GitHub's list of runs called the last to pass, and that
@@ -212,13 +213,13 @@ git_in "$STALE" init --quiet --initial-branch=main
 stale_listed="$(commit_file "$STALE" README.md)"
 stale_passed="$(commit_file "$STALE" crates/ownrmm-db/src/lib.rs)"
 commit_file "$STALE" web/src/app.css > /dev/null
-REPO="$STALE" expect_base "--base: the run that really passed last" "$stale_passed" "false false false true false"
+REPO="$STALE" expect_base "--base: the run that really passed last" "$stale_passed" "false true false true false"
 REPO="$STALE" expect_base "--base: a list of runs that is one run behind starts more jobs, never fewer" "$stale_listed" "true true false true false"
 
 git_in "$REPO" mv web/src/app.css docs/app.css
 git_in "$REPO" commit --quiet -m "move a file out of web"
 moved="$(git_in "$REPO" rev-parse HEAD)"
-expect_base "--base: a file moved out of an area still counts for it" "$(git_in "$REPO" rev-parse "$moved~1")" "false false false true false"
+expect_base "--base: a file moved out of an area still counts for it" "$(git_in "$REPO" rev-parse "$moved~1")" "false true false true false"
 added="$(commit_file "$REPO" crates/ownrmm-db/src/lib.rs)"
 git_in "$REPO" rm --quiet crates/ownrmm-db/src/lib.rs
 git_in "$REPO" commit --quiet -m "delete a source file"
@@ -509,7 +510,7 @@ file docs/query.sql" \
   "$(embedded_in "$EMBED" | grep 'outside\.rs:' | cut -f 1,2 | tr '\t' ' ')"
 expect_text "an embedded file outside crates/ is reported until it has a rule" \
   "crates/a/src/outside.rs:1 embeds docs/table.md, which the filter calls 'prose'
-crates/a/src/outside.rs:2 embeds web/list.js, which the filter calls 'web'
+crates/a/src/outside.rs:2 embeds web/list.js, which the filter calls 'server web'
 crates/a/src/outside.rs:5 embeds scripts/shared.rs, which the filter calls 'ops'
 crates/a/src/outside.rs:6 embeds deploy/unit.rs, which the filter calls 'ops'
 crates/a/src/outside.rs:8 embeds installer/fake.rs, which the filter calls 'ops'
@@ -763,8 +764,7 @@ expect_text "a job that names two areas needs both, and a job that names none is
 job sometimes: cannot tell which areas start this job" \
   "$(job_scripts_without_their_job "$RUNS")"
 
-# A job that starts on either of two areas, as the console's real-server tests
-# do: a script that starts one of them starts the job. The workspace check
+# For a job with an OR condition, either area suffices. The workspace check
 # starts the Rust jobs, the test of the PE header reader starts neither.
 cat > "$RUNS/.github/workflows/ci.yml" << 'YAML'
 jobs:
@@ -804,12 +804,12 @@ condition="$(perl -e '
   }
   print join("\n", map { "$_: " . ($if{$_} // "always") } sort keys %runs), "\n";
 ' < "$ROOT/.github/workflows/ci.yml")"
-want_condition="console-server: needs.filter.outputs.server == 'true' || needs.filter.outputs.web == 'true'"
+want_condition="console-server: needs.filter.outputs.server == 'true'"
 if [[ "$condition" == "$want_condition" ]]; then
-  echo "ok    the console's real-server tests start when the filter says server or web"
+  echo "ok    the server flag controls the real-server tests"
 else
   failures=$((failures + 1))
-  echo "FAIL  the console's real-server tests start when the filter says server or web"
+  echo "FAIL  the server flag controls the real-server tests"
   echo "      wanted: $want_condition"
   echo "      got:    ${condition//$'\n'/$'\n'              }"
 fi
@@ -834,6 +834,27 @@ else
   echo "FAIL  the Windows agent builds start when the filter says agent"
   echo "      wanted: $want_agent_condition"
   echo "      got:    ${agent_condition//$'\n'/$'\n'              }"
+fi
+
+# A scheduled job must never establish the last passing push base. Keep
+# desktop coverage identical even though the triggers differ.
+ci="$ROOT/.github/workflows/ci.yml"
+mac="$ROOT/.github/workflows/macos.yml"
+desktop_steps() {
+  awk '/^  rust-desktop:/{job=1;next} job && /^  [^ ]/{exit} job && /^    steps:/{steps=1} steps && NF && $1 !~ /^#/' "$1"
+}
+cases=$((cases + 1))
+if [[ -f "$mac" && "$(desktop_steps "$ci")" == "$(desktop_steps "$mac")" ]] && ! grep -Eq 'macos-latest|^  schedule:' "$ci" &&
+  grep -qx '    runs-on: windows-latest' "$ci" &&
+  grep -qx '    runs-on: macos-latest' "$mac" &&
+  grep -qx '  workflow_dispatch:' "$mac" && grep -qx '  schedule:' "$mac" &&
+  ! grep -Eq '^  push:|continue-on-error:' "$mac" &&
+  grep -Fq -- 'gh run list --workflow ci.yml --branch main --status success' "$ci" &&
+  grep -Fq 'run: cargo test --workspace --locked' "$mac"; then
+  echo "ok    macOS runs separately from filtered push CI"
+else
+  failures=$((failures + 1))
+  echo "FAIL  expected an independent nightly and manual macOS Rust gate"
 fi
 
 # The workflow check, which the ops job runs, reads files outside scripts/:

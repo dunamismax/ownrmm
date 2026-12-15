@@ -59,6 +59,8 @@ cargo build --release --workspace --locked
 ./scripts/test-check-workspace.sh        # proves that check fails when it should; run it after changing the check
 ```
 
+For Windows agent changes run `./scripts/check-windows-agent.sh` on macOS or Linux. The [agent manual](crates/ownrmm-agent/AGENTS.md) covers the optional native test loop on the designated development VM.
+
 The workspace is seven crates under [crates/](crates/), and the compiler and `scripts/check-workspace.sh` hold the walls between them ([AGENTS.md](AGENTS.md#6-stack-and-layout)):
 
 - **`unsafe` is forbidden** in every crate except under `crates/ownrmm-agent/src/os/`, where the operating system demands it. `ownrmm-agent` repeats the workspace lint tables in its own manifest with `unsafe_code = "deny"`; change both together.
@@ -182,9 +184,9 @@ pnpm stack                        # a throwaway database, a real ownrmm-server a
 pnpm e2e:server                   # the browser tests with that stack behind them, the ones that sign in included
 ```
 
-The browser tests run against the production build, so run `pnpm build` first. They start the local console origin (`scripts/serve-build.js`) on `https://127.0.0.1:4197` (`E2E_PORT` changes the port), which sends the console's security headers. It is served over TLS with a certificate made in memory for the run, which only the test browsers accept: the session cookie is `Secure`, and WebKit will not keep it from plain `http`. Nothing is added to your keychain. File arguments come before `--project`.
+The browser tests run against the production build, so run `pnpm build` first. They start the local console origin (`scripts/serve-build.js`) on `https://localhost:4197` (`E2E_PORT` changes the port), which sends the console's security headers. It is served over TLS with a certificate made in memory for the run, which only the test browsers accept: the session cookie is `Secure`, and WebKit will not keep it from plain `http`. Nothing is added to your keychain. File arguments come before `--project`.
 
-`pnpm stack` and `pnpm e2e:server` need `OWNRMM_TEST_DATABASE_URL` (as [the database tests](#the-server) do), `cargo`, `psql` and sqlx-cli. `pnpm stack` builds the server, makes and migrates a database, creates the first operator and serves the console at `http://127.0.0.1:4197`, forwarding `/api/*` and `/healthz` to the server as the reverse proxy would. It prints that operator's password and TOTP secret once; Ctrl-C stops the server and drops the database. Chromium and Firefox keep the session cookie from that address, and WebKit does not, as Playwright's builds of each measured on 2026-12-13. For Safari, start it with `OWNRMM_CONSOLE_TLS=1` and accept the browser's warning for that page; that was verified in Playwright's WebKit with the certificate accepted, and not yet by hand in Safari itself. Without `pnpm e2e:server`, the tests that need a server are skipped and say so. CI runs `pnpm e2e:server` in a job of its own, with `OWNRMM_E2E_STACK_REQUIRED=1`: there a test that needs the server and did not run and pass, in any browser, fails the job. A test that needs the server carries the tag `@server` (`SERVER_TAG` in `e2e/lib/stack.ts`) beside its skip.
+`pnpm stack` and `pnpm e2e:server` need `OWNRMM_TEST_DATABASE_URL` (as [the database tests](#the-server) do), `cargo`, `psql` and sqlx-cli. `pnpm stack` builds the server, makes and migrates a database, creates the first operator and serves the console at `http://localhost:4197`, forwarding `/api/*` and `/healthz` to the server as the reverse proxy would. It prints that operator's password and TOTP secret once; Ctrl-C stops the server and drops the database. Chromium and Firefox keep the session cookie from that address, and WebKit does not, as Playwright's builds of each measured on 2026-12-13. For Safari, start it with `OWNRMM_CONSOLE_TLS=1` and accept the browser's warning for that page; that was verified in Playwright's WebKit with the certificate accepted, and not yet by hand in Safari itself. Without `pnpm e2e:server`, the tests that need a server are skipped and say so. CI runs `pnpm e2e:server` in a job of its own, with `OWNRMM_E2E_STACK_REQUIRED=1`: there a test that needs the server and did not run and pass, in any browser, fails the job. A test that needs the server carries the tag `@server` (`SERVER_TAG` in `e2e/lib/stack.ts`) beside its skip.
 
 Rules the build and the tests enforce:
 
@@ -204,20 +206,24 @@ SvelteKit 3 keeps its options in [web/vite.config.ts](web/vite.config.ts), not `
 From the repository root. Each runs offline in a few seconds.
 
 ```sh
-shellcheck scripts/*.sh deploy/site/*.sh
+shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh
 actionlint                          # the workflows under .github/workflows/
 ./scripts/check-workflows.sh        # the workflows' own rules
 ./scripts/test-check-workflows.sh   # proves that check fails when it should
-./scripts/test-ci-filter.sh         # the path filter's rules
+./scripts/test-ci-filter.sh         # the path filter and desktop workflow parity
+./scripts/test-lab-windows.sh       # offline checks with stubbed transports
+./scripts/test-ci-postgres-version.sh
 ./scripts/test-pe-machine.sh        # the reader CI checks the Windows builds with
 ./scripts/test-pe-imports.sh        # the check that a Windows build imports no C runtime DLL
 ```
 
 Every push to `main` runs [.github/workflows/ci.yml](.github/workflows/ci.yml). Its first job, the path filter ([scripts/ci-filter.sh](scripts/ci-filter.sh)), looks at what changed since the last run that passed and starts only the jobs those files need:
 
-- **The Rust gate** on Linux (with a PostgreSQL 18 service), Windows and macOS, and a release build of `ownrmm-agent` for x64 and ARM64 Windows, which is run where the runner can run it and whose import table is checked for C runtime DLLs.
-- **The web gate**, with the browser tests in all five projects.
+- **Rust** runs on Linux with PostgreSQL 18 and on Windows. Agent builds check x64 and ARM64 Windows releases, run them on compatible runners and inspect imports for C runtime DLLs.
+- **The web gate** checks the console and public site in five browser projects. Console or backend edits also run the real-server suite. Public-site-only edits skip that suite.
 - **Scripts and workflows:** the commands above.
+
+The [macOS Rust gate](.github/workflows/macos.yml) runs independently at 08:17 UTC daily and on manual dispatch. Both desktop jobs run the same workspace clippy and tests. Only successful runs of `ci.yml` can set the push comparison base.
 
 A push that changes only prose runs the filter and nothing else. To see what a change would start, and what CI made of the last pushes:
 
