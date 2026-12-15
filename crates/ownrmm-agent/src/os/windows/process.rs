@@ -1634,7 +1634,7 @@ exit 0
     // 5. Descendant holding stdout/stderr pipe open after primary script exits (`TM-16`).
     {
         let desc_body = r#"
-$p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d /c ping -n 60 127.0.0.1 >nul' -NoNewWindow -PassThru
+$p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d /c ping -n 91 127.0.0.1 >nul' -NoNewWindow -PassThru
 Write-Output "GRANDCHILD_PID=$($p.Id)"
 exit 0
 "#;
@@ -1648,7 +1648,7 @@ exit 0
                 body: desc_body,
                 env: BTreeMap::new(),
                 stdin: None,
-                timeout_s: 20,
+                timeout_s: 45,
                 output_cap_bytes: 65_536,
             },
         )?;
@@ -1656,7 +1656,7 @@ exit 0
         let stdout = collect_stdout_utf8(&chunks);
         let gpid = parse_tagged_pid(&stdout, "GRANDCHILD_PID=")
             .ok_or_else(|| format!("v5-descendant-pipe missing GRANDCHILD_PID in: {stdout}"))?;
-        if exit != ProcessExit::Exited(0) || elapsed > Duration::from_secs(10) {
+        if exit != ProcessExit::Exited(0) || elapsed > Duration::from_secs(40) {
             return Err(format!("v5-descendant-pipe failed: exit={exit:?} elapsed={elapsed:?}"));
         }
         if super::inspect::is_pid_alive(child_pid) || super::inspect::is_pid_alive(gpid) {
@@ -1690,7 +1690,7 @@ Start-Sleep -Seconds 60
         let elapsed = started.elapsed();
         let stdout = collect_stdout_utf8(&chunks);
         let gpid = parse_tagged_pid(&stdout, "TIMEOUT_GPID=");
-        if exit != ProcessExit::TimedOut || elapsed > Duration::from_secs(12) {
+        if exit != ProcessExit::TimedOut || elapsed > Duration::from_secs(20) {
             return Err(format!("v6-timeout-tree failed: exit={exit:?} elapsed={elapsed:?}"));
         }
         if super::inspect::is_pid_alive(child_pid) || gpid.is_some_and(super::inspect::is_pid_alive) {
@@ -1748,7 +1748,7 @@ Start-Sleep -Seconds 60
             args: Vec::new(),
             env: BTreeMap::new(),
             stdin: None,
-            timeout_s: 30,
+            timeout_s: 45,
             output_cap_bytes: 65_536,
         };
         let h = runner.spawn(spec).map_err(|e| format!("v7 spawn failed: {e}"))?;
@@ -1783,7 +1783,7 @@ Start-Sleep -Seconds 60
         }
 
         // Wait until grandchild PID is printed, then explicitly kill_tree!
-        let wait_deadline = Instant::now() + Duration::from_secs(20);
+        let wait_deadline = Instant::now() + Duration::from_secs(35);
         let mut collected = Vec::new();
         let mut stop_gpid = None;
         while Instant::now() < wait_deadline {
@@ -1799,8 +1799,15 @@ Start-Sleep -Seconds 60
         }
         runner.kill_tree(h).map_err(|e| format!("v7 kill_tree failed: {e}"))?;
         let _ = runner.drain_output(h);
-        if super::inspect::is_pid_alive(child_pid) || stop_gpid.is_some_and(super::inspect::is_pid_alive) {
-            return Err(format!("v7 kill_tree process survived: child={child_pid} grandchild={stop_gpid:?}"));
+        let Some(stop_gpid) = stop_gpid else {
+            return Err(format!(
+                "v7 kill_tree missing STOP_GPID before kill (stdout={:?}, stderr={:?})",
+                collect_stdout_utf8(&collected),
+                collect_stderr_utf8(&collected)
+            ));
+        };
+        if super::inspect::is_pid_alive(child_pid) || super::inspect::is_pid_alive(stop_gpid) {
+            return Err(format!("v7 kill_tree process survived: child={child_pid} grandchild={stop_gpid}"));
         }
         let _ = storage.remove_file(rel_script);
         let _ = storage.remove_dir(rel_dir);

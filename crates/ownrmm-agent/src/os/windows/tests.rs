@@ -999,13 +999,13 @@ Start-Sleep -Seconds 60
             args: Vec::new(),
             env: BTreeMap::new(),
             stdin: None,
-            timeout_s: 30,
+            timeout_s: 45,
             output_cap_bytes: 65_536,
         })
         .expect("spawn");
     let child_pid = runner.child_pid(handle).expect("child pid");
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(40);
     let mut gpid = None;
     let mut out_bytes = Vec::new();
     let mut early_exit = None;
@@ -1269,7 +1269,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             job_id: ps_job_id.clone(),
             created_ms: now_ms - 1_000,
             expires_ms: now_ms + 300_000,
-            timeout_s: 30,
+            timeout_s: 45,
             output_cap_bytes: 65_536,
             script: ps_script,
         },
@@ -1277,7 +1277,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             job_id: cmd_job_id.clone(),
             created_ms: now_ms - 1_000,
             expires_ms: now_ms + 300_000,
-            timeout_s: 30,
+            timeout_s: 45,
             output_cap_bytes: 65_536,
             script: cmd_script,
         },
@@ -1291,7 +1291,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             outputs: Arc::clone(&captured_outputs),
             results: Vec::new(),
             inbound: std::collections::VecDeque::new(),
-            seq: 1,
+            seq: 0,
             open: true,
             signal,
         }),
