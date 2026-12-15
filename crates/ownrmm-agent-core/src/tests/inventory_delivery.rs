@@ -692,3 +692,58 @@ fn p1_6f_in_9_in_15_tm_40_lost_ack_15s_retry_stale_cache_wipe_rejections_faults_
     assert!(wiped_agent.store().inventory().needs_initial_full_send());
     assert!(wiped_agent.store().inventory().sections().is_empty());
 }
+
+#[test]
+fn p1_6f_interrupted_initial_send_resumes_only_pending_sections_on_reconnect() {
+    // Regression test: if the initial post-enrollment send is interrupted after 6 of 7 sections are
+    // acknowledged (e.g. `readiness`'s ack is lost and the agent restarts), reconnecting must send ONLY
+    // the remaining unacknowledged section (`readiness` gen 1) without redundantly re-collecting or
+    // force-sending the 6 already-acknowledged sections.
+    let mut cfg = AgentLoopConfig::new("agent.ownrmm.test", Version::new(0, 1, 0));
+    cfg.inventory_collect_interval_ms = 60_000;
+    cfg.inventory_full_refresh_interval_ms = DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS;
+    cfg.poll_slice_ms = 500;
+    let (mut driver, mut transport, mut agent, _dev_id) = enrolled_agent(99, cfg.clone());
+    let server_state = Arc::new(Mutex::new(MockInventoryServerState::default()));
+
+    {
+        let mut st = server_state.lock().expect("lock");
+        st.drop_ack_and_close_on = Some((InventorySection::Readiness, 1));
+    }
+    transport.push_custom_session(
+        welcome_with_features(1_760_000_000_000, vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()]),
+        Box::new(InteractiveInventorySession::new(Arc::clone(&server_state), Arc::clone(&driver.clock), 4)),
+    );
+    let _ = agent.step(&mut driver, &mut transport);
+
+    // Reopen a fresh `AgentLoop` from storage: 6 sections are acked, `readiness` is still pending,
+    // and `needs_initial_full_send` is still true.
+    let mut reopened = AgentLoop::open(cfg, &driver).expect("reopen after interrupted initial send");
+    assert!(reopened.store().inventory().needs_initial_full_send());
+    assert_eq!(reopened.store().inventory().pending_count(), 1);
+    assert_eq!(
+        reopened.store().inventory().section(InventorySection::Readiness).expect("readiness").acked_generation,
+        None
+    );
+
+    server_state.lock().expect("lock").chunks_received.clear();
+    transport.push_custom_session(
+        welcome_with_features(1_760_000_005_000, vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()]),
+        Box::new(InteractiveInventorySession::new(Arc::clone(&server_state), Arc::clone(&driver.clock), 4)),
+    );
+    let _ = reopened.step(&mut driver, &mut transport);
+
+    let sections_sent: Vec<InventorySection> =
+        server_state.lock().expect("lock").chunks_received.iter().map(|c| c.section).collect();
+    assert_eq!(
+        sections_sent,
+        vec![InventorySection::Readiness],
+        "reconnect after interrupted initial send must transmit only the unacknowledged section"
+    );
+    assert!(!reopened.store().inventory().needs_initial_full_send());
+    assert_eq!(reopened.store().inventory().pending_count(), 0);
+    assert_eq!(reopened.store().inventory().last_full_refresh_server_ms(), Some(1_760_000_005_000));
+    let readiness = reopened.store().inventory().section(InventorySection::Readiness).expect("readiness");
+    assert_eq!(readiness.acked_generation, Some(1));
+    assert!(!readiness.needs_delivery());
+}

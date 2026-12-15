@@ -819,14 +819,17 @@ impl InventoryDeliveryEngine {
             return Ok(());
         }
 
-        // Trigger immediate full collection on first post-enrollment session OR if >= 24h elapsed across a
-        // restart according to the PR-53 server-time estimate (`P1.6f`, `IN-9`).
+        // Trigger immediate full collection on first post-enrollment session (for any sections not yet
+        // collected) OR if >= 24h elapsed across a restart according to the PR-53 server-time estimate
+        // (`P1.6f`, `IN-9`). If all 7 sections from an interrupted initial pass are already recorded locally
+        // with pending snapshots, finish delivering those remaining pending section(s) rather than
+        // redundantly re-collecting and force-sending sections that were already acknowledged.
         let server_now_ms = ctx.time_estimator.estimate_ms(mono_now_ms);
         let due_by_server_time = match (ctx.store.inventory().last_full_refresh_server_ms(), server_now_ms) {
             (Some(last_ms), Some(now_ms)) => now_ms.saturating_sub(last_ms) >= ctx.full_refresh_interval_ms.max(1),
             _ => false,
         };
-        if ctx.store.inventory().needs_initial_full_send() || due_by_server_time {
+        if due_by_server_time {
             self.start_collection_inner(
                 ctx.driver,
                 ctx.store,
@@ -837,6 +840,41 @@ impl InventoryDeliveryEngine {
                 ctx.collect_interval_ms,
                 ctx.full_refresh_interval_ms,
             );
+        } else if ctx.store.inventory().needs_initial_full_send() {
+            let missing: Vec<InventorySection> = InventorySection::ALL
+                .iter()
+                .copied()
+                .filter(|sec| ctx.store.inventory().section(*sec).is_none())
+                .collect();
+            if !missing.is_empty() {
+                self.start_collection_inner(
+                    ctx.driver,
+                    ctx.store,
+                    ctx.time_estimator,
+                    &missing,
+                    true,
+                    mono_now_ms,
+                    ctx.collect_interval_ms,
+                    ctx.full_refresh_interval_ms,
+                );
+            } else if ctx.store.inventory().pending_count() == 0 {
+                // Defensive recovery: all 7 sections exist and claim to be synced, yet `needs_initial_full_send`
+                // stayed true. Run a full refresh so the flag and refresh timestamp clear cleanly.
+                self.start_collection_inner(
+                    ctx.driver,
+                    ctx.store,
+                    ctx.time_estimator,
+                    &InventorySection::ALL,
+                    true,
+                    mono_now_ms,
+                    ctx.collect_interval_ms,
+                    ctx.full_refresh_interval_ms,
+                );
+            } else {
+                // Reap any offline collection that finished before reconnect and let `drive_delivery` finish
+                // sending the remaining unacknowledged section(s).
+                self.poll_collection_inner(ctx.driver, ctx.store, ctx.time_estimator, mono_now_ms);
+            }
         } else {
             // Reap any offline collection that finished before reconnect.
             self.poll_collection_inner(ctx.driver, ctx.store, ctx.time_estimator, mono_now_ms);
