@@ -425,6 +425,11 @@ impl WindowsAgentDriver {
         self.processes = runner;
         self
     }
+
+    /// Swaps the shutdown signal handle between synthetic loopback verification sessions (`P1.6f`).
+    pub(super) fn replace_signal(&mut self, signal: Arc<ServiceSignal>) {
+        self.signal = signal;
+    }
 }
 
 fn read_windows_telemetry(mono: &WindowsMonotonicClock) -> HostTelemetry {

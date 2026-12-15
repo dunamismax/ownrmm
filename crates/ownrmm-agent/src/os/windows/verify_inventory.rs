@@ -143,6 +143,7 @@ struct LoopbackSession {
     min_acked_sections: usize,
     acks_sent: usize,
     deadline: Duration,
+    signal: Arc<ServiceSignal>,
 }
 
 impl fmt::Debug for LoopbackSession {
@@ -207,17 +208,20 @@ impl ChannelSession for LoopbackSession {
         if let Some(ev) = self.outgoing.pop_front() {
             if matches!(ev, ChannelEvent::Closed { .. }) {
                 self.open = false;
+                self.signal.request_shutdown();
             }
             return Ok(ev);
         }
         if self.started.elapsed() >= self.deadline {
             self.open = false;
+            self.signal.request_shutdown();
             return Ok(ChannelEvent::Closed { code: Some(1000), reason: "deadline".to_owned() });
         }
         if self.acks_sent >= self.min_acked_sections {
             let idle = self.idle_since.get_or_insert_with(Instant::now);
             if idle.elapsed() >= Duration::from_millis(250) {
                 self.open = false;
+                self.signal.request_shutdown();
                 return Ok(ChannelEvent::Closed { code: Some(1000), reason: "done".to_owned() });
             }
         }
@@ -241,6 +245,7 @@ struct LoopbackTransport {
     device_id: Id,
     next_min_acks: usize,
     session_deadline: Duration,
+    signal: Arc<ServiceSignal>,
 }
 
 impl ChannelTransport for LoopbackTransport {
@@ -288,6 +293,7 @@ impl ChannelTransport for LoopbackTransport {
             min_acked_sections: self.next_min_acks,
             acks_sent: 0,
             deadline: self.session_deadline,
+            signal: Arc::clone(&self.signal),
         };
         Ok(OpenedChannel { session: Box::new(session), welcome, effective_limits })
     }
@@ -370,7 +376,8 @@ fn verify_inventory_delivery_with(
         .map_err(|e| format!("failed to write protected enroll token: {e}"))?;
 
     let signal = Arc::new(ServiceSignal::new().map_err(|e| format!("ServiceSignal::new failed: {e}"))?);
-    let mut driver = WindowsAgentDriver::new(storage, keys, logs_dir.join("agent.log"), token_path, signal);
+    let mut driver =
+        WindowsAgentDriver::new(storage, keys, logs_dir.join("agent.log"), token_path, Arc::clone(&signal));
 
     let handles_before = current_process_handle_count().map_err(|e| format!("handle count before: {e}"))?;
 
@@ -384,6 +391,20 @@ fn verify_inventory_delivery_with(
         device_id: device_id.clone(),
         next_min_acks: 7,
         session_deadline: Duration::from_secs(45),
+        signal,
+    };
+
+    let run_session = |agent: &mut AgentLoop,
+                       driver: &mut WindowsAgentDriver,
+                       transport: &mut LoopbackTransport,
+                       min_acks: usize|
+     -> Result<(), String> {
+        let fresh = Arc::new(ServiceSignal::new().map_err(|e| format!("ServiceSignal::new failed: {e}"))?);
+        driver.replace_signal(Arc::clone(&fresh));
+        transport.signal = fresh;
+        transport.next_min_acks = min_acks;
+        let _ = agent.step(driver, transport);
+        Ok(())
     };
 
     let mut cfg = AgentLoopConfig::new("lab-verify.invalid", Version::new(0, 1, 0));
@@ -406,7 +427,7 @@ fn verify_inventory_delivery_with(
         let mut st = server_state.lock().map_err(|_| "lock poisoned".to_owned())?;
         st.drop_ack_and_close_on = Some((InventorySection::Readiness, 1));
     }
-    let _ = agent.step(&mut driver, &mut transport);
+    run_session(&mut agent, &mut driver, &mut transport, 7)?;
 
     // Reopen a fresh `AgentLoop` from `WindowsStorage` and reconnect to finish any sections left after the
     // dropped `readiness` ack!
@@ -420,8 +441,7 @@ fn verify_inventory_delivery_with(
         return Err("readiness should still be unacknowledged after dropped inventory.ack".to_owned());
     }
     let remaining_pending = agent.store().inventory().pending_count();
-    transport.next_min_acks = remaining_pending.max(1);
-    let _ = agent.step(&mut driver, &mut transport);
+    run_session(&mut agent, &mut driver, &mut transport, remaining_pending.max(1))?;
 
     let (sections_delivered, multi_chunk_sections, hist_counts_after_initial) = {
         let st = server_state.lock().map_err(|_| "lock poisoned".to_owned())?;
@@ -463,8 +483,7 @@ fn verify_inventory_delivery_with(
     let unchanged_routine_skipped = 7u32.saturating_sub(u32::try_from(pending_after_routine).unwrap_or(7));
     if pending_after_routine > 0 {
         // Flush any genuinely volatile OS section before checking daily refresh.
-        transport.next_min_acks = pending_after_routine;
-        let _ = agent.step(&mut driver, &mut transport);
+        run_session(&mut agent, &mut driver, &mut transport, pending_after_routine)?;
     }
 
     // 4. 24-hour daily full refresh across all 7 real Windows sections (driven by AgentLoop's own 24h
@@ -475,8 +494,7 @@ fn verify_inventory_delivery_with(
         st.chunks_received.clear();
         st.server_now_ms = st.server_now_ms.saturating_add(86_400_000 + 60_000);
     }
-    transport.next_min_acks = 7;
-    let _ = agent.step(&mut driver, &mut transport);
+    run_session(&mut agent, &mut driver, &mut transport, 7)?;
 
     let (daily_refresh_unchanged, daily_refresh_history_duplicates, multi_chunk_stopped_at_chunk_0) = {
         let st = server_state.lock().map_err(|_| "lock poisoned".to_owned())?;

@@ -1008,10 +1008,10 @@ fn p1_6g_pr_141_tm_16_drop_of_runner_kills_entire_process_tree_via_job_object_ki
 
     storage.ensure_dir("jobs/drop-tree").expect("ensure_dir");
     let body = r#"
-$p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d /c ping -n 60 127.0.0.1 >nul' -NoNewWindow -PassThru
+$p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d /c ping -n 90 127.0.0.1 >nul' -NoNewWindow -PassThru
 Write-Output "DROP_GPID=$($p.Id)"
 [Console]::Out.Flush()
-Start-Sleep -Seconds 60
+Start-Sleep -Seconds 90
 "#;
     write_atomic(&storage, "jobs/drop-tree/script", body.as_bytes(), &OsRandom).expect("write script");
 
@@ -1024,13 +1024,14 @@ Start-Sleep -Seconds 60
             args: Vec::new(),
             env: BTreeMap::new(),
             stdin: None,
-            timeout_s: 45,
+            timeout_s: 90,
             output_cap_bytes: 65_536,
         })
         .expect("spawn");
     let child_pid = runner.child_pid(handle).expect("child pid");
 
-    let deadline = Instant::now() + Duration::from_secs(40);
+    // Cold Windows PowerShell 5.1 startup on 4-core Windows Server CI runners can exceed 40s.
+    let deadline = Instant::now() + Duration::from_secs(75);
     let mut gpid = None;
     let mut out_bytes = Vec::new();
     let mut early_exit = None;
