@@ -1346,3 +1346,141 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
     assert!(storage.read_file(&format!("jobs/{cmd_job_id}/params.bin"), 4096).is_err());
     assert!(storage.read_file(&format!("jobs/{cmd_job_id}/script"), 4096).is_err());
 }
+
+#[test]
+fn p1_6d_hardware_and_os_collectors_produce_valid_canonical_independent_hashed_sections() {
+    use ownrmm_proto::encoding::OsFamily;
+    use ownrmm_proto::inventory::{INVENTORY_MAX_SECTION_BYTES, ObservationStatus};
+
+    use super::inventory::{collect_hardware_and_os, collect_hardware_inventory, collect_os_inventory};
+    use crate::os::inventory_parse::{
+        D9_CAPABILITY_KEYS, contains_product_key_pattern, finalize_hardware_section, finalize_os_section,
+    };
+
+    let fixed_boot_ms: u64 = 1_700_000_000_000;
+
+    // First cycle warms one-time Windows COM/RPC runtime thread-pool initialization; then measure steady-state handles.
+    let (hw1, os1) = collect_hardware_and_os(fixed_boot_ms);
+    let handles_before = current_process_handle_count().expect("handle count before");
+    let hw2 = collect_hardware_inventory();
+    let os2 = collect_os_inventory(fixed_boot_ms);
+    let handles_after = current_process_handle_count().expect("handle count after");
+
+    let f_hw1 = finalize_hardware_section(hw1.clone()).expect("hardware 1 finalizes cleanly (IN-5..IN-8)");
+    let f_hw2 = finalize_hardware_section(hw2).expect("hardware 2 finalizes cleanly");
+    let f_os1 = finalize_os_section(os1.clone()).expect("os 1 finalizes cleanly (IN-5..IN-8)");
+    let f_os2 = finalize_os_section(os2).expect("os 2 finalizes cleanly");
+
+    // Independent caps and domain-separated hashes (IN-6, IN-8).
+    assert!(f_hw1.canonical_bytes.len() <= INVENTORY_MAX_SECTION_BYTES);
+    assert!(f_os1.canonical_bytes.len() <= INVENTORY_MAX_SECTION_BYTES);
+    assert_ne!(f_hw1.section_sha256, f_os1.section_sha256);
+
+    // Back-to-back collections must produce identical canonical bytes and hashes (no volatile churn, IN-1).
+    assert_eq!(f_hw1.section_sha256, f_hw2.section_sha256, "hardware canonical hash drifted across back-to-back runs");
+    assert_eq!(f_os1.section_sha256, f_os2.section_sha256, "os canonical hash drifted across back-to-back runs");
+
+    // Core hardware facts must populate cleanly on any Windows 10/11/Server host.
+    let cpu = hw1.cpu.value.as_ref().expect("cpu observed on Windows");
+    assert!(cpu.physical_cores >= 1);
+    assert!(cpu.logical_cores >= cpu.physical_cores);
+    let mem = hw1.memory.value.as_ref().expect("memory observed on Windows");
+    assert!(mem.total_kib > 0);
+    let vols = hw1.volumes.value.as_ref().expect("volumes observed on Windows");
+    assert!(vols.iter().any(|v| v.mount.eq_ignore_ascii_case(r"C:\")), "C:\\ missing from volumes: {vols:?}");
+    assert!(hw1.firmware.value.is_some(), "firmware must be observed");
+
+    // Core OS facts and all 7 D-9 / PR-67 capability flags must populate cleanly.
+    assert!(!os1.hostname.is_empty());
+    assert_eq!(os1.os.family, OsFamily::Windows);
+    assert!(!os1.os.build.is_empty(), "Windows CurrentBuildNumber should be populated");
+    assert!(!os1.os.edition.is_empty(), "Windows EditionID should be populated");
+    assert_eq!(os1.boot_time_ms.status, ObservationStatus::Ok);
+    assert_eq!(os1.boot_time_ms.value, Some(fixed_boot_ms));
+    assert!(os1.join.value.is_some(), "directory join must be observed");
+    assert!(os1.pending_reboot.value.is_some(), "pending reboot must be observed");
+    assert_eq!(os1.capabilities.len(), D9_CAPABILITY_KEYS.len());
+    for key in D9_CAPABILITY_KEYS {
+        assert!(os1.capabilities.contains_key(key), "missing D-9 capability `{key}`");
+    }
+    assert!(os1.capabilities["conpty"].available, "Windows 10 1809+ / Server 2019+ must report conpty available");
+    assert!(os1.capabilities["ps_version"].available, "Windows PowerShell 5.1 must report available");
+    assert!(
+        os1.capabilities["ps_version"].value.as_deref().is_some_and(|v| v.starts_with("5.")),
+        "ps_version should report 5.x, got {:?}",
+        os1.capabilities["ps_version"]
+    );
+
+    // IN-12 privacy check: no 5x5 product key pattern or recovery password label appears in serialized JSON.
+    let hw_json = String::from_utf8_lossy(&f_hw1.canonical_bytes);
+    let os_json = String::from_utf8_lossy(&f_os1.canonical_bytes);
+    assert!(!contains_product_key_pattern(&os_json), "product key leaked into os inventory");
+    assert!(!hw_json.contains("NumericalPassword"), "BitLocker recovery key leaked into hardware inventory");
+
+    // Verify steady-state handle count stability across standalone hardware + os collections (no COM/Win32 leaks).
+    assert!(
+        handles_after <= handles_before.saturating_add(32),
+        "unexpected handle growth during inventory collection: before={handles_before}, after={handles_after}"
+    );
+}
+
+#[test]
+fn p1_6d_in_3_registry_and_wmi_errors_map_explicitly_to_not_applicable_and_unavailable() {
+    use super::registry::{hklm_key_exists, read_hklm_string};
+    use super::wmi::{DEFAULT_WMI_TIMEOUT, WmiError, query_rows};
+
+    // Absent registry keys/values return Ok(false) / Ok(None), never panicking or fabricating data.
+    assert_eq!(hklm_key_exists(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_P16d"), Ok(false));
+    assert_eq!(read_hklm_string(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_P16d", "MissingValue"), Ok(None));
+
+    // Nonexistent WMI namespace and class classify explicitly as `WmiError::NotApplicable` (D-9, IN-3).
+    let ns_err = query_rows(
+        r"root\OwnRMM_NonExistent_Namespace_P16d",
+        "SELECT * FROM FakeClass",
+        &["Name"],
+        1,
+        DEFAULT_WMI_TIMEOUT,
+    )
+    .expect_err("nonexistent WMI namespace must fail");
+    assert_eq!(ns_err, WmiError::NotApplicable);
+
+    let class_err =
+        query_rows(r"root\cimv2", "SELECT * FROM OwnRMM_NonExistent_Class_P16d", &["Name"], 1, DEFAULT_WMI_TIMEOUT)
+            .expect_err("nonexistent WMI class must fail");
+    assert_eq!(class_err, WmiError::NotApplicable);
+}
+
+#[test]
+fn p1_6d_driver_hello_and_telemetry_report_real_windows_os_and_capabilities() {
+    let dir = TempTestDir::new("driver-inv");
+    let state_dir = dir.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open storage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(state_dir.join("keys")).expect("open keys");
+    let signal = Arc::new(ServiceSignal::new().expect("signal"));
+    let driver = WindowsAgentDriver::new(
+        storage,
+        keys,
+        state_dir.join("logs").join("agent.log"),
+        state_dir.join("enroll.token"),
+        signal,
+    );
+
+    let os_info = driver.os_info();
+    assert!(!os_info.build.is_empty(), "driver.os_info() must populate real build number");
+    assert!(!os_info.edition.is_empty(), "driver.os_info() must populate real edition");
+
+    let caps = driver.capabilities();
+    assert_eq!(caps.len(), 7);
+    assert!(caps["conpty"].available);
+    assert!(caps["ps_version"].available);
+    for (name, cap) in &caps {
+        assert_ne!(
+            cap.detail.as_deref(),
+            Some("not probed before P1.6d"),
+            "capability `{name}` still holds placeholder detail"
+        );
+    }
+
+    let telemetry = driver.telemetry();
+    assert!(telemetry.mem_total_kib > 0);
+}

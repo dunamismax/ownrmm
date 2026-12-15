@@ -43,6 +43,7 @@ use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy, TransportConfig};
 use ownrmm_proto::channel::{Capability, OsInfo, Timezone};
 use ownrmm_proto::encoding::{Sha256Hex, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::inventory::InventorySection;
 use ownrmm_proto::job::Interpreter;
 
 /// Agent version compiled into this binary (`PR-17`).
@@ -86,6 +87,7 @@ enum Command {
     Service(ServiceRunArgs),
     VerifyCustody { service_name: String, state_dir: Option<PathBuf>, exe_path: Option<PathBuf> },
     VerifyScripts { state_dir: PathBuf, require_session_0: bool, allow_temp_ancestors: bool },
+    CollectInventory { sections: Vec<InventorySection> },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -233,6 +235,7 @@ where
         "service" => parse_service_run_args(iter),
         "verify-custody" => parse_verify_custody_args(iter),
         "verify-scripts" => parse_verify_scripts_args(iter),
+        "collect-inventory" => parse_collect_inventory_args(iter),
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -429,6 +432,39 @@ where
         }
     }
     Ok(Command::VerifyScripts { state_dir, require_session_0, allow_temp_ancestors })
+}
+
+fn parse_collect_inventory_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut sections: Vec<InventorySection> = Vec::new();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--section" => {
+                let val = iter.next().ok_or_else(|| "--section requires `hardware`, `os`, or `all`".to_owned())?;
+                if val == "all" {
+                    for s in [InventorySection::Hardware, InventorySection::Os] {
+                        if !sections.contains(&s) {
+                            sections.push(s);
+                        }
+                    }
+                } else {
+                    let parsed =
+                        InventorySection::parse(&val).ok_or_else(|| format!("unknown inventory section: {val}"))?;
+                    if !sections.contains(&parsed) {
+                        sections.push(parsed);
+                    }
+                }
+            }
+            other => return Err(format!("unknown `collect-inventory` option: {other}")),
+        }
+    }
+    if sections.is_empty() {
+        sections.push(InventorySection::Hardware);
+        sections.push(InventorySection::Os);
+    }
+    Ok(Command::CollectInventory { sections })
 }
 
 fn run_probe() -> ExitCode {
@@ -863,6 +899,7 @@ fn print_usage() {
          \townrmm-agent service [--state-dir <dir>] [--service-name <name>]\n\
          \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
          \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
+         \townrmm-agent collect-inventory [--section hardware|os|all]\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
 }
@@ -971,6 +1008,27 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Command::CollectInventory { sections }) => match os::collect_inventory(&sections) {
+            Ok(results) => {
+                let mut parts = Vec::with_capacity(results.len());
+                for item in results {
+                    let data_json = String::from_utf8_lossy(&item.canonical_bytes);
+                    parts.push(format!(
+                        "{{\"section\":\"{}\",\"section_sha256\":\"{}\",\"total_bytes\":{},\"chunk_count\":{},\"data\":{data_json}}}",
+                        item.section.as_str(),
+                        item.section_sha256,
+                        item.canonical_bytes.len(),
+                        item.chunk_count,
+                    ));
+                }
+                println!("[{}]", parts.join(","));
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
         Err(message) => {
             eprintln!("error: {message}");
             print_usage();
@@ -1114,5 +1172,17 @@ mod tests {
 
         // Reject malformed service name with spaces or quotes.
         assert!(parse_args(vec!["start".to_owned(), "--service-name".to_owned(), "bad name".to_owned()]).is_err());
+
+        // `collect-inventory` defaults to hardware + os, accepts explicit sections, and rejects unknown flags.
+        assert_eq!(
+            parse_args(vec!["collect-inventory".to_owned()]),
+            Ok(Command::CollectInventory { sections: vec![InventorySection::Hardware, InventorySection::Os] })
+        );
+        assert_eq!(
+            parse_args(vec!["collect-inventory".to_owned(), "--section".to_owned(), "hardware".to_owned()]),
+            Ok(Command::CollectInventory { sections: vec![InventorySection::Hardware] })
+        );
+        assert!(parse_args(vec!["collect-inventory".to_owned(), "--section".to_owned(), "bogus".to_owned()]).is_err());
+        assert!(parse_args(vec!["collect-inventory".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
     }
 }

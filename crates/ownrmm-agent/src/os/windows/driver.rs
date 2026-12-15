@@ -22,7 +22,6 @@ use ownrmm_agent_core::os::{
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::VerifiedPolicy;
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone};
-use ownrmm_proto::encoding::{Arch, OsFamily};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::job::Interpreter;
 use windows_sys::Win32::Foundation::{
@@ -32,11 +31,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteFileW, FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
     FlushFileBuffers, GetDiskFreeSpaceExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
 };
-use windows_sys::Win32::System::SystemInformation::{
-    ComputerNameDnsHostname, GetComputerNameExW, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
-};
+use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
-use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
 use super::acl::{
     AclPolicy, CustodyError, OwnedSecurityDescriptor, SDDL_STATE_DIR, handle_is_reparse_point, map_win32_error,
@@ -44,6 +40,10 @@ use super::acl::{
 };
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, path_to_wide_null, secure_zero, to_wide_null};
+use super::inventory::{
+    collect_pending_reboot, probe_windows_capabilities, read_windows_hello_os_info, read_windows_hostname,
+    read_windows_timezone_detailed,
+};
 use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
 
@@ -343,36 +343,6 @@ impl WindowsAgentDriver {
     }
 }
 
-fn read_windows_hostname() -> String {
-    let mut len: u32 = 256;
-    let mut buf = vec![0u16; len as usize];
-    // SAFETY: `buf` has length `len`; `GetComputerNameExW` writes UTF-16 hostname without trailing NUL into `len`.
-    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
-    if ok != 0 && len > 0 {
-        let trimmed = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-        let clean = trimmed.trim();
-        if !clean.is_empty() && clean.len() <= 255 {
-            return clean.to_owned();
-        }
-    }
-    "windows-host".to_owned()
-}
-
-fn read_windows_timezone() -> Timezone {
-    let mut tzi: TIME_ZONE_INFORMATION = unsafe { mem::zeroed() };
-    // SAFETY: `tzi` is a valid output buffer for `GetTimeZoneInformation`.
-    let mode = unsafe { GetTimeZoneInformation(&mut tzi) };
-    // Windows `Bias` is defined as `UTC = local + Bias` (minutes), so `utc_offset_s = -(Bias + active_bias) * 60`.
-    let extra_bias: i64 = match mode {
-        1 => i64::from(tzi.StandardBias),
-        2 => i64::from(tzi.DaylightBias),
-        _ => 0,
-    };
-    let total_min = i64::from(tzi.Bias).saturating_add(extra_bias);
-    let offset_s = total_min.saturating_mul(-60).clamp(-86_400, 86_400);
-    Timezone { iana: None, utc_offset_s: i32::try_from(offset_s).unwrap_or(0) }
-}
-
 fn read_windows_telemetry(mono: &WindowsMonotonicClock) -> HostTelemetry {
     let uptime_s = mono.now_ms() / 1_000;
     let mut mem_status: MEMORYSTATUSEX = unsafe { mem::zeroed() };
@@ -398,7 +368,9 @@ fn read_windows_telemetry(mono: &WindowsMonotonicClock) -> HostTelemetry {
         }
     }
 
-    HostTelemetry { uptime_s, cpu_permille: 0, mem_total_kib, mem_used_kib, disks, pending_reboot: false }
+    let pending_reboot = collect_pending_reboot().value.is_some_and(|p| p.required);
+
+    HostTelemetry { uptime_s, cpu_permille: 0, mem_total_kib, mem_used_kib, disks, pending_reboot }
 }
 
 fn read_protected_enroll_token(path: &Path) -> Option<EnrollmentToken> {
@@ -479,12 +451,8 @@ fn erase_protected_enroll_token(path: &Path) {
 }
 
 #[cfg(target_arch = "aarch64")]
-const WINDOWS_ARCH: Arch = Arch::Aarch64;
-#[cfg(target_arch = "aarch64")]
 const WINDOWS_TARGET: &str = "aarch64-pc-windows-msvc";
 
-#[cfg(not(target_arch = "aarch64"))]
-const WINDOWS_ARCH: Arch = Arch::X86_64;
 #[cfg(not(target_arch = "aarch64"))]
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 
@@ -522,14 +490,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn os_info(&self) -> OsInfo {
-        OsInfo {
-            family: OsFamily::Windows,
-            name: "Windows".to_owned(),
-            version: "10.0".to_owned(),
-            build: String::new(),
-            edition: String::new(),
-            arch: WINDOWS_ARCH,
-        }
+        read_windows_hello_os_info()
     }
 
     fn agent_target(&self) -> String {
@@ -537,7 +498,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn timezone(&self) -> Timezone {
-        read_windows_timezone()
+        read_windows_timezone_detailed()
     }
 
     fn boot_time_ms(&self) -> u64 {
@@ -545,14 +506,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn capabilities(&self) -> BTreeMap<String, Capability> {
-        let mut caps = BTreeMap::new();
-        for name in ["conpty", "ps_version", "defender_modern", "security_center2", "wua_com", "bitlocker", "tpm"] {
-            caps.insert(
-                name.to_owned(),
-                Capability { available: false, value: None, detail: Some("not probed before P1.6d".to_owned()) },
-            );
-        }
-        caps
+        probe_windows_capabilities(None, None)
     }
 
     fn policy_schemas(&self) -> BTreeMap<String, u16> {

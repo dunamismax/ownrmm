@@ -4,6 +4,7 @@
 //! under `crates/ownrmm-agent/src/os/`. `main.rs` calls only the portable types and functions exported here.
 
 pub mod config;
+pub mod inventory_parse;
 pub mod process_env;
 pub mod service_path;
 pub mod throttle;
@@ -14,8 +15,10 @@ pub mod windows;
 use std::path::{Path, PathBuf};
 
 use ownrmm_proto::encoding::Version;
+use ownrmm_proto::inventory::InventorySection;
 
 use self::config::ServiceConfig;
+use self::inventory_parse::FinalizedSection;
 
 /// Default Windows service name (`OwnRMMAgent`).
 pub const DEFAULT_SERVICE_NAME: &str = "OwnRMMAgent";
@@ -167,6 +170,10 @@ pub fn self_check_portable() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let _ = process_env::build_unicode_environment_block(&base_env, &std::collections::BTreeMap::new())
         .map_err(|e| e.to_string())?;
+    let caps = inventory_parse::sanitize_capabilities(std::collections::BTreeMap::new());
+    if caps.len() != inventory_parse::D9_CAPABILITY_KEYS.len() {
+        return Err("D-9 capability set incomplete in portable self-check".to_owned());
+    }
     Ok(())
 }
 
@@ -290,4 +297,53 @@ pub fn verify_scripts(
     _check_ancestors_admin_only: bool,
 ) -> Result<ScriptVerifyReport, String> {
     Err("`verify-scripts` is supported only on Windows".to_owned())
+}
+
+/// Collects, canonicalizes, validates, and hashes the requested Windows inventory sections (`P1.6d`).
+#[cfg(windows)]
+pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedSection>, String> {
+    use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
+
+    let want_hw = sections.contains(&InventorySection::Hardware);
+    let want_os = sections.contains(&InventorySection::Os);
+    for &section in sections {
+        if !matches!(section, InventorySection::Hardware | InventorySection::Os) {
+            return Err(format!(
+                "inventory section `{}` is not yet implemented on Windows (P1.6d Session 1 covers `hardware` and `os`)",
+                section.as_str()
+            ));
+        }
+    }
+    let mono = windows::driver::WindowsMonotonicClock;
+    let boot_time_ms = SystemWallClock.unix_ms().saturating_sub(mono.now_ms());
+
+    let mut out = Vec::new();
+    match (want_hw, want_os) {
+        (true, true) => {
+            let (hw, os) = windows::inventory::collect_hardware_and_os(boot_time_ms);
+            for &section in sections {
+                match section {
+                    InventorySection::Hardware => out.push(inventory_parse::finalize_hardware_section(hw.clone())?),
+                    InventorySection::Os => out.push(inventory_parse::finalize_os_section(os.clone())?),
+                    _ => {}
+                }
+            }
+        }
+        (true, false) => {
+            let hw = windows::inventory::collect_hardware_inventory();
+            out.push(inventory_parse::finalize_hardware_section(hw)?);
+        }
+        (false, true) => {
+            let os = windows::inventory::collect_os_inventory(boot_time_ms);
+            out.push(inventory_parse::finalize_os_section(os)?);
+        }
+        (false, false) => {}
+    }
+    Ok(out)
+}
+
+/// Collects native inventory sections (unsupported on non-Windows platforms before Phase 8).
+#[cfg(not(windows))]
+pub fn collect_inventory(_sections: &[InventorySection]) -> Result<Vec<FinalizedSection>, String> {
+    Err("`collect-inventory` is supported only on Windows in 1.0 (macOS/Linux arrive in Phase 8)".to_owned())
 }

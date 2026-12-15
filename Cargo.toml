@@ -103,26 +103,37 @@ rustls = { version = "=0.23.49", default-features = false, features = ["std", "a
 webpki-roots = "=1.0.12"
 # Windows operating-system bindings for the Windows agent service, ACL/custody
 # verification, DPAPI device-key protection, Session 0 Job Object process/pipe
-# containment, and handle/socket inspection (P1.6c, P1.6g, D-11, TM-9, TM-16,
-# TM-39, TM-40, TM-49). Used solely under `[target.'cfg(windows)'.dependencies]`
-# in `ownrmm-agent`; already present in Cargo.lock alongside `windows-link` (MIT OR Apache-2.0).
+# containment, handle/socket inspection, and hardware/OS inventory collection
+# (P1.6c, P1.6d, P1.6g, D-9, D-11, TM-9, TM-16, TM-39, TM-40, TM-49). Used
+# solely under `[target.'cfg(windows)'.dependencies]` in `ownrmm-agent`; already
+# present in Cargo.lock alongside `windows-link` (MIT OR Apache-2.0).
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Rpc",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_TpmBaseServices",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Wmi",
 ] }
 
 # Build-time and test-only: never in a release build of the agent.
