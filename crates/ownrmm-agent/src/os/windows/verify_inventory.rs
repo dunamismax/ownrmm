@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use ownrmm_agent_core::agent::{
     AgentLoop, AgentLoopConfig, ChannelEvent, ChannelSession, ChannelTransport, LoopStep, OpenedChannel,
 };
-use ownrmm_agent_core::clock::{MonotonicClock, RandomSource, ServerTimeEstimator};
+use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, ServerTimeEstimator};
 use ownrmm_agent_core::inventory::{INVENTORY_STATE_PATH, InventoryStore, RecordOutcome};
 use ownrmm_agent_core::os::AgentDriver;
+use ownrmm_agent_core::store::write_atomic;
 use ownrmm_agent_core::transport::{EnrollResult, TransportError};
 use ownrmm_proto::channel::{AgentFrame, Framed, HeartbeatAck, ServerFrame, Welcome, decode_agent_frame};
 use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
@@ -364,8 +365,9 @@ fn verify_inventory_delivery_with(
 
     let token_path = state_dir.join("enroll.token");
     let token = EnrollmentToken::from_random(&[0x42u8; 32]);
-    std::fs::write(&token_path, token.expose().as_bytes())
-        .map_err(|e| format!("failed to write temporary enroll token: {e}"))?;
+    // Write `enroll.token` through `WindowsStorage` so it gets `SE_DACL_PROTECTED` (`AclPolicy::ProtectedState`).
+    write_atomic(&storage, "enroll.token", token.expose().as_bytes(), &OsRandom)
+        .map_err(|e| format!("failed to write protected enroll token: {e}"))?;
 
     let signal = Arc::new(ServiceSignal::new().map_err(|e| format!("ServiceSignal::new failed: {e}"))?);
     let mut driver = WindowsAgentDriver::new(storage, keys, logs_dir.join("agent.log"), token_path, signal);
