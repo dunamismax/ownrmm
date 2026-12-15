@@ -362,6 +362,7 @@ pub(crate) async fn run_expiry_sweep_once(state: &Shared) -> Result<ExpirySweepR
                         } else {
                             report.lost = report.lost.saturating_add(1);
                         }
+                        state.output_hub.notify_job_ended(scope.tenant(), &claimed.id);
                         if let Some(job) = pre
                             && matches!(
                                 job.state,

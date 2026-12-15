@@ -61,7 +61,7 @@ fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
         .ok_or(Refusal::NotFound)
 }
 
-const fn map_job_state(state: DbJobState) -> JobState {
+pub(crate) const fn map_job_state(state: DbJobState) -> JobState {
     match state {
         DbJobState::Queued => JobState::Queued,
         DbJobState::Sent => JobState::Sent,
@@ -142,7 +142,7 @@ fn job_info(rec: JobRecord) -> JobInfo {
     }
 }
 
-fn job_output_piece(chunk: JobOutputChunk) -> JobOutputPiece {
+pub(crate) fn job_output_piece(chunk: JobOutputChunk) -> JobOutputPiece {
     JobOutputPiece {
         id: chunk.id,
         offset_bytes: chunk.offset_bytes,
@@ -327,7 +327,7 @@ fn fingerprint_ad_hoc_run(
 
 /// Determines whether a technician could have started `job`: must reference a tenant or global script
 /// version that is approved for technicians (MT-70, MT-88).
-async fn technician_could_start_job(tx: &mut TenantTx, job: &JobRecord) -> Result<bool, ownrmm_db::Error> {
+pub(crate) async fn technician_could_start_job(tx: &mut TenantTx, job: &JobRecord) -> Result<bool, ownrmm_db::Error> {
     if let Some(version_id) = &job.tenant_script_version {
         return Ok(tx.tenant_script_version(version_id).await?.is_some_and(|v| v.approved_for_technicians));
     }
@@ -921,10 +921,13 @@ async fn try_cancel(
 
     let updated = change.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     let channels = state.channels.clone();
+    let output_hub = state.output_hub.clone();
+    let tenant_for_stream = cleared.scope()?.tenant().clone();
     let device_for_wire = updated.device.clone();
     let job_for_wire = updated.id.clone();
     let expires_ms = updated.expires_ms;
     let received = updated.output_kept_bytes;
+    let now_final = updated.state.is_final();
     change
         .commit_then(state, move || {
             // PR-156 item 4: send owed `job.cancel` followed by its reminder in the commit step if the
@@ -934,7 +937,11 @@ async fn try_cancel(
                     .send_frame(&device_for_wire, ServerFrame::JobCancel(JobRef { job_id: job_for_wire.clone() }));
                 let _ = channels.send_frame(
                     &device_for_wire,
-                    ServerFrame::JobOffer(JobOffer::Reminder(Reminder { job_id: job_for_wire, expires_ms, received })),
+                    ServerFrame::JobOffer(JobOffer::Reminder(Reminder {
+                        job_id: job_for_wire.clone(),
+                        expires_ms,
+                        received,
+                    })),
                 );
             }
             // PR-156 item 1 / PR-145: cancelling a `sent`/`acknowledged` job before grant frees one
@@ -943,12 +950,15 @@ async fn try_cancel(
             if slot_freed {
                 let _ = channels.wake_device(&device_for_wire);
             }
+            if now_final {
+                output_hub.notify_job_ended(&tenant_for_stream, &job_for_wire);
+            }
         })
         .await?;
     Ok(respond::body(StatusCode::OK, &CancelJobResponse { job: job_info(updated), cancel_owed, changed }))
 }
 
-fn parse_from_offset(query: Option<&str>) -> Result<u64, Refusal> {
+pub(crate) fn parse_from_offset(query: Option<&str>) -> Result<u64, Refusal> {
     let Some(query) = query.filter(|q| !q.is_empty()) else {
         return Ok(0);
     };

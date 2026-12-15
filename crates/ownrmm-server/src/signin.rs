@@ -46,6 +46,7 @@ use crate::ratelimit::{Decision, Limiter};
 use crate::respond::{self, Refusal};
 use crate::session::{Signed, Token, clear_cookie, database_refusal};
 use crate::state::{AppState, Listener, Shared};
+use crate::stream::StreamRevocation;
 use crate::tenants::api_role;
 use crate::turns::{Kept, Turn};
 
@@ -573,7 +574,13 @@ async fn try_sign_out(state: &Shared, signed: &Signed) -> Result<Response, Refus
         let actor = AuditActor::Operator(operator.clone());
         change.tx.audit(record(now_ms, actor, "operator.sign_out", Some(operator), &detail));
     }
-    change.commit(state).await?;
+    let output_hub = state.output_hub.clone();
+    let close_session = signed.session.id.clone();
+    change
+        .commit_then(state, move || {
+            output_hub.revoke_session(&close_session, StreamRevocation::Unauthenticated);
+        })
+        .await?;
     let mut response = respond::no_content();
     response.headers_mut().insert(SET_COOKIE, clear_cookie());
     Ok(response)

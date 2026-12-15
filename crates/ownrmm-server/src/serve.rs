@@ -26,6 +26,7 @@ use crate::room::Stage;
 use crate::routes;
 use crate::scheduler;
 use crate::state::{AppState, Bounds, Listener, build_revision};
+use crate::stream::OutputHub;
 use crate::turns::Turns;
 
 /// Why the server did not start.
@@ -80,6 +81,7 @@ pub struct Running {
     log: Log,
     drain_timeout: Duration,
     turns: Arc<Turns>,
+    output_hub: Arc<OutputHub>,
     #[cfg(test)]
     pub(crate) state: AppState,
 }
@@ -233,6 +235,7 @@ pub(crate) async fn start_with_routes(
         log,
         drain_timeout: bounds.drain_timeout,
         turns: state.0.turns.clone(),
+        output_hub: state.0.output_hub.clone(),
         #[cfg(test)]
         state,
     })
@@ -254,9 +257,11 @@ impl Running {
             log,
             drain_timeout,
             turns,
+            output_hub,
             ..
         } = self;
         let _ = closing.send(true);
+        output_hub.stop();
         let _ = scheduler_stop.send(true);
         // A request that waits for its operator's turn is answered now: a drain is for what is in flight.
         turns.stop();

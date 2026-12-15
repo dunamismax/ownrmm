@@ -459,6 +459,19 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Rewrites `output_retention_days` on a tenant's settings row to test retention purging (`Q-11`).
+    ///
+    /// # Panics
+    ///
+    /// If the update fails or matches no row.
+    pub async fn set_output_retention_days(&self, tenant: &ownrmm_proto::encoding::Id, days: i32) {
+        let statement = format!(
+            "UPDATE app.tenant_settings SET output_retention_days = {days} WHERE tenant_id = '{}'",
+            tenant.as_str(),
+        );
+        self.change_one_row(statement).await;
+    }
+
     /// Rewrites `secret_key_version` on a job row to test unreadable sealed secrets (`PR-148`).
     ///
     /// # Panics

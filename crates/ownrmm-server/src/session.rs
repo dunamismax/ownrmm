@@ -161,6 +161,12 @@ impl Limits {
     pub fn proof_window_ms(self) -> u64 {
         self.step_up_window_ms
     }
+
+    /// How long a session may sit idle before ending (Q-45).
+    #[must_use]
+    pub(crate) const fn idle_ms(self) -> u64 {
+        self.idle_ms
+    }
 }
 
 /// A request that carries a live session: the session, its operator as the database read them when the

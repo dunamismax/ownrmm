@@ -1425,6 +1425,23 @@ fn pr_86_pr_87_pr_129_output_chunks_monotonic_cap_and_server_computed_hash() {
             .expect("dup chunk"),
             JobOutputOutcome::Duplicate { received: 6 }
         );
+        // PR-87: a lower-offset piece whose end would pass `output_cap_bytes` (16) is `Invalid`, not `Duplicate`.
+        assert_eq!(
+            tx.append_job_output(
+                &device,
+                &new_id(709),
+                &JobOutput {
+                    job_id: new_id(1),
+                    stream: Stream::Stdout,
+                    offset: 4,
+                    data: Bytes(b"0123456789abcdef".to_vec()), // 4 + 16 = 20 > 16
+                },
+                now + 3
+            )
+            .await
+            .expect("lower-offset over-cap chunk"),
+            JobOutputOutcome::Invalid
+        );
         tx.commit().await.expect("c");
 
         let mut tx = scope.begin(&db).await.expect("tx");

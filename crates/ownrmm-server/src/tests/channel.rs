@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ownrmm_db::maintenance::verify_audit_chains;
 use ownrmm_db::{ArchiveOutcome, Hold, RevokedDevice, TenantScope};
-use ownrmm_proto::api::{CreatedEnrollmentToken, SiteInfo};
+use ownrmm_proto::api::{CreatedEnrollmentToken, OPERATOR_STREAM_SUBPROTOCOL, SiteInfo};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::channel::{
     AgentFrame, AgentInfo, Auth, Bye, ByeReason, Challenge, ErrorFrame, Framed, HandshakePayload, Heartbeat, Hello,
@@ -131,6 +131,88 @@ impl TestWsClient {
         client
     }
 
+    pub(super) async fn upgrade_operator(
+        addr: SocketAddr,
+        from: &str,
+        path: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> (Reply, Self) {
+        let mut stream =
+            tokio::time::timeout(PATIENCE, TcpStream::connect(addr)).await.expect("connect in time").expect("connect");
+        let _ = stream.set_nodelay(true);
+        let host = ORIGIN.strip_prefix("https://").unwrap_or(ORIGIN);
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             host: {host}\r\n\
+             x-ownrmm-proxy: {OPERATOR_MARK}\r\n\
+             x-ownrmm-client-address: {from}\r\n"
+        );
+        if let Some(origin) = origin {
+            req.push_str(&format!("origin: {origin}\r\n"));
+        }
+        if let Some(cookie) = cookie {
+            req.push_str(&format!("cookie: {cookie}\r\n"));
+        }
+        for (name, val) in extra_headers {
+            req.push_str(&format!("{name}: {val}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write upgrade");
+        stream.flush().await.expect("flush upgrade");
+
+        let mut head = Vec::new();
+        let read_head = async {
+            let mut one = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut one).await.expect("read head");
+                assert!(n > 0, "server closed before HTTP headers ended");
+                head.push(one[0]);
+            }
+        };
+        tokio::time::timeout(PATIENCE, read_head).await.expect("HTTP head in time");
+        let mut reply = parse(&head);
+        if reply.status != 101 {
+            let len: usize = reply.header("content-length").map_or(0, |v| v.parse().expect("content-length"));
+            if len > 0 {
+                let mut body = vec![0u8; len];
+                tokio::time::timeout(PATIENCE, stream.read_exact(&mut body))
+                    .await
+                    .expect("body in time")
+                    .expect("body");
+                let mut full = head;
+                full.extend_from_slice(&body);
+                reply = parse(&full);
+            }
+        }
+        (reply, Self { stream, buf: Vec::new(), pos: 0, mask_seed: 0x2468_ace0 })
+    }
+
+    pub(super) async fn connect_operator(addr: SocketAddr, from: &str, path: &str, cookie: &str) -> Self {
+        let (reply, client) = Self::upgrade_operator(
+            addr,
+            from,
+            path,
+            Some(cookie),
+            Some(ORIGIN),
+            &[
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", CLIENT_WS_KEY),
+                ("sec-websocket-protocol", OPERATOR_STREAM_SUBPROTOCOL),
+            ],
+        )
+        .await;
+        assert_eq!(reply.status, 101, "expected 101, got {} {}", reply.status, reply.text());
+        assert_eq!(reply.header("sec-websocket-accept"), Some(compute_accept_key(CLIENT_WS_KEY).as_str()));
+        assert_eq!(reply.header("sec-websocket-protocol"), Some(OPERATOR_STREAM_SUBPROTOCOL));
+        assert_eq!(reply.header("sec-websocket-extensions"), None, "no extensions");
+        assert_baseline_headers(&reply);
+        client
+    }
+
     fn next_mask(&mut self) -> [u8; 4] {
         self.mask_seed = self.mask_seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         self.mask_seed.to_be_bytes()
@@ -161,18 +243,31 @@ impl TestWsClient {
         self.stream.flush().await.expect("flush raw");
     }
 
+    pub(super) async fn send_fragment(&mut self, fin: bool, opcode: u8, payload: &[u8]) {
+        let frame = self.encode_masked_frame(fin, opcode, payload);
+        self.send_raw(&frame).await;
+    }
+
     pub(super) async fn send_text(&mut self, payload: &[u8]) {
         let frame = self.encode_masked_frame(true, 0x1, payload);
         self.send_raw(&frame).await;
     }
 
-    async fn send_binary(&mut self, payload: &[u8]) {
+    pub(super) async fn send_binary(&mut self, payload: &[u8]) {
         let frame = self.encode_masked_frame(true, 0x2, payload);
         self.send_raw(&frame).await;
     }
 
     pub(super) async fn send_ping(&mut self, payload: &[u8]) {
         let frame = self.encode_masked_frame(true, 0x9, payload);
+        self.send_raw(&frame).await;
+    }
+
+    pub(super) async fn send_close(&mut self, code: u16, reason: &str) {
+        let mut payload = Vec::with_capacity(2 + reason.len());
+        payload.extend_from_slice(&code.to_be_bytes());
+        payload.extend_from_slice(reason.as_bytes());
+        let frame = self.encode_masked_frame(true, 0x8, &payload);
         self.send_raw(&frame).await;
     }
 

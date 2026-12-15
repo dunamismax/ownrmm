@@ -20,7 +20,7 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, audit_log, channel, devices, enroll, enrollment_tokens, fleet, health, inventory, jobs, library,
-    operators, setup, signin, sites, tenants,
+    operators, setup, signin, sites, stream, tenants,
 };
 
 /// The methods a route may take.
@@ -318,6 +318,12 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output",
             action(Action::ReadJobOutput),
             jobs::output,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output/stream",
+            action(Action::ReadJobOutput),
+            stream::job_output_stream,
         ),
         // Fleet view across active tenants (MT-44, MT-100: super_admin uses x_sa_devices; others merge
         // sequentially over assigned active tenants under SeeDevices).

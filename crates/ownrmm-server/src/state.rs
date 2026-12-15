@@ -32,6 +32,7 @@ use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, 
 use crate::registry::ChannelRegistry;
 use crate::room::{Room, Stage};
 use crate::scheduler::JobScheduler;
+use crate::stream::OutputHub;
 use crate::turns::Turns;
 
 /// Which of the two listeners a request arrived on (D-16).
@@ -289,6 +290,23 @@ pub struct Bounds {
     pub job_listen_reconnect_initial: Duration,
     /// Maximum backoff before reconnecting the single dedicated `LISTEN` connection after repeated failures.
     pub job_listen_reconnect_max: Duration,
+    /// Maximum concurrent live operator streams server-wide (`MT-112`, `Q-100`: 64).
+    pub operator_streams_total: usize,
+    /// Maximum concurrent live operator streams per operator (`MT-112`, `Q-100`: 8).
+    pub operator_streams_per_operator: usize,
+    /// Maximum concurrent live operator streams per job (`MT-112`, `Q-100`: 16).
+    pub operator_streams_per_job: usize,
+    /// Bounded live output pieces buffered per operator stream before drop-to-catchup (`PR-90`, `MT-112`: 32).
+    pub operator_stream_queue: usize,
+    /// Bounded WebSocket write timeout per frame on an operator output stream (`MT-112`: 10 seconds).
+    pub operator_stream_write_timeout: Duration,
+    /// Maximum incoming client WebSocket frame size on a read-only operator stream (`MT-112`: 1,024 bytes).
+    pub operator_stream_max_client_frame_bytes: usize,
+    /// Maximum incoming WebSocket control frames (`Ping`/`Pong`) per 60 seconds per operator stream (`MT-112`: 30).
+    pub operator_stream_control_frames_per_minute: u32,
+    /// Fallback periodic `REPEATABLE READ` authority recheck interval for open operator streams
+    /// (`MT-112`, `Q-100`: 5 seconds).
+    pub stream_auth_recheck_interval: Duration,
 }
 
 impl Bounds {
@@ -424,6 +442,14 @@ impl Default for Bounds {
             job_dispatch_concurrency: 4,
             job_listen_reconnect_initial: Duration::from_millis(200),
             job_listen_reconnect_max: Duration::from_secs(5),
+            operator_streams_total: 64,
+            operator_streams_per_operator: 8,
+            operator_streams_per_job: 16,
+            operator_stream_queue: 32,
+            operator_stream_write_timeout: Duration::from_secs(10),
+            operator_stream_max_client_frame_bytes: 1_024,
+            operator_stream_control_frames_per_minute: 30,
+            stream_auth_recheck_interval: Duration::from_secs(5),
         }
     }
 }
@@ -494,6 +520,8 @@ pub(crate) struct Shared {
     pub(crate) presence: Arc<PresenceTracker>,
     /// Job dispatch scheduler, startup expiry gate, and per-tenant reconcile coordinator (PR-145, PR-146).
     pub(crate) scheduler: Arc<JobScheduler>,
+    /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
+    pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
     pub(crate) job_dispatch_slots: Arc<tokio::sync::Semaphore>,
     /// Test-only deterministic synchronization hook for proving `PR-134` revocation races.
@@ -502,6 +530,9 @@ pub(crate) struct Shared {
     /// Test-only deterministic synchronization hook for proving `P1.4e` cancel-vs-grant and restart races.
     #[cfg(test)]
     pub(crate) job_hook: std::sync::Mutex<Option<crate::channel::JobHook>>,
+    /// Test-only deterministic synchronization hook for proving `MT-112` upgrade-window withdrawal races.
+    #[cfg(test)]
+    pub(crate) stream_hook: std::sync::Mutex<Option<crate::stream::StreamHook>>,
     /// Test-only deterministic synchronization hook for proving enrollment vs revoke/archive races.
     #[cfg(test)]
     pub(crate) enroll_hook: std::sync::Mutex<Option<crate::enroll::EnrollHook>>,
@@ -637,11 +668,19 @@ impl AppState {
             ),
             presence: PresenceTracker::new(bounds.presence_flush_interval, bounds.presence_batch_max),
             scheduler: JobScheduler::new(),
+            output_hub: OutputHub::new(
+                bounds.operator_streams_total,
+                bounds.operator_streams_per_operator,
+                bounds.operator_streams_per_job,
+                bounds.operator_stream_queue,
+            ),
             job_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(bounds.job_dispatch_concurrency.max(1))),
             #[cfg(test)]
             handshake_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             job_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            stream_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             enroll_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -834,6 +873,16 @@ mod tests {
             (bounds.job_listen_reconnect_initial, bounds.job_listen_reconnect_max),
             (Duration::from_millis(200), Duration::from_secs(5))
         );
+        // `docs/spec/multi-tenancy.md`, MT-112; `docs/security.md`, section 6.
+        assert_eq!(
+            (bounds.operator_streams_total, bounds.operator_streams_per_operator, bounds.operator_streams_per_job),
+            (64, 8, 16)
+        );
+        assert_eq!(bounds.operator_stream_queue, 32);
+        assert_eq!(bounds.operator_stream_write_timeout, Duration::from_secs(10));
+        assert_eq!(bounds.operator_stream_max_client_frame_bytes, 1_024);
+        assert_eq!(bounds.operator_stream_control_frames_per_minute, 30);
+        assert_eq!(bounds.stream_auth_recheck_interval, Duration::from_secs(5));
     }
 
     #[test]
@@ -874,10 +923,16 @@ mod tests {
         let strangers = usize::try_from(bounds.sign_in_account.limit).unwrap_or(usize::MAX);
         assert!(bounds.turn_waiting_per_operator > 2 * strangers, "{strangers} sign-ins, twice over");
         assert!(bounds.turn_waiting >= bounds.turn_waiting_per_operator);
-        // A request that waits for a turn holds a connection to the operator listener. With every queue
-        // and every stage full, the listener still has connections to accept a request on.
+        // A request that waits for a turn or holds an open operator stream holds a connection to the
+        // operator listener. With every queue, stream and stage full, the listener still accepts.
         let held = bounds.operator_waiting + bounds.operator_bodies + bounds.operator_upgrades + bounds.turn_waiting;
         assert_eq!(held, 352);
-        assert!(held < bounds.operator_connections, "{held} of {}", bounds.operator_connections);
+        let held_with_streams = held + bounds.operator_streams_total;
+        assert_eq!(held_with_streams, 416);
+        assert!(
+            held_with_streams < bounds.operator_connections,
+            "{held_with_streams} of {}",
+            bounds.operator_connections
+        );
     }
 }

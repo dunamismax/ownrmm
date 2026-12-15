@@ -38,6 +38,7 @@ use crate::entropy::{new_id, random_bytes};
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
+use crate::stream::StreamRevocation;
 
 /// The name of the path parameter that names a route's operator.
 pub const OPERATOR_PARAMETER: &str = "operator_id";
@@ -349,7 +350,16 @@ async fn try_change(
     if changed.any() {
         tx.audit(change_record(now_ms, &actor, &id, &to, changed, sessions_ended, setup_token_ended));
     }
-    change.commit(state).await?;
+    let ends_sessions = changed.ends_sessions();
+    let output_hub = state.output_hub.clone();
+    let close_operator = id.clone();
+    change
+        .commit_then(state, move || {
+            if ends_sessions {
+                output_hub.revoke_operator(&close_operator, StreamRevocation::Unauthenticated);
+            }
+        })
+        .await?;
 
     let now = Operator {
         id,
@@ -423,8 +433,17 @@ async fn try_issue_setup_token(
             sessions_ended: 0,
         }
     };
+    let revoke_streams = methods.any();
+    let output_hub = state.output_hub.clone();
+    let close_operator = id.clone();
     tx.audit(setup_issue_record(AuditActor::Operator(actor), &token, &issued));
-    change.commit(state).await?;
+    change
+        .commit_then(state, move || {
+            if revoke_streams {
+                output_hub.revoke_operator(&close_operator, StreamRevocation::Unauthenticated);
+            }
+        })
+        .await?;
     let answer = IssuedSetupToken { setup_token: fresh.text, setup_expires_ms: token.expires_ms };
     Ok(respond::body(StatusCode::CREATED, &answer))
 }

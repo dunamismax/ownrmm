@@ -759,8 +759,9 @@ mod integration {
     use ownrmm_proto::api::{
         AccountFactors, ArchivedTenant, AuditEvent, CancelJobResponse, CreatedEnrollmentToken, CreatedJobs,
         CreatedOperator, CreatedScript, DeviceInfo, EnrollmentTokenInfo, IssuedSetupToken, JobInfo, JobOutputPage,
-        JobSummary, OperatorInfo, OsFamily, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp, ScriptInfo,
-        ScriptLibrary, ScriptVersionInfo, SessionInfo, SiteInfo, TenantInfo, TenantSummary,
+        JobOutputStreamFrame, JobSummary, OPERATOR_STREAM_SUBPROTOCOL, OperatorInfo, OsFamily, Page, PasskeyAlgorithm,
+        PasskeyInfo, PendingTotp, ScriptInfo, ScriptLibrary, ScriptVersionInfo, SessionInfo, SiteInfo, TenantInfo,
+        TenantSummary,
     };
     use ownrmm_proto::audit::{AuditActor, StoredEntry};
     use ownrmm_proto::encoding::{Id, b64_encode, sha256};
@@ -768,6 +769,7 @@ mod integration {
     use serde_json::json;
 
     use super::super::authenticator::{Authenticator, Fault};
+    use super::super::channel::TestWsClient;
     use super::super::world::{Account, World, actions, cookie_of};
     use super::super::*;
     use super::Cast;
@@ -1894,7 +1896,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 65] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 66] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1957,6 +1959,7 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output/stream"),
                 (Verb::Get, "/api/v1/fleet/devices"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
@@ -5262,6 +5265,87 @@ mod integration {
                             assert_eq!(r_app.status, 200);
                         }
                     }
+                }
+            }
+        }
+
+        // --- Route: GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output/stream (Action::ReadJobOutput) ---
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/output/stream");
+            walked_seen.insert((verb, tmpl));
+            let adhoc_stream = format!("/api/v1/tenants/{}/jobs/{}/output/stream", cast.tenant_a, primary_adhoc_job);
+            let app_stream = format!("/api/v1/tenants/{}/jobs/{}/output/stream", cast.tenant_a, primary_approved_job);
+            let ws_headers = [
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("sec-websocket-protocol", OPERATOR_STREAM_SUBPROTOCOL),
+            ];
+            let op_addr = world.server.running.operator;
+            let (unauth_reply, _) =
+                TestWsClient::upgrade_operator(op_addr, CLIENT, &adhoc_stream, None, Some(ORIGIN), &ws_headers).await;
+            assert_unauth(&unauth_reply, verb, tmpl);
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let (r_adhoc, mut ws_adhoc) = TestWsClient::upgrade_operator(
+                        op_addr,
+                        CLIENT,
+                        &adhoc_stream,
+                        Some(&s),
+                        Some(ORIGIN),
+                        &ws_headers,
+                    )
+                    .await;
+                    let (r_app, mut ws_app) = TestWsClient::upgrade_operator(
+                        op_addr,
+                        CLIENT,
+                        &app_stream,
+                        Some(&s),
+                        Some(ORIGIN),
+                        &ws_headers,
+                    )
+                    .await;
+                    match m.role_in_a {
+                        None => {
+                            assert_gate_refusal(&r_adhoc, GateExpect::NotFound, tmpl);
+                            assert_gate_refusal(&r_app, GateExpect::NotFound, tmpl);
+                        }
+                        Some(Role::Auditor) => {
+                            assert_gate_refusal(&r_adhoc, GateExpect::PermissionDenied, tmpl);
+                            assert_gate_refusal(&r_app, GateExpect::PermissionDenied, tmpl);
+                        }
+                        Some(Role::Technician) => {
+                            assert_gate_refusal(&r_adhoc, GateExpect::PermissionDenied, tmpl);
+                            assert_eq!(r_app.status, 101, "{tmpl} tech approved: {}", r_app.text());
+                            let raw = ws_app.expect_text().await;
+                            let frame: JobOutputStreamFrame = serde_json::from_slice(&raw).expect("stream frame");
+                            assert!(matches!(frame, JobOutputStreamFrame::CaughtUp { next_offset: 0, .. }));
+                            ws_app.send_close(1000, "").await;
+                            let _ = ws_app.recv().await;
+                        }
+                        Some(Role::SuperAdmin | Role::TenantAdmin) => {
+                            assert_eq!(r_adhoc.status, 101, "{tmpl} admin adhoc: {}", r_adhoc.text());
+                            let raw_a = ws_adhoc.expect_text().await;
+                            let frame_a: JobOutputStreamFrame = serde_json::from_slice(&raw_a).expect("stream frame");
+                            assert!(matches!(frame_a, JobOutputStreamFrame::CaughtUp { next_offset: 0, .. }));
+                            ws_adhoc.send_close(1000, "").await;
+                            let _ = ws_adhoc.recv().await;
+
+                            assert_eq!(r_app.status, 101, "{tmpl} admin approved: {}", r_app.text());
+                            let raw_b = ws_app.expect_text().await;
+                            let frame_b: JobOutputStreamFrame = serde_json::from_slice(&raw_b).expect("stream frame");
+                            assert!(matches!(frame_b, JobOutputStreamFrame::CaughtUp { next_offset: 0, .. }));
+                            ws_app.send_close(1000, "").await;
+                            let _ = ws_app.recv().await;
+                        }
+                    }
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
                 }
             }
         }

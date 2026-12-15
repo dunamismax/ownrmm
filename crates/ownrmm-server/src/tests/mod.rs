@@ -20,6 +20,7 @@ mod library_and_jobs;
 mod lifecycle;
 mod lifetime;
 mod operators;
+mod output_stream;
 mod passkeys;
 mod permissions;
 mod revoke_archive;

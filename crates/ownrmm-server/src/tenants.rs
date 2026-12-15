@@ -21,6 +21,7 @@ use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::signin::detail;
 use crate::state::{AppState, Listener, Shared};
+use crate::stream::StreamRevocation;
 
 /// A role as the API names it.
 pub(crate) fn api_role(role: Role) -> api::Role {
@@ -197,6 +198,10 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
             .map_err(failed)?
             .map(|held| ("tenant.role_remove", name(held), None)),
     };
+    let should_revoke_streams = made.is_some() && !matches!(role, Some(Role::TenantAdmin));
+    let output_hub = state.output_hub.clone();
+    let tenant_for_streams = cleared.scope()?.tenant().clone();
+    let operator_for_streams = operator.clone();
     if let Some((action, role, previous)) = made {
         let mut pairs = vec![("role", role)];
         if let Some(previous) = previous {
@@ -210,7 +215,17 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
             detail: detail(&pairs),
         });
     }
-    change.commit(state).await?;
+    change
+        .commit_then(state, move || {
+            if should_revoke_streams {
+                output_hub.revoke_tenant_non_super_admin(
+                    &tenant_for_streams,
+                    &operator_for_streams,
+                    StreamRevocation::PermissionDenied,
+                );
+            }
+        })
+        .await?;
     Ok(respond::no_content())
 }
 
@@ -258,12 +273,14 @@ async fn try_archive(
         ArchiveOutcome::NotFound => return Err(Refusal::NotFound),
     };
     let channels = state.channels.clone();
+    let output_hub = state.output_hub.clone();
     let close_tenant = tenant_id.clone();
-    // Run channel closure inside the commit task immediately on COMMIT so an operator disconnect mid-commit
-    // can never archive a tenant while leaving live or superseded agent channels open (MT-97, PR-110, PR-160).
+    // Run channel and stream closure inside the commit task immediately on COMMIT so an operator disconnect
+    // mid-commit can never archive a tenant while leaving live channels or streams open (MT-97, MT-112, PR-110).
     change
         .commit_then(state, move || {
             let _ = channels.revoke_tenant(&close_tenant);
+            output_hub.revoke_tenant(&close_tenant, StreamRevocation::PermissionDenied);
         })
         .await?;
     let info = TenantInfo {

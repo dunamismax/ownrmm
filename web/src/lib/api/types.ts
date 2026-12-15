@@ -2433,3 +2433,49 @@ items: Array<JobOutputPiece>,
  * Next byte offset to pass as `?from_offset=...` when another page may follow, or `null`.
  */
 next_offset: number | null, };
+
+export type JobStreamEnd = { 
+/**
+ * The job's identifier.
+ */
+job_id: string, 
+/**
+ * Final job state (`PR-77`, `PR-139`).
+ */
+state: JobState, 
+/**
+ * Process exit code, or `null` when no agent result or no process exit code exists.
+ */
+exit_code: number | null, 
+/**
+ * Total bytes emitted by the script before capping, or `null` when no agent result exists.
+ */
+output_bytes: number | null, 
+/**
+ * Bytes stored by the server up to `output_cap_bytes`.
+ */
+output_kept_bytes: number, 
+/**
+ * Server-computed SHA-256 over the stored output bytes (64 lowercase hex), or `null` when no
+ * agent result has been recorded (`PR-129`, `D-15`).
+ */
+output_sha256: string | null, 
+/**
+ * `true` when the server's stored output count or SHA-256 disagreed with the agent's `job.result`
+ * (`PR-129`).
+ */
+output_mismatch: boolean, };
+
+export type JobOutputStreamFrame = { "type": "piece" } & JobOutputPiece | { "type": "caught_up", 
+/**
+ * Byte offset immediately following the last delivered chunk (or the requested `from_offset`).
+ */
+next_offset: number, 
+/**
+ * Current non-final state of the job when replay completed.
+ */
+state: JobState, } | { "type": "lagged", 
+/**
+ * Byte offset from which the server is catching up from the store.
+ */
+next_offset: number, } | { "type": "end" } & JobStreamEnd;

@@ -246,6 +246,7 @@ async fn try_revoke(
         RevokedDevice::NotFound => return Err(Refusal::NotFound),
     };
     let channels = state.channels.clone();
+    let output_hub = state.output_hub.clone();
     let close_tenant = tenant_id.clone();
     let close_device = detail.summary.id.clone();
     // Run channel closure inside the commit task immediately on COMMIT so an operator disconnect mid-commit
@@ -253,6 +254,7 @@ async fn try_revoke(
     change
         .commit_then(state, move || {
             let _ = channels.revoke_device(&close_tenant, &close_device);
+            output_hub.notify_device_jobs_ended(&close_tenant, &close_device);
         })
         .await?;
     let info = device_info(detail)?;

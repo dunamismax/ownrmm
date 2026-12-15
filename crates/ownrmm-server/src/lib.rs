@@ -77,6 +77,7 @@ pub mod setup;
 pub mod signin;
 pub mod sites;
 pub mod state;
+pub mod stream;
 pub mod tenants;
 pub(crate) mod turns;
 pub mod ws;

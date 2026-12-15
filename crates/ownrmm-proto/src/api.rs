@@ -2030,6 +2030,61 @@ pub struct JobOutputPage {
     pub next_offset: Option<u64>,
 }
 
+/// WebSocket subprotocol negotiated by operator live streams (`MT-112`).
+pub const OPERATOR_STREAM_SUBPROTOCOL: &str = "ownrmm.operator.v1";
+
+/// Terminal summary frame emitted on `GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output/stream`
+/// once the job has reached a final state and all remaining stored chunks from `from_offset` have
+/// been delivered (`MT-112`, `PR-90`, `PR-129`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobStreamEnd {
+    /// The job's identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub job_id: Id,
+    /// Final job state (`PR-77`, `PR-139`).
+    pub state: JobState,
+    /// Process exit code, or `null` when no agent result or no process exit code exists.
+    pub exit_code: Option<i64>,
+    /// Total bytes emitted by the script before capping, or `null` when no agent result exists.
+    pub output_bytes: Option<u64>,
+    /// Bytes stored by the server up to `output_cap_bytes`.
+    pub output_kept_bytes: u64,
+    /// Server-computed SHA-256 over the stored output bytes (64 lowercase hex), or `null` when no
+    /// agent result has been recorded (`PR-129`, `D-15`).
+    pub output_sha256: Option<String>,
+    /// `true` when the server's stored output count or SHA-256 disagreed with the agent's `job.result`
+    /// (`PR-129`).
+    pub output_mismatch: bool,
+}
+
+/// Server-to-browser frame sent on `GET /api/v1/tenants/{tenant_id}/jobs/{job_id}/output/stream`
+/// (`ownrmm.operator.v1`, `MT-112`, `PR-86`, `PR-90`, `PR-129`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum JobOutputStreamFrame {
+    /// One stored or live output piece in ascending `offset_bytes` order (`JobOutputPiece` redacts
+    /// `data_b64` bytes in `Debug`, `Q-11`).
+    Piece(JobOutputPiece),
+    /// Initial database replay finished on a non-final job; live delivery is now active from `next_offset`.
+    CaughtUp {
+        /// Byte offset immediately following the last delivered chunk (or the requested `from_offset`).
+        next_offset: u64,
+        /// Current non-final state of the job when replay completed.
+        state: JobState,
+    },
+    /// The subscriber's bounded live queue overflowed (`PR-90`); live pieces were dropped and the
+    /// server is resuming ordered catch-up from PostgreSQL starting at `next_offset`.
+    Lagged {
+        /// Byte offset from which the server is catching up from the store.
+        next_offset: u64,
+    },
+    /// The job has reached a final state and all remaining stored chunks have been delivered;
+    /// followed by RFC 6455 Close `1000`.
+    End(JobStreamEnd),
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -2189,6 +2244,8 @@ pub fn typescript() -> String {
         CancelJobResponse::decl(&config),
         JobOutputPiece::decl(&config),
         JobOutputPage::decl(&config),
+        JobStreamEnd::decl(&config),
+        JobOutputStreamFrame::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
@@ -2784,9 +2841,30 @@ mod tests {
             data_b64: "c2VjcmV0LW91dHB1dA".to_owned(),
             received_ms: 1000,
         };
-        let shown = format!("{run_req:?}\n{ad_hoc:?}\n{piece:?}");
+        let shown = format!("{run_req:?}\n{ad_hoc:?}\n{piece:?}\n{:?}", JobOutputStreamFrame::Piece(piece.clone()));
         for secret in ["super-secret-value", "hidden-body", "hidden-arg", "hidden-env-secret", "aGlkZGVu", "c2VjcmV0"] {
             assert!(!shown.contains(secret), "{secret} leaked in Debug:\n{shown}");
+        }
+
+        // JobOutputStreamFrame round-trips all four tagged variants through strict JSON.
+        let end = JobStreamEnd {
+            job_id: Id::from_bytes([6; 16]),
+            state: JobState::Finished,
+            exit_code: Some(0),
+            output_bytes: Some(13),
+            output_kept_bytes: 13,
+            output_sha256: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned()),
+            output_mismatch: false,
+        };
+        for frame in [
+            JobOutputStreamFrame::Piece(piece),
+            JobOutputStreamFrame::CaughtUp { next_offset: 13, state: JobState::Running },
+            JobOutputStreamFrame::Lagged { next_offset: 13 },
+            JobOutputStreamFrame::End(end),
+        ] {
+            let encoded = serde_json::to_vec(&frame).expect("encode stream frame");
+            let decoded: JobOutputStreamFrame = crate::json::decode(&encoded, SMALL_REQUEST_BYTES).expect("decode");
+            assert_eq!(decoded, frame);
         }
 
         // Strict decoding requires nullable fields to be explicitly present.
@@ -2822,6 +2900,8 @@ mod tests {
             "export type CancelJobResponse =",
             "export type JobOutputPiece =",
             "export type JobOutputPage =",
+            "export type JobStreamEnd =",
+            "export type JobOutputStreamFrame =",
         ] {
             assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
         }

@@ -44,6 +44,7 @@ use crate::entropy::new_id;
 use crate::respond::{self, Refusal};
 use crate::session::{Signed, database_refusal};
 use crate::state::{AppState, Listener, Shared};
+use crate::stream::StreamRevocation;
 use crate::tenants::is_entity_name;
 
 /// The name of the path parameter that names a script.
@@ -686,7 +687,20 @@ async fn try_set_approval(
         };
         change.tx.audit(approval_audit_record(action, "tenant_script_version", actor, now_ms, &approval.version));
     }
-    change.commit(state).await?;
+    let withdraw_tech = approval.changed && !request.approved_for_technicians;
+    let output_hub = state.output_hub.clone();
+    let version_for_streams = approval.version.id.clone();
+    change
+        .commit_then(state, move || {
+            if withdraw_tech {
+                output_hub.revoke_script_version_technicians(
+                    ScriptLibrary::Tenant,
+                    &version_for_streams,
+                    StreamRevocation::PermissionDenied,
+                );
+            }
+        })
+        .await?;
     let info = script_version_info(ScriptLibrary::Tenant, approval.version)?;
     Ok(respond::body(StatusCode::OK, &info))
 }
@@ -1084,7 +1098,20 @@ async fn try_global_set_approval(
         };
         change.tx.audit(approval_audit_record(action, "global_script_version", actor, now_ms, &approval.version));
     }
-    change.commit(state).await?;
+    let withdraw_tech = approval.changed && !request.approved_for_technicians;
+    let output_hub = state.output_hub.clone();
+    let version_for_streams = approval.version.id.clone();
+    change
+        .commit_then(state, move || {
+            if withdraw_tech {
+                output_hub.revoke_script_version_technicians(
+                    ScriptLibrary::Global,
+                    &version_for_streams,
+                    StreamRevocation::PermissionDenied,
+                );
+            }
+        })
+        .await?;
     let info = script_version_info(ScriptLibrary::Global, approval.version)?;
     Ok(respond::body(StatusCode::OK, &info))
 }

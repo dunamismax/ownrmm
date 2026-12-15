@@ -49,6 +49,7 @@ use crate::respond::{self, Refusal};
 use crate::session::{Signed, database_refusal};
 use crate::signin::detail;
 use crate::state::{AppState, Listener, Shared};
+use crate::stream::StreamRevocation;
 
 /// The name of the path parameter that names one of an operator's passkeys.
 pub const PASSKEY_PARAMETER: &str = "passkey_id";
@@ -178,6 +179,9 @@ async fn try_change_password(state: &Shared, granted: Granted, request_body: Bod
     // Sessions come before factors in the order of the locks.
     let ended = tx.revoke_other_sessions(&operator, cleared.session_id(), now_ms).await.map_err(failed)?;
     tx.set_password(&operator, &hash, now_ms).await.map_err(failed)?;
+    let output_hub = state.output_hub.clone();
+    let close_operator = cleared.operator().id.clone();
+    let keep_session = cleared.session_id().clone();
     tx.audit(AuditRecord {
         time_ms: now_ms,
         actor: AuditActor::Operator(operator.clone()),
@@ -185,7 +189,11 @@ async fn try_change_password(state: &Shared, granted: Granted, request_body: Bod
         target: Some(("operator".to_owned(), Some(operator))),
         detail: detail(&[("session", cleared.session_id().as_str()), ("other_sessions_ended", &ended.to_string())]),
     });
-    change.commit(state).await?;
+    change
+        .commit_then(state, move || {
+            output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
+        })
+        .await?;
     Ok(respond::no_content())
 }
 
@@ -391,7 +399,14 @@ async fn try_passkey_confirm(
         new.backup_eligible,
         sessions_ended,
     ));
-    change.commit_ceremony(state, consumed.begun_ms, consumed.expires_ms, Refusal::PasskeyRefused).await?;
+    let output_hub = state.output_hub.clone();
+    let close_operator = operator.clone();
+    let keep_session = session_id.clone();
+    change
+        .commit_ceremony_then(state, consumed.begun_ms, consumed.expires_ms, Refusal::PasskeyRefused, move || {
+            output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
+        })
+        .await?;
     let info = PasskeyInfo {
         id: new.id,
         label: new.label,
@@ -445,7 +460,14 @@ async fn try_remove_passkey(state: &Shared, granted: Granted, parameters: &RawPa
         removed.backup_eligible,
         sessions_ended,
     ));
-    change.commit(state).await?;
+    let output_hub = state.output_hub.clone();
+    let close_operator = operator.clone();
+    let keep_session = session_id.clone();
+    change
+        .commit_then(state, move || {
+            output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
+        })
+        .await?;
     Ok(respond::no_content())
 }
 
@@ -578,6 +600,13 @@ async fn try_totp_confirm(
             Value::Int(i64::try_from(sessions_ended).unwrap_or(i64::MAX)),
         )]),
     });
-    change.commit_ceremony(state, consumed.begun_ms, consumed.expires_ms, Refusal::StepUpFailed).await?;
+    let output_hub = state.output_hub.clone();
+    let close_operator = cleared.operator().id.clone();
+    let keep_session = session_id.clone();
+    change
+        .commit_ceremony_then(state, consumed.begun_ms, consumed.expires_ms, Refusal::StepUpFailed, move || {
+            output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
+        })
+        .await?;
     Ok(respond::no_content())
 }

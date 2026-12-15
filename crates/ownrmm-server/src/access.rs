@@ -214,6 +214,26 @@ impl<T: Ends> Change<T> {
         self.commit_checked(state, Some((begun_ms, expires_ms, refusal)), || {}).await
     }
 
+    /// As [`Change::commit_ceremony`], running a non-blocking `on_commit` hook inside the commit task
+    /// immediately after PostgreSQL commits (`MT-112`, `OA-40`, `Q-58`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Change::commit_ceremony`]. On error, `on_commit` is not called.
+    pub(crate) async fn commit_ceremony_then<F>(
+        self,
+        state: &Shared,
+        begun_ms: u64,
+        expires_ms: u64,
+        refusal: Refusal,
+        on_commit: F,
+    ) -> Result<(), Refusal>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.commit_checked(state, Some((begun_ms, expires_ms, refusal)), on_commit).await
+    }
+
     /// [`Change::commit_ceremony`], returning the held [`Turn`] after rolling back when the ceremony is
     /// outside `[begun_ms, expires_ms)` at the last lock, so a caller that records a refusal in a fresh
     /// transaction does not take a second turn (MT-95, OA-13, OA-77).
@@ -298,9 +318,12 @@ pub(crate) struct ConditionalRead<T> {
     pub(crate) tx: T,
     /// The operator's role on this snapshot.
     pub(crate) role: Role,
+    /// Whether the tenant was already archived on this snapshot (`MT-7`, `MT-112`).
+    pub(crate) tenant_archived: bool,
     session: Session,
     action: Action,
     limits: Limits,
+    scope: TenantScope,
 }
 
 impl<T> ConditionalRead<T> {
@@ -311,6 +334,21 @@ impl<T> ConditionalRead<T> {
     /// [`Refusal::PermissionDenied`], [`Refusal::StepUpRequired`] or [`Refusal::Unauthenticated`].
     pub(crate) fn confirm(&self, facts: Facts, state: &Shared) -> Result<(), Refusal> {
         Standing::decided(self.session.clone(), self.action, self.role, facts, self.limits)?.at(state.wall.now_ms())
+    }
+
+    /// The authenticated session as read on this snapshot.
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The session's lifetime/idle limits.
+    pub(crate) const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// The tenant scope opened for this snapshot.
+    pub(crate) fn scope(&self) -> &TenantScope {
+        &self.scope
     }
 }
 
@@ -431,7 +469,15 @@ impl Granted {
         if self.action.row().grant(role) == Grant::No {
             return Err(Refusal::PermissionDenied);
         }
-        Ok(ConditionalRead { tx, role, session, action: self.action, limits })
+        Ok(ConditionalRead {
+            tx,
+            role,
+            tenant_archived: tenant.archived,
+            session,
+            action: self.action,
+            limits,
+            scope: scope.clone(),
+        })
     }
 }
 

@@ -2197,6 +2197,14 @@ impl TenantTx {
         if len == 0 || len > OUTPUT_PIECE_BYTES {
             return Ok(JobOutputOutcome::Invalid);
         }
+        // PR-87: check cap overflow before lower-offset duplicate handling so a piece that would pass the
+        // cap is always `Invalid` regardless of offset.
+        let Some(new_total) = output.offset.checked_add(len as u64) else {
+            return Ok(JobOutputOutcome::Invalid);
+        };
+        if new_total > row.output_cap_bytes || new_total > OUTPUT_CAP_BYTES {
+            return Ok(JobOutputOutcome::Invalid);
+        }
         if output.offset < row.output_kept_bytes {
             // PR-87: lower offset answers with current total and stores nothing; still erase any secret (PR-144).
             sqlx::query!(
@@ -2211,12 +2219,6 @@ impl TenantTx {
             return Ok(JobOutputOutcome::Duplicate { received: row.output_kept_bytes });
         }
         if output.offset > row.output_kept_bytes {
-            return Ok(JobOutputOutcome::Invalid);
-        }
-        let Some(new_total) = output.offset.checked_add(len as u64) else {
-            return Ok(JobOutputOutcome::Invalid);
-        };
-        if new_total > row.output_cap_bytes || new_total > OUTPUT_CAP_BYTES {
             return Ok(JobOutputOutcome::Invalid);
         }
 

@@ -23,11 +23,12 @@ use ownrmm_db::{
     JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, SectionCheck, StartGrantOutcome,
     TenantScope,
 };
+use ownrmm_proto::api::JobOutputPiece;
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
     HeartbeatAck, Hello, PROTOCOL_V1, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close, decode_agent_frame,
 };
-use ownrmm_proto::encoding::{FixedBytes, Id};
+use ownrmm_proto::encoding::{FixedBytes, Id, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
 use ownrmm_proto::inventory::{
     AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
@@ -1965,11 +1966,18 @@ async fn handle_hello(
             JournalIdOutcome::Unchanged => {
                 let _ = tx.rollback().await;
             }
-            JournalIdOutcome::Initialized | JournalIdOutcome::Changed { .. } => {
+            JournalIdOutcome::Initialized => {
                 if let Err(err) = tx.commit().await {
                     state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                     return JobStep::CloseGoingAway;
                 }
+            }
+            JournalIdOutcome::Changed { .. } => {
+                if let Err(err) = tx.commit().await {
+                    state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                    return JobStep::CloseGoingAway;
+                }
+                state.output_hub.notify_device_jobs_ended(ctx.scope.tenant(), &ctx.device_id);
             }
         }
         *last_journal_id = Some(hello.journal_id.clone());
@@ -2427,6 +2435,12 @@ async fn handle_job_ack(
                 state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return JobStep::CloseGoingAway;
             }
+            let ack_job_id = match ack {
+                JobAck::Accepted { job_id, .. } | JobAck::Duplicate { job_id, .. } | JobAck::Refused { job_id, .. } => {
+                    job_id
+                }
+            };
+            state.output_hub.notify_job_ended(ctx.scope.tenant(), ack_job_id);
             // Slot freed: wake dispatch only if neither `busy` nor `journal_full` backoff is active
             // (`PR-76` clears `busy` on `job.result` or after 5 minutes; `PR-145` clears `journal_full` after 5 minutes).
             let _ = state.channels.wake_device(&ctx.device_id);
@@ -2690,7 +2704,8 @@ async fn handle_job_output(
             return JobStep::CloseGoingAway;
         }
     }
-    match tx.append_job_output(&ctx.device_id, &chunk_id, output, state.wall.now_ms()).await {
+    let received_ms = state.wall.now_ms();
+    match tx.append_job_output(&ctx.device_id, &chunk_id, output, received_ms).await {
         Ok(JobOutputOutcome::DeviceRevoked) => {
             let _ = tx.rollback().await;
             JobStep::CloseRevoked
@@ -2737,10 +2752,31 @@ async fn handle_job_output(
                 JobStep::Closed
             }
         }
-        Ok(JobOutputOutcome::Duplicate { received } | JobOutputOutcome::Stored { received, .. }) => {
+        Ok(outcome @ (JobOutputOutcome::Duplicate { .. } | JobOutputOutcome::Stored { .. })) => {
+            let (received, stored) = match outcome {
+                JobOutputOutcome::Stored { received, .. } => (received, true),
+                JobOutputOutcome::Duplicate { received } => (received, false),
+                _ => unreachable!(),
+            };
             if let Err(err) = tx.commit().await {
                 state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return JobStep::CloseGoingAway;
+            }
+            // PR-90 / MT-112: publish newly committed piece non-blockingly (never publish duplicates).
+            if stored {
+                let piece = JobOutputPiece {
+                    id: chunk_id,
+                    offset_bytes: output.offset,
+                    stream: output.stream,
+                    data_b64: b64_encode(&output.data.0),
+                    received_ms,
+                };
+                state.output_hub.publish_piece(
+                    ctx.scope.tenant(),
+                    &output.job_id,
+                    piece,
+                    u64::try_from(output.data.0.len()).unwrap_or(u64::MAX),
+                );
             }
             if send_server_frame(
                 ws,
@@ -2854,6 +2890,8 @@ async fn handle_job_result(
                 state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return JobStep::CloseGoingAway;
             }
+            // PR-90 / MT-112: wake live output viewers non-blockingly so they emit `End` + Close `1000`.
+            state.output_hub.notify_job_ended(ctx.scope.tenant(), &result.job_id);
             if send_server_frame(
                 ws,
                 &ctx.effective_limits,

@@ -188,6 +188,7 @@ impl Default for FramePhase {
 #[derive(Debug, Default)]
 struct RecvState {
     max_recv_bytes: usize,
+    reject_client_data: bool,
     in_fragment: bool,
     fragments: usize,
     assembled: Vec<u8>,
@@ -219,8 +220,13 @@ impl RecvState {
 
         match opcode {
             0x2 => {
-                // PR-9: binary frame is a protocol error in v1.
                 self.reset_all();
+                // MT-112: on read-only operator streams, oversized client frames (> max_recv_bytes)
+                // report MessageTooLarge (4413) even when binary; agent channel keeps PR-9 BinaryNotAllowed.
+                if self.reject_client_data && payload_len > self.max_recv_bytes {
+                    return Err(WsError::MessageTooLarge);
+                }
+                // PR-9: binary frame is a protocol error in v1.
                 return Err(WsError::BinaryNotAllowed);
             }
             0x1 => {
@@ -253,6 +259,13 @@ impl RecvState {
         if self.assembled.len().checked_add(payload_len).is_none_or(|n| n > self.max_recv_bytes) {
             self.reset_all();
             return Err(WsError::MessageTooLarge);
+        }
+
+        // MT-112: on a strictly read-only stream, reject any client data frame (including `FIN=0`
+        // fragments) immediately on its header rather than waiting for continuations.
+        if self.reject_client_data {
+            self.reset_all();
+            return Err(WsError::ProtocolError);
         }
 
         self.phase = FramePhase::MaskKey { fin, opcode, payload_len, buf: [0u8; 4], read: 0 };
@@ -404,6 +417,12 @@ impl<S> ServerWs<S> {
     pub fn set_limits(&mut self, max_recv_bytes: usize, max_send_bytes: usize) {
         self.recv_state.max_recv_bytes = max_recv_bytes;
         self.io.max_send_bytes = max_send_bytes;
+    }
+
+    /// Configures whether incoming client text data frames (including `FIN=0` fragments) are rejected
+    /// immediately on header receipt with [`WsError::ProtocolError`] (`MT-112`, read-only operator streams).
+    pub const fn set_reject_client_data(&mut self, reject: bool) {
+        self.recv_state.reject_client_data = reject;
     }
 
     /// Whether a Close control frame has already been written.
