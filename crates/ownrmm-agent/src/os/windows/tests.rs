@@ -1126,7 +1126,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             }
             if self.results.len() >= self.offers.len() && self.open {
                 self.open = false;
-                return Ok(ChannelEvent::Closed { code: close::GOING_AWAY, reason: String::new() });
+                return Ok(ChannelEvent::Closed { code: Some(close::GOING_AWAY), reason: String::new() });
             }
             if !timeout.is_zero() {
                 thread::sleep(timeout.min(Duration::from_millis(25)));
