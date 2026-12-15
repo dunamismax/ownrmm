@@ -14,8 +14,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
+    REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
 
 use super::handle::to_wide_null;
@@ -63,20 +63,43 @@ impl Drop for OwnedHkey {
     }
 }
 
-/// Opens an `HKEY_LOCAL_MACHINE` subkey read-only in the 64-bit registry view (`KEY_READ | KEY_WOW64_64KEY`).
-///
-/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
-pub fn open_hklm_readonly(subkey: &str) -> Result<Option<OwnedHkey>, RegReadError> {
+fn open_root_subkey_readonly(root: HKEY, subkey: &str, wow64_flags: u32) -> Result<Option<OwnedHkey>, RegReadError> {
     let wide = to_wide_null(subkey).map_err(|_| RegReadError::InvalidName)?;
     let mut hkey: HKEY = ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated UTF-16; `hkey` receives the opened handle on `ERROR_SUCCESS`.
-    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) };
+    // SAFETY: `root` is a valid predefined or opened registry key; `wide` is NUL-terminated UTF-16.
+    let rc = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ | wow64_flags, &mut hkey) };
     match rc {
         ERROR_SUCCESS => Ok(Some(OwnedHkey(hkey))),
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
         ERROR_ACCESS_DENIED => Err(RegReadError::AccessDenied),
         other => Err(RegReadError::Win32(other)),
     }
+}
+
+/// Opens an `HKEY_LOCAL_MACHINE` subkey read-only in the 64-bit registry view (`KEY_READ | KEY_WOW64_64KEY`).
+///
+/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
+pub fn open_hklm_readonly(subkey: &str) -> Result<Option<OwnedHkey>, RegReadError> {
+    open_root_subkey_readonly(HKEY_LOCAL_MACHINE, subkey, KEY_WOW64_64KEY)
+}
+
+/// Opens an `HKEY_LOCAL_MACHINE` subkey read-only in the 32-bit WOW64 registry view (`KEY_READ | KEY_WOW64_32KEY`).
+///
+/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
+pub fn open_hklm_readonly_32(subkey: &str) -> Result<Option<OwnedHkey>, RegReadError> {
+    open_root_subkey_readonly(HKEY_LOCAL_MACHINE, subkey, KEY_WOW64_32KEY)
+}
+
+/// Opens an `HKEY_USERS` subkey read-only (`KEY_READ | KEY_WOW64_64KEY`).
+///
+/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
+pub fn open_hku_readonly(subkey: &str) -> Result<Option<OwnedHkey>, RegReadError> {
+    open_root_subkey_readonly(HKEY_USERS, subkey, KEY_WOW64_64KEY)
+}
+
+/// Opens a direct or nested subkey relative to an already-opened [`OwnedHkey`] read-only.
+pub fn open_subkey_readonly(parent: &OwnedHkey, subkey: &str) -> Result<Option<OwnedHkey>, RegReadError> {
+    open_root_subkey_readonly(parent.raw(), subkey, 0)
 }
 
 /// Checks whether an `HKEY_LOCAL_MACHINE` subkey exists.
@@ -132,14 +155,11 @@ fn decode_utf16_le_bytes(bytes: &[u8]) -> Vec<u16> {
     bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect()
 }
 
-/// Reads a `REG_SZ` or `REG_EXPAND_SZ` value from an `HKLM` subkey.
+/// Reads a `REG_SZ` or `REG_EXPAND_SZ` value from an already-opened [`OwnedHkey`].
 ///
-/// Returns `Ok(None)` if the key or value is absent, or if the value has a different registry type.
-pub fn read_hklm_string(subkey: &str, value_name: &str) -> Result<Option<String>, RegReadError> {
-    let Some(hkey) = open_hklm_readonly(subkey)? else {
-        return Ok(None);
-    };
-    let Some((val_type, bytes)) = query_raw_value(&hkey, value_name, MAX_REG_STRING_BYTES)? else {
+/// Returns `Ok(None)` if the value is absent or has a different registry type.
+pub fn read_key_string(hkey: &OwnedHkey, value_name: &str) -> Result<Option<String>, RegReadError> {
+    let Some((val_type, bytes)) = query_raw_value(hkey, value_name, MAX_REG_STRING_BYTES)? else {
         return Ok(None);
     };
     if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
@@ -150,6 +170,29 @@ pub fn read_hklm_string(subkey: &str, value_name: &str) -> Result<Option<String>
     Ok(Some(String::from_utf16_lossy(&units[..end])))
 }
 
+/// Reads a `REG_SZ` or `REG_EXPAND_SZ` value from an `HKLM` subkey.
+///
+/// Returns `Ok(None)` if the key or value is absent, or if the value has a different registry type.
+pub fn read_hklm_string(subkey: &str, value_name: &str) -> Result<Option<String>, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(None);
+    };
+    read_key_string(&hkey, value_name)
+}
+
+/// Reads a `REG_DWORD` value from an already-opened [`OwnedHkey`].
+///
+/// Returns `Ok(None)` if the value is absent or not `REG_DWORD`.
+pub fn read_key_u32(hkey: &OwnedHkey, value_name: &str) -> Result<Option<u32>, RegReadError> {
+    let Some((val_type, bytes)) = query_raw_value(hkey, value_name, 16)? else {
+        return Ok(None);
+    };
+    if val_type != REG_DWORD || bytes.len() < 4 {
+        return Ok(None);
+    }
+    Ok(Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+}
+
 /// Reads a `REG_DWORD` value from an `HKLM` subkey.
 ///
 /// Returns `Ok(None)` if the key or value is absent or not `REG_DWORD`.
@@ -157,13 +200,7 @@ pub fn read_hklm_u32(subkey: &str, value_name: &str) -> Result<Option<u32>, RegR
     let Some(hkey) = open_hklm_readonly(subkey)? else {
         return Ok(None);
     };
-    let Some((val_type, bytes)) = query_raw_value(&hkey, value_name, 16)? else {
-        return Ok(None);
-    };
-    if val_type != REG_DWORD || bytes.len() < 4 {
-        return Ok(None);
-    }
-    Ok(Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+    read_key_u32(&hkey, value_name)
 }
 
 /// Reads a `REG_MULTI_SZ` value from an `HKLM` subkey, returning all non-empty entries.
@@ -189,23 +226,16 @@ pub fn read_hklm_multi_sz(subkey: &str, value_name: &str) -> Result<Option<Vec<S
     Ok(Some(entries))
 }
 
-/// Enumerates direct subkey names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at
-/// most `max_keys` entries.
-///
-/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
-pub fn enum_hklm_subkeys(subkey: &str, max_keys: usize) -> Result<Option<Vec<String>>, RegReadError> {
-    let Some(hkey) = open_hklm_readonly(subkey)? else {
-        return Ok(None);
-    };
+fn enum_raw_hkey_subkeys(raw: HKEY, max_keys: usize) -> Result<Vec<String>, RegReadError> {
     let mut out = Vec::new();
     // Registry key names are at most 255 UTF-16 code units + NUL (Microsoft Registry Element Size Limits).
     let mut name_buf = [0u16; 260];
     for idx in 0..max_keys {
         let mut name_len = u32::try_from(name_buf.len()).unwrap_or(260);
-        // SAFETY: `hkey` is a valid opened key; `name_buf` holds `name_len` UTF-16 code units.
+        // SAFETY: `raw` is a valid predefined or opened registry key; `name_buf` holds `name_len` UTF-16 units.
         let rc = unsafe {
             RegEnumKeyExW(
-                hkey.raw(),
+                raw,
                 u32::try_from(idx).unwrap_or(u32::MAX),
                 name_buf.as_mut_ptr(),
                 &mut name_len,
@@ -226,5 +256,26 @@ pub fn enum_hklm_subkeys(subkey: &str, max_keys: usize) -> Result<Option<Vec<Str
             other => return Err(RegReadError::Win32(other)),
         }
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// Enumerates direct subkey names under an already-opened [`OwnedHkey`], bounded to at most `max_keys`.
+pub fn enum_key_subkeys(hkey: &OwnedHkey, max_keys: usize) -> Result<Vec<String>, RegReadError> {
+    enum_raw_hkey_subkeys(hkey.raw(), max_keys)
+}
+
+/// Enumerates direct top-level subkey names under `HKEY_USERS` (loaded user hives), bounded to `max_keys`.
+pub fn enum_hku_subkeys(max_keys: usize) -> Result<Vec<String>, RegReadError> {
+    enum_raw_hkey_subkeys(HKEY_USERS, max_keys)
+}
+
+/// Enumerates direct subkey names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at
+/// most `max_keys` entries.
+///
+/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
+pub fn enum_hklm_subkeys(subkey: &str, max_keys: usize) -> Result<Option<Vec<String>>, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(None);
+    };
+    enum_key_subkeys(&hkey, max_keys).map(Some)
 }

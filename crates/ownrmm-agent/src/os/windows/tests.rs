@@ -1589,7 +1589,217 @@ fn p1_6d_network_and_accounts_collectors_produce_valid_canonical_independent_has
 }
 
 #[test]
-fn p1_6d_collect_inventory_facade_supports_all_four_implemented_sections_independently() {
+fn p1_6d_software_and_services_collectors_produce_valid_canonical_independent_hashed_sections() {
+    use ownrmm_proto::inventory::{INVENTORY_MAX_SECTION_BYTES, ObservationStatus, SoftwareScope};
+
+    use super::inventory_software_services::{collect_services_inventory, collect_software_inventory};
+    use crate::os::inventory_parse::contains_product_key_pattern;
+    use crate::os::inventory_software_services_parse::{finalize_services_section, finalize_software_section};
+
+    let _exclusive = handle_measurement_exclusive();
+
+    // Warm up one-time Win32 Registry/SCM/LSA runtime handles, then measure steady-state handle count.
+    let sw1 = collect_software_inventory();
+    let svc1 = collect_services_inventory();
+    let handles_before = current_process_handle_count().expect("handle count before");
+    let sw2 = collect_software_inventory();
+    let svc2 = collect_services_inventory();
+    let handles_after = current_process_handle_count().expect("handle count after");
+
+    let f_sw1 = finalize_software_section(sw1.clone()).expect("software 1 finalizes cleanly (IN-5..IN-8)");
+    let f_sw2 = finalize_software_section(sw2).expect("software 2 finalizes cleanly");
+    let f_svc1 = finalize_services_section(svc1.clone()).expect("services 1 finalizes cleanly (IN-5..IN-8)");
+    let f_svc2 = finalize_services_section(svc2).expect("services 2 finalizes cleanly");
+
+    // Independent caps and domain-separated hashes (IN-6, IN-8).
+    assert!(f_sw1.canonical_bytes.len() <= INVENTORY_MAX_SECTION_BYTES);
+    assert!(f_svc1.canonical_bytes.len() <= INVENTORY_MAX_SECTION_BYTES);
+    assert_ne!(f_sw1.section_sha256, f_svc1.section_sha256);
+
+    // Back-to-back collections must produce identical canonical bytes and hashes (no volatile churn, IN-1).
+    assert_eq!(f_sw1.section_sha256, f_sw2.section_sha256, "software canonical hash drifted across back-to-back runs");
+    assert_eq!(
+        f_svc1.section_sha256, f_svc2.section_sha256,
+        "services canonical hash drifted across back-to-back runs"
+    );
+
+    // Software: machine & user scope invariants + unloaded_profiles summary + IN-12 privacy checks.
+    assert!(matches!(sw1.packages.status, ObservationStatus::Ok | ObservationStatus::Partial));
+    let pkgs = sw1.packages.value.as_ref().expect("software packages observed on Windows");
+    assert!(!pkgs.is_empty(), "Windows host should report at least one installed software package");
+    for pkg in pkgs {
+        if pkg.scope != SoftwareScope::User {
+            assert!(
+                pkg.account_name.is_none() && pkg.account_sid.is_none(),
+                "machine-scope software must never carry user account fields: {pkg:?}"
+            );
+        }
+    }
+    let sw_json = String::from_utf8_lossy(&f_sw1.canonical_bytes);
+    assert!(!contains_product_key_pattern(&sw_json), "product key pattern leaked into software inventory");
+    assert!(!sw_json.contains("UninstallString"), "UninstallString must not appear in software inventory");
+
+    // Services: every Windows host has core services (EventLog, RpcSs, etc.), zero volatile PIDs,
+    // and every `svchost.exe` service must have its `-k <group>` command-line arguments stripped (`IN-12`).
+    assert!(matches!(svc1.services.status, ObservationStatus::Ok | ObservationStatus::Partial));
+    let svcs = svc1.services.value.as_ref().expect("services observed on Windows");
+    assert!(!svcs.is_empty(), "Windows SCM must report Win32 services");
+    assert!(
+        svcs.iter().any(|s| s.name.eq_ignore_ascii_case("EventLog") || s.name.eq_ignore_ascii_case("RpcSs")),
+        "expected core Windows services (EventLog/RpcSs) missing"
+    );
+    let mut saw_svchost = false;
+    for svc in svcs {
+        if let Some(exe) = &svc.executable_path {
+            assert!(
+                !exe.to_ascii_lowercase().contains(" -k ") && !exe.to_ascii_lowercase().contains(" --"),
+                "IN-12 violation: command-line arguments leaked into executable_path for {}: {exe}",
+                svc.name
+            );
+            if exe.to_ascii_lowercase().ends_with("svchost.exe") {
+                saw_svchost = true;
+            }
+        }
+    }
+    assert!(saw_svchost, "expected at least one svchost.exe service with stripped arguments");
+    let svc_json = String::from_utf8_lossy(&f_svc1.canonical_bytes);
+    assert!(!svc_json.contains("\"process_id\""), "volatile PID must not appear in services inventory");
+
+    // Steady-state handle count stability across standalone software + services collections.
+    assert!(
+        handles_after <= handles_before.saturating_add(32),
+        "unexpected handle growth during software/services collection: before={handles_before}, after={handles_after}"
+    );
+}
+
+#[test]
+fn p1_6d_unloaded_profile_ntuser_hive_inspection_reads_real_and_synthetic_hives_and_refuses_reparse_points() {
+    use ownrmm_proto::inventory::{ObservationStatus, SoftwareArch, SoftwareScope, SoftwareSource};
+
+    use super::inventory_software_services::{UnloadedProfileError, inspect_unloaded_profile_dir};
+    use crate::os::inventory_software_services_parse::{
+        HiveError, RawUninstallEntry, UnloadedProfileScanCounts, build_test_regf_hive, normalize_uninstall_entry,
+    };
+
+    let _shared = handle_activity_shared();
+
+    // 1. Real Windows-generated `C:\Users\Default\NTUSER.DAT` parses cleanly read-only without mounting.
+    let default_profile = Path::new(r"C:\Users\Default");
+    if default_profile.join("NTUSER.DAT").exists() {
+        let entries = inspect_unloaded_profile_dir(default_profile)
+            .expect("genuine Windows Default NTUSER.DAT must parse cleanly read-only");
+        // Verify every parsed entry (if any) normalizes without panicking.
+        for (arch, raw) in entries {
+            let _ = normalize_uninstall_entry(&raw, SoftwareScope::User, arch, Some("Default"), None);
+        }
+    }
+
+    // 2. Synthetic unloaded profile hive on real Windows NTFS extracts 64-bit & 32-bit per-user software
+    //    while filtering SystemComponent=1 and ignoring UninstallString secrets (`IN-12`).
+    let root = TempTestDir::new("unloaded-prof");
+    let profile_dir = root.path().join("alice");
+    fs::create_dir(&profile_dir).expect("create synthetic profile dir");
+    let hive_bytes = build_test_regf_hive(
+        &[
+            (
+                "UserApp64",
+                RawUninstallEntry {
+                    display_name: Some("OwnRMM Offline User App".to_owned()),
+                    display_version: Some("3.4.5".to_owned()),
+                    publisher: Some("Example Corp".to_owned()),
+                    install_date: Some("20261215".to_owned()),
+                    windows_installer: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "HiddenSysComp",
+                RawUninstallEntry {
+                    display_name: Some("Hidden System Component".to_owned()),
+                    system_component: Some(1),
+                    ..Default::default()
+                },
+            ),
+        ],
+        &[(
+            "UserApp32",
+            RawUninstallEntry {
+                display_name: Some("OwnRMM Offline Legacy 32".to_owned()),
+                display_version: Some("1.0".to_owned()),
+                windows_installer: Some(1),
+                ..Default::default()
+            },
+        )],
+    );
+    fs::write(profile_dir.join("NTUSER.DAT"), &hive_bytes).expect("write synthetic NTUSER.DAT");
+
+    let parsed = inspect_unloaded_profile_dir(&profile_dir).expect("inspect synthetic unloaded profile");
+    let pkgs: Vec<_> = parsed
+        .iter()
+        .filter_map(|(arch, raw)| {
+            normalize_uninstall_entry(
+                raw,
+                SoftwareScope::User,
+                *arch,
+                Some(r"LAB\alice"),
+                Some("S-1-5-21-100-200-300-1009"),
+            )
+        })
+        .collect();
+    assert_eq!(pkgs.len(), 2);
+    assert_eq!(pkgs[0].name, "OwnRMM Offline User App");
+    assert_eq!(pkgs[0].scope, SoftwareScope::User);
+    assert_eq!(pkgs[0].arch, SoftwareArch::Unknown);
+    assert_eq!(pkgs[0].source, SoftwareSource::RegistryUninstall);
+    assert_eq!(pkgs[0].account_name.as_deref(), Some(r"LAB\alice"));
+    assert_eq!(pkgs[1].name, "OwnRMM Offline Legacy 32");
+    assert_eq!(pkgs[1].arch, SoftwareArch::X86);
+    assert_eq!(pkgs[1].source, SoftwareSource::Msi);
+
+    // 3. Missing and corrupt NTUSER.DAT hives fail explicitly (never fabricated as ok, `IN-3`).
+    let empty_profile = root.path().join("empty_user");
+    fs::create_dir(&empty_profile).expect("create empty profile dir");
+    assert_eq!(inspect_unloaded_profile_dir(&empty_profile), Err(UnloadedProfileError::NotFound));
+
+    let corrupt_profile = root.path().join("corrupt_user");
+    fs::create_dir(&corrupt_profile).expect("create corrupt profile dir");
+    fs::write(corrupt_profile.join("NTUSER.DAT"), vec![0xAAu8; 8192]).expect("write corrupt hive");
+    assert_eq!(
+        inspect_unloaded_profile_dir(&corrupt_profile),
+        Err(UnloadedProfileError::Unreadable(HiveError::BadMagic))
+    );
+
+    // 4. NTFS directory junction and file symlink MUST be refused (`TM-39`) and counted in `UnloadedProfilesSummary`.
+    let mut tested_reparse = false;
+    let junction_profile = root.path().join("junction_user");
+    let junc_status = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction_profile)
+        .arg(&profile_dir)
+        .status();
+    if junc_status.is_ok_and(|s| s.success()) {
+        tested_reparse = true;
+        assert_eq!(inspect_unloaded_profile_dir(&junction_profile), Err(UnloadedProfileError::ReparsePoint));
+        let _ = fs::remove_dir(&junction_profile);
+    }
+
+    let symlink_profile = root.path().join("symlink_file_user");
+    fs::create_dir(&symlink_profile).expect("create symlink profile dir");
+    if symlink_file(profile_dir.join("NTUSER.DAT"), symlink_profile.join("NTUSER.DAT")).is_ok() {
+        tested_reparse = true;
+        assert_eq!(inspect_unloaded_profile_dir(&symlink_profile), Err(UnloadedProfileError::ReparsePoint));
+    }
+    assert!(tested_reparse, "at least one reparse-point profile fixture must be created and rejected");
+
+    let summary =
+        UnloadedProfileScanCounts { scanned: 1, reparse_rejected: 1, unavailable: 1, access_denied: 0 }.into_summary();
+    assert_eq!(summary.status, ObservationStatus::Partial);
+    assert_eq!(summary.scanned_count, 1);
+    assert_eq!(summary.failed_count, 2);
+}
+
+#[test]
+fn p1_6d_collect_inventory_facade_supports_all_six_implemented_sections_independently() {
     use ownrmm_proto::inventory::InventorySection;
 
     let _shared = handle_activity_shared();
@@ -1599,19 +1809,22 @@ fn p1_6d_collect_inventory_facade_supports_all_four_implemented_sections_indepen
         InventorySection::Os,
         InventorySection::Network,
         InventorySection::Accounts,
+        InventorySection::Software,
+        InventorySection::Services,
     ])
-    .expect("collect-inventory facade must succeed for hardware, os, network, accounts");
-    assert_eq!(all.len(), 4);
+    .expect("collect-inventory facade must succeed for all six P1.6d sections");
+    assert_eq!(all.len(), 6);
     assert_eq!(all[0].section, InventorySection::Hardware);
     assert_eq!(all[1].section, InventorySection::Os);
     assert_eq!(all[2].section, InventorySection::Network);
     assert_eq!(all[3].section, InventorySection::Accounts);
+    assert_eq!(all[4].section, InventorySection::Software);
+    assert_eq!(all[5].section, InventorySection::Services);
 
     // Every section produces a distinct domain-separated SHA-256 digest.
     let hashes: std::collections::BTreeSet<_> = all.iter().map(|s| s.section_sha256).collect();
-    assert_eq!(hashes.len(), 4, "all four inventory sections must have distinct domain-separated hashes");
+    assert_eq!(hashes.len(), 6, "all six inventory sections must have distinct domain-separated hashes");
 
-    // Unimplemented sections fail cleanly with an explicit error (never panicking or fabricating empty data).
-    assert!(crate::os::collect_inventory(&[InventorySection::Software]).is_err());
-    assert!(crate::os::collect_inventory(&[InventorySection::Services]).is_err());
+    // `readiness` belongs to P1.6e and still fails cleanly with an explicit error.
+    assert!(crate::os::collect_inventory(&[InventorySection::Readiness]).is_err());
 }

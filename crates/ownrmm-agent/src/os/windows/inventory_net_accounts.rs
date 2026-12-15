@@ -482,7 +482,7 @@ fn lookup_account_name_by_psid(psid: PSID) -> Result<(Option<String>, String), u
     if name.is_empty() { Err(ERROR_NO_DATA) } else { Ok((domain, name)) }
 }
 
-fn lookup_account_name_by_sid_str(sid_str: &str) -> Option<(Option<String>, String)> {
+pub(crate) fn lookup_account_name_by_sid_str(sid_str: &str) -> Option<(Option<String>, String)> {
     let wide = to_wide_null(sid_str).ok()?;
     let mut psid: PSID = ptr::null_mut();
     // SAFETY: `wide` is NUL-terminated UTF-16; `psid` is freed by `OwnedLocalAlloc`.

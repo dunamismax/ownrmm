@@ -441,17 +441,34 @@ pub fn extract_domain_sid_prefix(sid: &str) -> Option<&str> {
     trimmed.get(..prefix_len)
 }
 
-/// Returns `true` when `sid` is a real user/domain/Entra profile SID (`S-1-5-21-*` or `S-1-12-1-*`) rather
-/// than a built-in service account (`S-1-5-18`, `S-1-5-19`, `S-1-5-20`).
+/// Returns `true` when `sid` is a real user/domain/Entra profile SID (`S-1-5-21-<a>-<b>-<c>-<rid>` or
+/// `S-1-12-1-<a>-<b>-<c>-<d>`) rather than a built-in service account (`S-1-5-18`, `S-1-5-19`, `S-1-5-20`),
+/// a `*_Classes` subkey in `HKEY_USERS`, or a `*.bak` temporary profile entry.
 #[must_use]
 pub fn is_user_profile_sid(sid: &str) -> bool {
     let trimmed = sid.trim();
-    if trimmed.starts_with("S-1-12-1-") {
-        return trimmed.len() > "S-1-12-1-".len();
+    if let Some(rest) = trimmed.strip_prefix("S-1-12-1-") {
+        let mut count = 0usize;
+        for part in rest.split('-') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            count += 1;
+        }
+        return count >= 1;
     }
-    // Real user SIDs under S-1-5-21 have at least a RID after the 3 domain sub-authorities.
-    if let Some(prefix) = extract_domain_sid_prefix(trimmed) {
-        return trimmed.len() > prefix.len() + 1;
+    // Real user SIDs under S-1-5-21 have one or more numeric RID sub-authorities after the 3 domain sub-authorities.
+    if let Some(prefix) = extract_domain_sid_prefix(trimmed)
+        && let Some(rest) = trimmed[prefix.len()..].strip_prefix('-')
+    {
+        let mut count = 0usize;
+        for part in rest.split('-') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            count += 1;
+        }
+        return count >= 1;
     }
     false
 }
@@ -957,6 +974,10 @@ mod tests {
         assert_eq!(extract_domain_sid_prefix("S-1-5-21-100-200-300-500"), Some(local_dom));
         assert!(is_user_profile_sid("S-1-5-21-100-200-300-1001"));
         assert!(is_user_profile_sid("S-1-12-1-111-222-333-444"));
+        assert!(!is_user_profile_sid("S-1-5-21-100-200-300-1001_Classes"));
+        assert!(!is_user_profile_sid("S-1-5-21-100-200-300-1001.bak"));
+        assert!(!is_user_profile_sid("S-1-12-1-111-222-333-444_Classes"));
+        assert!(!is_user_profile_sid(".DEFAULT"));
         assert!(!is_user_profile_sid("S-1-5-18"));
         assert!(!is_user_profile_sid("S-1-5-19"));
 

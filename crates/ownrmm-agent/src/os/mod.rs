@@ -6,6 +6,7 @@
 pub mod config;
 pub mod inventory_net_accounts_parse;
 pub mod inventory_parse;
+pub mod inventory_software_services_parse;
 pub mod process_env;
 pub mod service_path;
 pub mod throttle;
@@ -185,6 +186,20 @@ pub fn self_check_portable() -> Result<(), String> {
             user: None,
         }),
     })?;
+    let _sw =
+        inventory_software_services_parse::finalize_software_section(ownrmm_proto::inventory::SoftwareInventory {
+            packages: ownrmm_proto::inventory::Observed::ok(Vec::new()),
+            unloaded_profiles: ownrmm_proto::inventory::UnloadedProfilesSummary {
+                status: ownrmm_proto::inventory::ObservationStatus::Ok,
+                scanned_count: 0,
+                failed_count: 0,
+                detail: None,
+            },
+        })?;
+    let _svc =
+        inventory_software_services_parse::finalize_services_section(ownrmm_proto::inventory::ServicesInventory {
+            services: ownrmm_proto::inventory::Observed::ok(Vec::new()),
+        })?;
     Ok(())
 }
 
@@ -320,10 +335,15 @@ pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedS
     for &section in sections {
         if !matches!(
             section,
-            InventorySection::Hardware | InventorySection::Os | InventorySection::Network | InventorySection::Accounts
+            InventorySection::Hardware
+                | InventorySection::Os
+                | InventorySection::Network
+                | InventorySection::Accounts
+                | InventorySection::Software
+                | InventorySection::Services
         ) {
             return Err(format!(
-                "inventory section `{}` is not yet implemented on Windows (P1.6d Sessions 1-2 cover `hardware`, `os`, `network`, and `accounts`)",
+                "inventory section `{}` is not yet implemented on Windows (P1.6d covers `hardware`, `os`, `network`, `accounts`, `software`, and `services`; `readiness` arrives in P1.6e)",
                 section.as_str()
             ));
         }
@@ -361,6 +381,14 @@ pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedS
             InventorySection::Accounts => {
                 let acc = windows::inventory_net_accounts::collect_accounts_inventory();
                 out.push(inventory_net_accounts_parse::finalize_accounts_section(acc)?);
+            }
+            InventorySection::Software => {
+                let sw = windows::inventory_software_services::collect_software_inventory();
+                out.push(inventory_software_services_parse::finalize_software_section(sw)?);
+            }
+            InventorySection::Services => {
+                let svc = windows::inventory_software_services::collect_services_inventory();
+                out.push(inventory_software_services_parse::finalize_services_section(svc)?);
             }
             _ => {}
         }
