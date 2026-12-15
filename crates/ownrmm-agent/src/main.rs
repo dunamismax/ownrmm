@@ -6,7 +6,11 @@
 //! Running `ownrmm-agent` with no arguments (or `probe`) performs the TLS 1.3 ClientHello self-check used by
 //! CI (`P1.5a`). `ownrmm-agent self-check` verifies the core loop, durable cache, and simulated driver
 //! without privilege or network access. `ownrmm-agent simulated --origin <host>` runs the unprivileged
-//! simulated driver against a TLS 1.3 server without modifying the host machine.
+//! simulated driver against a TLS 1.3 server without modifying the host machine. On Windows (`P1.6c`),
+//! `install`, `start`, `stop`, `uninstall`, `service`, and `verify-custody` manage and run the `LocalSystem`
+//! Windows service.
+
+mod os;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -66,12 +70,21 @@ struct SimulatedOptions {
     connect_addr: Option<SocketAddr>,
 }
 
+use crate::os::config::ServiceConfig;
+use crate::os::{DEFAULT_SERVICE_NAME, DEFAULT_WINDOWS_STATE_DIR, ServiceInstallArgs, ServiceRunArgs};
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Probe,
     SelfCheck,
     Help,
     Simulated(SimulatedOptions),
+    Install(ServiceInstallArgs),
+    Uninstall { service_name: String },
+    Start { service_name: String },
+    Stop { service_name: String },
+    Service(ServiceRunArgs),
+    VerifyCustody { service_name: String, state_dir: Option<PathBuf>, exe_path: Option<PathBuf> },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -210,8 +223,182 @@ where
                 connect_addr,
             }))
         }
+        "install" => parse_install_args(iter),
+        "uninstall" => {
+            parse_named_service_arg("uninstall", iter).map(|service_name| Command::Uninstall { service_name })
+        }
+        "start" => parse_named_service_arg("start", iter).map(|service_name| Command::Start { service_name }),
+        "stop" => parse_named_service_arg("stop", iter).map(|service_name| Command::Stop { service_name }),
+        "service" => parse_service_run_args(iter),
+        "verify-custody" => parse_verify_custody_args(iter),
         other => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+fn parse_named_service_arg<I>(cmd: &str, mut iter: I) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--service-name" => {
+                let val = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&val)?;
+                service_name = val;
+            }
+            other => return Err(format!("unknown `{cmd}` option: {other}")),
+        }
+    }
+    Ok(service_name)
+}
+
+fn validate_service_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("service name must be 1..=64 ASCII letters, digits, `_`, or `-`".to_owned());
+    }
+    Ok(())
+}
+
+fn parse_install_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    let mut exe_path: Option<PathBuf> = None;
+    let mut state_dir = PathBuf::from(DEFAULT_WINDOWS_STATE_DIR);
+    let mut origin_host: Option<String> = None;
+    let mut pin_list: Vec<Sha256Hex> = Vec::new();
+    let mut proxy: Option<HttpProxy> = None;
+
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--service-name" => {
+                let val = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&val)?;
+                service_name = val;
+            }
+            "--exe" => {
+                let val = iter.next().ok_or_else(|| "--exe requires an executable path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--exe cannot be empty".to_owned());
+                }
+                exe_path = Some(PathBuf::from(val));
+            }
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = PathBuf::from(val);
+            }
+            "--origin" => {
+                let val = iter.next().ok_or_else(|| "--origin requires a hostname".to_owned())?;
+                origin_host = Some(val);
+            }
+            "--pin" => {
+                let val = iter.next().ok_or_else(|| "--pin requires a 64-char SHA-256 hex pin".to_owned())?;
+                let pin = Sha256Hex::parse(&val)
+                    .map_err(|_| "--pin must be 64 lowercase hexadecimal characters".to_owned())?;
+                pin_list.push(pin);
+            }
+            "--proxy" => {
+                let val = iter.next().ok_or_else(|| "--proxy requires <host>:<port>".to_owned())?;
+                let (host, port_s) =
+                    val.rsplit_once(':').ok_or_else(|| "--proxy must be formatted as <host>:<port>".to_owned())?;
+                let port: u16 = port_s.parse().map_err(|_| "--proxy port must be a valid TCP port".to_owned())?;
+                proxy = Some(HttpProxy::new(host, port).map_err(|e| e.to_string())?);
+            }
+            other => return Err(format!("unknown `install` option: {other}")),
+        }
+    }
+
+    let config = match origin_host {
+        Some(host) => {
+            let origin = AgentOrigin::new(&host).map_err(|e| e.to_string())?;
+            let pins = TlsPinSet::new(pin_list).map_err(|e| e.to_string())?;
+            Some(ServiceConfig {
+                origin,
+                pins,
+                proxy,
+                #[cfg(feature = "dev-ca")]
+                dev_ca_path: None,
+                #[cfg(feature = "dev-ca")]
+                connect_addr: None,
+            })
+        }
+        None => {
+            if !pin_list.is_empty() || proxy.is_some() {
+                return Err("`--pin` and `--proxy` require `--origin <hostname>`".to_owned());
+            }
+            None
+        }
+    };
+
+    Ok(Command::Install(ServiceInstallArgs { service_name, exe_path, state_dir, config }))
+}
+
+fn parse_service_run_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    let mut state_dir = PathBuf::from(DEFAULT_WINDOWS_STATE_DIR);
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--service-name" => {
+                let val = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&val)?;
+                service_name = val;
+            }
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = PathBuf::from(val);
+            }
+            other => return Err(format!("unknown `service` option: {other}")),
+        }
+    }
+    Ok(Command::Service(ServiceRunArgs { service_name, state_dir }))
+}
+
+fn parse_verify_custody_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    let mut state_dir: Option<PathBuf> = None;
+    let mut exe_path: Option<PathBuf> = None;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--service-name" => {
+                let val = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&val)?;
+                service_name = val;
+            }
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = Some(PathBuf::from(val));
+            }
+            "--exe" => {
+                let val = iter.next().ok_or_else(|| "--exe requires an executable path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--exe cannot be empty".to_owned());
+                }
+                exe_path = Some(PathBuf::from(val));
+            }
+            other => return Err(format!("unknown `verify-custody` option: {other}")),
+        }
+    }
+    Ok(Command::VerifyCustody { service_name, state_dir, exe_path })
 }
 
 fn run_probe() -> ExitCode {
@@ -245,6 +432,11 @@ fn run_self_check() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Err(error) = os::self_check_portable() {
+        eprintln!("agent portable service/custody self-check failed: {error}");
+        return ExitCode::FAILURE;
+    }
 
     println!(
         "{}: TLS 1.3 ClientHello ({} bytes), simulated loop and durable store ready (journal {})",
@@ -636,7 +828,11 @@ fn print_usage() {
          \townrmm-agent [probe]\n\
          \townrmm-agent self-check\n\
          \townrmm-agent simulated --origin <hostname> [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--reset-identity] [--duration-s <seconds>]{dev_flags}\n\
-         \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV}, never CLI arguments.)"
+         \townrmm-agent install [--origin <hostname>] [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--exe <path>] [--service-name <name>]\n\
+         \townrmm-agent start|stop|uninstall [--service-name <name>]\n\
+         \townrmm-agent service [--state-dir <dir>] [--service-name <name>]\n\
+         \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
+         \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
 }
 
@@ -649,6 +845,80 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Simulated(opts)) => run_simulated(opts),
+        Ok(Command::Install(args)) => match os::install_service(args) {
+            Ok(()) => {
+                println!("service installed");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Uninstall { service_name }) => match os::uninstall_service(&service_name) {
+            Ok(()) => {
+                println!("service uninstalled");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Start { service_name }) => match os::start_service(&service_name) {
+            Ok(()) => {
+                println!("service started");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Stop { service_name }) => match os::stop_service(&service_name) {
+            Ok(()) => {
+                println!("service stopped");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Service(args)) => match os::run_service(args, AGENT_VERSION) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::VerifyCustody { service_name, state_dir, exe_path }) => {
+            match os::verify_custody(&service_name, state_dir.as_deref(), exe_path.as_deref()) {
+                Ok(report) => {
+                    println!(
+                        "{{\"service_name\":\"{}\",\"service_account\":\"{}\",\"failure_recovery_ok\":{},\"listening_tcp_ports\":{},\"bound_udp_ports\":{},\"process_handle_count\":{}}}",
+                        report.service_name,
+                        report.service_account,
+                        report.failure_recovery_ok,
+                        report.listening_tcp_ports.len(),
+                        report.bound_udp_ports.len(),
+                        report.process_handle_count,
+                    );
+                    if report.failure_recovery_ok
+                        && report.listening_tcp_ports.is_empty()
+                        && report.bound_udp_ports.is_empty()
+                    {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Err(message) => {
             eprintln!("error: {message}");
             print_usage();
@@ -747,5 +1017,40 @@ mod tests {
             "10.0.0.1:8443".to_owned(),
         ]);
         assert!(non_loopback.is_err());
+    }
+
+    #[test]
+    fn p1_6c_service_lifecycle_cli_args_validate_and_reject_token_flag() {
+        let install = parse_args(vec![
+            "install".to_owned(),
+            "--origin".to_owned(),
+            "agent.example.test".to_owned(),
+            "--state-dir".to_owned(),
+            r"C:\ProgramData\OwnRMM".to_owned(),
+            "--service-name".to_owned(),
+            "OwnRMMAgent".to_owned(),
+        ]);
+        assert!(matches!(install, Ok(Command::Install(_))));
+
+        // PR-8: enrollment token is NEVER accepted as a CLI flag.
+        assert!(
+            parse_args(vec![
+                "install".to_owned(),
+                "--origin".to_owned(),
+                "agent.example.test".to_owned(),
+                "--token".to_owned(),
+                "secret".to_owned(),
+            ])
+            .is_err()
+        );
+
+        assert!(matches!(parse_args(vec!["start".to_owned()]), Ok(Command::Start { .. })));
+        assert!(matches!(parse_args(vec!["stop".to_owned()]), Ok(Command::Stop { .. })));
+        assert!(matches!(parse_args(vec!["uninstall".to_owned()]), Ok(Command::Uninstall { .. })));
+        assert!(matches!(parse_args(vec!["service".to_owned()]), Ok(Command::Service(_))));
+        assert!(matches!(parse_args(vec!["verify-custody".to_owned()]), Ok(Command::VerifyCustody { .. })));
+
+        // Reject malformed service name with spaces or quotes.
+        assert!(parse_args(vec!["start".to_owned(), "--service-name".to_owned(), "bad name".to_owned()]).is_err());
     }
 }

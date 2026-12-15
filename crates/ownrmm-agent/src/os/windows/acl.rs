@@ -1,0 +1,907 @@
+//! Windows ACL, ownership, reparse-point, and delete-pending custody enforcement (`TM-39`, `TM-40`, `P1.6c`).
+//!
+//! Security boundaries enforced here:
+//! - Program, configuration, and state directories/files are writable only by `SYSTEM` and
+//!   `BUILTIN\Administrators` (never by standard users or `Everyone`).
+//! - Device private key directories and files are readable and writable by `SYSTEM` alone (`D-11`).
+//! - Reparse points (NTFS symlinks, directory junctions, mount points) are rejected on both targets and
+//!   every ancestor directory (`FILE_FLAG_OPEN_REPARSE_POINT`).
+//! - Security descriptors are inspected on the already-opened file/directory handle (`GetSecurityInfo`) to
+//!   eliminate path-based TOCTOU races.
+//! - Files marked pending deletion (`FILE_STANDARD_INFO.DeletePending`) are detected explicitly.
+
+#![expect(
+    unsafe_code,
+    reason = "Win32 security descriptor, ACL, and handle inspection live under crates/ownrmm-agent/src/os/"
+)]
+
+use std::ffi::c_void;
+use std::fmt;
+use std::mem::{self, size_of};
+use std::path::{Component, Path, PathBuf};
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    SetSecurityInfo,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    IsValidSecurityDescriptor, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
+#[cfg(test)]
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_WRITE_EA, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
+    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+};
+use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+#[cfg(test)]
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// `INHERIT_ONLY_ACE` flag (`0x08` in WinNT `ACE_HEADER.AceFlags`): an ACE with this bit set does NOT apply
+/// to the directory itself, only to children that inherit from it (such as `C:\`'s `(OI)(CI)(IO)(M)` ACE for
+/// `Authenticated Users`).
+const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
+
+/// Access mask covering destructive or ACL-altering rights on shared OS roots (`C:\`, `C:\ProgramData`),
+/// where Windows allows standard users to create unrelated sibling folders (`FILE_APPEND_DATA`/`FILE_WRITE_DATA`)
+/// but never delete/rename/alter protected subdirectories owned by `SYSTEM`/`Administrators`.
+const SHARED_ROOT_FORBIDDEN_MASK: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+
+use super::handle::{OwnedHandle, OwnedLocalAlloc, path_to_wide_null, to_wide_null};
+
+/// SDDL for the agent program directory: `SYSTEM` + `Administrators` Full Control, `Users` Read+Execute only,
+/// protected DACL (`TM-39`).
+#[cfg(test)]
+pub const SDDL_PROGRAM_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
+
+/// SDDL for protected state, config, cache, spool, jobs, and logs: `SYSTEM` + `Administrators` Full Control
+/// only, protected DACL (`TM-39`).
+pub const SDDL_STATE_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// SDDL for the device private key directory and DPAPI key files in `LocalSystem` service mode: `SYSTEM`
+/// Full Control only, protected DACL (`D-11`, `TM-39`).
+pub const SDDL_SYSTEM_ONLY_KEY: &str = "D:P(A;OICI;FA;;;SY)";
+
+/// SDDL revision 1 constant (`SDDL_REVISION_1`).
+const SDDL_REVISION_1: u32 = 1;
+
+/// Well-known TrustedInstaller service SID (owns `C:\Program Files` and `C:\Windows\System32` on Windows).
+const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+/// Access mask covering every permission that allows writing, appending, modifying attributes/ACLs/ownership,
+/// or deleting a file or child entry.
+const WRITE_OR_MODIFY_MASK: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | DELETE
+    | FILE_DELETE_CHILD
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+/// Specific reason an ACL custody check failed (`TM-39`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AclViolation {
+    /// Security descriptor is invalid or has a NULL DACL (which grants `Everyone` full control).
+    NullDacl,
+    /// DACL is not protected (`SE_DACL_PROTECTED` absent), allowing inherited permissive ACEs.
+    UnprotectedDacl,
+    /// Owner SID is not an authorized principal (`SYSTEM`, `Administrators`, or `TrustedInstaller` for system ancestors).
+    UntrustedOwner,
+    /// A non-admin principal holds a write, delete, modify, `WRITE_DAC`, or `WRITE_OWNER` ACE.
+    NonAdminWriteAllowed,
+    /// A principal other than `SYSTEM` (and `Administrators` for non-key state) holds access where forbidden.
+    UnauthorizedPrincipalAccess,
+    /// DACL has zero ACEs (denies even `SYSTEM`).
+    EmptyDacl,
+}
+
+impl fmt::Display for AclViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NullDacl => "security descriptor has a NULL DACL (world-writable)",
+            Self::UnprotectedDacl => "DACL is not protected against inheritance",
+            Self::UntrustedOwner => "owner SID is not SYSTEM or Administrators",
+            Self::NonAdminWriteAllowed => "non-administrator principal has write or modify access",
+            Self::UnauthorizedPrincipalAccess => "unauthorized principal has access to protected state or key",
+            Self::EmptyDacl => "DACL is empty",
+        })
+    }
+}
+
+/// Custody verification policy applied to a file or directory handle (`TM-39`, `D-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AclPolicy {
+    /// Well-known Windows shared root ancestor (`C:\` or `C:\ProgramData`): owner may be `SYSTEM`,
+    /// `Administrators`, or `TrustedInstaller`; inherit-only ACEs are ignored (OwnRMM paths have protected
+    /// DACLs); no non-admin may hold `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER`, or `GENERIC_ALL`.
+    SharedOsRootAncestor,
+    /// Non-root ancestor directory (e.g., `C:\Program Files`, `C:\Program Files\OwnRMM`, or any custom parent):
+    /// owner may be `SYSTEM`, `Administrators`, or `TrustedInstaller`; inherit-only ACEs are ignored; no
+    /// non-admin principal may have any write, append, delete, or ACL-modification access (`TM-39`).
+    AncestorDirectory,
+    /// Agent program binary and program directory: protected DACL, owner `SYSTEM` or `Administrators`,
+    /// no non-admin write/modify access (standard users may have read/execute).
+    ProgramBinary,
+    /// Agent config, state, cache, spool, jobs, and logs: protected DACL, owner `SYSTEM` or `Administrators`,
+    /// ONLY `SYSTEM` and `Administrators` may have any `ACCESS_ALLOWED_ACE`.
+    ProtectedState,
+    /// Device private key directory and DPAPI key files (`LocalSystem` service): protected DACL, owner `SYSTEM`,
+    /// ONLY `SYSTEM` may have any `ACCESS_ALLOWED_ACE` (neither `Administrators` nor `Users` may read or write).
+    SystemOnlyKey,
+    /// Test-only custody policy for CI runners executing as an Administrator user rather than `LocalSystem`:
+    /// protected DACL, owner is the current process user SID, ONLY the current process user SID and `SYSTEM`
+    /// may have any `ACCESS_ALLOWED_ACE`.
+    #[cfg(test)]
+    CurrentUserOnlyForTest,
+}
+
+/// Error returned by Windows custody checks and protected filesystem helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustodyError {
+    /// Target or an ancestor component is an NTFS reparse point (symlink, junction, or mount point).
+    ReparsePoint,
+    /// Target or ancestor failed ACL or ownership verification.
+    InvalidAcl(AclViolation),
+    /// An ancestor directory is writable by a standard user (`TM-39`).
+    WritableNonAdminAncestor,
+    /// File is marked pending deletion (`FILE_STANDARD_INFO.DeletePending` or `ERROR_DELETE_PENDING`).
+    DeletePending,
+    /// File or directory does not exist.
+    NotFound,
+    /// Access denied by Windows.
+    PermissionDenied,
+    /// Sharing violation on an open file.
+    SharingViolation,
+    /// Path is empty, relative, contains NUL, or otherwise invalid.
+    InvalidPath,
+    /// Win32 API failed with the given error code.
+    Win32(u32),
+}
+
+impl fmt::Display for CustodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ReparsePoint => f.write_str("reparse point (symlink or junction) refused"),
+            Self::InvalidAcl(v) => write!(f, "invalid ACL: {v}"),
+            Self::WritableNonAdminAncestor => f.write_str("ancestor directory is writable by a non-administrator"),
+            Self::DeletePending => f.write_str("file is pending deletion"),
+            Self::NotFound => f.write_str("path not found"),
+            Self::PermissionDenied => f.write_str("access denied"),
+            Self::SharingViolation => f.write_str("sharing violation"),
+            Self::InvalidPath => f.write_str("invalid Windows path"),
+            Self::Win32(code) => write!(f, "Win32 error {code}"),
+        }
+    }
+}
+
+impl std::error::Error for CustodyError {}
+
+/// Maps a Win32 error code (`GetLastError` / `WIN32_ERROR`) to [`CustodyError`].
+#[must_use]
+pub fn map_win32_error(code: u32) -> CustodyError {
+    match code {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => CustodyError::NotFound,
+        ERROR_ACCESS_DENIED => CustodyError::PermissionDenied,
+        ERROR_DELETE_PENDING => CustodyError::DeletePending,
+        ERROR_SHARING_VIOLATION => CustodyError::SharingViolation,
+        other => CustodyError::Win32(other),
+    }
+}
+
+/// Owned byte buffer holding a valid binary Windows SID.
+#[derive(Debug, Clone)]
+pub struct SidBuf(Vec<u8>);
+
+impl SidBuf {
+    /// Constructs a well-known SID via `CreateWellKnownSid` (independent of OS display language).
+    pub fn well_known(kind: WELL_KNOWN_SID_TYPE) -> Result<Self, CustodyError> {
+        let mut size = SECURITY_MAX_SID_SIZE;
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: `buf` has capacity `SECURITY_MAX_SID_SIZE` and `size` is passed as an in/out length.
+        let ok = unsafe { CreateWellKnownSid(kind, ptr::null_mut(), buf.as_mut_ptr().cast::<c_void>(), &mut size) };
+        if ok == 0 {
+            // SAFETY: `GetLastError` is thread-safe and reads the calling thread's last Win32 error.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        buf.truncate(size as usize);
+        Ok(Self(buf))
+    }
+
+    /// Parses a canonical SID string (such as `TRUSTED_INSTALLER_SID`) via `ConvertStringSidToSidW`.
+    pub fn from_string(sid_str: &str) -> Result<Self, CustodyError> {
+        let wide = to_wide_null(sid_str).map_err(|_| CustodyError::InvalidPath)?;
+        let mut raw_sid: PSID = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; `raw_sid` receives a `LocalAlloc` SID freed by `OwnedLocalAlloc`.
+        let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut raw_sid) };
+        if ok == 0 {
+            // SAFETY: thread-local error code.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        let guard = OwnedLocalAlloc::new(raw_sid).ok_or(CustodyError::Win32(0))?;
+        // SAFETY: `raw_sid` is a valid binary SID; `GetLengthSid` returns its exact byte length.
+        let len = unsafe { windows_sys::Win32::Security::GetLengthSid(guard.as_ptr()) } as usize;
+        if len == 0 || len > SECURITY_MAX_SID_SIZE as usize {
+            return Err(CustodyError::Win32(0));
+        }
+        // SAFETY: `guard.as_ptr()` is valid for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(guard.as_ptr().cast::<u8>(), len) }.to_vec();
+        Ok(Self(bytes))
+    }
+
+    /// Reads the current process token's user SID (`OpenProcessToken` + `GetTokenInformation(TokenUser)`).
+    #[cfg(test)]
+    pub fn current_process_user() -> Result<Self, CustodyError> {
+        let mut raw_token: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `raw_token` receives a real handle wrapped below.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+        if ok == 0 {
+            // SAFETY: thread-local error code.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        let token = OwnedHandle::new(raw_token).ok_or(CustodyError::Win32(0))?;
+        let mut needed: u32 = 0;
+        // SAFETY: size query with null buffer and zero length.
+        let _ = unsafe { GetTokenInformation(token.raw(), TokenUser, ptr::null_mut(), 0, &mut needed) };
+        if needed == 0 || needed > 64 * 1024 {
+            // SAFETY: thread-local error code.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: `buf` is allocated to `needed` bytes for `TOKEN_USER` + trailing SID.
+        let ok = unsafe {
+            GetTokenInformation(token.raw(), TokenUser, buf.as_mut_ptr().cast::<c_void>(), needed, &mut needed)
+        };
+        if ok == 0 {
+            // SAFETY: thread-local error code.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        // SAFETY: `buf` holds a valid `TOKEN_USER` populated by `GetTokenInformation`.
+        let user_sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        if user_sid.is_null() {
+            return Err(CustodyError::Win32(0));
+        }
+        // SAFETY: `user_sid` points inside `buf` to a valid SID.
+        let len = unsafe { windows_sys::Win32::Security::GetLengthSid(user_sid) } as usize;
+        if len == 0 || len > SECURITY_MAX_SID_SIZE as usize {
+            return Err(CustodyError::Win32(0));
+        }
+        // SAFETY: `user_sid` is readable for `len` bytes inside `buf`.
+        let bytes = unsafe { std::slice::from_raw_parts(user_sid.cast::<u8>(), len) }.to_vec();
+        Ok(Self(bytes))
+    }
+
+    /// Compares this SID with a raw Win32 `PSID` using `EqualSid`.
+    #[must_use]
+    pub fn equals(&self, other: PSID) -> bool {
+        if other.is_null() {
+            return false;
+        }
+        // SAFETY: both pointers refer to valid binary SIDs (`self.0` was built by Win32 SID APIs).
+        unsafe { EqualSid(self.0.as_ptr().cast_mut().cast::<c_void>(), other) != 0 }
+    }
+
+    /// Returns this SID as a raw `PSID` borrowed for the lifetime of `self`.
+    #[must_use]
+    pub fn as_psid(&self) -> PSID {
+        self.0.as_ptr().cast_mut().cast::<c_void>()
+    }
+}
+
+/// Owned Windows security descriptor built from an SDDL string.
+#[derive(Debug)]
+pub struct OwnedSecurityDescriptor {
+    alloc: OwnedLocalAlloc,
+}
+
+impl OwnedSecurityDescriptor {
+    /// Parses an SDDL string via `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    pub fn from_sddl(sddl: &str) -> Result<Self, CustodyError> {
+        let wide = to_wide_null(sddl).map_err(|_| CustodyError::InvalidPath)?;
+        let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; `raw_sd` receives a `LocalAlloc` descriptor freed by `OwnedLocalAlloc`.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut raw_sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: thread-local error code.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        let alloc = OwnedLocalAlloc::new(raw_sd).ok_or(CustodyError::Win32(0))?;
+        Ok(Self { alloc })
+    }
+
+    /// Builds a `SECURITY_ATTRIBUTES` struct referencing this descriptor, with `bInheritHandle = 0` (`TM-16`).
+    #[must_use]
+    pub fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            lpSecurityDescriptor: self.alloc.as_ptr(),
+            bInheritHandle: 0,
+        }
+    }
+
+    /// Extracts the DACL pointer from this descriptor (borrowed for the lifetime of `self`).
+    pub fn dacl_ptr(&self) -> Result<*mut ACL, CustodyError> {
+        let mut present: i32 = 0;
+        let mut defaulted: i32 = 0;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        // SAFETY: `self.alloc.as_ptr()` is a valid security descriptor owned by `self`.
+        let ok = unsafe {
+            windows_sys::Win32::Security::GetSecurityDescriptorDacl(
+                self.alloc.as_ptr(),
+                &mut present,
+                &mut dacl,
+                &mut defaulted,
+            )
+        };
+        if ok == 0 || present == 0 || dacl.is_null() {
+            return Err(CustodyError::InvalidAcl(AclViolation::NullDacl));
+        }
+        Ok(dacl)
+    }
+}
+
+/// Returns `true` if the open handle is a reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`).
+pub fn handle_is_reparse_point(handle: HANDLE) -> Result<bool, CustodyError> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
+    // SAFETY: `handle` is an open file/directory handle and `info` is a valid output buffer.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        // SAFETY: thread-local error code.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    Ok((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+}
+
+/// Returns `true` if the open handle refers to a file or directory marked pending deletion.
+pub fn handle_is_delete_pending(handle: HANDLE) -> Result<bool, CustodyError> {
+    let mut std_info: FILE_STANDARD_INFO = unsafe { mem::zeroed() };
+    // SAFETY: `handle` is open and `std_info` matches `FileStandardInfo`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            (&mut std_info as *mut FILE_STANDARD_INFO).cast::<c_void>(),
+            u32::try_from(size_of::<FILE_STANDARD_INFO>()).unwrap_or(0),
+        )
+    };
+    if ok == 0 {
+        // SAFETY: thread-local error code.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    Ok(std_info.DeletePending)
+}
+
+/// Returns `true` if the open handle refers to a directory (`FILE_ATTRIBUTE_DIRECTORY`).
+pub fn handle_is_directory(handle: HANDLE) -> Result<bool, CustodyError> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
+    // SAFETY: `handle` is open and `info` is valid.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        // SAFETY: thread-local error code.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    Ok((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+}
+
+/// Opens an existing file or directory WITHOUT following reparse points, requesting `desired_access`
+/// (`READ_CONTROL` for ACL inspection, or `WRITE_DAC | READ_CONTROL` for applying a DACL).
+pub fn open_no_follow(path: &Path, desired_access: u32) -> Result<OwnedHandle, CustodyError> {
+    let wide = path_to_wide_null(path).map_err(|_| CustodyError::InvalidPath)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` opens
+    // files or directories directly without traversing symlinks or junctions.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &sa,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        // SAFETY: thread-local error code.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    OwnedHandle::new(raw).ok_or(CustodyError::Win32(0))
+}
+
+/// Verifies an already-opened handle against `policy`:
+/// 1. Refuses any reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`).
+/// 2. Refuses any file/directory marked pending deletion (`DeletePending`).
+/// 3. Reads owner + DACL directly from `handle` (`GetSecurityInfo`) and verifies ownership, DACL protection,
+///    and every `ACCESS_ALLOWED_ACE` against `policy`.
+pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), CustodyError> {
+    if handle_is_reparse_point(handle)? {
+        return Err(CustodyError::ReparsePoint);
+    }
+    if handle_is_delete_pending(handle)? {
+        return Err(CustodyError::DeletePending);
+    }
+
+    let mut owner_sid: PSID = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `handle` is open with at least `READ_CONTROL`; `raw_sd` is freed by `OwnedLocalAlloc`.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut raw_sd,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(map_win32_error(err));
+    }
+    let sd_guard = OwnedLocalAlloc::new(raw_sd).ok_or(CustodyError::InvalidAcl(AclViolation::NullDacl))?;
+
+    // SAFETY: `sd_guard.as_ptr()` was returned by `GetSecurityInfo`.
+    if unsafe { IsValidSecurityDescriptor(sd_guard.as_ptr()) } == 0 {
+        return Err(CustodyError::InvalidAcl(AclViolation::NullDacl));
+    }
+    if dacl.is_null() {
+        return Err(CustodyError::InvalidAcl(AclViolation::NullDacl));
+    }
+
+    // Check `SE_DACL_PROTECTED` on all OwnRMM-owned policies (system ancestors like `C:\` need not be protected).
+    if !matches!(policy, AclPolicy::AncestorDirectory | AclPolicy::SharedOsRootAncestor) {
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd_guard.as_ptr()` is a valid security descriptor.
+        let ok = unsafe { GetSecurityDescriptorControl(sd_guard.as_ptr(), &mut control, &mut revision) };
+        if ok == 0 || (control & SE_DACL_PROTECTED) == 0 {
+            return Err(CustodyError::InvalidAcl(AclViolation::UnprotectedDacl));
+        }
+    }
+
+    let system_sid = SidBuf::well_known(WinLocalSystemSid)?;
+    let admins_sid = SidBuf::well_known(WinBuiltinAdministratorsSid)?;
+    let trusted_installer_sid = SidBuf::from_string(TRUSTED_INSTALLER_SID)?;
+    #[cfg(test)]
+    let current_user_sid =
+        if matches!(policy, AclPolicy::CurrentUserOnlyForTest) { Some(SidBuf::current_process_user()?) } else { None };
+
+    // Verify owner SID.
+    let owner_ok = match policy {
+        AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory => {
+            system_sid.equals(owner_sid) || admins_sid.equals(owner_sid) || trusted_installer_sid.equals(owner_sid)
+        }
+        AclPolicy::ProgramBinary | AclPolicy::ProtectedState => {
+            system_sid.equals(owner_sid) || admins_sid.equals(owner_sid)
+        }
+        AclPolicy::SystemOnlyKey => system_sid.equals(owner_sid),
+        #[cfg(test)]
+        AclPolicy::CurrentUserOnlyForTest => {
+            current_user_sid.as_ref().is_some_and(|u| u.equals(owner_sid)) || system_sid.equals(owner_sid)
+        }
+    };
+    if !owner_ok {
+        return Err(CustodyError::InvalidAcl(AclViolation::UntrustedOwner));
+    }
+
+    // Inspect every ACE in the DACL.
+    let mut acl_size: ACL_SIZE_INFORMATION = unsafe { mem::zeroed() };
+    // SAFETY: `dacl` is non-null and valid inside `sd_guard`.
+    let ok = unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut acl_size as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+            u32::try_from(size_of::<ACL_SIZE_INFORMATION>()).unwrap_or(0),
+            AclSizeInformation,
+        )
+    };
+    if ok == 0 {
+        return Err(CustodyError::InvalidAcl(AclViolation::NullDacl));
+    }
+    if acl_size.AceCount == 0 {
+        return Err(CustodyError::InvalidAcl(AclViolation::EmptyDacl));
+    }
+
+    for idx in 0..acl_size.AceCount {
+        let mut ace_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `idx < acl_size.AceCount` and `dacl` is valid.
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return Err(CustodyError::InvalidAcl(AclViolation::NullDacl));
+        }
+        // SAFETY: every ACE begins with an `ACE_HEADER`.
+        let header = unsafe { *(ace_ptr.cast::<ACE_HEADER>()) };
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        let is_inherit_only = (header.AceFlags & INHERIT_ONLY_ACE_FLAG) != 0;
+        // On OS ancestor directories, `INHERIT_ONLY_ACE` entries do not apply to the ancestor itself and
+        // cannot propagate into OwnRMM's `SE_DACL_PROTECTED` directories.
+        if is_inherit_only && matches!(policy, AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory) {
+            continue;
+        }
+        // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` guarantees an `ACCESS_ALLOWED_ACE` layout with the
+        // trustee SID starting at the address of `SidStart`.
+        let allowed_ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
+        let mask = allowed_ace.Mask;
+        let ace_sid: PSID = (&raw const allowed_ace.SidStart).cast_mut().cast::<c_void>();
+
+        let is_system = system_sid.equals(ace_sid);
+        let is_admins = admins_sid.equals(ace_sid);
+        let is_trusted_installer = trusted_installer_sid.equals(ace_sid);
+
+        match policy {
+            AclPolicy::SharedOsRootAncestor => {
+                if !(is_system || is_admins || is_trusted_installer) && (mask & SHARED_ROOT_FORBIDDEN_MASK) != 0 {
+                    return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
+                }
+            }
+            AclPolicy::AncestorDirectory => {
+                if !(is_system || is_admins || is_trusted_installer) && (mask & WRITE_OR_MODIFY_MASK) != 0 {
+                    return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
+                }
+            }
+            AclPolicy::ProgramBinary => {
+                if !(is_system || is_admins) && (mask & WRITE_OR_MODIFY_MASK) != 0 {
+                    return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
+                }
+            }
+            AclPolicy::ProtectedState => {
+                if !(is_system || is_admins) {
+                    if (mask & WRITE_OR_MODIFY_MASK) != 0 {
+                        return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
+                    }
+                    return Err(CustodyError::InvalidAcl(AclViolation::UnauthorizedPrincipalAccess));
+                }
+            }
+            AclPolicy::SystemOnlyKey => {
+                if !is_system {
+                    return Err(CustodyError::InvalidAcl(AclViolation::UnauthorizedPrincipalAccess));
+                }
+            }
+            #[cfg(test)]
+            AclPolicy::CurrentUserOnlyForTest => {
+                let is_current = current_user_sid.as_ref().is_some_and(|u| u.equals(ace_sid));
+                if !(is_system || is_current) {
+                    return Err(CustodyError::InvalidAcl(AclViolation::UnauthorizedPrincipalAccess));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Walks every existing ancestor component of `path` from the drive root downward, rejecting any reparse
+/// point (symlink/junction/mount point) and, when `require_admin_only_ancestors` is `true`, refusing any
+/// ancestor directory writable by a non-administrator (`TM-39`).
+pub fn verify_ancestors(path: &Path, require_admin_only_ancestors: bool) -> Result<(), CustodyError> {
+    if !path.is_absolute() {
+        return Err(CustodyError::InvalidPath);
+    }
+    let mut prefix = PathBuf::new();
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.is_empty() {
+        return Err(CustodyError::InvalidPath);
+    }
+
+    // Walk every ancestor strictly above the leaf (the leaf itself is verified with its own policy).
+    let ancestor_count = components.len().saturating_sub(1);
+    for (idx, comp) in components.into_iter().take(ancestor_count).enumerate() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                prefix.push(comp.as_os_str());
+                // Wait until we have both drive prefix and root dir (`C:\`) before opening.
+                if idx == 0 && prefix.as_os_str().len() == 2 {
+                    continue;
+                }
+            }
+            Component::Normal(seg) => {
+                prefix.push(seg);
+            }
+            Component::CurDir | Component::ParentDir => {
+                return Err(CustodyError::InvalidPath);
+            }
+        }
+
+        let handle = match open_no_follow(&prefix, READ_CONTROL) {
+            Ok(h) => h,
+            Err(CustodyError::NotFound) => {
+                // Ancestor doesn't exist yet (e.g. during initial install before parent creation).
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+
+        if handle_is_reparse_point(handle.raw())? {
+            return Err(CustodyError::ReparsePoint);
+        }
+        if require_admin_only_ancestors {
+            let ancestor_policy = if is_shared_windows_root(&prefix) {
+                AclPolicy::SharedOsRootAncestor
+            } else {
+                AclPolicy::AncestorDirectory
+            };
+            match verify_handle_custody(handle.raw(), ancestor_policy) {
+                Ok(()) => {}
+                Err(CustodyError::ReparsePoint) => return Err(CustodyError::ReparsePoint),
+                Err(CustodyError::InvalidAcl(_)) => return Err(CustodyError::WritableNonAdminAncestor),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` for a Windows drive root (`X:\`) or its standard shared `%ProgramData%` directory
+/// (`X:\ProgramData`), where Windows grants standard users append-only creation of unrelated sibling folders
+/// without granting delete/rename/ACL rights over protected OwnRMM subdirectories.
+fn is_shared_windows_root(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return true;
+    }
+    bytes.len() == 14
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && text[2..].eq_ignore_ascii_case(r"\ProgramData")
+}
+
+/// Ensures `path` is owned by `SYSTEM` and carries `SDDL_SYSTEM_ONLY_KEY` (`D:P(A;OICI;FA;;;SY)`).
+///
+/// Called by the `LocalSystem` service when opening `keys/`: if `install` (running as an Administrator)
+/// initially created `keys/` with `Owner = BUILTIN\Administrators` and `DACL = SYSTEM-only`, this atomically
+/// upgrades the owner to `SYSTEM` after confirming the existing owner is already `SYSTEM` or `Administrators`
+/// (refusing any directory owned by a standard user or any reparse point).
+pub fn ensure_system_owned_key_dir(path: &Path) -> Result<(), CustodyError> {
+    verify_ancestors(path, true)?;
+    let sd = OwnedSecurityDescriptor::from_sddl(SDDL_SYSTEM_ONLY_KEY)?;
+    let sa = sd.security_attributes();
+    let wide = path_to_wide_null(path).map_err(|_| CustodyError::InvalidPath)?;
+
+    // SAFETY: `wide` is NUL-terminated and `sa` references `sd`.
+    let created = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
+    if created == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            return Err(map_win32_error(code));
+        }
+        let h = open_no_follow(path, WRITE_OWNER | WRITE_DAC | READ_CONTROL)?;
+        if handle_is_reparse_point(h.raw())? {
+            return Err(CustodyError::ReparsePoint);
+        }
+        if !handle_is_directory(h.raw())? {
+            return Err(CustodyError::InvalidPath);
+        }
+        // Confirm existing owner is already SYSTEM or Administrators before taking ownership.
+        let mut cur_owner: PSID = ptr::null_mut();
+        let mut cur_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `h` has `READ_CONTROL`; `cur_sd` is freed by `OwnedLocalAlloc`.
+        let err = unsafe {
+            GetSecurityInfo(
+                h.raw(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut cur_owner,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut cur_sd,
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return Err(map_win32_error(err));
+        }
+        let _sd_guard = OwnedLocalAlloc::new(cur_sd).ok_or(CustodyError::InvalidAcl(AclViolation::NullDacl))?;
+        let system_sid = SidBuf::well_known(WinLocalSystemSid)?;
+        let admins_sid = SidBuf::well_known(WinBuiltinAdministratorsSid)?;
+        if !(system_sid.equals(cur_owner) || admins_sid.equals(cur_owner)) {
+            return Err(CustodyError::InvalidAcl(AclViolation::UntrustedOwner));
+        }
+        let dacl = sd.dacl_ptr()?;
+        // SAFETY: `h` has `WRITE_OWNER | WRITE_DAC`; sets owner to `SYSTEM` and protected `SYSTEM`-only DACL.
+        let set_err = unsafe {
+            SetSecurityInfo(
+                h.raw(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                system_sid.as_psid(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        if set_err != ERROR_SUCCESS {
+            return Err(map_win32_error(set_err));
+        }
+    }
+
+    verify_path_custody(path, AclPolicy::SystemOnlyKey, true)
+}
+
+/// Verifies both ancestors and the target path against `policy` without following reparse points (`TM-39`).
+pub fn verify_path_custody(
+    path: &Path,
+    policy: AclPolicy,
+    check_ancestors_admin_only: bool,
+) -> Result<(), CustodyError> {
+    verify_ancestors(path, check_ancestors_admin_only)?;
+    let handle = open_no_follow(path, READ_CONTROL)?;
+    verify_handle_custody(handle.raw(), policy)
+}
+
+/// Applies a protected DACL from `sddl` to an existing non-reparse file or directory by handle (no TOCTOU).
+pub fn apply_protected_dacl(path: &Path, sddl: &str) -> Result<(), CustodyError> {
+    let sd = OwnedSecurityDescriptor::from_sddl(sddl)?;
+    let dacl = sd.dacl_ptr()?;
+    let handle = open_no_follow(path, WRITE_DAC | READ_CONTROL)?;
+    if handle_is_reparse_point(handle.raw())? {
+        return Err(CustodyError::ReparsePoint);
+    }
+    // SAFETY: `handle` is open with `WRITE_DAC` and `dacl` points to a valid ACL inside `sd`.
+    let err = unsafe {
+        SetSecurityInfo(
+            handle.raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(map_win32_error(err));
+    }
+    Ok(())
+}
+
+/// Creates a directory atomically with the protected SDDL security descriptor, or hardens and verifies it
+/// if it already exists (`TM-39`, `TM-40`). Refuses reparse points at both ancestors and target.
+pub fn ensure_protected_dir(
+    path: &Path,
+    sddl: &str,
+    policy: AclPolicy,
+    check_ancestors_admin_only: bool,
+) -> Result<(), CustodyError> {
+    verify_ancestors(path, check_ancestors_admin_only)?;
+    let sd = OwnedSecurityDescriptor::from_sddl(sddl)?;
+    let sa = sd.security_attributes();
+    let wide = path_to_wide_null(path).map_err(|_| CustodyError::InvalidPath)?;
+
+    // SAFETY: `wide` is NUL-terminated and `sa` references `sd`, which outlives `CreateDirectoryW`.
+    let created = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
+    if created == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            return Err(map_win32_error(code));
+        }
+        // Directory already exists: refuse reparse point, verify it's a directory, then harden its DACL.
+        let check_handle = open_no_follow(path, READ_CONTROL)?;
+        if handle_is_reparse_point(check_handle.raw())? {
+            return Err(CustodyError::ReparsePoint);
+        }
+        if !handle_is_directory(check_handle.raw())? {
+            return Err(CustodyError::InvalidPath);
+        }
+        drop(check_handle);
+        apply_protected_dacl(path, sddl)?;
+    }
+
+    // Final verification directly on an opened handle (when caller has READ_CONTROL; note that an
+    // Administrator applying SDDL_SYSTEM_ONLY_KEY removes their own READ_CONTROL, which is handled cleanly
+    // by `ensure_system_only_dir_for_install` below).
+    verify_path_custody(path, policy, check_ancestors_admin_only)
+}
+
+/// Creates or hardens the `SYSTEM`-only `keys` directory during installation by an Administrator:
+/// once `D:P(A;OICI;FA;;;SY)` is applied, even `Administrators` lose `READ_CONTROL` until the `LocalSystem`
+/// service opens it, so this helper verifies no reparse point and applies the exact protected `SYSTEM`-only DACL.
+pub fn ensure_system_only_dir_for_install(path: &Path, check_ancestors_admin_only: bool) -> Result<(), CustodyError> {
+    verify_ancestors(path, check_ancestors_admin_only)?;
+    let sd = OwnedSecurityDescriptor::from_sddl(SDDL_SYSTEM_ONLY_KEY)?;
+    let sa = sd.security_attributes();
+    let wide = path_to_wide_null(path).map_err(|_| CustodyError::InvalidPath)?;
+
+    // SAFETY: `wide` is NUL-terminated and `sa` references `sd`.
+    let created = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
+    if created == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            return Err(map_win32_error(code));
+        }
+        // If already locked down to SYSTEM-only, an Administrator gets ERROR_ACCESS_DENIED on open, which
+        // confirms it cannot be opened without SYSTEM; if openable (e.g. freshly created), verify non-reparse
+        // and apply SYSTEM-only DACL now.
+        match open_no_follow(path, WRITE_DAC | READ_CONTROL) {
+            Ok(h) => {
+                if handle_is_reparse_point(h.raw())? {
+                    return Err(CustodyError::ReparsePoint);
+                }
+                if !handle_is_directory(h.raw())? {
+                    return Err(CustodyError::InvalidPath);
+                }
+                let dacl = sd.dacl_ptr()?;
+                // SAFETY: `h` has `WRITE_DAC`, `dacl` is valid inside `sd`.
+                let err = unsafe {
+                    SetSecurityInfo(
+                        h.raw(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        dacl,
+                        ptr::null_mut(),
+                    )
+                };
+                if err != ERROR_SUCCESS {
+                    return Err(map_win32_error(err));
+                }
+            }
+            Err(CustodyError::PermissionDenied) => {
+                // Already locked down to SYSTEM-only; still verify via `0` (metadata-only) access that it is
+                // not a reparse point!
+                let meta = open_no_follow(path, 0)?;
+                if handle_is_reparse_point(meta.raw())? {
+                    return Err(CustodyError::ReparsePoint);
+                }
+                if !handle_is_directory(meta.raw())? {
+                    return Err(CustodyError::InvalidPath);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Builds a test-only SDDL granting Full Control strictly to `SYSTEM` and the current process user SID.
+#[cfg(test)]
+pub fn current_user_only_sddl() -> Result<String, CustodyError> {
+    let sid = SidBuf::current_process_user()?;
+    let mut raw_str: *mut u16 = ptr::null_mut();
+    // SAFETY: `sid.as_psid()` is a valid binary SID; `raw_str` is freed via `OwnedLocalAlloc`.
+    let ok =
+        unsafe { windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid.as_psid(), &mut raw_str) };
+    if ok == 0 {
+        // SAFETY: thread-local error code.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    let guard = OwnedLocalAlloc::new(raw_str.cast::<c_void>()).ok_or(CustodyError::Win32(0))?;
+    // SAFETY: `raw_str` is a valid NUL-terminated UTF-16 SID string.
+    let sid_text = unsafe { super::handle::wide_ptr_to_string(guard.as_ptr().cast::<u16>(), 256) }
+        .ok_or(CustodyError::Win32(0))?;
+    Ok(format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid_text})"))
+}

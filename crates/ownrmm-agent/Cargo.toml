@@ -17,6 +17,9 @@ dev-ca = ["ownrmm-agent-core/dev-ca"]
 ownrmm-proto.workspace = true
 ownrmm-agent-core.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 # The root [workspace.lints] tables, repeated with one change: `unsafe_code` is
 # "deny" here, not "forbid", so that the operating-system backends under src/os/
 # (and nothing else) can allow it. scripts/check-workspace.sh fails if these

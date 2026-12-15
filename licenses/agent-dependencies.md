@@ -6,7 +6,7 @@ Add the row in the commit that adds the dependency. A dependency with no row her
 
 ## Direct dependencies
 
-Four, since `P1.5b` (2026-12-14).
+Five, since `P1.6c` (2026-12-15); `windows-sys` is linked on Windows targets only.
 
 | Crate | Used by | Why the agent needs it | What it brings in | Considered instead |
 | --- | --- | --- | --- | --- |
@@ -14,6 +14,7 @@ Four, since `P1.5b` (2026-12-14).
 | `webpki-roots` | `ownrmm-agent-core` | The compiled-in Mozilla CA root program (PR-3, D-10), pinned at build time so every endpoint verifies server certificates against the same root set without touching the machine's trust store | Nothing new (`rustls-pki-types`, already in the tree through `rustls`) | Hand-maintaining a PEM bundle in the repository: drifts silently from Mozilla's root program and adds parser code. OS trust store crates (`rustls-native-certs`, `rustls-platform-verifier`): forbidden by D-10 |
 | `sha1` | `ownrmm-agent-core` | Computes RFC 6455's `Sec-WebSocket-Accept` handshake digest (`SHA-1(key || GUID)`) for the agent's WebSocket channel (PR-42). Used for nothing else in the agent | Nothing new (`cfg-if`, `cpufeatures`, `digest`, already in the tree through `ownrmm-proto`) | Hand-written SHA-1: unnecessary duplication when the exact crate (`sha1` `0.11.0`, pure Rust, no default features) is already pinned in `Cargo.lock`. Full WebSocket crates (`tungstenite`): pull 30+ crates including `url`/`idna`/`icu_*` |
 | `sha2` | `ownrmm-agent-core` | Streaming SHA-256 verification of release downloads (PR-101) without buffering up to 64 MiB in memory | Nothing new (already in the tree through `ownrmm-proto`) | Buffering the entire release in RAM to hash via `ownrmm_proto::encoding::sha256` |
+| `windows-sys` | `ownrmm-agent` (Windows targets only) | Raw Win32 FFI bindings for the `LocalSystem` SCM service, handle-based ACL and reparse-point custody enforcement, DPAPI device-key protection, sleep-counting `GetTickCount64` clock, and handle/listening-port inspection (`P1.6c`, `D-11`, `TM-9`, `TM-39`, `TM-40`). Taken with minimal explicit Win32 features only and no Schannel/TLS/WinHTTP features | `windows-link` (already in `Cargo.lock`, pure `extern "system"` linkage against core Windows system DLLs; zero C code and zero C runtime DLL imports) | `windows` (heavier COM/projection wrapper crate with larger compile-time and codegen footprint); hand-writing `extern "system"` declarations for dozens of Win32 structs and constants (error-prone across x64 and ARM64) |
 
 ## The TLS crypto provider
 

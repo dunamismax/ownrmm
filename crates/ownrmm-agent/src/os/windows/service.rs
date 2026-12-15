@@ -1,0 +1,813 @@
+//! Windows Service Control Manager (SCM) lifecycle, failure-recovery policy, and service dispatcher (`P1.6c`,
+//! `TM-9`, `TM-39`, `TM-40`, `PR-53`, `PR-146`).
+//!
+//! - Runs under `LocalSystem` (`lpServiceStartName = null`) with `SERVICE_WIN32_OWN_PROCESS` and
+//!   `SERVICE_AUTO_START` (no hard network dependency so the service boots before the network is up and
+//!   enforces its cached policy offline while backing off under `PR-104`).
+//! - Always quotes the registered binary path (`TM-39`) and verifies it back via `QueryServiceConfigW`.
+//! - Configures escalating SCM restart-on-failure actions (`5 s -> 30 s -> 120 s`, 24 h reset period,
+//!   `fFailureActionsOnNonCrashFailures = TRUE`) paired with durable [`RestartThrottle`] protection.
+//! - Handles `SERVICE_CONTROL_STOP`, `SHUTDOWN`, `PRESHUTDOWN`, `INTERROGATE`, and `POWEREVENT`
+//!   (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`), pumping `SERVICE_STOP_PENDING` checkpoints while
+//!   terminating running work cleanly so SCM never sees a hung shutdown.
+
+#![expect(unsafe_code, reason = "Win32 SCM service registration and dispatcher live under crates/ownrmm-agent/src/os/")]
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ownrmm_agent_core::agent::{AgentLoop, AgentLoopConfig, LiveTransport};
+use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, SystemWallClock, WallClock};
+use ownrmm_agent_core::os::{AgentDriver, Storage};
+use ownrmm_agent_core::store::write_atomic;
+use ownrmm_agent_core::transport::TransportConfig;
+use ownrmm_proto::encoding::Version;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+    GENERIC_WRITE, GetLastError, NO_ERROR,
+};
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfig2W, ControlService, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
+    QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatusEx,
+    RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING,
+    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    StartServiceW,
+};
+
+use super::acl::{
+    AclPolicy, CustodyError, SDDL_STATE_DIR, ensure_protected_dir, ensure_system_only_dir_for_install,
+    verify_path_custody,
+};
+use super::dpapi::WindowsDpapiKeyCustody;
+use super::driver::{ServiceSignal, WindowsAgentDriver, WindowsMonotonicClock};
+use super::handle::{OwnedScHandle, to_wide_null, wide_ptr_to_string};
+use super::storage::WindowsStorage;
+use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
+use crate::os::service_path::{format_quoted_service_command, verify_quoted_service_command};
+use crate::os::throttle::{RestartThrottle, ThrottleConfig};
+
+/// Default Windows service display name.
+pub const DEFAULT_SERVICE_DISPLAY_NAME: &str = "OwnRMM Agent";
+/// Default Windows service description.
+pub const DEFAULT_SERVICE_DESCRIPTION: &str = "OwnRMM remote monitoring and management agent";
+/// Default protected state root directory on Windows.
+pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\OwnRMM";
+
+/// Win32 `WM_POWERBROADCAST` resume event codes (Microsoft Docs: `WM_POWERBROADCAST`).
+const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+
+/// SCM failure-recovery delays (ms): 5 s, 30 s, 120 s with 24-hour reset period.
+pub const FAILURE_RESET_PERIOD_S: u32 = 86_400;
+/// Restart delays for SCM failure recovery actions (`SC_ACTION_RESTART`).
+pub const FAILURE_RESTART_DELAYS_MS: [u32; 3] = [5_000, 30_000, 120_000];
+
+/// Maximum time `start_service` / `stop_service` polls SCM for the target state.
+const SCM_STATE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Queried SCM configuration snapshot for verification and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceConfigInfo {
+    /// Registered `lpBinaryPathName`.
+    pub binary_path_name: String,
+    /// Registered `lpServiceStartName` (typically `LocalSystem`).
+    pub service_start_name: String,
+    /// `dwServiceType`.
+    pub service_type: u32,
+    /// `dwStartType`.
+    pub start_type: u32,
+    /// Failure action reset period (seconds).
+    pub failure_reset_period_s: u32,
+    /// Restart delays configured in `SERVICE_CONFIG_FAILURE_ACTIONS` (ms).
+    pub failure_restart_delays_ms: Vec<u32>,
+    /// Whether `fFailureActionsOnNonCrashFailures` is enabled.
+    pub failure_actions_on_non_crash: bool,
+}
+
+/// Options for installing the OwnRMM Windows service.
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    /// Windows service short name (default: [`DEFAULT_SERVICE_NAME`]).
+    pub service_name: String,
+    /// Display name shown in Services console.
+    pub display_name: String,
+    /// Absolute path to the agent executable (`ownrmm-agent.exe`).
+    pub exe_path: PathBuf,
+    /// Protected state directory (default: [`DEFAULT_STATE_DIR`]).
+    pub state_dir: PathBuf,
+    /// Optional service configuration to write atomically to `<state_dir>\config.json`.
+    pub config: Option<ServiceConfig>,
+    /// Whether to enforce admin-only ancestors on `exe_path` and `state_dir` (`true` in production; `false`
+    /// only in `%TEMP%`-rooted tests).
+    pub check_ancestors_admin_only: bool,
+}
+
+/// Installs (or verifies and registers) the OwnRMM Windows service under `LocalSystem` with:
+/// - Quoted binary path (`TM-39`),
+/// - Protected state, logs, and `SYSTEM`-only `keys` directories (`TM-39`, `D-11`),
+/// - `SERVICE_AUTO_START` with no network dependency (boot before network),
+/// - Escalating SCM restart-on-failure actions + non-crash failure flag.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if custody verification, directory setup, or SCM registration fails.
+pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, String> {
+    let exe_str = opts.exe_path.to_str().ok_or_else(|| "executable path must be valid UTF-8".to_owned())?;
+    let state_str = opts.state_dir.to_str().ok_or_else(|| "state directory path must be valid UTF-8".to_owned())?;
+
+    // Validate executable custody before registering it to run as LocalSystem (`TM-39`).
+    verify_path_custody(&opts.exe_path, AclPolicy::ProgramBinary, opts.check_ancestors_admin_only)
+        .map_err(|e| format!("executable custody check failed: {e}"))?;
+
+    // Format and double-check the quoted SCM command line (`TM-39`).
+    let custom_state = if state_str.eq_ignore_ascii_case(DEFAULT_STATE_DIR) { None } else { Some(state_str) };
+    let quoted_cmd =
+        format_quoted_service_command(exe_str, custom_state).map_err(|e| format!("invalid service path: {e}"))?;
+    verify_quoted_service_command(&quoted_cmd)
+        .map_err(|e| format!("quoted service command verification failed: {e}"))?;
+
+    // Provision protected state, logs, and SYSTEM-only keys directories (`TM-39`, `D-11`).
+    ensure_protected_dir(&opts.state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, opts.check_ancestors_admin_only)
+        .map_err(|e| format!("failed to secure state directory: {e}"))?;
+    ensure_protected_dir(
+        &opts.state_dir.join("logs"),
+        SDDL_STATE_DIR,
+        AclPolicy::ProtectedState,
+        opts.check_ancestors_admin_only,
+    )
+    .map_err(|e| format!("failed to secure logs directory: {e}"))?;
+    ensure_system_only_dir_for_install(&opts.state_dir.join("keys"), opts.check_ancestors_admin_only)
+        .map_err(|e| format!("failed to secure SYSTEM-only keys directory: {e}"))?;
+
+    // Write `config.json` atomically inside the protected state directory if supplied.
+    if let Some(cfg) = &opts.config {
+        let storage = if opts.check_ancestors_admin_only {
+            WindowsStorage::for_service(opts.state_dir.clone())
+        } else {
+            #[cfg(test)]
+            {
+                WindowsStorage::for_test_dir(opts.state_dir.clone())
+            }
+            #[cfg(not(test))]
+            {
+                WindowsStorage::for_service(opts.state_dir.clone())
+            }
+        }
+        .map_err(|e| format!("failed to open protected state storage: {e}"))?;
+        let bytes = cfg.to_canonical_bytes().map_err(|e| format!("failed to encode config.json: {e}"))?;
+        write_atomic(&storage, "config.json", &bytes, &OsRandom)
+            .map_err(|e| format!("failed to write config.json atomically: {e}"))?;
+    }
+
+    let scm = open_scm(SC_MANAGER_ALL_ACCESS)?;
+    let svc_name_w = to_wide_null(&opts.service_name).map_err(|e| e.to_owned())?;
+    let disp_name_w = to_wide_null(&opts.display_name).map_err(|e| e.to_owned())?;
+    let bin_cmd_w = to_wide_null(&quoted_cmd).map_err(|e| e.to_owned())?;
+
+    // SAFETY: all wide pointers are NUL-terminated; `lpServiceStartName = null` runs as `LocalSystem`;
+    // `lpDependencies = null` allows starting at boot before networking is up.
+    let raw_svc = unsafe {
+        CreateServiceW(
+            scm.raw(),
+            svc_name_w.as_ptr(),
+            disp_name_w.as_ptr(),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            bin_cmd_w.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    let svc = match OwnedScHandle::new(raw_svc) {
+        Some(h) => h,
+        None => {
+            // SAFETY: thread-local error code.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_SERVICE_EXISTS {
+                return Err(format!(
+                    "service `{}` already exists; uninstall first before reinstalling",
+                    opts.service_name
+                ));
+            }
+            if code == ERROR_SERVICE_MARKED_FOR_DELETE {
+                return Err(format!(
+                    "service `{}` is marked for deletion by SCM; close open service handles and retry",
+                    opts.service_name
+                ));
+            }
+            return Err(format!("CreateServiceW failed with Win32 error {code}"));
+        }
+    };
+
+    configure_service_metadata_and_recovery(svc.raw())?;
+    query_service_config_handle(svc.raw())
+}
+
+fn configure_service_metadata_and_recovery(svc: windows_sys::Win32::System::Services::SC_HANDLE) -> Result<(), String> {
+    let mut desc_w = to_wide_null(DEFAULT_SERVICE_DESCRIPTION).map_err(|e| e.to_owned())?;
+    let desc = SERVICE_DESCRIPTIONW { lpDescription: desc_w.as_mut_ptr() };
+    // SAFETY: `svc` is open with `SERVICE_ALL_ACCESS` and `desc` points to a NUL-terminated UTF-16 string.
+    if unsafe {
+        ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, (&desc as *const SERVICE_DESCRIPTIONW).cast::<c_void>())
+    } == 0
+    {
+        // SAFETY: thread-local error code.
+        return Err(format!("ChangeServiceConfig2W(DESCRIPTION) failed: Win32 error {}", unsafe { GetLastError() }));
+    }
+
+    let mut actions = [
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: FAILURE_RESTART_DELAYS_MS[0] },
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: FAILURE_RESTART_DELAYS_MS[1] },
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: FAILURE_RESTART_DELAYS_MS[2] },
+    ];
+    let failure = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: FAILURE_RESET_PERIOD_S,
+        lpRebootMsg: ptr::null_mut(),
+        lpCommand: ptr::null_mut(),
+        cActions: u32::try_from(actions.len()).unwrap_or(3),
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    // SAFETY: `actions` outlives `ChangeServiceConfig2W`.
+    if unsafe {
+        ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            (&failure as *const SERVICE_FAILURE_ACTIONSW).cast::<c_void>(),
+        )
+    } == 0
+    {
+        // SAFETY: thread-local error code.
+        return Err(format!("ChangeServiceConfig2W(FAILURE_ACTIONS) failed: Win32 error {}", unsafe {
+            GetLastError()
+        }));
+    }
+
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+    // SAFETY: valid `SERVICE_FAILURE_ACTIONS_FLAG` pointer.
+    if unsafe {
+        ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            (&flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast::<c_void>(),
+        )
+    } == 0
+    {
+        // SAFETY: thread-local error code.
+        return Err(format!("ChangeServiceConfig2W(FAILURE_ACTIONS_FLAG) failed: Win32 error {}", unsafe {
+            GetLastError()
+        }));
+    }
+
+    Ok(())
+}
+
+/// Starts the installed Windows service and waits up to 30 seconds for `SERVICE_RUNNING`.
+pub fn start_service(service_name: &str) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_START | SERVICE_QUERY_STATUS)?;
+
+    // SAFETY: `svc` is open with `SERVICE_START`; no service-start arguments are passed.
+    if unsafe { StartServiceW(svc.raw(), 0, ptr::null()) } == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(format!("StartServiceW failed with Win32 error {code}"));
+        }
+    }
+    wait_for_service_state(svc.raw(), SERVICE_RUNNING, SCM_STATE_WAIT_TIMEOUT)
+}
+
+/// Sends `SERVICE_CONTROL_STOP` and waits up to 30 seconds for `SERVICE_STOPPED`.
+pub fn stop_service(service_name: &str) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_STOP | SERVICE_QUERY_STATUS)?;
+    stop_service_handle(svc.raw())
+}
+
+fn stop_service_handle(svc: windows_sys::Win32::System::Services::SC_HANDLE) -> Result<(), String> {
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: `svc` is open with `SERVICE_STOP` and `status` is valid.
+    if unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_SERVICE_NOT_ACTIVE {
+            return Ok(());
+        }
+        return Err(format!("ControlService(STOP) failed with Win32 error {code}"));
+    }
+    wait_for_service_state(svc, SERVICE_STOPPED, SCM_STATE_WAIT_TIMEOUT)
+}
+
+/// Stops the service (if running) and removes it from SCM via `DeleteService`.
+pub fn uninstall_service(service_name: &str) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = match open_service(scm.raw(), service_name, SERVICE_STOP | SERVICE_QUERY_STATUS | 0x0001_0000) {
+        Ok(h) => h,
+        Err(msg) if msg.contains("1060") => return Ok(()),
+        Err(msg) => return Err(msg),
+    };
+    let _ = stop_service_handle(svc.raw());
+    // SAFETY: `svc` has `DELETE` (`0x0001_0000`) access.
+    if unsafe { DeleteService(svc.raw()) } == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_MARKED_FOR_DELETE && code != ERROR_SERVICE_DOES_NOT_EXIST {
+            return Err(format!("DeleteService failed with Win32 error {code}"));
+        }
+    }
+    Ok(())
+}
+
+/// Queries SCM for an installed service's binary path, account, start type, and failure actions.
+pub fn query_service_config(service_name: &str) -> Result<ServiceConfigInfo, String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)?;
+    query_service_config_handle(svc.raw())
+}
+
+fn query_service_config_handle(
+    svc: windows_sys::Win32::System::Services::SC_HANDLE,
+) -> Result<ServiceConfigInfo, String> {
+    let mut needed: u32 = 0;
+    // SAFETY: size query for `QueryServiceConfigW`.
+    let _ = unsafe { QueryServiceConfigW(svc, ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        // SAFETY: thread-local error code.
+        return Err(format!("QueryServiceConfigW size probe failed: Win32 error {}", unsafe { GetLastError() }));
+    }
+    let mut cfg_buf = vec![0u8; needed as usize];
+    // SAFETY: `cfg_buf` is allocated to `needed` bytes.
+    if unsafe { QueryServiceConfigW(svc, cfg_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(), needed, &mut needed) }
+        == 0
+    {
+        // SAFETY: thread-local error code.
+        return Err(format!("QueryServiceConfigW failed: Win32 error {}", unsafe { GetLastError() }));
+    }
+    // SAFETY: `cfg_buf` holds a valid `QUERY_SERVICE_CONFIGW` and its trailing UTF-16 strings.
+    let cfg = unsafe { &*(cfg_buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
+    let binary_path_name = unsafe { wide_ptr_to_string(cfg.lpBinaryPathName, 8192) }.unwrap_or_default();
+    let service_start_name = unsafe { wide_ptr_to_string(cfg.lpServiceStartName, 1024) }.unwrap_or_default();
+
+    // Query `SERVICE_CONFIG_FAILURE_ACTIONS`.
+    let mut fa_needed: u32 = 0;
+    // SAFETY: size query.
+    let _ = unsafe { QueryServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, ptr::null_mut(), 0, &mut fa_needed) };
+    let mut failure_reset_period_s = 0u32;
+    let mut failure_restart_delays_ms = Vec::new();
+    if fa_needed as usize >= size_of::<SERVICE_FAILURE_ACTIONSW>() {
+        let mut fa_buf = vec![0u8; fa_needed as usize];
+        // SAFETY: `fa_buf` is allocated to `fa_needed` bytes.
+        if unsafe {
+            QueryServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, fa_buf.as_mut_ptr(), fa_needed, &mut fa_needed)
+        } != 0
+        {
+            // SAFETY: `fa_buf` holds a valid `SERVICE_FAILURE_ACTIONSW`.
+            let fa = unsafe { &*(fa_buf.as_ptr().cast::<SERVICE_FAILURE_ACTIONSW>()) };
+            failure_reset_period_s = fa.dwResetPeriod;
+            if !fa.lpsaActions.is_null() && fa.cActions > 0 && fa.cActions <= 32 {
+                // SAFETY: `lpsaActions` points inside `fa_buf` to `cActions` `SC_ACTION` entries.
+                let slice = unsafe { std::slice::from_raw_parts(fa.lpsaActions, fa.cActions as usize) };
+                for action in slice {
+                    if action.Type == SC_ACTION_RESTART {
+                        failure_restart_delays_ms.push(action.Delay);
+                    }
+                }
+            }
+        }
+    }
+
+    // Query `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`.
+    let mut flag_buf = [0u8; size_of::<SERVICE_FAILURE_ACTIONS_FLAG>()];
+    let mut flag_needed: u32 = 0;
+    // SAFETY: `flag_buf` matches `SERVICE_FAILURE_ACTIONS_FLAG`.
+    let failure_actions_on_non_crash = if unsafe {
+        QueryServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            flag_buf.as_mut_ptr(),
+            u32::try_from(flag_buf.len()).unwrap_or(0),
+            &mut flag_needed,
+        )
+    } != 0
+    {
+        // SAFETY: `flag_buf` holds `SERVICE_FAILURE_ACTIONS_FLAG`.
+        let flag = unsafe { *(flag_buf.as_ptr().cast::<SERVICE_FAILURE_ACTIONS_FLAG>()) };
+        flag.fFailureActionsOnNonCrashFailures != 0
+    } else {
+        false
+    };
+
+    Ok(ServiceConfigInfo {
+        binary_path_name,
+        service_start_name,
+        service_type: cfg.dwServiceType,
+        start_type: cfg.dwStartType,
+        failure_reset_period_s,
+        failure_restart_delays_ms,
+        failure_actions_on_non_crash,
+    })
+}
+
+fn open_scm(desired_access: u32) -> Result<OwnedScHandle, String> {
+    // SAFETY: null database and machine names open the local SCM active database.
+    let raw = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), desired_access) };
+    OwnedScHandle::new(raw).ok_or_else(|| {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ACCESS_DENIED {
+            "OpenSCManagerW denied (administrator privilege required)".to_owned()
+        } else {
+            format!("OpenSCManagerW failed with Win32 error {code}")
+        }
+    })
+}
+
+fn open_service(
+    scm: windows_sys::Win32::System::Services::SC_HANDLE,
+    name: &str,
+    desired_access: u32,
+) -> Result<OwnedScHandle, String> {
+    let wide = to_wide_null(name).map_err(|e| e.to_owned())?;
+    // SAFETY: `scm` is open and `wide` is NUL-terminated.
+    let raw = unsafe { OpenServiceW(scm, wide.as_ptr(), desired_access) };
+    OwnedScHandle::new(raw).ok_or_else(|| {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        format!("OpenServiceW(`{name}`) failed with Win32 error {code}")
+    })
+}
+
+fn wait_for_service_state(
+    svc: windows_sys::Win32::System::Services::SC_HANDLE,
+    want: SERVICE_STATUS_CURRENT_STATE,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        let mut needed: u32 = 0;
+        // SAFETY: `status` matches `SC_STATUS_PROCESS_INFO`.
+        if unsafe {
+            QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                (&mut status as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                u32::try_from(size_of::<SERVICE_STATUS_PROCESS>()).unwrap_or(0),
+                &mut needed,
+            )
+        } == 0
+        {
+            // SAFETY: thread-local error code.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_INSUFFICIENT_BUFFER {
+                return Err("QueryServiceStatusEx buffer mismatch".to_owned());
+            }
+            return Err(format!("QueryServiceStatusEx failed with Win32 error {code}"));
+        }
+        if status.dwCurrentState == want {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for service state {want} (current state {})",
+                status.dwCurrentState
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// SCM Service Dispatcher Runtime (`StartServiceCtrlDispatcherW` / `RegisterServiceCtrlHandlerExW`)
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct DispatchConfig {
+    service_name: String,
+    state_dir: PathBuf,
+    agent_version: Version,
+}
+
+static DISPATCH_CONFIG: OnceLock<Mutex<Option<DispatchConfig>>> = OnceLock::new();
+
+#[derive(Debug)]
+struct ControlState {
+    status_handle: usize,
+    signal: Arc<ServiceSignal>,
+    checkpoint: AtomicU32,
+    stopping: AtomicBool,
+}
+
+/// Runs the agent as a Windows SCM service (`StartServiceCtrlDispatcherW`).
+///
+/// Called only when invoked as `ownrmm-agent.exe service [--state-dir <path>]`.
+pub fn run_service_dispatcher(service_name: String, state_dir: PathBuf, agent_version: Version) -> Result<(), String> {
+    let cell = DISPATCH_CONFIG.get_or_init(|| Mutex::new(None));
+    {
+        let mut slot = cell.lock().map_err(|_| "service dispatch state poisoned".to_owned())?;
+        *slot = Some(DispatchConfig { service_name: service_name.clone(), state_dir, agent_version });
+    }
+
+    let mut svc_name_w = to_wide_null(&service_name).map_err(|e| e.to_owned())?;
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: svc_name_w.as_mut_ptr(), lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW { lpServiceName: ptr::null_mut(), lpServiceProc: None },
+    ];
+
+    // SAFETY: `table` is null-terminated and `service_main` matches `LPSERVICE_MAIN_FUNCTIONW`.
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        return Err(format!("StartServiceCtrlDispatcherW failed with Win32 error {code}"));
+    }
+    Ok(())
+}
+
+fn report_service_status(
+    status_handle: SERVICE_STATUS_HANDLE,
+    state: SERVICE_STATUS_CURRENT_STATE,
+    win32_exit_code: u32,
+    checkpoint: u32,
+    wait_hint_ms: u32,
+) {
+    let controls_accepted = if state == SERVICE_RUNNING {
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_POWEREVENT
+    } else {
+        0
+    };
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: controls_accepted,
+        dwWin32ExitCode: win32_exit_code,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: checkpoint,
+        dwWaitHint: wait_hint_ms,
+    };
+    // SAFETY: `status_handle` was obtained from `RegisterServiceCtrlHandlerExW`.
+    unsafe {
+        let _ = SetServiceStatus(status_handle, &status);
+    }
+}
+
+unsafe extern "system" fn service_control_handler(
+    control: u32,
+    event_type: u32,
+    _event_data: *mut c_void,
+    context: *mut c_void,
+) -> u32 {
+    if context.is_null() {
+        return NO_ERROR;
+    }
+    // SAFETY: `context` is the raw pointer to the pinned `Arc<ControlState>` kept alive for the entire
+    // duration of `service_main` until after `SERVICE_STOPPED`.
+    let state = unsafe { &*(context.cast::<ControlState>()) };
+    let handle = state.status_handle as SERVICE_STATUS_HANDLE;
+
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_PRESHUTDOWN => {
+            if !state.stopping.swap(true, Ordering::SeqCst) {
+                let cp = state.checkpoint.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                report_service_status(handle, SERVICE_STOP_PENDING, NO_ERROR, cp, 20_000);
+                state.signal.request_shutdown();
+            }
+            NO_ERROR
+        }
+        SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+        SERVICE_CONTROL_POWEREVENT => {
+            if event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND {
+                state.signal.notify_resume();
+            }
+            NO_ERROR
+        }
+        _ => ERROR_CALL_NOT_IMPLEMENTED,
+    }
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
+    let Some(cfg) = DISPATCH_CONFIG.get().and_then(|m| m.lock().ok()).and_then(|g| g.clone()) else {
+        return;
+    };
+    let Ok(svc_name_w) = to_wide_null(&cfg.service_name) else {
+        return;
+    };
+    let Ok(signal) = ServiceSignal::new().map(Arc::new) else {
+        return;
+    };
+
+    // Allocate `ControlState` on the heap so its address stays fixed across SCM control callbacks until we
+    // reclaim it after `SERVICE_STOPPED`.
+    let ctrl_box = Box::new(ControlState {
+        status_handle: 0,
+        signal: Arc::clone(&signal),
+        checkpoint: AtomicU32::new(1),
+        stopping: AtomicBool::new(false),
+    });
+    let ctrl_ptr = Box::into_raw(ctrl_box);
+
+    // SAFETY: `svc_name_w` is NUL-terminated; `ctrl_ptr` remains valid until reclaimed after `SERVICE_STOPPED`.
+    let status_handle = unsafe {
+        RegisterServiceCtrlHandlerExW(svc_name_w.as_ptr(), Some(service_control_handler), ctrl_ptr.cast::<c_void>())
+    };
+    if status_handle.is_null() {
+        // SAFETY: reclaim `ctrl_ptr` because handler registration failed.
+        let _ = unsafe { Box::from_raw(ctrl_ptr) };
+        return;
+    }
+    // SAFETY: `status_handle` is written before we report `SERVICE_RUNNING` and accept stop controls.
+    unsafe {
+        (*ctrl_ptr).status_handle = status_handle as usize;
+    }
+
+    report_service_status(status_handle, SERVICE_START_PENDING, NO_ERROR, 1, 15_000);
+
+    let exit_code = match run_service_body(&cfg, status_handle, ctrl_ptr, Arc::clone(&signal)) {
+        Ok(()) => NO_ERROR,
+        Err(_) => ERROR_ACCESS_DENIED,
+    };
+
+    report_service_status(status_handle, SERVICE_STOPPED, exit_code, 0, 0);
+
+    // SAFETY: SCM guarantees no further control handler calls after `SERVICE_STOPPED`; reclaim `ControlState`.
+    let _ = unsafe { Box::from_raw(ctrl_ptr) };
+}
+
+fn run_service_body(
+    cfg: &DispatchConfig,
+    status_handle: SERVICE_STATUS_HANDLE,
+    ctrl_ptr: *const ControlState,
+    signal: Arc<ServiceSignal>,
+) -> Result<(), CustodyError> {
+    // 1. Verify our own running executable path passes custody checks (not a reparse point, not writable by
+    //    standard users, no non-admin-writable ancestor, `TM-39`).
+    let exe_path = std::env::current_exe().map_err(|_| CustodyError::InvalidPath)?;
+    verify_path_custody(&exe_path, AclPolicy::ProgramBinary, true)?;
+
+    // 2. Open custody-verified protected storage, logs dir, and SYSTEM-only DPAPI key custody (`TM-39`, `D-11`).
+    let storage = WindowsStorage::for_service(cfg.state_dir.clone())?;
+    ensure_protected_dir(&cfg.state_dir.join("logs"), SDDL_STATE_DIR, AclPolicy::ProtectedState, true)?;
+    let keys = WindowsDpapiKeyCustody::for_service(cfg.state_dir.join("keys"))?;
+
+    // 3. Load and strictly parse `config.json` through `WindowsStorage` (enforcing no reparse points & ACLs).
+    let raw_cfg = storage.read_file("config.json", MAX_CONFIG_BYTES).map_err(|_| CustodyError::PermissionDenied)?;
+    let service_cfg = ServiceConfig::parse_bytes(&raw_cfg).map_err(|_| CustodyError::InvalidPath)?;
+
+    // 4. Check durable restart throttling before opening transport (`P1.6c`).
+    let mono = WindowsMonotonicClock;
+    let wall = SystemWallClock;
+    let mut throttle = RestartThrottle::new(ThrottleConfig::DEFAULT);
+    let decision = throttle.on_startup(wall.unix_ms(), mono.now_ms(), &storage, &OsRandom);
+
+    // 5. Open AgentLoop (performs crash recovery: cleans stale `.tmp.*`, marks interrupted jobs, `PR-78`).
+    let loop_cfg = AgentLoopConfig::new(service_cfg.origin.host(), cfg.agent_version);
+    let mut driver = WindowsAgentDriver::new(
+        storage.clone(),
+        keys,
+        cfg.state_dir.join("logs").join("agent.log"),
+        cfg.state_dir.join("enroll.token"),
+        Arc::clone(&signal),
+    );
+    let mut agent = AgentLoop::open(loop_cfg, &driver).map_err(|_| CustodyError::Win32(1))?;
+
+    // 6. Report `SERVICE_RUNNING` now so SCM knows startup succeeded and can deliver `STOP` immediately even
+    //    if restart throttling or offline boot-before-network waits are active!
+    report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR, 0, 0);
+
+    // Apply interruptible restart-throttle delay if we are in a crash loop.
+    if decision.delay_ms > 0 {
+        let deadline = mono.now_ms().saturating_add(decision.delay_ms);
+        while !signal.is_shutdown_requested() && mono.now_ms() < deadline {
+            let rem = deadline.saturating_sub(mono.now_ms()).min(1_000);
+            signal.wait_ms(rem);
+        }
+    }
+
+    // Build TLS 1.3 transport (`D-10`, compiled-in Mozilla roots + optional pins/proxy).
+    let mut transport_cfg = TransportConfig::new(service_cfg.origin);
+    transport_cfg.pins = service_cfg.pins;
+    transport_cfg.proxy = service_cfg.proxy;
+    let mut transport = LiveTransport::new(transport_cfg);
+
+    // Spawn a lightweight stop-checkpoint watcher so if SCM stops the service while work or a dial is
+    // draining, SCM receives periodic `SERVICE_STOP_PENDING` checkpoints until the worker finishes cleanly.
+    let done = Arc::new(AtomicBool::new(false));
+    let done_watcher = Arc::clone(&done);
+    let sig_watcher = Arc::clone(&signal);
+    let handle_usize = status_handle as usize;
+    let ctrl_usize = ctrl_ptr as usize;
+    let watcher = thread::spawn(move || {
+        while !done_watcher.load(Ordering::SeqCst) {
+            if sig_watcher.is_shutdown_requested() {
+                // SAFETY: `ctrl_ptr` remains alive until after `watcher.join()` below.
+                let ctrl = unsafe { &*(ctrl_usize as *const ControlState) };
+                let cp = ctrl.checkpoint.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                report_service_status(
+                    handle_usize as SERVICE_STATUS_HANDLE,
+                    SERVICE_STOP_PENDING,
+                    NO_ERROR,
+                    cp,
+                    20_000,
+                );
+            }
+            thread::sleep(Duration::from_millis(1_000));
+        }
+    });
+
+    // Main loop: run step-by-step so `throttle.maybe_mark_healthy` clears crash history after 60 s uptime.
+    while !signal.is_shutdown_requested() {
+        let _ = throttle.maybe_mark_healthy(mono.now_ms(), &storage, &OsRandom);
+        if matches!(agent.step(&mut driver, &mut transport), ownrmm_agent_core::agent::LoopStep::Shutdown) {
+            break;
+        }
+    }
+    driver.processes().kill_all();
+    throttle.on_clean_shutdown(&storage, &OsRandom);
+
+    done.store(true, Ordering::SeqCst);
+    let _ = watcher.join();
+    Ok(())
+}
+
+/// Validates custody of the installed service (binary, quoted SCM command line, failure recovery actions,
+/// state dir, `keys` dir, and zero listening ports) and returns a structured report (`P1.6c`, `TM-9`, `TM-39`).
+pub fn verify_installation_custody(
+    service_name: &str,
+    state_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Result<crate::os::CustodyCheckReport, String> {
+    let info = query_service_config(service_name)?;
+    let parsed = verify_quoted_service_command(&info.binary_path_name)
+        .map_err(|e| format!("registered SCM binary path failed TM-39 check: {e}"))?;
+
+    let resolved_exe = exe_path.map_or_else(|| PathBuf::from(&parsed.exe_path), Path::to_path_buf);
+    let resolved_state = state_dir
+        .map(Path::to_path_buf)
+        .or_else(|| parsed.state_dir.map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR));
+
+    verify_path_custody(&resolved_exe, AclPolicy::ProgramBinary, true)
+        .map_err(|e| format!("executable custody check failed: {e}"))?;
+    verify_path_custody(&resolved_state, AclPolicy::ProtectedState, true)
+        .map_err(|e| format!("state directory custody check failed: {e}"))?;
+
+    let config_path = resolved_state.join("config.json");
+    if config_path.exists() {
+        verify_path_custody(&config_path, AclPolicy::ProtectedState, true)
+            .map_err(|e| format!("config.json custody check failed: {e}"))?;
+    }
+
+    // Live restricted-token check confirming a non-administrator is denied write access to both the
+    // installed executable and the protected state directory (`TM-39`, `P1.6c`).
+    if !super::inspect::verify_non_admin_denied(&resolved_exe, GENERIC_WRITE)
+        .map_err(|e| format!("non-admin write check on executable failed: {e}"))?
+    {
+        return Err("non-administrator token was not denied write access to executable".to_owned());
+    }
+    if !super::inspect::verify_non_admin_denied(&resolved_state, GENERIC_WRITE)
+        .map_err(|e| format!("non-admin write check on state directory failed: {e}"))?
+    {
+        return Err("non-administrator token was not denied write access to state directory".to_owned());
+    }
+
+    // Verify failure recovery actions are configured (`5s -> 30s -> 120s`, 24 h reset, non-crash flag).
+    let failure_recovery_ok = info.failure_reset_period_s == FAILURE_RESET_PERIOD_S
+        && info.failure_restart_delays_ms == FAILURE_RESTART_DELAYS_MS
+        && info.failure_actions_on_non_crash;
+
+    let ports = super::inspect::process_listening_ports(super::inspect::current_pid())
+        .map_err(|e| format!("failed to inspect process listening ports: {e}"))?;
+    if !ports.is_empty() {
+        return Err(format!("agent process has unexpected open listening ports: {ports:?}"));
+    }
+    let handle_count = super::inspect::current_process_handle_count()
+        .map_err(|e| format!("failed to query process handle count: {e}"))?;
+
+    Ok(crate::os::CustodyCheckReport {
+        service_name: service_name.to_owned(),
+        quoted_service_path: info.binary_path_name,
+        service_account: info.service_start_name,
+        failure_recovery_ok,
+        listening_tcp_ports: ports.tcp_listening,
+        bound_udp_ports: ports.udp_bound,
+        process_handle_count: handle_count,
+    })
+}

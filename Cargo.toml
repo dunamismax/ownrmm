@@ -101,6 +101,25 @@ rustls = { version = "=0.23.49", default-features = false, features = ["std", "a
 # ownrmm-agent-core alone. Adds only rustls-pki-types (already in the agent's
 # tree) and zero C code. License is CDLA-Permissive-2.0.
 webpki-roots = "=1.0.12"
+# Windows operating-system bindings for the Windows agent service, ACL/custody
+# verification, DPAPI device-key protection, and handle/socket inspection (P1.6c,
+# D-11, TM-9, TM-39, TM-40). Used solely under `[target.'cfg(windows)'.dependencies]`
+# in `ownrmm-agent`; already present in Cargo.lock alongside `windows-link` (MIT OR Apache-2.0).
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+] }
 
 # Build-time and test-only: never in a release build of the agent.
 proptest = "=1.12.0"

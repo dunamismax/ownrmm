@@ -6,7 +6,7 @@ A crate is pinned exactly (`name = "=1.2.3"`) in `[workspace.dependencies]` in t
 
 ## Built with
 
-Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls and its crypto provider, aws-lc-rs, were added on 2026-12-13 (`P1.5a`), and `webpki-roots` (plus `sha1` reaching the agent) on 2026-12-14 (`P1.5b`).
+Read from `cargo metadata --locked` on 2026-12-10 (`P0.5`, `P0.6` for the database layer, `P1.1` for the server, and `P1.2a` for operators' credentials) and on 2026-12-13 (`P1.2n` for a passkey's signature). rustls and its crypto provider, aws-lc-rs, were added on 2026-12-13 (`P1.5a`), `webpki-roots` (plus `sha1` reaching the agent) on 2026-12-14 (`P1.5b`), and `windows-sys` reaching `ownrmm-agent` on Windows targets on 2026-12-15 (`P1.6c`).
 
 Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of them as a choice, except where a section names another permissive license; where a crate offers a choice, OwnRMM takes MIT or Apache-2.0. `unicode-ident` adds the Unicode-3.0 license for the data tables it carries, which is permissive.
 
@@ -276,6 +276,7 @@ Added on 2026-12-13 (`P1.5a`). Each version and license was read that day from t
 
 - `webpki-roots` `1.0.12` (released 2026-11-10, not yanked, added 2026-12-14 in `P1.5b`) carries Mozilla's CA root certificates compiled into the agent (PR-3, D-10). Its license is `CDLA-Permissive-2.0` (Community Data License Agreement Permissive 2.0), a permissive data license compatible with MIT. It adds no transitive crate beyond `rustls-pki-types`, which was already linked.
 - `sha1` `0.11.0` (already pinned in `Cargo.lock` for TOTP in `ownrmm-db`, listed under Operators' credentials above) was also added as a direct dependency of `ownrmm-agent-core` on 2026-12-14 (`P1.5b`) solely to compute RFC 6455's `Sec-WebSocket-Accept` handshake digest. It adds no transitive crate beyond `cfg-if`, `cpufeatures` and `digest`, which were already linked through `ownrmm-proto`.
+- `windows-sys` `0.61.2` and `windows-link` `0.2.1` (both `MIT OR Apache-2.0`, already pinned in `Cargo.lock` and listed under The database layer above) were added on 2026-12-15 (`P1.6c`) under `[target.'cfg(windows)'.dependencies]` of `ownrmm-agent` alone for the Windows `LocalSystem` SCM service, ACL/reparse-point custody checks, DPAPI device-key protection, `GetTickCount64` clock, and handle/listening-port inspection. Zero new crates entered `Cargo.lock`, and no non-Windows target links them.
 
 Linked into the agent:
 
@@ -290,6 +291,8 @@ Linked into the agent:
 | `sha1` | `0.11.0` | MIT OR Apache-2.0 | RFC 6455 `Sec-WebSocket-Accept` digest in `ownrmm-agent-core` (`P1.5b`). Listed under Operators' credentials already; this is where it first reaches the agent |
 | `untrusted` | `0.9.0` | ISC | Brought in by `rustls-webpki`: a reader for bytes that are not trusted yet |
 | `webpki-roots` | `1.0.12` | CDLA-Permissive-2.0 | Mozilla's CA root certificates compiled into the agent (PR-3, D-10) |
+| `windows-link` | `0.2.1` | MIT OR Apache-2.0 | Brought in by `windows-sys` on Windows targets (`P1.6c`). Listed under the database layer already; this is where it first reaches the Windows agent |
+| `windows-sys` | `0.61.2` | MIT OR Apache-2.0 | Raw Win32 FFI bindings for Windows service, ACL/reparse-point custody, DPAPI key protection, and handle/socket inspection in `ownrmm-agent` on Windows targets alone (`P1.6c`). Listed under the database layer already |
 
 Run while the agent is compiled, by `aws-lc-sys`'s build script, with no byte in the executable:
 

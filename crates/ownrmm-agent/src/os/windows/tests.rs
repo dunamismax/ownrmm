@@ -1,0 +1,783 @@
+//! Windows custody, DPAPI, ACL, reparse-point, delete-pending, handle/port hygiene, SCM service lifecycle,
+//! boot-before-network, crash recovery, and SCM-stop-while-running tests (`P1.6c`, `TM-9`, `TM-16`, `TM-39`,
+//! `TM-40`, `PR-53`, `PR-78`, `PR-133`, `PR-141`, `PR-146`).
+
+#![expect(unsafe_code, reason = "Windows tests construct real NTFS reparse points, ACLs, and delete-pending handles")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::windows::fs::{symlink_dir, symlink_file};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ownrmm_agent_core::agent::{
+    AgentLoop, AgentLoopConfig, ChannelEvent, ChannelSession, ChannelTransport, LoopStep, OpenedChannel,
+};
+use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, ServerTimeEstimator};
+use ownrmm_agent_core::os::{
+    AgentDriver, KeyCustody, KeySlot, ProcessError, ProcessExit, ProcessHandle, ProcessRunner, ProcessSpec, Storage,
+    StorageError,
+};
+use ownrmm_agent_core::store::{IdentityState, SpooledOutputChunk, write_atomic};
+use ownrmm_agent_core::transport::{EnrollResult, TransportError};
+use ownrmm_proto::channel::{Framed, ServerFrame, Welcome, close};
+use ownrmm_proto::encoding::{Id, Version};
+use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
+use ownrmm_proto::job::{Interpreter, JobOffer, START_GRANT_FEATURE};
+use ownrmm_proto::limits::{EffectiveLimits, Limits};
+use ownrmm_proto::sign::SigningKey;
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, DeleteFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+};
+use windows_sys::Win32::System::Services::{SERVICE_AUTO_START, SERVICE_WIN32_OWN_PROCESS};
+
+use super::acl::{
+    AclPolicy, AclViolation, CustodyError, OwnedSecurityDescriptor, SDDL_PROGRAM_DIR, SDDL_STATE_DIR,
+    apply_protected_dacl, ensure_protected_dir, open_no_follow, verify_handle_custody, verify_path_custody,
+};
+use super::dpapi::WindowsDpapiKeyCustody;
+use super::driver::{ServiceSignal, WindowsAgentDriver, WindowsMonotonicClock};
+use super::handle::{OwnedHandle, path_to_wide_null};
+use super::inspect::{current_pid, current_process_handle_count, process_listening_ports, verify_non_admin_denied};
+use super::service::{
+    FAILURE_RESET_PERIOD_S, FAILURE_RESTART_DELAYS_MS, InstallOptions, install_service, query_service_config,
+    uninstall_service,
+};
+use super::storage::WindowsStorage;
+use crate::os::service_path::verify_quoted_service_command;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII temporary directory that resets ACLs to allow cleanup even after `SYSTEM`-only or restrictive ACL tests.
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+        let pid = current_pid();
+        let dir = std::env::temp_dir().join(format!("ownrmm-p16c-{label}-{pid}-{seq}"));
+        let _ = fs::create_dir_all(&dir);
+        Self { path: dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        // Restore Administrators + SYSTEM full control recursively before deleting test files.
+        let _ = relax_tree_for_cleanup(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn relax_tree_for_cleanup(path: &Path) -> Result<(), CustodyError> {
+    let _ = apply_protected_dacl(path, SDDL_STATE_DIR);
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(h) = open_no_follow(&p, 0) {
+                let is_rp = super::acl::handle_is_reparse_point(h.raw()).unwrap_or(false);
+                let is_dir = super::acl::handle_is_directory(h.raw()).unwrap_or(false);
+                drop(h);
+                if is_rp {
+                    let _ = if is_dir { fs::remove_dir(&p) } else { fs::remove_file(&p) };
+                } else if is_dir {
+                    let _ = relax_tree_for_cleanup(&p);
+                } else {
+                    let _ = apply_protected_dacl(&p, SDDL_STATE_DIR);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies an arbitrary (potentially insecure) DACL for negative testing.
+fn apply_test_dacl(path: &Path, sddl: Option<&str>, protected: bool) {
+    let h = open_no_follow(path, WRITE_DAC | READ_CONTROL).expect("open for test WRITE_DAC");
+    let flags = DACL_SECURITY_INFORMATION
+        | if protected { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+    match sddl {
+        Some(spec) => {
+            let sd = OwnedSecurityDescriptor::from_sddl(spec).expect("valid test SDDL");
+            let dacl = sd.dacl_ptr().expect("test DACL pointer");
+            // SAFETY: `h` has `WRITE_DAC`, `dacl` lives inside `sd`.
+            let rc = unsafe {
+                SetSecurityInfo(h.raw(), SE_FILE_OBJECT, flags, ptr::null_mut(), ptr::null_mut(), dacl, ptr::null_mut())
+            };
+            assert_eq!(rc, ERROR_SUCCESS, "SetSecurityInfo(test DACL) failed with {rc}");
+        }
+        None => {
+            // NULL DACL grants Everyone Full Control — used solely to prove custody checks reject it.
+            // SAFETY: `h` has `WRITE_DAC`; passing null `pDacl` sets a NULL DACL.
+            let rc = unsafe {
+                SetSecurityInfo(
+                    h.raw(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, ERROR_SUCCESS, "SetSecurityInfo(NULL DACL) failed with {rc}");
+        }
+    }
+}
+
+#[test]
+fn p1_6c_tm_39_acl_custody_accepts_hardened_and_rejects_invalid_acls_and_writable_ancestors() {
+    let root = TempTestDir::new("acl");
+    let state_dir = root.path().join("state");
+    ensure_protected_dir(&state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false)
+        .expect("hardened state dir should pass ProtectedState");
+
+    let cfg_file = state_dir.join("config.json");
+    fs::write(&cfg_file, br#"{"format":1,"origin_host":"agent.example.test"}"#).expect("write config");
+    apply_protected_dacl(&cfg_file, SDDL_STATE_DIR).expect("harden config");
+    verify_path_custody(&cfg_file, AclPolicy::ProtectedState, false).expect("hardened config passes");
+
+    // 1. Standard user (`BUILTIN\Users`) write ACE must be rejected!
+    apply_test_dacl(&cfg_file, Some("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)"), true);
+    assert_eq!(
+        verify_path_custody(&cfg_file, AclPolicy::ProtectedState, false),
+        Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed))
+    );
+    assert_eq!(
+        verify_path_custody(&cfg_file, AclPolicy::ProgramBinary, false),
+        Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed))
+    );
+
+    // 2. Standard user read-only ACE is allowed on ProgramBinary, but forbidden on ProtectedState!
+    apply_test_dacl(&cfg_file, Some(SDDL_PROGRAM_DIR), true);
+    verify_path_custody(&cfg_file, AclPolicy::ProgramBinary, false).expect("Users RX allowed on ProgramBinary");
+    assert_eq!(
+        verify_path_custody(&cfg_file, AclPolicy::ProtectedState, false),
+        Err(CustodyError::InvalidAcl(AclViolation::UnauthorizedPrincipalAccess))
+    );
+
+    // 3. NULL DACL (world-writable) must be rejected!
+    apply_test_dacl(&cfg_file, None, true);
+    assert_eq!(
+        verify_path_custody(&cfg_file, AclPolicy::ProgramBinary, false),
+        Err(CustodyError::InvalidAcl(AclViolation::NullDacl))
+    );
+
+    // 4. Unprotected DACL (inheritance enabled) must be rejected!
+    apply_test_dacl(&cfg_file, Some("D:(A;;FA;;;SY)(A;;FA;;;BA)"), false);
+    assert_eq!(
+        verify_path_custody(&cfg_file, AclPolicy::ProtectedState, false),
+        Err(CustodyError::InvalidAcl(AclViolation::UnprotectedDacl))
+    );
+
+    // 5. SystemOnlyKey must reject Administrators read/write ACE!
+    apply_test_dacl(&cfg_file, Some(SDDL_STATE_DIR), true);
+    assert!(matches!(
+        verify_path_custody(&cfg_file, AclPolicy::SystemOnlyKey, false),
+        Err(CustodyError::InvalidAcl(AclViolation::UntrustedOwner | AclViolation::UnauthorizedPrincipalAccess))
+    ));
+
+    // 6. Writable non-admin ancestor directory must be rejected when ancestor check is enabled (TM-39)!
+    let user_writable_parent = root.path().join("user_writable_parent");
+    fs::create_dir(&user_writable_parent).expect("create parent");
+    apply_test_dacl(&user_writable_parent, Some("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)"), true);
+    let inner_exe = user_writable_parent.join("ownrmm-agent.exe");
+    fs::write(&inner_exe, b"stub").expect("write stub exe");
+    apply_protected_dacl(&inner_exe, SDDL_PROGRAM_DIR).expect("harden leaf");
+    assert_eq!(
+        verify_path_custody(&inner_exe, AclPolicy::ProgramBinary, true),
+        Err(CustodyError::WritableNonAdminAncestor)
+    );
+}
+
+#[test]
+fn p1_6c_tm_39_non_administrator_restricted_token_is_denied_protected_paths() {
+    let root = TempTestDir::new("nonadmin");
+    let state_dir = root.path().join("state");
+    ensure_protected_dir(&state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("create protected dir");
+
+    let config_file = state_dir.join("config.json");
+    fs::write(&config_file, br#"{"format":1,"origin_host":"agent.example.test"}"#).expect("write config");
+    apply_protected_dacl(&config_file, SDDL_STATE_DIR).expect("harden config");
+
+    let prog_file = state_dir.join("ownrmm-agent.exe");
+    fs::write(&prog_file, b"binary").expect("write binary");
+    apply_protected_dacl(&prog_file, SDDL_PROGRAM_DIR).expect("harden binary");
+
+    // Non-admin restricted token must be denied READ and WRITE on ProtectedState config.json,
+    // and denied WRITE on ProgramBinary ownrmm-agent.exe!
+    assert!(
+        verify_non_admin_denied(&config_file, GENERIC_WRITE).expect("restricted write check on config"),
+        "non-admin must be denied WRITE to config.json"
+    );
+    assert!(
+        verify_non_admin_denied(&config_file, GENERIC_READ).expect("restricted read check on config"),
+        "non-admin must be denied READ to ProtectedState config.json"
+    );
+    assert!(
+        verify_non_admin_denied(&prog_file, GENERIC_WRITE).expect("restricted write check on program"),
+        "non-admin must be denied WRITE to program binary"
+    );
+}
+
+#[test]
+fn p1_6c_tm_39_reparse_points_symlinks_and_junctions_are_rejected() {
+    let root = TempTestDir::new("reparse");
+    let state_dir = root.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
+    let mut tested_any = false;
+
+    // 1. Symlink file inside state directory must be refused by WindowsStorage and verify_path_custody.
+    let target_file = root.path().join("outside.txt");
+    fs::write(&target_file, b"secret-outside").expect("write outside target");
+    let link_file = state_dir.join("symlink.cache");
+    if symlink_file(&target_file, &link_file).is_ok() {
+        tested_any = true;
+        assert_eq!(verify_path_custody(&link_file, AclPolicy::ProtectedState, false), Err(CustodyError::ReparsePoint));
+        assert_eq!(storage.read_file("symlink.cache", 4096), Err(StorageError::PermissionDenied));
+        assert_eq!(storage.remove_file("symlink.cache"), Err(StorageError::PermissionDenied));
+    }
+
+    // 2. Directory symlink inside state directory must be refused as an ancestor too!
+    let outside_dir = root.path().join("outside_dir");
+    fs::create_dir(&outside_dir).expect("create outside dir");
+    fs::write(outside_dir.join("escaped.txt"), b"nope").expect("write escaped");
+    let link_dir = state_dir.join("sub");
+    if symlink_dir(&outside_dir, &link_dir).is_ok() {
+        tested_any = true;
+        assert_eq!(verify_path_custody(&link_dir, AclPolicy::ProtectedState, false), Err(CustodyError::ReparsePoint));
+        assert_eq!(storage.read_file("sub/escaped.txt", 4096), Err(StorageError::PermissionDenied));
+        assert_eq!(storage.ensure_dir("sub/nested"), Err(StorageError::PermissionDenied));
+        assert_eq!(storage.remove_dir("sub"), Err(StorageError::PermissionDenied));
+    }
+
+    // 3. NTFS directory junction (works even without SeCreateSymbolicLinkPrivilege!) must also be refused!
+    let junction_dir = state_dir.join("junc");
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction_dir)
+        .arg(&outside_dir)
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        tested_any = true;
+        assert_eq!(
+            verify_path_custody(&junction_dir, AclPolicy::ProtectedState, false),
+            Err(CustodyError::ReparsePoint)
+        );
+        assert_eq!(storage.read_file("junc/escaped.txt", 4096), Err(StorageError::PermissionDenied));
+        assert_eq!(storage.remove_dir("junc"), Err(StorageError::PermissionDenied));
+    }
+
+    assert!(tested_any, "at least one NTFS reparse point (symlink or junction) must be created and rejected");
+}
+
+#[test]
+fn p1_6c_d11_tm_1_dpapi_key_custody_protects_and_persists_across_restarts() {
+    let root = TempTestDir::new("dpapi");
+    let keys_dir = root.path().join("keys");
+
+    let mut active_seed = [0u8; 32];
+    let mut pending_seed = [0u8; 32];
+    OsRandom.fill_bytes(&mut active_seed).expect("draw active seed");
+    OsRandom.fill_bytes(&mut pending_seed).expect("draw pending seed");
+
+    {
+        let custody = WindowsDpapiKeyCustody::for_current_user_test(keys_dir.clone()).expect("open dpapi custody");
+        assert_eq!(custody.load_seed(KeySlot::Active).expect("empty active"), None);
+        custody.store_seed(KeySlot::Active, &active_seed).expect("store active");
+        custody.store_seed(KeySlot::Pending, &pending_seed).expect("store pending");
+
+        // Debug output must never reveal key bytes (`TM-1`).
+        let dbg = format!("{custody:?}");
+        assert!(!dbg.contains(&ownrmm_proto::encoding::hex_encode(&active_seed)));
+
+        // Raw on-disk file must be DPAPI ciphertext, never containing the plaintext seed (`D-11`).
+        let raw_active = fs::read(keys_dir.join("device.active.dpapi")).expect("read raw active blob");
+        assert!(raw_active.len() > 32);
+        assert!(!raw_active.windows(32).any(|w| w == active_seed), "plaintext seed leaked on disk");
+    }
+
+    // Re-open fresh custody instance (simulating service restart) and confirm exact seed recovery!
+    let reopened = WindowsDpapiKeyCustody::for_current_user_test(keys_dir.clone()).expect("reopen dpapi custody");
+    assert_eq!(reopened.load_seed(KeySlot::Active).expect("reload active"), Some(active_seed));
+    assert_eq!(reopened.load_seed(KeySlot::Pending).expect("reload pending"), Some(pending_seed));
+
+    // Cross-slot substitution must fail DPAPI entropy check!
+    let pending_blob = fs::read(keys_dir.join("device.pending.dpapi")).expect("read pending blob");
+    fs::write(keys_dir.join("device.active.dpapi"), &pending_blob).expect("swap blobs");
+    assert_eq!(reopened.load_seed(KeySlot::Active), Err(StorageError::PermissionDenied));
+
+    // Erase removes the files cleanly.
+    reopened.erase_seed(KeySlot::Active).expect("erase active");
+    reopened.erase_seed(KeySlot::Pending).expect("erase pending");
+    assert_eq!(reopened.load_seed(KeySlot::Active).expect("erased active"), None);
+    assert_eq!(reopened.load_seed(KeySlot::Pending).expect("erased pending"), None);
+}
+
+#[test]
+fn p1_6c_tm_40_file_pending_deletion_is_detected_and_handled_without_corruption() {
+    let root = TempTestDir::new("delpend");
+    let state_dir = root.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
+
+    write_atomic(&storage, "policy.cache", b"version-1", &OsRandom).expect("write v1");
+    let target = state_dir.join("policy.cache");
+    let target_w = path_to_wide_null(&target).expect("wide target");
+
+    // Open target with FILE_SHARE_DELETE and mark it deleted while holding the handle open:
+    // this puts `policy.cache` into Windows' real NTFS `DeletePending` state!
+    // SAFETY: valid wide path, handle wrapped in `OwnedHandle`.
+    let raw_holder = unsafe {
+        CreateFileW(
+            target_w.as_ptr(),
+            GENERIC_READ | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(raw_holder, INVALID_HANDLE_VALUE, "open holder failed: {}", unsafe { GetLastError() });
+    let holder = OwnedHandle::new(raw_holder).expect("holder handle");
+
+    // SAFETY: marks `policy.cache` pending deletion while `holder` keeps the inode alive.
+    assert_ne!(unsafe { DeleteFileW(target_w.as_ptr()) }, 0, "DeleteFileW failed");
+
+    // 1. `verify_handle_custody` on the open handle detects `DeletePending` explicitly!
+    assert_eq!(verify_handle_custody(holder.raw(), AclPolicy::ProtectedState), Err(CustodyError::DeletePending));
+
+    // 2. Attempting an atomic replace while `policy.cache` is delete-pending fails cleanly with
+    //    `InterruptedReplace` (after bounded retries) rather than hanging or panicking, and cleans up temp.
+    let err =
+        write_atomic(&storage, "policy.cache", b"version-2", &OsRandom).expect_err("replace while delete-pending");
+    assert_eq!(err, ownrmm_agent_core::store::StoreError::Storage(StorageError::InterruptedReplace));
+
+    // 3. Release the holder handle: NTFS finalizes deletion and the very next atomic write succeeds!
+    drop(holder);
+    write_atomic(&storage, "policy.cache", b"version-2", &OsRandom).expect("write v2 after holder closed");
+    assert_eq!(storage.read_file("policy.cache", 1024).expect("read v2"), b"version-2");
+}
+
+#[test]
+fn p1_6c_tm_9_tm_16_handle_hygiene_and_zero_listening_ports() {
+    let root = TempTestDir::new("hygiene");
+    let state_dir = root.path().join("state");
+    let keys_dir = root.path().join("keys");
+    let storage = WindowsStorage::for_test_dir(state_dir).expect("open storage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(keys_dir).expect("open dpapi");
+
+    // Warm up once so OS lazily initialized handles (e.g. DPAPI RPC / crypto provider) are already open.
+    write_atomic(&storage, "warm.cache", b"warm", &OsRandom).expect("warm write");
+    let seed = [0x42u8; 32];
+    keys.store_seed(KeySlot::Active, &seed).expect("warm dpapi store");
+    let _ = keys.load_seed(KeySlot::Active).expect("warm dpapi load");
+
+    let before = current_process_handle_count().expect("handle count before");
+    for i in 0..40u32 {
+        let payload = format!("iteration-{i}");
+        write_atomic(&storage, "loop.cache", payload.as_bytes(), &OsRandom).expect("atomic write");
+        let read = storage.read_file("loop.cache", 1024).expect("read");
+        assert_eq!(read, payload.as_bytes());
+        let _ = storage.list_dir("").expect("list");
+        keys.store_seed(KeySlot::Pending, &seed).expect("dpapi store");
+        assert_eq!(keys.load_seed(KeySlot::Pending).expect("dpapi load"), Some(seed));
+    }
+    let after = current_process_handle_count().expect("handle count after");
+    assert!(
+        after <= before.saturating_add(16),
+        "possible Win32 handle leak across 40 custody cycles: before={before}, after={after}"
+    );
+
+    // TM-9: agent process owns zero listening TCP ports and zero bound UDP ports.
+    let ports = process_listening_ports(current_pid()).expect("query listening ports");
+    assert!(ports.is_empty(), "agent process must open no listening port (TM-9), found: {ports:?}");
+}
+
+#[test]
+fn p1_6c_pr_53_windows_monotonic_clock_counts_sleep_and_is_monotonic() {
+    let clock = WindowsMonotonicClock;
+    assert!(clock.counts_sleep(), "GetTickCount64 counts system sleep (PR-53, PR-146)");
+    let t1 = clock.now_ms();
+    thread::sleep(Duration::from_millis(30));
+    let t2 = clock.now_ms();
+    assert!(t2 >= t1.saturating_add(15), "monotonic clock did not advance: t1={t1}, t2={t2}");
+}
+
+/// RAII cleanup guard for SCM test service registration so a panicked test never leaves a service behind.
+struct ScmTestServiceGuard {
+    name: String,
+}
+
+impl Drop for ScmTestServiceGuard {
+    fn drop(&mut self) {
+        let _ = uninstall_service(&self.name);
+    }
+}
+
+#[test]
+fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
+    let root = TempTestDir::new("scm");
+    let exe_copy = root.path().join("OwnRMM Service Dir").join("ownrmm-agent.exe");
+    fs::create_dir_all(exe_copy.parent().expect("parent")).expect("create dir with space");
+    fs::write(&exe_copy, b"stub-agent-binary").expect("write stub exe");
+    apply_protected_dacl(&exe_copy, SDDL_PROGRAM_DIR).expect("harden stub exe");
+
+    let state_dir = root.path().join("state");
+    let svc_name = format!("OwnRMMAgentTest_{}", current_pid());
+    let _guard = ScmTestServiceGuard { name: svc_name.clone() };
+
+    let opts = InstallOptions {
+        service_name: svc_name.clone(),
+        display_name: format!("OwnRMM Agent Test {}", current_pid()),
+        exe_path: exe_copy.clone(),
+        state_dir: state_dir.clone(),
+        config: Some(crate::os::config::ServiceConfig {
+            origin: ownrmm_agent_core::transport::AgentOrigin::new("agent.example.test").expect("origin"),
+            pins: ownrmm_agent_core::tls::TlsPinSet::empty(),
+            proxy: None,
+            #[cfg(feature = "dev-ca")]
+            dev_ca_path: None,
+            #[cfg(feature = "dev-ca")]
+            connect_addr: None,
+        }),
+        check_ancestors_admin_only: false,
+    };
+
+    let info = match install_service(&opts) {
+        Ok(info) => info,
+        Err(msg) if msg.contains("administrator privilege required") => {
+            eprintln!("SKIPPED SCM registration check: {msg}");
+            return;
+        }
+        Err(msg) => panic!("install_service failed: {msg}"),
+    };
+
+    // Verify LocalSystem, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, quoted path with spaces, and
+    // escalating failure recovery actions!
+    assert_eq!(info.service_type, SERVICE_WIN32_OWN_PROCESS);
+    assert_eq!(info.start_type, SERVICE_AUTO_START);
+    assert!(
+        info.service_start_name.eq_ignore_ascii_case("LocalSystem"),
+        "expected LocalSystem, got `{}`",
+        info.service_start_name
+    );
+    let parsed = verify_quoted_service_command(&info.binary_path_name).expect("SCM path must be strictly quoted");
+    assert_eq!(PathBuf::from(parsed.exe_path), exe_copy);
+    assert_eq!(info.failure_reset_period_s, FAILURE_RESET_PERIOD_S);
+    assert_eq!(info.failure_restart_delays_ms, FAILURE_RESTART_DELAYS_MS.to_vec());
+    assert!(info.failure_actions_on_non_crash, "non-crash failure actions flag must be enabled");
+
+    // Independent read-back via `query_service_config`.
+    let queried = query_service_config(&svc_name).expect("query installed service");
+    assert_eq!(queried, info);
+
+    // Uninstall cleanly and verify SCM reports it gone (`ERROR_SERVICE_DOES_NOT_EXIST` = 1060).
+    uninstall_service(&svc_name).expect("uninstall test service");
+    let after_err = query_service_config(&svc_name).expect_err("service should be deleted");
+    assert!(after_err.contains("1060"), "expected ERROR_SERVICE_DOES_NOT_EXIST (1060), got: {after_err}");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Real Windows Storage + DPAPI + ServiceSignal runtime proofs:
+// boot-before-network, crash recovery, and SCM stop while work is running
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct BlockingTestProcessRunner {
+    started: Arc<AtomicBool>,
+    killed: Arc<AtomicBool>,
+    next_handle: u64,
+    active: Vec<ProcessHandle>,
+}
+
+impl ProcessRunner for BlockingTestProcessRunner {
+    fn spawn(&mut self, _spec: ProcessSpec) -> Result<ProcessHandle, ProcessError> {
+        let h = ProcessHandle(self.next_handle);
+        self.next_handle += 1;
+        self.active.push(h);
+        self.started.store(true, Ordering::SeqCst);
+        Ok(h)
+    }
+
+    fn drain_output(&mut self, _handle: ProcessHandle) -> Result<Vec<SpooledOutputChunk>, ProcessError> {
+        Ok(Vec::new())
+    }
+
+    fn try_wait(&mut self, _handle: ProcessHandle) -> Result<Option<ProcessExit>, ProcessError> {
+        Ok(None)
+    }
+
+    fn kill_tree(&mut self, handle: ProcessHandle) -> Result<(), ProcessError> {
+        self.active.retain(|&h| h != handle);
+        self.killed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn kill_all(&mut self) {
+        if !self.active.is_empty() {
+            self.active.clear();
+            self.killed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScriptedSession {
+    offer: Option<JobOffer>,
+    closed_with_going_away: Arc<AtomicBool>,
+    open: bool,
+    seq: u64,
+}
+
+impl ChannelSession for ScriptedSession {
+    fn send_text(&mut self, _text: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn recv_timeout(&mut self, timeout: Duration, _rng: &dyn RandomSource) -> Result<ChannelEvent, TransportError> {
+        if let Some(offer) = self.offer.take() {
+            let framed = Framed { seq: self.seq, re: None, frame: ServerFrame::JobOffer(offer) };
+            self.seq += 1;
+            let bytes = framed.encode(&EffectiveLimits::BUILT_IN).expect("encode offer");
+            return Ok(ChannelEvent::Text(bytes));
+        }
+        thread::sleep(timeout.min(Duration::from_millis(25)));
+        Ok(ChannelEvent::Timeout)
+    }
+
+    fn send_close(&mut self, code: u16, _reason: &str, _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        self.open = false;
+        if code == close::GOING_AWAY {
+            self.closed_with_going_away.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+#[derive(Debug)]
+struct BootAndStopTransport {
+    network_up: Arc<AtomicBool>,
+    attempts: u32,
+    closed_with_going_away: Arc<AtomicBool>,
+    authenticated: Arc<AtomicBool>,
+}
+
+impl ChannelTransport for BootAndStopTransport {
+    fn enroll(
+        &mut self,
+        _signing_key: &SigningKey,
+        _token: &EnrollmentToken,
+        _facts: EnrollFacts,
+    ) -> Result<EnrollResult, TransportError> {
+        Err(TransportError::ConnectFailed)
+    }
+
+    fn open_channel(
+        &mut self,
+        _signing_key: &SigningKey,
+        _device_id: &Id,
+        _agent_version: Version,
+        mono_clock: &dyn MonotonicClock,
+        time_estimator: &mut ServerTimeEstimator,
+    ) -> Result<OpenedChannel, TransportError> {
+        self.attempts += 1;
+        if !self.network_up.load(Ordering::SeqCst) {
+            return Err(TransportError::ConnectFailed);
+        }
+        let now_ms = 1_800_000_000_000u64;
+        time_estimator.on_welcome(now_ms, mono_clock.now_ms(), mono_clock.counts_sleep()).expect("anchor clock");
+        self.authenticated.store(true, Ordering::SeqCst);
+        Ok(OpenedChannel {
+            session: Box::new(ScriptedSession {
+                offer: None,
+                closed_with_going_away: Arc::clone(&self.closed_with_going_away),
+                open: true,
+                seq: 1,
+            }),
+            welcome: Welcome {
+                session_id: Id::parse("01960000-0000-7000-8000-000000000010").expect("session id"),
+                server_time_ms: now_ms,
+                heartbeat_interval_s: 60,
+                limits: Limits::default(),
+                features: vec![START_GRANT_FEATURE.to_owned()],
+            },
+            effective_limits: EffectiveLimits::BUILT_IN,
+        })
+    }
+}
+
+#[test]
+fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
+    let root = TempTestDir::new("lifecycle");
+    let state_dir = root.path().join("state");
+    let keys_dir = root.path().join("keys");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open storage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(keys_dir.clone()).expect("open dpapi");
+
+    // Pre-seed a DPAPI-protected enrolled device identity (`D-11`).
+    let mut seed = [0u8; 32];
+    OsRandom.fill_bytes(&mut seed).expect("draw seed");
+    let signing_key = SigningKey::from_seed(ownrmm_proto::sign::KeyFamily::Device, &seed);
+    let device_id = Id::parse("01960000-0000-7000-8000-000000000099").expect("device id");
+    keys.store_seed(KeySlot::Active, &seed).expect("store dpapi seed");
+
+    // Seed an orphaned temp file (simulating crash mid-write, `TM-40`) and an enrolled identity.
+    write_atomic(&storage, "policy.cache.tmp.deadbeef01020304", b"partial-crash", &OsRandom)
+        .expect("write orphan temp");
+    {
+        let signal = Arc::new(ServiceSignal::new().expect("signal"));
+        let driver = WindowsAgentDriver::new(
+            storage.clone(),
+            WindowsDpapiKeyCustody::for_current_user_test(keys_dir.clone()).expect("keys"),
+            state_dir.join("agent.log"),
+            state_dir.join("enroll.token"),
+            signal,
+        );
+        let mut agent =
+            AgentLoop::open(AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0)), &driver).expect("open");
+        // Orphaned temp must have been cleaned on startup (`TM-40`).
+        assert!(!storage.list_dir("").expect("list").iter().any(|n| n.contains(".tmp.")));
+        agent
+            .store_mut()
+            .save_identity(
+                driver.storage(),
+                IdentityState::Enrolled {
+                    device_id: device_id.clone(),
+                    public_key: signing_key.public_key().to_bytes(),
+                    revoked: false,
+                    pending_reenroll: None,
+                },
+                &OsRandom,
+            )
+            .expect("save enrolled identity");
+    }
+
+    // Now simulate boot BEFORE network is up, followed by network coming up, followed by SCM STOP while running!
+    let signal = Arc::new(ServiceSignal::new().expect("signal"));
+    let started = Arc::new(AtomicBool::new(false));
+    let killed = Arc::new(AtomicBool::new(false));
+    let mut runner = BlockingTestProcessRunner {
+        started: Arc::clone(&started),
+        killed: Arc::clone(&killed),
+        next_handle: 1,
+        active: Vec::new(),
+    };
+    // Simulate a running child process active at the moment SCM STOP arrives.
+    let _running_handle = runner
+        .spawn(ProcessSpec {
+            job_id: Id::parse("01960000-0000-7000-8000-0000000000aa").expect("job id"),
+            interpreter: Interpreter::Powershell,
+            script_rel_path: "jobs/test/script.ps1".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            timeout_s: 60,
+            output_cap_bytes: 1024,
+        })
+        .expect("spawn simulated running work");
+    assert!(started.load(Ordering::SeqCst));
+
+    let mut driver = WindowsAgentDriver::new(
+        storage.clone(),
+        WindowsDpapiKeyCustody::for_current_user_test(keys_dir.clone()).expect("keys"),
+        state_dir.join("agent.log"),
+        state_dir.join("enroll.token"),
+        Arc::clone(&signal),
+    )
+    .with_process_runner(Box::new(runner));
+
+    let network_up = Arc::new(AtomicBool::new(false));
+    let closed_with_going_away = Arc::new(AtomicBool::new(false));
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let mut transport = BootAndStopTransport {
+        network_up: Arc::clone(&network_up),
+        attempts: 0,
+        closed_with_going_away: Arc::clone(&closed_with_going_away),
+        authenticated: Arc::clone(&authenticated),
+    };
+
+    let mut loop_cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    loop_cfg.poll_slice_ms = 50;
+    let mut agent = AgentLoop::open(loop_cfg, &driver).expect("reopen after restart");
+    assert_eq!(agent.store().identity().device_id(), Some(&device_id));
+
+    // Phase 1: network is down (boot before network) — trigger SCM stop after brief wait to confirm
+    // `wait_ms` wakes immediately on `ServiceSignal::request_shutdown()` during offline backoff too.
+    let sig_clone = Arc::clone(&signal);
+    let stop_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        sig_clone.request_shutdown();
+    });
+    let t_start = Instant::now();
+    let step = agent.step(&mut driver, &mut transport);
+    stop_thread.join().expect("join stop thread");
+    assert!(
+        t_start.elapsed() < Duration::from_secs(2),
+        "SCM stop during boot-before-network backoff must wake immediately (elapsed {:?})",
+        t_start.elapsed()
+    );
+    assert!(matches!(step, LoopStep::SessionEnded { .. } | LoopStep::Shutdown));
+    assert_eq!(transport.attempts, 1);
+
+    // Phase 2: fresh signal, network comes up, authenticates with DPAPI identity, then SCM STOP kills
+    // running work and sends WebSocket close `1001` (`going away`) cleanly!
+    let signal2 = Arc::new(ServiceSignal::new().expect("signal2"));
+    let mut driver2 = WindowsAgentDriver::new(
+        storage,
+        WindowsDpapiKeyCustody::for_current_user_test(keys_dir).expect("keys"),
+        state_dir.join("agent.log"),
+        state_dir.join("enroll.token"),
+        Arc::clone(&signal2),
+    )
+    .with_process_runner(Box::new(BlockingTestProcessRunner {
+        started: Arc::new(AtomicBool::new(true)),
+        killed: Arc::clone(&killed),
+        next_handle: 2,
+        active: vec![ProcessHandle(1)],
+    }));
+    network_up.store(true, Ordering::SeqCst);
+
+    let sig2_clone = Arc::clone(&signal2);
+    let auth_clone = Arc::clone(&authenticated);
+    let stop_thread2 = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !auth_clone.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        sig2_clone.request_shutdown();
+    });
+
+    let t_stop = Instant::now();
+    agent.run(&mut driver2, &mut transport);
+    stop_thread2.join().expect("join stop thread 2");
+
+    assert!(authenticated.load(Ordering::SeqCst), "agent must authenticate once network comes up");
+    assert!(closed_with_going_away.load(Ordering::SeqCst), "SCM stop must send WebSocket close 1001");
+    assert!(killed.load(Ordering::SeqCst), "SCM stop while work is running must terminate running process trees");
+    assert!(
+        t_stop.elapsed() < Duration::from_secs(3),
+        "SCM stop while work is running took too long: {:?}",
+        t_stop.elapsed()
+    );
+}
