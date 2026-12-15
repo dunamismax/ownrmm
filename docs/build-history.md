@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-15 (after `P1.6h` verification)
+
+**2026-12-15 · Track A · `P1.6d` (Collect inventory) closed after dated OS comparisons across clean Windows 10, Windows 11, and Windows Server 2019 lab VMs (`9a3b795`).**
+
+- Live clean lab VM comparisons caught and fixed two real Windows WMI bugs in `9a3b795`: `SoftwareLicensingProduct` used a transposed `ApplicationID` (`98e3` -> `983e`) and unfiltered `max_rows = 64` (Windows 10 Pro has 75 SKU rows), and `Win32_EncryptableVolume` projection queries leave `__PATH` null while populating `__RELPATH` (skipping `GetConversionStatus`/`GetEncryptionMethod`/`GetLockStatus`). Added portable unit tests (`inventory_parse.rs`) and tightened Windows integration assertions (`windows/tests.rs`), passing the full local Mac PG 18 Rust gate (660 passed, 0 failed) and green CI `49628927356` (`Rust gate (Windows)` 57/57 `ownrmm-agent` tests, `Rust gate (Linux)`, and all three `+crt-static` Windows `Agent build` jobs).
+- Verified CI-built `+crt-static` `ownrmm-agent.exe` (`5,707,776` B, `sha256=f83ab5c59b4fdaa5663c41cbc40347092e0f632f5402e24f1ac2b67883e2cb9c`) on 2026-12-15 under `NT AUTHORITY\SYSTEM` against independent OS observations across clean Windows 10 Pro 22H2 (`10.0.19045.6456` x64), Windows 11 Pro 26H2 (`10.0.26300.10253` x64, BitLocker XtsAes128 100% + TPM 2.0), and Windows Server 2019 Standard 1809 (`10.0.17763.9625` x64): all six sections (`hardware`, `os`, `network`, `accounts`, `software`, `services`) and all 7 D-9 capabilities matched OS ground truth with 0 `IN-12` leaks, 0 listening sockets, and 0 Microsoft Defender detections (R-3).
+- Verified unloaded user profile (`NTUSER.DAT`) per-user software inspection on clean Windows 10 Pro under `NT AUTHORITY\SYSTEM` (`unloaded_profiles: ok, scanned_count=1, failed_count=0`, synthetic per-user Uninstall package detected with SID/account/date while leaving `HKEY_USERS\<SID>` unloaded before and after) plus explicit `Observed<T>` `access_denied` / `partial` (unprivileged BitLocker query and denied `NTUSER.DAT` read) and `not_applicable` (BitLocker and `SecurityCenter2` on Server 2019).
+- Restored all three clean lab VMs to their clean checkpoints and confirmed clean state via `./scripts/lab-windows.sh check-clean` (Windows 11 Enterprise build VM left untouched); moved closed `P1.6d` and the oldest handoff entry to `docs/build-history.md`. **Next:** `P1.6e · Verify readiness` (Track P, A).
+
 ## Handoff moved from `BUILD.md` on 2026-12-15 (after `P1.6f` closed)
 
 **2026-12-15 · Track A · `P1.6d` Session 3 of 3 (`software` + `services`) native Windows collectors landed (`f6de24d`).**

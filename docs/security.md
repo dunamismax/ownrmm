@@ -665,7 +665,17 @@ Report a vulnerability in private, through GitHub's private vulnerability report
 | Voluntary context switches (idle wakeups) | `2.36 / s` (`285` over `120.54 s`) | `<= 5 / s` | `<= 5 / s` |
 
 - **Command to reproduce:** `cargo build --release --locked -p ownrmm-agent --features dev-ca && OWNRMM_TEST_DATABASE_URL=postgres://localhost/ownrmm_test OWNRMM_TEST_DATABASE_REQUIRED=1 OWNRMM_MEASURE_AGENT_IDLE=1 OWNRMM_IDLE_DURATION_S=120 cargo test -p ownrmm-agent-core --locked p1_5_tm_41_measure_simulated_agent_idle_baseline -- --ignored --nocapture`.
-- **`dev-ca` build gate (`PR-1`, `PR-3`).** Release builds of `ownrmm-agent` never enable `dev-ca` and refuse `--dev-ca`, `--port` and `--connect` (`pr_1_pr_3_release_build_refuses_dev_ca_port_and_connect_flags` and `crates/ownrmm-agent-core/tests/release_trust.rs`).
+- **Windows service idle measurement (`P1.6h`, `TM-41`, measured 2026-12-15).** Taken on a clean Windows 11 Pro (`10.0.26300`, `x86_64`) Hyper-V lab VM running the installed `OwnRMMAgent` Windows service (`LocalSystem`, Session 0, `+crt-static` lab `dev-ca` build `6,285,312` bytes, `sha256=956a5224d1bd097d845b13fe65475caeebe2b8bb3671a4bdc0768d00d2105339`; shipping CI no-feature `+crt-static` binary from run `49665353855` is `6,251,520` bytes, `sha256=eabc43db0ed1436761b7f73124c1a3ea8dd2d0cb6cb616406aa99aa7f7b0ddb8`) connected over live TLS 1.3 (`X25519MLKEM768` + SPKI pin) to a real `ownrmm-server` + PostgreSQL 18.7 after completing enrollment and 7/7 inventory delivery, sampled every 2 seconds across two independent 120-second runs (before commit `4a99341` throttled unchanged `PR-69` periodic `hello` probes, WMI capability re-probing pushed idle CPU to `5.76%`; advancing `last_hello_mono_ms` on unchanged checks cut idle CPU 40–55×):
+
+| Metric | Run 1 (`120.78 s` idle) | Run 2 (`120.74 s` idle) | `P1.5` Windows service target |
+| --- | --- | --- | --- |
+| Average CPU use | `0.1035%` (`0.125 s` CPU time) | `0.1424%` (`0.1719 s` CPU time) | `<= 1.0%` |
+| Working set (median / peak) | `17.78 MiB` / `18.44 MiB` | `17.80 MiB` / `20.60 MiB` | `<= 32 MiB` |
+| Private memory peak | `3.30 MiB` | `3.41 MiB` | — |
+| Handle count (min..max) | `198..226` | `202..206` | Bounded (no leak) |
+| Thread count / listening ports | `13` threads / `0` TCP, `0` UDP | `12` threads / `0` TCP, `0` UDP | `0` listening ports |
+
+- **`dev-ca` build gate (`PR-1`, `PR-3`).** Release builds of `ownrmm-agent` never enable `dev-ca` and refuse `--dev-ca`, `--port` and `--connect` (`pr_1_pr_3_release_build_refuses_dev_ca_port_and_connect_flags` and `crates/ownrmm-agent-core/tests/release_trust.rs`, also verified on the CI `+crt-static` release binary across clean Windows 10, Windows 11, and Windows Server 2019 lab VMs).
 
 
 - Say what you found, how to reproduce it on a lab instance, and what it lets someone do. A report needs no exploit.
