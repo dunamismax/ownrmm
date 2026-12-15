@@ -413,8 +413,30 @@ fn probe_system_storage(cached_hw: Option<&HardwareInventory>) -> SystemStorageP
                 }
             }
 
+            // Prefer `MSFT_PhysicalDisk.Size` (exact capacity in bytes, matching `hardware.disks` and
+            // avoiding `Win32_DiskDrive`'s CHS-rounded truncation that underreports 64/80 GiB disks by ~2 MiB).
             let missing_any = disk_numbers.iter().any(|n| !known_sizes.contains_key(n));
             if missing_any
+                && let Ok(rows) = wmi::query_rows(
+                    r"root\Microsoft\Windows\Storage",
+                    "SELECT DeviceId, Size FROM MSFT_PhysicalDisk",
+                    &["DeviceId", "Size"],
+                    64,
+                    DEFAULT_WMI_TIMEOUT,
+                )
+            {
+                for row in rows {
+                    if let (Some(id_str), Some(bytes)) = (row.get_str("DeviceId"), row.get_u64("Size"))
+                        && let Ok(idx) = id_str.trim().parse::<u32>()
+                        && bytes > 0
+                    {
+                        known_sizes.entry(idx).or_insert(bytes / 1024);
+                    }
+                }
+            }
+
+            let still_missing = disk_numbers.iter().any(|n| !known_sizes.contains_key(n));
+            if still_missing
                 && let Ok(rows) = wmi::query_rows(
                     r"root\cimv2",
                     "SELECT Index, Size FROM Win32_DiskDrive",

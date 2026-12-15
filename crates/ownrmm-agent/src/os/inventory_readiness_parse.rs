@@ -61,6 +61,10 @@ pub const ESU_ACTIVATION_IDS: [(u8, &str); 3] =
 /// template with no product key installed (`IN-11`).
 pub const SL_E_PRODUCT_KEY_NOT_FOUND: u32 = 0xC004_F014;
 
+/// Windows Software Licensing reason code `SL_E_DEPENDENT_PROPERTY_NOT_SET` (`0xC004F055`): add-on ESU
+/// SKU template whose prerequisite / product key is absent (observed on Windows 10 `10.0.19044` lab VM).
+pub const SL_E_DEPENDENT_PROPERTY_NOT_SET: u32 = 0xC004_F055;
+
 /// `EFI_CERT_X509_GUID` (`{a5c059a1-94e4-4aa7-87b5-ab155c2bf072}`) in UEFI little-endian wire layout.
 const EFI_CERT_X509_GUID: [u8; 16] =
     [0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72];
@@ -912,6 +916,11 @@ pub fn evaluate_esu_readiness(os_kind: WindowsOsKind, query: &EsuQueryOutcome) -
                     continue;
                 }
                 let has_channel = row.product_key_channel.as_deref().is_some_and(|c| !c.trim().is_empty());
+                // `0xC004F055` (`SL_E_DEPENDENT_PROPERTY_NOT_SET`) with no `ProductKeyChannel` likewise
+                // indicates an uninstalled add-on SKU whose prerequisite is not met (not an expired key).
+                if !has_channel && row.license_status_reason == Some(SL_E_DEPENDENT_PROPERTY_NOT_SET) {
+                    continue;
+                }
                 let has_non_absent_reason =
                     row.license_status_reason.is_some_and(|r| r != 0 && r != SL_E_PRODUCT_KEY_NOT_FOUND);
                 if has_channel || has_non_absent_reason {
@@ -1788,12 +1797,20 @@ mod tests {
 
         let absent_dormant = evaluate_esu_readiness(
             WindowsOsKind::Windows10Client,
-            &EsuQueryOutcome::Rows(vec![RawEsuLicenseRow {
-                id: ESU_YEAR1_ACTIVATION_ID.to_owned(),
-                license_status: Some(0),
-                license_status_reason: Some(SL_E_PRODUCT_KEY_NOT_FOUND),
-                product_key_channel: Some("Volume:MAK".to_owned()),
-            }]),
+            &EsuQueryOutcome::Rows(vec![
+                RawEsuLicenseRow {
+                    id: ESU_YEAR1_ACTIVATION_ID.to_owned(),
+                    license_status: Some(0),
+                    license_status_reason: Some(SL_E_PRODUCT_KEY_NOT_FOUND),
+                    product_key_channel: Some("Volume:MAK".to_owned()),
+                },
+                RawEsuLicenseRow {
+                    id: ESU_YEAR2_ACTIVATION_ID.to_owned(),
+                    license_status: Some(0),
+                    license_status_reason: Some(SL_E_DEPENDENT_PROPERTY_NOT_SET),
+                    product_key_channel: None,
+                },
+            ]),
         );
         assert_eq!(absent_dormant.status, EsuStatus::Absent);
         assert_eq!(absent_dormant.licensed_year, None);
