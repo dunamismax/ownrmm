@@ -913,6 +913,10 @@ fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
 // P1.6g · Run scripts in Session 0: Windows Job Object, dual-pipe streaming/cap, handle & PATH hygiene
 // ---------------------------------------------------------------------------------------------------------
 
+/// Serializes live PowerShell/CMD tests so `cargo test` neither starves 2-vCPU CI runners with parallel cold
+/// .NET/PowerShell startups nor races `std::env::set_var("PATH", ...)` inside `verify_scripts`.
+static WINDOWS_PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn p1_6g_pr_138_tm_49_resolves_trusted_fixed_interpreters_and_ignores_poisoned_path() {
     use super::process::{resolve_trusted_interpreter, windows_system_directory};
@@ -950,6 +954,7 @@ fn p1_6g_pr_138_tm_49_resolves_trusted_fixed_interpreters_and_ignores_poisoned_p
 fn p1_6g_verify_scripts_proves_powershell_cmd_unicode_metacharacters_flood_descendants_timeout_stop_and_handles() {
     use super::process::verify_scripts;
 
+    let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = TempTestDir::new("p16g-verify");
     let state_dir = root.path().join("state");
     let report = verify_scripts(&state_dir, false, false).expect("verify_scripts suite must pass on Windows");
@@ -971,6 +976,7 @@ fn p1_6g_pr_141_tm_16_drop_of_runner_kills_entire_process_tree_via_job_object_ki
     use super::inspect::is_pid_alive;
     use super::process::WindowsProcessRunner;
 
+    let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = TempTestDir::new("p16g-drop");
     let state_dir = root.path().join("state");
     let storage = WindowsStorage::for_test_dir(state_dir).expect("open storage");
@@ -999,9 +1005,10 @@ Start-Sleep -Seconds 60
         .expect("spawn");
     let child_pid = runner.child_pid(handle).expect("child pid");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut gpid = None;
     let mut out_bytes = Vec::new();
+    let mut early_exit = None;
     while Instant::now() < deadline {
         if let Ok(chunks) = runner.drain_output(handle) {
             for c in chunks {
@@ -1015,9 +1022,24 @@ Start-Sleep -Seconds 60
             gpid = Some(pid);
             break;
         }
+        if let Ok(Some(ex)) = runner.try_wait(handle) {
+            if let Ok(chunks) = runner.drain_output(handle) {
+                for c in chunks {
+                    out_bytes.extend_from_slice(&c.data);
+                }
+            }
+            early_exit = Some(ex);
+            break;
+        }
         thread::sleep(Duration::from_millis(25));
     }
-    let grandchild_pid = gpid.expect("grandchild PID must be reported before drop");
+    let grandchild_pid = gpid.unwrap_or_else(|| {
+        panic!(
+            "grandchild PID must be reported before drop (child_pid={child_pid}, alive={}, early_exit={early_exit:?}, output={:?})",
+            is_pid_alive(child_pid),
+            String::from_utf8_lossy(&out_bytes)
+        )
+    });
     assert!(is_pid_alive(child_pid), "child should be running before drop");
     assert!(is_pid_alive(grandchild_pid), "grandchild should be running before drop");
 
@@ -1040,6 +1062,8 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
 
     use super::process::WindowsProcessRunner;
 
+    let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     #[derive(Debug)]
     struct JobScriptSession {
         offers: Vec<FullOffer>,
@@ -1049,6 +1073,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
         inbound: std::collections::VecDeque<Vec<u8>>,
         seq: u64,
         open: bool,
+        signal: Arc<ServiceSignal>,
     }
 
     impl ChannelSession for JobScriptSession {
@@ -1126,6 +1151,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             }
             if self.results.len() >= self.offers.len() && self.open {
                 self.open = false;
+                self.signal.request_shutdown();
                 return Ok(ChannelEvent::Closed { code: Some(close::GOING_AWAY), reason: String::new() });
             }
             if !timeout.is_zero() {
@@ -1201,7 +1227,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
         keys,
         state_dir.join("agent.log"),
         state_dir.join("enroll.token"),
-        signal,
+        Arc::clone(&signal),
     )
     .with_process_runner(Box::new(WindowsProcessRunner::for_dir(storage.clone(), false)));
 
@@ -1267,34 +1293,49 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
             inbound: std::collections::VecDeque::new(),
             seq: 1,
             open: true,
+            signal,
         }),
         now_ms,
     };
 
-    let _step = agent.step(&mut driver, &mut transport);
+    let step = agent.step(&mut driver, &mut transport);
 
     // Both jobs must be durably finished, result-acked, with exact streamed output & SHA-256 (`PR-129`, `PR-138`, `PR-144`).
+    let ps_entry = agent.store().journal().get(&ps_job_id).expect("ps journal entry");
+    let cmd_entry = agent.store().journal().get(&cmd_job_id).expect("cmd journal entry");
     let outputs_guard = captured_outputs.lock().expect("outputs lock");
-    let ps_out = outputs_guard.get(&ps_job_id).expect("ps streamed output");
+    let ps_res = ps_entry
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("ps result missing (step={step:?}, ps_entry={ps_entry:?}, cmd_entry={cmd_entry:?})"));
+    assert_eq!(
+        ps_res.state,
+        AgentJobState::Finished,
+        "ps_res={ps_res:?} cmd_entry={cmd_entry:?} ps_out={:?}",
+        outputs_guard.get(&ps_job_id).map(|b| String::from_utf8_lossy(b).into_owned())
+    );
+    assert_eq!(
+        ps_res.exit_code,
+        Some(0),
+        "ps_res={ps_res:?} ps_out={:?}",
+        outputs_guard.get(&ps_job_id).map(|b| String::from_utf8_lossy(b).into_owned())
+    );
+    let ps_out = outputs_guard
+        .get(&ps_job_id)
+        .unwrap_or_else(|| panic!("ps streamed output missing (ps_res={ps_res:?}, cmd_entry={cmd_entry:?})"));
     let ps_out_str = String::from_utf8_lossy(ps_out);
     assert!(ps_out_str.contains("PS=café-Ω-&|<>"), "PowerShell streamed output mismatch: {ps_out_str}");
-
-    let ps_entry = agent.store().journal().get(&ps_job_id).expect("ps journal entry");
-    let ps_res = ps_entry.result.as_ref().expect("ps result");
-    assert_eq!(ps_res.state, AgentJobState::Finished);
-    assert_eq!(ps_res.exit_code, Some(0));
     assert_eq!(ps_res.output_kept_bytes, ps_out.len() as u64);
     assert_eq!(ps_res.output_sha256, Sha256Hex::of(ps_out));
     assert!(ps_entry.result_acked);
 
-    let cmd_out = outputs_guard.get(&cmd_job_id).expect("cmd streamed output");
+    let cmd_res = cmd_entry.result.as_ref().expect("cmd result");
+    assert_eq!(cmd_res.state, AgentJobState::Finished, "cmd_res={cmd_res:?}");
+    assert_eq!(cmd_res.exit_code, Some(7), "cmd_res={cmd_res:?}");
+    let cmd_out =
+        outputs_guard.get(&cmd_job_id).unwrap_or_else(|| panic!("cmd streamed output missing (cmd_res={cmd_res:?})"));
     let cmd_out_str = String::from_utf8_lossy(cmd_out);
     assert!(cmd_out_str.contains("CMD=safe&meta"), "CMD streamed output mismatch: {cmd_out_str}");
-
-    let cmd_entry = agent.store().journal().get(&cmd_job_id).expect("cmd journal entry");
-    let cmd_res = cmd_entry.result.as_ref().expect("cmd result");
-    assert_eq!(cmd_res.state, AgentJobState::Finished);
-    assert_eq!(cmd_res.exit_code, Some(7));
     assert_eq!(cmd_res.output_kept_bytes, cmd_out.len() as u64);
     assert_eq!(cmd_res.output_sha256, Sha256Hex::of(cmd_out));
     assert!(cmd_entry.result_acked);

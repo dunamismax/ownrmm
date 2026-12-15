@@ -828,6 +828,8 @@ impl ProcessRunner for WindowsProcessRunner {
         let user_profile = if running_as_system {
             format!(r"{}\config\systemprofile", sys_dir.trim_end_matches('\\'))
         } else {
+            let _ = std::fs::create_dir_all(job_temp_dir.join("AppData").join("Local"));
+            let _ = std::fs::create_dir_all(job_temp_dir.join("AppData").join("Roaming"));
             job_temp_str.to_owned()
         };
 
@@ -1294,6 +1296,16 @@ fn collect_stdout_utf8(chunks: &[SpooledOutputChunk]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+fn collect_stderr_utf8(chunks: &[SpooledOutputChunk]) -> String {
+    let mut bytes = Vec::new();
+    for c in chunks {
+        if c.stream == Stream::Stderr {
+            bytes.extend_from_slice(&c.data);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn collect_all_kept_bytes(chunks: &[SpooledOutputChunk]) -> u64 {
     chunks.iter().fold(0u64, |acc, c| acc.saturating_add(c.data.len() as u64))
 }
@@ -1382,7 +1394,11 @@ exit 42
             },
         )?;
         if exit != ProcessExit::Exited(42) || discarded != 0 {
-            return Err(format!("v1-ps-data unexpected exit={exit:?} discarded={discarded}"));
+            let stdout = collect_stdout_utf8(&chunks);
+            let stderr = collect_stderr_utf8(&chunks);
+            return Err(format!(
+                "v1-ps-data unexpected exit={exit:?} discarded={discarded} pid={child_pid} stdout={stdout:?} stderr={stderr:?}"
+            ));
         }
         if super::inspect::is_pid_alive(child_pid) {
             return Err(format!("v1-ps-data child PID {child_pid} still alive"));
@@ -1430,7 +1446,11 @@ exit /b 37\n";
             },
         )?;
         if exit != ProcessExit::Exited(37) || discarded != 0 {
-            return Err(format!("v2-cmd-data unexpected exit={exit:?} discarded={discarded}"));
+            let stdout = collect_stdout_utf8(&chunks);
+            let stderr = collect_stderr_utf8(&chunks);
+            return Err(format!(
+                "v2-cmd-data unexpected exit={exit:?} discarded={discarded} pid={child_pid} stdout={stdout:?} stderr={stderr:?}"
+            ));
         }
         if super::inspect::is_pid_alive(child_pid) {
             return Err(format!("v2-cmd-data child PID {child_pid} still alive"));
@@ -1511,7 +1531,13 @@ exit /b 37\n";
         let _ = std::fs::remove_dir_all(&poison_dir);
 
         if ps_exit != ProcessExit::Exited(0) || cmd_exit != ProcessExit::Exited(0) {
-            return Err(format!("v3-tm49 failed: ps={ps_exit:?} cmd={cmd_exit:?}"));
+            return Err(format!(
+                "v3-tm49 failed: ps={ps_exit:?} ps_out={:?} ps_err={:?} cmd={cmd_exit:?} cmd_out={:?} cmd_err={:?}",
+                collect_stdout_utf8(&ps_chunks),
+                collect_stderr_utf8(&ps_chunks),
+                collect_stdout_utf8(&cmd_chunks),
+                collect_stderr_utf8(&cmd_chunks),
+            ));
         }
         let ps_out = collect_stdout_utf8(&ps_chunks);
         let cmd_out = collect_stdout_utf8(&cmd_chunks);
@@ -1757,7 +1783,7 @@ Start-Sleep -Seconds 60
         }
 
         // Wait until grandchild PID is printed, then explicitly kill_tree!
-        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let wait_deadline = Instant::now() + Duration::from_secs(20);
         let mut collected = Vec::new();
         let mut stop_gpid = None;
         while Instant::now() < wait_deadline {
