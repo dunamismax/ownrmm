@@ -16,6 +16,7 @@ mod enroll;
 mod factors;
 mod health;
 mod inventory;
+mod jobs_integration;
 mod library_and_jobs;
 mod lifecycle;
 mod lifetime;

@@ -539,6 +539,51 @@ impl TestDatabase {
         }
     }
 
+    /// Returns `true` if any row in `app.jobs` or `app.job_output` contains `needle` (in plaintext text/JSON
+    /// columns case-insensitively, or as raw UTF-8 bytes / hex inside `bytea` columns including
+    /// `secret_env_sealed`, `stdin`, `body_sha256`, `request_fingerprint`, and `job_output.data`) (`TM-50`).
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn jobs_and_output_contain_substring(&self, needle: &str) -> bool {
+        let mut connection = self.connect_as_superuser(true).await;
+        let result: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM app.jobs
+                 WHERE position(lower($1) in lower(body)) > 0
+                    OR position(lower($1) in lower(args::text)) > 0
+                    OR position(lower($1) in lower(env::text)) > 0
+                    OR position(lower($1) in lower(array_to_string(secret_env, ','))) > 0
+                    OR position(lower($1) in lower(coalesce(refusal_reason, ''))) > 0
+                    OR position(lower($1) in lower(encode(body_sha256, 'hex'))) > 0
+                    OR position(lower($1) in lower(coalesce(encode(request_fingerprint, 'hex'), ''))) > 0
+                    OR position(lower($1) in lower(coalesce(encode(output_sha256, 'hex'), ''))) > 0
+                    OR position(lower($1) in lower(coalesce(encode(agent_output_sha256, 'hex'), ''))) > 0
+                    OR (stdin IS NOT NULL AND (
+                        position(convert_to($1, 'UTF8') in stdin) > 0
+                        OR position(lower($1) in lower(encode(stdin, 'hex'))) > 0
+                    ))
+                    OR (secret_env_sealed IS NOT NULL AND (
+                        position(convert_to($1, 'UTF8') in secret_env_sealed) > 0
+                        OR position(lower($1) in lower(encode(secret_env_sealed, 'hex'))) > 0
+                    ))
+             ) OR EXISTS (
+                 SELECT 1 FROM app.job_output
+                 WHERE position(convert_to($1, 'UTF8') in data) > 0
+                    OR position(lower($1) in lower(encode(data, 'hex'))) > 0
+             )",
+        )
+        .bind(needle)
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match result {
+            Ok(found) => found,
+            Err(error) => panic!("checking jobs/job_output for substring failed: {}", crate::Error::from(error)),
+        }
+    }
+
     /// A pool as a role that has the web role's grants and `BYPASSRLS`, so that only a statement's own tenant
     /// condition holds it (MT-27, MT-75). The role exists in tests alone.
     #[cfg(test)]
