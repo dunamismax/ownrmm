@@ -1,6 +1,7 @@
 //! Windows operating-system backend (`P1.6c`, `P1.6d`, `P1.6g`): SCM service lifecycle, ACL/reparse-point
 //! custody enforcement, DPAPI device private key protection, sleep-counting monotonic clock, Session 0 Job
-//! Object script runner, native `hardware` + `os` inventory collectors, and handle/listening-port inspection.
+//! Object script runner, native `hardware` + `os` + `network` + `accounts` inventory collectors, and
+//! handle/listening-port inspection.
 
 pub mod acl;
 pub mod dpapi;
@@ -8,6 +9,7 @@ pub mod driver;
 pub mod handle;
 pub mod inspect;
 pub mod inventory;
+pub mod inventory_net_accounts;
 pub mod process;
 pub mod registry;
 pub mod service;

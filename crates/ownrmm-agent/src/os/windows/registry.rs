@@ -10,11 +10,12 @@
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+    ERROR_SUCCESS,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
 
 use super::handle::to_wide_null;
@@ -186,4 +187,44 @@ pub fn read_hklm_multi_sz(subkey: &str, value_name: &str) -> Result<Option<Vec<S
         }
     }
     Ok(Some(entries))
+}
+
+/// Enumerates direct subkey names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at
+/// most `max_keys` entries.
+///
+/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
+pub fn enum_hklm_subkeys(subkey: &str, max_keys: usize) -> Result<Option<Vec<String>>, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    // Registry key names are at most 255 UTF-16 code units + NUL (Microsoft Registry Element Size Limits).
+    let mut name_buf = [0u16; 260];
+    for idx in 0..max_keys {
+        let mut name_len = u32::try_from(name_buf.len()).unwrap_or(260);
+        // SAFETY: `hkey` is a valid opened key; `name_buf` holds `name_len` UTF-16 code units.
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hkey.raw(),
+                u32::try_from(idx).unwrap_or(u32::MAX),
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        match rc {
+            ERROR_SUCCESS => {
+                let len = (name_len as usize).min(name_buf.len());
+                out.push(String::from_utf16_lossy(&name_buf[..len]));
+            }
+            ERROR_NO_MORE_ITEMS => break,
+            ERROR_MORE_DATA => continue,
+            ERROR_ACCESS_DENIED => return Err(RegReadError::AccessDenied),
+            other => return Err(RegReadError::Win32(other)),
+        }
+    }
+    Ok(Some(out))
 }

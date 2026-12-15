@@ -14,6 +14,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-15 (P1.6d Session 2)
+
+**2026-12-15 · Track `O` · Repo velocity & de-bloat refactor: split `BUILD.md` & `AGENTS.md`, tightened CI `server`/`agent` filtering + Playwright caching, and added local Windows check & lab scripts.**
+
+- **De-bloated `BUILD.md` and `AGENTS.md` with zero lost rules, criteria, or pitfalls:** Moved `## Road to 2.0` + `## 2.0 release checklist` verbatim to `docs/road-to-2.0.md` and all 80 settled `Q-n` rows verbatim to `docs/decisions.md`, trimmed `BUILD.md` **Now** to 2–4 sentences/cell (shrinking `BUILD.md` from 312 KB / 1,378 lines to ~199 KB / ~864 lines), and split area-specific commands, invariants, and pitfalls out of root `AGENTS.md` into `crates/ownrmm-db/AGENTS.md`, `crates/ownrmm-server/AGENTS.md`, `crates/ownrmm-agent/AGENTS.md`, and `web/AGENTS.md` (shrinking root `AGENTS.md` from 149 KB / 835 lines to 34 KB / 305 lines so it loads untruncated in every session).
+- **Tightened CI path filtering & cached Playwright browsers (zero weakened checks):** Added `server` and `agent` outputs to `scripts/ci-filter.sh` and `.github/workflows/ci.yml` so agent-only changes no longer trigger `Console against a real server` and server/CLI/DB-only changes no longer trigger the three Windows `Agent build` runners while keeping all three `Rust gate` runners (Linux, Windows, macOS) unchanged; added pinned `actions/cache` (`v6.1.0`) for `~/.cache/ms-playwright` keyed on `web/pnpm-lock.yaml` in both `console-server` and `web` jobs; expanded `scripts/test-ci-filter.sh` to 100 cases covering all five outputs.
+- **Added zero-secret Windows local dev & lab helpers:** Created `scripts/check-windows-agent.sh` (type-checks and runs `cargo clippy --all-targets -- -D warnings` for `x86_64-pc-windows-msvc` across `ownrmm-proto`, `ownrmm-policy`, `ownrmm-agent-core`, and `ownrmm-agent` default + `dev-ca` in seconds on macOS/Linux via Cargo's native `aws-lc-sys` build-script override) and `scripts/lab-windows.sh` (`fetch`, `push` via `scp -O`, Hyper-V `reset` + SSH wait, `check-clean`, taking all aliases/VM names via CLI args or env vars).
+- **Verified every gate:** Passed `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `check-workflows.sh`, `test-check-workflows.sh`, `test-ci-filter.sh` (100/100), `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `check-workspace.sh`, `./scripts/check-windows-agent.sh`, `./scripts/lab-windows.sh --help`, `cargo test -p ownrmm-server --locked --lib authz`, and `web/` `pnpm test`. **Next:** `P1.6d` (Track A, collect inventory — five collector sessions).
+
 ## Handoff moved from `BUILD.md` on 2026-12-15 (P1.6d Session 1)
 
 **2026-12-15 · `P1.6g` closed: Windows Session 0 PowerShell 5.1 & CMD script runner built, proved in Windows CI (30/30) and verified live under `LocalSystem` across Windows 10, Windows 11, and Windows Server 2019 lab VMs.**

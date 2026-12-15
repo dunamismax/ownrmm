@@ -4,6 +4,7 @@
 //! under `crates/ownrmm-agent/src/os/`. `main.rs` calls only the portable types and functions exported here.
 
 pub mod config;
+pub mod inventory_net_accounts_parse;
 pub mod inventory_parse;
 pub mod process_env;
 pub mod service_path;
@@ -174,6 +175,16 @@ pub fn self_check_portable() -> Result<(), String> {
     if caps.len() != inventory_parse::D9_CAPABILITY_KEYS.len() {
         return Err("D-9 capability set incomplete in portable self-check".to_owned());
     }
+    let _net = inventory_net_accounts_parse::finalize_network_section(ownrmm_proto::inventory::NetworkInventory {
+        adapters: ownrmm_proto::inventory::Observed::ok(Vec::new()),
+    })?;
+    let _acc = inventory_net_accounts_parse::finalize_accounts_section(ownrmm_proto::inventory::AccountsInventory {
+        local_administrators: ownrmm_proto::inventory::Observed::ok(Vec::new()),
+        signed_in_users: ownrmm_proto::inventory::Observed::ok(Vec::new()),
+        last_signed_in_user: ownrmm_proto::inventory::Observed::ok(ownrmm_proto::inventory::LastSignedInRecord {
+            user: None,
+        }),
+    })?;
     Ok(())
 }
 
@@ -307,9 +318,12 @@ pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedS
     let want_hw = sections.contains(&InventorySection::Hardware);
     let want_os = sections.contains(&InventorySection::Os);
     for &section in sections {
-        if !matches!(section, InventorySection::Hardware | InventorySection::Os) {
+        if !matches!(
+            section,
+            InventorySection::Hardware | InventorySection::Os | InventorySection::Network | InventorySection::Accounts
+        ) {
             return Err(format!(
-                "inventory section `{}` is not yet implemented on Windows (P1.6d Session 1 covers `hardware` and `os`)",
+                "inventory section `{}` is not yet implemented on Windows (P1.6d Sessions 1-2 cover `hardware`, `os`, `network`, and `accounts`)",
                 section.as_str()
             ));
         }
@@ -317,27 +331,39 @@ pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedS
     let mono = windows::driver::WindowsMonotonicClock;
     let boot_time_ms = SystemWallClock.unix_ms().saturating_sub(mono.now_ms());
 
-    let mut out = Vec::new();
-    match (want_hw, want_os) {
+    let (hw_opt, os_opt) = match (want_hw, want_os) {
         (true, true) => {
             let (hw, os) = windows::inventory::collect_hardware_and_os(boot_time_ms);
-            for &section in sections {
-                match section {
-                    InventorySection::Hardware => out.push(inventory_parse::finalize_hardware_section(hw.clone())?),
-                    InventorySection::Os => out.push(inventory_parse::finalize_os_section(os.clone())?),
-                    _ => {}
+            (Some(hw), Some(os))
+        }
+        (true, false) => (Some(windows::inventory::collect_hardware_inventory()), None),
+        (false, true) => (None, Some(windows::inventory::collect_os_inventory(boot_time_ms))),
+        (false, false) => (None, None),
+    };
+
+    let mut out = Vec::with_capacity(sections.len());
+    for &section in sections {
+        match section {
+            InventorySection::Hardware => {
+                if let Some(hw) = hw_opt.clone() {
+                    out.push(inventory_parse::finalize_hardware_section(hw)?);
                 }
             }
+            InventorySection::Os => {
+                if let Some(os) = os_opt.clone() {
+                    out.push(inventory_parse::finalize_os_section(os)?);
+                }
+            }
+            InventorySection::Network => {
+                let net = windows::inventory_net_accounts::collect_network_inventory();
+                out.push(inventory_net_accounts_parse::finalize_network_section(net)?);
+            }
+            InventorySection::Accounts => {
+                let acc = windows::inventory_net_accounts::collect_accounts_inventory();
+                out.push(inventory_net_accounts_parse::finalize_accounts_section(acc)?);
+            }
+            _ => {}
         }
-        (true, false) => {
-            let hw = windows::inventory::collect_hardware_inventory();
-            out.push(inventory_parse::finalize_hardware_section(hw)?);
-        }
-        (false, true) => {
-            let os = windows::inventory::collect_os_inventory(boot_time_ms);
-            out.push(inventory_parse::finalize_os_section(os)?);
-        }
-        (false, false) => {}
     }
     Ok(out)
 }

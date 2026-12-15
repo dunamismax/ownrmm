@@ -1426,12 +1426,13 @@ fn p1_6d_hardware_and_os_collectors_produce_valid_canonical_independent_hashed_s
 
 #[test]
 fn p1_6d_in_3_registry_and_wmi_errors_map_explicitly_to_not_applicable_and_unavailable() {
-    use super::registry::{hklm_key_exists, read_hklm_string};
+    use super::registry::{enum_hklm_subkeys, hklm_key_exists, read_hklm_string};
     use super::wmi::{DEFAULT_WMI_TIMEOUT, WmiError, query_rows};
 
     // Absent registry keys/values return Ok(false) / Ok(None), never panicking or fabricating data.
     assert_eq!(hklm_key_exists(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_P16d"), Ok(false));
     assert_eq!(read_hklm_string(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_P16d", "MissingValue"), Ok(None));
+    assert_eq!(enum_hklm_subkeys(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_P16d", 16), Ok(None));
 
     // Nonexistent WMI namespace and class classify explicitly as `WmiError::NotApplicable` (D-9, IN-3).
     let ns_err = query_rows(
@@ -1483,4 +1484,100 @@ fn p1_6d_driver_hello_and_telemetry_report_real_windows_os_and_capabilities() {
 
     let telemetry = driver.telemetry();
     assert!(telemetry.mem_total_kib > 0);
+}
+
+#[test]
+fn p1_6d_network_and_accounts_collectors_produce_valid_canonical_independent_hashed_sections() {
+    use ownrmm_proto::inventory::{AdapterKind, INVENTORY_MAX_SECTION_BYTES, ObservationStatus};
+
+    use super::inventory_net_accounts::{collect_accounts_inventory, collect_network_inventory};
+    use crate::os::inventory_net_accounts_parse::{finalize_accounts_section, finalize_network_section};
+
+    // Warm up one-time Win32 COM/RPC/NetAPI runtime initialization, then measure steady-state handle count.
+    let net1 = collect_network_inventory();
+    let acc1 = collect_accounts_inventory();
+    let handles_before = current_process_handle_count().expect("handle count before");
+    let net2 = collect_network_inventory();
+    let acc2 = collect_accounts_inventory();
+    let handles_after = current_process_handle_count().expect("handle count after");
+
+    let f_net1 = finalize_network_section(net1.clone()).expect("network 1 finalizes cleanly (IN-5..IN-8)");
+    let f_net2 = finalize_network_section(net2).expect("network 2 finalizes cleanly");
+    let f_acc1 = finalize_accounts_section(acc1.clone()).expect("accounts 1 finalizes cleanly (IN-5..IN-8)");
+    let f_acc2 = finalize_accounts_section(acc2).expect("accounts 2 finalizes cleanly");
+
+    // Independent caps and domain-separated hashes (IN-6, IN-8).
+    assert!(f_net1.canonical_bytes.len() <= INVENTORY_MAX_SECTION_BYTES);
+    assert!(f_acc1.canonical_bytes.len() <= INVENTORY_MAX_SECTION_BYTES);
+    assert_ne!(f_net1.section_sha256, f_acc1.section_sha256);
+
+    // Back-to-back collections must produce identical canonical bytes and hashes (no volatile churn, IN-1).
+    assert_eq!(f_net1.section_sha256, f_net2.section_sha256, "network canonical hash drifted across back-to-back runs");
+    assert_eq!(
+        f_acc1.section_sha256, f_acc2.section_sha256,
+        "accounts canonical hash drifted across back-to-back runs"
+    );
+
+    // Network: every Windows host exposes at least the loopback adapter plus active interfaces, and never
+    // emits volatile `speed_mbps` or Microsoft's placeholder IPv6 DNS stubs `fec0:0:0:ffff::1..=3`.
+    assert!(matches!(net1.adapters.status, ObservationStatus::Ok | ObservationStatus::Partial));
+    let adapters = net1.adapters.value.as_ref().expect("network adapters observed on Windows");
+    assert!(!adapters.is_empty(), "Windows must report at least one network adapter");
+    assert!(
+        adapters.iter().any(|a| a.kind == AdapterKind::Loopback),
+        "loopback adapter missing from Windows network inventory: {adapters:?}"
+    );
+    let net_json = String::from_utf8_lossy(&f_net1.canonical_bytes);
+    assert!(!net_json.contains("speed_mbps"), "volatile speed_mbps must never appear in network inventory");
+    assert!(!net_json.contains("fec0:0:0:ffff::"), "placeholder IPv6 DNS stubs must be filtered out");
+
+    // Accounts: Builtin Administrators group always has at least one member (e.g. Administrator / runner admin),
+    // and signed_in_users / last_signed_in_user must carry explicit Observed<T> status.
+    assert!(matches!(acc1.local_administrators.status, ObservationStatus::Ok | ObservationStatus::Partial));
+    let admins = acc1.local_administrators.value.as_ref().expect("local administrators observed on Windows");
+    assert!(!admins.is_empty(), "Builtin Administrators group must have at least one member");
+    assert!(
+        admins.iter().any(|a| a.sid.as_deref().is_some_and(|s| s.starts_with("S-1-"))),
+        "local administrators should carry resolved SIDs: {admins:?}"
+    );
+    assert!(matches!(
+        acc1.signed_in_users.status,
+        ObservationStatus::Ok
+            | ObservationStatus::Partial
+            | ObservationStatus::Unavailable
+            | ObservationStatus::AccessDenied
+    ));
+    assert_eq!(acc1.last_signed_in_user.status, ObservationStatus::Ok);
+
+    // Steady-state handle count stability across standalone network + accounts collections (no Win32/COM leaks).
+    assert!(
+        handles_after <= handles_before.saturating_add(32),
+        "unexpected handle growth during network/accounts collection: before={handles_before}, after={handles_after}"
+    );
+}
+
+#[test]
+fn p1_6d_collect_inventory_facade_supports_all_four_implemented_sections_independently() {
+    use ownrmm_proto::inventory::InventorySection;
+
+    let all = crate::os::collect_inventory(&[
+        InventorySection::Hardware,
+        InventorySection::Os,
+        InventorySection::Network,
+        InventorySection::Accounts,
+    ])
+    .expect("collect-inventory facade must succeed for hardware, os, network, accounts");
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0].section, InventorySection::Hardware);
+    assert_eq!(all[1].section, InventorySection::Os);
+    assert_eq!(all[2].section, InventorySection::Network);
+    assert_eq!(all[3].section, InventorySection::Accounts);
+
+    // Every section produces a distinct domain-separated SHA-256 digest.
+    let hashes: std::collections::BTreeSet<_> = all.iter().map(|s| s.section_sha256).collect();
+    assert_eq!(hashes.len(), 4, "all four inventory sections must have distinct domain-separated hashes");
+
+    // Unimplemented sections fail cleanly with an explicit error (never panicking or fabricating empty data).
+    assert!(crate::os::collect_inventory(&[InventorySection::Software]).is_err());
+    assert!(crate::os::collect_inventory(&[InventorySection::Services]).is_err());
 }

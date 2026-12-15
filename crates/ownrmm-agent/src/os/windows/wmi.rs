@@ -21,9 +21,9 @@ use windows_sys::Win32::Foundation::{
     E_ACCESSDENIED, REGDB_E_CLASSNOTREG, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString, SysStringLen,
 };
 use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoInitializeSecurity,
-    CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT,
-    RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
 };
 use windows_sys::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows_sys::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
@@ -56,6 +56,13 @@ const IID_IWBEM_LOCATOR: GUID = GUID::from_u128(0xdc12a687_737f_11cf_884d_00aa00
 
 /// `CLSID_UpdateSession` (`Microsoft.Update.Session`, `{4CB43D7F-7EEE-4906-8698-60DA1C38F2FE}`).
 pub const CLSID_UPDATE_SESSION: GUID = GUID::from_u128(0x4cb43d7f_7eee_4906_8698_60da1c38f2fe);
+
+/// `CLSID_NetworkListManager` (`{DCB00C01-570F-4A9B-8D69-199FDBA5723B}`, `netlistmgr.h`).
+const CLSID_NETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
+/// `IID_INetworkListManager` (`{DCB00000-570F-4A9B-8D69-199FDBA5723B}`, `netlistmgr.h`).
+const IID_INETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb00000_570f_4a9b_8d69_199fdba5723b);
+/// `IID_INetworkConnectionCost` (`{DCB0000A-570F-4A9B-8D69-199FDBA5723B}`, `netlistmgr.h`).
+const IID_INETWORK_CONNECTION_COST: GUID = GUID::from_u128(0xdcb0000a_570f_4a9b_8d69_199fdba5723b);
 
 /// Typed error returned by WMI/COM queries so collectors map accurately to `Observed<T>` (`IN-3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -926,5 +933,150 @@ pub fn query_bitlocker_volumes(max_volumes: usize, timeout: Duration) -> Result<
             });
         }
         Ok(out)
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Network List Manager (`INetworkListManager` / `INetworkConnectionCost`, `netlistmgr.h`)
+// ---------------------------------------------------------------------------------------------------------
+
+#[repr(C)]
+struct IDispatchVtbl {
+    base: IUnknownVtbl,
+    get_type_info_count: *const c_void,
+    get_type_info: *const c_void,
+    get_ids_of_names: *const c_void,
+    invoke: *const c_void,
+}
+
+#[repr(C)]
+struct INetworkListManagerVtbl {
+    base: IDispatchVtbl,
+    get_networks: *const c_void,
+    get_network: *const c_void,
+    get_network_connections: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct IEnumNetworkConnectionsVtbl {
+    base: IDispatchVtbl,
+    get_new_enum: *const c_void,
+    next: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct INetworkConnectionVtbl {
+    base: IDispatchVtbl,
+    get_network: *const c_void,
+    get_is_connected_to_internet: *const c_void,
+    get_is_connected: *const c_void,
+    get_connectivity: *const c_void,
+    get_connection_id: *const c_void,
+    get_adapter_id: unsafe extern "system" fn(*mut c_void, *mut GUID) -> HRESULT,
+}
+
+#[repr(C)]
+struct INetworkConnectionCostVtbl {
+    base: IUnknownVtbl,
+    get_cost: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+}
+
+/// Queries Windows Network List Manager (`INetworkListManager` -> `INetworkConnection` ->
+/// `INetworkConnectionCost::GetCost`) on a bounded COM worker thread and returns a map of canonical lowercase
+/// adapter GUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) -> metered boolean (`P1.6d`).
+pub fn query_network_adapter_metered_map(timeout: Duration) -> Result<BTreeMap<String, bool>, WmiError> {
+    use crate::os::inventory_net_accounts_parse::{classify_nlm_connection_cost, format_guid_key};
+
+    run_on_com_thread(timeout, move || {
+        let mut raw_nlm: *mut c_void = ptr::null_mut();
+        // SAFETY: COM MTA is initialized on this worker thread; CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER
+        // connects only to the local Network List Manager service (`netprofm`).
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_NETWORK_LIST_MANAGER,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+                &IID_INETWORK_LIST_MANAGER,
+                &mut raw_nlm,
+            )
+        };
+        if hr < 0 {
+            return Err(WmiError::from_hresult(hr));
+        }
+        let Some(nlm) = ComPtr::new(raw_nlm) else {
+            return Err(WmiError::Unavailable(hr));
+        };
+
+        let mut raw_enum: *mut c_void = ptr::null_mut();
+        // SAFETY: `nlm` is a valid `INetworkListManager` interface pointer.
+        let hr_enum = unsafe {
+            let vtbl = *(nlm.as_ptr().cast::<*const INetworkListManagerVtbl>());
+            ((*vtbl).get_network_connections)(nlm.as_ptr(), &mut raw_enum)
+        };
+        if hr_enum < 0 {
+            return Err(WmiError::from_hresult(hr_enum));
+        }
+        let Some(enumerator) = ComPtr::new(raw_enum) else {
+            return Ok(BTreeMap::new());
+        };
+
+        let mut map = BTreeMap::new();
+        for _ in 0..256usize {
+            let mut raw_conn: *mut c_void = ptr::null_mut();
+            let mut fetched: u32 = 0;
+            // SAFETY: `enumerator` is a valid `IEnumNetworkConnections` pointer.
+            let hr_next = unsafe {
+                let vtbl = *(enumerator.as_ptr().cast::<*const IEnumNetworkConnectionsVtbl>());
+                ((*vtbl).next)(enumerator.as_ptr(), 1, &mut raw_conn, &mut fetched)
+            };
+            if hr_next == S_FALSE || fetched == 0 {
+                break;
+            }
+            if hr_next < 0 {
+                break;
+            }
+            let Some(conn) = ComPtr::new(raw_conn) else {
+                break;
+            };
+
+            let mut adapter_guid = GUID::from_u128(0);
+            // SAFETY: `conn` is a valid `INetworkConnection` pointer.
+            let hr_guid = unsafe {
+                let vtbl = *(conn.as_ptr().cast::<*const INetworkConnectionVtbl>());
+                ((*vtbl).get_adapter_id)(conn.as_ptr(), &mut adapter_guid)
+            };
+            if hr_guid < 0 {
+                continue;
+            }
+
+            let mut raw_cost_iface: *mut c_void = ptr::null_mut();
+            // SAFETY: `conn` implements `IUnknown::QueryInterface`.
+            let hr_qi = unsafe {
+                let vtbl = *(conn.as_ptr().cast::<*const IUnknownVtbl>());
+                ((*vtbl).query_interface)(conn.as_ptr(), &IID_INETWORK_CONNECTION_COST, &mut raw_cost_iface)
+            };
+            if hr_qi < 0 {
+                continue;
+            }
+            let Some(cost_iface) = ComPtr::new(raw_cost_iface) else {
+                continue;
+            };
+
+            let mut cost_flags: u32 = 0;
+            // SAFETY: `cost_iface` is a valid `INetworkConnectionCost` pointer.
+            let hr_cost = unsafe {
+                let vtbl = *(cost_iface.as_ptr().cast::<*const INetworkConnectionCostVtbl>());
+                ((*vtbl).get_cost)(cost_iface.as_ptr(), &mut cost_flags)
+            };
+            if hr_cost >= 0
+                && let Some(metered) = classify_nlm_connection_cost(cost_flags)
+            {
+                let key =
+                    format_guid_key(adapter_guid.data1, adapter_guid.data2, adapter_guid.data3, adapter_guid.data4);
+                // If an adapter has multiple active NLM connections, treat any metered connection as metered.
+                map.entry(key).and_modify(|prev| *prev |= metered).or_insert(metered);
+            }
+        }
+        Ok(map)
     })
 }
