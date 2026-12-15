@@ -50,59 +50,39 @@
 .PARAMETER NoStart
     Install and verify custody without starting the service.
 #>
-[CmdletBinding()]
+# Note: Intentionally omits [CmdletBinding()] and [Parameter(...)] attributes so Windows PowerShell 5.1
+# accepts redirected standard input and pipeline objects via $input without raising InputObjectNotBound
+# (which would otherwise echo piped token text to stderr). Unknown arguments are rejected via $args below.
 param(
-    [Parameter(Mandatory = $true)]
-    [ValidateNotNullOrEmpty()]
     [string]$Origin,
-
-    [Parameter(Mandatory = $false)]
     [System.Security.SecureString]$EnrollmentToken,
-
-    [Parameter(Mandatory = $false)]
     [switch]$TokenStdin,
-
-    [Parameter(Mandatory = $false)]
     [string]$TokenFile,
-
-    [Parameter(Mandatory = $false)]
     [switch]$DeleteTokenFile,
-
-    [Parameter(Mandatory = $false)]
     [string]$Proxy,
-
-    [Parameter(Mandatory = $false)]
     [string[]]$Pin,
-
-    [Parameter(Mandatory = $false)]
     [string]$AgentExe,
-
-    [Parameter(Mandatory = $false)]
     [string]$InstallDir = 'C:\Program Files\OwnRMM',
-
-    [Parameter(Mandatory = $false)]
     [string]$StateDir = 'C:\ProgramData\OwnRMM',
-
-    [Parameter(Mandatory = $false)]
     [string]$ServiceName = 'OwnRMMAgent',
-
-    [Parameter(Mandatory = $false)]
     [switch]$NoStart,
-
     # Lab dev-ca build options only; release builds of ownrmm-agent refuse these flags (PR-1, PR-3).
-    [Parameter(Mandatory = $false)]
     [int]$Port = 0,
-
-    [Parameter(Mandatory = $false)]
     [string]$DevCaPath,
-
-    [Parameter(Mandatory = $false)]
     [string]$ConnectAddr
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# Reject any unrecognized positional or named arguments without echoing them (PR-8: never echo secrets).
+if ($args.Count -gt 0) {
+    throw 'Unrecognized argument supplied. Pass enrollment tokens only via -TokenStdin, -EnrollmentToken, -TokenFile, or the interactive prompt.'
+}
+if ([string]::IsNullOrWhiteSpace($Origin)) {
+    throw 'Missing required -Origin <hostname> parameter.'
+}
 
 $ProgramDirSddl  = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'
 $ProgramFileSddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)'

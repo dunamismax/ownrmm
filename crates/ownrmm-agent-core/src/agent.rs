@@ -1402,8 +1402,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
             }
 
-            // PR-69: resend `hello` if machine facts changed, at most once per minute.
+            // PR-69: check whether machine facts changed and resend `hello` at most once per minute.
+            // Advance `last_hello_mono_ms` even when unchanged so OS capability probes never spin on every
+            // 500 ms poll slice (`TM-41`, discovered during `P1.6h` Windows 11 idle baseline measurement).
             if mono_now.saturating_sub(last_hello_mono_ms) >= HELLO_RESEND_MIN_INTERVAL_MS {
+                last_hello_mono_ms = mono_now;
                 let current_hello = self.build_hello(driver);
                 if current_hello != last_hello {
                     if let Err(err) = send_agent_frame(
@@ -1417,7 +1420,6 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         return err.to_connection_ending();
                     }
                     last_hello = current_hello;
-                    last_hello_mono_ms = mono_now;
                 }
             }
 

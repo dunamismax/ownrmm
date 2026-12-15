@@ -1730,3 +1730,130 @@ fn p1_6h_pr_133_lingering_token_after_enrolled_is_erased_without_reenrolling() {
     assert!(transport.enroll_attempts.is_empty(), "PR-133: enrolled unrevoked device must never re-enroll");
     assert_eq!(transport.channel_attempts.len(), 1);
 }
+
+#[test]
+fn p1_6h_tm_41_pr_69_unchanged_hello_probe_is_throttled_to_once_per_minute() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ownrmm_proto::channel::{Capability, OsInfo, Timezone};
+
+    use crate::clock::{RandomSource, WallClock};
+    use crate::os::{AgentDriver, EnforcementReport, EventLog, HostTelemetry, ProcessRunner, Storage};
+    use crate::retry::MeteredState;
+
+    #[derive(Debug)]
+    struct CountingHelloDriver {
+        inner: SimulatedDriver,
+        capability_probes: Arc<AtomicUsize>,
+    }
+
+    impl AgentDriver for CountingHelloDriver {
+        fn storage(&self) -> &dyn Storage {
+            self.inner.storage()
+        }
+        fn keys(&self) -> &dyn KeyCustody {
+            self.inner.keys()
+        }
+        fn mono_clock(&self) -> &dyn MonotonicClock {
+            self.inner.mono_clock()
+        }
+        fn wall_clock(&self) -> &dyn WallClock {
+            self.inner.wall_clock()
+        }
+        fn rng(&self) -> &dyn RandomSource {
+            self.inner.rng()
+        }
+        fn log(&self) -> &dyn EventLog {
+            self.inner.log()
+        }
+        fn processes(&mut self) -> &mut dyn ProcessRunner {
+            self.inner.processes()
+        }
+        fn hostname(&self) -> String {
+            self.inner.hostname()
+        }
+        fn os_info(&self) -> OsInfo {
+            self.inner.os_info()
+        }
+        fn agent_target(&self) -> String {
+            self.inner.agent_target()
+        }
+        fn timezone(&self) -> Timezone {
+            self.inner.timezone()
+        }
+        fn boot_time_ms(&self) -> u64 {
+            self.inner.boot_time_ms()
+        }
+        fn capabilities(&self) -> BTreeMap<String, Capability> {
+            self.capability_probes.fetch_add(1, Ordering::SeqCst);
+            self.inner.capabilities()
+        }
+        fn policy_schemas(&self) -> BTreeMap<String, u16> {
+            self.inner.policy_schemas()
+        }
+        fn telemetry(&self) -> HostTelemetry {
+            self.inner.telemetry()
+        }
+        fn metered_state(&self) -> MeteredState {
+            self.inner.metered_state()
+        }
+        fn supports_interpreter(&self, interpreter: Interpreter) -> bool {
+            self.inner.supports_interpreter(interpreter)
+        }
+        fn reserved_env_names(&self) -> &[&str] {
+            self.inner.reserved_env_names()
+        }
+        fn enforce_policy(&mut self, policy: &VerifiedPolicy) -> EnforcementReport {
+            self.inner.enforce_policy(policy)
+        }
+        fn pending_enrollment_token(&self) -> Option<EnrollmentToken> {
+            self.inner.pending_enrollment_token()
+        }
+        fn erase_enrollment_token(&mut self) {
+            self.inner.erase_enrollment_token()
+        }
+        fn take_resume_event(&mut self) -> bool {
+            self.inner.take_resume_event()
+        }
+        fn is_shutdown_requested(&self) -> bool {
+            self.inner.is_shutdown_requested()
+        }
+        fn wait_ms(&mut self, duration_ms: u64) {
+            self.inner.wait_ms(duration_ms)
+        }
+        fn start_inventory_collection(&mut self, sections: &[ownrmm_proto::inventory::InventorySection]) -> bool {
+            self.inner.start_inventory_collection(sections)
+        }
+        fn poll_inventory_collection(&mut self) -> Option<Vec<ownrmm_proto::inventory::InventorySectionData>> {
+            self.inner.poll_inventory_collection()
+        }
+    }
+
+    let inner = SimulatedDriver::new(1683);
+    let dev = test_id(0x83);
+    let _ = enroll_driver_directly(&inner, &dev, 0x83);
+    let clock = Arc::clone(&inner.clock);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let mut driver = CountingHelloDriver { inner, capability_probes: Arc::clone(&probes) };
+
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    let mut transport = SimulatedTransport::new(clock);
+
+    // Advance past 60s and then tick 20 times at 500ms intervals (10s total) with unchanged machine facts:
+    // capability probe must run ONCE at initial hello + ONCE at 60s = 2 total (never 21!).
+    let mut events = vec![ScriptedRecv::Tick { advance_ms: 60_500 }];
+    for _ in 0..20 {
+        events.push(ScriptedRecv::Tick { advance_ms: 500 });
+    }
+    events.push(ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() });
+    let _t = transport.push_session(make_welcome(1_760_060_300_000, 120, true), events);
+
+    let step = agent.step(&mut driver, &mut transport);
+    assert!(matches!(step, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }));
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        2,
+        "PR-69/TM-41: unchanged hello check must probe at most once per minute (initial + 1 at 60s)"
+    );
+}
