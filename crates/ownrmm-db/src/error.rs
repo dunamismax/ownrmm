@@ -133,7 +133,11 @@ impl From<sqlx::migrate::MigrateError> for Error {
             sqlx::migrate::MigrateError::Execute(inner) | sqlx::migrate::MigrateError::ExecuteMigration(inner, _) => {
                 let mut mapped = Self::from(inner);
                 mapped.kind = ErrorKind::Migration;
-                mapped.context = "a migration's statement failed";
+                mapped.context = if mapped.sqlstate.as_deref() == Some("55P03") {
+                    "a migration lock timed out"
+                } else {
+                    "a migration's statement failed"
+                };
                 mapped
             }
             sqlx::migrate::MigrateError::VersionMismatch(_) => {

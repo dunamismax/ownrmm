@@ -19,9 +19,10 @@ const AGENT_MARK: &str = "program-agent-mark-0123456789abcdef0123456";
 const OPERATOR_MARK: &str = "program-operator-mark-0123456789abcdef012";
 const NO_DATABASE: &str = "postgres://nobody:not-a-real-password@127.0.0.1:1/ownrmm";
 const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
-const VARIABLES: [&str; 11] = [
+const VARIABLES: [&str; 12] = [
     "OWNRMM_DATABASE_URL",
     "OWNRMM_MIGRATION_DATABASE_URL",
+    "OWNRMM_MIGRATE_LOCK_TIMEOUT_MS",
     "OWNRMM_DATABASE_POOL",
     "OWNRMM_AGENT_LISTEN",
     "OWNRMM_OPERATOR_LISTEN",
@@ -126,6 +127,18 @@ fn migrate_needs_the_migration_roles_connection_string() {
     let lines = log_lines(&output.stderr);
     assert_eq!(events(&lines), ["config_invalid"]);
     assert_eq!(lines[0]["variable"], "OWNRMM_MIGRATION_DATABASE_URL");
+
+    // Invalid OWNRMM_MIGRATE_LOCK_TIMEOUT_MS exits 2 and names the variable.
+    let output = program()
+        .arg("migrate")
+        .env("OWNRMM_MIGRATION_DATABASE_URL", NO_DATABASE)
+        .env("OWNRMM_MIGRATE_LOCK_TIMEOUT_MS", "50")
+        .output()
+        .expect("runs");
+    assert_eq!(output.status.code(), Some(2));
+    let lines = log_lines(&output.stderr);
+    assert_eq!(events(&lines), ["config_invalid"]);
+    assert_eq!(lines[0]["variable"], "OWNRMM_MIGRATE_LOCK_TIMEOUT_MS");
 
     // A database nothing answers is a failure, not a hang, and the connection string is not printed.
     let output = program().arg("migrate").env("OWNRMM_MIGRATION_DATABASE_URL", NO_DATABASE).output().expect("runs");
@@ -404,6 +417,80 @@ mod serving {
             assert!(!names.contains(&"listening"), "{names:?}");
 
             let _ = std::fs::remove_dir_all(&dir);
+            database.destroy().await;
+        });
+    }
+
+    #[test]
+    fn tm_56_candidate_subprocess_runs_beside_active_and_refuses_unmigrated_db() {
+        run(async {
+            // Unmigrated database: candidate exits 1 without binding listeners.
+            let Some(unmigrated) = TestDatabase::create_unmigrated().await else { return };
+            let mut bad_cand = serve_command(&unmigrated.web_url());
+            bad_cand.arg("--candidate");
+            let output = bad_cand.output().expect("runs");
+            assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+            let lines = super::log_lines(&output.stderr);
+            let names = events(&lines);
+            assert!(names.contains(&"candidate_readiness_failed"), "{names:?}");
+            assert!(!names.contains(&"listening"), "{names:?}");
+            unmigrated.destroy().await;
+
+            // Migrated database: active + candidate run side by side; candidate answers /healthz and 404 elsewhere.
+            let Some(database) = TestDatabase::create().await else { return };
+            let mut active = Served::spawn(serve_command(&database.web_url()));
+            active.wait_for("started");
+
+            let mut cand_cmd = serve_command(&database.web_url());
+            cand_cmd.arg("--candidate");
+            let mut cand = Served::spawn(cand_cmd);
+            let started = cand.wait_for("started");
+            assert_eq!(started["mode"], "candidate");
+            let (cand_agent, cand_op) = (cand.address("agent"), cand.address("operator"));
+
+            let health =
+                client::send(cand_op, &client::request("GET", "/healthz").mark(OPERATOR_MARK).from("203.0.113.7"))
+                    .await;
+            assert_eq!(health.status, 200);
+            assert_eq!(
+                client::send(cand_agent, &client::request("GET", "/healthz").mark(AGENT_MARK).from("203.0.113.7"),)
+                    .await
+                    .status,
+                404
+            );
+            assert_eq!(
+                client::send(
+                    cand_op,
+                    &client::request("GET", "/api/v1/session").mark(OPERATOR_MARK).from("203.0.113.7"),
+                )
+                .await
+                .status,
+                404
+            );
+
+            send_signal(&cand.child, "-TERM");
+            let (cand_status, _) = cand.finish();
+            assert_eq!(cand_status.code(), Some(0));
+
+            // Now spawn a second ACTIVE server subprocess: it waits on the active fence until the first stops!
+            let mut active2 = Served::spawn(serve_command(&database.web_url()));
+            active2.wait_for("active_fence_waiting");
+
+            send_signal(&active.child, "-TERM");
+            let (active_status, _) = active.finish();
+            assert_eq!(active_status.code(), Some(0));
+
+            active2.wait_for("started");
+            let health2 = client::send(
+                active2.address("operator"),
+                &client::request("GET", "/healthz").mark(OPERATOR_MARK).from("203.0.113.7"),
+            )
+            .await;
+            assert_eq!(health2.status, 200);
+
+            send_signal(&active2.child, "-TERM");
+            let (active2_status, _) = active2.finish();
+            assert_eq!(active2_status.code(), Some(0));
             database.destroy().await;
         });
     }

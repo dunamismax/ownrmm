@@ -44,6 +44,32 @@ pub enum Listener {
     Operator,
 }
 
+/// Whether `ownrmm-server serve` is running as the live active server or an isolated upgrade candidate
+/// (`TM-56`, `P1.9c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerMode {
+    /// Full active server: acquires the active-server PostgreSQL fence lock, takes a fresh presence epoch,
+    /// runs startup/periodic sweeps and job dispatch, and serves both API route tables.
+    #[default]
+    Active,
+    /// Isolated release candidate: clamps pool to 1 connection, checks schema and sealing readiness, serves
+    /// ONLY `GET /healthz` on the operator listener and `404` on the agent listener, and never acquires the
+    /// active fence, takes a presence epoch, dispatches jobs, runs sweeps, writes `OWNRMM_STATE_DIR`, or
+    /// accepts agent/operator traffic.
+    Candidate,
+}
+
+impl ServerMode {
+    /// Fixed log label for this server mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Candidate => "candidate",
+        }
+    }
+}
+
 impl Listener {
     /// The listener's name in a log line.
     #[must_use]
@@ -158,6 +184,9 @@ pub struct Bounds {
     pub operator_upgrades: usize,
     /// How long `GET /healthz` waits for the database before it answers `503`.
     pub health_timeout: Duration,
+    /// How long a new active server waits at startup for a stopping incumbent to release the PostgreSQL
+    /// active-server session advisory lock before failing cleanly (`TM-56`, `P1.9c`: 30 seconds).
+    pub active_fence_timeout: Duration,
     /// How long a shutdown waits for requests in flight.
     pub drain_timeout: Duration,
     /// Sign-in attempts from one client address (TM-25).
@@ -378,6 +407,7 @@ impl Default for Bounds {
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
+            active_fence_timeout: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(10),
             sign_in_client: Rule::SIGN_IN_CLIENT,
             sign_in_ceremonies: Rule::SIGN_IN_CEREMONIES,
@@ -583,6 +613,8 @@ pub(crate) struct Shared {
     pub(crate) unmarked_logged_ms: AtomicU64,
     /// Wakes the background TM-53 platform audit watermark writer when `OWNRMM_STATE_DIR` is configured.
     pub(crate) watermark_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Whether this instance is the active serving process or an isolated upgrade candidate (`TM-56`).
+    pub(crate) mode: ServerMode,
 }
 
 /// The state every handler is given. Cloning it is cheap.
@@ -613,6 +645,36 @@ impl AppState {
         decoy_hash: PasswordHash,
         passkey_decoy: Decoy,
         handshake_dummy_key: PublicKey,
+    ) -> Self {
+        Self::new_with_mode(
+            config,
+            bounds,
+            db,
+            log,
+            salt,
+            decoy_hash,
+            passkey_decoy,
+            handshake_dummy_key,
+            ServerMode::Active,
+        )
+    }
+
+    /// Constructs [`AppState`] in an explicit [`ServerMode`] (`Active` or `Candidate`).
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructed once at server start with explicit cryptographic inputs"
+    )]
+    pub fn new_with_mode(
+        config: &Config,
+        bounds: Bounds,
+        db: Db,
+        log: Log,
+        salt: Salt,
+        decoy_hash: PasswordHash,
+        passkey_decoy: Decoy,
+        handshake_dummy_key: PublicKey,
+        mode: ServerMode,
     ) -> Self {
         let relying_party = RelyingParty::of_origin(&config.operator_origin);
         if relying_party.is_none() {
@@ -705,7 +767,9 @@ impl AppState {
             setup_requests: Limiter::new(bounds.setup_requests, bounds.limiter_keys),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
-            watermark_notify: config.state_dir.is_some().then(|| Arc::new(tokio::sync::Notify::new())),
+            watermark_notify: (mode == ServerMode::Active && config.state_dir.is_some())
+                .then(|| Arc::new(tokio::sync::Notify::new())),
+            mode,
             salt,
         }))
     }

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ownrmm_db::{Hold, JobState, JobSweepOutcome, JobWakeListener, TenantScope, WakeEvent, cross_tenant};
+use ownrmm_db::{FenceAttempt, Hold, JobState, JobSweepOutcome, JobWakeListener, TenantScope, WakeEvent, cross_tenant};
 use ownrmm_proto::encoding::Id;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -460,73 +460,107 @@ pub(crate) async fn record_unreadable_alerts(state: &Shared, scope: &TenantScope
     }
 }
 
-/// Runs the server's single dedicated PostgreSQL `LISTEN` connection outside the pool (`MT-23`, `PR-145`).
+/// Runs the server's single dedicated PostgreSQL `LISTEN` + active-fence connection outside the pool
+/// (`MT-23`, `PR-145`, `TM-56`).
 ///
 /// Wakes each notified device in memory without blocking. Whenever the connection establishes or
 /// re-establishes after a drop, requests an immediate per-tenant reconcile so no notification lost while
 /// disconnected can strand a job.
-pub async fn run_listener(state: AppState, database_url: Secret, mut stop: watch::Receiver<bool>) {
+///
+/// On shutdown (`stop` becomes `true`), returns the held [`JobWakeListener`] WITHOUT closing it so
+/// [`crate::serve::Running::stop`] can drain presence flushes, sync the TM-53 watermark, close the DB pool,
+/// and release the active-server fence lock LAST.
+pub async fn run_listener(
+    state: AppState,
+    database_url: Secret,
+    mut initial_listener: Option<JobWakeListener>,
+    mut stop: watch::Receiver<bool>,
+) -> Option<JobWakeListener> {
     let shared = &state.0;
     let mut backoff = shared.bounds.job_listen_reconnect_initial;
     let max_backoff = shared.bounds.job_listen_reconnect_max.max(backoff);
 
     while !*stop.borrow() {
-        #[cfg(test)]
-        {
-            let mut pause_rx = shared.scheduler.pause_listener.subscribe();
-            while *pause_rx.borrow() {
-                tokio::select! {
-                    biased;
-                    changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow() {
-                            return;
+        let mut listener = if let Some(existing) = initial_listener.take() {
+            backoff = shared.bounds.job_listen_reconnect_initial;
+            let count = shared.scheduler.listener_connects.fetch_add(1, Ordering::Release) + 1;
+            shared.log.info("job_listener_connected", &[("connects", Logged::Number(count))]);
+            shared.scheduler.request_reconcile();
+            existing
+        } else {
+            #[cfg(test)]
+            {
+                let mut pause_rx = shared.scheduler.pause_listener.subscribe();
+                while *pause_rx.borrow() {
+                    tokio::select! {
+                        biased;
+                        changed = stop.changed() => {
+                            if changed.is_err() || *stop.borrow() {
+                                return None;
+                            }
                         }
-                    }
-                    changed = pause_rx.changed() => {
-                        if changed.is_err() {
-                            break;
+                        changed = pause_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let connected = tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    return;
-                }
-                continue;
-            }
-            res = JobWakeListener::connect(database_url.expose()) => res,
-        };
-
-        let mut listener = match connected {
-            Ok(listener) => {
-                backoff = shared.bounds.job_listen_reconnect_initial;
-                let count = shared.scheduler.listener_connects.fetch_add(1, Ordering::Release) + 1;
-                shared.log.info("job_listener_connected", &[("connects", Logged::Number(count))]);
-                shared.scheduler.request_reconcile();
-                listener
-            }
-            Err(error) => {
-                shared
-                    .log
-                    .warn("job_listener_connect_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
-                let sleep = tokio::time::sleep(backoff);
-                tokio::pin!(sleep);
-                tokio::select! {
-                    biased;
-                    changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow() {
-                            return;
-                        }
+            let connected = tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return None;
                     }
-                    () = &mut sleep => {}
+                    continue;
                 }
-                backoff = backoff.saturating_mul(2).min(max_backoff);
-                continue;
+                res = JobWakeListener::try_connect_fenced(database_url.expose()) => res,
+            };
+
+            match connected {
+                Ok(FenceAttempt::Acquired(listener)) => {
+                    backoff = shared.bounds.job_listen_reconnect_initial;
+                    let count = shared.scheduler.listener_connects.fetch_add(1, Ordering::Release) + 1;
+                    shared.log.info("job_listener_connected", &[("connects", Logged::Number(count))]);
+                    shared.scheduler.request_reconcile();
+                    listener
+                }
+                Ok(FenceAttempt::Busy) => {
+                    shared.log.warn("active_fence_lost", &[]);
+                    let sleep = tokio::time::sleep(backoff);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        biased;
+                        changed = stop.changed() => {
+                            if changed.is_err() || *stop.borrow() {
+                                return None;
+                            }
+                        }
+                        () = &mut sleep => {}
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    continue;
+                }
+                Err(error) => {
+                    shared
+                        .log
+                        .warn("job_listener_connect_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+                    let sleep = tokio::time::sleep(backoff);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        biased;
+                        changed = stop.changed() => {
+                            if changed.is_err() || *stop.borrow() {
+                                return None;
+                            }
+                        }
+                        () = &mut sleep => {}
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    continue;
+                }
             }
         };
 
@@ -535,8 +569,9 @@ pub async fn run_listener(state: AppState, database_url: Secret, mut stop: watch
                 biased;
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
-                        listener.close().await;
-                        return;
+                        // Return the fenced connection so `Running::stop` releases the active fence LAST,
+                        // after presence flush, watermark sync, and pool close have all completed.
+                        return Some(listener);
                     }
                     continue;
                 }
@@ -567,13 +602,14 @@ pub async fn run_listener(state: AppState, database_url: Secret, mut stop: watch
             biased;
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
-                    return;
+                    return None;
                 }
             }
             () = &mut sleep => {}
         }
         backoff = backoff.saturating_mul(2).min(max_backoff);
     }
+    initial_listener
 }
 
 /// Runs the periodic 30-second per-tenant reconcile (`PR-145`) and periodic expiry sweep (`PR-84`, `PR-144`,

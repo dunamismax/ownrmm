@@ -1,25 +1,31 @@
-//! The program's two commands: `serve` and `migrate`.
+//! The program's two commands: `serve` (active or `--candidate`) and `migrate`.
 
 use std::process::ExitCode;
 
-use crate::config::{Config, MIGRATION_DATABASE_URL};
+use crate::config::{Config, MIGRATION_DATABASE_URL, parse_migrate_lock_timeout};
 use crate::log::{Log, Value};
 use crate::serve;
-use crate::state::{Bounds, build_revision};
+use crate::state::{Bounds, ServerMode, build_revision};
 
 /// What the program prints when it is not told what to do.
 pub const USAGE: &str = "usage: ownrmm-server <serve|migrate>
 
-  serve     Run the server: the agent API and the operator API, each on its own loopback port.
+  serve [--candidate]
+            Run the server: the agent API and the operator API, each on its own loopback port.
             Settings are read from the environment (CONTRIBUTING.md lists them):
             OWNRMM_DATABASE_URL, OWNRMM_AGENT_LISTEN, OWNRMM_OPERATOR_LISTEN,
             OWNRMM_AGENT_PROXY_SECRET, OWNRMM_OPERATOR_PROXY_SECRET, OWNRMM_OPERATOR_ORIGIN,
             OWNRMM_AGENT_ORIGIN, OWNRMM_SEALING_KEYS, and optionally OWNRMM_DATABASE_POOL
             and OWNRMM_STATE_DIR.
+            With --candidate, runs in isolated upgrade-verification mode: clamps the DB pool to 1,
+            verifies schema and sealing readiness, serves only GET /healthz on the operator port
+            and 404 on the agent port, and never takes the presence epoch, dispatches jobs, runs
+            sweeps, or accepts clients.
             Stops on SIGTERM or SIGINT, after answering the requests in flight.
 
   migrate   Apply every pending database migration, then exit.
-            Reads the migration role's connection string from OWNRMM_MIGRATION_DATABASE_URL.
+            Reads the migration role's connection string from OWNRMM_MIGRATION_DATABASE_URL and
+            optionally OWNRMM_MIGRATE_LOCK_TIMEOUT_MS (100 to 300000, default 5000).
 
   Exits 0 when it did what was asked, 1 when it failed, 2 when it could not start,
   and 3 when the instance is in TM-53 quarantine.";
@@ -39,7 +45,7 @@ fn runtime(log: &Log) -> Option<tokio::runtime::Runtime> {
     }
 }
 
-fn serve(lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
+fn serve(mode: ServerMode, lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
     let config = match Config::from_lookup(lookup) {
         Ok(config) => config,
         Err(error) => {
@@ -52,7 +58,7 @@ fn serve(lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
         }
     };
     let Some(runtime) = runtime(log) else { return cannot_start() };
-    match runtime.block_on(serve::run(&config, Bounds::default(), log.clone())) {
+    match runtime.block_on(serve::run_in_mode(&config, Bounds::default(), log.clone(), mode)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ serve::StartError::Quarantined { .. }) => {
             log.error("start_failed", &[("reason", Value::Text(&error.to_string()))]);
@@ -73,8 +79,18 @@ fn migrate(lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
         );
         return cannot_start();
     };
+    let lock_timeout = match parse_migrate_lock_timeout(&lookup) {
+        Ok(timeout) => timeout,
+        Err(error) => {
+            log.error(
+                "config_invalid",
+                &[("variable", Value::Text(error.variable)), ("problem", Value::Text(error.problem))],
+            );
+            return cannot_start();
+        }
+    };
     let Some(runtime) = runtime(log) else { return cannot_start() };
-    match runtime.block_on(ownrmm_db::migrate(&url)) {
+    match runtime.block_on(ownrmm_db::migrate_with_lock_timeout(&url, lock_timeout)) {
         Ok(()) => {
             log.info("migrated", &[("revision", Value::Text(build_revision()))]);
             ExitCode::SUCCESS
@@ -93,7 +109,8 @@ fn migrate(lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
 pub fn main(arguments: &[String], lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
     let log = Log::stderr();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["serve"] => serve(lookup, &log),
+        ["serve"] => serve(ServerMode::Active, lookup, &log),
+        ["serve", "--candidate"] => serve(ServerMode::Candidate, lookup, &log),
         ["migrate"] => migrate(lookup, &log),
         _ => {
             eprintln!("{USAGE}");

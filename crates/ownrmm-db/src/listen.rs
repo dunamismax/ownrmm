@@ -1,7 +1,11 @@
-//! Single dedicated PostgreSQL `LISTEN` connection outside the pool (`MT-23`, `D-4`, `PR-145`).
+//! Single dedicated PostgreSQL `LISTEN` + active-server fence connection outside the pool (`MT-23`, `D-4`,
+//! `PR-145`, `TM-56`, `P1.9c`).
 //!
 //! `ownrmm-server` keeps at most one [`JobWakeListener`] connection (identified in `pg_stat_activity` as
-//! [`LISTENER_APPLICATION_NAME`]) beside its bounded pool (`<= 10` connections, total `<= 11 <= 12`).
+//! [`LISTENER_APPLICATION_NAME`]) beside its bounded pool (`<= 10` connections, total `<= 11 <= 12`). That
+//! single connection also holds the database-scoped PostgreSQL session advisory lock
+//! ([`ACTIVE_FENCE_KEY_HI`], [`ACTIVE_FENCE_KEY_LO`]) so an active server fences off any second active
+//! process without consuming an extra connection from `<db>_web`'s 12-connection budget.
 //! Every notification is only a hint naming a `device_id` whose channel should check for queued work; lost
 //! notifications are recovered on reconnect and by the 30-second per-tenant reconcile (`PR-145`).
 
@@ -17,8 +21,23 @@ use crate::error::{Error, ErrorKind};
 /// PostgreSQL `LISTEN`/`NOTIFY` channel name for job dispatch wakeup hints (`PR-145`).
 pub const JOB_WAKE_CHANNEL: &str = "ownrmm_job_wake";
 
-/// PostgreSQL `application_name` set on the single dedicated `LISTEN` connection (`MT-23`).
+/// PostgreSQL `application_name` set on the single dedicated `LISTEN` + fence connection (`MT-23`).
 pub const LISTENER_APPLICATION_NAME: &str = "ownrmm-server-listen";
+
+/// Upper 32 bits (`"OWNR"`) of the PostgreSQL session advisory lock fencing the single active server (`TM-56`).
+pub const ACTIVE_FENCE_KEY_HI: i32 = 0x4f57_4e52;
+
+/// Lower 32 bits (`"MM\0\x01"`) of the PostgreSQL session advisory lock fencing the single active server (`TM-56`).
+pub const ACTIVE_FENCE_KEY_LO: i32 = 0x4d4d_0001;
+
+/// Result of attempting to acquire the single-active-server PostgreSQL fence lock (`TM-56`, `P1.9c`).
+#[derive(Debug)]
+pub enum FenceAttempt {
+    /// This process exclusively holds the active-server advisory lock and is subscribed to [`JOB_WAKE_CHANNEL`].
+    Acquired(JobWakeListener),
+    /// Another active `ownrmm-server` process currently holds the fence lock.
+    Busy,
+}
 
 /// One event yielded by [`JobWakeListener::next`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +49,8 @@ pub enum WakeEvent {
     Disconnected,
 }
 
-/// One dedicated PostgreSQL connection outside [`crate::Db`] listening on [`JOB_WAKE_CHANNEL`] (`MT-23`).
+/// One dedicated PostgreSQL connection outside [`crate::Db`] holding the active-server session advisory lock
+/// and listening on [`JOB_WAKE_CHANNEL`] (`MT-23`, `TM-56`).
 pub struct JobWakeListener {
     pool: PgPool,
     listener: PgListener,
@@ -43,15 +63,18 @@ impl fmt::Debug for JobWakeListener {
 }
 
 impl JobWakeListener {
-    /// Opens one dedicated connection outside [`crate::Db`]'s pool and subscribes to [`JOB_WAKE_CHANNEL`].
+    /// Opens one dedicated connection outside [`crate::Db`]'s pool, tries to acquire the active-server
+    /// PostgreSQL session advisory lock without blocking, and subscribes to [`JOB_WAKE_CHANNEL`].
     ///
-    /// `url` is the web role's connection string; it is never logged or included in errors.
+    /// Returns [`FenceAttempt::Busy`] immediately (closing the connection) if another active server already
+    /// holds the session advisory lock. `url` is the web role's connection string; it is never logged or
+    /// included in errors.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::Unavailable`] when the settings are invalid or the database cannot be reached, or a
-    /// database error if `LISTEN` fails.
-    pub async fn connect(url: &str) -> Result<Self, Error> {
+    /// database error if locking or `LISTEN` fails.
+    pub async fn try_connect_fenced(url: &str) -> Result<FenceAttempt, Error> {
         let options = PgConnectOptions::from_str(url)
             .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?
             .application_name(LISTENER_APPLICATION_NAME);
@@ -59,9 +82,43 @@ impl JobWakeListener {
             .max_connections(1)
             .max_lifetime(None)
             .idle_timeout(None)
+            .test_before_acquire(false)
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(options)
             .await?;
+
+        let acquired = {
+            let mut conn = match pool.acquire().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    pool.close().await;
+                    return Err(error.into());
+                }
+            };
+            match sqlx::query_scalar!(
+                r#"SELECT pg_try_advisory_lock($1, $2) AS "acquired!""#,
+                ACTIVE_FENCE_KEY_HI,
+                ACTIVE_FENCE_KEY_LO,
+            )
+            .fetch_one(&mut *conn)
+            .await
+            {
+                Ok(acquired) => acquired,
+                Err(error) => {
+                    drop(conn);
+                    pool.close().await;
+                    return Err(error.into());
+                }
+            }
+        };
+
+        if !acquired {
+            pool.close().await;
+            return Ok(FenceAttempt::Busy);
+        }
+
+        // Returning `conn` above kept the exact backend session (with its session advisory lock) idle in the
+        // 1-connection pool; `PgListener::connect_with` re-acquires that same session and runs `LISTEN`.
         let mut listener = match PgListener::connect_with(&pool).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -75,7 +132,22 @@ impl JobWakeListener {
             pool.close().await;
             return Err(error.into());
         }
-        Ok(Self { pool, listener })
+        Ok(FenceAttempt::Acquired(Self { pool, listener }))
+    }
+
+    /// Opens one dedicated connection outside [`crate::Db`]'s pool, acquires the active-server fence lock,
+    /// and subscribes to [`JOB_WAKE_CHANNEL`]. Fails with [`ErrorKind::Unavailable`] if another active
+    /// server already holds the fence.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when the settings are invalid, the database cannot be reached, or another
+    /// active server already holds the fence lock.
+    pub async fn connect(url: &str) -> Result<Self, Error> {
+        match Self::try_connect_fenced(url).await? {
+            FenceAttempt::Acquired(listener) => Ok(listener),
+            FenceAttempt::Busy => Err(Error::new(ErrorKind::Unavailable, "another active server holds the fence")),
+        }
     }
 
     /// Waits for the next wakeup hint or disconnect signal from PostgreSQL.
@@ -103,10 +175,24 @@ impl JobWakeListener {
         }
     }
 
-    /// Closes the dedicated `LISTEN` connection cleanly (bounded so a half-open socket never hangs shutdown).
+    /// Releases the active-server session advisory lock and closes the dedicated connection cleanly (bounded
+    /// so a half-open socket never hangs shutdown).
     pub async fn close(self) {
         let Self { pool, listener } = self;
         drop(listener);
+        if let Ok(Ok(mut conn)) = tokio::time::timeout(Duration::from_secs(1), pool.acquire()).await {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                sqlx::query_scalar!(
+                    r#"SELECT pg_advisory_unlock($1, $2) AS "unlocked!""#,
+                    ACTIVE_FENCE_KEY_HI,
+                    ACTIVE_FENCE_KEY_LO,
+                )
+                .fetch_one(&mut *conn),
+            )
+            .await;
+            drop(conn);
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), pool.close()).await;
     }
 }

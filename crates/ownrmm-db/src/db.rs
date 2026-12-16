@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
+use crate::convert;
+use crate::credentials::{Sealed, SealedPlace, SealingKeys};
 use crate::error::{Error, ErrorKind};
 
 /// How an awaited rollback returned (MT-95, "How an awaited rollback returns"). In each case the
@@ -114,6 +116,88 @@ impl Db {
     pub async fn ping(&self) -> Result<(), Error> {
         let one = sqlx::query_scalar!(r#"SELECT 1 AS "one!""#).fetch_one(&self.pool).await?;
         if one == 1 { Ok(()) } else { Err(Error::new(ErrorKind::Invalid, "the database did not answer 1 to SELECT 1")) }
+    }
+
+    /// Read-only candidate readiness check run by `ownrmm-server serve --candidate` (`TM-56`, `P1.9c`).
+    ///
+    /// Verifies as `<db>_web` without mutating any table or taking any lock:
+    /// 1. PostgreSQL answers and every migration (`0001` through `0009`) has been applied (checked via
+    ///    `app.platform_state` and `pg_catalog` since `app._sqlx_migrations` is revoked from `<db>_web`).
+    /// 2. Up to 64 stored `app.operator_totp.seed_sealed` rows open cleanly with `sealing_keys` (plaintext
+    ///    is discarded immediately; an empty table passes for clean installs).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when PostgreSQL cannot be reached, or [`ErrorKind::Invalid`] when the
+    /// schema is behind this build or `sealing_keys` cannot open stored sealed operator TOTP seeds.
+    pub async fn check_candidate_readiness(&self, sealing_keys: &SealingKeys) -> Result<(), Error> {
+        let schema_ok = sqlx::query_scalar!(
+            r#"SELECT (
+                EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'platform_state'
+                )
+                AND to_regclass('app.tenants') IS NOT NULL
+                AND to_regprocedure('app.x_presence_flush(bigint,uuid[],uuid[],timestamptz[],boolean[])') IS NOT NULL
+                AND to_regclass('app.operator_setup_tokens') IS NOT NULL
+                AND to_regclass('app.ceremonies') IS NOT NULL
+                AND to_regprocedure('app.x_sa_devices(uuid,boolean,uuid,integer)') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'job_output' AND c.relkind = 'p'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'jobs' AND a.attname = 'restore_lost_at'
+                      AND NOT a.attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'devices'
+                      AND 'fillfactor=45' = ANY(c.reloptions)
+                )
+                AND to_regclass('app.device_inventory_current') IS NOT NULL
+                AND to_regclass('app.device_inventory_history') IS NOT NULL
+                AND to_regclass('app.device_installed_software') IS NOT NULL
+            ) AS "ready!""#
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !schema_ok {
+            return Err(Error::new(ErrorKind::Invalid, "database schema is not at the expected migration level"));
+        }
+
+        let singleton = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.platform_state WHERE singleton"#)
+            .fetch_one(&self.pool)
+            .await?;
+        if singleton != 1 {
+            return Err(Error::new(ErrorKind::Invalid, "platform_state singleton row is missing"));
+        }
+
+        let totp_rows = sqlx::query!(
+            "SELECT operator_id, seed_sealed, seed_key_version
+             FROM app.operator_totp
+             ORDER BY operator_id
+             LIMIT 64"
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for row in totp_rows {
+            let Ok(key_version) = u32::try_from(row.seed_key_version) else {
+                return Err(Error::new(ErrorKind::Invalid, "stored sealing key version is invalid"));
+            };
+            let id = convert::id(row.operator_id);
+            let sealed = Sealed { key_version, bytes: row.seed_sealed };
+            if sealing_keys.open(SealedPlace::OperatorTotpSeed, &id, &sealed).is_err() {
+                return Err(Error::new(ErrorKind::Invalid, "sealing keys cannot open stored operator_totp data"));
+            }
+        }
+        Ok(())
     }
 
     /// Closes every connection. A pool that is dropped closes them too; this waits for it.

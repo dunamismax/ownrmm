@@ -1,0 +1,63 @@
+[Unit]
+Description=OwnRMM server (agent and operator APIs)
+Documentation=https://ownrmm.com
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ownrmm-web
+Group=ownrmm-web
+WorkingDirectory=/srv/www/ownrmm-server/current
+
+# Both loopback listen addresses live on this Environment= line so candidate
+# verification rewrites them into the host contract's 4400-4499 range (P1.9a).
+Environment="OWNRMM_AGENT_LISTEN=127.0.0.1:4341" "OWNRMM_OPERATOR_LISTEN=127.0.0.1:4342" "OWNRMM_STATE_DIR=/var/lib/ownrmm-server"
+
+# Host database credentials (DATABASE_URL, written by bin/provision-app-database),
+# server settings (proxy marks, origins, pool), and Q-48 separate sealing keys
+# kept outside /etc and /srv/www so backups never archive them with the DB.
+EnvironmentFile=/etc/web-apps/ownrmm/web.env
+EnvironmentFile=/etc/web-apps/ownrmm/server.env
+EnvironmentFile=/var/lib/ownrmm-keys/sealing.env
+
+# Bridges web.env's DATABASE_URL -> OWNRMM_DATABASE_URL in memory (no duplicate
+# password copy, no secret on argv) and execs ownrmm-server directly.
+ExecStart=/srv/www/ownrmm-server/current/deploy/run-server.sh serve
+
+# Out-of-database TM-53 watermark and quarantine latch directory (0700 ownrmm-web).
+StateDirectory=ownrmm-server
+StateDirectoryMode=0700
+
+# Exit 2 = invalid configuration; exit 3 = TM-53 quarantine active.
+# Neither should crash-loop so external monitors alert cleanly.
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2 3
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+# Host web platform contract sandbox lines (TM-47).
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

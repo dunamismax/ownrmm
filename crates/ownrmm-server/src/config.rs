@@ -8,13 +8,18 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ownrmm_db::credentials::SealingKeys;
+use ownrmm_db::{DEFAULT_MIGRATE_LOCK_TIMEOUT, MIGRATE_LOCK_TIMEOUT_MAX_MS, MIGRATE_LOCK_TIMEOUT_MIN_MS};
 
 /// The web role's connection string. A secret.
 pub const DATABASE_URL: &str = "OWNRMM_DATABASE_URL";
 /// The migration role's connection string, for `ownrmm-server migrate`. A secret.
 pub const MIGRATION_DATABASE_URL: &str = "OWNRMM_MIGRATION_DATABASE_URL";
+/// Optional PostgreSQL `lock_timeout` in milliseconds for `ownrmm-server migrate` (`100` to `300000`,
+/// default `5000`; `TM-56`, `P1.9c`).
+pub const MIGRATE_LOCK_TIMEOUT_MS: &str = "OWNRMM_MIGRATE_LOCK_TIMEOUT_MS";
 /// The most connections the pool may hold: 1 to [`ownrmm_db::MAX_POOL_CONNECTIONS`]. Optional.
 pub const DATABASE_POOL: &str = "OWNRMM_DATABASE_POOL";
 /// Where the agent API listens: a loopback address and a port.
@@ -194,6 +199,27 @@ pub fn is_agent_origin(host: &str) -> bool {
             && !label.ends_with('-')
             && label.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     })
+}
+
+/// Reads [`MIGRATE_LOCK_TIMEOUT_MS`] for `ownrmm-server migrate`, defaulting to
+/// [`DEFAULT_MIGRATE_LOCK_TIMEOUT`] (5 seconds).
+///
+/// # Errors
+///
+/// [`ConfigError`] naming [`MIGRATE_LOCK_TIMEOUT_MS`] when set to anything outside `100..=300000`.
+pub fn parse_migrate_lock_timeout(lookup: impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    match lookup(MIGRATE_LOCK_TIMEOUT_MS) {
+        None => Ok(DEFAULT_MIGRATE_LOCK_TIMEOUT),
+        Some(text) => match text.parse::<u64>() {
+            Ok(ms) if (MIGRATE_LOCK_TIMEOUT_MIN_MS..=MIGRATE_LOCK_TIMEOUT_MAX_MS).contains(&ms) => {
+                Ok(Duration::from_millis(ms))
+            }
+            _ => Err(ConfigError {
+                variable: MIGRATE_LOCK_TIMEOUT_MS,
+                problem: "must be a number of milliseconds from 100 to 300000",
+            }),
+        },
+    }
 }
 
 impl Config {
@@ -494,5 +520,19 @@ mod tests {
         let abs = std::env::temp_dir();
         let abs_str = abs.to_str().expect("utf8");
         assert_eq!(with(STATE_DIR, abs_str).expect("abs").state_dir, Some(abs));
+    }
+
+    #[test]
+    fn tm_56_migrate_lock_timeout_defaults_to_5s_and_validates_range() {
+        assert_eq!(parse_migrate_lock_timeout(|_| None).expect("default"), DEFAULT_MIGRATE_LOCK_TIMEOUT);
+        assert_eq!(
+            parse_migrate_lock_timeout(|k| (k == MIGRATE_LOCK_TIMEOUT_MS).then(|| "250".to_owned())).expect("250ms"),
+            Duration::from_millis(250)
+        );
+        for bad in ["", "0", "99", "300001", "-1", "5s"] {
+            let err = parse_migrate_lock_timeout(|k| (k == MIGRATE_LOCK_TIMEOUT_MS).then(|| bad.to_owned()))
+                .expect_err("refused");
+            assert_eq!(err.variable, MIGRATE_LOCK_TIMEOUT_MS, "{bad:?}");
+        }
     }
 }

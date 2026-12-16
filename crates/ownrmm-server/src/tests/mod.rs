@@ -28,6 +28,7 @@ mod revoke_archive;
 mod signin;
 mod sites_tokens;
 mod turns;
+mod upgrade;
 pub(crate) mod world;
 
 use std::net::SocketAddr;

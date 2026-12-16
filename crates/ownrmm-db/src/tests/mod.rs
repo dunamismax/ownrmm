@@ -18,6 +18,7 @@ mod paths;
 mod platform;
 mod queue;
 mod recovery;
+mod upgrade;
 
 use ownrmm_proto::encoding::Id;
 use sqlx::postgres::PgConnection;

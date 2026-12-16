@@ -68,8 +68,16 @@ pub use library::{
     ApprovalChange, NewScript, NewScriptVersion, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, ScriptApprovalResult,
     ScriptRecord, ScriptVersionRecord,
 };
-pub use listen::{JOB_WAKE_CHANNEL, JobWakeListener, LISTENER_APPLICATION_NAME, WakeEvent};
-pub use migrate::migrate;
+pub use listen::{
+    ACTIVE_FENCE_KEY_HI, ACTIVE_FENCE_KEY_LO, FenceAttempt, JOB_WAKE_CHANNEL, JobWakeListener,
+    LISTENER_APPLICATION_NAME, WakeEvent,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use migrate::migrate_up_to;
+pub use migrate::{
+    DEFAULT_MIGRATE_LOCK_TIMEOUT, MIGRATE_LOCK_TIMEOUT_MAX_MS, MIGRATE_LOCK_TIMEOUT_MIN_MS, migrate,
+    migrate_with_lock_timeout, migration_versions,
+};
 pub use platform::PlatformTx;
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use tenants::{

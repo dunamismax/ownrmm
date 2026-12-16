@@ -998,7 +998,9 @@ fn mt_40_p1_3_restart_and_stale_epoch_replay_changes_no_row_and_fleet_shows_late
         assert!(fleet1.items.iter().all(|d| d.connected && d.last_seen_ms == Some(t1)));
 
         // --- Server 2 restarts on the SAME database (takes epoch2 = epoch1 + 1) while Server 1's rows still say
-        //     connected=true at epoch1 (simulating Server 1 crashing without a final flush) ---
+        //     connected=true at epoch1 (simulating Server 1 crashing/partitioning without a final flush) ---
+        server1.running.state.0.scheduler.set_pause_listener(true);
+        let _ = database.terminate_listener_backends().await;
         let mut bounds2 = generous_bounds();
         bounds2.presence_batch_interval = Duration::from_secs(3600);
         let server2 = TestServer::start_on_both(bounds2, &web_url, Vec::new(), Vec::new()).await;

@@ -1,0 +1,425 @@
+//! Upgrade, migration safety, candidate readiness, and active-server fence tests (`TM-56`, `MT-19`,
+//! `MT-23`, `MT-40`, `P1.9c`).
+
+use std::time::{Duration, Instant};
+
+use ownrmm_proto::encoding::Id;
+use sqlx::{AssertSqlSafe, Connection, Executor};
+
+use crate::credentials::{SealedPlace, SealingKeys};
+use crate::testing::{TestDatabase, run};
+use crate::{
+    ACTIVE_FENCE_KEY_HI, ACTIVE_FENCE_KEY_LO, ErrorKind, FenceAttempt, JobWakeListener, LISTENER_APPLICATION_NAME,
+    migrate_up_to, migrate_with_lock_timeout, migration_versions,
+};
+
+fn test_sealing_keys() -> SealingKeys {
+    SealingKeys::parse(&format!("1:{}", "5a".repeat(32))).expect("valid sealing keys")
+}
+
+fn wrong_sealing_keys() -> SealingKeys {
+    SealingKeys::parse(&format!("1:{}", "6b".repeat(32))).expect("valid wrong sealing keys")
+}
+
+#[test]
+fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_readiness() {
+    run(async {
+        let versions = migration_versions();
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9], "update test if a new migration is added");
+        let keys = test_sealing_keys();
+
+        // Rehearse clean install (0) and every historical schema version (1..=8) stepping forward to 9.
+        for start_version in 0..=8i64 {
+            let Some(database) = TestDatabase::create_unmigrated().await else { return };
+            let mig_url = database.migration_url();
+            let web_url = database.web_url();
+
+            if start_version > 0 {
+                migrate_up_to(&mig_url, start_version, Duration::from_secs(5))
+                    .await
+                    .unwrap_or_else(|e| panic!("migrate_up_to({start_version}) failed: {e}"));
+            }
+
+            // Seed realistic live rows compatible with `start_version` so we prove forward migrations preserve
+            // existing data without destructive loss.
+            let mut admin = database.connect_as_superuser(true).await;
+            let op_id = Id::from_bytes([1u8; 16]);
+            let tenant_id = Id::from_bytes([2u8; 16]);
+            let site_id = Id::from_bytes([3u8; 16]);
+            let dev_id = Id::from_bytes([4u8; 16]);
+            let job_id = Id::from_bytes([5u8; 16]);
+
+            if start_version >= 1 {
+                let sealed =
+                    keys.seal(SealedPlace::OperatorTotpSeed, &op_id, [0x22; 24], &[0x11; 20]).expect("seal totp");
+                sqlx::query(
+                    "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
+                     VALUES ($1::uuid, 'op@example.test', 'Op', true, now())",
+                )
+                .bind(op_id.as_str())
+                .execute(&mut admin)
+                .await
+                .expect("seed operator");
+                sqlx::query(
+                    "INSERT INTO app.operator_totp (operator_id, seed_sealed, seed_key_version, created_at)
+                     VALUES ($1::uuid, $2, $3, now())",
+                )
+                .bind(op_id.as_str())
+                .bind(&sealed.bytes)
+                .bind(i32::try_from(sealed.key_version).expect("v"))
+                .execute(&mut admin)
+                .await
+                .expect("seed operator_totp");
+            }
+
+            if start_version >= 2 {
+                sqlx::query("INSERT INTO app.tenants (id, name, created_at) VALUES ($1::uuid, 'Clinic', now())")
+                    .bind(tenant_id.as_str())
+                    .execute(&mut admin)
+                    .await
+                    .expect("seed tenant");
+                sqlx::query(
+                    "INSERT INTO app.tenant_settings (id, tenant_id, updated_at) VALUES ($1::uuid, $1::uuid, now())",
+                )
+                .bind(tenant_id.as_str())
+                .execute(&mut admin)
+                .await
+                .expect("seed tenant_settings");
+                sqlx::query(
+                    "INSERT INTO app.audit_chain_heads (id, tenant_id, seq, head_hash)
+                     VALUES ($1::uuid, $1::uuid, 0, $2)",
+                )
+                .bind(tenant_id.as_str())
+                .bind(&[0u8; 32][..])
+                .execute(&mut admin)
+                .await
+                .expect("seed audit_chain_heads");
+                sqlx::query(
+                    "INSERT INTO app.sites (id, tenant_id, name, created_at)
+                     VALUES ($1::uuid, $2::uuid, 'HQ', now())",
+                )
+                .bind(site_id.as_str())
+                .bind(tenant_id.as_str())
+                .execute(&mut admin)
+                .await
+                .expect("seed site");
+                sqlx::query(
+                    "INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, hostname, os_family, arch, agent_version)
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, now(), 'ws-01', 'windows', 'x86_64', '0.1.0')",
+                )
+                .bind(dev_id.as_str())
+                .bind(tenant_id.as_str())
+                .bind(site_id.as_str())
+                .execute(&mut admin)
+                .await
+                .expect("seed device");
+                sqlx::query(
+                    "INSERT INTO app.jobs (
+                         id, tenant_id, device_id, author_operator_id, state, interpreter, body, body_sha256,
+                         timeout_s, output_cap_bytes, created_at, expires_at
+                     ) VALUES (
+                         $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'queued', 'powershell', 'Write-Output ok', $5,
+                         60, 4096, now(), now() + interval '1 hour'
+                     )",
+                )
+                .bind(job_id.as_str())
+                .bind(tenant_id.as_str())
+                .bind(dev_id.as_str())
+                .bind(op_id.as_str())
+                .bind(&[0x33u8; 32][..])
+                .execute(&mut admin)
+                .await
+                .expect("seed job");
+            }
+
+            if start_version >= 6 {
+                let chunk_id = Id::from_bytes([6u8; 16]);
+                sqlx::query(
+                    "INSERT INTO app.job_output (id, tenant_id, job_id, offset_bytes, stream, data, received_at)
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, 0, 'stdout', $4, now())",
+                )
+                .bind(chunk_id.as_str())
+                .bind(tenant_id.as_str())
+                .bind(job_id.as_str())
+                .bind(&b"hello"[..])
+                .execute(&mut admin)
+                .await
+                .expect("seed partitioned job_output");
+            }
+            admin.close().await.expect("close admin");
+
+            // Before upgrading to current (9), candidate readiness MUST fail cleanly!
+            let db = crate::Db::connect(&web_url, 1).await.expect("connect web");
+            let pre_err = db
+                .check_candidate_readiness(&keys)
+                .await
+                .expect_err("candidate readiness must fail on schema older than 9");
+            assert_eq!(pre_err.kind(), ErrorKind::Invalid, "start_version={start_version}: {pre_err}");
+
+            // Migrate forward to current (9), then run again (idempotent no-op).
+            migrate_with_lock_timeout(&mig_url, Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|e| panic!("forward migrate from {start_version} failed: {e}"));
+            migrate_with_lock_timeout(&mig_url, Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|e| panic!("repeated migrate from {start_version} failed: {e}"));
+
+            // Candidate readiness now PASSES with the right keys and FAILS with wrong keys (when TOTP row exists).
+            db.check_candidate_readiness(&keys)
+                .await
+                .unwrap_or_else(|e| panic!("candidate readiness after upgrading from {start_version} failed: {e}"));
+            if start_version >= 1 {
+                let wrong_err = db
+                    .check_candidate_readiness(&wrong_sealing_keys())
+                    .await
+                    .expect_err("wrong sealing keys must fail candidate readiness");
+                assert_eq!(wrong_err.kind(), ErrorKind::Invalid);
+            }
+
+            // Confirm seeded rows survived intact and all audit chains verify cleanly.
+            let mut verify_conn = database.connect_as_superuser(true).await;
+            if start_version >= 1 {
+                let op_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.operators")
+                    .fetch_one(&mut verify_conn)
+                    .await
+                    .expect("count operators");
+                assert_eq!(op_count, 1, "start_version={start_version}");
+            }
+            if start_version >= 2 {
+                let dev_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.devices")
+                    .fetch_one(&mut verify_conn)
+                    .await
+                    .expect("count devices");
+                let job_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.jobs")
+                    .fetch_one(&mut verify_conn)
+                    .await
+                    .expect("count jobs");
+                assert_eq!((dev_count, job_count), (1, 1), "start_version={start_version}");
+            }
+            if start_version >= 6 {
+                let out_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.job_output")
+                    .fetch_one(&mut verify_conn)
+                    .await
+                    .expect("count job_output");
+                assert_eq!(out_count, 1, "start_version={start_version}");
+            }
+            verify_conn.close().await.expect("close verify");
+
+            let audit_report =
+                crate::maintenance::verify_audit_chains(&mig_url).await.expect("audit verify after upgrade");
+            assert!(
+                audit_report.iter().all(|chain| chain.problem.is_none()),
+                "start_version={start_version}: {audit_report:?}"
+            );
+
+            db.close().await;
+            database.destroy().await;
+        }
+    });
+}
+
+#[test]
+fn tm_56_concurrent_migrations_serialize_cleanly() {
+    run(async {
+        let Some(database) = TestDatabase::create_unmigrated().await else { return };
+        let url_a = database.migration_url();
+        let url_b = database.migration_url();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            run(async move { migrate_with_lock_timeout(&url_a, Duration::from_secs(10)).await })
+        });
+        let b2 = barrier;
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            run(async move { migrate_with_lock_timeout(&url_b, Duration::from_secs(10)).await })
+        });
+        t1.join().expect("join t1").expect("first concurrent migration succeeds");
+        t2.join().expect("join t2").expect("second concurrent migration succeeds");
+
+        let db = database.connect(1).await;
+        db.check_candidate_readiness(&test_sealing_keys()).await.expect("schema ready after concurrent migrations");
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn tm_56_migration_respects_lock_timeout_and_recovers_on_fix_forward_retry() {
+    run(async {
+        let Some(database) = TestDatabase::create_unmigrated().await else { return };
+        let mig_url = database.migration_url();
+
+        // Advance to migration 7 so migration 8 (`ALTER TABLE app.devices SET (fillfactor = 45)`) needs an
+        // ACCESS EXCLUSIVE lock on `app.devices`.
+        migrate_up_to(&mig_url, 7, Duration::from_secs(5)).await.expect("migrate up to 7");
+
+        // Hold an ACCESS EXCLUSIVE lock on `app.devices` in another session.
+        let mut blocker = database.connect_as_superuser(true).await;
+        blocker.execute(AssertSqlSafe("BEGIN")).await.expect("begin blocker");
+        blocker.execute(AssertSqlSafe("LOCK TABLE app.devices IN ACCESS EXCLUSIVE MODE")).await.expect("lock devices");
+
+        let started = Instant::now();
+        let error = migrate_with_lock_timeout(&mig_url, Duration::from_millis(300))
+            .await
+            .expect_err("blocked migration must fail at lock_timeout");
+        let elapsed = started.elapsed();
+
+        assert_eq!(error.kind(), ErrorKind::Migration, "{error}");
+        assert_eq!(error.sqlstate(), Some("55P03"), "{error}");
+        assert!(error.to_string().contains("lock timed out"), "{error}");
+        assert!(elapsed < Duration::from_secs(5), "lock timeout took too long: {elapsed:?}");
+
+        // Release blocker and fix forward: retry succeeds cleanly and advances to 9.
+        blocker.execute(AssertSqlSafe("ROLLBACK")).await.expect("rollback blocker");
+        blocker.close().await.expect("close blocker");
+
+        migrate_with_lock_timeout(&mig_url, Duration::from_secs(5))
+            .await
+            .expect("fix-forward retry after lock release succeeds");
+
+        let db = database.connect(1).await;
+        db.check_candidate_readiness(&test_sealing_keys()).await.expect("ready after fix-forward retry");
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn tm_56_active_server_advisory_fence_excludes_second_instance_until_released() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let web_url = database.web_url();
+
+        let first = match JobWakeListener::try_connect_fenced(&web_url).await.expect("first connect") {
+            FenceAttempt::Acquired(listener) => listener,
+            FenceAttempt::Busy => panic!("first active fence must acquire"),
+        };
+
+        // Verify PostgreSQL holds the exact advisory lock on the single `ownrmm-server-listen` connection.
+        let mut owner = database.connect_as_superuser(true).await;
+        let lock_holders: i64 = sqlx::query_scalar(
+            "SELECT count(*)
+             FROM pg_locks l
+             JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE l.locktype = 'advisory'
+               AND l.classid = $1::bigint::oid
+               AND l.objid = $2::bigint::oid
+               AND l.granted
+               AND a.application_name = $3",
+        )
+        .bind(i64::from(u32::from_ne_bytes(ACTIVE_FENCE_KEY_HI.to_ne_bytes())))
+        .bind(i64::from(u32::from_ne_bytes(ACTIVE_FENCE_KEY_LO.to_ne_bytes())))
+        .bind(LISTENER_APPLICATION_NAME)
+        .fetch_one(&mut owner)
+        .await
+        .expect("query pg_locks");
+        assert_eq!(lock_holders, 1, "active fence advisory lock must be held on the single LISTEN session");
+
+        // A second active server MUST see `Busy` immediately!
+        assert!(
+            matches!(JobWakeListener::try_connect_fenced(&web_url).await.expect("second connect"), FenceAttempt::Busy),
+            "second active server must be fenced off while first holds lock"
+        );
+
+        // Once the first releases/closes, the second immediately acquires!
+        first.close().await;
+        let second = match JobWakeListener::try_connect_fenced(&web_url).await.expect("second after close") {
+            FenceAttempt::Acquired(listener) => listener,
+            FenceAttempt::Busy => panic!("second active server must acquire once first released"),
+        };
+        second.close().await;
+        owner.close().await.expect("close owner");
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn tm_56_migration_0006_refuses_to_drop_populated_job_output() {
+    run(async {
+        let Some(database) = TestDatabase::create_unmigrated().await else { return };
+        let mig_url = database.migration_url();
+        migrate_up_to(&mig_url, 5, Duration::from_secs(5)).await.expect("migrate up to 5");
+
+        let mut admin = database.connect_as_superuser(true).await;
+        let op_id = Id::from_bytes([11u8; 16]);
+        let tenant_id = Id::from_bytes([12u8; 16]);
+        let site_id = Id::from_bytes([13u8; 16]);
+        let dev_id = Id::from_bytes([14u8; 16]);
+        let job_id = Id::from_bytes([15u8; 16]);
+        let out_id = Id::from_bytes([16u8; 16]);
+        sqlx::query(
+            "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
+             VALUES ($1::uuid, 'op6@example.test', 'Op6', true, now())",
+        )
+        .bind(op_id.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("op");
+        sqlx::query("INSERT INTO app.tenants (id, name, created_at) VALUES ($1::uuid, 'Guard', now())")
+            .bind(tenant_id.as_str())
+            .execute(&mut admin)
+            .await
+            .expect("tenant");
+        sqlx::query("INSERT INTO app.sites (id, tenant_id, name, created_at) VALUES ($1::uuid, $2::uuid, 'S', now())")
+            .bind(site_id.as_str())
+            .bind(tenant_id.as_str())
+            .execute(&mut admin)
+            .await
+            .expect("site");
+        sqlx::query(
+            "INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, hostname, os_family, arch, agent_version)
+             VALUES ($1::uuid, $2::uuid, $3::uuid, now(), 'ws-06', 'windows', 'x86_64', '0.1.0')",
+        )
+        .bind(dev_id.as_str())
+        .bind(tenant_id.as_str())
+        .bind(site_id.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("dev");
+        sqlx::query(
+            "INSERT INTO app.jobs (
+                 id, tenant_id, device_id, author_operator_id, state, interpreter, body, body_sha256,
+                 timeout_s, output_cap_bytes, created_at, expires_at
+             ) VALUES (
+                 $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'queued', 'powershell', 'Write-Output ok', $5,
+                 60, 4096, now(), now() + interval '1 hour'
+             )",
+        )
+        .bind(job_id.as_str())
+        .bind(tenant_id.as_str())
+        .bind(dev_id.as_str())
+        .bind(op_id.as_str())
+        .bind(&[0x33u8; 32][..])
+        .execute(&mut admin)
+        .await
+        .expect("job");
+        sqlx::query(
+            "INSERT INTO app.job_output (id, tenant_id, job_id, offset_bytes, stream, data, received_at)
+             VALUES ($1::uuid, $2::uuid, $3::uuid, 0, 'stdout', $4, now())",
+        )
+        .bind(out_id.as_str())
+        .bind(tenant_id.as_str())
+        .bind(job_id.as_str())
+        .bind(&b"keep-me"[..])
+        .execute(&mut admin)
+        .await
+        .expect("job_output");
+
+        let err = migrate_with_lock_timeout(&mig_url, Duration::from_secs(5))
+            .await
+            .expect_err("0006 must refuse dropping populated job_output");
+        assert_eq!(err.kind(), ErrorKind::Migration);
+        assert_eq!(err.sqlstate(), Some("P0001"));
+
+        // Confirm the row was NOT dropped (transaction rolled back cleanly).
+        let kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.job_output").fetch_one(&mut admin).await.expect("count kept");
+        assert_eq!(kept, 1, "populated job_output row must survive failed 0006 migration");
+
+        admin.close().await.expect("close admin");
+        database.destroy().await;
+    });
+}

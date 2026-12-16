@@ -17,22 +17,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ownrmm_db::credentials::{Decoy, PasswordHash};
 use ownrmm_db::recovery::{AuditWatermark, QuarantineReason, QuarantineState, StateDir};
-use ownrmm_db::{Db, cross_tenant, platform};
+use ownrmm_db::{Db, FenceAttempt, JobWakeListener, cross_tenant, platform};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
+use crate::access::Access;
 use crate::client::Salt;
 use crate::config::Config;
 use crate::entropy::{EntropyError, random_bytes};
 use crate::guard;
+use crate::health;
 use crate::listener::{self, Serving};
 use crate::log::{Log, Value};
 use crate::presence;
 use crate::room::Stage;
-use crate::routes;
+use crate::routes::{self, Verb};
 use crate::scheduler;
-use crate::state::{AppState, Bounds, Listener, build_revision};
+use crate::state::{AppState, Bounds, Listener, ServerMode, build_revision};
 use crate::stream::OutputHub;
 use crate::turns::Turns;
 
@@ -65,6 +68,12 @@ pub enum StartError {
         /// Why quarantine is active.
         reason: QuarantineReason,
     },
+    /// Another active `ownrmm-server` still holds the PostgreSQL active-server session advisory lock beyond
+    /// `Bounds::active_fence_timeout` (`TM-56`, `P1.9c`).
+    ActiveFenceBusy,
+    /// Candidate readiness check failed (database unreachable, schema behind current build, or sealing keys
+    /// unable to open stored `operator_totp` rows; `TM-56`, `P1.9c`).
+    CandidateNotReady(&'static str),
 }
 
 impl fmt::Display for StartError {
@@ -86,6 +95,10 @@ impl fmt::Display for StartError {
                 "instance is in TM-53 quarantine ({}); listeners and workers remain closed until released by ownrmm-cli restore release",
                 reason.as_str()
             ),
+            Self::ActiveFenceBusy => f.write_str(
+                "another active server still holds the PostgreSQL fence lock; stop the incumbent before activating a new release",
+            ),
+            Self::CandidateNotReady(problem) => write!(f, "candidate readiness check failed: {problem}"),
         }
     }
 }
@@ -98,12 +111,14 @@ pub struct Running {
     pub agent: SocketAddr,
     /// Where the operator API is listening.
     pub operator: SocketAddr,
+    mode: ServerMode,
     closing: watch::Sender<bool>,
     listeners: Vec<JoinHandle<()>>,
     scheduler_stop: watch::Sender<bool>,
     scheduler_tasks: Vec<JoinHandle<()>>,
+    listener_task: Option<JoinHandle<Option<JobWakeListener>>>,
     presence_stop: watch::Sender<bool>,
-    presence_flusher: JoinHandle<()>,
+    presence_flusher: Option<JoinHandle<()>>,
     watermark_stop: watch::Sender<bool>,
     watermark_task: Option<JoinHandle<()>>,
     state_dir: Option<StateDir>,
@@ -334,17 +349,296 @@ async fn run_watermark_sync(
     }
 }
 
-/// Brings the server up: verifies TM-53 quarantine/watermark if `OWNRMM_STATE_DIR` is set, then binds both
-/// listeners and starts background tasks.
+/// Read-only TM-53 state-directory check for candidate mode (`TM-53`, `TM-56`, `P1.9c`).
+///
+/// Never creates, writes, advances, or latches files in `OWNRMM_STATE_DIR` so a candidate running alongside
+/// an active incumbent never races on the incumbent's state files. Still refuses to start (`Quarantined` /
+/// exit 3) if `quarantine.json` exists or the database is rewound/diverged relative to `audit-watermark.json`.
+async fn verify_state_dir_read_only_for_candidate(
+    state_dir: &StateDir,
+    db: &Db,
+    bounds: &Bounds,
+    log: &Log,
+) -> Result<(), StartError> {
+    let dir = state_dir.clone();
+    let quarantine = tokio::task::spawn_blocking(move || -> Option<QuarantineReason> {
+        if dir.has_quarantine_file() {
+            return Some(match dir.read_quarantine() {
+                Ok(Some(state)) => state.reason,
+                Ok(None) | Err(_) => QuarantineReason::StateCorrupt,
+            });
+        }
+        None
+    })
+    .await
+    .map_err(|_| StartError::StateDir("state directory check failed"))?;
+
+    if let Some(reason) = quarantine {
+        log.error("quarantine_active", &[("reason", Value::Text(reason.as_str()))]);
+        return Err(StartError::Quarantined { reason });
+    }
+
+    let dir = state_dir.clone();
+    let watermark = tokio::task::spawn_blocking(move || dir.read_watermark())
+        .await
+        .map_err(|_| StartError::StateDir("watermark read failed"))?;
+
+    let watermark = match watermark {
+        Ok(watermark) => watermark,
+        Err(_) => {
+            log.error("quarantine_active", &[("reason", Value::Text(QuarantineReason::StateCorrupt.as_str()))]);
+            return Err(StartError::Quarantined { reason: QuarantineReason::StateCorrupt });
+        }
+    };
+
+    if let Some(expected) = watermark {
+        let db_head = match tokio::time::timeout(bounds.health_timeout, platform::platform_audit_head(db)).await {
+            Ok(Ok(head)) => head,
+            Ok(Err(error)) => {
+                log.error(
+                    "database_unavailable_for_watermark_check",
+                    &[("kind", Value::Text(&format!("{:?}", error.kind())))],
+                );
+                return Err(StartError::WatermarkDatabaseUnavailable);
+            }
+            Err(_) => {
+                log.error("database_unavailable_for_watermark_check", &[("kind", Value::Text("Timeout"))]);
+                return Err(StartError::WatermarkDatabaseUnavailable);
+            }
+        };
+        if db_head.seq < expected.platform_seq {
+            log.error("quarantine_active", &[("reason", Value::Text(QuarantineReason::DatabaseRewind.as_str()))]);
+            return Err(StartError::Quarantined { reason: QuarantineReason::DatabaseRewind });
+        }
+        if db_head.seq == expected.platform_seq && db_head.hash != expected.platform_head {
+            log.error("quarantine_active", &[("reason", Value::Text(QuarantineReason::DatabaseDiverged.as_str()))]);
+            return Err(StartError::Quarantined { reason: QuarantineReason::DatabaseDiverged });
+        }
+        if db_head.seq > expected.platform_seq && expected.platform_seq > 0 {
+            let hash_at_mark = match tokio::time::timeout(
+                bounds.health_timeout,
+                platform::platform_audit_entry_hash(db, expected.platform_seq),
+            )
+            .await
+            {
+                Ok(Ok(found)) => found,
+                Ok(Err(error)) => {
+                    log.error(
+                        "database_unavailable_for_watermark_check",
+                        &[("kind", Value::Text(&format!("{:?}", error.kind())))],
+                    );
+                    return Err(StartError::WatermarkDatabaseUnavailable);
+                }
+                Err(_) => {
+                    log.error("database_unavailable_for_watermark_check", &[("kind", Value::Text("Timeout"))]);
+                    return Err(StartError::WatermarkDatabaseUnavailable);
+                }
+            };
+            if hash_at_mark != Some(expected.platform_head) {
+                log.error("quarantine_active", &[("reason", Value::Text(QuarantineReason::DatabaseDiverged.as_str()))]);
+                return Err(StartError::Quarantined { reason: QuarantineReason::DatabaseDiverged });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Acquires the PostgreSQL single-active-server session advisory lock before the new active server takes a
+/// presence epoch, runs sweeps, or binds listeners (`TM-56`, `P1.9c`).
+///
+/// - Returns `Ok(Some(listener))` once the lock is held.
+/// - Returns `Ok(None)` if PostgreSQL itself is unreachable at startup (preserving DB-down startup without
+///   `OWNRMM_STATE_DIR` watermark).
+/// - Returns `Err(StartError::ActiveFenceBusy)` if an incumbent holds the lock past `timeout`.
+async fn acquire_active_fence(
+    database_url: &str,
+    timeout: Duration,
+    log: &Log,
+) -> Result<Option<JobWakeListener>, StartError> {
+    let deadline = Instant::now() + timeout;
+    let mut logged_wait = false;
+    loop {
+        match JobWakeListener::try_connect_fenced(database_url).await {
+            Ok(FenceAttempt::Acquired(listener)) => {
+                log.info("active_fence_acquired", &[]);
+                return Ok(Some(listener));
+            }
+            Ok(FenceAttempt::Busy) => {
+                if !logged_wait {
+                    log.info("active_fence_waiting", &[]);
+                    logged_wait = true;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    log.error("active_fence_busy", &[]);
+                    return Err(StartError::ActiveFenceBusy);
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+            }
+            Err(_) => {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Brings the server up in active mode: verifies TM-53 quarantine/watermark if `OWNRMM_STATE_DIR` is set,
+/// acquires the PostgreSQL active-server fence lock, then binds both listeners and starts background tasks.
 ///
 /// Without `OWNRMM_STATE_DIR`, a database that is down does not stop the server from starting: it starts,
 /// says so in the log, and answers `503` on `GET /healthz` until the database answers.
 ///
 /// # Errors
 ///
-/// A [`StartError`] when the server cannot listen or is quarantined.
+/// A [`StartError`] when the server cannot listen, is fenced off by an incumbent, or is quarantined.
 pub async fn start(config: &Config, bounds: Bounds, log: Log) -> Result<Running, StartError> {
     start_with_routes(config, bounds, log, routes::agent_routes(), routes::operator_routes()).await
+}
+
+/// Brings the server up in isolated candidate mode (`ownrmm-server serve --candidate`; `TM-56`, `P1.9c`).
+///
+/// Clamps the DB pool to 1 connection (so active 11 + candidate 1 <= 12 per `MT-23`/`Q-15`), verifies
+/// read-only TM-53 quarantine/watermark state (never mutating `OWNRMM_STATE_DIR`), proves DB connectivity,
+/// schema migration readiness (`0001`..`0009`) and sealing-key readiness before binding, serves ONLY
+/// `GET /healthz` on the operator listener and `404` on every route of the agent listener, and starts ZERO
+/// background workers (never takes presence epoch, dispatches jobs, runs sweeps, or opens a `LISTEN`
+/// connection).
+///
+/// # Errors
+///
+/// A [`StartError`] when the database/schema/sealing readiness fails, quarantine is active, or a listener
+/// cannot be bound.
+pub async fn start_candidate(config: &Config, bounds: Bounds, log: Log) -> Result<Running, StartError> {
+    let salt = Salt::new(random_bytes().map_err(StartError::Entropy)?);
+    // Clamp candidate pool to 1 connection so it always fits inside `<db>_web`'s 12-connection limit beside
+    // a saturated active server (<= 10 pool + 1 LISTEN/fence + 1 candidate <= 12; MT-23, Q-15).
+    let db = Db::connect_lazy(config.database_url.expose(), 1).map_err(StartError::Database)?;
+
+    if let Some(path) = &config.state_dir {
+        let dir = StateDir::new(path.clone()).map_err(|_| StartError::StateDir("path must be absolute"))?;
+        if let Err(error) = verify_state_dir_read_only_for_candidate(&dir, &db, &bounds, &log).await {
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(error);
+        }
+    }
+
+    // Prove DB connectivity, schema readiness (migrations 0001..0009), and sealing-key readiness BEFORE
+    // binding candidate listeners so a broken candidate fails fast with exit 1.
+    match tokio::time::timeout(bounds.health_timeout, db.check_candidate_readiness(&config.sealing_keys)).await {
+        Ok(Ok(())) => {
+            log.info("candidate_ready", &[("revision", Value::Text(build_revision()))]);
+        }
+        Ok(Err(error)) => {
+            log.error("candidate_readiness_failed", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(StartError::CandidateNotReady(match error.kind() {
+                ownrmm_db::ErrorKind::Invalid => "schema or sealing keys not ready",
+                ownrmm_db::ErrorKind::Denied => "database role permission denied",
+                _ => "database unavailable",
+            }));
+        }
+        Err(_) => {
+            log.error("candidate_readiness_failed", &[("kind", Value::Text("Timeout"))]);
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(StartError::CandidateNotReady("database readiness check timed out"));
+        }
+    }
+
+    let decoy_password: [u8; 32] = random_bytes().map_err(StartError::Entropy)?;
+    let decoy_salt = random_bytes().map_err(StartError::Entropy)?;
+    let params = bounds.password_params;
+    let decoy_hash = tokio::task::spawn_blocking(move || PasswordHash::create(&decoy_password, decoy_salt, params))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(StartError::Password)?;
+    let passkey_decoy = Decoy::new(&random_bytes().map_err(StartError::Entropy)?);
+    let handshake_dummy_key =
+        SigningKey::from_seed(KeyFamily::Device, &random_bytes().map_err(StartError::Entropy)?).public_key();
+    let state = AppState::new_with_mode(
+        config,
+        bounds,
+        db.clone(),
+        log.clone(),
+        salt,
+        decoy_hash,
+        passkey_decoy,
+        handshake_dummy_key,
+        ServerMode::Candidate,
+    );
+
+    let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
+    let (operator_socket, operator) = bound(Listener::Operator, config.operator_listen).await?;
+
+    // Candidate exposes ZERO routes on the agent listener (every path answers 404) and ONLY `GET /healthz`
+    // on the operator listener (every `/api/*` path answers 404).
+    let agent_routes = Vec::new();
+    let operator_routes = vec![routes::route(Verb::Get, "/healthz", Access::Open, health::healthz)];
+
+    let (closing, closing_seen) = watch::channel(false);
+    let mut listeners = Vec::with_capacity(2);
+    for (listener, socket, local, routes, max_connections) in [
+        (Listener::Agent, agent_socket, agent, agent_routes, bounds.agent_connections),
+        (Listener::Operator, operator_socket, operator, operator_routes, bounds.operator_connections),
+    ] {
+        let app = guard::app(routes, listener, state.clone());
+        let upgrade_timeout = match listener {
+            Listener::Agent => bounds.agent_upgrade_timeout,
+            Listener::Operator => bounds.upgrade_timeout,
+        };
+        let serving = Serving {
+            listener,
+            max_connections,
+            header_timeout: bounds.header_timeout,
+            waiting: state.room(Stage::Headers, listener).clone(),
+            upgrade_timeout,
+            upgrades: state.room(Stage::Upgrade, listener).clone(),
+            closing: closing_seen.clone(),
+            log: log.clone(),
+        };
+        listeners.push(tokio::spawn(listener::serve(socket, app, serving)));
+        log.info(
+            "listening",
+            &[
+                ("listener", Value::Text(listener.name())),
+                ("address", Value::Text(&local.to_string())),
+                ("max_connections", Value::Number(u64::try_from(max_connections).unwrap_or(u64::MAX))),
+            ],
+        );
+    }
+
+    let (scheduler_stop, _) = watch::channel(false);
+    let (presence_stop, _) = watch::channel(false);
+    let (watermark_stop, _) = watch::channel(false);
+
+    log.info(
+        "started",
+        &[("mode", Value::Text(ServerMode::Candidate.as_str())), ("revision", Value::Text(build_revision()))],
+    );
+
+    Ok(Running {
+        agent,
+        operator,
+        mode: ServerMode::Candidate,
+        closing,
+        listeners,
+        scheduler_stop,
+        scheduler_tasks: Vec::new(),
+        listener_task: None,
+        presence_stop,
+        presence_flusher: None,
+        watermark_stop,
+        watermark_task: None,
+        state_dir: None,
+        db,
+        log,
+        drain_timeout: bounds.drain_timeout,
+        turns: state.0.turns.clone(),
+        output_hub: state.0.output_hub.clone(),
+        #[cfg(test)]
+        state,
+    })
 }
 
 /// [`start`], with each listener's routes given: the two tables in production, and a test's own besides.
@@ -372,6 +666,18 @@ pub(crate) async fn start_with_routes(
         None => None,
     };
 
+    // TM-56: acquire the single-active-server PostgreSQL session advisory lock BEFORE taking the presence
+    // epoch, running startup sweeps, or binding listeners so an old active process is fenced off completely
+    // before the new one activates.
+    let initial_listener =
+        match acquire_active_fence(config.database_url.expose(), bounds.active_fence_timeout, &log).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+                return Err(error);
+            }
+        };
+
     // A sign-in that names no account is checked against the hash of a password nobody knows: 32 random
     // bytes that are dropped here. Hashing is slow by design, so it runs off the async runtime.
     let decoy_password: [u8; 32] = random_bytes().map_err(StartError::Entropy)?;
@@ -392,11 +698,30 @@ pub(crate) async fn start_with_routes(
         AppState::new(config, bounds, db.clone(), log.clone(), salt, decoy_hash, passkey_decoy, handshake_dummy_key);
 
     // Both addresses are bound before either is served, so a port that is taken stops the start whole.
-    let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
-    let (operator_socket, operator) = bound(Listener::Operator, config.operator_listen).await?;
+    let (agent_socket, agent) = match bound(Listener::Agent, config.agent_listen).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            if let Some(listener) = initial_listener {
+                listener.close().await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(error);
+        }
+    };
+    let (operator_socket, operator) = match bound(Listener::Operator, config.operator_listen).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            drop(agent_socket);
+            if let Some(listener) = initial_listener {
+                listener.close().await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(error);
+        }
+    };
 
     let (scheduler_stop, scheduler_stop_seen) = watch::channel(false);
-    let mut scheduler_tasks = Vec::with_capacity(3);
+    let mut scheduler_tasks = Vec::with_capacity(2);
 
     // Acquire a fresh presence epoch BEFORE spawning listeners so devices left connected by a crashed prior
     // process never appear connected during startup (MT-40).
@@ -462,15 +787,16 @@ pub(crate) async fn start_with_routes(
         );
     }
 
-    scheduler_tasks.push(tokio::spawn(scheduler::run_listener(
+    let listener_task = Some(tokio::spawn(scheduler::run_listener(
         state.clone(),
         config.database_url.clone(),
+        initial_listener,
         scheduler_stop_seen.clone(),
     )));
     scheduler_tasks.push(tokio::spawn(scheduler::run_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
-    let presence_flusher = tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen));
+    let presence_flusher = Some(tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen)));
 
     let (watermark_stop, watermark_stop_seen) = watch::channel(false);
     let watermark_task = match (&state_dir, &state.0.watermark_notify) {
@@ -484,15 +810,20 @@ pub(crate) async fn start_with_routes(
         _ => None,
     };
 
-    log.info("started", &[("revision", Value::Text(build_revision()))]);
+    log.info(
+        "started",
+        &[("mode", Value::Text(ServerMode::Active.as_str())), ("revision", Value::Text(build_revision()))],
+    );
 
     Ok(Running {
         agent,
         operator,
+        mode: ServerMode::Active,
         closing,
         listeners,
         scheduler_stop,
         scheduler_tasks,
+        listener_task,
         presence_stop,
         presence_flusher,
         watermark_stop,
@@ -510,15 +841,17 @@ pub(crate) async fn start_with_routes(
 
 impl Running {
     /// Stops the server: no new connection is accepted, every request in flight is answered, pending presence
-    /// disconnects are flushed, the TM-53 audit watermark is synced, and the pool is closed. Returns `true`
-    /// when every connection finished inside the drain timeout, and `false` when the wait ran out and the
-    /// rest were cut off.
+    /// disconnects are flushed, the TM-53 audit watermark is synced, the pool is closed, and finally the
+    /// PostgreSQL active-server fence lock is released. Returns `true` when every connection finished inside
+    /// the drain timeout, and `false` when the wait ran out and the rest were cut off.
     pub async fn stop(self) -> bool {
         let Self {
+            mode,
             closing,
             listeners,
             scheduler_stop,
             scheduler_tasks,
+            listener_task,
             presence_stop,
             presence_flusher,
             watermark_stop,
@@ -548,7 +881,7 @@ impl Running {
                 abort.abort();
             }
         }
-        // Wait for the scheduler and its dedicated LISTEN connection to close cleanly before closing the pool.
+        // Wait for the scheduler tasks and recover the held active-fence connection WITHOUT releasing it yet.
         let sched_aborts: Vec<_> = scheduler_tasks.iter().map(JoinHandle::abort_handle).collect();
         let sched_all = async {
             for task in scheduler_tasks {
@@ -560,11 +893,26 @@ impl Running {
                 abort.abort();
             }
         }
+        let held_fence = if let Some(task) = listener_task {
+            let abort = task.abort_handle();
+            match tokio::time::timeout(Duration::from_secs(5), task).await {
+                Ok(Ok(fence)) => fence,
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    abort.abort();
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Stop the presence flusher after listeners drain so clean disconnects flush before the pool closes.
         let _ = presence_stop.send(true);
-        let flusher_abort = presence_flusher.abort_handle();
-        if tokio::time::timeout(Duration::from_secs(5), presence_flusher).await.is_err() {
-            flusher_abort.abort();
+        if let Some(presence_flusher) = presence_flusher {
+            let flusher_abort = presence_flusher.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(5), presence_flusher).await.is_err() {
+                flusher_abort.abort();
+            }
         }
         // Stop background watermark sync and perform one final flush before closing the pool (TM-53).
         let _ = watermark_stop.send(true);
@@ -574,11 +922,18 @@ impl Running {
                 abort.abort();
             }
         }
-        if let Some(dir) = &state_dir {
+        if mode == ServerMode::Active
+            && let Some(dir) = &state_dir
+        {
             sync_watermark_once(&db, dir, &log).await;
         }
         // Closing the pool waits for connections that are in use, so it is bounded too.
         let _ = tokio::time::timeout(Duration::from_secs(5), db.close()).await;
+        // Release the active-server PostgreSQL session advisory lock LAST so a waiting successor cannot take
+        // the next presence epoch or dispatch jobs until every drain, flush, watermark, and pool close is done.
+        if let Some(fence) = held_fence {
+            fence.close().await;
+        }
         log.info("stopped", &[("drained", Value::Flag(drained))]);
         drained
     }
@@ -605,9 +960,22 @@ async fn stop_signal() -> Result<&'static str, StartError> {
 ///
 /// # Errors
 ///
-/// A [`StartError`] when the server could not start or is in quarantine.
+/// A [`StartError`] when the server could not start, is fenced off, or is in quarantine.
 pub async fn run(config: &Config, bounds: Bounds, log: Log) -> Result<(), StartError> {
-    let running = start(config, bounds, log.clone()).await?;
+    run_in_mode(config, bounds, log, ServerMode::Active).await
+}
+
+/// Runs the server in an explicit [`ServerMode`] (`Active` or `Candidate`) until `SIGTERM` or `SIGINT`.
+///
+/// # Errors
+///
+/// A [`StartError`] when the server could not start, is fenced off, fails candidate readiness, or is in
+/// quarantine.
+pub async fn run_in_mode(config: &Config, bounds: Bounds, log: Log, mode: ServerMode) -> Result<(), StartError> {
+    let running = match mode {
+        ServerMode::Active => start(config, bounds, log.clone()).await?,
+        ServerMode::Candidate => start_candidate(config, bounds, log.clone()).await?,
+    };
     let signal = stop_signal().await;
     log.info("stopping", &[("signal", Value::Text(signal.as_ref().copied().unwrap_or("none")))]);
     running.stop().await;
