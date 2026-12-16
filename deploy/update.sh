@@ -311,6 +311,7 @@ cmd_prepare() {
   cp -a "$candidate/src/web/build" "$release/build"
   cp "$candidate/src/deploy/ownrmm-server.service" "$release/deploy/ownrmm-server.service"
   cp "$candidate/src/deploy/50-resource-boundaries.conf" "$release/deploy/50-resource-boundaries.conf"
+  cp "$candidate/src/deploy/ownrmm-server.caddy.template" "$release/deploy/ownrmm-server.caddy.template"
   cp "$candidate/src/deploy/run-server.sh" "$release/deploy/run-server.sh"
   cp "$candidate/src/deploy/update.sh" "$release/deploy/update.sh"
   chmod 0755 "$release/deploy/run-server.sh" "$release/deploy/update.sh"
@@ -466,7 +467,11 @@ cmd_cutover() {
     export OWNRMM_OPERATOR_LISTEN="127.0.0.1:$cand_op_port"
     export OWNRMM_STATE_DIR="$STATE_DIR"
     if [[ "$REHEARSAL" != "1" && "$EUID" == 0 ]]; then
-      exec runuser -u "$SERVICE_USER" -m -- "$release/deploy/run-server.sh" serve --candidate
+      if command -v setpriv > /dev/null 2>&1; then
+        exec setpriv --reuid="$SERVICE_USER" --regid="$SERVICE_USER" --init-groups -- "$release/deploy/run-server.sh" serve --candidate
+      else
+        exec runuser -u "$SERVICE_USER" -m -- "$release/deploy/run-server.sh" serve --candidate
+      fi
     else
       exec "$release/deploy/run-server.sh" serve --candidate
     fi

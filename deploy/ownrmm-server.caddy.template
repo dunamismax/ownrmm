@@ -1,0 +1,187 @@
+# ownrmm-server: sanitized Caddy site fragment template (BUILD.md, P1.9d).
+#
+# Never commit real business hostnames, IP addresses, or secrets into this repository
+# (AGENTS.md section 12, Q-2). Render a local copy on the host by replacing
+# <agent-host> and <operator-host>, then install strictly through `caddy-apply`
+# inside `/usr/local/sbin/with-deploy-lock`:
+#
+#   sed -e 's|<agent-host>|...|g' -e 's|<operator-host>|...|g' \
+#     deploy/ownrmm-server.caddy.template > /tmp/ownrmm-server.caddy
+#   /usr/local/sbin/with-deploy-lock /usr/local/sbin/caddy-apply ownrmm-server /tmp/ownrmm-server.caddy
+#   rm -f /tmp/ownrmm-server.caddy
+#
+# Required host secret files (Q-74, Q-19; directory 0750 root:caddy, files 0640 root:caddy,
+# zero trailing newline):
+#   /etc/caddy/ownrmm/agent-proxy.mark      matches OWNRMM_AGENT_PROXY_SECRET in /etc/web-apps/ownrmm/server.env
+#   /etc/caddy/ownrmm/operator-proxy.mark   matches OWNRMM_OPERATOR_PROXY_SECRET in /etc/web-apps/ownrmm/server.env
+#   /etc/caddy/ownrmm/cloudflare.token      Cloudflare DNS-01 API token for <operator-host>
+#
+# The seven security headers match web/scripts/lib/security-headers.js and
+# crates/ownrmm-server/src/headers.rs (docs/security.md section 7). No access log:
+# raw client IPs are never written to disk (AGENTS.md section 11).
+
+(ownrmm-server-headers) {
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		-Server
+		defer
+	}
+}
+
+<agent-host> {
+	import ownrmm-server-headers
+
+	# Outer proxy rate limits keyed by peer address; the server enforces stricter
+	# inner bounds per docs/security.md section 5 (TM-13).
+	rate_limit {
+		zone ownrmm_agent_enroll {
+			match {
+				method POST
+				path /v1/agent/enroll
+			}
+			key {remote_host}
+			events 60
+			window 5m
+		}
+		zone ownrmm_agent_channel {
+			match {
+				path /v1/agent/channel
+			}
+			key {remote_host}
+			events 720
+			window 1m
+		}
+		zone ownrmm_agent_other {
+			match {
+				not path /v1/agent/enroll /v1/agent/channel
+			}
+			key {remote_host}
+			events 30
+			window 1m
+		}
+	}
+
+	# Forward ONLY /v1/agent/* to the agent loopback listener (D-16, TM-12).
+	handle /v1/agent/* {
+		reverse_proxy 127.0.0.1:4341 {
+			stream_close_delay 5s
+			header_up -x-ownrmm-proxy
+			header_up -x-ownrmm-client-address
+			header_up x-ownrmm-proxy {file./etc/caddy/ownrmm/agent-proxy.mark}
+			header_up x-ownrmm-client-address {remote_host}
+			transport http {
+				versions 1.1
+				keepalive 30s
+				keepalive_idle_conns_per_host 16
+			}
+		}
+	}
+
+	# Refuse every non-agent path at the edge without touching ownrmm-server.
+	handle {
+		header Cache-Control "no-store"
+		respond 404
+	}
+
+	handle_errors {
+		import ownrmm-server-headers
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		respond "{err.status_text}"
+	}
+}
+
+<operator-host> {
+	import ownrmm-server-headers
+
+	# Tailnet-only operator origin gets its TLS certificate via ACME DNS-01 (Q-19, Q-35).
+	tls {
+		dns cloudflare {file./etc/caddy/ownrmm/cloudflare.token}
+		resolvers 1.1.1.1 1.0.0.1
+	}
+
+	# Refuse every client outside the Tailscale CGNAT IPv4 and ULA IPv6 ranges (TM-28).
+	@outside_tailnet not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
+	handle @outside_tailnet {
+		header Cache-Control "no-store"
+		respond 403
+	}
+
+	# Outer proxy rate limits for the operator origin (TM-13).
+	rate_limit {
+		zone ownrmm_operator_signin {
+			match {
+				method POST
+				path /api/v1/session /api/v1/session/passkey /api/v1/session/passkey/options /api/v1/setup/*
+			}
+			key {remote_host}
+			events 60
+			window 5m
+		}
+		zone ownrmm_operator_api {
+			match {
+				path /api/*
+			}
+			key {remote_host}
+			events 720
+			window 1m
+		}
+	}
+
+	# Forward ONLY /healthz and /api/* to the operator loopback listener (D-16, docs/security.md section 9).
+	@operator_api path /healthz /api/*
+	handle @operator_api {
+		reverse_proxy 127.0.0.1:4342 {
+			stream_close_delay 5s
+			header_up -x-ownrmm-proxy
+			header_up -x-ownrmm-client-address
+			header_up x-ownrmm-proxy {file./etc/caddy/ownrmm/operator-proxy.mark}
+			header_up x-ownrmm-client-address {remote_host}
+			transport http {
+				versions 1.1
+				keepalive 30s
+				keepalive_idle_conns_per_host 16
+			}
+		}
+	}
+
+	# Serve the static SvelteKit console from the active release.
+	handle {
+		encode zstd gzip
+
+		@not_a_read not method GET HEAD
+		header @not_a_read Allow "GET, HEAD"
+		header @not_a_read Cache-Control "no-store"
+		respond @not_a_read 405
+
+		@immutable path /_app/immutable/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		@revalidate not path /_app/immutable/*
+		header @revalidate Cache-Control "no-cache"
+
+		root * /srv/www/ownrmm-server/current/build
+
+		# Missing files with an extension answer 404; extensionless page routes fall back to 200.html.
+		@has_ext path_regexp \.[a-zA-Z0-9]+$
+		handle @has_ext {
+			file_server
+		}
+		handle {
+			try_files {path} {path}.html {path}/index.html /200.html
+			file_server
+		}
+	}
+
+	handle_errors {
+		import ownrmm-server-headers
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		respond "{err.status_text}"
+	}
+}
