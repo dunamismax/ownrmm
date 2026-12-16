@@ -622,7 +622,7 @@ The rules are in one module, `ownrmm_db::credentials`, which the server and `own
 | Salt, tag | 16 random bytes, 32 bytes |
 | Stored as | A PHC string, `$argon2id$v=19$m=65536,t=3,p=4$<salt>$<tag>`, in `operator_passwords.password_hash` |
 | Length of a password | 12 to 128 bytes, with no rule about its characters |
-| Measured | About 70 ms for one hash on the owner's Mac (Apple M5, release build, 2026-12-10, load average 7.5, so not a baseline). The host is measured at `P1.9` |
+| Measured | About 70 ms for one hash on the owner's Mac (Apple M5, release build, 2026-12-10, load average 7.5, so not a baseline). On `ubuntu-vm` (AMD Ryzen 7 5800H, 8 vCPUs, Ubuntu 26.04 LTS, release build, Rust `1.99.1`, 2026-12-16, load average `1.65 / 1.19 / 1.31`, 10 runs): `PasswordHash::create` median `190.3 ms` (`169.8`–`213.5 ms`, mean `192.2 ms`), `PasswordHash::verify` median `195.3 ms` (`177.4`–`211.7 ms`, mean `195.5 ms`) |
 
 - A stored hash is read strictly: any text this module would not have written is an error and never a match. A hash that asks for more than 1 GiB, 16 passes or 16 lanes is refused before it is computed, so a row that was tampered with cannot make a sign-in allocate without bound.
 - Tags are compared in constant time.

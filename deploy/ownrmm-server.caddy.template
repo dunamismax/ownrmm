@@ -71,8 +71,8 @@
 	handle /v1/agent/* {
 		reverse_proxy 127.0.0.1:4341 {
 			stream_close_delay 5s
-			header_up -x-ownrmm-proxy
-			header_up -x-ownrmm-client-address
+			# Set replaces every client-supplied value (Go http.Header.Set); never pair with `-`
+			# in the same block because Caddy applies HeaderOps.Delete after HeaderOps.Set.
 			header_up x-ownrmm-proxy {file./etc/caddy/ownrmm/agent-proxy.mark}
 			header_up x-ownrmm-client-address {remote_host}
 			transport http {
@@ -139,8 +139,8 @@
 	handle @operator_api {
 		reverse_proxy 127.0.0.1:4342 {
 			stream_close_delay 5s
-			header_up -x-ownrmm-proxy
-			header_up -x-ownrmm-client-address
+			# Set replaces every client-supplied value (Go http.Header.Set); never pair with `-`
+			# in the same block because Caddy applies HeaderOps.Delete after HeaderOps.Set.
 			header_up x-ownrmm-proxy {file./etc/caddy/ownrmm/operator-proxy.mark}
 			header_up x-ownrmm-client-address {remote_host}
 			transport http {
@@ -156,9 +156,13 @@
 		encode zstd gzip
 
 		@not_a_read not method GET HEAD
-		header @not_a_read Allow "GET, HEAD"
-		header @not_a_read Cache-Control "no-store"
-		respond @not_a_read 405
+		handle @not_a_read {
+			header {
+				Allow "GET, HEAD"
+				Cache-Control "no-store"
+			}
+			respond 405
+		}
 
 		@immutable path /_app/immutable/*
 		header @immutable Cache-Control "public, max-age=31536000, immutable"
