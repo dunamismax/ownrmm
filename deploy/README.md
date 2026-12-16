@@ -1,6 +1,6 @@
 # Deploying ownrmm-server
 
-**The server is provisioned and running on `ubuntu-vm` (`P1.9d`, 2026-12-16); awaiting only the owner's private `ownrmm-cli bootstrap` and off-host `sealing.env` backup before `P1.9e`.** The public site has its own runbook, [site/README.md](site/README.md).
+**The server is provisioned, bootstrapped, and running on `ubuntu-vm` (`P1.9d`, closed 2026-12-16); ready for `P1.9e` cutover and recovery proof.** The public site has its own runbook, [site/README.md](site/README.md).
 
 The host's web platform contract wins where this page differs: `docs/web-platform.md` and `config/web-platform.json` in the owner's `ubuntu-vm-backup` repository (updated at commit `9d4f460` with `ownrmm-server`'s ports, backup entries, and `caddy-dns/cloudflare` pin). The business domain, its two hostnames, every address and every other site's name stay out of this repository ([AGENTS.md](../AGENTS.md#12-repository-boundaries)); live hostnames exist only in host configuration and DNS.
 
@@ -115,7 +115,7 @@ Built and proved on disposable PostgreSQL 18 clusters (`P1.9b`, `deploy/verify-i
 
 ## Upgrade, candidate, and fencing flow
 
-Built and rehearsed on disposable PostgreSQL 18 clusters (`P1.9c`, `deploy/rehearse-upgrade.sh`; `TM-56`, `MT-19`, `MT-23`, `MT-40`, `R-15`). Nothing on `ubuntu-vm` is provisioned until `P1.9d`.
+Built and rehearsed on disposable PostgreSQL 18 clusters (`P1.9c`, `deploy/rehearse-upgrade.sh`; `TM-56`, `MT-19`, `MT-23`, `MT-40`, `R-15`) and provisioned live on `ubuntu-vm` (`P1.9d`).
 
 - **Unit template & env bridging (`deploy/ownrmm-server.service`, `deploy/50-resource-boundaries.conf`, `deploy/run-server.sh`).** The systemd unit runs as `ownrmm-web`, sets `WorkingDirectory=/srv/www/ownrmm-server/current`, lists both loopback listen addresses (`127.0.0.1:4341` and `127.0.0.1:4342`) plus `OWNRMM_STATE_DIR=/var/lib/ownrmm-server` on its `Environment=` line, loads `/etc/web-apps/ownrmm/web.env`, `/etc/web-apps/ownrmm/server.env`, and `/var/lib/ownrmm-keys/sealing.env` (`Q-48`), carries the contract's sandbox directives (`TM-47`) and `RestartPreventExitStatus=2 3` (`TM-53`), and enforces `Q-15` limits via `50-resource-boundaries.conf`. `deploy/run-server.sh` bridges `web.env`'s `DATABASE_URL` into `OWNRMM_DATABASE_URL` in memory and `exec`s `ownrmm-server` directly with zero duplicate password copies and zero secrets on argv.
 - **Release build & fix-forward cutover (`deploy/update.sh`).**
@@ -134,11 +134,11 @@ Built and rehearsed on disposable PostgreSQL 18 clusters (`P1.9c`, `deploy/rehea
 The first `super_admin` operator is created **privately by the owner** directly on `ubuntu-vm` (never by an agent), so the initial password and TOTP seed never appear in any agent log, transcript, or chat. Run once as root on `ubuntu-vm`:
 
 ```sh
-(set -a; . /etc/web-apps/ownrmm/migration.env; . /var/lib/ownrmm-keys/sealing.env; set +a
- OWNRMM_MIGRATION_DATABASE_URL="$DATABASE_URL" /srv/www/ownrmm-server/current/ownrmm-cli bootstrap '<owner-email>' '<owner-name>')
+(set -a; . /etc/web-apps/ownrmm/web.env; . /var/lib/ownrmm-keys/sealing.env; set +a
+ OWNRMM_DATABASE_URL="$DATABASE_URL" /srv/www/ownrmm-server/current/ownrmm-cli bootstrap '<owner-email>' '<owner-name>')
 ```
 
-Also copy `/var/lib/ownrmm-keys/sealing.env` (`0600 root:root`) to off-host recovery storage kept strictly separate from `ubuntu-vm-backup` (`Q-48`).
+Also copy `/var/lib/ownrmm-keys/sealing.env` (`0600 root:root`) to off-host recovery storage kept strictly separate from `ubuntu-vm-backup` (`Q-48`). Completed privately by the owner on 2026-12-16 (`1` `super_admin`, `1` sealed `operator_totp` row, `1` `operator.bootstrap` platform audit event verified by `ownrmm-cli audit verify` and `ownrmm-cli sealing verify`, and off-host recovery copy saved).
 
 ## What the contract does not say about a Rust server
 
