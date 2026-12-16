@@ -1,0 +1,78 @@
+# Windows Agent Verification Matrix (`P1.6`)
+
+Dated end-to-end verification record for `ownrmm-agent` on clean Windows lab virtual machines and GitHub Actions Windows runners (`P1.6`, `D-25`, `D-26`, `R-2`, `R-3`).
+
+- **Date:** 2026-12-15 (lab runs completed 2026-12-16 00:10–00:19 UTC)
+- **Tested revision:** `17cf475f9ae4c5c01ad0db62b9593f535b8ead09` (agent code unchanged since `4a99341`; CI run [`49665353855`](https://github.com/dunamismax/ownrmm/actions/runs/49665353855))
+- **Server stack:** Real local `ownrmm-server` (`revision=17cf475f9ae4c5c01ad0db62b9593f535b8ead09`) + disposable PostgreSQL 18 cluster + TLS 1.3 reverse proxy (`agent.localhost`) + `ownrmm-cli audit verify`, using synthetic tenant `Lab Matrix Tenant` and synthetic site `Lab Matrix Site`.
+- **Two binaries verified on every clean lab VM:**
+  1. **CI release build (no extra features, `+crt-static`):** `ownrmm-agent.exe` from CI run `49665353855` (`x86_64-pc-windows-msvc`), `6,251,520` B, `sha256=eabc43db0ed1436761b7f73124c1a3ea8dd2d0cb6cb616406aa99aa7f7b0ddb8`. Used to verify `R-2` static CRT execution (`probe`), `R-3` Microsoft Defender scanning, release refusal of `--dev-ca` (`PR-1`, `PR-3`), protected `-TokenStdin` install (`-NoStart`), `enroll.token` DACL, service registration/recovery, and clean uninstall.
+  2. **Lab `dev-ca` build (`--features dev-ca`, `+crt-static`):** `ownrmm-agent.exe` built from `4a99341` (`x86_64-pc-windows-msvc`), `6,285,312` B, `sha256=956a5224d1bd097d845b13fe65475caeebe2b8bb3671a4bdc0768d00d2105339`. Used for live TLS 1.3 enrollment, 7-section inventory delivery, live Session 0 script execution, audit verification, service-restart and real OS reboot recovery, and clean uninstall before `P1.9`'s deployed server exists.
+- **Lab hygiene:** Every clean lab VM started from a compiler-free clean checkpoint (`defender_rtp=True`, no pre-existing OwnRMM service or directories) and was restored to its clean checkpoint immediately after testing and re-verified via `./scripts/lab-windows.sh check-clean`. The dedicated Windows 11 Enterprise build VM (`Q-21`) was left untouched.
+
+---
+
+## 1. Static C Runtime & PE Import Verification (`R-2`)
+
+`.cargo/config.toml` pins `rustflags = ["-C", "target-feature=+crt-static"]` for both `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, with `AWS_LC_SYS_USE_SYSTEM = "0"` and `AWS_LC_SYS_PREBUILT_NASM = "0"`.
+
+In CI run `49665353855` (`4a99341`), all three `Agent build` matrix jobs passed `scripts/pe-machine.sh`, `scripts/pe-imports.sh --no-c-runtime`, and the `--dynamic-crt` negative fixture check:
+
+| CI Job (Run `49665353855`) | Runner OS Image | Target Triple | Size (bytes) | `probe` (TLS 1.3) | PE Imports (`--no-c-runtime`) | `--dynamic-crt` Negative Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Agent build (x86_64-pc-windows-msvc, on windows-latest)` (job `152974970620`) | Windows Server 2025 (`windows-2025-vs2026`, `20261207.335.1`) | `x86_64-pc-windows-msvc` | `6,251,520` | `ok` (native) | 13 OS DLLs, **0 CRT DLLs** | **Refused** (`vcruntime140.dll` + 9 `api-ms-win-crt-*.dll`) |
+| `Agent build (aarch64-pc-windows-msvc, on windows-latest)` (job `152974970561`) | Windows Server 2025 (`windows-2025-vs2026`, `20261207.335.1`) | `aarch64-pc-windows-msvc` | `5,504,000` | `not-run` (cross-compile) | 13 OS DLLs, **0 CRT DLLs** | **Refused** (`vcruntime140.dll` + 8 `api-ms-win-crt-*.dll`) |
+| `Agent build (aarch64-pc-windows-msvc, on windows-11-arm)` (job `152974970679`) | Windows 11 ARM64 (`windows-11-vs2026-arm64`, `20261207.238.1`) | `aarch64-pc-windows-msvc` | `5,552,128` | `ok` (native) | 13 OS DLLs, **0 CRT DLLs** | **Refused** (`vcruntime140.dll` + 8 `api-ms-win-crt-*.dll`) |
+
+Exact OS DLL import set verified locally on both the CI release binary (`eabc43db...`) and the lab `dev-ca` binary (`956a5224...`) via `./scripts/pe-imports.sh --no-c-runtime`:
+
+`advapi32.dll`, `api-ms-win-core-synch-l1-2-0.dll`, `bcryptprimitives.dll`, `crypt32.dll`, `iphlpapi.dll`, `kernel32.dll`, `netapi32.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `tbs.dll`, `ws2_32.dll`, `wtsapi32.dll` (zero `vcruntime*.dll`, `ucrtbase.dll`, `msvcr*.dll`, `msvcp*.dll`, `concrt*.dll`, or `api-ms-win-crt-*.dll`).
+
+CI `Rust gate (Windows)` (job `152974970538`, `windows-2025-vs2026`) also passed `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` (`66/66` `ownrmm-agent` tests passing).
+
+---
+
+## 2. Microsoft Defender Record (`R-3`)
+
+No Defender exclusion was added on any machine (`DF-4`). Both the unsigned CI no-feature `+crt-static` release binary and the unsigned lab `dev-ca` binary were explicitly scanned with `Start-MpScan -ScanType CustomScan`, executed live as `OwnRMMAgent` (`LocalSystem`, Session 0), and checked with `Get-MpThreatDetection` before scanning, after scanning each binary, and after live script execution, reboot, and uninstall.
+
+| Clean Lab OS | Defender RTP / AV | Engine Version | Signature Version (Updated UTC) | CI Unsigned Release Binary (`eabc43db...`) | Lab Unsigned `dev-ca` Binary (`956a5224...`) | Threats Before / After Full Run |
+| --- | --- | --- | --- | --- | --- | --- |
+| Windows 10 Pro `22H2` (`10.0.19045.6456`, x64) | Enabled / Enabled | `1.1.26110.10` | `1.467.9.0` (`2026-12-15T08:08:30Z`) | Intact, **0 detections** (`probe` exit 0) | Intact, **0 detections** (live service + Session 0 job) | `0` / `0` |
+| Windows 10 IoT Enterprise LTSC `21H2` (`10.0.19044.7943`, x64) | Enabled / Enabled | `1.1.26110.10` | `1.467.9.0` (`2026-12-15T08:08:30Z`) | Intact, **0 detections** (`probe` exit 0) | Intact, **0 detections** (live service + Session 0 job) | `0` / `0` |
+| Windows 11 Pro `26H2` (`10.0.26300.10253`, x64) | Enabled / Enabled | `1.1.26110.10` | `1.467.16.0` (`2026-12-15T19:25:16Z`) | Intact, **0 detections** (`probe` exit 0) | Intact, **0 detections** (live service + Session 0 job) | `0` / `0` |
+| Windows Server 2019 Standard `1809` (`10.0.17763.9625`, x64) | Enabled / Enabled | `1.1.26110.10` | `1.467.9.0` (`2026-12-15T08:08:30Z`) | Intact, **0 detections** (`probe` exit 0) | Intact, **0 detections** (live service + Session 0 job) | `0` / `0` |
+
+**Verdict (`R-3`):** Microsoft Defender raised **zero detections, blocks, or quarantines** against either unsigned binary on all four tested clean Windows OS images. Code-signing remains required before broad deployment (`D-22`, `P4.4`).
+
+---
+
+## 3. Supported OS End-to-End Matrix
+
+All four clean lab VMs executed the same approved tenant library PowerShell script (`P1.6 Harmless Windows Diagnostic`, `interpreter=powershell`, `body_sha256=2cc06c68c498cad3f81327d7d6d1fe2ff3350a64b2c234fa915f712da3c9d481`), which reads only process identity, Session ID, PowerShell version, and `Win32_OperatingSystem` caption/version/build/architecture.
+
+| OS Edition / Build / Arch | Build | Install & Custody | Inventory (`7/7` via Server API) | Harmless Script (Live Session 0) | Audit Record (API + `ownrmm-cli audit verify`) | Recovery (Service + Real Reboot) | Uninstall & Reset |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Windows 10 Pro `22H2`**<br>`10.0.19045.6456` x64<br>PS `5.1.19041.6456` | Pass: CI `49665353855` (`eabc43db...`, `6,251,520` B) `probe=0`, 0 CRT DLLs, `--dev-ca` refused; lab `dev-ca` (`956a5224...`, `6,285,312` B) 0 CRT DLLs | Pass: `install.ps1 -TokenStdin`, protected `enroll.token` DACL (`S-1-5-18`, `S-1-5-32-544`), wiped post-`welcome`; `keys\` protected `S-1-5-18` only; quoted `LocalSystem` `Auto` service; 0 leaks (argv/files/reg/events/server); 0 listening ports | Pass (`7/7`, all `section_sha256` matched): `4` vCPU, `8 GiB` RAM, `3` NICs, `7` pkgs, `262` svcs, `2` local admins, Win11=`no`, ESU=`absent`, SB2023=`yes`/`not_started` | Pass: `exit=0`, `144` B (`1,605` ms), `output_mismatch=false`, `sha256=419a2cd0990d...`; stdout proved `NT AUTHORITY\SYSTEM`, `session=0`, `ps=5.1.19041.6456` | Pass: tenant audit `device.enroll` (`#22`), `job.create` (`#23`, matching `body_sha256`), `job.result` (`#24`, `exit_code=0`, matching `output_sha256`); `ownrmm-cli audit verify`: `2 chains, 0 broken` (`platform=6`, `tenant=24`) | Pass: `qfailure` `RESET_PERIOD=86400` / `RESTART` 5s, 30s, 120s; `Restart-Service` reconnected; real reboot (`LastBootUpTime` advanced `2026-12-15T12:51Z` → `2026-12-16T00:11Z`) reconnected + post-reboot job `exit=0` (`tenant=26`, `0 broken`) | Pass: `uninstall.ps1` removed service, program & state dirs (incl. `keys\`), 0 procs, 0 new Defender threats; checkpoint restored & `check-clean` passed |
+| **Windows 10 IoT Enterprise LTSC `21H2`**<br>`10.0.19044.7943` x64<br>PS `5.1.19041.7940` | Pass: CI `49665353855` (`eabc43db...`, `6,251,520` B) `probe=0`, 0 CRT DLLs, `--dev-ca` refused; lab `dev-ca` (`956a5224...`, `6,285,312` B) 0 CRT DLLs | Pass: `install.ps1 -TokenStdin`, protected `enroll.token` DACL (`S-1-5-18`, `S-1-5-32-544`), wiped post-`welcome`; `keys\` protected `S-1-5-18` only; quoted `LocalSystem` `Auto` service; 0 leaks; 0 listening ports | Pass (`7/7`, all `section_sha256` matched): `4` vCPU, `8 GiB` RAM, `3` NICs, `2` pkgs, `259` svcs, `2` local admins, Win11=`no`, ESU=`not_applicable`, SB2023=`yes`/`updated` | Pass: `exit=0`, `160` B (`2,552` ms), `output_mismatch=false`, `sha256=ba301ac4e997...`; stdout proved `NT AUTHORITY\SYSTEM`, `session=0`, `ps=5.1.19041.7940` | Pass: tenant audit `device.enroll` (`#28`), `job.create` (`#29`, matching `body_sha256`), `job.result` (`#30`, `exit_code=0`, matching `output_sha256`); `ownrmm-cli audit verify`: `2 chains, 0 broken` (`platform=7`, `tenant=30`) | Pass: `qfailure` `RESET_PERIOD=86400` / `RESTART` 5s, 30s, 120s; `Restart-Service` reconnected; real reboot (`LastBootUpTime` advanced `2026-12-15T20:15Z` → `2026-12-16T00:13Z`) reconnected + post-reboot job `exit=0` (`tenant=32`, `0 broken`) | Pass: `uninstall.ps1` removed service, program & state dirs (incl. `keys\`), 0 procs, 0 new Defender threats; checkpoint restored & `check-clean` passed |
+| **Windows 11 Pro `26H2`**<br>`10.0.26300.10253` x64<br>PS `5.1.26100.10248` | Pass: CI `49665353855` (`eabc43db...`, `6,251,520` B) `probe=0`, 0 CRT DLLs, `--dev-ca` refused; lab `dev-ca` (`956a5224...`, `6,285,312` B) 0 CRT DLLs | Pass: `install.ps1 -TokenStdin`, protected `enroll.token` DACL (`S-1-5-18`, `S-1-5-32-544`), wiped post-`welcome`; `keys\` protected `S-1-5-18` only; quoted `LocalSystem` `Auto` service; 0 leaks; 0 listening ports | Pass (`7/7`, all `section_sha256` matched): `4` vCPU, `8 GiB` RAM, TPM `2.0`, `3` NICs, `5` pkgs, `274` svcs, `2` local admins, Win11=`not_applicable`, ESU=`not_applicable`, SB2023=`yes`/`updated` | Pass: `exit=0`, `145` B (`1,884` ms), `output_mismatch=false`, `sha256=5f7cf537a0b4...`; stdout proved `NT AUTHORITY\SYSTEM`, `session=0`, `ps=5.1.26100.10248` | Pass: tenant audit `device.enroll` (`#34`), `job.create` (`#35`, matching `body_sha256`), `job.result` (`#36`, `exit_code=0`, matching `output_sha256`); `ownrmm-cli audit verify`: `2 chains, 0 broken` (`platform=7`, `tenant=36`) | Pass: `qfailure` `RESET_PERIOD=86400` / `RESTART` 5s, 30s, 120s; `Restart-Service` reconnected; real reboot (`LastBootUpTime` advanced `2026-12-15T23:37Z` → `2026-12-16T00:15Z`) reconnected + post-reboot job `exit=0` (`tenant=38`, `0 broken`) | Pass: `uninstall.ps1` removed service, program & state dirs (incl. `keys\`), 0 procs, 0 new Defender threats; checkpoint restored & `check-clean` passed |
+| **Windows Server 2019 Standard `1809`**<br>`10.0.17763.9625` x64<br>PS `5.1.17763.9623` | Pass: CI `49665353855` (`eabc43db...`, `6,251,520` B) `probe=0`, 0 CRT DLLs, `--dev-ca` refused; lab `dev-ca` (`956a5224...`, `6,285,312` B) 0 CRT DLLs | Pass: `install.ps1 -TokenStdin`, protected `enroll.token` DACL (`S-1-5-18`, `S-1-5-32-544`), wiped post-`welcome`; `keys\` protected `S-1-5-18` only; quoted `LocalSystem` `Auto` service; 0 leaks; 0 listening ports | Pass (`7/7`, all `section_sha256` matched): `4` vCPU, `2.3 GiB` RAM, `3` NICs, `2` pkgs, `209` svcs, `1` local admin, Win11=`not_applicable`, ESU=`not_applicable`, SB2023=`yes`/`not_started` | Pass: `exit=0`, `158` B (`885` ms), `output_mismatch=false`, `sha256=7297776d92b8...`; stdout proved `NT AUTHORITY\SYSTEM`, `session=0`, `ps=5.1.17763.9623` | Pass: tenant audit `device.enroll` (`#40`), `job.create` (`#41`, matching `body_sha256`), `job.result` (`#42`, `exit_code=0`, matching `output_sha256`); `ownrmm-cli audit verify`: `2 chains, 0 broken` (`platform=8`, `tenant=42`) | Pass: `qfailure` `RESET_PERIOD=86400` / `RESTART` 5s, 30s, 120s; `Restart-Service` reconnected; real reboot (`LastBootUpTime` advanced `2026-12-15T23:15Z` → `2026-12-16T00:18Z`) reconnected + post-reboot job `exit=0` (`tenant=44`, `0 broken`) | Pass: `uninstall.ps1` removed service, program & state dirs (incl. `keys\`), 0 procs, 0 new Defender threats; checkpoint restored & `check-clean` passed |
+| **Windows Server 2025 (CI `windows-latest`)**<br>`windows-2025-vs2026` x64 | Pass: CI `49665353855` job `152974970620` (`6,251,520` B, `probe=ok`, 0 CRT DLLs, `--dynamic-crt` refused) | Automated suite: `Rust gate (Windows)` job `152974970538` (`66/66` `ownrmm-agent` tests incl. SCM/custody, script runner, DPAPI, inventory) | Automated suite: 7-section Windows collector + delivery tests pass | Automated suite: Session/Job Object/timeout/env-param runner tests pass | Automated suite: `ownrmm-db`/`ownrmm-server` audit hash-chain tests pass | Automated suite: wake-ping & reconnect tests pass (no reboot on CI runner) | Ephemeral CI runner; full lab VM lifecycle not yet run (see §4) |
+| **Windows 11 ARM64 (CI `windows-11-arm`)**<br>`windows-11-vs2026-arm64` aarch64 | Pass: CI `49665353855` job `152974970679` (`5,552,128` B, `probe=ok`, 0 CRT DLLs, `--dynamic-crt` refused) | Not run on CI `windows-11-arm` (build + `probe` + PE check only) | Not run on ARM64 hardware | Not run on ARM64 hardware | Not run on ARM64 hardware | Not run on ARM64 hardware | ARM64 stays unsupported until verified on real hardware (`D-26`; see §4) |
+
+Final `ownrmm-cli audit verify` after all four clean lab VMs completed (including post-reboot jobs):
+
+- `platform`: `8` entries, head `2e90a291791c9d678bd01351cde5607eda2bc31448d6cc40d9799714d9b62a70` (`ok`)
+- `tenant` (`Lab Matrix Tenant`): `44` entries, head `a79c109a4508488fc9a37bd59eb7d56e4c76d17d8a75b5239b624c7af0c7f74c` (`ok`)
+- Summary: `2 chains, 0 broken`
+
+---
+
+## 4. Untested Variants & Remaining Items
+
+Per `D-25`, `D-26`, and `BUILD.md` (`P1.6` / `P1.6h`), the following variants and hardware checks were **not** tested in this matrix and remain explicitly open:
+
+1. **Native-hardware Windows ACPI sleep and hibernate reconnect (`P1.6h` criterion 2):** Hyper-V guest firmware on the four clean lab VMs reports S0/S1/S2/S3/Hibernate/Hybrid Sleep/Fast Startup unsupported via `powercfg /a` (Hyper-V `Save-VM`/`Start-VM` suspend-resume and automated `PR-64`/`PR-146` wake-ping reconnect tests passed under `P1.6h`). Requires a physical Windows machine.
+2. **Windows 10 version 1809 client:** Oldest supported client floor under `D-26`. Windows Server 2019 (`1809`, build `17763`) is a separate operating system and does not stand in for a Windows 10 `1809` client (`BUILD.md`).
+3. **Windows Server 2022 and Windows Server 2025 clean lab VMs:** CI exercises Windows Server 2025 (`windows-latest`), but full disposable lab VM lifecycle runs (install/enroll/inventory/script/audit/reboot/uninstall) have so far run on Windows Server 2019 Standard only.
+4. **Windows ARM64 real hardware (`aarch64-pc-windows-msvc`):** CI builds, runs `probe`, and passes PE/CRT import checks on `windows-11-arm`, but ARM64 remains unsupported until full lifecycle testing runs on real ARM64 hardware (`D-26`).
