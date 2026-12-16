@@ -14,6 +14,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff moved from `BUILD.md` on 2026-12-16 (after console numeric-input fix `acb6749` deployed)
+
+**2026-12-16 · Track O · `P1.9e` closed (live agent reconnect) and `P1.9`'s criterion verified live: lab Windows 10 and 11 VMs enrolled over the public internet; the `P1.9` box waits only on `P1.6` / `P1.6h`.**
+
+- With the owner, created a synthetic `Lab Verification` tenant, a `Default` site and a 1-hour, 2-use enrollment token. The token went from the owner's own click on **Copy token** (automated clicks in the in-app browser cannot reach the Mac clipboard) to a `0600` file, then over SSH into `install.ps1 -TokenStdin`; it was never printed, the file was deleted, and the token ended `Exhausted 2 / 2`.
+- Clean Windows 10 Pro and Windows 11 Pro VMs (`SSH Verified` checkpoints) installed the CI release agent (`49665353855`, `eabc43db...`) and enrolled over the public agent origin; 0 full-token hits in agent files, event logs or process arguments (the agent binary itself contains the `ownrmm-enroll-v1.` prefix as a constant).
+- A plain `systemctl restart ownrmm-server` under the deploy lock drained in `10 ms`; both agents reconnected on their own in `5.6 s` and `15.3 s` with unchanged process IDs, closing `P1.9e` (moved to `docs/build-history.md`).
+- In the console: 7 inventory sections on each device, a read-only diagnostic streamed live and exited `0` as `SYSTEM` in session `0` on both, matching audit records, and live `ownrmm-cli audit verify` `2 chains, 0 broken`. Running a script that is not approved for technicians and creating a tenant script each need a fresh TOTP step-up, which the owner entered. Agents uninstalled, VMs restored, `check-clean` passed.
+- **Next:** owner designates a physical Windows machine for `P1.6h` criterion 2; that closes `P1.6`, then `P1.9` can be ticked and `P1.10a` (the lab guide) can start.
+
 ## Step moved from `BUILD.md` on 2026-12-16 (`P1.10b` closed)
 
 - [x] **P1.10b · Test the guide cold** · Track O · Depends on: P1.10a (closed)
