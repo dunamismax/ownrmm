@@ -14,6 +14,22 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-16 (`P1.10b` closed)
+
+- [x] **P1.10b · Test the guide cold** · Track O · Depends on: P1.10a (closed)
+  - Spec: TM-8, TM-15, TM-24; PR-27 to PR-39; MT-80, MT-88. Touches: docs walkthrough and findings.
+  - [x] A session that did not write the guide, started fresh with the guide and the lab's access details and nothing else, follows it from start to finish on lab VMs reset to their checkpoints. Its time to first inventory and every place it had to guess are recorded, and the guide is corrected for each.
+  - Evidence: Fresh cold session followed [docs/lab-walkthrough.md](docs/lab-walkthrough.md) Steps 1–7 literally on 2026-12-16 against live `a49c265` and CI `+crt-static` agent `49665353855` (`sha256=eabc43db0ed1...`, `0` CRT imports) using clean reset Windows 10 Pro `22H2` (`10.0.19045.6456`) and Windows 11 Pro `26H2` (`10.0.26300.10253`) lab VMs with a scoped throwaway `tenant_admin` account activated via `/setup`. Elapsed time to full 7-section first inventory was **9.2 s** (Windows 10 Pro) and **5.3 s** (Windows 11 Pro) to server receipt (**17.5 s** / **16.6 s** including console tab verification), with `0` token leaks, Step 3 `tls_name_mismatch`, Step 5 live Session 0 `SYSTEM` streaming (`exit_code=0`, `output_mismatch=false`) + post-reopen persistence, Step 6 tenant audit match + `ownrmm-cli audit verify` (`3 chains, 0 broken`), Step 7 clean uninstall (`0` leftovers, `0` Defender detections) + checkpoint reset (`check-clean` passed), and all 9 guide ambiguities corrected in [docs/lab-walkthrough.md](docs/lab-walkthrough.md) (plus a real `/scripts` numeric-input `.trim()` console bug logged for Track `W`).
+
+## Handoff moved from `BUILD.md` on 2026-12-16 (after `P1.10b` closed)
+
+**2026-12-16 · Track O · `P1.9e` criterion 3: independent off-host down alert verified (host `host-alert`, host `ubuntu-vm-backup` `ab59468`).**
+
+- With owner approval (shared-host change), installed host-wide `/usr/local/sbin/host-alert` + `host-alert.timer` (every minute) on `ubuntu-vm`: 36 checks (core units, every app unit, RustDesk containers, 11 sites via Caddy, OwnRMM operator `/healthz` status+database over the tailnet address, agent origin `404`, disk), down after 2 failed runs, recovery and failed-job alerts to the owner's iPhone via ntfy, and a Healthchecks.io heartbeat (`/fail` with summary when down). Secrets live only in root-only `/etc/host-alert/secrets.env`, entered by the owner.
+- Verified: stopping `ownrmm-server` under the deploy lock (Caddy `502`) gave the ntfy down alert in `113 s` and Healthchecks.io's own down alert, then both recoveries a minute after restart (`/healthz` `a49c265`, database ok); with the heartbeat stopped for `5.5 min`, Healthchecks.io alerted with no request from the host. The owner confirmed all messages on the phone.
+- Registered `/etc/host-alert/` and the units in `ubuntu-vm-backup` (`config/paths.txt`, `config/secrets.txt`; `bin/coverage` `0` gaps) and documented them (SERVER.md Monitoring, NOTES.md), committed `ab59468`. Not covered yet: an outside inbound website probe (router, DNS, Cloudflare).
+- Host finding (not OwnRMM): `vane-nightly.service` is failed; `host-alert` reported it to the owner. **Next:** `P1.9` lab enrollment (another session has claimed it) for `P1.9e` criterion 1.
+
 ## Step moved from `BUILD.md` on 2026-12-16 (`P1.10a` closed)
 
 - [x] **P1.10a · Write the lab guide** · Track O · Depends on: P1.9
