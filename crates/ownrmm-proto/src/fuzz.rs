@@ -12,6 +12,7 @@ use crate::inventory::{InventorySection, decode_canonical_section};
 use crate::json;
 use crate::limits::{ENROLL_REQUEST_BYTES, EffectiveLimits, FRAME_BYTES_TO_AGENT};
 use crate::manifest::verify_manifest;
+use crate::policy::{CompiledPolicyDocument, DEFENDER_FAMILY, DefenderPolicyDocument};
 use crate::sign::{Envelope, KeyFamily, PublicKey, SigningKey};
 use crate::webauthn::{
     AssertionResponse, AttestationObject, AuthenticatorData, ClientData, CoseKey, EcdsaSignature, Expect, Reason,
@@ -110,6 +111,31 @@ pub fn decode_everything(data: &[u8]) {
             let encoded = parsed.canonical_bytes();
             assert_eq!(encoded.as_deref(), Ok(data), "a canonical inventory section round-trips");
         }
+    }
+
+    if let Ok(source) = DefenderPolicyDocument::decode(data) {
+        assert_eq!(source.validate(), Ok(()), "a decoded Defender source policy validates");
+        assert_eq!(
+            source.encode_canonical().map(|bytes| DefenderPolicyDocument::decode(&bytes)),
+            Ok(Ok(source)),
+            "a Defender source policy round-trips"
+        );
+    }
+
+    // Exercise compiled policy decoding (`PR-93`, `PR-171`) with both a fixed device ID and the document's own
+    // `device_id` (if valid JSON), so the fuzzer reaches Steps 4-6 as well as rejecting mismatched devices.
+    let supported = std::collections::BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+    let digest = Sha256Hex::of(data);
+    let fixed_device = Id::from_bytes([1; 16]);
+    if let Ok(compiled) = CompiledPolicyDocument::decode_canonical_bytes(data, &digest, &fixed_device, &supported) {
+        assert_eq!(compiled.encode_canonical().as_deref(), Ok(data), "a compiled policy document round-trips");
+    }
+    if let Ok(json::Value::Object(map)) = json::parse(data, crate::limits::POLICY_BYTES)
+        && let Some(json::Value::Str(dev_str)) = map.get("device_id")
+        && let Ok(doc_device) = Id::parse(dev_str)
+        && let Ok(compiled) = CompiledPolicyDocument::decode_canonical_bytes(data, &digest, &doc_device, &supported)
+    {
+        assert_eq!(compiled.encode_canonical().as_deref(), Ok(data), "a compiled policy document round-trips");
     }
 }
 

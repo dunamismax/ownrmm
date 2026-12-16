@@ -14,6 +14,24 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-16 (`P2.1a` closed)
+
+- [x] **P2.1a · Compile Defender policy** · Track P · Depends on: P1.6, P1.9, P1.10b (closed)
+  - Spec: TM-19, TM-20; PR-92 to PR-96; MT-53 to MT-63, MT-81, MT-85, MT-96; DF-61. Touches: policy fold and protocol fixtures.
+  - [x] The compiled policy document carries a version. Compiling the same input again gives the same bytes, so the document's hash identifies it.
+  - [x] Unit tests and property tests cover every merge rule in the spec. They include lists that add up across levels (exclusions) and values that a lower level may not weaken.
+  - [x] A test reorders input that means the same thing and checks that the canonical bytes, the locks, the winning values and the provenance (the level that set each value) do not change. Tests cover a conflict at every level.
+  - Evidence: Specified `PR-168` to `PR-172` in [docs/spec/protocol.md](docs/spec/protocol.md) and aligned `MT-85` in [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) after a fresh-context Q-87 second reading, implemented `ownrmm-proto::policy` (`crates/ownrmm-proto/src/policy.rs`, fuzz hooks in `fuzz.rs`, 4 committed seeds in `crates/ownrmm-proto/fuzz/seeds/policy-*.json`, `tests/policy.rs`) and `ownrmm-policy` (`crates/ownrmm-policy/src/{fold,defender,lib}.rs`, `tests/compile.rs`). Owner's Mac, PostgreSQL 18.7 (`OWNRMM_TEST_DATABASE_REQUIRED=1`): `cargo fmt --check`, workspace + `--all-features` clippy, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh` (`x86_64-pc-windows-msvc`), `705 passed, 0 failed, 5 ignored` (`ownrmm-proto` 142, `ownrmm-policy` 13 incl. 300-case proptests), `593,641` `cargo +nightly fuzz` runs (`0` crashes), `generate-typescript` 0-byte diff, and `web/` gate (`pnpm check`/`lint`/`test`/`build` + 31/31 Chromium `e2e`).
+
+## Handoff moved from `BUILD.md` on 2026-12-16 (after `P2.1a` closed)
+
+**2026-12-16 · Track O · Closed `P1.10a` (Write the lab guide): authored standalone, codebase-verified [docs/lab-walkthrough.md](docs/lab-walkthrough.md) and linked it from [README.md](README.md).**
+
+- With owner approval to keep `P1.6h` criterion 2 (and top-level `P1.6`/`P1.9`) open solely for native-hardware ACPI sleep/hibernate, wrote [docs/lab-walkthrough.md](docs/lab-walkthrough.md) covering the full Windows lab lifecycle from clean Hyper-V checkpoint reset and CI `+crt-static` PE import verification through synthetic tenant/site/token creation, protected `-TokenStdin` install, 7-section inventory + capabilities, live Session 0 `SYSTEM` diagnostic + reopen persistence check, console + `ownrmm-cli audit verify` chain checks, and clean uninstall + Defender + checkpoint restore.
+- Verified every script flag, PowerShell 5.1 SSH `-EncodedCommand` invocation, console route/UI label, step-up trigger, audit action string, and `TlsFailureCause` code directly against the current repository sources (`scripts/lab-windows.sh`, `scripts/pe-imports.sh`, `installer/windows/*.ps1`, `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/src/tls.rs`, `crates/ownrmm-cli/src/main.rs`, `crates/ownrmm-server/src/`, and `web/src/routes/`).
+- Built a reproducible, self-cleaning TLS 1.3 hostname-mismatch negative test (`Step 3`, `TM-8`, `PR-3`, `PR-109`) using a synthetic dummy token and a temporary `hosts` mapping to a Mozilla-rooted TLS 1.3 peer (`cloudflare-dns.com`) after verifying `wrong.host.badssl.com` does not negotiate TLS 1.3 and Caddy sends an SNI alert (`tls_handshake_failed`), documenting the exact `{"event":"tls_failure","cause":"tls_name_mismatch"}` log event, `TlsFailureCause::NameMismatch` diagnostic, and remediation.
+- Confirmed prose-only CI classification (`scripts/ci-filter.sh`) and zero private domains, IPs, SSH aliases, secrets, or AI attribution in the diff; moved closed `P1.10a` and the oldest handoff entry verbatim to `docs/build-history.md`. **Next:** `P1.10b · Test the guide cold` (fresh session with zero prior context on reset Windows lab VMs).
+
 ## Handoff moved from `BUILD.md` on 2026-12-16 (after console numeric-input fix `acb6749` deployed)
 
 **2026-12-16 · Track O · `P1.9e` closed (live agent reconnect) and `P1.9`'s criterion verified live: lab Windows 10 and 11 VMs enrolled over the public internet; the `P1.9` box waits only on `P1.6` / `P1.6h`.**

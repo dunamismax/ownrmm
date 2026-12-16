@@ -11,5 +11,8 @@ publish.workspace = true
 [dependencies]
 ownrmm-proto.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

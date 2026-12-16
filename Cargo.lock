@@ -1223,6 +1223,7 @@ name = "ownrmm-policy"
 version = "0.0.0"
 dependencies = [
  "ownrmm-proto",
+ "proptest",
 ]
 
 [[package]]

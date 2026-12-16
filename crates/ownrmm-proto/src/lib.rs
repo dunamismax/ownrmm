@@ -31,6 +31,7 @@ pub mod job;
 pub mod json;
 pub mod limits;
 pub mod manifest;
+pub mod policy;
 pub mod sign;
 pub mod webauthn;
 

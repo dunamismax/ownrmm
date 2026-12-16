@@ -1,0 +1,1 @@
+{"asr_rule_exclusions":{"7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c":{"values":["C:\\Tools\\reader"]}},"asr_rules":{"7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c":{"locked":true,"value":"audit"}},"exclusion_paths":{"locked":true,"values":["C:\\ProgramData\\Corp"]},"network_protection":{"locked":true,"value":"audit"},"realtime_protection":{"locked":true,"value":"on"}}
