@@ -10,13 +10,14 @@ use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
     DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE,
-    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITES_PAGE,
-    SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE,
+    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT,
+    POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE,
+    TAGS_PAGE, TAGS_PER_TENANT,
 };
 use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
     ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX, JOB_DEVICES_MAX, JOB_EXPIRY_DEFAULT_S, JOB_EXPIRY_MAX_S,
-    JOB_EXPIRY_MIN_S,
+    JOB_EXPIRY_MIN_S, TAGS_PER_DEVICE_MAX,
 };
 use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
 use ownrmm_proto::job::START_GRANT_FEATURE;
@@ -342,6 +343,24 @@ pub struct Bounds {
     /// Fallback periodic `REPEATABLE READ` authority recheck interval for open operator streams
     /// (`MT-112`, `Q-100`: 5 seconds).
     pub stream_auth_recheck_interval: Duration,
+    /// Policies in one page of `GET /api/v1/tenants/{tenant_id}/policies` (`MT-118`: 100).
+    pub policies_page: u32,
+    /// Policy assignments in one page of `GET /api/v1/tenants/{tenant_id}/policy-assignments` (`MT-118`: 100).
+    pub policy_assignments_page: u32,
+    /// Tags in one page of `GET /api/v1/tenants/{tenant_id}/tags` (`MT-118`: 100).
+    pub tags_page: u32,
+    /// Maximum tenant policies per tenant (`MT-118`: 500).
+    pub policies_per_tenant: u32,
+    /// Maximum tags per tenant (`MT-118`: 500).
+    pub tags_per_tenant: u32,
+    /// Maximum tags attached to one device (`MT-118`: 64).
+    pub tags_per_device: usize,
+    /// Maximum deduplicated weakening findings returned in one preview response (`MT-118`: 200).
+    pub policy_preview_findings_max: usize,
+    /// Maximum sample device previews returned in one preview response (`MT-118`: 10).
+    pub policy_preview_sample_devices_max: usize,
+    /// Maximum target-baseline previews returned in one preview response (`MT-118`: 10).
+    pub policy_preview_targets_max: usize,
 }
 
 impl Bounds {
@@ -488,6 +507,15 @@ impl Default for Bounds {
             operator_stream_max_client_frame_bytes: 1_024,
             operator_stream_control_frames_per_minute: 30,
             stream_auth_recheck_interval: Duration::from_secs(5),
+            policies_page: POLICIES_PAGE,
+            policy_assignments_page: POLICY_ASSIGNMENTS_PAGE,
+            tags_page: TAGS_PAGE,
+            policies_per_tenant: POLICIES_PER_TENANT,
+            tags_per_tenant: TAGS_PER_TENANT,
+            tags_per_device: TAGS_PER_DEVICE_MAX,
+            policy_preview_findings_max: 200,
+            policy_preview_sample_devices_max: 10,
+            policy_preview_targets_max: 10,
         }
     }
 }
@@ -961,6 +989,17 @@ mod tests {
         assert_eq!(bounds.operator_stream_max_client_frame_bytes, 1_024);
         assert_eq!(bounds.operator_stream_control_frames_per_minute, 30);
         assert_eq!(bounds.stream_auth_recheck_interval, Duration::from_secs(5));
+        // `docs/spec/multi-tenancy.md`, MT-118; `docs/security.md`, section 6.
+        assert_eq!((bounds.policies_page, bounds.policy_assignments_page, bounds.tags_page), (100, 100, 100));
+        assert_eq!((bounds.policies_per_tenant, bounds.tags_per_tenant, bounds.tags_per_device), (500, 500, 64));
+        assert_eq!(
+            (
+                bounds.policy_preview_findings_max,
+                bounds.policy_preview_sample_devices_max,
+                bounds.policy_preview_targets_max,
+            ),
+            (200, 10, 10)
+        );
     }
 
     #[test]

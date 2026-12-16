@@ -28,6 +28,7 @@ pub mod maintenance;
 mod migrate;
 pub mod platform;
 mod policy;
+mod policy_authoring;
 pub mod recovery;
 mod roles;
 mod scope;
@@ -84,6 +85,11 @@ pub use policy::{
     CascadeLayerRow, CommitPolicyReportInput, CommitPolicyReportOutcome, CompiledPolicyRow, DevicePolicyCascade,
     DevicePolicyDeliveryState, PolicyTarget, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, SaveCompiledPolicyInput,
     SaveCompiledPolicyOutcome, StoredComplianceSetting, StoredPolicyReport, TagCascadeLayerRow,
+};
+pub use policy_authoring::{
+    ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DevicePlacementRow, GlobalPolicyRow, GlobalPolicySnapshot,
+    POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, PolicyAssignmentRow, PolicyRow, PolicySummaryRow,
+    TAGS_PAGE, TAGS_PER_TENANT, TagRow, TenantDefenderState, UpdatedPolicy, UpdatedTag,
 };
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use tenants::{

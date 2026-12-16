@@ -33,9 +33,10 @@ pub use diff::{
 };
 pub use fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
 pub use weaken::{
-    DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind, WeakeningPass,
-    WeakeningReport, compare_defender_device, compare_defender_empty_target, compare_defender_fleet,
-    compare_defender_global_policy, compare_defender_settings,
+    DeviceComparison, DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind,
+    WeakeningPass, WeakeningReport, compare_defender_device, compare_defender_device_with_output,
+    compare_defender_empty_target, compare_defender_fleet, compare_defender_global_policy, compare_defender_settings,
+    compare_defender_target_with_output,
 };
 
 /// Why compiling a policy cascade failed (`MT-51`, `MT-52`, `MT-55`, `PR-92`, `PR-168` to `PR-170`).

@@ -4,7 +4,11 @@
 //! every decoder meets arbitrary bytes in CI as well as under the fuzzer. A decoder may refuse anything; it
 //! may not panic, and whatever it accepts must encode and decode again to the same value.
 
-use crate::api::{CredentialJson, PASSKEY_REQUEST_BYTES, PasskeyAlgorithm};
+use crate::api::{
+    AssignPolicyRequest, CreatePolicyRequest, CreateTagRequest, CredentialJson, PASSKEY_REQUEST_BYTES,
+    POLICY_REQUEST_BYTES, PasskeyAlgorithm, PolicyPreviewRequest, PreviewGlobalPolicyRequest, SMALL_REQUEST_BYTES,
+    UpdateDevicePlacementRequest, UpdateGlobalPolicyRequest, UpdatePolicyRequest, UpdateTagRequest,
+};
 use crate::channel::{Auth, Challenge, Welcome, decode_agent_frame, decode_server_frame};
 use crate::encoding::{Id, Sha256Hex, Version, b64_decode, b64_encode};
 use crate::enroll::{EnrollResponse, EnrollmentToken, ErrorBody, verify_enroll_request};
@@ -137,6 +141,29 @@ pub fn decode_everything(data: &[u8]) {
     {
         assert_eq!(compiled.encode_canonical().as_deref(), Ok(data), "a compiled policy document round-trips");
     }
+
+    // Exercise P2.5a operator API policy/tag/placement/preview request decoders (`MT-118`).
+    if let Ok(req) = json::decode::<CreatePolicyRequest>(data, POLICY_REQUEST_BYTES) {
+        let _ = DefenderPolicyDocument::from_serde_value(&req.document);
+    }
+    if let Ok(req) = json::decode::<UpdatePolicyRequest>(data, POLICY_REQUEST_BYTES) {
+        let _ = DefenderPolicyDocument::from_serde_value(&req.document);
+    }
+    if let Ok(req) = json::decode::<PolicyPreviewRequest>(data, POLICY_REQUEST_BYTES)
+        && let PolicyPreviewRequest::UpdatePolicy { ref document, .. } = req
+    {
+        let _ = DefenderPolicyDocument::from_serde_value(document);
+    }
+    if let Ok(req) = json::decode::<PreviewGlobalPolicyRequest>(data, POLICY_REQUEST_BYTES) {
+        let _ = DefenderPolicyDocument::from_serde_value(&req.document);
+    }
+    if let Ok(req) = json::decode::<UpdateGlobalPolicyRequest>(data, POLICY_REQUEST_BYTES) {
+        let _ = DefenderPolicyDocument::from_serde_value(&req.document);
+    }
+    let _ = json::decode::<AssignPolicyRequest>(data, SMALL_REQUEST_BYTES);
+    let _ = json::decode::<CreateTagRequest>(data, SMALL_REQUEST_BYTES);
+    let _ = json::decode::<UpdateTagRequest>(data, SMALL_REQUEST_BYTES);
+    let _ = json::decode::<UpdateDevicePlacementRequest>(data, SMALL_REQUEST_BYTES);
 }
 
 /// Hands `data` to every reader of a WebAuthn response (OA-8): as each binary part by itself, and as the

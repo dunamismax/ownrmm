@@ -1,0 +1,132 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.policy_assignments\n               WHERE tenant_id = $1 AND id = $2\n               RETURNING id, policy_id, family, level, site_id, ring, tag_id, device_id,\n                         assigned_by, (extract(epoch FROM assigned_at) * 1000)::bigint AS \"assigned_ms!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "policy_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "policy_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "family",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "family"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "level",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "level"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "ring",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "ring"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tag_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "tag_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "assigned_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "assigned_by"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "assigned_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "c60435aa8783ba1571963630fbb05edc4107ec4a0cb1a0bbb1a1b73f301c63ad"
+}

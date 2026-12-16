@@ -15,7 +15,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::channel::{Capability, Timezone};
+pub use crate::channel::{Capability, PolicyRefusal, Timezone};
 pub use crate::encoding::{Arch, OsFamily};
 use crate::encoding::{Id, Sha256Hex};
 pub use crate::inventory::{
@@ -56,6 +56,10 @@ pub const ENROLLMENT_TOKEN_USES_DEFAULT: u32 = 1;
 pub const ENROLLMENT_TOKEN_USES_MAX: u32 = 10_000;
 /// Largest request body for creating a script or script version (PR-71: body up to 256 KiB plus parameters).
 pub const SCRIPT_REQUEST_BYTES: usize = 512 * KIB;
+/// Largest request body for policy authoring and preview routes (`MT-118`: 64 KiB).
+pub const POLICY_REQUEST_BYTES: usize = 64 * KIB;
+/// Maximum number of tags that may be assigned to a single device (`MT-118`).
+pub const TAGS_PER_DEVICE_MAX: usize = 64;
 /// Largest request body for starting a library or ad-hoc job (PR-71: body + stdin + parameters).
 pub const JOB_REQUEST_BYTES: usize = 512 * KIB;
 /// Default job lifetime in seconds when `expires_in_s` is `null`: 24 hours.
@@ -870,7 +874,7 @@ impl fmt::Debug for IssuedSetupToken {
 // `CreatedEnrollmentToken` never reveals the secret token in `Debug` (Q-46, PR-144).
 
 /// A device's update ring (MT-3, D-18).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceRing {
@@ -2085,6 +2089,639 @@ pub enum JobOutputStreamFrame {
     End(JobStreamEnd),
 }
 
+// ------------------------------------------------ policy authoring, preview, tags & placement (MT-116..120)
+
+/// Target slot for a tenant policy assignment (`MT-50`, `MT-51`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "level", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApiPolicyTarget {
+    /// Applies to every device of the tenant.
+    Tenant {},
+    /// Applies to every device in one site of the tenant.
+    Site {
+        /// Site identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        site_id: Id,
+    },
+    /// Applies to every device of the tenant in one update ring.
+    Ring {
+        /// Update ring (`canary`, `standard`, `critical`).
+        ring: DeviceRing,
+    },
+    /// Applies to every device of the tenant carrying one tag.
+    Tag {
+        /// Tag identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        tag_id: Id,
+    },
+    /// Applies to one specific device of the tenant.
+    Device {
+        /// Device identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        device_id: Id,
+    },
+}
+
+/// Which weakening comparison pass produced a finding (`MT-63`, `MT-96`, `MT-117`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyWeakeningPass {
+    /// Normal compiled policy with active locks applied.
+    Effective,
+    /// Same cascade folded with locks ignored (`MT-63`).
+    LocksIgnored,
+    /// Setting-by-setting comparison of the global policy document (`MT-63`).
+    GlobalDocument,
+}
+
+/// Specific reason a Defender policy change counts as a weakening (`MT-63`, `MT-96`, `DF-61`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyWeakeningKind {
+    /// A graded setting moved to a strictly weaker value.
+    ValueWeakened,
+    /// A graded setting moved from `builtin` floor to an explicit equal value (`DF-61`).
+    BuiltinFloorToExplicit,
+    /// An explicit opt-in setting reverted to `builtin` at an equal value (`DF-19`, `DF-22`, `DF-43`).
+    EnforcementScopeRelaxed,
+    /// `server_primary_antivirus` changed in either direction (`DF-60`).
+    ChoiceChanged,
+    /// An exclusion set gained one or more members (`DF-31`).
+    SetGainedMembers,
+    /// An active lock was removed.
+    LockRemoved,
+    /// An active lock's floor became weaker or a locked choice changed.
+    LockWeakened,
+    /// An active lock moved to a strictly narrower cascade level.
+    LockScopeNarrowed,
+    /// An unknown setting/value changed, or `before` overflowed `MT-55`/`PR-92` so weakening cannot be excluded.
+    UnknownSettingChanged,
+}
+
+/// Why compiling a device's current effective policy failed on a read (`MT-55`, `PR-92`, `MT-117`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyCompileErrorKind {
+    /// An effective exclusion set exceeded its family limit (`> 64`, `MT-55`, `DF-30`).
+    SetLimitExceeded,
+    /// The canonical compiled document exceeded `POLICY_BYTES` (`262,144` B, `PR-92`).
+    DocumentTooLarge,
+}
+
+/// Summary of one tenant policy row (`GET /api/v1/tenants/{tenant_id}/policies`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicySummary {
+    /// Policy identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Policy family (e.g. `"defender"`).
+    pub family: String,
+    /// Unique policy name within `(tenant, family)`.
+    pub name: String,
+    /// Policy document version (`>= 1`).
+    pub version: u64,
+    /// Operator who last created or modified this policy.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub updated_by: Id,
+    /// Server timestamp of last update (ms).
+    pub updated_ms: u64,
+}
+
+/// Full tenant policy representation (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyInfo {
+    /// Policy identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Policy family (`"defender"`).
+    pub family: String,
+    /// Unique policy name within `(tenant, family)`.
+    pub name: String,
+    /// Policy document version (`>= 1`).
+    pub version: u64,
+    /// Source policy JSON document (`PR-170`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub document: serde_json::Value,
+    /// Operator who last created or modified this policy.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub updated_by: Id,
+    /// Server timestamp of last update (ms).
+    pub updated_ms: u64,
+    /// Tenant's `policy_revision` as of this response (`MT-117`).
+    pub tenant_revision: u64,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/policies` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreatePolicyRequest {
+    /// Policy family (`"defender"` in 1.0).
+    pub family: String,
+    /// Policy name (1–128 UTF-8 bytes, trimmed, no control characters).
+    pub name: String,
+    /// Source policy JSON document (`PR-170`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub document: serde_json::Value,
+}
+
+/// Request body for `PUT /api/v1/tenants/{tenant_id}/policies/{policy_id}` (`MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePolicyRequest {
+    /// Expected current `policies.version` (`409 conflict` if stale).
+    pub base_version: u64,
+    /// Optional expected `tenants.policy_revision` from a preview (`null` to skip tenant-revision check).
+    #[serde(deserialize_with = "present")]
+    pub base_tenant_revision: Option<u64>,
+    /// Optional expected `platform_state.global_policy_version` from a preview (`null` to skip check).
+    #[serde(deserialize_with = "present")]
+    pub base_global_version: Option<u64>,
+    /// Policy name (1–128 UTF-8 bytes, trimmed, no control characters).
+    pub name: String,
+    /// Source policy JSON document (`PR-170`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub document: serde_json::Value,
+}
+
+/// Response body for `PUT /api/v1/tenants/{tenant_id}/policies/{policy_id}` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyUpdateResponse {
+    /// Updated policy representation.
+    pub policy: PolicyInfo,
+    /// Whether this change weakened Defender (`MT-63`, `MT-96`).
+    pub weakened: bool,
+    /// Active devices recompiled by this commit.
+    pub compiled_devices: u64,
+    /// Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
+    pub changed_devices: u64,
+}
+
+/// One tenant policy assignment (`MT-50`, `MT-51`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyAssignmentInfo {
+    /// Assignment identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Assigned policy identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub policy_id: Id,
+    /// Policy family (`"defender"`).
+    pub family: String,
+    /// Cascade target slot.
+    pub target: ApiPolicyTarget,
+    /// Operator who made this assignment.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub assigned_by: Id,
+    /// Server timestamp of assignment (ms).
+    pub assigned_ms: u64,
+}
+
+/// Request body for `PUT /api/v1/tenants/{tenant_id}/policy-assignments` (`MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct AssignPolicyRequest {
+    /// Policy to assign.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub policy_id: Id,
+    /// Cascade target slot.
+    pub target: ApiPolicyTarget,
+    /// Expected current `policies.version` of `policy_id` (`409 conflict` if stale).
+    pub base_policy_version: u64,
+    /// Optional expected `tenants.policy_revision` from a preview (`null` to skip).
+    #[serde(deserialize_with = "present")]
+    pub base_tenant_revision: Option<u64>,
+    /// Optional expected `platform_state.global_policy_version` from a preview (`null` to skip).
+    #[serde(deserialize_with = "present")]
+    pub base_global_version: Option<u64>,
+}
+
+/// Response body for `PUT /api/v1/tenants/{tenant_id}/policy-assignments` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyAssignmentResponse {
+    /// Committed policy assignment.
+    pub assignment: PolicyAssignmentInfo,
+    /// Tenant's `policy_revision` after this request.
+    pub tenant_revision: u64,
+    /// Whether this assignment weakened Defender (`MT-63`, `MT-96`).
+    pub weakened: bool,
+    /// Active devices recompiled by this commit.
+    pub compiled_devices: u64,
+    /// Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
+    pub changed_devices: u64,
+}
+
+/// One tag of a tenant (`MT-4`, `MT-52`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TagInfo {
+    /// Tag identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Unique tag name within the tenant (1–64 UTF-8 bytes).
+    pub name: String,
+    /// Unique cascade priority within the tenant (ascending order; higher applies later).
+    pub priority: i32,
+    /// Server creation timestamp (ms).
+    pub created_ms: u64,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/tags` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateTagRequest {
+    /// Tag name (1–64 UTF-8 bytes, trimmed, no control characters).
+    pub name: String,
+    /// Unique signed 32-bit cascade priority.
+    pub priority: i32,
+}
+
+/// Request body for `PUT /api/v1/tenants/{tenant_id}/tags/{tag_id}` (`MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTagRequest {
+    /// Tag name (1–64 UTF-8 bytes, trimmed, no control characters).
+    pub name: String,
+    /// Unique signed 32-bit cascade priority.
+    pub priority: i32,
+    /// Optional expected `tenants.policy_revision` from a preview (`null` to skip).
+    #[serde(deserialize_with = "present")]
+    pub base_tenant_revision: Option<u64>,
+    /// Optional expected `platform_state.global_policy_version` from a preview (`null` to skip).
+    #[serde(deserialize_with = "present")]
+    pub base_global_version: Option<u64>,
+}
+
+/// Response body for `PUT /api/v1/tenants/{tenant_id}/tags/{tag_id}` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TagUpdateResponse {
+    /// Updated tag.
+    pub tag: TagInfo,
+    /// Tenant's `policy_revision` after this request.
+    pub tenant_revision: u64,
+    /// Whether this change weakened Defender (`MT-63`, `MT-96`).
+    pub weakened: bool,
+    /// Active devices recompiled by this commit.
+    pub compiled_devices: u64,
+    /// Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
+    pub changed_devices: u64,
+}
+
+/// Device placement across site, update ring, and tags (`GET .../devices/{device_id}/placement`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DevicePlacementInfo {
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Current site identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Current update ring.
+    pub ring: DeviceRing,
+    /// Tags currently attached to this device, ordered by `priority ASC`.
+    pub tags: Vec<TagInfo>,
+    /// Tenant's `policy_revision` as of this snapshot.
+    pub tenant_revision: u64,
+}
+
+/// Request body for `PUT /api/v1/tenants/{tenant_id}/devices/{device_id}/placement` (`MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDevicePlacementRequest {
+    /// Target site identifier within the same tenant.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Target update ring.
+    pub ring: DeviceRing,
+    /// Complete replacement list of tag identifiers (`<= 64`, no duplicates).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Array<string>"))]
+    pub tag_ids: Vec<Id>,
+    /// Optional expected `tenants.policy_revision` from a preview (`null` to skip).
+    #[serde(deserialize_with = "present")]
+    pub base_tenant_revision: Option<u64>,
+    /// Optional expected `platform_state.global_policy_version` from a preview (`null` to skip).
+    #[serde(deserialize_with = "present")]
+    pub base_global_version: Option<u64>,
+}
+
+/// Response body for `PUT /api/v1/tenants/{tenant_id}/devices/{device_id}/placement` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DevicePlacementResponse {
+    /// Updated device placement.
+    pub placement: DevicePlacementInfo,
+    /// Whether this move weakened Defender (`MT-63`, `MT-96`).
+    pub weakened: bool,
+    /// Whether the device's persisted `compiled_policies.sha256` changed (`MT-115`).
+    pub hash_changed: bool,
+    /// Persisted `compiled_policies.version` after compilation (or existing version on no-op).
+    pub compiled_version: Option<u64>,
+    /// Persisted `compiled_policies.sha256` hex after compilation, if any.
+    pub compiled_sha256: Option<String>,
+}
+
+/// Effective policy and delivery metadata for one device (`GET .../devices/{device_id}/policy`, `MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceEffectivePolicy {
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Full Defender effective policy document with provenance compiled on this snapshot (`null` if `MT-55`/`PR-92` overflowed).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown> | null"))]
+    pub effective_document: Option<serde_json::Value>,
+    /// Lowercase hex SHA-256 of canonical `effective_document` (`null` if `MT-55`/`PR-92` overflowed).
+    pub effective_sha256: Option<String>,
+    /// Present if compiling the current cascade overflowed `MT-55`/`PR-92`.
+    pub compile_error: Option<PolicyCompileErrorKind>,
+    /// Persisted `compiled_policies.version` (`null` if never compiled yet).
+    pub compiled_version: Option<u64>,
+    /// Persisted `compiled_policies.sha256` hex (`null` if never compiled yet).
+    pub compiled_sha256: Option<String>,
+    /// Persisted `compiled_policies.compiled_at` timestamp (ms).
+    pub compiled_ms: Option<u64>,
+    /// Server-supported families omitted from the persisted document due to `hello.policy_schemas` (`PR-95`).
+    pub unsupported_families: Vec<String>,
+    /// Snapshot `platform_state.global_policy_version`.
+    pub global_policy_version: u64,
+    /// Snapshot `platform_state.builtin_policy_version`.
+    pub builtin_policy_version: u64,
+    /// Snapshot `tenants.policy_revision`.
+    pub tenant_revision: u64,
+    /// Agent's last reported `policy_sha256` hex, if any.
+    pub reported_policy_sha256: Option<String>,
+    /// Last refused policy document hash hex, if any (`PR-95`).
+    pub policy_refused_sha256: Option<String>,
+    /// Reason for the last policy refusal, if any (`PR-93`).
+    pub policy_refused_reason: Option<PolicyRefusal>,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/policies/preview` (`MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PolicyPreviewRequest {
+    /// Preview editing a tenant policy's document.
+    UpdatePolicy {
+        /// Policy identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        policy_id: Id,
+        /// Proposed source policy JSON document (`PR-170`).
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+        document: serde_json::Value,
+    },
+    /// Preview deleting a tenant policy (and removing its assignments).
+    DeletePolicy {
+        /// Policy identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        policy_id: Id,
+    },
+    /// Preview assigning a tenant policy to a target slot.
+    AssignPolicy {
+        /// Policy identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        policy_id: Id,
+        /// Target slot.
+        target: ApiPolicyTarget,
+    },
+    /// Preview removing a policy assignment.
+    UnassignPolicy {
+        /// Assignment identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        assignment_id: Id,
+    },
+    /// Preview moving a device across sites, rings, and/or tags.
+    PlaceDevice {
+        /// Device identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        device_id: Id,
+        /// Proposed site identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        site_id: Id,
+        /// Proposed update ring.
+        ring: DeviceRing,
+        /// Proposed replacement tag identifiers (`<= 64`, no duplicates).
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "Array<string>"))]
+        tag_ids: Vec<Id>,
+    },
+    /// Preview changing a tag's cascade priority.
+    UpdateTag {
+        /// Tag identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        tag_id: Id,
+        /// Proposed cascade priority.
+        priority: i32,
+    },
+    /// Preview deleting a tag (and detaching its device tags and policy assignments).
+    DeleteTag {
+        /// Tag identifier.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        tag_id: Id,
+    },
+}
+
+/// One deduplicated weakening finding in a tenant policy preview (`MT-117`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyPreviewFinding {
+    /// Canonical setting path (e.g. `"network_protection"`, `"asr_rules.<guid>"`, or `"*"` on overflow recovery).
+    pub setting: String,
+    /// Comparison pass (`effective` or `locks_ignored`).
+    pub pass: PolicyWeakeningPass,
+    /// Reason this transition requires step-up.
+    pub kind: PolicyWeakeningKind,
+    /// Number of affected active devices that produced this finding.
+    pub device_count: u64,
+    /// Whether an imagined target-baseline evaluation also produced this finding.
+    pub includes_target_baseline: bool,
+}
+
+/// Preview result for one affected active device (`MT-117`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DevicePolicyPreview {
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Compiled Defender effective hash before the change (`null` if `before` overflowed `MT-55`/`PR-92`).
+    pub before_sha256: Option<String>,
+    /// Compiled Defender effective hash after the change.
+    pub after_sha256: String,
+    /// Whether the Defender effective hash changed (`true` if `before_sha256 != Some(after_sha256)`).
+    pub hash_changed: bool,
+    /// Whether this device weakened in either pass.
+    pub weakens: bool,
+    /// Complete compiled Defender document with provenance after the change (`PR-168`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub after_document: serde_json::Value,
+}
+
+/// Preview result for one evaluated target baseline (`MT-63`, `MT-96`, `MT-117`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TargetPolicyPreview {
+    /// Evaluated target slot.
+    pub target: ApiPolicyTarget,
+    /// `true` when this target currently matches zero active devices.
+    pub empty_scope: bool,
+    /// Compiled baseline hash before the change (`null` if `before` overflowed `MT-55`/`PR-92`).
+    pub before_sha256: Option<String>,
+    /// Compiled baseline hash after the change.
+    pub after_sha256: String,
+    /// Whether the baseline hash changed.
+    pub hash_changed: bool,
+    /// Whether this target baseline weakened in either pass.
+    pub weakens: bool,
+    /// Complete compiled Defender document with provenance for the imagined target device.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub after_document: serde_json::Value,
+}
+
+/// Response body for `POST /api/v1/tenants/{tenant_id}/policies/preview` (`MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyPreviewResponse {
+    /// Snapshot `tenants.policy_revision` to send back as `base_tenant_revision` on commit.
+    pub tenant_revision: u64,
+    /// Snapshot `platform_state.global_policy_version` to send back as `base_global_version` on commit.
+    pub global_policy_version: u64,
+    /// Snapshot `platform_state.builtin_policy_version`.
+    pub builtin_policy_version: u64,
+    /// Current `policies.version` of the named policy (`UpdatePolicy`, `DeletePolicy`, `AssignPolicy`).
+    pub policy_version: Option<u64>,
+    /// `true` iff any affected active device or evaluated target baseline weakened.
+    pub weakens_defender: bool,
+    /// `true` iff committing this change requires a fresh step-up proof (equals `weakens_defender`).
+    pub requires_step_up: bool,
+    /// Total active devices affected by this change.
+    pub affected_device_count: u64,
+    /// Active devices whose `compile_defender` effective hash changes.
+    pub changed_device_count: u64,
+    /// Active devices that weaken.
+    pub weakened_device_count: u64,
+    /// `true` when at least one affected target currently reaches zero active devices.
+    pub empty_target_evaluated: bool,
+    /// `true` when at least one empty target weakened.
+    pub empty_target_weakened: bool,
+    /// Deduplicated weakening findings, capped at `policy_preview_findings_max`.
+    pub findings: Vec<PolicyPreviewFinding>,
+    /// `true` when more deduplicated findings existed than `policy_preview_findings_max`.
+    pub findings_truncated: bool,
+    /// Bounded sample of affected active devices ordered by `device_id ASC`.
+    pub sample_devices: Vec<DevicePolicyPreview>,
+    /// `true` when more affected devices existed than `policy_preview_sample_devices_max`.
+    pub sample_devices_truncated: bool,
+    /// Bounded evaluated target baselines ordered by `(level_rank, target)`.
+    pub target_previews: Vec<TargetPolicyPreview>,
+    /// `true` when more target baselines existed than `policy_preview_targets_max`.
+    pub target_previews_truncated: bool,
+}
+
+/// Global policy representation (`GET /api/v1/policies/global/{family}`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct GlobalPolicyInfo {
+    /// Global policy row identifier (`null` before first save).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub id: Option<Id>,
+    /// Policy family (`"defender"`).
+    pub family: String,
+    /// Document version (`0` before first save, `>= 1` once persisted).
+    pub version: u64,
+    /// Platform-wide `platform_state.global_policy_version`.
+    pub global_policy_version: u64,
+    /// Platform-wide `platform_state.builtin_policy_version`.
+    pub builtin_policy_version: u64,
+    /// Source policy JSON document (`{}` before first save).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub document: serde_json::Value,
+    /// Operator who last modified the global policy (`null` before first save).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub updated_by: Option<Id>,
+    /// Timestamp of last modification (`null` before first save).
+    pub updated_ms: Option<u64>,
+}
+
+/// Request body for `POST /api/v1/policies/global/{family}/preview` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PreviewGlobalPolicyRequest {
+    /// Proposed global policy JSON document (`PR-170`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub document: serde_json::Value,
+}
+
+/// One weakening finding in a global policy preview (`MT-63`, `MT-117`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct GlobalPolicyPreviewFinding {
+    /// Canonical setting path.
+    pub setting: String,
+    /// Always `global_document`.
+    pub pass: PolicyWeakeningPass,
+    /// Reason this transition requires step-up.
+    pub kind: PolicyWeakeningKind,
+}
+
+/// Response body for `POST /api/v1/policies/global/{family}/preview` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct GlobalPolicyPreviewResponse {
+    /// Policy family (`"defender"`).
+    pub family: String,
+    /// Current `global_policies.version` (`0` before first save), to send back as `base_version`.
+    pub current_version: u64,
+    /// Current `platform_state.global_policy_version`.
+    pub global_policy_version: u64,
+    /// Current `platform_state.builtin_policy_version`.
+    pub builtin_policy_version: u64,
+    /// Whether this edit weakens Defender setting-by-setting (`MT-63`).
+    pub weakens_defender: bool,
+    /// Whether committing requires a fresh `super_admin` step-up proof.
+    pub requires_step_up: bool,
+    /// Setting-level weakening findings.
+    pub findings: Vec<GlobalPolicyPreviewFinding>,
+}
+
+/// Request body for `PUT /api/v1/policies/global/{family}` (`MT-117`, `MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateGlobalPolicyRequest {
+    /// Expected current `global_policies.version` (`0` before first save; `409 conflict` if stale).
+    pub base_version: u64,
+    /// Proposed global policy JSON document (`PR-170`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub document: serde_json::Value,
+}
+
+/// Response body for `PUT /api/v1/policies/global/{family}` (`MT-118`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct GlobalPolicyUpdateResponse {
+    /// Updated global policy representation.
+    pub policy: GlobalPolicyInfo,
+    /// Whether this change weakened Defender (`MT-63`).
+    pub weakened: bool,
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -2246,6 +2883,38 @@ pub fn typescript() -> String {
         JobOutputPage::decl(&config),
         JobStreamEnd::decl(&config),
         JobOutputStreamFrame::decl(&config),
+        PolicyRefusal::decl(&config),
+        ApiPolicyTarget::decl(&config),
+        PolicyWeakeningPass::decl(&config),
+        PolicyWeakeningKind::decl(&config),
+        PolicyCompileErrorKind::decl(&config),
+        PolicySummary::decl(&config),
+        PolicyInfo::decl(&config),
+        CreatePolicyRequest::decl(&config),
+        UpdatePolicyRequest::decl(&config),
+        PolicyUpdateResponse::decl(&config),
+        PolicyAssignmentInfo::decl(&config),
+        AssignPolicyRequest::decl(&config),
+        PolicyAssignmentResponse::decl(&config),
+        TagInfo::decl(&config),
+        CreateTagRequest::decl(&config),
+        UpdateTagRequest::decl(&config),
+        TagUpdateResponse::decl(&config),
+        DevicePlacementInfo::decl(&config),
+        UpdateDevicePlacementRequest::decl(&config),
+        DevicePlacementResponse::decl(&config),
+        DeviceEffectivePolicy::decl(&config),
+        PolicyPreviewRequest::decl(&config),
+        PolicyPreviewFinding::decl(&config),
+        DevicePolicyPreview::decl(&config),
+        TargetPolicyPreview::decl(&config),
+        PolicyPreviewResponse::decl(&config),
+        GlobalPolicyInfo::decl(&config),
+        PreviewGlobalPolicyRequest::decl(&config),
+        GlobalPolicyPreviewFinding::decl(&config),
+        GlobalPolicyPreviewResponse::decl(&config),
+        UpdateGlobalPolicyRequest::decl(&config),
+        GlobalPolicyUpdateResponse::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
@@ -2902,6 +3571,83 @@ mod tests {
             "export type JobOutputPage =",
             "export type JobStreamEnd =",
             "export type JobOutputStreamFrame =",
+        ] {
+            assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
+        }
+    }
+
+    #[test]
+    fn mt_118_policy_authoring_api_types_and_typescript() {
+        let id = "01010101-0101-0101-0101-010101010101";
+
+        // Required-nullable base_tenant_revision and base_global_version must be explicitly present.
+        let missing_nullable = r#"{"base_version":1,"name":"Baseline","document":{}}"#;
+        assert!(crate::json::decode::<UpdatePolicyRequest>(missing_nullable.as_bytes(), POLICY_REQUEST_BYTES).is_err());
+
+        let valid_update = r#"{"base_version":1,"base_tenant_revision":null,"base_global_version":0,"name":"Baseline","document":{"network_protection":{"value":"block","locked":true}}}"#;
+        let decoded: UpdatePolicyRequest =
+            crate::json::decode(valid_update.as_bytes(), POLICY_REQUEST_BYTES).expect("decode UpdatePolicyRequest");
+        assert_eq!(decoded.base_version, 1);
+        assert_eq!(decoded.base_tenant_revision, None);
+        assert_eq!(decoded.base_global_version, Some(0));
+        let doc = crate::policy::DefenderPolicyDocument::from_serde_value(&decoded.document).expect("from_serde_value");
+        assert!(doc.network_protection.is_some());
+
+        // Tagged ApiPolicyTarget and PolicyPreviewRequest round-trip cleanly.
+        let assign_json = format!(
+            r#"{{"policy_id":"{id}","target":{{"level":"ring","ring":"canary"}},"base_policy_version":2,"base_tenant_revision":5,"base_global_version":null}}"#
+        );
+        let assign: AssignPolicyRequest =
+            crate::json::decode(assign_json.as_bytes(), SMALL_REQUEST_BYTES).expect("decode AssignPolicyRequest");
+        assert_eq!(assign.target, ApiPolicyTarget::Ring { ring: DeviceRing::Canary });
+
+        let preview_json = format!(
+            r#"{{"kind":"place_device","device_id":"{id}","site_id":"{id}","ring":"standard","tag_ids":["{id}"]}}"#
+        );
+        let preview: PolicyPreviewRequest =
+            crate::json::decode(preview_json.as_bytes(), POLICY_REQUEST_BYTES).expect("decode PolicyPreviewRequest");
+        assert!(matches!(preview, PolicyPreviewRequest::PlaceDevice { ring: DeviceRing::Standard, .. }));
+
+        // Unknown fields rejected.
+        let unknown_field = format!(
+            r#"{{"policy_id":"{id}","target":{{"level":"tenant","extra":1}},"base_policy_version":1,"base_tenant_revision":null,"base_global_version":null}}"#
+        );
+        assert!(crate::json::decode::<AssignPolicyRequest>(unknown_field.as_bytes(), SMALL_REQUEST_BYTES).is_err());
+
+        let ts = typescript();
+        for needle in [
+            "export type PolicyRefusal =",
+            "export type ApiPolicyTarget =",
+            "export type PolicyWeakeningPass =",
+            "export type PolicyWeakeningKind =",
+            "export type PolicyCompileErrorKind =",
+            "export type PolicySummary =",
+            "export type PolicyInfo =",
+            "export type CreatePolicyRequest =",
+            "export type UpdatePolicyRequest =",
+            "export type PolicyUpdateResponse =",
+            "export type PolicyAssignmentInfo =",
+            "export type AssignPolicyRequest =",
+            "export type PolicyAssignmentResponse =",
+            "export type TagInfo =",
+            "export type CreateTagRequest =",
+            "export type UpdateTagRequest =",
+            "export type TagUpdateResponse =",
+            "export type DevicePlacementInfo =",
+            "export type UpdateDevicePlacementRequest =",
+            "export type DevicePlacementResponse =",
+            "export type DeviceEffectivePolicy =",
+            "export type PolicyPreviewRequest =",
+            "export type PolicyPreviewFinding =",
+            "export type DevicePolicyPreview =",
+            "export type TargetPolicyPreview =",
+            "export type PolicyPreviewResponse =",
+            "export type GlobalPolicyInfo =",
+            "export type PreviewGlobalPolicyRequest =",
+            "export type GlobalPolicyPreviewFinding =",
+            "export type GlobalPolicyPreviewResponse =",
+            "export type UpdateGlobalPolicyRequest =",
+            "export type GlobalPolicyUpdateResponse =",
         ] {
             assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
         }

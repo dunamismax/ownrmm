@@ -13,7 +13,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::policy::{
     ASR_RULES, CLOUD_EXTENDED_TIMEOUT_BUILTIN_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily,
     DEFENDER_FAMILY, DRIFT_INTERVAL_BUILTIN_MINUTES, DefenderPolicyDocument, MergedScalar, MergedSet, PolicyLevel,
@@ -23,7 +23,9 @@ use ownrmm_proto::policy::{
 
 use crate::CompileError;
 use crate::applicability::ASR_RULE_WMI_PERSISTENCE;
-use crate::defender::{DefenderCompileInput, DefenderLayer, compile_defender, compile_defender_unblocked};
+use crate::defender::{
+    CompiledPolicy, DefenderCompileInput, DefenderLayer, compile_defender, compile_defender_unblocked,
+};
 
 /// Synthetic device identifier used to evaluate an empty target (e.g. a tag, site, ring or tenant with zero
 /// assigned devices) per `MT-63` and `MT-96`.
@@ -119,6 +121,77 @@ impl FleetWeakeningReport {
     pub fn is_weakening(&self) -> bool {
         !self.weakened_devices.is_empty()
     }
+}
+
+/// Combined result of comparing `before` and `after` Defender cascades while keeping the compiled `after`
+/// document and tolerating a pre-existing `MT-55`/`PR-92` overflow on `before` (`MT-96`, `MT-117`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceComparison {
+    /// Compiled Defender effective hash before the change (`None` if `before` overflowed `MT-55`/`PR-92`).
+    pub before_sha256: Option<Sha256Hex>,
+    /// Compiled Defender effective policy after the change.
+    pub after: CompiledPolicy,
+    /// Weakening findings across `Effective` and `LocksIgnored` passes.
+    pub report: WeakeningReport,
+}
+
+/// Judges whether changing one device's Defender cascade from `before` to `after` weakens protection (`MT-63`,
+/// `MT-96`, `MT-117`), returning the compiled `after` document alongside the weakening report.
+///
+/// Enforces `MT-55`/`PR-92` limits strictly on `after`. If `before` overflows `SetLimitExceeded` or
+/// `DocumentTooLarge` (e.g. after a global policy update pushed a tenant device past 64 exclusions) while
+/// `after` compiles cleanly, fails safe to weakening (`UnknownSettingChanged` on `"*"`) so a stepped-up
+/// administrator can recover instead of being permanently locked out (`MT-96`, `MT-117`).
+///
+/// # Errors
+///
+/// [`CompileError`] if `after` fails validation or exceeds `MT-55`/`PR-92` limits, or if `before` has invalid
+/// source documents/layers.
+pub fn compare_defender_device_with_output(
+    before: &DefenderCompileInput,
+    after: &DefenderCompileInput,
+) -> Result<DeviceComparison, CompileError> {
+    let after_compiled = compile_defender(after)?;
+    let before_compiled = match compile_defender(before) {
+        Ok(compiled) => compiled,
+        Err(CompileError::SetLimitExceeded { .. } | CompileError::DocumentTooLarge { .. }) => {
+            let mut report = WeakeningReport::default();
+            report.push("*", WeakeningPass::Effective, WeakeningKind::UnknownSettingChanged);
+            return Ok(DeviceComparison { before_sha256: None, after: after_compiled, report });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let before_unblocked = compile_defender_unblocked(before)?;
+    let after_unblocked = compile_defender_unblocked(after)?;
+
+    let before_locked = extract_defender_settings(&before_compiled.document);
+    let after_locked = extract_defender_settings(&after_compiled.document);
+
+    let mut report = WeakeningReport::default();
+    if let (Some(b), Some(a)) = (before_locked, after_locked) {
+        compare_settings_into(b, a, WeakeningPass::Effective, &mut report);
+    }
+    compare_settings_into(&before_unblocked, &after_unblocked, WeakeningPass::LocksIgnored, &mut report);
+    Ok(DeviceComparison { before_sha256: Some(before_compiled.sha256), after: after_compiled, report })
+}
+
+/// Evaluates one target baseline on `device_id` (`IMAGINED_DEVICE_ID_BYTES` for non-device targets, or the
+/// revoked device's own ID for a revoked `device` target) with `MT-55`/`PR-92` overflow recovery (`MT-117`).
+///
+/// # Errors
+///
+/// [`CompileError`] if `after_layers` fails validation or exceeds `MT-55`/`PR-92` limits, or if `before_layers`
+/// has invalid source documents/layers.
+pub fn compare_defender_target_with_output(
+    device_id: Id,
+    before_layers: Vec<DefenderLayer>,
+    after_layers: Vec<DefenderLayer>,
+    builtin_version: u64,
+) -> Result<DeviceComparison, CompileError> {
+    let before = DefenderCompileInput { device_id: device_id.clone(), builtin_version, layers: before_layers };
+    let after = DefenderCompileInput { device_id, builtin_version, layers: after_layers };
+    compare_defender_device_with_output(&before, &after)
 }
 
 /// Judges whether changing one device's Defender cascade from `before` to `after` weakens protection (`MT-63`,
@@ -788,5 +861,66 @@ fn compare_global_set(
     let a_locked = after.is_some_and(|s| s.locked);
     if b_locked && !a_locked {
         report.push(setting, pass, WeakeningKind::LockRemoved);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn mt_117_before_overflow_allows_stepped_up_recovery_while_after_overflow_errors() {
+        let global_paths: BTreeSet<String> = (0..40).map(|i| format!(r"C:\Global\Path{i}")).collect();
+        let tenant_paths_before: BTreeSet<String> = (0..30).map(|i| format!(r"C:\Tenant\Path{i}")).collect();
+        let tenant_paths_after: BTreeSet<String> = (0..20).map(|i| format!(r"C:\Tenant\Path{i}")).collect();
+
+        let global_doc = DefenderPolicyDocument {
+            exclusion_paths: Some(SetOverride { values: global_paths, locked: false }),
+            ..DefenderPolicyDocument::default()
+        };
+        let tenant_before = DefenderPolicyDocument {
+            exclusion_paths: Some(SetOverride { values: tenant_paths_before, locked: false }),
+            ..DefenderPolicyDocument::default()
+        };
+        let tenant_after = DefenderPolicyDocument {
+            exclusion_paths: Some(SetOverride { values: tenant_paths_after, locked: false }),
+            ..DefenderPolicyDocument::default()
+        };
+
+        let dev_id = Id::from_bytes([1; 16]);
+        let tenant_id = Id::from_bytes([2; 16]);
+        let before = DefenderCompileInput {
+            device_id: dev_id.clone(),
+            builtin_version: 1,
+            layers: vec![
+                DefenderLayer::global(Id::from_bytes([3; 16]), 1, global_doc.clone()),
+                DefenderLayer::tenant(&tenant_id, Id::from_bytes([4; 16]), 1, tenant_before.clone()),
+            ],
+        };
+        let after_ok = DefenderCompileInput {
+            device_id: dev_id.clone(),
+            builtin_version: 1,
+            layers: vec![
+                DefenderLayer::global(Id::from_bytes([3; 16]), 1, global_doc.clone()),
+                DefenderLayer::tenant(&tenant_id, Id::from_bytes([4; 16]), 2, tenant_after),
+            ],
+        };
+
+        // 40 + 30 = 70 (> 64) before, 40 + 20 = 60 (<= 64) after: succeeds and fails safe to weakening.
+        let cmp = compare_defender_device_with_output(&before, &after_ok).expect("recovery succeeds");
+        assert!(cmp.before_sha256.is_none());
+        assert!(cmp.report.is_weakening());
+        assert_eq!(
+            cmp.report.findings,
+            vec![WeakeningFinding {
+                setting: "*".to_owned(),
+                pass: WeakeningPass::Effective,
+                kind: WeakeningKind::UnknownSettingChanged,
+            }]
+        );
+
+        // If `after` still overflows (70 > 64), strictly refused with `SetLimitExceeded`.
+        let err = compare_defender_device_with_output(&after_ok, &before).expect_err("after overflow refused");
+        assert!(matches!(err, CompileError::SetLimitExceeded { setting: "exclusion_paths", count: 70, limit: 64, .. }));
     }
 }

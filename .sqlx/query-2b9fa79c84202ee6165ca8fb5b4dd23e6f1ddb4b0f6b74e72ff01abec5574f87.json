@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.platform_state\n             SET global_policy_version = global_policy_version + 1\n             WHERE singleton\n             RETURNING global_policy_version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "global_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2b9fa79c84202ee6165ca8fb5b4dd23e6f1ddb4b0f6b74e72ff01abec5574f87"
+}

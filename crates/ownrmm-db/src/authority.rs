@@ -65,6 +65,8 @@ pub(crate) enum Place {
     Totp,
     /// 7: `sa_view_uses`, a record of a `super_admin` view across tenants (MT-94, MT-105).
     SaViewUse,
+    /// 7: `global_policies`, the platform-wide policy for one family (MT-95, MT-119).
+    GlobalPolicy,
     /// 8: the tenant's row.
     Tenant,
     /// 9: a role's row.
@@ -78,6 +80,10 @@ pub(crate) enum Place {
     Job,
     /// 13: a site of a tenant (MT-105).
     Site,
+    /// 13: a tag of a tenant (`tags`, MT-95, MT-119).
+    Tag,
+    /// 13: a device-tag link (`device_tags`, MT-95, MT-119).
+    DeviceTag,
     /// 13: a script in a tenant's library (MT-95, MT-99).
     TenantScript,
     /// 13: a version of a tenant's library script (MT-95, MT-99).
@@ -150,12 +156,17 @@ impl Held {
     /// tenant's row is held exclusively.
     fn ordered_by_key(&self, place: Place) -> bool {
         match place {
-            Place::Operator | Place::SaViewUse | Place::Device | Place::GlobalScript | Place::GlobalScriptVersion => {
-                true
-            }
+            Place::Operator
+            | Place::SaViewUse
+            | Place::GlobalPolicy
+            | Place::Device
+            | Place::GlobalScript
+            | Place::GlobalScriptVersion => true,
             Place::EnrollmentToken
             | Place::Job
             | Place::Site
+            | Place::Tag
+            | Place::DeviceTag
             | Place::Alert
             | Place::TenantScript
             | Place::TenantScriptVersion

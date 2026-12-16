@@ -47,7 +47,7 @@ impl PolicyTarget {
     }
 }
 
-fn ring_str(ring: DeviceRing) -> &'static str {
+pub(crate) fn ring_str(ring: DeviceRing) -> &'static str {
     match ring {
         DeviceRing::Canary => "canary",
         DeviceRing::Standard => "standard",
@@ -55,7 +55,7 @@ fn ring_str(ring: DeviceRing) -> &'static str {
     }
 }
 
-fn parse_ring(text: &str) -> Result<DeviceRing, Error> {
+pub(crate) fn parse_ring(text: &str) -> Result<DeviceRing, Error> {
     match text {
         "canary" => Ok(DeviceRing::Canary),
         "standard" => Ok(DeviceRing::Standard),
@@ -81,7 +81,7 @@ fn parse_refusal(text: &str) -> Result<PolicyRefusal, Error> {
     }
 }
 
-fn parse_policy_schemas_json(text: &str) -> Result<BTreeMap<String, u16>, Error> {
+pub(crate) fn parse_policy_schemas_json(text: &str) -> Result<BTreeMap<String, u16>, Error> {
     let val = json::parse(text.as_bytes(), 16 * 1024)
         .map_err(|_| Error::new(ErrorKind::Invalid, "stored policy_schemas is not valid JSON"))?;
     let Value::Object(map) = val else {

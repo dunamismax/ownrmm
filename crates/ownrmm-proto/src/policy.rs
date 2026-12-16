@@ -1190,6 +1190,17 @@ impl DefenderPolicyDocument {
         Self::from_json_value(&value)
     }
 
+    /// Parses and validates a Defender source policy from a `serde_json::Value` already decoded through
+    /// [`crate::json::decode`] (`PR-170`).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] on non-integer numbers, depth overflow, or any `PR-170` validation failure.
+    pub fn from_serde_value(value: &serde_json::Value) -> Result<Self, DecodeError> {
+        let parsed = json::from_serde(value)?;
+        Self::from_json_value(&parsed)
+    }
+
     /// Parses and validates from an already-parsed strict [`Value`].
     ///
     /// # Errors

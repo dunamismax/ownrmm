@@ -25,11 +25,11 @@ fn wrong_sealing_keys() -> SealingKeys {
 fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_readiness() {
     run(async {
         let versions = migration_versions();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "update test if a new migration is added");
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "update test if a new migration is added");
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=9) stepping forward to 10.
-        for start_version in 0..=9i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=10) stepping forward to 11.
+        for start_version in 0..=10i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -153,7 +153,7 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             let pre_err = db
                 .check_candidate_readiness(&keys)
                 .await
-                .expect_err("candidate readiness must fail on schema older than 10");
+                .expect_err("candidate readiness must fail on schema older than 11");
             assert_eq!(pre_err.kind(), ErrorKind::Invalid, "start_version={start_version}: {pre_err}");
 
             // Migrate forward to current (10), then run again (idempotent no-op).

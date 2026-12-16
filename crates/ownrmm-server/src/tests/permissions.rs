@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use axum::http::HeaderMap;
 use ownrmm_db::maintenance::verify_audit_chains;
 use ownrmm_db::platform::{NewSession, PlatformTx};
-use ownrmm_db::{Hold, NewDevice, NewEnrollmentToken, NewJob, NewScript, NewScriptVersion, Role, TenantScope};
+use ownrmm_db::{
+    Hold, NewDevice, NewEnrollmentToken, NewJob, NewScript, NewScriptVersion, PolicyTarget, Role, TenantScope,
+};
 use ownrmm_proto::api::{AuditEvent, Interpreter, OsFamily, Page, SessionInfo, TenantInfo};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
@@ -230,6 +232,9 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let fixture_global_script = new_id().expect("a global script id");
         let fixture_global_version = new_id().expect("a global version id");
         let fixture_job = new_id().expect("a job id");
+        let fixture_tag = new_id().expect("a tag id");
+        let fixture_policy = new_id().expect("a policy id");
+        let fixture_assignment = new_id().expect("an assignment id");
         {
             let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
                 .await
@@ -337,6 +342,24 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             tx.revoke_device(&fixture_device, now_ms).await.expect("revoke fixture device");
             tx.commit().await.expect("commit revoked fixture device");
 
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+            tx.create_tag(&fixture_tag, "Walk Fixture Tag", 10, now_ms, 500).await.expect("fixture tag");
+            tx.create_policy(&fixture_policy, "defender", "Walk Fixture Policy", "{}", &cast.admin.id, now_ms)
+                .await
+                .expect("fixture policy");
+            tx.assign_policy(
+                &fixture_assignment,
+                &fixture_policy,
+                "defender",
+                &PolicyTarget::Tag(fixture_tag.clone()),
+                &cast.admin.id,
+                now_ms,
+            )
+            .await
+            .expect("fixture assignment");
+            tx.commit().await.expect("commit fixture policy and tag");
+
             let mut ptx = PlatformTx::begin(&world.db).await.expect("ptx");
             ptx.create_global_script(
                 &NewScript {
@@ -371,6 +394,10 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let version = format!("{{{}}}", crate::library::VERSION_PARAMETER);
         let job = format!("{{{}}}", crate::jobs::JOB_PARAMETER);
         let section = format!("{{{}}}", crate::inventory::SECTION_PARAMETER);
+        let policy = format!("{{{}}}", crate::policy_api::POLICY_PARAMETER);
+        let assignment = format!("{{{}}}", crate::policy_api::ASSIGNMENT_PARAMETER);
+        let tag = format!("{{{}}}", crate::policy_api::TAG_PARAMETER);
+        let family = format!("{{{}}}", crate::policy_api::FAMILY_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -389,7 +416,11 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&script, script_id.as_str())
                     .replace(&version, version_id.as_str())
                     .replace(&job, fixture_job.as_str())
-                    .replace(&section, "hardware");
+                    .replace(&section, "hardware")
+                    .replace(&policy, fixture_policy.as_str())
+                    .replace(&assignment, fixture_assignment.as_str())
+                    .replace(&tag, fixture_tag.as_str())
+                    .replace(&family, "defender");
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -399,9 +430,16 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         assert!(gated.len() >= 9, "the routes of P1.2 are in the table");
         let ask = |method: &'static str, path: String, cookie: Option<String>| async move {
             // A body no credential-mutating, archiving or cancelling handler accepts, so that no credential,
-            // tenant, script, job or audit entry is changed by a request that gets through the gate (beginning a
-            // ceremony accepts `{}` and changes none; `/archive` and `/cancel` take `EmptyRequest` so an
-            // unexpected member returns `400` after the gate instead of mutating fixtures mid-walk).
+            // tenant, script, job, policy, assignment, tag or audit entry is changed by a request that gets
+            // through the gate (beginning a ceremony accepts `{}` and changes none; `/archive` and `/cancel`
+            // take `EmptyRequest` so an unexpected member returns `400` after the gate; `DELETE` on
+            // `/policy-assignments/` or `/tags/` carries an unexpected query parameter so the query parser
+            // returns `400` after the gate instead of deleting fixtures mid-walk).
+            let path = if method == "DELETE" && (path.contains("/policy-assignments/") || path.contains("/tags/")) {
+                format!("{path}?unexpected=1")
+            } else {
+                path
+            };
             let body = if method == "GET" {
                 None
             } else if path.ends_with("/archive") || path.ends_with("/cancel") {
@@ -467,7 +505,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                             if stale
                                 && (row.step_up == StepUp::Always
                                     || (*method == "POST" && path.ends_with("/enrollment-tokens"))
-                                    || *action == Action::EditGlobalLibraryAndPolicy) =>
+                                    || (*action == Action::EditGlobalLibraryAndPolicy
+                                        && (path == "/api/v1/scripts" || path.starts_with("/api/v1/scripts/")))) =>
                         {
                             assert_eq!((status, code.as_str()), (403, "step_up_required"), "{who}");
                         }
@@ -758,10 +797,13 @@ mod integration {
     use ownrmm_db::{Hold, NewDevice, Role, TenantScope};
     use ownrmm_proto::api::{
         AccountFactors, ArchivedTenant, AuditEvent, CancelJobResponse, CreatedEnrollmentToken, CreatedJobs,
-        CreatedOperator, CreatedScript, DeviceInfo, EnrollmentTokenInfo, IssuedSetupToken, JobInfo, JobOutputPage,
-        JobOutputStreamFrame, JobSummary, OPERATOR_STREAM_SUBPROTOCOL, OperatorInfo, OsFamily, Page, PasskeyAlgorithm,
-        PasskeyInfo, PendingTotp, ScriptInfo, ScriptLibrary, ScriptVersionInfo, SessionInfo, SiteInfo, TenantInfo,
-        TenantSummary,
+        CreatedOperator, CreatedScript, DeviceEffectivePolicy, DeviceInfo, DevicePlacementInfo,
+        DevicePlacementResponse, EnrollmentTokenInfo, GlobalPolicyInfo, GlobalPolicyPreviewResponse,
+        GlobalPolicyUpdateResponse, IssuedSetupToken, JobInfo, JobOutputPage, JobOutputStreamFrame, JobSummary,
+        OPERATOR_STREAM_SUBPROTOCOL, OperatorInfo, OsFamily, Page, PasskeyAlgorithm, PasskeyInfo, PendingTotp,
+        PolicyAssignmentInfo, PolicyAssignmentResponse, PolicyInfo, PolicyPreviewResponse, PolicySummary,
+        PolicyUpdateResponse, ScriptInfo, ScriptLibrary, ScriptVersionInfo, SessionInfo, SiteInfo, TagInfo,
+        TagUpdateResponse, TenantInfo, TenantSummary,
     };
     use ownrmm_proto::audit::{AuditActor, StoredEntry};
     use ownrmm_proto::encoding::{Id, b64_encode, sha256};
@@ -1896,7 +1938,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 66] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 86] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -1933,6 +1975,26 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/policies"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/policies"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/policies/preview"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/policies/{policy_id}"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/policies/{policy_id}"),
+                (Verb::Delete, "/api/v1/tenants/{tenant_id}/policies/{policy_id}"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/policy-assignments"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/policy-assignments"),
+                (Verb::Delete, "/api/v1/tenants/{tenant_id}/policy-assignments/{assignment_id}"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/placement"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/devices/{device_id}/placement"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/tags"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/tags"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/tags/{tag_id}"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/tags/{tag_id}"),
+                (Verb::Delete, "/api/v1/tenants/{tenant_id}/tags/{tag_id}"),
+                (Verb::Get, "/api/v1/policies/global/{family}"),
+                (Verb::Post, "/api/v1/policies/global/{family}/preview"),
+                (Verb::Put, "/api/v1/policies/global/{family}"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}/history"),
@@ -4186,7 +4248,23 @@ mod integration {
             ))
             .await;
 
-            // Assert we actually executed every single one of the 65 non-open routes.
+            // =========================================================================
+            // 7. Policy authoring, preview, tags, device placement & global policy (P2.5a: 20 routes)
+            // =========================================================================
+            Box::pin(walk_policy_and_tag_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
+                &primary_site,
+                &primary_token_id,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
+            // Assert we actually executed every single one of the 86 non-open routes.
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).
@@ -5444,6 +5522,1478 @@ mod integration {
         match granted.confirm(facts) {
             Ok(_) => respond::body(StatusCode::OK, &json!({ "ok": true })),
             Err(refusal) => refusal.response(Listener::Operator),
+        }
+    }
+
+    /// MT-80, MT-98, MT-116 to MT-120: valid-resource walk of all 20 policy authoring, preview, assignment,
+    /// tag, device placement, and global policy routes across all roles, proofs, and conditional weakening outcomes.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn walk_policy_and_tag_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        primary_site: &SiteInfo,
+        primary_token_id: &Id,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        let t_id = cast.tenant_a.as_str();
+        let access_of = |verb: Verb, path: &str| -> Access {
+            routes
+                .iter()
+                .find(|r| r.verb == verb && r.path == path)
+                .unwrap_or_else(|| panic!("missing route {verb:?} {path}"))
+                .access
+        };
+        let assert_unauth = |reply: &Reply, verb: Verb, template: &str| {
+            assert_eq!(
+                (reply.status, error_code(reply).as_str()),
+                (401, "unauthenticated"),
+                "unauthenticated {verb:?} {template}: {}",
+                reply.text()
+            );
+        };
+        let expect_conditional = |access: Access, member: &Member, proof: Proof, needs_step_up: bool| -> GateExpect {
+            match gate_expect(access, member, proof) {
+                GateExpect::Allow if needs_step_up && !proof.is_fresh() => GateExpect::StepUpRequired,
+                other => other,
+            }
+        };
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let basic_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp];
+
+        // Seed one active Windows device and one extra site in tenant A (no audit entries).
+        let walk_site_2 = new_id().expect("walk site 2");
+        let walk_device = new_id().expect("walk policy device");
+        {
+            let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
+                .await
+                .expect("lookup")
+                .expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+            tx.create_site(&walk_site_2, "Walk Policy Site 2", world.now_ms(), 500).await.expect("site 2");
+            tx.commit().await.expect("commit site 2");
+
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            assert!(
+                tx.insert_device(&NewDevice {
+                    id: walk_device.clone(),
+                    site: primary_site.id.clone(),
+                    public_key: [0xA5; 32],
+                    enrollment_token: Some(primary_token_id.clone()),
+                    enrolled_ms: world.now_ms(),
+                    hostname: Some("walk-policy-win".to_owned()),
+                    os_family: Some(OsFamily::Windows),
+                    os_version: None,
+                    arch: None,
+                    agent_version: None,
+                })
+                .await
+                .expect("insert policy walk device")
+            );
+            tx.commit().await.expect("commit policy walk device");
+        }
+
+        // --- Route 1: POST /api/v1/tenants/{tenant_id}/tags ---
+        let mut created_tags: Vec<TagInfo> = Vec::new();
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/tags");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{t_id}/tags");
+            assert_unauth(
+                &world.call("POST", &path, None, Some(r#"{"name":"Unauth Tag","priority":500}"#)).await,
+                verb,
+                tmpl,
+            );
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+
+            let mut prio = 500_i32;
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    prio += 10;
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({ "name": format!("Walk Tag {prio}"), "priority": prio }).to_string();
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: TagInfo = serde_json::from_slice(&r.body).expect("TagInfo");
+                            assert_eq!(actions(&t), ["tag.create"]);
+                            created_tags.push(info);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(created_tags.len() >= 4);
+        let tag_a = created_tags[0].clone();
+        let tag_b = created_tags[1].clone();
+        let tag_del_non_weak = created_tags[2].clone();
+        let tag_del_weak = created_tags[3].clone();
+
+        // --- Route 2 & 3: GET /tags and GET /tags/{tag_id} ---
+        for (verb, tmpl, path) in [
+            (Verb::Get, "/api/v1/tenants/{tenant_id}/tags", format!("/api/v1/tenants/{t_id}/tags")),
+            (
+                Verb::Get,
+                "/api/v1/tenants/{tenant_id}/tags/{tag_id}",
+                format!("/api/v1/tenants/{t_id}/tags/{}", tag_a.id),
+            ),
+        ] {
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::FreshTotp] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            if tmpl.ends_with("/tags") {
+                                let page: Page<TagInfo> = serde_json::from_slice(&r.body).expect("Page<TagInfo>");
+                                assert!(page.items.iter().any(|x| x.id == tag_a.id));
+                            } else {
+                                let info: TagInfo = serde_json::from_slice(&r.body).expect("TagInfo");
+                                assert_eq!(info.id, tag_a.id);
+                            }
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // --- Route 4: POST /api/v1/tenants/{tenant_id}/policies ---
+        let mut created_policies: Vec<PolicyInfo> = Vec::new();
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/policies");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{t_id}/policies");
+            assert_unauth(
+                &world
+                    .call("POST", &path, None, Some(r#"{"family":"defender","name":"Unauth Pol","document":{}}"#))
+                    .await,
+                verb,
+                tmpl,
+            );
+            let mut idx = 0_u32;
+            for m in members.iter_mut() {
+                for proof in basic_proofs {
+                    idx += 1;
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "family": "defender",
+                        "name": format!("Walk Policy {idx}"),
+                        "document": { "network_protection": { "value": "block", "locked": true } }
+                    })
+                    .to_string();
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: PolicyInfo = serde_json::from_slice(&r.body).expect("PolicyInfo");
+                            assert_eq!(actions(&t), ["policy.create"]);
+                            created_policies.push(info);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(created_policies.len() >= 4);
+        let strict_pol = created_policies[0].clone();
+        let edit_pol = created_policies[1].clone();
+        let del_non_weak_pol = created_policies[2].clone();
+        let del_weak_pol = created_policies[3].clone();
+
+        // Create one explicitly weak unassigned policy (requires no step-up until assigned).
+        let admin_fresh =
+            session_in_proof(world, &mut members[0], Proof::FreshTotp, audit, &cast.tenant_a, admin_account).await.0;
+        let weak_pol_r = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{t_id}/policies"),
+                Some(&admin_fresh),
+                Some(
+                    &json!({
+                        "family": "defender",
+                        "name": "Walk Weak Policy",
+                        "document": { "network_protection": { "value": "off", "locked": false } }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(weak_pol_r.status, 201, "{}", weak_pol_r.text());
+        let weak_pol: PolicyInfo = serde_json::from_slice(&weak_pol_r.body).expect("weak PolicyInfo");
+        let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+
+        // --- Route 5 & 6: GET /policies and GET /policies/{policy_id} ---
+        for (verb, tmpl, path) in [
+            (Verb::Get, "/api/v1/tenants/{tenant_id}/policies", format!("/api/v1/tenants/{t_id}/policies")),
+            (
+                Verb::Get,
+                "/api/v1/tenants/{tenant_id}/policies/{policy_id}",
+                format!("/api/v1/tenants/{t_id}/policies/{}", strict_pol.id),
+            ),
+        ] {
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::FreshTotp] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            if tmpl.ends_with("/policies") {
+                                let page: Page<PolicySummary> =
+                                    serde_json::from_slice(&r.body).expect("Page<PolicySummary>");
+                                assert!(page.items.iter().any(|x| x.id == strict_pol.id));
+                            } else {
+                                let info: PolicyInfo = serde_json::from_slice(&r.body).expect("PolicyInfo");
+                                assert_eq!(info.id, strict_pol.id);
+                            }
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // --- Route 7: PUT /api/v1/tenants/{tenant_id}/policy-assignments (both non-weakening & weakening) ---
+        let strict_assign_id: Id;
+        {
+            let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/policy-assignments");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{t_id}/policy-assignments");
+            let sample = json!({
+                "policy_id": strict_pol.id.as_str(),
+                "target": { "level": "site", "site_id": primary_site.id.as_str() },
+                "base_policy_version": strict_pol.version,
+                "base_tenant_revision": null,
+                "base_global_version": null,
+            })
+            .to_string();
+            assert_unauth(&world.call("PUT", &path, None, Some(&sample)).await, verb, tmpl);
+
+            // 7a. Non-weakening assignment (strict policy on primary_site) succeeds even with Stale/Never.
+            let mut last_assign: Option<Id> = None;
+            let mut toggle = false;
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let pol = if toggle { &edit_pol } else { &strict_pol };
+                    let body = json!({
+                        "policy_id": pol.id.as_str(),
+                        "target": { "level": "site", "site_id": primary_site.id.as_str() },
+                        "base_policy_version": pol.version,
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: PolicyAssignmentResponse =
+                                serde_json::from_slice(&r.body).expect("PolicyAssignmentResponse");
+                            assert!(!resp.weakened);
+                            assert_eq!(actions(&t), ["policy_assignment.set"]);
+                            last_assign = Some(resp.assignment.id);
+                            toggle = !toggle;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+            strict_assign_id = last_assign.expect("strict assignment id");
+
+            // 7b. Weakening assignment (weak_pol onto tag_a) requires fresh TOTP or passkey step-up.
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "policy_id": weak_pol.id.as_str(),
+                        "target": { "level": "tag", "tag_id": tag_a.id.as_str() },
+                        "base_policy_version": weak_pol.version,
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: PolicyAssignmentResponse =
+                                serde_json::from_slice(&r.body).expect("PolicyAssignmentResponse");
+                            assert!(resp.weakened);
+                            assert_eq!(actions(&t), ["policy_assignment.set"]);
+                            // Reset tag_a to unassigned so the next member/proof also sees weakening!
+                            let del_r = world
+                                .call(
+                                    "DELETE",
+                                    &format!("/api/v1/tenants/{t_id}/policy-assignments/{}", resp.assignment.id),
+                                    Some(&s),
+                                    None,
+                                )
+                                .await;
+                            assert_eq!(del_r.status, 204, "reset weak assign: {}", del_r.text());
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Leave weak_pol assigned on tag_a (with fresh proof) and strict_pol on tag_b (non-weakening) for
+        // placement and tag-reorder walks below.
+        {
+            let (s, _) =
+                session_in_proof(world, &mut members[0], Proof::FreshTotp, audit, &cast.tenant_a, admin_account).await;
+            let r1 = world
+                .call(
+                    "PUT",
+                    &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                    Some(&s),
+                    Some(
+                        &json!({
+                            "policy_id": weak_pol.id.as_str(),
+                            "target": { "level": "tag", "tag_id": tag_a.id.as_str() },
+                            "base_policy_version": weak_pol.version,
+                            "base_tenant_revision": null,
+                            "base_global_version": null,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(r1.status, 200, "{}", r1.text());
+            let r2 = world
+                .call(
+                    "PUT",
+                    &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                    Some(&s),
+                    Some(
+                        &json!({
+                            "policy_id": strict_pol.id.as_str(),
+                            "target": { "level": "tag", "tag_id": tag_b.id.as_str() },
+                            "base_policy_version": strict_pol.version,
+                            "base_tenant_revision": null,
+                            "base_global_version": null,
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(r2.status, 200, "{}", r2.text());
+            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+        }
+
+        // --- Route 8: GET /api/v1/tenants/{tenant_id}/policy-assignments ---
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/policy-assignments");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{t_id}/policy-assignments");
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::FreshTotp] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let page: Page<PolicyAssignmentInfo> =
+                                serde_json::from_slice(&r.body).expect("Page<PolicyAssignmentInfo>");
+                            assert!(!page.items.is_empty());
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // --- Route 9: POST /api/v1/tenants/{tenant_id}/policies/preview ---
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/policies/preview");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{t_id}/policies/preview");
+            let body = json!({
+                "kind": "place_device",
+                "device_id": walk_device.as_str(),
+                "site_id": walk_site_2.as_str(),
+                "ring": "canary",
+                "tag_ids": [tag_a.id.as_str()],
+            })
+            .to_string();
+            assert_unauth(&world.call("POST", &path, None, Some(&body)).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale, Proof::FreshTotp] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let preview: PolicyPreviewResponse =
+                                serde_json::from_slice(&r.body).expect("PolicyPreviewResponse");
+                            assert!(preview.weakens_defender);
+                            assert!(preview.requires_step_up);
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // --- Route 10 & 11: GET .../devices/{device_id}/policy and .../placement ---
+        for (verb, tmpl, path) in [
+            (
+                Verb::Get,
+                "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy",
+                format!("/api/v1/tenants/{t_id}/devices/{walk_device}/policy"),
+            ),
+            (
+                Verb::Get,
+                "/api/v1/tenants/{tenant_id}/devices/{device_id}/placement",
+                format!("/api/v1/tenants/{t_id}/devices/{walk_device}/placement"),
+            ),
+        ] {
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::FreshTotp] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            if tmpl.ends_with("/policy") {
+                                let eff: DeviceEffectivePolicy =
+                                    serde_json::from_slice(&r.body).expect("DeviceEffectivePolicy");
+                                assert_eq!(eff.device_id, walk_device);
+                                assert!(eff.effective_document.is_some());
+                            } else {
+                                let pl: DevicePlacementInfo =
+                                    serde_json::from_slice(&r.body).expect("DevicePlacementInfo");
+                                assert_eq!(pl.device_id, walk_device);
+                            }
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // --- Route 12: PUT /api/v1/tenants/{tenant_id}/devices/{device_id}/placement ---
+        {
+            let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/devices/{device_id}/placement");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{t_id}/devices/{walk_device}/placement");
+            let sample = json!({
+                "site_id": primary_site.id.as_str(),
+                "ring": "canary",
+                "tag_ids": [],
+                "base_tenant_revision": null,
+                "base_global_version": null,
+            })
+            .to_string();
+            assert_unauth(&world.call("PUT", &path, None, Some(&sample)).await, verb, tmpl);
+
+            // 12a. Non-weakening move (toggle ring while staying on primary_site) succeeds with Never/Stale.
+            let mut ring_toggle = false;
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let ring = if ring_toggle { "standard" } else { "canary" };
+                    let body = json!({
+                        "site_id": primary_site.id.as_str(),
+                        "ring": ring,
+                        "tag_ids": [],
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: DevicePlacementResponse =
+                                serde_json::from_slice(&r.body).expect("DevicePlacementResponse");
+                            assert!(!resp.weakened);
+                            assert_eq!(actions(&t), ["device.placement"]);
+                            ring_toggle = !ring_toggle;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // 12b. Weakening move (move to walk_site_2 without strict_pol + attach tag_a with weak_pol).
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "site_id": walk_site_2.as_str(),
+                        "ring": "standard",
+                        "tag_ids": [tag_a.id.as_str()],
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: DevicePlacementResponse =
+                                serde_json::from_slice(&r.body).expect("DevicePlacementResponse");
+                            assert!(resp.weakened);
+                            assert_eq!(actions(&t), ["device.placement"]);
+                            // Restore device to primary_site with no tags (strengthening, needs no step-up).
+                            let restore = world
+                                .call(
+                                    "PUT",
+                                    &path,
+                                    Some(&s),
+                                    Some(
+                                        &json!({
+                                            "site_id": primary_site.id.as_str(),
+                                            "ring": "standard",
+                                            "tag_ids": [],
+                                            "base_tenant_revision": null,
+                                            "base_global_version": null,
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(restore.status, 200, "restore placement: {}", restore.text());
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route 13: PUT /api/v1/tenants/{tenant_id}/policies/{policy_id} ---
+        {
+            let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/policies/{policy_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{t_id}/policies/{}", edit_pol.id);
+            // First assign edit_pol to walk_site_2 so document weakening is real.
+            let (s_init, _) =
+                session_in_proof(world, &mut members[0], Proof::FreshTotp, audit, &cast.tenant_a, admin_account).await;
+            assert_eq!(
+                world
+                    .call(
+                        "PUT",
+                        &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                        Some(&s_init),
+                        Some(
+                            &json!({
+                                "policy_id": edit_pol.id.as_str(),
+                                "target": { "level": "site", "site_id": walk_site_2.as_str() },
+                                "base_policy_version": edit_pol.version,
+                                "base_tenant_revision": null,
+                                "base_global_version": null,
+                            })
+                            .to_string(),
+                        ),
+                    )
+                    .await
+                    .status,
+                200
+            );
+            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+
+            let sample = json!({
+                "base_version": edit_pol.version,
+                "base_tenant_revision": null,
+                "base_global_version": null,
+                "name": "Unauth Rename",
+                "document": { "network_protection": { "value": "block", "locked": true } }
+            })
+            .to_string();
+            assert_unauth(&world.call("PUT", &path, None, Some(&sample)).await, verb, tmpl);
+
+            // 13a. Non-weakening cosmetic rename succeeds with Never/Stale.
+            let mut cur_ver = edit_pol.version;
+            let mut rename_idx = 0_u32;
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale] {
+                    rename_idx += 1;
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "base_version": cur_ver,
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                        "name": format!("Walk Edit Rename {rename_idx}"),
+                        "document": { "network_protection": { "value": "block", "locked": true } }
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: PolicyUpdateResponse =
+                                serde_json::from_slice(&r.body).expect("PolicyUpdateResponse");
+                            assert!(!resp.weakened);
+                            assert_eq!(resp.policy.version, cur_ver);
+                            assert_eq!(actions(&t), ["policy.update"]);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // 13b. Weakening edit (network_protection -> disabled) requires fresh step-up.
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "base_version": cur_ver,
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                        "name": "Walk Edit Weakened",
+                        "document": { "network_protection": { "value": "off", "locked": false } }
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: PolicyUpdateResponse =
+                                serde_json::from_slice(&r.body).expect("PolicyUpdateResponse");
+                            assert!(resp.weakened);
+                            cur_ver = resp.policy.version;
+                            assert_eq!(actions(&t), ["policy.update"]);
+                            // Re-tighten so next member/proof also weakens.
+                            let tighten = world
+                                .call(
+                                    "PUT",
+                                    &path,
+                                    Some(&s),
+                                    Some(
+                                        &json!({
+                                            "base_version": cur_ver,
+                                            "base_tenant_revision": null,
+                                            "base_global_version": null,
+                                            "name": "Walk Edit Tightened",
+                                            "document": { "network_protection": { "value": "block", "locked": true } }
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(tighten.status, 200, "re-tighten: {}", tighten.text());
+                            let tr: PolicyUpdateResponse =
+                                serde_json::from_slice(&tighten.body).expect("tighten PolicyUpdateResponse");
+                            cur_ver = tr.policy.version;
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route 14: PUT /api/v1/tenants/{tenant_id}/tags/{tag_id} ---
+        {
+            let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/tags/{tag_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            // Place walk_device on walk_site_2 (wait — remove edit_pol from walk_site_2 or move walk_device to
+            // a clean site? Better: place walk_device on primary_site with BOTH tag_a [weak, prio 510] and
+            // tag_b [strict, prio 520]; since tag_b has higher priority (520 > 510), tag_b wins! Moving tag_a's
+            // priority above tag_b's (e.g. 525) makes tag_a win -> weakens!)
+            // Wait: primary_site has strict_pol with locked: true, which would lock network_protection!
+            // Let's assign an UNLOCKED strict policy on tag_b (prio 520) and weak_pol on tag_a (prio 510), and
+            // put walk_device on walk_site_2 after unassigning edit_pol? Even simpler: create a third clean site
+            // OR remove site assignment? We can unassign primary_site first? No, we need strict_assign_id for
+            // DELETE assignment walk! So seed a clean 3rd site `tag_reorder_site` in DB.
+            let tag_reorder_site = new_id().expect("tag reorder site");
+            {
+                let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
+                    .await
+                    .expect("lookup")
+                    .expect("scope");
+                let mut tx = scope.begin(&world.db).await.expect("tx");
+                tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+                tx.create_site(&tag_reorder_site, "Walk Tag Reorder Site", world.now_ms(), 500)
+                    .await
+                    .expect("tag reorder site");
+                tx.commit().await.expect("commit tag reorder site");
+            }
+            let (s_fresh, _) =
+                session_in_proof(world, &mut members[0], Proof::FreshTotp, audit, &cast.tenant_a, admin_account).await;
+            // Create unlocked strict policy for tag_b so higher-priority tag_a can override it!
+            let unlocked_strict_r = world
+                .call(
+                    "POST",
+                    &format!("/api/v1/tenants/{t_id}/policies"),
+                    Some(&s_fresh),
+                    Some(
+                        &json!({
+                            "family": "defender",
+                            "name": "Walk Unlocked Strict",
+                            "document": { "network_protection": { "value": "block", "locked": false } }
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            assert_eq!(unlocked_strict_r.status, 201);
+            let unlocked_strict: PolicyInfo = serde_json::from_slice(&unlocked_strict_r.body).expect("PolicyInfo");
+            assert_eq!(
+                world
+                    .call(
+                        "PUT",
+                        &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                        Some(&s_fresh),
+                        Some(
+                            &json!({
+                                "policy_id": unlocked_strict.id.as_str(),
+                                "target": { "level": "tag", "tag_id": tag_b.id.as_str() },
+                                "base_policy_version": unlocked_strict.version,
+                                "base_tenant_revision": null,
+                                "base_global_version": null,
+                            })
+                            .to_string(),
+                        ),
+                    )
+                    .await
+                    .status,
+                200
+            );
+            assert_eq!(
+                world
+                    .call(
+                        "PUT",
+                        &format!("/api/v1/tenants/{t_id}/devices/{walk_device}/placement"),
+                        Some(&s_fresh),
+                        Some(
+                            &json!({
+                                "site_id": tag_reorder_site.as_str(),
+                                "ring": "standard",
+                                "tag_ids": [tag_a.id.as_str(), tag_b.id.as_str()],
+                                "base_tenant_revision": null,
+                                "base_global_version": null,
+                            })
+                            .to_string(),
+                        ),
+                    )
+                    .await
+                    .status,
+                200
+            );
+            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+
+            let path = format!("/api/v1/tenants/{t_id}/tags/{}", tag_a.id);
+            assert_unauth(
+                &world
+                    .call(
+                        "PUT",
+                        &path,
+                        None,
+                        Some(
+                            &json!({
+                                "name": "Unauth Tag Rename",
+                                "priority": tag_a.priority,
+                                "base_tenant_revision": null,
+                                "base_global_version": null,
+                            })
+                            .to_string(),
+                        ),
+                    )
+                    .await,
+                verb,
+                tmpl,
+            );
+
+            // 14a. Non-weakening rename (same priority) succeeds with Never/Stale.
+            let mut r_idx = 0_u32;
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale] {
+                    r_idx += 1;
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "name": format!("Tag A Renamed {r_idx}"),
+                        "priority": tag_a.priority,
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: TagUpdateResponse = serde_json::from_slice(&r.body).expect("TagUpdateResponse");
+                            assert!(!resp.weakened);
+                            assert_eq!(actions(&t), ["tag.update"]);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // 14b. Weakening priority reorder (move tag_a above tag_b: priority tag_b.priority + 5).
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "name": "Tag A Above B",
+                        "priority": tag_b.priority + 5,
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string();
+                    let r = world.call("PUT", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: TagUpdateResponse = serde_json::from_slice(&r.body).expect("TagUpdateResponse");
+                            assert!(resp.weakened);
+                            assert_eq!(actions(&t), ["tag.update"]);
+                            // Restore tag_a priority below tag_b.
+                            let restore = world
+                                .call(
+                                    "PUT",
+                                    &path,
+                                    Some(&s),
+                                    Some(
+                                        &json!({
+                                            "name": "Tag A Restored",
+                                            "priority": tag_a.priority,
+                                            "base_tenant_revision": null,
+                                            "base_global_version": null,
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(restore.status, 200, "restore tag_a: {}", restore.text());
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route 15: DELETE /api/v1/tenants/{tenant_id}/policy-assignments/{assignment_id} ---
+        {
+            let (verb, tmpl) = (Verb::Delete, "/api/v1/tenants/{tenant_id}/policy-assignments/{assignment_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(
+                &world
+                    .call(
+                        "DELETE",
+                        &format!("/api/v1/tenants/{t_id}/policy-assignments/{strict_assign_id}"),
+                        None,
+                        None,
+                    )
+                    .await,
+                verb,
+                tmpl,
+            );
+
+            // 15a. Non-weakening delete (unassigning weak_pol from ring strengthens/does not weaken).
+            for m_idx in 0..members.len() {
+                for proof in [Proof::Never, Proof::Stale] {
+                    let (s_fresh, _) = session_in_proof(
+                        world,
+                        &mut members[0],
+                        Proof::FreshTotp,
+                        audit,
+                        &cast.tenant_a,
+                        admin_account,
+                    )
+                    .await;
+                    let a_r = world
+                        .call(
+                            "PUT",
+                            &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                            Some(&s_fresh),
+                            Some(
+                                &json!({
+                                    "policy_id": weak_pol.id.as_str(),
+                                    "target": { "level": "ring", "ring": "canary" },
+                                    "base_policy_version": weak_pol.version,
+                                    "base_tenant_revision": null,
+                                    "base_global_version": null,
+                                })
+                                .to_string(),
+                            ),
+                        )
+                        .await;
+                    assert_eq!(a_r.status, 200, "{}", a_r.text());
+                    let a_info: PolicyAssignmentResponse =
+                        serde_json::from_slice(&a_r.body).expect("PolicyAssignmentResponse");
+                    let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+
+                    let m = &mut members[m_idx];
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let path = format!("/api/v1/tenants/{t_id}/policy-assignments/{}", a_info.assignment.id);
+                    let r = world.call("DELETE", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 204, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["policy_assignment.delete"]);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // 15b. Weakening delete (removing strict_pol from primary_site weakens target baseline).
+            let mut active_strict_assign = strict_assign_id;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let path = format!("/api/v1/tenants/{t_id}/policy-assignments/{active_strict_assign}");
+                    let r = world.call("DELETE", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 204, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["policy_assignment.delete"]);
+                            // Re-assign strict_pol onto primary_site for next iteration.
+                            let re = world
+                                .call(
+                                    "PUT",
+                                    &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                                    Some(&s),
+                                    Some(
+                                        &json!({
+                                            "policy_id": strict_pol.id.as_str(),
+                                            "target": { "level": "site", "site_id": primary_site.id.as_str() },
+                                            "base_policy_version": strict_pol.version,
+                                            "base_tenant_revision": null,
+                                            "base_global_version": null,
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(re.status, 200);
+                            let re_resp: PolicyAssignmentResponse =
+                                serde_json::from_slice(&re.body).expect("re-assign");
+                            active_strict_assign = re_resp.assignment.id;
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route 16: DELETE /api/v1/tenants/{tenant_id}/policies/{policy_id} ---
+        {
+            let (verb, tmpl) = (Verb::Delete, "/api/v1/tenants/{tenant_id}/policies/{policy_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(
+                &world
+                    .call(
+                        "DELETE",
+                        &format!("/api/v1/tenants/{t_id}/policies/{}?base_version=1", del_non_weak_pol.id),
+                        None,
+                        None,
+                    )
+                    .await,
+                verb,
+                tmpl,
+            );
+
+            // 16a. Non-weakening delete (unassigned policy) succeeds with Never/Stale.
+            let mut unassigned_target = del_non_weak_pol.clone();
+            let mut u_idx = 0_u32;
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let path = format!(
+                        "/api/v1/tenants/{t_id}/policies/{}?base_version={}",
+                        unassigned_target.id, unassigned_target.version
+                    );
+                    let r = world.call("DELETE", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 204, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["policy.delete"]);
+                            u_idx += 1;
+                            let next_r = world
+                                .call(
+                                    "POST",
+                                    &format!("/api/v1/tenants/{t_id}/policies"),
+                                    Some(&s),
+                                    Some(
+                                        &json!({
+                                            "family": "defender",
+                                            "name": format!("Walk Unassigned Del {u_idx}"),
+                                            "document": {}
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(next_r.status, 201);
+                            unassigned_target = serde_json::from_slice(&next_r.body).expect("next PolicyInfo");
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // 16b. Weakening delete (assigned strengthening policy) requires fresh step-up.
+            let mut weak_del_pol = del_weak_pol.clone();
+            let assign_pol_for_del = |pol: &PolicyInfo, cookie: String| {
+                let pol_id = pol.id.clone();
+                let pol_ver = pol.version;
+                let t_id = t_id.to_owned();
+                async move {
+                    let r = world
+                        .call(
+                            "PUT",
+                            &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                            Some(&cookie),
+                            Some(
+                                &json!({
+                                    "policy_id": pol_id.as_str(),
+                                    "target": { "level": "ring", "ring": "critical" },
+                                    "base_policy_version": pol_ver,
+                                    "base_tenant_revision": null,
+                                    "base_global_version": null,
+                                })
+                                .to_string(),
+                            ),
+                        )
+                        .await;
+                    assert_eq!(r.status, 200, "assign for del: {}", r.text());
+                }
+            };
+            let (s_init, _) =
+                session_in_proof(world, &mut members[0], Proof::FreshTotp, audit, &cast.tenant_a, admin_account).await;
+            assign_pol_for_del(&weak_del_pol, s_init).await;
+            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+
+            let mut w_idx = 0_u32;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let path = format!(
+                        "/api/v1/tenants/{t_id}/policies/{}?base_version={}",
+                        weak_del_pol.id, weak_del_pol.version
+                    );
+                    let r = world.call("DELETE", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 204, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["policy.delete"]);
+                            w_idx += 1;
+                            let next_r = world
+                                .call(
+                                    "POST",
+                                    &format!("/api/v1/tenants/{t_id}/policies"),
+                                    Some(&s),
+                                    Some(
+                                        &json!({
+                                            "family": "defender",
+                                            "name": format!("Walk Assigned Del {w_idx}"),
+                                            "document": { "network_protection": { "value": "block", "locked": true } }
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(next_r.status, 201);
+                            weak_del_pol = serde_json::from_slice(&next_r.body).expect("next weak del PolicyInfo");
+                            assign_pol_for_del(&weak_del_pol, s).await;
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route 17: DELETE /api/v1/tenants/{tenant_id}/tags/{tag_id} ---
+        {
+            let (verb, tmpl) = (Verb::Delete, "/api/v1/tenants/{tenant_id}/tags/{tag_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(
+                &world
+                    .call("DELETE", &format!("/api/v1/tenants/{t_id}/tags/{}", tag_del_non_weak.id), None, None)
+                    .await,
+                verb,
+                tmpl,
+            );
+
+            // 17a. Non-weakening delete (unassigned tag) succeeds with Never/Stale.
+            let mut unassigned_tag = tag_del_non_weak.clone();
+            let mut t_prio = 2000_i32;
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let path = format!("/api/v1/tenants/{t_id}/tags/{}", unassigned_tag.id);
+                    let r = world.call("DELETE", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 204, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["tag.delete"]);
+                            t_prio += 1;
+                            let next_r = world
+                                .call(
+                                    "POST",
+                                    &format!("/api/v1/tenants/{t_id}/tags"),
+                                    Some(&s),
+                                    Some(
+                                        &json!({ "name": format!("Walk Del Tag {t_prio}"), "priority": t_prio })
+                                            .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(next_r.status, 201);
+                            unassigned_tag = serde_json::from_slice(&next_r.body).expect("next TagInfo");
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // 17b. Weakening delete (tag assigned strict_pol) requires fresh step-up.
+            let mut assigned_tag = tag_del_weak.clone();
+            let (s_init, _) =
+                session_in_proof(world, &mut members[0], Proof::FreshTotp, audit, &cast.tenant_a, admin_account).await;
+            assert_eq!(
+                world
+                    .call(
+                        "PUT",
+                        &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                        Some(&s_init),
+                        Some(
+                            &json!({
+                                "policy_id": strict_pol.id.as_str(),
+                                "target": { "level": "tag", "tag_id": assigned_tag.id.as_str() },
+                                "base_policy_version": strict_pol.version,
+                                "base_tenant_revision": null,
+                                "base_global_version": null,
+                            })
+                            .to_string(),
+                        ),
+                    )
+                    .await
+                    .status,
+                200
+            );
+            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+
+            let mut wt_prio = 3000_i32;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let path = format!("/api/v1/tenants/{t_id}/tags/{}", assigned_tag.id);
+                    let r = world.call("DELETE", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 204, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["tag.delete"]);
+                            wt_prio += 1;
+                            let next_r = world
+                                .call(
+                                    "POST",
+                                    &format!("/api/v1/tenants/{t_id}/tags"),
+                                    Some(&s),
+                                    Some(
+                                        &json!({ "name": format!("Walk Weak Del Tag {wt_prio}"), "priority": wt_prio })
+                                            .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(next_r.status, 201);
+                            assigned_tag = serde_json::from_slice(&next_r.body).expect("next assigned TagInfo");
+                            assert_eq!(
+                                world
+                                    .call(
+                                        "PUT",
+                                        &format!("/api/v1/tenants/{t_id}/policy-assignments"),
+                                        Some(&s),
+                                        Some(
+                                            &json!({
+                                                "policy_id": strict_pol.id.as_str(),
+                                                "target": { "level": "tag", "tag_id": assigned_tag.id.as_str() },
+                                                "base_policy_version": strict_pol.version,
+                                                "base_tenant_revision": null,
+                                                "base_global_version": null,
+                                            })
+                                            .to_string(),
+                                        ),
+                                    )
+                                    .await
+                                    .status,
+                                200
+                            );
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Route 18 & 19: GET /api/v1/policies/global/{family} and POST .../preview ---
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/policies/global/{family}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = "/api/v1/policies/global/defender";
+            assert_unauth(&world.call("GET", path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale, Proof::FreshTotp] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("GET", path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: GlobalPolicyInfo = serde_json::from_slice(&r.body).expect("GlobalPolicyInfo");
+                            assert_eq!(info.family, "defender");
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/policies/global/{family}/preview");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = "/api/v1/policies/global/defender/preview";
+            let body = r#"{"document":{"network_protection":{"value":"block","locked":true}}}"#;
+            assert_unauth(&world.call("POST", path, None, Some(body)).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale, Proof::FreshTotp] {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let r = world.call("POST", path, Some(&s), Some(body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: GlobalPolicyPreviewResponse =
+                                serde_json::from_slice(&r.body).expect("GlobalPolicyPreviewResponse");
+                            assert!(!resp.weakens_defender);
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // --- Route 20: PUT /api/v1/policies/global/{family} (both non-weakening & weakening) ---
+        {
+            let (verb, tmpl) = (Verb::Put, "/api/v1/policies/global/{family}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = "/api/v1/policies/global/defender";
+            let sample = r#"{"base_version":0,"document":{"network_protection":{"value":"block","locked":true}}}"#;
+            assert_unauth(&world.call("PUT", path, None, Some(sample)).await, verb, tmpl);
+
+            // 20a. Non-weakening global tighten succeeds for super_admin even with Never/Stale.
+            let mut global_ver = 0_u64;
+            for (idx, proof) in [Proof::Never, Proof::Stale].into_iter().enumerate() {
+                let doc = if idx == 0 {
+                    json!({ "network_protection": { "value": "block", "locked": true } })
+                } else {
+                    json!({
+                        "network_protection": { "value": "block", "locked": true },
+                        "pua_protection": { "value": "block", "locked": true },
+                    })
+                };
+                for m in members.iter_mut() {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({ "base_version": global_ver, "document": doc }).to_string();
+                    let r = world.call("PUT", path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(t.is_empty());
+                    match expect_conditional(access, m, proof, false) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "non-weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: GlobalPolicyUpdateResponse =
+                                serde_json::from_slice(&r.body).expect("GlobalPolicyUpdateResponse");
+                            assert!(!resp.weakened);
+                            global_ver = resp.policy.version;
+                            assert_eq!(actions(&p), ["global_policy.update"]);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("non-weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(p.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // 20b. Weakening global loosen requires super_admin + fresh TOTP/passkey step-up.
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let body = json!({
+                        "base_version": global_ver,
+                        "document": { "network_protection": { "value": "off", "locked": false } }
+                    })
+                    .to_string();
+                    let r = world.call("PUT", path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(t.is_empty());
+                    match expect_conditional(access, m, proof, true) {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "weak {tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: GlobalPolicyUpdateResponse =
+                                serde_json::from_slice(&r.body).expect("GlobalPolicyUpdateResponse");
+                            assert!(resp.weakened);
+                            global_ver = resp.policy.version;
+                            assert_eq!(actions(&p), ["global_policy.update"]);
+                            // Re-tighten so the next proof also weakens.
+                            let tighten = world
+                                .call(
+                                    "PUT",
+                                    path,
+                                    Some(&s),
+                                    Some(
+                                        &json!({
+                                            "base_version": global_ver,
+                                            "document": {
+                                                "network_protection": { "value": "block", "locked": true },
+                                                "pua_protection": { "value": "block", "locked": true },
+                                            }
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                            assert_eq!(tighten.status, 200, "re-tighten global: {}", tighten.text());
+                            let tr: GlobalPolicyUpdateResponse =
+                                serde_json::from_slice(&tighten.body).expect("GlobalPolicyUpdateResponse");
+                            global_ver = tr.policy.version;
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("weak {tmpl} {} {proof:?}", m.account.email));
+                            assert!(p.is_empty());
+                        }
+                    }
+                }
+            }
         }
     }
 

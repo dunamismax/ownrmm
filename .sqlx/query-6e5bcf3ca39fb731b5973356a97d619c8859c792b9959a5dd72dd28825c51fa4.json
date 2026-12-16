@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.policy_assignments\n               WHERE tenant_id = $1\n                 AND family = $2\n                 AND level = $3\n                 AND site_id IS NOT DISTINCT FROM $4\n                 AND ring IS NOT DISTINCT FROM $5\n                 AND tag_id IS NOT DISTINCT FROM $6\n                 AND device_id IS NOT DISTINCT FROM $7\n               RETURNING policy_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "policy_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "policy_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6e5bcf3ca39fb731b5973356a97d619c8859c792b9959a5dd72dd28825c51fa4"
+}

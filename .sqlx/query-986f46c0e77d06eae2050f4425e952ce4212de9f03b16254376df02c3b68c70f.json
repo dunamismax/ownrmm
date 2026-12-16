@@ -1,0 +1,102 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.global_policy_version,\n                      s.builtin_policy_version,\n                      g.id AS \"policy_id?\",\n                      g.family AS \"policy_family?\",\n                      g.version AS \"policy_version?\",\n                      g.document::text AS \"document_json?\",\n                      g.updated_by AS \"updated_by?\",\n                      (extract(epoch FROM g.updated_at) * 1000)::bigint AS \"updated_ms?\"\n               FROM app.platform_state AS s\n               LEFT JOIN app.global_policies AS g ON g.family = $1\n               WHERE s.singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "global_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "builtin_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "builtin_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_policies",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "policy_family?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_policies",
+            "name": "family"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "policy_version?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "global_policies",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "document_json?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_by?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_policies",
+            "name": "updated_by"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "986f46c0e77d06eae2050f4425e952ce4212de9f03b16254376df02c3b68c70f"
+}

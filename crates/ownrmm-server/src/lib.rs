@@ -65,6 +65,7 @@ pub mod log;
 pub mod operators;
 pub mod password;
 pub mod policy;
+pub mod policy_api;
 pub mod presence;
 pub mod ratelimit;
 pub mod registry;

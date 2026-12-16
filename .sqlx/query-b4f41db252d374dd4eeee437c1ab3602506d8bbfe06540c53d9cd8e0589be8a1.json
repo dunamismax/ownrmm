@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.tenants SET policy_revision = policy_revision + 1 WHERE id = $1 RETURNING policy_revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "policy_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "policy_revision"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b4f41db252d374dd4eeee437c1ab3602506d8bbfe06540c53d9cd8e0589be8a1"
+}

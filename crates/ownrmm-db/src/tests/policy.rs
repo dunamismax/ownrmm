@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::api::DeviceRing;
+use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::Value;
 use ownrmm_proto::policy::{DEFENDER_FAMILY, SchemaVersion};
@@ -17,11 +18,11 @@ use sqlx::{Connection, Row};
 use crate::authority::{Held, Hold, Place};
 use crate::testing::{TestDatabase, run};
 use crate::{
-    CommitPolicyReportInput, CommitPolicyReportOutcome, ErrorKind, PolicyTarget, RecordHelloPolicyOutcome,
+    CommitPolicyReportInput, CommitPolicyReportOutcome, Db, ErrorKind, PolicyTarget, RecordHelloPolicyOutcome,
     SaveCompiledPolicyInput, TenantScope, migrate_up_to, migrate_with_lock_timeout,
 };
 
-use super::{ADMIN, T0, fixture_id, id, new_id, seed_platform, seed_tenant};
+use super::{ADMIN, T0, fixture_id, id, new_id, seed_platform, seed_tenant, two_tenants};
 
 /// `P2.4a` proof test:
 /// 1. At schema version 9, the 6-value `compliance_state` constraint accepts only the legacy 6 values and
@@ -662,6 +663,215 @@ fn df_56_pr_174_commit_policy_report_round_trips_all_nine_states_idempotency_sta
         let after_settings = tx.device_compliance(&device_id, DEFENDER_FAMILY).await.expect("read compliance");
         assert!(after_settings.is_empty(), "empty-cache report must clear prior compliance rows");
         let _ = tx.rollback().await;
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_117_mt_119_policy_authoring_tags_placement_and_revision_locks() {
+    run(async {
+        let Some((database, _admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 2).await.expect("connect web");
+        let admin_id = id(ADMIN);
+        let tenant1_id = id(&fixture_id(1, 0x01));
+        let active_dev = id(&fixture_id(1, 6));
+        let scope = TenantScope::for_operator(&db, &admin_id, &tenant1_id).await.expect("scope").expect("tenant 1");
+
+        // `bump_tenant_policy_revision` requires exclusive tenant lock (`MT-119`).
+        let mut tx = scope.begin(&db).await.expect("begin shared");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("shared"), Some(false));
+        assert_eq!(tx.tenant_policy_revision().await.expect("rev"), 0);
+        assert_eq!(tx.bump_tenant_policy_revision().await.expect_err("shared rejected").kind(), ErrorKind::LockOrder);
+        let _ = tx.rollback().await;
+
+        // Create a second site, two tags, and two devices (one active, one revoked).
+        let site_b = new_id(401);
+        let tag_a = new_id(402);
+        let tag_b = new_id(403);
+        let pol_id = new_id(404);
+        let assign_site = new_id(405);
+        let assign_tag = new_id(406);
+        let revoked_dev = new_id(407);
+
+        let mut tx = scope.begin(&db).await.expect("begin setup 1");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("excl"), Some(false));
+        tx.create_site(&site_b, "Branch Office", T0, 500).await.expect("site_b");
+        assert!(matches!(
+            tx.create_tag(&tag_a, "kiosk", 100, T0, 500).await.expect("tag_a"),
+            crate::CreatedTag::Created(_)
+        ));
+        assert!(matches!(
+            tx.create_tag(&tag_b, "finance", 200, T0, 500).await.expect("tag_b"),
+            crate::CreatedTag::Created(_)
+        ));
+        let dup_prio = tx.create_tag(&new_id(408), "other", 100, T0, 500).await.expect("dup prio");
+        assert_eq!(dup_prio, crate::CreatedTag::DuplicatePriority);
+        let created_pol = tx
+            .create_policy_bounded(&pol_id, DEFENDER_FAMILY, "Strict Defender", "{}", &admin_id, T0, 500)
+            .await
+            .expect("create policy");
+        assert!(matches!(created_pol, crate::CreatedPolicy::Created(ref p) if p.version == 1));
+        tx.commit().await.expect("commit setup 1");
+
+        let mut tx = scope.begin(&db).await.expect("begin setup 2");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("excl"), Some(false));
+        tx.insert_device(&crate::NewDevice {
+            id: revoked_dev.clone(),
+            site: site_b.clone(),
+            enrollment_token: None,
+            public_key: [0x44; 32],
+            hostname: Some("revoked-box".to_owned()),
+            os_family: Some(OsFamily::Windows),
+            os_version: Some("24H2".to_owned()),
+            arch: Some(Arch::X86_64),
+            agent_version: Some("0.1.0".to_owned()),
+            enrolled_ms: T0,
+        })
+        .await
+        .expect("insert revoked_dev");
+        tx.commit().await.expect("commit setup 2");
+
+        // Put both active_dev and revoked_dev on tag_a, and move active_dev to site_b + ring canary.
+        let mut tx = scope.begin(&db).await.expect("begin place active");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("excl"), Some(false));
+        assert!(tx.lock_device_for_placement(&active_dev).await.expect("lock active").is_some());
+        tx.update_device_placement(&active_dev, &site_b, DeviceRing::Canary, &[(new_id(409), tag_a.clone())])
+            .await
+            .expect("place active");
+        tx.commit().await.expect("commit place active");
+
+        let mut tx = scope.begin(&db).await.expect("begin place rev");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("excl"), Some(false));
+        assert!(tx.lock_device_for_placement(&revoked_dev).await.expect("lock rev").is_some());
+        tx.update_device_placement(&revoked_dev, &site_b, DeviceRing::Standard, &[(new_id(410), tag_a.clone())])
+            .await
+            .expect("place rev");
+        tx.commit().await.expect("commit place rev");
+
+        let mut tx = scope.begin(&db).await.expect("begin revoke");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("shared"), Some(false));
+        tx.revoke_device(&revoked_dev, T0 + 1).await.expect("revoke");
+        tx.commit().await.expect("commit revoke");
+
+        // Assign pol_id to BOTH site_b and tag_a (overlapping targets!).
+        let mut tx = scope.begin(&db).await.expect("begin assign");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("excl"), Some(false));
+        tx.set_policy_assignment(
+            &assign_site,
+            &pol_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Site(site_b.clone()),
+            &admin_id,
+            T0 + 2,
+        )
+        .await
+        .expect("assign site");
+        tx.set_policy_assignment(
+            &assign_tag,
+            &pol_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Tag(tag_a.clone()),
+            &admin_id,
+            T0 + 2,
+        )
+        .await
+        .expect("assign tag");
+        assert_eq!(tx.bump_tenant_policy_revision().await.expect("bump"), 1);
+        tx.commit().await.expect("commit assign");
+
+        // Deduplicated union lock across overlapping targets returns active_dev once and excludes revoked_dev.
+        let mut tx = scope.begin(&db).await.expect("begin union");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("excl"), Some(false));
+        let locked = tx
+            .lock_active_devices_for_targets(&[PolicyTarget::Site(site_b.clone()), PolicyTarget::Tag(tag_a.clone())])
+            .await
+            .expect("union lock");
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].device_id, active_dev);
+        // Deleting tag_a cleans up BOTH active and revoked device_tags AND policy_assignments without FK error!
+        let (deleted_tag, devices_untagged, assignments_removed) =
+            tx.delete_tag_cascade(&tag_a).await.expect("delete tag").expect("deleted");
+        assert_eq!(deleted_tag.id, tag_a);
+        assert_eq!(devices_untagged, 2, "must delete device_tags for both active and revoked devices");
+        assert_eq!(assignments_removed, 1);
+        tx.commit().await.expect("commit tag delete");
+
+        // Deleting pol_id removes remaining site assignment cleanly in its own transaction.
+        let mut tx = scope.begin(&db).await.expect("begin pol delete");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("excl"), Some(false));
+        let (deleted_pol, pol_assigns_removed) =
+            tx.delete_policy_with_assignments(&pol_id).await.expect("delete pol").expect("deleted");
+        assert_eq!(deleted_pol.id, pol_id);
+        assert_eq!(pol_assigns_removed, 1);
+        tx.commit().await.expect("commit pol delete");
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_119_global_policy_place_1_and_place_7_lock_order() {
+    run(async {
+        let Some((database, _admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 2).await.expect("connect web");
+        let admin_id = id(ADMIN);
+
+        // Locking global policy without place 1 (`platform_state`) is refused with LockOrder.
+        let mut tx = crate::PlatformTx::begin(&db).await.expect("begin");
+        assert_eq!(
+            tx.lock_global_policy(DEFENDER_FAMILY).await.expect_err("requires place 1").kind(),
+            ErrorKind::LockOrder
+        );
+        let _ = tx.rollback().await;
+
+        // Place 1 -> place 7 -> upsert succeeds and increments both version and platform_state.global_policy_version.
+        let mut tx = crate::PlatformTx::begin(&db).await.expect("begin ok");
+        tx.lock_platform_state().await.expect("place 1");
+        let snap1 = tx.lock_global_policy(DEFENDER_FAMILY).await.expect("lock global");
+        assert!(snap1.policy.is_none());
+        assert_eq!(snap1.global_policy_version, 0);
+        let (gp1, gver1) = tx
+            .upsert_global_policy(
+                &new_id(420),
+                DEFENDER_FAMILY,
+                r#"{"realtime_protection":{"value":"on","locked":true}}"#,
+                &admin_id,
+                T0,
+            )
+            .await
+            .expect("insert global");
+        assert_eq!(gp1.version, 1);
+        assert_eq!(gver1, 1);
+        tx.commit().await.expect("commit insert");
+
+        // Second edit without calling `lock_global_policy` first is refused by `require_exclusive(Place::GlobalPolicy)`.
+        let mut tx = crate::PlatformTx::begin(&db).await.expect("begin missing place 7");
+        tx.lock_platform_state().await.expect("place 1");
+        assert_eq!(
+            tx.upsert_global_policy(&new_id(421), DEFENDER_FAMILY, "{}", &admin_id, T0 + 1)
+                .await
+                .expect_err("must lock existing global policy first")
+                .kind(),
+            ErrorKind::LockOrder
+        );
+        let _ = tx.rollback().await;
+
+        // Proper lock order updates version 1 -> 2 and global_policy_version 1 -> 2.
+        let mut tx = crate::PlatformTx::begin(&db).await.expect("begin update");
+        tx.lock_platform_state().await.expect("place 1");
+        let snap2 = tx.lock_global_policy(DEFENDER_FAMILY).await.expect("lock global");
+        assert_eq!(snap2.policy.as_ref().map(|p| p.version), Some(1));
+        let (gp2, gver2) = tx
+            .upsert_global_policy(&new_id(422), DEFENDER_FAMILY, "{}", &admin_id, T0 + 2)
+            .await
+            .expect("update global");
+        assert_eq!(gp2.id, gp1.id);
+        assert_eq!(gp2.version, 2);
+        assert_eq!(gver2, 2);
+        tx.commit().await.expect("commit update");
+
         db.close().await;
         database.destroy().await;
     });

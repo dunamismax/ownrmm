@@ -2479,3 +2479,711 @@ state: JobState, } | { "type": "lagged",
  * Byte offset from which the server is catching up from the store.
  */
 next_offset: number, } | { "type": "end" } & JobStreamEnd;
+
+export type PolicyRefusal = "hash_mismatch" | "invalid" | "unsupported_schema";
+
+export type ApiPolicyTarget = { "level": "tenant", } | { "level": "site", 
+/**
+ * Site identifier.
+ */
+site_id: string, } | { "level": "ring", 
+/**
+ * Update ring (`canary`, `standard`, `critical`).
+ */
+ring: DeviceRing, } | { "level": "tag", 
+/**
+ * Tag identifier.
+ */
+tag_id: string, } | { "level": "device", 
+/**
+ * Device identifier.
+ */
+device_id: string, };
+
+export type PolicyWeakeningPass = "effective" | "locks_ignored" | "global_document";
+
+export type PolicyWeakeningKind = "value_weakened" | "builtin_floor_to_explicit" | "enforcement_scope_relaxed" | "choice_changed" | "set_gained_members" | "lock_removed" | "lock_weakened" | "lock_scope_narrowed" | "unknown_setting_changed";
+
+export type PolicyCompileErrorKind = "set_limit_exceeded" | "document_too_large";
+
+export type PolicySummary = { 
+/**
+ * Policy identifier.
+ */
+id: string, 
+/**
+ * Policy family (e.g. `"defender"`).
+ */
+family: string, 
+/**
+ * Unique policy name within `(tenant, family)`.
+ */
+name: string, 
+/**
+ * Policy document version (`>= 1`).
+ */
+version: number, 
+/**
+ * Operator who last created or modified this policy.
+ */
+updated_by: string, 
+/**
+ * Server timestamp of last update (ms).
+ */
+updated_ms: number, };
+
+export type PolicyInfo = { 
+/**
+ * Policy identifier.
+ */
+id: string, 
+/**
+ * Policy family (`"defender"`).
+ */
+family: string, 
+/**
+ * Unique policy name within `(tenant, family)`.
+ */
+name: string, 
+/**
+ * Policy document version (`>= 1`).
+ */
+version: number, 
+/**
+ * Source policy JSON document (`PR-170`).
+ */
+document: Record<string, unknown>, 
+/**
+ * Operator who last created or modified this policy.
+ */
+updated_by: string, 
+/**
+ * Server timestamp of last update (ms).
+ */
+updated_ms: number, 
+/**
+ * Tenant's `policy_revision` as of this response (`MT-117`).
+ */
+tenant_revision: number, };
+
+export type CreatePolicyRequest = { 
+/**
+ * Policy family (`"defender"` in 1.0).
+ */
+family: string, 
+/**
+ * Policy name (1–128 UTF-8 bytes, trimmed, no control characters).
+ */
+name: string, 
+/**
+ * Source policy JSON document (`PR-170`).
+ */
+document: Record<string, unknown>, };
+
+export type UpdatePolicyRequest = { 
+/**
+ * Expected current `policies.version` (`409 conflict` if stale).
+ */
+base_version: number, 
+/**
+ * Optional expected `tenants.policy_revision` from a preview (`null` to skip tenant-revision check).
+ */
+base_tenant_revision: number | null, 
+/**
+ * Optional expected `platform_state.global_policy_version` from a preview (`null` to skip check).
+ */
+base_global_version: number | null, 
+/**
+ * Policy name (1–128 UTF-8 bytes, trimmed, no control characters).
+ */
+name: string, 
+/**
+ * Source policy JSON document (`PR-170`).
+ */
+document: Record<string, unknown>, };
+
+export type PolicyUpdateResponse = { 
+/**
+ * Updated policy representation.
+ */
+policy: PolicyInfo, 
+/**
+ * Whether this change weakened Defender (`MT-63`, `MT-96`).
+ */
+weakened: boolean, 
+/**
+ * Active devices recompiled by this commit.
+ */
+compiled_devices: number, 
+/**
+ * Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
+ */
+changed_devices: number, };
+
+export type PolicyAssignmentInfo = { 
+/**
+ * Assignment identifier.
+ */
+id: string, 
+/**
+ * Assigned policy identifier.
+ */
+policy_id: string, 
+/**
+ * Policy family (`"defender"`).
+ */
+family: string, 
+/**
+ * Cascade target slot.
+ */
+target: ApiPolicyTarget, 
+/**
+ * Operator who made this assignment.
+ */
+assigned_by: string, 
+/**
+ * Server timestamp of assignment (ms).
+ */
+assigned_ms: number, };
+
+export type AssignPolicyRequest = { 
+/**
+ * Policy to assign.
+ */
+policy_id: string, 
+/**
+ * Cascade target slot.
+ */
+target: ApiPolicyTarget, 
+/**
+ * Expected current `policies.version` of `policy_id` (`409 conflict` if stale).
+ */
+base_policy_version: number, 
+/**
+ * Optional expected `tenants.policy_revision` from a preview (`null` to skip).
+ */
+base_tenant_revision: number | null, 
+/**
+ * Optional expected `platform_state.global_policy_version` from a preview (`null` to skip).
+ */
+base_global_version: number | null, };
+
+export type PolicyAssignmentResponse = { 
+/**
+ * Committed policy assignment.
+ */
+assignment: PolicyAssignmentInfo, 
+/**
+ * Tenant's `policy_revision` after this request.
+ */
+tenant_revision: number, 
+/**
+ * Whether this assignment weakened Defender (`MT-63`, `MT-96`).
+ */
+weakened: boolean, 
+/**
+ * Active devices recompiled by this commit.
+ */
+compiled_devices: number, 
+/**
+ * Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
+ */
+changed_devices: number, };
+
+export type TagInfo = { 
+/**
+ * Tag identifier.
+ */
+id: string, 
+/**
+ * Unique tag name within the tenant (1–64 UTF-8 bytes).
+ */
+name: string, 
+/**
+ * Unique cascade priority within the tenant (ascending order; higher applies later).
+ */
+priority: number, 
+/**
+ * Server creation timestamp (ms).
+ */
+created_ms: number, };
+
+export type CreateTagRequest = { 
+/**
+ * Tag name (1–64 UTF-8 bytes, trimmed, no control characters).
+ */
+name: string, 
+/**
+ * Unique signed 32-bit cascade priority.
+ */
+priority: number, };
+
+export type UpdateTagRequest = { 
+/**
+ * Tag name (1–64 UTF-8 bytes, trimmed, no control characters).
+ */
+name: string, 
+/**
+ * Unique signed 32-bit cascade priority.
+ */
+priority: number, 
+/**
+ * Optional expected `tenants.policy_revision` from a preview (`null` to skip).
+ */
+base_tenant_revision: number | null, 
+/**
+ * Optional expected `platform_state.global_policy_version` from a preview (`null` to skip).
+ */
+base_global_version: number | null, };
+
+export type TagUpdateResponse = { 
+/**
+ * Updated tag.
+ */
+tag: TagInfo, 
+/**
+ * Tenant's `policy_revision` after this request.
+ */
+tenant_revision: number, 
+/**
+ * Whether this change weakened Defender (`MT-63`, `MT-96`).
+ */
+weakened: boolean, 
+/**
+ * Active devices recompiled by this commit.
+ */
+compiled_devices: number, 
+/**
+ * Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
+ */
+changed_devices: number, };
+
+export type DevicePlacementInfo = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Current site identifier.
+ */
+site_id: string, 
+/**
+ * Current update ring.
+ */
+ring: DeviceRing, 
+/**
+ * Tags currently attached to this device, ordered by `priority ASC`.
+ */
+tags: Array<TagInfo>, 
+/**
+ * Tenant's `policy_revision` as of this snapshot.
+ */
+tenant_revision: number, };
+
+export type UpdateDevicePlacementRequest = { 
+/**
+ * Target site identifier within the same tenant.
+ */
+site_id: string, 
+/**
+ * Target update ring.
+ */
+ring: DeviceRing, 
+/**
+ * Complete replacement list of tag identifiers (`<= 64`, no duplicates).
+ */
+tag_ids: Array<string>, 
+/**
+ * Optional expected `tenants.policy_revision` from a preview (`null` to skip).
+ */
+base_tenant_revision: number | null, 
+/**
+ * Optional expected `platform_state.global_policy_version` from a preview (`null` to skip).
+ */
+base_global_version: number | null, };
+
+export type DevicePlacementResponse = { 
+/**
+ * Updated device placement.
+ */
+placement: DevicePlacementInfo, 
+/**
+ * Whether this move weakened Defender (`MT-63`, `MT-96`).
+ */
+weakened: boolean, 
+/**
+ * Whether the device's persisted `compiled_policies.sha256` changed (`MT-115`).
+ */
+hash_changed: boolean, 
+/**
+ * Persisted `compiled_policies.version` after compilation (or existing version on no-op).
+ */
+compiled_version: number | null, 
+/**
+ * Persisted `compiled_policies.sha256` hex after compilation, if any.
+ */
+compiled_sha256: string | null, };
+
+export type DeviceEffectivePolicy = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Full Defender effective policy document with provenance compiled on this snapshot (`null` if `MT-55`/`PR-92` overflowed).
+ */
+effective_document: Record<string, unknown> | null, 
+/**
+ * Lowercase hex SHA-256 of canonical `effective_document` (`null` if `MT-55`/`PR-92` overflowed).
+ */
+effective_sha256: string | null, 
+/**
+ * Present if compiling the current cascade overflowed `MT-55`/`PR-92`.
+ */
+compile_error: PolicyCompileErrorKind | null, 
+/**
+ * Persisted `compiled_policies.version` (`null` if never compiled yet).
+ */
+compiled_version: number | null, 
+/**
+ * Persisted `compiled_policies.sha256` hex (`null` if never compiled yet).
+ */
+compiled_sha256: string | null, 
+/**
+ * Persisted `compiled_policies.compiled_at` timestamp (ms).
+ */
+compiled_ms: number | null, 
+/**
+ * Server-supported families omitted from the persisted document due to `hello.policy_schemas` (`PR-95`).
+ */
+unsupported_families: Array<string>, 
+/**
+ * Snapshot `platform_state.global_policy_version`.
+ */
+global_policy_version: number, 
+/**
+ * Snapshot `platform_state.builtin_policy_version`.
+ */
+builtin_policy_version: number, 
+/**
+ * Snapshot `tenants.policy_revision`.
+ */
+tenant_revision: number, 
+/**
+ * Agent's last reported `policy_sha256` hex, if any.
+ */
+reported_policy_sha256: string | null, 
+/**
+ * Last refused policy document hash hex, if any (`PR-95`).
+ */
+policy_refused_sha256: string | null, 
+/**
+ * Reason for the last policy refusal, if any (`PR-93`).
+ */
+policy_refused_reason: PolicyRefusal | null, };
+
+export type PolicyPreviewRequest = { "kind": "update_policy", 
+/**
+ * Policy identifier.
+ */
+policy_id: string, 
+/**
+ * Proposed source policy JSON document (`PR-170`).
+ */
+document: Record<string, unknown>, } | { "kind": "delete_policy", 
+/**
+ * Policy identifier.
+ */
+policy_id: string, } | { "kind": "assign_policy", 
+/**
+ * Policy identifier.
+ */
+policy_id: string, 
+/**
+ * Target slot.
+ */
+target: ApiPolicyTarget, } | { "kind": "unassign_policy", 
+/**
+ * Assignment identifier.
+ */
+assignment_id: string, } | { "kind": "place_device", 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Proposed site identifier.
+ */
+site_id: string, 
+/**
+ * Proposed update ring.
+ */
+ring: DeviceRing, 
+/**
+ * Proposed replacement tag identifiers (`<= 64`, no duplicates).
+ */
+tag_ids: Array<string>, } | { "kind": "update_tag", 
+/**
+ * Tag identifier.
+ */
+tag_id: string, 
+/**
+ * Proposed cascade priority.
+ */
+priority: number, } | { "kind": "delete_tag", 
+/**
+ * Tag identifier.
+ */
+tag_id: string, };
+
+export type PolicyPreviewFinding = { 
+/**
+ * Canonical setting path (e.g. `"network_protection"`, `"asr_rules.<guid>"`, or `"*"` on overflow recovery).
+ */
+setting: string, 
+/**
+ * Comparison pass (`effective` or `locks_ignored`).
+ */
+pass: PolicyWeakeningPass, 
+/**
+ * Reason this transition requires step-up.
+ */
+kind: PolicyWeakeningKind, 
+/**
+ * Number of affected active devices that produced this finding.
+ */
+device_count: number, 
+/**
+ * Whether an imagined target-baseline evaluation also produced this finding.
+ */
+includes_target_baseline: boolean, };
+
+export type DevicePolicyPreview = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Compiled Defender effective hash before the change (`null` if `before` overflowed `MT-55`/`PR-92`).
+ */
+before_sha256: string | null, 
+/**
+ * Compiled Defender effective hash after the change.
+ */
+after_sha256: string, 
+/**
+ * Whether the Defender effective hash changed (`true` if `before_sha256 != Some(after_sha256)`).
+ */
+hash_changed: boolean, 
+/**
+ * Whether this device weakened in either pass.
+ */
+weakens: boolean, 
+/**
+ * Complete compiled Defender document with provenance after the change (`PR-168`).
+ */
+after_document: Record<string, unknown>, };
+
+export type TargetPolicyPreview = { 
+/**
+ * Evaluated target slot.
+ */
+target: ApiPolicyTarget, 
+/**
+ * `true` when this target currently matches zero active devices.
+ */
+empty_scope: boolean, 
+/**
+ * Compiled baseline hash before the change (`null` if `before` overflowed `MT-55`/`PR-92`).
+ */
+before_sha256: string | null, 
+/**
+ * Compiled baseline hash after the change.
+ */
+after_sha256: string, 
+/**
+ * Whether the baseline hash changed.
+ */
+hash_changed: boolean, 
+/**
+ * Whether this target baseline weakened in either pass.
+ */
+weakens: boolean, 
+/**
+ * Complete compiled Defender document with provenance for the imagined target device.
+ */
+after_document: Record<string, unknown>, };
+
+export type PolicyPreviewResponse = { 
+/**
+ * Snapshot `tenants.policy_revision` to send back as `base_tenant_revision` on commit.
+ */
+tenant_revision: number, 
+/**
+ * Snapshot `platform_state.global_policy_version` to send back as `base_global_version` on commit.
+ */
+global_policy_version: number, 
+/**
+ * Snapshot `platform_state.builtin_policy_version`.
+ */
+builtin_policy_version: number, 
+/**
+ * Current `policies.version` of the named policy (`UpdatePolicy`, `DeletePolicy`, `AssignPolicy`).
+ */
+policy_version: number | null, 
+/**
+ * `true` iff any affected active device or evaluated target baseline weakened.
+ */
+weakens_defender: boolean, 
+/**
+ * `true` iff committing this change requires a fresh step-up proof (equals `weakens_defender`).
+ */
+requires_step_up: boolean, 
+/**
+ * Total active devices affected by this change.
+ */
+affected_device_count: number, 
+/**
+ * Active devices whose `compile_defender` effective hash changes.
+ */
+changed_device_count: number, 
+/**
+ * Active devices that weaken.
+ */
+weakened_device_count: number, 
+/**
+ * `true` when at least one affected target currently reaches zero active devices.
+ */
+empty_target_evaluated: boolean, 
+/**
+ * `true` when at least one empty target weakened.
+ */
+empty_target_weakened: boolean, 
+/**
+ * Deduplicated weakening findings, capped at `policy_preview_findings_max`.
+ */
+findings: Array<PolicyPreviewFinding>, 
+/**
+ * `true` when more deduplicated findings existed than `policy_preview_findings_max`.
+ */
+findings_truncated: boolean, 
+/**
+ * Bounded sample of affected active devices ordered by `device_id ASC`.
+ */
+sample_devices: Array<DevicePolicyPreview>, 
+/**
+ * `true` when more affected devices existed than `policy_preview_sample_devices_max`.
+ */
+sample_devices_truncated: boolean, 
+/**
+ * Bounded evaluated target baselines ordered by `(level_rank, target)`.
+ */
+target_previews: Array<TargetPolicyPreview>, 
+/**
+ * `true` when more target baselines existed than `policy_preview_targets_max`.
+ */
+target_previews_truncated: boolean, };
+
+export type GlobalPolicyInfo = { 
+/**
+ * Global policy row identifier (`null` before first save).
+ */
+id: string | null, 
+/**
+ * Policy family (`"defender"`).
+ */
+family: string, 
+/**
+ * Document version (`0` before first save, `>= 1` once persisted).
+ */
+version: number, 
+/**
+ * Platform-wide `platform_state.global_policy_version`.
+ */
+global_policy_version: number, 
+/**
+ * Platform-wide `platform_state.builtin_policy_version`.
+ */
+builtin_policy_version: number, 
+/**
+ * Source policy JSON document (`{}` before first save).
+ */
+document: Record<string, unknown>, 
+/**
+ * Operator who last modified the global policy (`null` before first save).
+ */
+updated_by: string | null, 
+/**
+ * Timestamp of last modification (`null` before first save).
+ */
+updated_ms: number | null, };
+
+export type PreviewGlobalPolicyRequest = { 
+/**
+ * Proposed global policy JSON document (`PR-170`).
+ */
+document: Record<string, unknown>, };
+
+export type GlobalPolicyPreviewFinding = { 
+/**
+ * Canonical setting path.
+ */
+setting: string, 
+/**
+ * Always `global_document`.
+ */
+pass: PolicyWeakeningPass, 
+/**
+ * Reason this transition requires step-up.
+ */
+kind: PolicyWeakeningKind, };
+
+export type GlobalPolicyPreviewResponse = { 
+/**
+ * Policy family (`"defender"`).
+ */
+family: string, 
+/**
+ * Current `global_policies.version` (`0` before first save), to send back as `base_version`.
+ */
+current_version: number, 
+/**
+ * Current `platform_state.global_policy_version`.
+ */
+global_policy_version: number, 
+/**
+ * Current `platform_state.builtin_policy_version`.
+ */
+builtin_policy_version: number, 
+/**
+ * Whether this edit weakens Defender setting-by-setting (`MT-63`).
+ */
+weakens_defender: boolean, 
+/**
+ * Whether committing requires a fresh `super_admin` step-up proof.
+ */
+requires_step_up: boolean, 
+/**
+ * Setting-level weakening findings.
+ */
+findings: Array<GlobalPolicyPreviewFinding>, };
+
+export type UpdateGlobalPolicyRequest = { 
+/**
+ * Expected current `global_policies.version` (`0` before first save; `409 conflict` if stale).
+ */
+base_version: number, 
+/**
+ * Proposed global policy JSON document (`PR-170`).
+ */
+document: Record<string, unknown>, };
+
+export type GlobalPolicyUpdateResponse = { 
+/**
+ * Updated global policy representation.
+ */
+policy: GlobalPolicyInfo, 
+/**
+ * Whether this change weakened Defender (`MT-63`).
+ */
+weakened: boolean, };

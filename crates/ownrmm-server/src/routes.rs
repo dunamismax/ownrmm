@@ -20,7 +20,7 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, audit_log, channel, devices, enroll, enrollment_tokens, fleet, health, inventory, jobs, library,
-    operators, setup, signin, sites, stream, tenants,
+    operators, policy_api, setup, signin, sites, stream, tenants,
 };
 
 /// The methods a route may take.
@@ -216,6 +216,118 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke",
             action(Action::RevokeDevice),
             devices::revoke,
+        ),
+        // Policies, assignments, preview, tags and device placement (MT-63, MT-116 to MT-120).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/policies",
+            action(Action::SeePolicies),
+            policy_api::list_policies,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/policies",
+            action(Action::EditPolicy),
+            policy_api::create_policy,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/policies/preview",
+            action(Action::EditPolicy),
+            policy_api::preview_policy_change,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/policies/{policy_id}",
+            action(Action::SeePolicies),
+            policy_api::show_policy,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/policies/{policy_id}",
+            action(Action::EditPolicy),
+            policy_api::update_policy,
+        ),
+        route(
+            Verb::Delete,
+            "/api/v1/tenants/{tenant_id}/policies/{policy_id}",
+            action(Action::EditPolicy),
+            policy_api::delete_policy,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/policy-assignments",
+            action(Action::SeePolicies),
+            policy_api::list_assignments,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/policy-assignments",
+            action(Action::EditPolicy),
+            policy_api::assign_policy,
+        ),
+        route(
+            Verb::Delete,
+            "/api/v1/tenants/{tenant_id}/policy-assignments/{assignment_id}",
+            action(Action::EditPolicy),
+            policy_api::delete_assignment,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy",
+            action(Action::SeePolicies),
+            policy_api::show_device_policy,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/placement",
+            action(Action::SeePolicies),
+            policy_api::show_device_placement,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/placement",
+            action(Action::PlaceDevice),
+            policy_api::update_device_placement,
+        ),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/tags", action(Action::SeeDevices), policy_api::list_tags),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/tags",
+            action(Action::ManageTenantObjects),
+            policy_api::create_tag,
+        ),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/tags/{tag_id}", action(Action::SeeDevices), policy_api::show_tag),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/tags/{tag_id}",
+            action(Action::ManageTenantObjects),
+            policy_api::update_tag,
+        ),
+        route(
+            Verb::Delete,
+            "/api/v1/tenants/{tenant_id}/tags/{tag_id}",
+            action(Action::ManageTenantObjects),
+            policy_api::delete_tag,
+        ),
+        // Global policy routes (MT-63, MT-116, MT-119): super_admin alone; step-up conditional on weakening.
+        route(
+            Verb::Get,
+            "/api/v1/policies/global/{family}",
+            action(Action::EditGlobalLibraryAndPolicy),
+            policy_api::show_global_policy,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/policies/global/{family}/preview",
+            action(Action::EditGlobalLibraryAndPolicy),
+            policy_api::preview_global_policy,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/policies/global/{family}",
+            action(Action::EditGlobalLibraryAndPolicy),
+            policy_api::update_global_policy,
         ),
         // Endpoint inventory and tenant-scoped software search (MT-107 to MT-110, IN-1 to IN-15).
         route(
@@ -449,6 +561,10 @@ mod tests {
                     Access::Action(Action::EditGlobalLibraryAndPolicy)
                 };
                 assert_eq!(route.access, expected, "{route:?}");
+            }
+            // Global policy routes are all behind `EditGlobalLibraryAndPolicy` (MT-116).
+            if route.path.starts_with("/api/v1/policies/global/") {
+                assert_eq!(route.access, Access::Action(Action::EditGlobalLibraryAndPolicy), "{route:?}");
             }
         }
     }

@@ -166,6 +166,51 @@ impl From<Value> for serde_json::Value {
     }
 }
 
+/// Converts a `serde_json::Value` into [`Value`], enforcing [`MAX_DEPTH`] and [`MAX_INT`] (`PR-11`, `PR-18`).
+///
+/// # Errors
+///
+/// [`DecodeError::TooDeep`] when nesting exceeds [`MAX_DEPTH`], or [`DecodeError::NotAnInteger`] when a
+/// number is non-integral or outside `[-MAX_INT, MAX_INT]`.
+pub fn from_serde(value: &serde_json::Value) -> Result<Value, DecodeError> {
+    from_serde_depth(value, 1)
+}
+
+fn from_serde_depth(value: &serde_json::Value, depth: usize) -> Result<Value, DecodeError> {
+    match value {
+        serde_json::Value::Null => Ok(Value::Null),
+        serde_json::Value::Bool(flag) => Ok(Value::Bool(*flag)),
+        serde_json::Value::Number(num) => {
+            let integer = num.as_i64().ok_or(DecodeError::NotAnInteger)?;
+            if !(-MAX_INT..=MAX_INT).contains(&integer) {
+                return Err(DecodeError::NotAnInteger);
+            }
+            Ok(Value::Int(integer))
+        }
+        serde_json::Value::String(text) => Ok(Value::Str(text.clone())),
+        serde_json::Value::Array(items) => {
+            if depth > MAX_DEPTH {
+                return Err(DecodeError::TooDeep);
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(from_serde_depth(item, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            if depth > MAX_DEPTH {
+                return Err(DecodeError::TooDeep);
+            }
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), from_serde_depth(v, depth + 1)?);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+}
+
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,

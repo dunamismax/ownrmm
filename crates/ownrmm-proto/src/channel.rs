@@ -426,6 +426,7 @@ impl PolicySet {
 
 /// Why an agent refused a policy (PR-93).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyRefusal {
     /// `sha256` is not the hash of `document`.

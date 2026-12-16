@@ -25,6 +25,7 @@ mod output_stream;
 mod passkeys;
 mod permissions;
 mod policy;
+mod policy_authoring;
 mod revoke_archive;
 mod signin;
 mod sites_tokens;

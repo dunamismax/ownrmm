@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (\n                EXISTS (\n                    SELECT 1 FROM pg_catalog.pg_class c\n                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                    WHERE n.nspname = 'app' AND c.relname = 'platform_state'\n                )\n                AND to_regclass('app.tenants') IS NOT NULL\n                AND to_regprocedure('app.x_presence_flush(bigint,uuid[],uuid[],timestamptz[],boolean[])') IS NOT NULL\n                AND to_regclass('app.operator_setup_tokens') IS NOT NULL\n                AND to_regclass('app.ceremonies') IS NOT NULL\n                AND to_regprocedure('app.x_sa_devices(uuid,boolean,uuid,integer)') IS NOT NULL\n                AND EXISTS (\n                    SELECT 1 FROM pg_catalog.pg_class c\n                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                    WHERE n.nspname = 'app' AND c.relname = 'job_output' AND c.relkind = 'p'\n                )\n                AND EXISTS (\n                    SELECT 1 FROM pg_catalog.pg_attribute a\n                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid\n                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                    WHERE n.nspname = 'app' AND c.relname = 'jobs' AND a.attname = 'restore_lost_at'\n                      AND NOT a.attisdropped\n                )\n                AND EXISTS (\n                    SELECT 1 FROM pg_catalog.pg_class c\n                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                    WHERE n.nspname = 'app' AND c.relname = 'devices'\n                      AND 'fillfactor=45' = ANY(c.reloptions)\n                )\n                AND to_regclass('app.device_inventory_current') IS NOT NULL\n                AND to_regclass('app.device_inventory_history') IS NOT NULL\n                AND to_regclass('app.device_installed_software') IS NOT NULL\n                AND to_regclass('app.device_policy_reports') IS NOT NULL\n                AND EXISTS (\n                    SELECT 1 FROM pg_catalog.pg_attribute a\n                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid\n                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n                    WHERE n.nspname = 'app' AND c.relname = 'tenants' AND a.attname = 'policy_revision'\n                      AND NOT a.attisdropped\n                )\n            ) AS \"ready!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ready!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "92d546747ff1bcfde72e75bab936661e7f6dbe43b8dfcb36ee4c75b12399d740"
+}

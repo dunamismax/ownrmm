@@ -358,6 +358,8 @@ pub(crate) struct Reading<T> {
     pub(crate) tx: T,
     /// The role the operator holds as of the snapshot.
     pub(crate) role: Role,
+    /// Whether the tenant was archived on this snapshot (`false` for platform reads, `MT-7`, `MT-117`).
+    pub(crate) tenant_archived: bool,
 }
 
 impl Signed {
@@ -518,9 +520,31 @@ impl Cleared {
     /// [`Refusal::PermissionDenied`] for a role that may not, [`Refusal::StepUpRequired`] for a proof that
     /// is missing or stale; or a database failure.
     pub(crate) async fn platform_change(&self, state: &Shared) -> Result<Change<PlatformTx>, Refusal> {
+        self.platform_change_inner(state, false).await
+    }
+
+    /// As [`Cleared::platform_change`], taking `platform_state` (place 1) **before** the actor's rows (places
+    /// 2–3), for routes whose change moves a platform counter such as `global_policy_version` (`MT-95`,
+    /// `MT-119`, `P1.2m`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Cleared::platform_change`].
+    pub(crate) async fn platform_change_under_state(&self, state: &Shared) -> Result<Change<PlatformTx>, Refusal> {
+        self.platform_change_inner(state, true).await
+    }
+
+    async fn platform_change_inner(
+        &self,
+        state: &Shared,
+        lock_state_first: bool,
+    ) -> Result<Change<PlatformTx>, Refusal> {
         let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
         let (operator_id, session_id) = self.ids();
         let mut tx = platform_transaction(state, operator_id).await?;
+        if lock_state_first {
+            tx.lock_platform_state().await.map_err(failed)?;
+        }
         let session = tx.lock_actor(operator_id, session_id).await.map_err(failed)?.ok_or(Refusal::Unauthenticated)?;
         // The clock is read after the locks, and so after every wait for them.
         let now_ms = state.wall.now_ms();
@@ -711,7 +735,7 @@ impl Cleared {
         let now_ms = state.wall.now_ms();
         let role = role_outside_a_tenant(session.operator.is_super_admin);
         Standing::decided(session, self.action, role, self.facts, self.signed.limits())?.at(now_ms)?;
-        Ok(Reading { tx, role })
+        Ok(Reading { tx, role, tenant_archived: false })
     }
 
     /// Begins a transaction that only reads inside the tenant the path named, on one snapshot, and judges
@@ -736,7 +760,7 @@ impl Cleared {
         };
         let now_ms = state.wall.now_ms();
         Standing::decided(session, self.action, role, self.facts, self.signed.limits())?.at(now_ms)?;
-        Ok(Reading { tx, role })
+        Ok(Reading { tx, role, tenant_archived: tenant.archived })
     }
 }
 

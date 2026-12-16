@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.policy_assignments WHERE tenant_id = $1 AND policy_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1ef1d2ead598ae8210cd350f1193cf34953a80cdf89a1a52f851ed44c0a49987"
+}
