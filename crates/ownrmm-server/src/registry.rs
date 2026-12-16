@@ -146,11 +146,13 @@ pub struct LiveConnectionInfo {
 }
 
 /// Outcome of registering a newly authenticated connection in [`ChannelRegistry`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RegisteredChannel {
     /// Strictly monotonic registration generation assigned under the registry lock, so out-of-order
     /// handshake completions can never overwrite a newer connection's presence (`MT-40`).
     pub generation: u64,
+    /// Coalescing wakeup handle fired when this device's compiled policy hash changes (`MT-115`).
+    pub policy_wake: Arc<Notify>,
     /// If a previous live connection was displaced, its `session_id` and replacement count in window.
     pub displaced: Option<DisplacedInfo>,
 }
@@ -202,6 +204,18 @@ pub enum BackoffStatus {
     ExpiredNow,
 }
 
+/// Outcome of checking the per-device `policy.set` rate limit (`PR-95`, `PR-175` item 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicySendGate {
+    /// Device may be sent a `policy.set` frame right now.
+    Allowed,
+    /// A `policy.set` frame was sent recently; wait `remaining_ms` before retrying.
+    RateLimited {
+        /// Milliseconds remaining until `policy_set_min_interval` elapses.
+        remaining_ms: u64,
+    },
+}
+
 struct LiveEntry {
     session_id: Id,
     scope: TenantScope,
@@ -213,6 +227,7 @@ struct LiveEntry {
     outbound: mpsc::Sender<QueuedFrame>,
     signal: Arc<ChannelSignal>,
     job_wake: Arc<Notify>,
+    policy_wake: Arc<Notify>,
     busy_until: Option<Instant>,
     journal_full_until: Option<Instant>,
     replay_sent: bool,
@@ -282,12 +297,59 @@ impl ReplacementTracker {
     }
 }
 
+/// Bounded per-device rate-limit tracker for `policy.set` (`PR-95`, `PR-175` item 3, `MT-115`).
+///
+/// Tracks `device_id -> last_sent_mono_ms` across reconnects. When full, prunes all expired entries first
+/// before evicting the single oldest entry.
+struct PolicySendTracker {
+    capacity: usize,
+    last_sent: HashMap<Id, u64>,
+}
+
+impl PolicySendTracker {
+    fn new(capacity: usize) -> Self {
+        Self { capacity: capacity.max(1), last_sent: HashMap::new() }
+    }
+
+    fn check(&self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) -> PolicySendGate {
+        if min_interval_ms == 0 {
+            return PolicySendGate::Allowed;
+        }
+        let Some(&prev) = self.last_sent.get(device_id) else {
+            return PolicySendGate::Allowed;
+        };
+        let elapsed = now_mono_ms.saturating_sub(prev);
+        if elapsed >= min_interval_ms {
+            PolicySendGate::Allowed
+        } else {
+            PolicySendGate::RateLimited { remaining_ms: min_interval_ms.saturating_sub(elapsed) }
+        }
+    }
+
+    fn record_sent(&mut self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) {
+        if let Some(slot) = self.last_sent.get_mut(device_id) {
+            *slot = now_mono_ms;
+            return;
+        }
+        if self.last_sent.len() >= self.capacity {
+            self.last_sent.retain(|_, &mut prev| now_mono_ms.saturating_sub(prev) < min_interval_ms);
+        }
+        if self.last_sent.len() >= self.capacity
+            && let Some(evict_key) = self.last_sent.iter().min_by_key(|&(_, &ts)| ts).map(|(k, _)| k.clone())
+        {
+            let _ = self.last_sent.remove(&evict_key);
+        }
+        self.last_sent.insert(device_id.clone(), now_mono_ms);
+    }
+}
+
 struct RegistryInner {
     next_generation: u64,
     active: HashMap<Id, LiveEntry>,
     superseded: HashMap<Id, Vec<SupersededEntry>>,
     by_tenant: HashMap<Id, HashSet<Id>>,
     replacements: ReplacementTracker,
+    policy_sends: PolicySendTracker,
 }
 
 /// Process-wide in-memory registry of live and displaced agent channels.
@@ -329,6 +391,34 @@ impl ChannelRegistry {
                     rapid_replace_limit,
                     rapid_replace_entries,
                 ),
+                policy_sends: PolicySendTracker::new(rapid_replace_entries),
+            }),
+        })
+    }
+
+    /// Creates an empty registry with an explicit bound on the `policy.set` rate-limit tracker (`PR-175`,
+    /// `MT-115`).
+    #[must_use]
+    pub fn with_policy_tracker_capacity(
+        outbound_capacity: usize,
+        rapid_replace_window_ms: u64,
+        rapid_replace_limit: u32,
+        rapid_replace_entries: usize,
+        policy_tracker_entries: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            outbound_capacity: outbound_capacity.max(1),
+            inner: Mutex::new(RegistryInner {
+                next_generation: 0,
+                active: HashMap::new(),
+                superseded: HashMap::new(),
+                by_tenant: HashMap::new(),
+                replacements: ReplacementTracker::new(
+                    rapid_replace_window_ms,
+                    rapid_replace_limit,
+                    rapid_replace_entries,
+                ),
+                policy_sends: PolicySendTracker::new(policy_tracker_entries),
             }),
         })
     }
@@ -352,6 +442,7 @@ impl ChannelRegistry {
         let (outbound_tx, outbound_rx) = mpsc::channel(self.outbound_capacity);
         let signal = ChannelSignal::new();
         let job_wake = Arc::new(Notify::new());
+        let policy_wake = Arc::new(Notify::new());
         let tenant_id = scope.tenant().clone();
 
         let entry = LiveEntry {
@@ -365,6 +456,7 @@ impl ChannelRegistry {
             outbound: outbound_tx,
             signal: signal.clone(),
             job_wake: job_wake.clone(),
+            policy_wake: policy_wake.clone(),
             busy_until: None,
             journal_full_until: None,
             replay_sent: false,
@@ -394,7 +486,7 @@ impl ChannelRegistry {
         });
 
         drop(inner);
-        (outbound_rx, signal, job_wake, RegisteredChannel { generation, displaced })
+        (outbound_rx, signal, job_wake, RegisteredChannel { generation, policy_wake, displaced })
     }
 
     /// Marks `hello` as received and stores the negotiated feature intersection on the active connection
@@ -607,6 +699,38 @@ impl ChannelRegistry {
         true
     }
 
+    /// Wakes `device_id`'s live connection to evaluate policy delivery if it has completed `hello`
+    /// (`PR-95`, `MT-115`; gated on `hello_received` only, independent of optional features).
+    pub fn wake_policy(&self, device_id: &Id) {
+        let wake = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.active.get(device_id).filter(|entry| entry.hello_received).map(|entry| entry.policy_wake.clone())
+        };
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
+    }
+
+    /// Checks whether `device_id` may be sent a `policy.set` frame right now under `PR-95`'s 1-per-minute
+    /// rate limit (`PR-175` item 3).
+    #[must_use]
+    pub fn check_policy_send(&self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) -> PolicySendGate {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).policy_sends.check(
+            device_id,
+            now_mono_ms,
+            min_interval_ms,
+        )
+    }
+
+    /// Records that a `policy.set` frame was just sent to `device_id` at `now_mono_ms` (`PR-95`, `PR-175`).
+    pub fn record_policy_sent(&self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).policy_sends.record_sent(
+            device_id,
+            now_mono_ms,
+            min_interval_ms,
+        );
+    }
+
     /// Marks the currently active connection for `device_id` to replay unacknowledged `sent` offers and wakes
     /// it if it has already completed `hello` with `job.start-grant`.
     ///
@@ -765,7 +889,8 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::Error(_)
         | ServerFrame::JobStartGrant(_)
         | ServerFrame::JobStartRefusal(_)
-        | ServerFrame::InventoryAck(_) => true,
+        | ServerFrame::InventoryAck(_)
+        | ServerFrame::PolicyReportAck(_) => true,
         ServerFrame::JobOffer(_)
         | ServerFrame::JobOutputAck(_)
         | ServerFrame::JobResultAck(_)

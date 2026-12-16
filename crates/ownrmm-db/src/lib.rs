@@ -27,6 +27,7 @@ mod listen;
 pub mod maintenance;
 mod migrate;
 pub mod platform;
+mod policy;
 pub mod recovery;
 mod roles;
 mod scope;
@@ -79,6 +80,11 @@ pub use migrate::{
     migrate_with_lock_timeout, migration_versions,
 };
 pub use platform::PlatformTx;
+pub use policy::{
+    CascadeLayerRow, CommitPolicyReportInput, CommitPolicyReportOutcome, CompiledPolicyRow, DevicePolicyCascade,
+    DevicePolicyDeliveryState, PolicyTarget, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, SaveCompiledPolicyInput,
+    SaveCompiledPolicyOutcome, StoredComplianceSetting, StoredPolicyReport, TagCascadeLayerRow,
+};
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,

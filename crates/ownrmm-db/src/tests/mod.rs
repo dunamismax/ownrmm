@@ -16,6 +16,7 @@ mod operators;
 mod output_retention;
 mod paths;
 mod platform;
+mod policy;
 mod queue;
 mod recovery;
 mod upgrade;
@@ -39,6 +40,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_inventory_current",
     "device_inventory_history",
     "device_keys",
+    "device_policy_reports",
     "device_tags",
     "devices",
     "enrollment_tokens",
@@ -290,8 +292,14 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
          INSERT INTO app.compiled_policies
                  (id, tenant_id, device_id, version, sha256, document, global_policy_version,
                   builtin_policy_version, compiled_at)
-             VALUES ('{compiled}', '{tenant}', '{device}', 1, decode(repeat('{n}c', 32), 'hex'), '\\x7b7d', 0, 0,
+             VALUES ('{compiled}', '{tenant}', '{device}', 1, decode(repeat('{n}c', 32), 'hex'), '\\x7b7d', 0, 1,
                      now());
+         INSERT INTO app.device_policy_reports
+                 (id, tenant_id, device_id, family, report_id, sequence, schema_version, policy_sha256, summary,
+                  collected_at, time_source, received_at)
+             VALUES ('{policy_report}', '{tenant}', '{device}', 'defender', '{policy_report_id}', 1, '1.0',
+                     decode(repeat('{n}c', 32), 'hex'), '{{\"running_mode\":\"active\",\"signature_never_updated\":false}}',
+                     now(), 'server_estimate', now());
          INSERT INTO app.compliance (id, tenant_id, device_id, family, setting, state, reported_at)
              VALUES ('{compliance}', '{tenant}', '{device}', 'defender', 'realtime_protection', 'compliant', now());
          INSERT INTO app.patch_status (id, tenant_id, device_id, update_id, state, reported_at)
@@ -340,6 +348,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         inv_current = t(0x16),
         inv_history = t(0x17),
         inv_software = t(0x18),
+        policy_report = t(0x19),
+        policy_report_id = t(0x1a),
     );
     must(admin, &sql).await;
 }

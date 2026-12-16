@@ -1,0 +1,60 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.revoked_at IS NOT NULL AS \"revoked!\",\n                      d.policy_hello_sha256,\n                      d.policy_refused_sha256,\n                      c.sha256 AS \"compiled_sha256?\"\n               FROM app.devices AS d\n               LEFT JOIN app.compiled_policies AS c\n                 ON c.tenant_id = d.tenant_id AND c.device_id = d.id\n               WHERE d.tenant_id = $1 AND d.id = $2\n               FOR NO KEY UPDATE OF d",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "policy_hello_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_hello_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_refused_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_refused_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "compiled_sha256?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "sha256"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "cd3c4447157aa51dcd31b274d2eb741f91367a10d672aa54d44e016ae46d9ace"
+}

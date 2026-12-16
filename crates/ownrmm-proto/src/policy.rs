@@ -922,8 +922,8 @@ pub fn asr_rule_by_guid(guid: &str) -> Option<&'static AsrRuleSpec> {
     ASR_RULES.iter().find(|rule| rule.guid == guid)
 }
 
-/// Which Defender exclusion set an entry belongs to (`DF-30`, `PR-170`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Which Defender exclusion set an entry belongs to (`DF-30`, `PR-170`, `PR-173`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExclusionKind {
     /// `exclusion_paths`.
     Path,
@@ -935,6 +935,36 @@ pub enum ExclusionKind {
     IpAddress,
     /// `asr_exclusions` or `asr_rule_exclusions`.
     AsrPath,
+}
+
+impl ExclusionKind {
+    /// All five exclusion kinds in canonical order.
+    pub const ALL: [Self; 5] = [Self::Path, Self::Extension, Self::Process, Self::IpAddress, Self::AsrPath];
+
+    /// Canonical wire key used in policy documents and `policy.report` (`PR-170`, `PR-173`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Path => "exclusion_paths",
+            Self::Extension => "exclusion_extensions",
+            Self::Process => "exclusion_processes",
+            Self::IpAddress => "exclusion_ip_addresses",
+            Self::AsrPath => "asr_exclusions",
+        }
+    }
+
+    /// Parses one of the five canonical exclusion kind wire keys (`PR-173`).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "exclusion_paths" => Some(Self::Path),
+            "exclusion_extensions" => Some(Self::Extension),
+            "exclusion_processes" => Some(Self::Process),
+            "exclusion_ip_addresses" => Some(Self::IpAddress),
+            "asr_exclusions" => Some(Self::AsrPath),
+            _ => None,
+        }
+    }
 }
 
 /// Validates one exclusion entry against `DF-30` and `PR-170`.

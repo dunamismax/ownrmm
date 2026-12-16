@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n                     SET reported_policy_sha256 = $3\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ccaacf46d61c7a71c70c1ec8269d6dd066b9cb958f865263139c414540ff895"
+}

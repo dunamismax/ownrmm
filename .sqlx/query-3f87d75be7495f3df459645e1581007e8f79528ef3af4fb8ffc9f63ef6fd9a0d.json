@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.global_policy_version,\n                      s.builtin_policy_version,\n                      g.id AS \"global_policy_id?\",\n                      g.version AS \"global_doc_version?\",\n                      g.document::text AS \"global_document_json?\"\n               FROM app.platform_state AS s\n               LEFT JOIN app.global_policies AS g ON g.family = $1\n               WHERE s.singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "global_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "builtin_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "builtin_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "global_policy_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_policies",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "global_doc_version?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "global_policies",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "global_document_json?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "3f87d75be7495f3df459645e1581007e8f79528ef3af4fb8ffc9f63ef6fd9a0d"
+}

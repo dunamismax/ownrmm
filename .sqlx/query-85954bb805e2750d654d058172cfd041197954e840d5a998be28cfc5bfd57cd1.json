@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.compliance\n                       (id, tenant_id, device_id, family, setting, state, reason, owner, desired, actual,\n                        unmet_dependencies, policy_sha256, report_sequence, collected_at, time_source, reported_at)\n                   SELECT u.id, $1, $2, $3, u.setting, u.state, u.reason, u.owner,\n                          u.desired::jsonb, u.actual::jsonb, u.unmet_deps::jsonb,\n                          $4, $5,\n                          timezone('UTC', 'epoch'::timestamp\n                              + make_interval(days => ($6::bigint / 86400000)::integer)\n                              + ($6::bigint % 86400000) * interval '1 millisecond'),\n                          $7,\n                          timezone('UTC', 'epoch'::timestamp\n                              + make_interval(days => ($8::bigint / 86400000)::integer)\n                              + ($8::bigint % 86400000) * interval '1 millisecond')\n                   FROM unnest(\n                       $9::uuid[], $10::text[], $11::text[], $12::text[], $13::text[],\n                       $14::text[], $15::text[], $16::text[]\n                   ) AS u(id, setting, state, reason, owner, desired, actual, unmet_deps)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "85954bb805e2750d654d058172cfd041197954e840d5a998be28cfc5bfd57cd1"
+}

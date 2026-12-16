@@ -32,6 +32,7 @@ pub mod json;
 pub mod limits;
 pub mod manifest;
 pub mod policy;
+pub mod policy_report;
 pub mod sign;
 pub mod webauthn;
 

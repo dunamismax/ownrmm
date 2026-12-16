@@ -14,6 +14,7 @@ use ownrmm_proto::policy::{
     AsrRuleMode, CloudBlockLevel, CompiledDefenderSettings, ExclusionKind, MergedScalar, MergedSet, PolicyLevel,
     PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, ServerPrimaryAntivirus, Toggle, asr_rule_by_guid,
 };
+pub use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, PolicyOwner};
 
 use crate::applicability::{
     ASR_RULE_WMI_PERSISTENCE, Applicability, DeviceProfile, NotApplicableReason, WINDOWS_10_1903_BUILD,
@@ -29,47 +30,6 @@ pub const ASR_WARN_MIN_ENGINE: (u32, u32, u32, u32) = (1, 1, 17400, 5);
 pub const SIGNATURE_ALERT_GRACE_MS: u64 = 4 * 60 * 60 * 1_000;
 /// `ManagedDefenderProductType` value indicating Configuration Manager (`DF-22`, §3).
 pub const MANAGED_DEFENDER_CONFIGMGR: u32 = 7;
-
-/// All nine `DF-56` per-setting compliance states, ordered in exact `DF-56` precedence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ComplianceState {
-    /// Machine cannot have this setting (`DF-2`, `DF-7`, `DF-24`, `DF-29`, `MT-59`, `MT-61`).
-    NotApplicable,
-    /// Agent is holding back on purpose (`DF-19`, `DF-22`, `DF-60`).
-    NotEnforced,
-    /// Defender is not active and no other antivirus accounts for it (`DF-46`).
-    DefenderOff,
-    /// Another authority owns the setting (`DF-39`, `DF-37`, `DF-46`, `DF-53`, `DF-60`).
-    ManagedElsewhere,
-    /// Exclusions cannot be read (`DF-36`).
-    NotAuditable,
-    /// Value could not be read or is unknown to this baseline (`DF-10`, `DF-16`).
-    Error,
-    /// Value matches policy, or is stronger than a `builtin` floor (`DF-61`).
-    Compliant,
-    /// Value differed, agent wrote it, and read-back held (`DF-53`, `DF-56`).
-    Repaired,
-    /// Value differs and needs writing (pre-write diff) or write failed (post-write report, `DF-56`).
-    Drift,
-}
-
-impl ComplianceState {
-    /// Canonical wire string (`DF-56`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NotApplicable => "not_applicable",
-            Self::NotEnforced => "not_enforced",
-            Self::DefenderOff => "defender_off",
-            Self::ManagedElsewhere => "managed_elsewhere",
-            Self::NotAuditable => "not_auditable",
-            Self::Error => "error",
-            Self::Compliant => "compliant",
-            Self::Repaired => "repaired",
-            Self::Drift => "drift",
-        }
-    }
-}
 
 /// Why the agent deliberately held back from enforcing a setting (`DF-56`, `DF-19`, `DF-22`, `DF-60`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,38 +50,6 @@ impl NotEnforcedReason {
             Self::ServerAntivirusUndeclared => "server_antivirus_undeclared",
             Self::ServerOptIn => "server_opt_in",
             Self::ConfigurationManager => "configuration_manager",
-        }
-    }
-}
-
-/// Authority that owns a setting instead of OwnRMM (`DF-39`, `DF-46`, `DF-53`, `DF-59`, `DF-60`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PolicyOwner {
-    /// Another active or declared third-party antivirus owns protection (`DF-46`, `DF-60`).
-    OtherAntivirus,
-    /// `ControlledConfigurationState` enforces configuration protection (`DF-39` check 2).
-    ControlledConfiguration,
-    /// Setting exists under `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender` (`DF-39` check 3, `DF-37`, `DF-59`).
-    GroupPolicy,
-    /// Tamper Protection rejected a write on a tamper-protected setting (`DF-39` check 4).
-    TamperProtection,
-    /// Intune / Configuration Manager / `Policy Manager` MDM key owns the setting (`DF-39` check 5).
-    Mdm,
-    /// Unexplained reversion or flapping suppression (`DF-39` check 6, `DF-53`, `DF-59`).
-    Unknown,
-}
-
-impl PolicyOwner {
-    /// Canonical wire string (`DF-39`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OtherAntivirus => "other_antivirus",
-            Self::ControlledConfiguration => "controlled_configuration",
-            Self::GroupPolicy => "group_policy",
-            Self::TamperProtection => "tamper_protection",
-            Self::Mdm => "mdm",
-            Self::Unknown => "unknown",
         }
     }
 }
@@ -205,17 +133,6 @@ pub enum UnmetDependency {
         /// Engine version read from `MSFT_MpComputerStatus`, if any.
         actual: Option<String>,
     },
-}
-
-/// Defender's classified running mode (`DF-12`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DefenderRunningMode {
-    /// `AMRunningMode == "Normal"` (or `EDR Block Mode` with `ForceDefenderPassiveMode == 0`) and service enabled.
-    Active,
-    /// `Passive`, `Passive mode`, `SxS Passive Mode`, or `EDR Block Mode` without `ForceDefenderPassiveMode == 0`.
-    Passive,
-    /// Disabled, service off, missing, or unknown running mode (`DF-12`).
-    Off,
 }
 
 /// Classifies `MSFT_MpComputerStatus` running mode per `DF-12`.

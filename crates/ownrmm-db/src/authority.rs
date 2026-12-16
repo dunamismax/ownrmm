@@ -78,8 +78,6 @@ pub(crate) enum Place {
     Job,
     /// 13: a site of a tenant (MT-105).
     Site,
-    /// 13: an alert of a tenant (PR-160, MT-105).
-    Alert,
     /// 13: a script in a tenant's library (MT-95, MT-99).
     TenantScript,
     /// 13: a version of a tenant's library script (MT-95, MT-99).
@@ -91,6 +89,17 @@ pub(crate) enum Place {
     /// 13: a device's inventory rows (`device_inventory_current`, `device_inventory_history`,
     /// `device_installed_software`), always taken after `Device` at place 11 (MT-95, MT-109).
     DeviceInventory,
+    /// 13: a tenant policy (`policies`, MT-95, MT-114).
+    Policy,
+    /// 13: a tenant policy assignment (`policy_assignments`, MT-95, MT-114).
+    PolicyAssignment,
+    /// 13: a device's compiled effective policy (`compiled_policies`, MT-95, MT-114).
+    CompiledPolicy,
+    /// 13: a device's policy compliance and report rows (`device_policy_reports`, `compliance`, MT-95, MT-114).
+    Compliance,
+    /// 13: an alert of a tenant (PR-160, MT-105, MT-114; last among place-13 variants so compliance/report
+    /// transactions can upsert alerts after `Compliance`).
+    Alert,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
     /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
@@ -150,7 +159,11 @@ impl Held {
             | Place::Alert
             | Place::TenantScript
             | Place::TenantScriptVersion
-            | Place::DeviceInventory => !self.has_exclusive_tenant(),
+            | Place::DeviceInventory
+            | Place::Policy
+            | Place::PolicyAssignment
+            | Place::CompiledPolicy
+            | Place::Compliance => !self.has_exclusive_tenant(),
             _ => false,
         }
     }
@@ -652,11 +665,16 @@ mod tests {
             Place::Device,
             Place::Job,
             Place::Site,
-            Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,
             Place::GlobalScript,
             Place::GlobalScriptVersion,
+            Place::DeviceInventory,
+            Place::Policy,
+            Place::PolicyAssignment,
+            Place::CompiledPolicy,
+            Place::Compliance,
+            Place::Alert,
             Place::OperatorAddress,
             Place::TenantHead,
             Place::PlatformHead,

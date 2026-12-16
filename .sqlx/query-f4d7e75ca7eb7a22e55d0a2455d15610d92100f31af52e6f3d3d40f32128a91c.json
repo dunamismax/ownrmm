@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.policies\n               SET version = version + 1,\n                   document = $3::text::jsonb,\n                   updated_by = $4,\n                   updated_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n               WHERE tenant_id = $1 AND id = $2\n               RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "policies",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f4d7e75ca7eb7a22e55d0a2455d15610d92100f31af52e6f3d3d40f32128a91c"
+}

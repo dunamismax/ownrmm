@@ -14,6 +14,22 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-16 (`P2.4a` closed)
+
+- [x] **P2.4a · Persist and deliver policy** · Track P, D, S · Depends on: P2.1 (closed)
+  - Spec: TM-19, TM-20, TM-39, TM-40, TM-52; PR-92 to PR-96, PR-146, PR-149; MT-59, MT-95, MT-96; DF-41, DF-61. Touches: policy storage, channel, report API.
+  - [x] Specify the policy report and its acknowledgement before building them. First write a test that shows the existing database constraint, which allows six compliance values, rejects DF-56 states such as `not_enforced` and `drift`. Then add a forward migration, and show that all nine DF-56 states are stored and read back unchanged. The migration preserves historical values explicitly. Tests cover compiling on assignment, a changed hash, an incompatible family, a stale acknowledgement, and a reconnect through the real agent channel.
+  - Evidence: Specified `PR-173`–`PR-177` in [docs/spec/protocol.md](docs/spec/protocol.md) and `MT-113`–`MT-115` + `MT-9` in [docs/spec/multi-tenancy.md](docs/spec/multi-tenancy.md) after a fresh-context Q-87 second reading (15 findings incorporated), implemented `ownrmm-proto::policy_report` (`policy.report.v1`, 2 fuzz seeds), forward migration `0010_policy_delivery.sql` (proved pre-`0010` 6-value `compliance_state` rejects `not_enforced`/`defender_off`/`not_auditable`/`drift`, explicit `'drifted'` -> `'drift'` and `'managed_elsewhere'` -> `owner='unknown'` preservation, all 9 `DF-56` states round-tripped, `app.device_policy_reports` with RLS, `MT-114` place-13 lock order, refreshed `.sqlx/`), and `ownrmm-server` compilation, rate-limited `policy.set`/`policy.ack`, and `policy.report.v1` ingestion (`docs/schema.md`, `docs/security.md`). Owner's Mac, PostgreSQL 18.7 (`OWNRMM_TEST_DATABASE_REQUIRED=1`): `cargo fmt --check`, workspace + `ownrmm-proto --all-features` clippy, `./scripts/check-workspace.sh`, `./scripts/sqlx-prepare.sh --check`, `./scripts/check-windows-agent.sh`, `cargo test --workspace --locked` (`740 passed, 0 failed, 5 ignored`, incl. 6 real-socket suites in `ownrmm-server/src/tests/policy.rs`), `1,106,303` `cargo +nightly fuzz` `decode` runs (`181 s`, load `4.59`, `0` crashes), `generate-typescript` 0-byte diff, and `web/` gate (`pnpm check`/`lint`/`test` 112/112/`build` + 31/31 Chromium `e2e`).
+
+## Handoff moved from `BUILD.md` on 2026-12-16 (after `P2.4a` closed)
+
+**2026-12-16 · Track W, O · Fixed Svelte 5 `<input type="number">` `.trim()` bug across all console forms (`acb6749`), verified 5-browser CI (`49852510938`), and deployed live to `ubuntu-vm` (`Q-7`).**
+
+- Audited every `<input type="number">` and `bind:value` across `web/src/`: besides `/scripts` (`draftTimeoutS`, `draftOutputCap`, parameter `min`/`max`/`maxLen`, `runTimeoutOverride`, `runOutputCapOverride`, `runExpiresInS`), `/jobs` ad-hoc runner (`adHocTimeoutS`, `adHocOutputCap`, `adHocExpiresInS`) had the exact same Svelte 5 number-binding bug, and clearing required output caps coerced `""` to `0`.
+- Added shared `NumericInputValue` (`string | number | null | undefined`) and `parseBoundedIntegerInput` in `web/src/lib/console/format.ts`, wired it across `/scripts`, `/jobs`, and `/sites`, wrote failing-first Vitest (`format.spec.ts`) and Playwright regressions (`jobs-flows.e2e.ts` + real-server `jobs-server.e2e.ts`), and restored `60` s / `65536` B in [docs/lab-walkthrough.md](docs/lab-walkthrough.md) Step 5.1.
+- Local gate passed (`pnpm check`, `pnpm lint`, `pnpm test`, `pnpm build`, 31/31 Chromium `pnpm e2e`, and 190/190 5-browser `pnpm e2e:server`); GitHub Actions CI `49852510938` passed green (`Web gate` + 5-browser `Console against a real server`).
+- Deployed `acb6749` live to `ubuntu-vm` (`deploy/update.sh prepare` + locked `cutover`, pre-migration snapshot `3 chains, 0 broken`, isolated candidate verified on `4400`/`4401`): live operator `GET /healthz` reports `acb6749` (`database: ok`), agent `/healthz` answers `404`, `caddy validate` passed, and `12/12` neighboring sites remain healthy. **Next:** `P2.1a` (Track `P`) once owner approves starting Phase 2 while `P1.6h` awaits physical ACPI sleep/hibernate.
+
 ## Step moved from `BUILD.md` on 2026-12-16 (`P2.1` closed)
 
 - [x] **P2.1 · `ownrmm-policy`: the cascade and the diff** · Track P · Depends on: P2.1a (closed)

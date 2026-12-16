@@ -1,0 +1,111 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      report_id,\n                      sequence,\n                      schema_version,\n                      policy_sha256,\n                      summary::text AS \"summary_json!\",\n                      (extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                      time_source,\n                      (extract(epoch FROM received_at) * 1000)::bigint AS \"received_at_ms!\"\n               FROM app.device_policy_reports\n               WHERE tenant_id = $1 AND device_id = $2 AND family = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "report_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "report_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "schema_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "schema_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "policy_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "policy_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "summary_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "collected_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "time_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "received_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "fee39b8c8f3dd200db45576ae74b123a3a34e22d75c51452ebcb67da06e8d13f"
+}

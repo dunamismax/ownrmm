@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.compliance WHERE tenant_id = $1 AND device_id = $2 AND family = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e5f4537aec5def7b723ee7d5d7b334514cb6963a38e220ffbc1013ce09c61d99"
+}

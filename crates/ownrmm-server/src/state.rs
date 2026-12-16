@@ -21,6 +21,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
+use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::sign::PublicKey;
 
 use crate::client::{ProxyMark, Salt};
@@ -175,6 +176,11 @@ pub struct Bounds {
     pub channel_frame_bytes_to_server: usize,
     /// Maximum outbound frame size from server to agent after `welcome` (protocol section 16: 1 MiB).
     pub channel_frame_bytes_to_agent: usize,
+    /// Minimum interval between `policy.set` frames sent to one device across connections (`PR-95`,
+    /// `PR-175`, protocol section 16: 60 seconds).
+    pub policy_set_min_interval: Duration,
+    /// Maximum devices remembered in the in-memory `policy.set` rate-limit tracker (`PR-175`, `MT-115`: 65,536).
+    pub policy_set_tracker_entries: usize,
     /// Optional v1 features advertised by this server in `welcome.features` (PR-122, PR-149).
     pub channel_features: &'static [&'static str],
     /// The most upgraded connections on the agent listener that may be short of that at once. When one more
@@ -403,7 +409,9 @@ impl Default for Bounds {
             channel_write_timeout: Duration::from_secs(5),
             channel_frame_bytes_to_server: FRAME_BYTES_TO_SERVER,
             channel_frame_bytes_to_agent: FRAME_BYTES_TO_AGENT,
-            channel_features: &[START_GRANT_FEATURE, INVENTORY_FEATURE],
+            policy_set_min_interval: Duration::from_secs(60),
+            policy_set_tracker_entries: 65_536,
+            channel_features: &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
@@ -724,11 +732,12 @@ impl AppState {
             handshake_dummy_key,
             handshake_failures_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             handshake_failures_logged_ms: AtomicU64::new(0),
-            channels: ChannelRegistry::new(
+            channels: ChannelRegistry::with_policy_tracker_capacity(
                 bounds.channel_outbound_queue,
                 u64::try_from(bounds.channel_rapid_replace_window.as_millis()).unwrap_or(600_000),
                 bounds.channel_rapid_replace_limit,
                 bounds.channel_rapid_replace_entries,
+                bounds.policy_set_tracker_entries,
             ),
             presence: PresenceTracker::new(bounds.presence_flush_interval, bounds.presence_batch_max),
             scheduler: JobScheduler::new(),
@@ -858,7 +867,9 @@ mod tests {
             (bounds.channel_frame_bytes_to_server, bounds.channel_frame_bytes_to_agent),
             (256 * 1024, 1024 * 1024)
         );
-        assert_eq!(bounds.channel_features, &[START_GRANT_FEATURE, INVENTORY_FEATURE]);
+        assert_eq!(bounds.channel_features, &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE]);
+        assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));
+        assert_eq!(bounds.policy_set_tracker_entries, 65_536);
         assert_eq!(bounds.agent_body_bytes, 8 * 1024);
         assert_eq!(bounds.operator_body_bytes, 512 * 1024);
         assert_eq!(bounds.route_body_bytes, 64 * 1024);

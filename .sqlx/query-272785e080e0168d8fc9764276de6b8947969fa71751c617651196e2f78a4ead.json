@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n             SET policy_lease_until = NULL\n             WHERE tenant_id = $1 AND id = $2 AND policy_lease_until IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "272785e080e0168d8fc9764276de6b8947969fa71751c617651196e2f78a4ead"
+}

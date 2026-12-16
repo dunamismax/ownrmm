@@ -1,0 +1,1007 @@
+//! Real-socket end-to-end integration tests for `P2.4a`: policy compilation on assignment and update,
+//! changed-hash vs unchanged-hash delivery, `policy.set` per-device rate limit + deferred retry timer,
+//! incompatible family omission (`PR-108`, `PR-149`), refusal suppression across reconnects until policy
+//! or hello fingerprint change (`PR-93`, `PR-95`, `PR-175`), stale `policy.ack` handling (`PR-94`,
+//! `PR-175`), reconnect & heartbeat delivery, `policy.report` / `policy.report_ack` ingestion with all 9
+//! `DF-56` states (`PR-173`, `PR-174`, `PR-176`), and bidirectional peer compatibility (`PR-120` to
+//! `PR-124`, `PR-149`, `PR-177`).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use ownrmm_db::{Hold, PolicyTarget, TenantScope};
+use ownrmm_proto::channel::{AgentFrame, ErrorFrame, PolicyAck, PolicyRefusal, PolicySet, SUBPROTOCOL_V1, ServerFrame};
+use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
+use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryTimeSource};
+use ownrmm_proto::job::START_GRANT_FEATURE;
+use ownrmm_proto::json::Value;
+use ownrmm_proto::policy::{
+    CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY, DefenderPolicyDocument, ProtectionMode, ScalarOverride,
+    SchemaVersion,
+};
+use ownrmm_proto::policy_report::{
+    ComplianceState, DefenderReportObservation, DefenderRunningMode, POLICY_REPORT_FEATURE, PolicyOwner, PolicyReport,
+    PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason, PolicySettingReport, dependency_code,
+};
+use ownrmm_proto::sign::SigningKey;
+
+use super::authority::until;
+use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_heartbeat, sample_hello};
+use super::world::World;
+use super::*;
+use crate::entropy::new_id;
+use crate::policy::{assign_policy_and_compile, update_policy_and_compile};
+use crate::state::Listener;
+
+fn defender_hello(
+    features: &[&str],
+    schemas: BTreeMap<String, u16>,
+    policy_sha256: Option<Sha256Hex>,
+) -> ownrmm_proto::channel::Hello {
+    let mut h = sample_hello(features);
+    h.policy_schemas = schemas;
+    h.policy_sha256 = policy_sha256;
+    h
+}
+
+/// Deterministic barrier: sends a WebSocket Ping and asserts the next frame from the server is the matching
+/// Pong (proving no unexpected protocol frame like `policy.set` or `error` was queued before the server
+/// processed the Ping in `run_established`).
+async fn assert_no_pending_server_frame(ws: &mut TestWsClient) {
+    ws.send_ping(b"sync").await;
+    match ws.recv().await {
+        ClientWsEvent::Pong(payload) => assert_eq!(payload, b"sync"),
+        other => panic!("expected Pong(sync) with no pending server frame, got {other:?}"),
+    }
+}
+
+async fn send_heartbeat_and_read_ack(ws: &mut TestWsClient, seq: &mut u64, hb: ownrmm_proto::channel::Heartbeat) {
+    let sent_seq = *seq;
+    *seq += 1;
+    ws.send_agent_frame(sent_seq, None, AgentFrame::Heartbeat(hb)).await;
+    let framed = ws.recv_server_frame().await;
+    assert_eq!(framed.re, Some(sent_seq), "heartbeat.ack must carry re == heartbeat seq");
+    assert!(matches!(framed.frame, ServerFrame::HeartbeatAck(_)), "expected HeartbeatAck, got {:?}", framed.frame);
+}
+
+async fn recv_policy_set(ws: &mut TestWsClient) -> PolicySet {
+    let framed = ws.recv_server_frame().await;
+    assert_eq!(framed.re, None, "policy.set is unsolicited and must omit re");
+    match framed.frame {
+        ServerFrame::PolicySet(set) => set,
+        other => panic!("expected PolicySet, got {other:?}"),
+    }
+}
+
+async fn send_report_and_read_ack(ws: &mut TestWsClient, seq: &mut u64, report: PolicyReport) -> PolicyReportAck {
+    let sent_seq = *seq;
+    *seq += 1;
+    ws.send_agent_frame(sent_seq, None, AgentFrame::PolicyReport(Box::new(report))).await;
+    let framed = ws.recv_server_frame().await;
+    assert_eq!(framed.re, Some(sent_seq), "policy.report_ack must carry re == report seq");
+    match framed.frame {
+        ServerFrame::PolicyReportAck(ack) => ack,
+        other => panic!("expected PolicyReportAck, got {other:?}"),
+    }
+}
+
+fn sample_defender_observation() -> DefenderReportObservation {
+    DefenderReportObservation {
+        running_mode: DefenderRunningMode::Active,
+        raw_running_mode: Some("Normal".to_owned()),
+        disable_antispyware_gpo: Some(false),
+        tamper_protected: Some(true),
+        tamper_protection_source: Some("ATP".to_owned()),
+        signature_age_hours: Some(1),
+        signature_never_updated: false,
+        signature_version: Some("1.421.100.0".to_owned()),
+        product_version: Some("4.18.25010.11".to_owned()),
+        engine_version: Some("1.1.25010.7".to_owned()),
+        managed_defender_product_type: Some(6),
+        controlled_configuration_state: None,
+        security_center_available: Some(true),
+        registered_antivirus: Vec::new(),
+        unmanaged_asr_rules: BTreeMap::new(),
+        unlisted_exclusions: BTreeMap::new(),
+    }
+}
+
+async fn create_tenant_policy(
+    world: &World,
+    scope: &TenantScope,
+    author: &Id,
+    name: &str,
+    doc: &DefenderPolicyDocument,
+) -> Id {
+    let policy_id = new_id().expect("policy id");
+    let doc_json = String::from_utf8(doc.encode_canonical().expect("encode doc")).expect("utf8");
+    let mut tx = scope.begin(&world.db).await.expect("begin create policy");
+    assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant lock"), Some(false));
+    tx.create_policy(&policy_id, DEFENDER_FAMILY, name, &doc_json, author, world.now_ms())
+        .await
+        .expect("create policy");
+    tx.commit().await.expect("commit policy");
+    policy_id
+}
+
+async fn connect_and_hello(
+    world: &World,
+    device_id: &Id,
+    key: &SigningKey,
+    hello: ownrmm_proto::channel::Hello,
+    expect_policy_report_feature: bool,
+) -> (TestWsClient, u64) {
+    let addr = world.server.address(Listener::Agent);
+    let mut ws = TestWsClient::connect(addr, CLIENT, SUBPROTOCOL_V1).await;
+    let welcome = ws.authenticate(device_id, key, world.now_ms()).await;
+    assert_eq!(
+        welcome.features.contains(&POLICY_REPORT_FEATURE.to_owned()),
+        expect_policy_report_feature,
+        "welcome.features policy.report.v1 mismatch: {:?}",
+        welcome.features
+    );
+    ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(hello))).await;
+    until("hello registered", || {
+        world.state().0.channels.connection_info(device_id).is_some_and(|info| info.hello_received)
+    })
+    .await;
+    (ws, 2)
+}
+
+/// `MT-62`, `PR-92`, `PR-95`, `PR-175`:
+/// - First `hello` compiles the built-in Defender baseline (`v1`) and pushes `policy.set`.
+/// - Assigning a tenant policy (`assign_policy_and_compile`) compiles `v2` (`H2 != H1`), respects the
+///   per-device `policy_set_min_interval`, and automatically delivers `v2` via the deferred retry timer
+///   once the interval expires without needing a heartbeat.
+/// - Updating the policy to an identical effective document keeps `version == 2` and pushes nothing.
+/// - Updating the policy to a new effective document compiles `v3` (`H3 != H2`) and delivers it live.
+#[test]
+fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_retry() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { policy_set_min_interval: Duration::from_millis(350), ..quick_bounds() };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Clinic").await;
+        let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x11).await;
+        let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("found");
+
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+        let (mut ws, mut seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), None),
+            true,
+        )
+        .await;
+
+        // 1. Built-in baseline delivered on initial hello (`v1`).
+        let set1 = recv_policy_set(&mut ws).await;
+        let compiled1 =
+            CompiledPolicyDocument::decode_policy_set(&set1, &device_id, &schemas).expect("decode compiled policy v1");
+        assert!(matches!(compiled1.families.get(DEFENDER_FAMILY), Some(CompiledFamily::Defender { .. })));
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        // 2. Assign tenant policy strengthening `pua_protection` -> Block. Immediately inside the 350ms
+        // rate-limit window, so `policy.set` must be deferred and then arrive automatically without a heartbeat.
+        let doc2 = DefenderPolicyDocument {
+            pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+            ..DefenderPolicyDocument::default()
+        };
+        let policy_id = create_tenant_policy(&world, &scope, &admin.id, "Clinic Baseline", &doc2).await;
+
+        let assign_start = std::time::Instant::now();
+        let summary = assign_policy_and_compile(
+            &world.state().0,
+            &scope,
+            &policy_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Tenant,
+            &admin.id,
+        )
+        .await
+        .expect("assign and compile");
+        assert_eq!(summary.compiled_devices, vec![device_id.clone()]);
+        assert_eq!(summary.changed_devices, vec![device_id.clone()]);
+
+        let set2 = recv_policy_set(&mut ws).await;
+        assert_ne!(set2.sha256, set1.sha256, "changed effective policy must change sha256");
+        // Deferred retry must not have fired immediately (must wait out the 350ms min interval minus setup time).
+        assert!(
+            assign_start.elapsed() >= Duration::from_millis(150),
+            "expected deferred retry to respect rate limit, elapsed={:?}",
+            assign_start.elapsed()
+        );
+        let compiled2 =
+            CompiledPolicyDocument::decode_policy_set(&set2, &device_id, &schemas).expect("decode compiled policy v2");
+        let Some(CompiledFamily::Defender { settings, .. }) = compiled2.families.get(DEFENDER_FAMILY) else {
+            panic!("expected defender family in compiled v2");
+        };
+        assert_eq!(settings.pua_protection.value, ownrmm_proto::policy::PolicyValue::Known(ProtectionMode::Block));
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        // 3. Updating an unassigned policy recompiles the tenant's active devices, produces identical canonical
+        // bytes and hash for this device, keeps `version == 2`, and pushes no `policy.set`.
+        let unassigned_id =
+            create_tenant_policy(&world, &scope, &admin.id, "Unassigned", &DefenderPolicyDocument::default()).await;
+        let same_summary = update_policy_and_compile(&world.state().0, &scope, &unassigned_id, &doc2, &admin.id)
+            .await
+            .expect("update unassigned")
+            .expect("policy exists");
+        assert_eq!(same_summary.compiled_devices, vec![device_id.clone()]);
+        assert!(same_summary.changed_devices.is_empty(), "unchanged effective hash must not mark device changed");
+        assert_no_pending_server_frame(&mut ws).await;
+
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            assert_eq!(state.compiled.expect("compiled").version, 2);
+            let _ = tx.rollback().await;
+        }
+
+        // 4. Wait past the 350ms rate limit, update policy to change `network_protection` -> Block -> `v3` live.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut doc3 = doc2;
+        doc3.network_protection = Some(ScalarOverride::unlocked(ProtectionMode::Block));
+        let changed_summary = update_policy_and_compile(&world.state().0, &scope, &policy_id, &doc3, &admin.id)
+            .await
+            .expect("update changed")
+            .expect("policy exists");
+        assert_eq!(changed_summary.changed_devices, vec![device_id.clone()]);
+
+        let set3 = recv_policy_set(&mut ws).await;
+        assert_ne!(set3.sha256, set2.sha256);
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set3.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            assert_eq!(state.compiled.expect("compiled").version, 3);
+            assert_eq!(state.reported_policy_sha256, Some(set3.sha256.0));
+            let _ = tx.rollback().await;
+        }
+
+        drop(ws);
+        world.stop().await;
+    });
+}
+
+/// `PR-93`, `PR-95`, `PR-108`, `PR-149`, `PR-175`:
+/// - An agent advertising no server-supported policy family gets a compiled row with `unsupported_families =
+///   ["defender"]` and receives NO empty `policy.set`.
+/// - Reconnecting with `{"defender": 1}` compiles Defender, clears `unsupported_families`, and delivers `policy.set`.
+/// - Refusing `H1` suppresses resending across heartbeats, identical reconnects, and reconnects that change only
+///   non-fingerprint fields (`hostname`, `timezone`).
+/// - Delivery resumes when either `hello` changes `agent.version` (fingerprint change) OR the compiled policy hash
+///   changes (`H2 != H1`).
+#[test]
+fn pr_93_pr_95_incompatible_family_omits_defender_and_refusal_suppresses_until_change() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { policy_set_min_interval: Duration::from_millis(50), ..quick_bounds() };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Clinic").await;
+        let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x22).await;
+        let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("found");
+
+        // 1. Agent announces only an unknown family -> Defender omitted, no empty policy.set pushed.
+        let other_schemas = BTreeMap::from([("other_family".to_owned(), 1u16)]);
+        let (mut ws, _) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], other_schemas, None),
+            true,
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            let compiled = state.compiled.expect("compiled row recorded for incompatible family");
+            assert_eq!(compiled.unsupported_families, vec![DEFENDER_FAMILY.to_owned()]);
+            let _ = tx.rollback().await;
+        }
+        drop(ws);
+
+        // 2. Reconnect advertising defender v1 -> compiles Defender, clears unsupported_families, delivers policy.set.
+        let def_schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+        let (mut ws, mut seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], def_schemas.clone(), None),
+            true,
+        )
+        .await;
+        let set1 = recv_policy_set(&mut ws).await;
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            assert!(state.compiled.expect("compiled").unsupported_families.is_empty());
+            let _ = tx.rollback().await;
+        }
+
+        // 3. Refuse H1 with UnsupportedSchema -> suppressed across heartbeat, identical reconnect, and hostname/tz change.
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck {
+                sha256: set1.sha256,
+                accepted: false,
+                reason: Some(PolicyRefusal::UnsupportedSchema),
+            }),
+        )
+        .await;
+        seq += 1;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_heartbeat_and_read_ack(&mut ws, &mut seq, sample_heartbeat(world.now_ms())).await;
+        assert_no_pending_server_frame(&mut ws).await;
+        drop(ws);
+
+        // Reconnect with identical hello -> still suppressed.
+        let (mut ws, _) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], def_schemas.clone(), None),
+            true,
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+        drop(ws);
+
+        // Reconnect changing hostname + timezone (NOT in policy_hello_fingerprint) -> still suppressed!
+        let mut cosmetic_hello = defender_hello(&[POLICY_REPORT_FEATURE], def_schemas.clone(), None);
+        cosmetic_hello.hostname = "renamed-workstation".to_owned();
+        cosmetic_hello.timezone.utc_offset_s = 0;
+        let (mut ws, _) = connect_and_hello(&world, &device_id, &key, cosmetic_hello, true).await;
+        assert_no_pending_server_frame(&mut ws).await;
+        drop(ws);
+
+        // 4. Reconnect with upgraded `agent.version` (changes `policy_hello_fingerprint`) -> resumes delivery of H1!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut upgraded_hello = defender_hello(&[POLICY_REPORT_FEATURE], def_schemas.clone(), None);
+        upgraded_hello.agent.version = Version::parse("0.2.0").expect("v");
+        let (mut ws, mut seq) = connect_and_hello(&world, &device_id, &key, upgraded_hello, true).await;
+        let set1_retry = recv_policy_set(&mut ws).await;
+        assert_eq!(set1_retry.sha256, set1.sha256);
+
+        // Refuse H1 again on v0.2.0 -> suppressed again.
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck {
+                sha256: set1.sha256,
+                accepted: false,
+                reason: Some(PolicyRefusal::Invalid),
+            }),
+        )
+        .await;
+        seq += 1;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        // 5. Assign a new policy (H2 != H1) -> refusal of H1 does not suppress H2; H2 is delivered live!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let doc2 = DefenderPolicyDocument {
+            pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+            ..DefenderPolicyDocument::default()
+        };
+        let policy_id = create_tenant_policy(&world, &scope, &admin.id, "P2", &doc2).await;
+        assign_policy_and_compile(
+            &world.state().0,
+            &scope,
+            &policy_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Tenant,
+            &admin.id,
+        )
+        .await
+        .expect("assign");
+
+        let set2 = recv_policy_set(&mut ws).await;
+        assert_ne!(set2.sha256, set1.sha256);
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            assert_eq!(state.policy_refused_sha256, None, "accepting H2 clears prior refusal");
+            assert_eq!(state.reported_policy_sha256, Some(set2.sha256.0));
+            let _ = tx.rollback().await;
+        }
+
+        drop(ws);
+        world.stop().await;
+    });
+}
+
+/// `PR-93`, `PR-94`, `PR-175`:
+/// - A stale `policy.ack(H1, accepted: false)` arriving after `H2` is compiled writes NO refusal against `H2`
+///   and sends no `error` frame.
+/// - A stale `policy.ack(H1, accepted: true)` updates `reported_policy_sha256 = H1` without marking `H2`
+///   delivered, and triggers delivery of `H2`.
+#[test]
+fn pr_93_pr_94_pr_175_stale_policy_ack_accepted_and_refused_never_suppress_current() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { policy_set_min_interval: Duration::from_millis(50), ..quick_bounds() };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Clinic").await;
+        let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x33).await;
+        let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("found");
+
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+        let (mut ws, mut seq) =
+            connect_and_hello(&world, &device_id, &key, defender_hello(&[POLICY_REPORT_FEATURE], schemas, None), true)
+                .await;
+        let set1 = recv_policy_set(&mut ws).await;
+
+        // Compile H2 before agent acknowledges H1.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let doc2 = DefenderPolicyDocument {
+            network_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+            ..DefenderPolicyDocument::default()
+        };
+        let policy_id = create_tenant_policy(&world, &scope, &admin.id, "NetBlock", &doc2).await;
+        assign_policy_and_compile(
+            &world.state().0,
+            &scope,
+            &policy_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Tenant,
+            &admin.id,
+        )
+        .await
+        .expect("assign");
+        let set2 = recv_policy_set(&mut ws).await;
+        assert_ne!(set2.sha256, set1.sha256);
+
+        // 1. Stale refusal of H1: must write NO refusal against H2 and must not send an error frame.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck {
+                sha256: set1.sha256,
+                accepted: false,
+                reason: Some(PolicyRefusal::Invalid),
+            }),
+        )
+        .await;
+        seq += 1;
+        // Server re-delivers current H2 because H2 is neither acked nor refused.
+        let set2_after_stale_refusal = recv_policy_set(&mut ws).await;
+        assert_eq!(set2_after_stale_refusal.sha256, set2.sha256);
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            assert_eq!(state.policy_refused_sha256, None, "stale refusal must not record refusal against H2");
+            let _ = tx.rollback().await;
+        }
+
+        // 2. Stale acceptance of H1: records reported_policy_sha256 = H1 and re-delivers current H2.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+        let set2_after_stale_accept = recv_policy_set(&mut ws).await;
+        assert_eq!(set2_after_stale_accept.sha256, set2.sha256);
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            assert_eq!(state.reported_policy_sha256, Some(set1.sha256.0));
+            let _ = tx.rollback().await;
+        }
+
+        // 3. Current acceptance of H2 completes delivery cleanly.
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
+            assert_eq!(state.reported_policy_sha256, Some(set2.sha256.0));
+            assert_eq!(state.policy_refused_sha256, None);
+            let _ = tx.rollback().await;
+        }
+
+        drop(ws);
+        world.stop().await;
+    });
+}
+
+/// `PR-95`, `PR-175`:
+/// - Policy assigned while offline is delivered immediately on reconnect when `hello.policy_sha256` is stale.
+/// - Reconnecting with matching `hello.policy_sha256` sends no redundant `policy.set`.
+/// - A `heartbeat` carrying a mismatched `policy_sha256` triggers `policy.set` redelivery.
+#[test]
+fn pr_95_pr_175_reconnect_and_heartbeat_policy_delivery() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { policy_set_min_interval: Duration::from_millis(50), ..quick_bounds() };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Clinic").await;
+        let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x44).await;
+        let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("found");
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+
+        // Initial connect + ack H1, then disconnect.
+        let (mut ws, seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), None),
+            true,
+        )
+        .await;
+        let set1 = recv_policy_set(&mut ws).await;
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+        drop(ws);
+
+        // Assign policy while device is offline -> compiles H2.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let doc2 = DefenderPolicyDocument {
+            pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+            ..DefenderPolicyDocument::default()
+        };
+        let policy_id = create_tenant_policy(&world, &scope, &admin.id, "OfflineAssign", &doc2).await;
+        assign_policy_and_compile(
+            &world.state().0,
+            &scope,
+            &policy_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Tenant,
+            &admin.id,
+        )
+        .await
+        .expect("assign offline");
+
+        // Reconnect reporting stale H1 -> receives H2 immediately!
+        let (mut ws, seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), Some(set1.sha256)),
+            true,
+        )
+        .await;
+        let set2 = recv_policy_set(&mut ws).await;
+        assert_ne!(set2.sha256, set1.sha256);
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+        drop(ws);
+
+        // Reconnect reporting current H2 -> no redundant policy.set.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (mut ws, mut seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas, Some(set2.sha256)),
+            true,
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        // Heartbeat reporting `policy_sha256: None` (e.g. local cache cleared) -> server replies heartbeat.ack
+        // and then delivers H2!
+        let mut hb = sample_heartbeat(world.now_ms());
+        hb.policy_sha256 = None;
+        send_heartbeat_and_read_ack(&mut ws, &mut seq, hb).await;
+        let set2_redelivered = recv_policy_set(&mut ws).await;
+        assert_eq!(set2_redelivered.sha256, set2.sha256);
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        drop(ws);
+        world.stop().await;
+    });
+}
+
+/// `PR-173`, `PR-174`, `PR-176`, `DF-56`:
+/// - Ingests all 9 `DF-56` compliance states over the real WebSocket channel and verifies DB persistence.
+/// - Proves `Duplicate` replay, `Stale` (equal sequence with different `report_id` and lower sequence),
+///   `Rejected(UnsupportedFamily)`, `Rejected(UnsupportedSchema)` for major `2.0`, `Rejected(InvalidReport)`
+///   for unknown keys or bare map names on `1.0`, forward-compatible `Accepted` for unknown keys on `1.1`,
+///   and empty-cache report clearing `app.compliance`.
+#[test]
+fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_and_rejections() {
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(quick_bounds()).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Clinic").await;
+        let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x55).await;
+        let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("found");
+
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+        let (mut ws, mut seq) =
+            connect_and_hello(&world, &device_id, &key, defender_hello(&[POLICY_REPORT_FEATURE], schemas, None), true)
+                .await;
+        let set1 = recv_policy_set(&mut ws).await;
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+
+        let setting_names = [
+            "realtime_protection",
+            "behavior_monitoring",
+            "ioav_protection",
+            "script_scanning",
+            "pua_protection",
+            "cloud_protection",
+            "network_protection",
+            "sample_submission",
+            "cloud_block_level",
+        ];
+        let mut settings = BTreeMap::new();
+        for (name, state) in setting_names.iter().zip(ComplianceState::ALL.iter()) {
+            let owner = (*state == ComplianceState::ManagedElsewhere).then_some(PolicyOwner::GroupPolicy);
+            let reason = match state {
+                ComplianceState::Compliant | ComplianceState::Repaired | ComplianceState::ManagedElsewhere => None,
+                _ => Some(format!("why_{}", state.as_str())),
+            };
+            let unmet = if *state == ComplianceState::NotEnforced {
+                vec![dependency_code::CLOUD_PROTECTION_OFF.to_owned()]
+            } else {
+                Vec::new()
+            };
+            settings.insert(
+                (*name).to_owned(),
+                PolicySettingReport {
+                    state: *state,
+                    reason,
+                    owner,
+                    desired: Some(Value::Str("on".to_owned())),
+                    actual: Some(Value::Str(state.as_str().to_owned())),
+                    unmet_dependencies: unmet,
+                },
+            );
+        }
+
+        let r1_id = new_id().expect("id");
+        let report_1 = PolicyReport {
+            report_id: r1_id.clone(),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(set1.sha256),
+            collected_at_ms: world.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            settings,
+            defender: Some(sample_defender_observation()),
+        };
+
+        // 1. Accept seq 1 with all 9 DF-56 states.
+        let ack1 = send_report_and_read_ack(&mut ws, &mut seq, report_1.clone()).await;
+        assert_eq!(ack1.status, PolicyReportAckStatus::Accepted);
+        assert_eq!(ack1.sequence, 1);
+        assert_eq!(ack1.report_id, r1_id);
+        assert_eq!(ack1.reason, None);
+
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let rows = tx.device_compliance(&device_id, DEFENDER_FAMILY).await.expect("compliance");
+            assert_eq!(rows.len(), 9);
+            for (name, expected_state) in setting_names.iter().zip(ComplianceState::ALL.iter()) {
+                let row = rows.iter().find(|r| r.setting == *name).expect("setting");
+                assert_eq!(row.state, *expected_state);
+            }
+            let _ = tx.rollback().await;
+        }
+
+        // 2. Idempotent replay -> Duplicate.
+        let ack_dup = send_report_and_read_ack(&mut ws, &mut seq, report_1.clone()).await;
+        assert_eq!(ack_dup.status, PolicyReportAckStatus::Duplicate);
+        assert_eq!(ack_dup.sequence, 1);
+        assert_eq!(ack_dup.report_id, r1_id);
+
+        // 3. Equal sequence with different report_id -> Stale.
+        let mut eq_diff = report_1.clone();
+        eq_diff.report_id = new_id().expect("id");
+        let ack_stale_eq = send_report_and_read_ack(&mut ws, &mut seq, eq_diff).await;
+        assert_eq!(ack_stale_eq.status, PolicyReportAckStatus::Stale);
+        assert_eq!(ack_stale_eq.accepted_sequence, Some(1));
+        assert_eq!(ack_stale_eq.accepted_report_id, Some(r1_id.clone()));
+
+        // 4. Advance to seq 2, then send seq 1 -> Stale naming seq 2.
+        let r2_id = new_id().expect("id");
+        let mut report_2 = report_1.clone();
+        report_2.sequence = 2;
+        report_2.report_id = r2_id.clone();
+        let ack2 = send_report_and_read_ack(&mut ws, &mut seq, report_2).await;
+        assert_eq!(ack2.status, PolicyReportAckStatus::Accepted);
+
+        let ack_stale_low = send_report_and_read_ack(&mut ws, &mut seq, report_1.clone()).await;
+        assert_eq!(ack_stale_low.status, PolicyReportAckStatus::Stale);
+        assert_eq!(ack_stale_low.accepted_sequence, Some(2));
+        assert_eq!(ack_stale_low.accepted_report_id, Some(r2_id));
+
+        // 5. Semantic rejections (`PR-174`): unsupported family, major 2.0, unknown 1.0 setting, bare map name.
+        let bad_family = PolicyReport {
+            report_id: new_id().expect("id"),
+            sequence: 1,
+            family: "firewall".to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: None,
+            collected_at_ms: world.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            settings: BTreeMap::new(),
+            defender: None,
+        };
+        let ack_fam = send_report_and_read_ack(&mut ws, &mut seq, bad_family).await;
+        assert_eq!(ack_fam.status, PolicyReportAckStatus::Rejected);
+        assert_eq!(ack_fam.reason, Some(PolicyReportRejectReason::UnsupportedFamily));
+
+        let mut bad_major = report_1.clone();
+        bad_major.sequence = 3;
+        bad_major.report_id = new_id().expect("id");
+        bad_major.schema_version = SchemaVersion::new(2, 0);
+        let ack_major = send_report_and_read_ack(&mut ws, &mut seq, bad_major).await;
+        assert_eq!(ack_major.status, PolicyReportAckStatus::Rejected);
+        assert_eq!(ack_major.reason, Some(PolicyReportRejectReason::UnsupportedSchema));
+
+        let mut bad_setting = report_1.clone();
+        bad_setting.sequence = 3;
+        bad_setting.report_id = new_id().expect("id");
+        bad_setting.settings = BTreeMap::from([(
+            "future_knob".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::Compliant,
+                reason: None,
+                owner: None,
+                desired: None,
+                actual: None,
+                unmet_dependencies: Vec::new(),
+            },
+        )]);
+        let ack_unknown_1_0 = send_report_and_read_ack(&mut ws, &mut seq, bad_setting.clone()).await;
+        assert_eq!(ack_unknown_1_0.status, PolicyReportAckStatus::Rejected);
+        assert_eq!(ack_unknown_1_0.reason, Some(PolicyReportRejectReason::InvalidReport));
+
+        let mut bare_map = bad_setting.clone();
+        bare_map.report_id = new_id().expect("id");
+        bare_map.settings = BTreeMap::from([(
+            "asr_rules".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::Compliant,
+                reason: None,
+                owner: None,
+                desired: None,
+                actual: None,
+                unmet_dependencies: Vec::new(),
+            },
+        )]);
+        let ack_bare = send_report_and_read_ack(&mut ws, &mut seq, bare_map).await;
+        assert_eq!(ack_bare.status, PolicyReportAckStatus::Rejected);
+        assert_eq!(ack_bare.reason, Some(PolicyReportRejectReason::InvalidReport));
+
+        // 6. Forward-compatible minor version `1.1` accepts unknown setting key (`PR-173`).
+        let mut minor_1_1 = bad_setting;
+        minor_1_1.sequence = 3;
+        minor_1_1.report_id = new_id().expect("id");
+        minor_1_1.schema_version = SchemaVersion::new(1, 1);
+        let ack_1_1 = send_report_and_read_ack(&mut ws, &mut seq, minor_1_1).await;
+        assert_eq!(ack_1_1.status, PolicyReportAckStatus::Accepted);
+
+        // 7. Empty-cache report (`policy_sha256: None`, `settings: {}`) clears prior compliance rows.
+        let empty = PolicyReport {
+            report_id: new_id().expect("id"),
+            sequence: 4,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: None,
+            collected_at_ms: world.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            settings: BTreeMap::new(),
+            defender: Some(sample_defender_observation()),
+        };
+        let ack_empty = send_report_and_read_ack(&mut ws, &mut seq, empty).await;
+        assert_eq!(ack_empty.status, PolicyReportAckStatus::Accepted);
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let rows = tx.device_compliance(&device_id, DEFENDER_FAMILY).await.expect("compliance");
+            assert!(rows.is_empty(), "empty-cache report must clear app.compliance rows");
+            let _ = tx.rollback().await;
+        }
+
+        drop(ws);
+        world.stop().await;
+    });
+}
+
+/// `PR-120` to `PR-124`, `PR-149`, `PR-177`: bidirectional peer compatibility:
+/// 1. Old agent (omits `policy.report.v1`) + new server: `policy.set`/`policy.ack` work; an unnegotiated
+///    `policy.report` gets `error { code: "not_allowed" }` and the channel stays open.
+/// 2. New agent (announces `policy.report.v1`) + old server (omits `policy.report.v1` from `channel_features`):
+///    `welcome.features` omits `policy.report.v1`, `policy.set`/`policy.ack`/heartbeat work, and a
+///    `policy.report` gets `error { code: "not_allowed" }` while the channel stays open.
+#[test]
+fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
+    ownrmm_db::testing::run(async {
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+
+        // --- Case 1: Old agent + new server ---
+        {
+            let Some(world) = World::start(quick_bounds()).await else { return };
+            let admin = world.operator("admin", true).await;
+            let cookie = world.session(&admin).await;
+            let tenant = world.tenant(&cookie, "Clinic").await;
+            let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x66).await;
+
+            // Old agent does NOT advertise `policy.report.v1`.
+            let (mut ws, mut seq) = connect_and_hello(
+                &world,
+                &device_id,
+                &key,
+                defender_hello(&[START_GRANT_FEATURE, INVENTORY_FEATURE], schemas.clone(), None),
+                true,
+            )
+            .await;
+
+            // Core policy delivery still works unchanged (`PR-149`).
+            let set1 = recv_policy_set(&mut ws).await;
+            ws.send_agent_frame(
+                seq,
+                None,
+                AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+            )
+            .await;
+            seq += 1;
+
+            // Sending `policy.report` without negotiating `policy.report.v1` -> `error` `not_allowed`, stays open.
+            let unnegotiated = PolicyReport {
+                report_id: new_id().expect("id"),
+                sequence: 1,
+                family: DEFENDER_FAMILY.to_owned(),
+                schema_version: SchemaVersion::new(1, 0),
+                policy_sha256: None,
+                collected_at_ms: world.now_ms(),
+                time_source: InventoryTimeSource::ServerEstimate,
+                settings: BTreeMap::new(),
+                defender: Some(sample_defender_observation()),
+            };
+            let report_seq = seq;
+            seq += 1;
+            ws.send_agent_frame(report_seq, None, AgentFrame::PolicyReport(Box::new(unnegotiated))).await;
+            let reply = ws.recv_server_frame().await;
+            assert_eq!(reply.re, Some(report_seq));
+            match reply.frame {
+                ServerFrame::Error(err) => assert_eq!(err.code, ErrorFrame::NOT_ALLOWED),
+                other => panic!("expected Error(not_allowed), got {other:?}"),
+            }
+
+            // Channel remains open and functional.
+            let mut hb = sample_heartbeat(world.now_ms());
+            hb.policy_sha256 = Some(set1.sha256);
+            send_heartbeat_and_read_ack(&mut ws, &mut seq, hb).await;
+            assert_no_pending_server_frame(&mut ws).await;
+
+            drop(ws);
+            world.stop().await;
+        }
+
+        // --- Case 2: New agent + old server (no `policy.report.v1` in `channel_features`) ---
+        {
+            const OLD_SERVER_FEATURES: &[&str] = &[START_GRANT_FEATURE, INVENTORY_FEATURE];
+            let bounds = Bounds { channel_features: OLD_SERVER_FEATURES, ..quick_bounds() };
+            let Some(world) = World::start(bounds).await else { return };
+            let admin = world.operator("admin", true).await;
+            let cookie = world.session(&admin).await;
+            let tenant = world.tenant(&cookie, "Clinic").await;
+            let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x77).await;
+
+            // New agent advertises `policy.report.v1`, but old server does not.
+            let (mut ws, mut seq) = connect_and_hello(
+                &world,
+                &device_id,
+                &key,
+                defender_hello(&[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE], schemas, None),
+                false,
+            )
+            .await;
+
+            // Core policy delivery still works.
+            let set1 = recv_policy_set(&mut ws).await;
+            ws.send_agent_frame(
+                seq,
+                None,
+                AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+            )
+            .await;
+            seq += 1;
+
+            // Sending `policy.report` against an old server returns `error` `not_allowed` and stays open.
+            let report = PolicyReport {
+                report_id: new_id().expect("id"),
+                sequence: 1,
+                family: DEFENDER_FAMILY.to_owned(),
+                schema_version: SchemaVersion::new(1, 0),
+                policy_sha256: None,
+                collected_at_ms: world.now_ms(),
+                time_source: InventoryTimeSource::ServerEstimate,
+                settings: BTreeMap::new(),
+                defender: Some(sample_defender_observation()),
+            };
+            let report_seq = seq;
+            seq += 1;
+            ws.send_agent_frame(report_seq, None, AgentFrame::PolicyReport(Box::new(report))).await;
+            let reply = ws.recv_server_frame().await;
+            assert_eq!(reply.re, Some(report_seq));
+            match reply.frame {
+                ServerFrame::Error(err) => assert_eq!(err.code, ErrorFrame::NOT_ALLOWED),
+                other => panic!("expected Error(not_allowed), got {other:?}"),
+            }
+
+            let mut hb = sample_heartbeat(world.now_ms());
+            hb.policy_sha256 = Some(set1.sha256);
+            send_heartbeat_and_read_ack(&mut ws, &mut seq, hb).await;
+            assert_no_pending_server_frame(&mut ws).await;
+
+            drop(ws);
+            world.stop().await;
+        }
+    });
+}

@@ -164,6 +164,7 @@ impl Db {
                 AND to_regclass('app.device_inventory_current') IS NOT NULL
                 AND to_regclass('app.device_inventory_history') IS NOT NULL
                 AND to_regclass('app.device_installed_software') IS NOT NULL
+                AND to_regclass('app.device_policy_reports') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

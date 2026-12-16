@@ -1,0 +1,63 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pa.level, p.id AS policy_id, p.version AS policy_version, p.document::text AS \"document_json!\"\n               FROM app.policy_assignments AS pa\n               JOIN app.policies AS p\n                 ON p.tenant_id = pa.tenant_id AND p.id = pa.policy_id AND p.family = pa.family\n               WHERE pa.tenant_id = $1\n                 AND pa.family = $2\n                 AND (\n                     pa.level = 'tenant'\n                     OR (pa.level = 'site' AND pa.site_id = $3)\n                     OR (pa.level = 'ring' AND pa.ring = $4)\n                     OR (pa.level = 'device' AND pa.device_id = $5)\n                 )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "level",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "level"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "policy_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policies",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "policies",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "document_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "4e1ab44cb8946a3741a2866b12e86adfe92b32bcbc4d1069abea152fe02b4372"
+}

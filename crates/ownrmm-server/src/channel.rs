@@ -18,17 +18,19 @@ use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
-    CommitInventoryInput, CommitInventoryOutcome, DEVICE_MAX_ACTIVE_JOBS, DuplicateIdentityEvent, DuplicateTrigger,
+    CommitInventoryInput, CommitInventoryOutcome, CommitPolicyReportInput, CommitPolicyReportOutcome,
+    DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState, DuplicateIdentityEvent, DuplicateTrigger,
     HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, JobAckOutcome,
-    JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, SectionCheck, StartGrantOutcome,
-    TenantScope,
+    JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
+    RecordPolicyAckOutcome, SectionCheck, StartGrantOutcome, TenantScope,
 };
 use ownrmm_proto::api::JobOutputPiece;
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
-    HeartbeatAck, Hello, PROTOCOL_V1, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close, decode_agent_frame,
+    HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close,
+    decode_agent_frame,
 };
-use ownrmm_proto::encoding::{FixedBytes, Id, b64_encode};
+use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
 use ownrmm_proto::inventory::{
     AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
@@ -39,6 +41,9 @@ use ownrmm_proto::job::{
     StartRequest,
 };
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
+use ownrmm_proto::policy_report::{
+    PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason, policy_hello_fingerprint,
+};
 use ownrmm_proto::sign::{KeyFamily, PublicKey};
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
@@ -47,8 +52,9 @@ use crate::client::ClientKey;
 use crate::entropy::{new_id, random_bytes};
 use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
+use crate::policy;
 use crate::ratelimit::{Decision, FrameRateLimiter};
-use crate::registry::{BackoffStatus, ChannelRegistry, ChannelSignal, ControlSignal, QueuedFrame};
+use crate::registry::{BackoffStatus, ChannelRegistry, ChannelSignal, ControlSignal, PolicySendGate, QueuedFrame};
 use crate::respond::{self, Refusal};
 use crate::scheduler;
 use crate::state::{AppState, Listener, Shared};
@@ -339,6 +345,7 @@ struct AuthenticatedCtx {
     outbound_rx: mpsc::Receiver<QueuedFrame>,
     signal: Arc<ChannelSignal>,
     job_wake: Arc<Notify>,
+    policy_wake: Arc<Notify>,
     effective_limits: EffectiveLimits,
     _registration: RegistrationGuard,
 }
@@ -724,6 +731,7 @@ async fn run_handshake(
         outbound_rx,
         signal,
         job_wake,
+        policy_wake: registered.policy_wake,
         effective_limits,
         _registration: registration,
     })
@@ -996,6 +1004,9 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     let mut last_journal_id: Option<Id> = None;
     let mut last_hello_mono_ms: Option<u64> = None;
     let mut last_heartbeat_mono_ms: Option<u64> = None;
+    let mut last_reported_policy_sha256: Option<Sha256Hex> = None;
+    let mut last_compiled_policy_sha256: Option<Sha256Hex> = None;
+    let mut policy_retry_deadline: Option<Instant> = None;
     let mut assembler = SectionAssembler::new();
     let mut assembly_permit: Option<OwnedSemaphorePermit> = None;
     let mut assembly_active_key: Option<(InventorySection, u64)> = None;
@@ -1030,6 +1041,9 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
         };
         if let Some(bd) = backoff_deadline {
             active_deadline = active_deadline.min(bd);
+        }
+        if let Some(pd) = policy_retry_deadline {
+            active_deadline = active_deadline.min(pd);
         }
         let timer = tokio::time::sleep_until(active_deadline);
         tokio::pin!(timer);
@@ -1124,6 +1138,29 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     JobStep::Closed => return,
                 }
             }
+            () = ctx.policy_wake.notified(), if hello_received => {
+                match deliver_policy_if_due(
+                    state,
+                    &ctx,
+                    ws,
+                    &mut send_seq,
+                    &mut last_compiled_policy_sha256,
+                    &mut policy_retry_deadline,
+                )
+                .await
+                {
+                    JobStep::Continue => {}
+                    JobStep::CloseRevoked => {
+                        close_with(ws, close::REVOKED, "revoked").await;
+                        return;
+                    }
+                    JobStep::CloseGoingAway => {
+                        close_with(ws, close::GOING_AWAY, "going away").await;
+                        return;
+                    }
+                    JobStep::Closed => return,
+                }
+            }
             () = &mut timer => {
                 let now_inst = Instant::now();
                 if now_inst >= base_deadline {
@@ -1147,6 +1184,13 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     )
                 {
                     ctx.job_wake.notify_one();
+                }
+                // PR-95, PR-175: deferred `policy.set` rate-limit retry timer elapsed; wake policy delivery.
+                if policy_retry_deadline.is_some_and(|pd| now_inst >= pd) {
+                    policy_retry_deadline = None;
+                    if hello_received {
+                        ctx.policy_wake.notify_one();
+                    }
                 }
                 continue;
             }
@@ -1273,6 +1317,9 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 &hello,
                                 &mut negotiated_features,
                                 &mut last_journal_id,
+                                &mut last_reported_policy_sha256,
+                                &mut last_compiled_policy_sha256,
+                                &mut policy_retry_deadline,
                                 now_wall,
                             )
                             .await
@@ -1365,6 +1412,9 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                     &hello,
                                     &mut negotiated_features,
                                     &mut last_journal_id,
+                                    &mut last_reported_policy_sha256,
+                                    &mut last_compiled_policy_sha256,
+                                    &mut policy_retry_deadline,
                                     now_wall,
                                 )
                                 .await
@@ -1390,7 +1440,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
-                        AgentFrame::Heartbeat(_hb) => {
+                        AgentFrame::Heartbeat(hb) => {
                             // PR-59: a heartbeat less than half an interval after the previous one is invalid.
                             if last_heartbeat_mono_ms
                                 .is_some_and(|prev| now_mono.saturating_sub(prev) < half_heartbeat_ms)
@@ -1428,6 +1478,31 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 .is_err()
                                 {
                                     return;
+                                }
+                                // PR-95, PR-175 item 3: update `reported_policy_sha256` if changed and deliver
+                                // `policy.set` if the agent's reported hash differs from the compiled policy.
+                                match handle_heartbeat_policy(
+                                    state,
+                                    &ctx,
+                                    ws,
+                                    &mut send_seq,
+                                    hb.policy_sha256,
+                                    &mut last_reported_policy_sha256,
+                                    &mut last_compiled_policy_sha256,
+                                    &mut policy_retry_deadline,
+                                )
+                                .await
+                                {
+                                    JobStep::Continue => {}
+                                    JobStep::CloseRevoked => {
+                                        close_with(ws, close::REVOKED, "revoked").await;
+                                        return;
+                                    }
+                                    JobStep::CloseGoingAway => {
+                                        close_with(ws, close::GOING_AWAY, "going away").await;
+                                        return;
+                                    }
+                                    JobStep::Closed => return,
                                 }
                             }
                         }
@@ -1599,8 +1674,64 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 JobStep::Closed => return,
                             }
                         }
-                        AgentFrame::PolicyAck(_) | AgentFrame::UpdateStatus(_) => {
-                            // PR-116: valid frame type not permitted for this connection yet (no policy/update held).
+                        AgentFrame::PolicyAck(ack) => {
+                            match handle_policy_ack(
+                                state,
+                                &ctx,
+                                ws,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                framed.seq,
+                                &ack,
+                                &mut last_reported_policy_sha256,
+                                &mut last_compiled_policy_sha256,
+                                &mut policy_retry_deadline,
+                            )
+                            .await
+                            {
+                                JobStep::Continue => {}
+                                JobStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                JobStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                                JobStep::Closed => return,
+                            }
+                        }
+                        AgentFrame::PolicyReport(report) => {
+                            match handle_policy_report(state, &ctx, &report).await {
+                                PolicyReportStep::Reply(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::PolicyReportAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                PolicyReportStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                PolicyReportStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            }
+                        }
+                        AgentFrame::UpdateStatus(_) => {
+                            // PR-116: valid frame type not permitted for this connection yet (no update held).
                             if !send_error_bounded(
                                 ws,
                                 &ctx.effective_limits,
@@ -1914,7 +2045,7 @@ enum JobStep {
 /// Processes a `hello` frame: records `journal_id` (`PR-137`), stores negotiated features (`PR-122`,
 /// `PR-149`), replays owed cancels -> reminders -> full offers in `PR-156` item 4 order, and wakes
 /// queued-job dispatch when `job.start-grant` is in force.
-#[expect(clippy::too_many_arguments, reason = "keeps per-connection hello and replay state explicit")]
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection hello, policy and replay state explicit")]
 async fn handle_hello(
     state: &Arc<Shared>,
     ctx: &AuthenticatedCtx,
@@ -1924,32 +2055,61 @@ async fn handle_hello(
     hello: &Hello,
     negotiated_features: &mut BTreeSet<String>,
     last_journal_id: &mut Option<Id>,
+    last_reported_policy_sha256: &mut Option<Sha256Hex>,
+    last_compiled_policy_sha256: &mut Option<Sha256Hex>,
+    policy_retry_deadline: &mut Option<Instant>,
     now_wall: u64,
 ) -> JobStep {
-    // PR-137: persist `journal_id` and mark offered unfinished jobs `lost` if the agent's journal changed.
-    if last_journal_id.as_ref() != Some(&hello.journal_id) {
-        if ctx.scope.is_read_only() {
+    // PR-137, PR-175 item 1: persist `journal_id`, `policy_schemas`, `reported_policy_sha256`, and
+    // `policy_hello_sha256` (compiling `compiled_policies` when schemas changed or missing).
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+    let Ok(hello_fp) = policy_hello_fingerprint(hello) else {
+        return JobStep::CloseGoingAway;
+    };
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
             return JobStep::CloseRevoked;
         }
-        let mut tx = match ctx.scope.begin(&state.db).await {
-            Ok(tx) => tx,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+
+    // MT-114 / MT-95 physical lock order: Tenant (8) -> Device (11) -> Job (12) -> CompiledPolicy (13).
+    // Persist hello policy metadata on `app.devices` before `record_journal_id` may lock `app.jobs`.
+    let reported_bytes = hello.policy_sha256.map(|h| h.0);
+    let policy_hello_outcome =
+        match tx.record_hello_policy(&ctx.device_id, &hello.policy_schemas, reported_bytes, hello_fp.0).await {
+            Ok(outcome) => outcome,
             Err(err) => {
-                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                let _ = tx.rollback().await;
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return JobStep::CloseGoingAway;
             }
         };
-        match tx.lock_tenant(Hold::Shared).await {
-            Ok(Some(false)) => {}
-            Ok(Some(true)) | Ok(None) => {
-                let _ = tx.rollback().await;
-                return JobStep::CloseRevoked;
-            }
-            Err(err) => {
-                let _ = tx.rollback().await;
-                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-                return JobStep::CloseGoingAway;
-            }
+    let needs_compile = match policy_hello_outcome {
+        RecordHelloPolicyOutcome::DeviceRevoked => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
         }
+        RecordHelloPolicyOutcome::Updated { needs_compile, .. } => needs_compile,
+    };
+
+    let mut journal_changed = false;
+    if last_journal_id.as_ref() != Some(&hello.journal_id) {
         let outcome = match tx.record_journal_id(&ctx.device_id, &hello.journal_id, state.wall.now_ms()).await {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -1963,25 +2123,40 @@ async fn handle_hello(
                 let _ = tx.rollback().await;
                 return JobStep::CloseRevoked;
             }
-            JournalIdOutcome::Unchanged => {
-                let _ = tx.rollback().await;
-            }
-            JournalIdOutcome::Initialized => {
-                if let Err(err) = tx.commit().await {
-                    state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-                    return JobStep::CloseGoingAway;
-                }
-            }
+            JournalIdOutcome::Unchanged | JournalIdOutcome::Initialized => {}
             JournalIdOutcome::Changed { .. } => {
-                if let Err(err) = tx.commit().await {
-                    state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-                    return JobStep::CloseGoingAway;
-                }
-                state.output_hub.notify_device_jobs_ended(ctx.scope.tenant(), &ctx.device_id);
+                journal_changed = true;
             }
         }
-        *last_journal_id = Some(hello.journal_id.clone());
     }
+
+    if needs_compile
+        && let Err(err) =
+            policy::compile_and_save_device(&mut tx, ctx.scope.tenant(), &ctx.device_id, state.wall.now_ms()).await
+    {
+        let _ = tx.rollback().await;
+        state.log.error("policy_compile_error", &[("kind", Logged::Text(&format!("{err:?}")))]);
+        return JobStep::CloseGoingAway;
+    }
+
+    let delivery_state = match tx.device_policy_delivery_state(&ctx.device_id).await {
+        Ok(delivery) => delivery,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+
+    if let Err(err) = tx.commit().await {
+        state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        return JobStep::CloseGoingAway;
+    }
+    if journal_changed {
+        state.output_hub.notify_device_jobs_ended(ctx.scope.tenant(), &ctx.device_id);
+    }
+    *last_journal_id = Some(hello.journal_id.clone());
+    *last_reported_policy_sha256 = hello.policy_sha256;
 
     *negotiated_features = intersect_features(state.bounds.channel_features, &hello.features);
     state.channels.mark_hello(&ctx.device_id, &ctx.session_id, negotiated_features.clone(), now_wall);
@@ -1992,12 +2167,457 @@ async fn handle_hello(
         return step;
     }
 
+    // PR-95, PR-175: deliver `policy.set` after `hello` if the device's hash differs from its compiled policy.
+    if let Some(delivery) = delivery_state {
+        let pstep = deliver_policy_from_state(
+            state,
+            ctx,
+            ws,
+            send_seq,
+            &delivery,
+            last_compiled_policy_sha256,
+            policy_retry_deadline,
+        )
+        .await;
+        if !matches!(pstep, JobStep::Continue) {
+            return pstep;
+        }
+    }
+
     // Wake queued-job dispatch after reconnect replay so newly eligible queued jobs arrive strictly after
     // owed cancels, reminders, and `sent` offers.
     if negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() {
         ctx.job_wake.notify_one();
     }
     JobStep::Continue
+}
+
+/// Evaluates delivery of `policy.set` from an already-loaded [`DevicePolicyDeliveryState`] (`PR-95`,
+/// `PR-175` item 3).
+async fn deliver_policy_from_state(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    delivery: &DevicePolicyDeliveryState,
+    last_compiled_policy_sha256: &mut Option<Sha256Hex>,
+    policy_retry_deadline: &mut Option<Instant>,
+) -> JobStep {
+    if delivery.revoked {
+        return JobStep::CloseRevoked;
+    }
+    *last_compiled_policy_sha256 = delivery.compiled.as_ref().map(|c| Sha256Hex(c.sha256));
+    let Some(policy_set) = policy::pending_policy_set(delivery) else {
+        *policy_retry_deadline = None;
+        return JobStep::Continue;
+    };
+    let min_interval_ms = u64::try_from(state.bounds.policy_set_min_interval.as_millis()).unwrap_or(u64::MAX);
+    let now_mono = state.clock.monotonic_ms();
+    match state.channels.check_policy_send(&ctx.device_id, now_mono, min_interval_ms) {
+        PolicySendGate::Allowed => {
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::PolicySet(policy_set),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+            state.channels.record_policy_sent(&ctx.device_id, now_mono, min_interval_ms);
+            *policy_retry_deadline = None;
+            JobStep::Continue
+        }
+        PolicySendGate::RateLimited { remaining_ms } => {
+            // PR-175 item 3: arm a deferred retry timer so mid-minute policy changes deliver once the minute
+            // elapses without waiting for a heartbeat.
+            *policy_retry_deadline = Some(Instant::now() + Duration::from_millis(remaining_ms.max(1)));
+            JobStep::Continue
+        }
+    }
+}
+
+/// Reads current delivery state on a read-only snapshot and sends `policy.set` if due (`PR-95`, `MT-115`).
+async fn deliver_policy_if_due(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    last_compiled_policy_sha256: &mut Option<Sha256Hex>,
+    policy_retry_deadline: &mut Option<Instant>,
+) -> JobStep {
+    let mut tx = match ctx.scope.begin_read(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    let delivery = match tx.device_policy_delivery_state(&ctx.device_id).await {
+        Ok(delivery) => {
+            let _ = tx.rollback().await;
+            delivery
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match delivery {
+        None => JobStep::CloseRevoked,
+        Some(delivery) => {
+            deliver_policy_from_state(
+                state,
+                ctx,
+                ws,
+                send_seq,
+                &delivery,
+                last_compiled_policy_sha256,
+                policy_retry_deadline,
+            )
+            .await
+        }
+    }
+}
+
+/// Persists a changed `heartbeat.policy_sha256` and evaluates `policy.set` delivery (`PR-95`, `PR-175` item 3).
+/// Steady-state heartbeats matching both the last reported and compiled hash perform zero DB queries (`PR-63`).
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection policy state explicit")]
+async fn handle_heartbeat_policy(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    reported: Option<Sha256Hex>,
+    last_reported_policy_sha256: &mut Option<Sha256Hex>,
+    last_compiled_policy_sha256: &mut Option<Sha256Hex>,
+    policy_retry_deadline: &mut Option<Instant>,
+) -> JobStep {
+    if reported != *last_reported_policy_sha256 {
+        if ctx.scope.is_read_only() {
+            return JobStep::CloseRevoked;
+        }
+        let mut tx = match ctx.scope.begin(&state.db).await {
+            Ok(tx) => tx,
+            Err(err) => {
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        match tx.lock_tenant(Hold::Shared).await {
+            Ok(Some(false)) => {}
+            Ok(Some(true)) | Ok(None) => {
+                let _ = tx.rollback().await;
+                return JobStep::CloseRevoked;
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        }
+        let delivery = match tx.record_heartbeat_policy_sha256(&ctx.device_id, reported.map(|h| h.0)).await {
+            Ok(Some(delivery)) => delivery,
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return JobStep::CloseRevoked;
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        if let Err(err) = tx.commit().await {
+            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+        *last_reported_policy_sha256 = reported;
+        return deliver_policy_from_state(
+            state,
+            ctx,
+            ws,
+            send_seq,
+            &delivery,
+            last_compiled_policy_sha256,
+            policy_retry_deadline,
+        )
+        .await;
+    }
+
+    if last_compiled_policy_sha256.is_some_and(|compiled| Some(compiled) != reported) {
+        return deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline)
+            .await;
+    }
+
+    JobStep::Continue
+}
+
+/// Processes a `policy.ack` frame (`PR-93`, `PR-94`, `PR-95`, `PR-175` item 4).
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection ack and error accounting explicit")]
+async fn handle_policy_ack(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+    errors_sent: &mut VecDeque<u64>,
+    max_errors_per_minute: usize,
+    now_mono: u64,
+    frame_seq: u64,
+    ack: &PolicyAck,
+    last_reported_policy_sha256: &mut Option<Sha256Hex>,
+    last_compiled_policy_sha256: &mut Option<Sha256Hex>,
+    policy_retry_deadline: &mut Option<Instant>,
+) -> JobStep {
+    if ctx.scope.is_read_only() {
+        return JobStep::CloseRevoked;
+    }
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+
+    let outcome = match tx.record_policy_ack(&ctx.device_id, ack).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+
+    match outcome {
+        RecordPolicyAckOutcome::DeviceRevoked => {
+            let _ = tx.rollback().await;
+            JobStep::CloseRevoked
+        }
+        RecordPolicyAckOutcome::NoCompiledPolicy => {
+            let _ = tx.rollback().await;
+            if send_error_bounded(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                errors_sent,
+                max_errors_per_minute,
+                now_mono,
+                frame_seq,
+                ErrorFrame::NOT_ALLOWED,
+                "no policy held for device",
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            {
+                JobStep::Continue
+            } else {
+                JobStep::Closed
+            }
+        }
+        RecordPolicyAckOutcome::CurrentAccepted => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            *last_reported_policy_sha256 = Some(ack.sha256);
+            *last_compiled_policy_sha256 = Some(ack.sha256);
+            *policy_retry_deadline = None;
+            JobStep::Continue
+        }
+        RecordPolicyAckOutcome::CurrentRefused => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            *policy_retry_deadline = None;
+            JobStep::Continue
+        }
+        RecordPolicyAckOutcome::StaleAccepted => {
+            let delivery = tx.device_policy_delivery_state(&ctx.device_id).await.ok().flatten();
+            if let Err(err) = tx.commit().await {
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+            *last_reported_policy_sha256 = Some(ack.sha256);
+            if let Some(delivery) = delivery {
+                deliver_policy_from_state(
+                    state,
+                    ctx,
+                    ws,
+                    send_seq,
+                    &delivery,
+                    last_compiled_policy_sha256,
+                    policy_retry_deadline,
+                )
+                .await
+            } else {
+                JobStep::Continue
+            }
+        }
+        RecordPolicyAckOutcome::StaleRefused => {
+            let delivery = tx.device_policy_delivery_state(&ctx.device_id).await.ok().flatten();
+            let _ = tx.rollback().await;
+            if let Some(delivery) = delivery {
+                deliver_policy_from_state(
+                    state,
+                    ctx,
+                    ws,
+                    send_seq,
+                    &delivery,
+                    last_compiled_policy_sha256,
+                    policy_retry_deadline,
+                )
+                .await
+            } else {
+                JobStep::Continue
+            }
+        }
+    }
+}
+
+/// Outcome of processing one `policy.report` frame (`PR-173`, `PR-174`, `MT-114`).
+enum PolicyReportStep {
+    Reply(PolicyReportAck),
+    CloseRevoked,
+    CloseGoingAway,
+}
+
+fn rejected_policy_report_ack(report: &PolicyReport, reason: PolicyReportRejectReason) -> PolicyReportAck {
+    PolicyReportAck {
+        report_id: report.report_id.clone(),
+        family: report.family.clone(),
+        sequence: report.sequence,
+        status: PolicyReportAckStatus::Rejected,
+        accepted_sequence: None,
+        accepted_report_id: None,
+        reason: Some(reason),
+    }
+}
+
+async fn handle_policy_report(state: &Arc<Shared>, ctx: &AuthenticatedCtx, report: &PolicyReport) -> PolicyReportStep {
+    if let Err(reason) = policy::validate_policy_report_semantics(report) {
+        return PolicyReportStep::Reply(rejected_policy_report_ack(report, reason));
+    }
+    if ctx.scope.is_read_only() {
+        return PolicyReportStep::Reply(rejected_policy_report_ack(report, PolicyReportRejectReason::ArchivedTenant));
+    }
+    let Ok(report_row_id) = new_id() else {
+        return PolicyReportStep::CloseGoingAway;
+    };
+    let mut compliance_row_ids = Vec::with_capacity(report.settings.len());
+    for _ in 0..report.settings.len() {
+        let Ok(row_id) = new_id() else {
+            return PolicyReportStep::CloseGoingAway;
+        };
+        compliance_row_ids.push(row_id);
+    }
+
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("policy_report_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return PolicyReportStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return PolicyReportStep::Reply(rejected_policy_report_ack(
+                report,
+                PolicyReportRejectReason::ArchivedTenant,
+            ));
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("policy_report_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return PolicyReportStep::CloseGoingAway;
+        }
+    }
+
+    let outcome = match tx
+        .commit_policy_report(&CommitPolicyReportInput {
+            report_row_id,
+            device_id: ctx.device_id.clone(),
+            report,
+            compliance_row_ids: &compliance_row_ids,
+            received_at_ms: state.wall.now_ms(),
+        })
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("policy_report_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return PolicyReportStep::CloseGoingAway;
+        }
+    };
+
+    match outcome {
+        CommitPolicyReportOutcome::DeviceRevoked => {
+            let _ = tx.rollback().await;
+            PolicyReportStep::CloseRevoked
+        }
+        CommitPolicyReportOutcome::Accepted { sequence, report_id } => {
+            if let Err(err) = tx.commit().await {
+                state
+                    .log
+                    .error("policy_report_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return PolicyReportStep::CloseGoingAway;
+            }
+            PolicyReportStep::Reply(PolicyReportAck {
+                report_id: report.report_id.clone(),
+                family: report.family.clone(),
+                sequence: report.sequence,
+                status: PolicyReportAckStatus::Accepted,
+                accepted_sequence: Some(sequence),
+                accepted_report_id: Some(report_id),
+                reason: None,
+            })
+        }
+        CommitPolicyReportOutcome::Duplicate { sequence, report_id } => {
+            let _ = tx.rollback().await;
+            PolicyReportStep::Reply(PolicyReportAck {
+                report_id: report.report_id.clone(),
+                family: report.family.clone(),
+                sequence: report.sequence,
+                status: PolicyReportAckStatus::Duplicate,
+                accepted_sequence: Some(sequence),
+                accepted_report_id: Some(report_id),
+                reason: None,
+            })
+        }
+        CommitPolicyReportOutcome::Stale { accepted_sequence, accepted_report_id } => {
+            let _ = tx.rollback().await;
+            PolicyReportStep::Reply(PolicyReportAck {
+                report_id: report.report_id.clone(),
+                family: report.family.clone(),
+                sequence: report.sequence,
+                status: PolicyReportAckStatus::Stale,
+                accepted_sequence: Some(accepted_sequence),
+                accepted_report_id: Some(accepted_report_id),
+                reason: None,
+            })
+        }
+    }
 }
 
 /// Waits for startup expiry without blocking revocation, displacement, queue overflow, or server shutdown.

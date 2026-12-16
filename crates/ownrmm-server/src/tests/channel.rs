@@ -23,6 +23,7 @@ use ownrmm_proto::job::{
     FullOffer, Interpreter, JobOffer, JobRef, START_GRANT_FEATURE, Script, StartGrant, StartNonce, StartRequest,
 };
 use ownrmm_proto::limits::EffectiveLimits;
+use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::sign::{Envelope, KeyFamily, Purpose, SigningKey};
 use serde_json::json as sjson;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -554,7 +555,10 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
         let welcome = ws.authenticate(&dev_a, &key_a, world.now_ms()).await;
         assert_eq!(welcome.heartbeat_interval_s, 60);
         assert_eq!(welcome.server_time_ms, world.now_ms());
-        assert_eq!(welcome.features, vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()]);
+        assert_eq!(
+            welcome.features,
+            vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned(), POLICY_REPORT_FEATURE.to_owned()]
+        );
         until("upgrade stage released after welcome", || {
             world.state().room(Stage::Upgrade, Listener::Agent).occupied() == 0
         })
@@ -1260,7 +1264,10 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
         // PR-42 / PR-149: newer agent offering `v2, v1` negotiates `v1`.
         let mut ws = TestWsClient::connect(agent_addr, CLIENT, "ownrmm.agent.v2, ownrmm.agent.v1").await;
         let welcome = ws.authenticate(&device, &key, world.now_ms()).await;
-        assert_eq!(welcome.features, vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()]);
+        assert_eq!(
+            welcome.features,
+            vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned(), POLICY_REPORT_FEATURE.to_owned()]
+        );
 
         // Direction 1: Old agent (omits `job.start-grant`) + New server (announces `job.start-grant`).
         ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[])))).await;

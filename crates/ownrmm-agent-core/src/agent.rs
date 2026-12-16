@@ -1998,6 +1998,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     .err()
                     .map(|e| e.to_connection_ending())
             }
+            // PR-177: `policy.report.v1` is not announced until `P2.4b`; the feature gate above already answers
+            // unnegotiated `policy.report_ack` frames with `error` `not_allowed`.
+            ServerFrame::PolicyReportAck(_) => None,
         }
     }
 

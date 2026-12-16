@@ -1,0 +1,182 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.revoked_at IS NOT NULL AS \"revoked!\",\n                      d.policy_schemas::text AS \"policy_schemas_json!\",\n                      d.reported_policy_sha256,\n                      d.policy_hello_sha256,\n                      d.policy_refused_sha256,\n                      d.policy_refused_reason,\n                      d.policy_refused_hello_sha256,\n                      c.id AS \"compiled_id?\",\n                      c.version AS \"compiled_version?\",\n                      c.sha256 AS \"compiled_sha256?\",\n                      c.document AS \"compiled_document?\",\n                      c.unsupported_families AS \"compiled_unsupported_families?\",\n                      c.global_policy_version AS \"compiled_global_version?\",\n                      c.builtin_policy_version AS \"compiled_builtin_version?\",\n                      (extract(epoch FROM c.compiled_at) * 1000)::bigint AS \"compiled_ms?\"\n               FROM app.devices AS d\n               LEFT JOIN app.compiled_policies AS c\n                 ON c.tenant_id = d.tenant_id AND c.device_id = d.id\n               WHERE d.tenant_id = $1 AND d.id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "policy_schemas_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "reported_policy_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "reported_policy_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "policy_hello_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_hello_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "policy_refused_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_refused_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "policy_refused_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_refused_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "policy_refused_hello_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_refused_hello_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "compiled_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "compiled_version?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "compiled_sha256?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "compiled_document?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "document"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "compiled_unsupported_families?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "unsupported_families"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "compiled_global_version?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "compiled_builtin_version?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "compiled_policies",
+            "name": "builtin_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "compiled_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "eaedab7cd61f246ff6c6c8dddf7c8bed37a5da00a3de1fc0ab9d349dce18ec88"
+}
