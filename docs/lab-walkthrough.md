@@ -354,8 +354,8 @@ file_hits=0 proc_hits=0 event_hits=0
    - **Script name**: `Lab Read-Only Diagnostic`
    - **Description**: `Harmless read-only identity, OS, and live streaming check`
    - **Interpreter**: `PowerShell` (`powershell`)
-   - **Default timeout (seconds)**: leave at the default `300` (known pre-1.0 console bug on `a49c265`: editing numeric inputs on `/scripts` throws a client-side `.trim()` error until fixed in Track `W`).
-   - **Default output cap (bytes)**: leave at the default `262144`.
+   - **Default timeout (seconds)**: `60`
+   - **Default output cap (bytes)**: `65536`
    - **Allowed operating systems**: `Windows`
    - **Script body**:
      ```powershell
@@ -533,6 +533,6 @@ Record the following after completing (or stopping during) a walkthrough. For `P
   4. **Step 2.2 (`super_admin` vs `tenant_admin` Overview UI):** Guide assumed `super_admin` (`Create tenant` / `All tenants`), which a scoped `tenant_admin` does not see; documented both roles.
   5. **Step 2.4 (Enrollment token panel heading):** Corrected **Newly issued enrollment token** to the actual **Enrollment token (shown once — never stored in plaintext by OwnRMM)** heading and banner text, and clarified headless/automated staging alongside owner clipboard staging.
   6. **Steps 3.1, 4.1, 7.1 (PowerShell `#< CLIXML` stderr noise):** Added `$ProgressPreference = 'SilentlyContinue'` to the `-EncodedCommand` blocks so SSH output prints clean JSON and key/value lines.
-  7. **Step 5.1 (Console `/scripts` numeric-input bug discovered cold):** Guide instructed changing **Default timeout (seconds)** from `300` to `60`, which triggers a real Svelte 5 bug in `web/src/routes/scripts/+page.svelte` (editing `<input type="number">` binds a JS `number`, so `.trim()` throws `TypeError` and prevents **Save script** from submitting on `a49c265`). Updated Step 5.1 to keep the built-in defaults (`300` s / `262144` B) untouched and filed the bug for Track `W` to fix.
+  7. **Step 5.1 (Console `/scripts` numeric-input bug discovered cold):** Guide instructed changing **Default timeout (seconds)** from `300` to `60`, which triggered a Svelte 5 bug in `web/src/routes/scripts/+page.svelte` (editing `<input type="number">` bound a JS `number`, so `.trim()` threw `TypeError` and prevented **Save script** from submitting on `a49c265`). Initially worked around by keeping defaults untouched during `P1.10b`, then fixed across all console numeric inputs in Track `W` and restored to `60` s / `65536` B above.
   8. **Steps 5.2 & 5.3 (Job badge and `/jobs` table columns):** Corrected **Succeeded** to **Finished** (with subtitle `Completed on the target device.`), and noted `/jobs` identifies rows by short **Job** ID, **Device**, and **Source** (`Tenant script (<version-short-id>)`) rather than script name.
   9. **Step 6.1 (`/audit` switcher and `Detail` fields):** Clarified that `tenant_admin` opens directly to **Tenant audit entries** with no **Platform chain** / **Tenant chain** switcher, corrected `state: "succeeded"` to `state: "finished"`, and clarified which IDs appear in `Actor` / `Target` vs `Detail`.

@@ -495,6 +495,49 @@ export function decodeOutputChunk(b64url: string): { text: string; byteLength: n
 	};
 }
 
+/** Runtime value produced by Svelte 5 `bind:value` on `<input type="number">` (number, string, or null when cleared). */
+export type NumericInputValue = string | number | null | undefined;
+
+export type BoundedIntegerResult =
+	{ status: 'empty' } | { status: 'ok'; value: number } | { status: 'invalid' };
+
+/**
+ * Parses a Svelte 5 `<input type="number">` bound value into a safe integer within optional
+ * inclusive `[min, max]` bounds without calling `.trim()` on runtime numbers or `null`.
+ */
+export function parseBoundedIntegerInput(
+	raw: NumericInputValue,
+	bounds: { min?: number; max?: number } = {}
+): BoundedIntegerResult {
+	if (raw === null || raw === undefined) {
+		return { status: 'empty' };
+	}
+	let parsed: number;
+	if (typeof raw === 'number') {
+		parsed = raw;
+	} else {
+		const trimmed = raw.trim();
+		if (trimmed === '') {
+			return { status: 'empty' };
+		}
+		if (!/^-?\d+$/.test(trimmed)) {
+			return { status: 'invalid' };
+		}
+		parsed = Number(trimmed);
+	}
+	if (!Number.isSafeInteger(parsed)) {
+		return { status: 'invalid' };
+	}
+	const normalized = parsed === 0 ? 0 : parsed;
+	if (bounds.min !== undefined && normalized < bounds.min) {
+		return { status: 'invalid' };
+	}
+	if (bounds.max !== undefined && normalized > bounds.max) {
+		return { status: 'invalid' };
+	}
+	return { status: 'ok', value: normalized };
+}
+
 /** Validates a single typed script parameter value against PR-71 / P1.4d rules before submission. */
 export function validateScriptParameterValue(
 	param: ScriptParameter,

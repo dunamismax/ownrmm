@@ -753,4 +753,199 @@ test.describe('P1.8d deterministic script library, live output streaming, cancel
 		expect(seen.errors).toEqual([]);
 		expect(seen.foreign(baseURL)).toEqual([]);
 	});
+
+	test('edits numeric inputs cleanly on /scripts (create, parameter bounds, run overrides) and /jobs (ad-hoc) without .trim() errors', async ({
+		page,
+		baseURL
+	}) => {
+		const seen = watch(page);
+		await seedSignedIn(page, makeSession('tenant_admin'));
+
+		const createdScriptPayloads: Array<Record<string, unknown>> = [];
+		const runPayloads: Array<Record<string, unknown>> = [];
+		const adHocPayloads: Array<Record<string, unknown>> = [];
+		let savedScript: ScriptInfo | null = null;
+		let savedVersion: ScriptVersionInfo | null = null;
+
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices**`, async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: DEVICES, next_cursor: null } satisfies ApiPage<DeviceSummary>)
+			});
+		});
+
+		await page.route(`**/api/v1/tenants/${TENANT_A}/scripts`, async (route) => {
+			if (route.request().method() === 'POST') {
+				const posted = route.request().postDataJSON() as Record<string, unknown>;
+				createdScriptPayloads.push(posted);
+				savedScript = {
+					...SAMPLE_SCRIPT,
+					name: String(posted.name ?? ''),
+					description: String(posted.description ?? '')
+				};
+				savedVersion = {
+					...SAMPLE_VERSION,
+					body: String(posted.body ?? ''),
+					timeout_s: Number(posted.timeout_s),
+					output_cap_bytes: Number(posted.output_cap_bytes),
+					parameters: (posted.parameters as ScriptVersionInfo['parameters']) ?? [],
+					approved_for_technicians: true
+				};
+				await route.fulfill({
+					status: 201,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						script: savedScript,
+						version: savedVersion
+					} satisfies CreatedScript)
+				});
+				return;
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					items: savedScript ? [savedScript] : [],
+					next_cursor: null
+				} satisfies ApiPage<ScriptInfo>)
+			});
+		});
+
+		await page.route(`**/api/v1/tenants/${TENANT_A}/jobs`, async (route) => {
+			if (route.request().method() === 'POST') {
+				const posted = route.request().postDataJSON() as Record<string, unknown>;
+				runPayloads.push(posted);
+				const jobs: JobInfo[] = [
+					makeJobInfo({ id: JOB_QUEUED, device_id: DEV_ONLINE, state: 'queued' }),
+					makeJobInfo({ id: JOB_EXPIRED, device_id: DEV_OFFLINE, state: 'queued' })
+				];
+				await route.fulfill({
+					status: 201,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						request_id: String(posted.request_id ?? ''),
+						jobs
+					} satisfies CreatedJobs)
+				});
+				return;
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: [], next_cursor: null })
+			});
+		});
+
+		await page.route(`**/api/v1/tenants/${TENANT_A}/jobs/ad-hoc`, async (route) => {
+			const posted = route.request().postDataJSON() as Record<string, unknown>;
+			adHocPayloads.push(posted);
+			const jobs: JobInfo[] = [
+				makeJobInfo({ id: JOB_QUEUED, device_id: DEV_ONLINE, state: 'queued' }),
+				makeJobInfo({ id: JOB_EXPIRED, device_id: DEV_OFFLINE, state: 'queued' })
+			];
+			await route.fulfill({
+				status: 201,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					request_id: String(posted.request_id ?? ''),
+					jobs
+				} satisfies CreatedJobs)
+			});
+		});
+
+		// 1. /scripts: edit Default timeout (seconds), Default output cap (bytes), and parameter numeric fields.
+		await page.goto('/scripts', { waitUntil: 'networkidle' });
+		await page.getByRole('button', { name: 'New script' }).click();
+		await page.getByLabel('Script name').fill('Numeric Input Regression');
+		await page.getByLabel('Description').fill('Verifies Svelte 5 number input handling');
+		await page.getByLabel('Default timeout (seconds)').fill('60');
+		await page.getByLabel('Default output cap (bytes)').fill('');
+		await page.getByLabel('Script body').fill('Write-Output "ok"');
+
+		// Clearing required output cap must report a validation error instead of throwing or coercing to 0.
+		await page.getByRole('button', { name: 'Save script' }).click();
+		await expect(page.getByText('Output cap must be between 0 and 262,144 bytes.')).toBeVisible();
+		expect(createdScriptPayloads).toHaveLength(0);
+
+		await page.getByLabel('Default output cap (bytes)').fill('65536');
+
+		// Add string param with numeric Max UTF-8 bytes and integer param with numeric Minimum & Maximum.
+		await page.getByRole('button', { name: 'Add parameter' }).click();
+		await page.getByLabel('Environment variable name').first().fill('SVC_NAME');
+		await page.getByLabel('Max UTF-8 bytes (optional)').first().fill('64');
+
+		await page.getByRole('button', { name: 'Add parameter' }).click();
+		await page.getByLabel('Environment variable name').nth(1).fill('RETRY_COUNT');
+		await page.getByLabel('Type').nth(1).selectOption('integer');
+		await page.getByLabel('Minimum (optional)').fill('1');
+		await page.getByLabel('Maximum (optional)').fill('10');
+
+		await page.getByRole('button', { name: 'Save script' }).click();
+		await expect(
+			page.getByText('Script "Numeric Input Regression" created with version 1')
+		).toBeVisible();
+		await expect(
+			page.getByRole('heading', { name: /Version v1 source.*timeout 60s · cap 64\.0 KiB/ })
+		).toBeVisible();
+
+		expect(createdScriptPayloads).toHaveLength(1);
+		expect(createdScriptPayloads[0]?.timeout_s).toBe(60);
+		expect(createdScriptPayloads[0]?.output_cap_bytes).toBe(65_536);
+		expect(createdScriptPayloads[0]?.parameters).toEqual([
+			{
+				name: 'SVC_NAME',
+				type: 'string',
+				description: '',
+				required: true,
+				secret: false,
+				max_len: 64
+			},
+			{
+				name: 'RETRY_COUNT',
+				type: 'integer',
+				description: '',
+				required: true,
+				secret: false,
+				min: 1,
+				max: 10
+			}
+		]);
+
+		// 2. /scripts Run version form: edit timeout override, output cap override, and queue expiry.
+		await page.getByRole('checkbox', { name: /LAB-WIN11-/ }).check();
+		await page.getByRole('checkbox', { name: /LAB-LAPTOP-OFFLINE/ }).check();
+		await page.locator('#run-param-SVC_NAME').fill('WinDefend');
+		await page.locator('#run-param-RETRY_COUNT').fill('3');
+		await page.getByLabel('Timeout override (s, optional)').fill('45');
+		await page.getByLabel('Output cap override (bytes, optional)').fill('32768');
+		await page.getByLabel('Queue expiry (seconds)').fill('3600');
+		await page.getByRole('button', { name: 'Run script' }).click();
+		await expect(page.getByText('Queued 2 job(s):')).toBeVisible();
+
+		expect(runPayloads).toHaveLength(1);
+		expect(runPayloads[0]?.timeout_s).toBe(45);
+		expect(runPayloads[0]?.output_cap_bytes).toBe(32_768);
+		expect(runPayloads[0]?.expires_in_s).toBe(3600);
+
+		// 3. /jobs Run ad-hoc script form: edit timeout, output cap, and queue expiry.
+		await page.goto('/jobs', { waitUntil: 'networkidle' });
+		await page.getByRole('button', { name: 'Run ad-hoc script' }).click();
+		await page.getByRole('checkbox', { name: /LAB-WIN11-/ }).check();
+		await page.getByRole('checkbox', { name: /LAB-LAPTOP-OFFLINE/ }).check();
+		await page.getByLabel('Timeout (seconds)').fill('90');
+		await page.getByLabel('Output cap (bytes)').fill('16384');
+		await page.getByLabel('Queue expiry (seconds)').fill('7200');
+		await page.getByLabel('Script body').fill('Write-Output "adhoc"');
+		await page.getByRole('button', { name: 'Queue ad-hoc script' }).click();
+		await expect(page.getByText('Queued 2 ad-hoc job(s):')).toBeVisible();
+
+		expect(adHocPayloads).toHaveLength(1);
+		expect(adHocPayloads[0]?.timeout_s).toBe(90);
+		expect(adHocPayloads[0]?.output_cap_bytes).toBe(16_384);
+		expect(adHocPayloads[0]?.expires_in_s).toBe(7200);
+
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
 });

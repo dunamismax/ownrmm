@@ -18,7 +18,9 @@
 		generateRequestId,
 		interpreterLabel,
 		jobStateBadge,
-		shortId
+		parseBoundedIntegerInput,
+		shortId,
+		type NumericInputValue
 	} from '#lib/console/format.ts';
 	import {
 		canReadScriptLibrary,
@@ -59,9 +61,9 @@
 	let adHocDeviceIds = $state<string[]>([]);
 	let adHocInterpreter = $state<Interpreter>('powershell');
 	let adHocBody = $state('');
-	let adHocTimeoutS = $state('300');
-	let adHocOutputCap = $state('262144');
-	let adHocExpiresInS = $state('86400');
+	let adHocTimeoutS = $state<NumericInputValue>('300');
+	let adHocOutputCap = $state<NumericInputValue>('262144');
+	let adHocExpiresInS = $state<NumericInputValue>('86400');
 	let adHocEnv = $state<EnvDraft[]>([]);
 	let runningAdHoc = $state(false);
 	let adHocError = $state<string | null>(null);
@@ -229,21 +231,24 @@
 			adHocError = 'Enter a script body to run.';
 			return;
 		}
-		const timeoutS = Number(adHocTimeoutS.trim());
-		if (!Number.isInteger(timeoutS) || timeoutS < 1 || timeoutS > 86_400) {
+		const parsedTimeout = parseBoundedIntegerInput(adHocTimeoutS, { min: 1, max: 86_400 });
+		if (parsedTimeout.status !== 'ok') {
 			adHocError = 'Timeout must be between 1 and 86,400 seconds.';
 			return;
 		}
-		const outputCap = Number(adHocOutputCap.trim());
-		if (!Number.isInteger(outputCap) || outputCap < 0 || outputCap > 262_144) {
+		const timeoutS = parsedTimeout.value;
+		const parsedOutputCap = parseBoundedIntegerInput(adHocOutputCap, { min: 0, max: 262_144 });
+		if (parsedOutputCap.status !== 'ok') {
 			adHocError = 'Output cap must be between 0 and 262,144 bytes.';
 			return;
 		}
-		const expiresInS = Number(adHocExpiresInS.trim());
-		if (!Number.isInteger(expiresInS) || expiresInS < 60 || expiresInS > 2_592_000) {
+		const outputCap = parsedOutputCap.value;
+		const parsedExpires = parseBoundedIntegerInput(adHocExpiresInS, { min: 60, max: 2_592_000 });
+		if (parsedExpires.status !== 'ok') {
 			adHocError = 'Queue expiry must be between 60 and 2,592,000 seconds.';
 			return;
 		}
+		const expiresInS = parsedExpires.value;
 
 		const env: Record<string, string> = {};
 		const secretNames: string[] = [];

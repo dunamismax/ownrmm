@@ -15,6 +15,7 @@ import {
 	jobStateBadge,
 	jobStateDescription,
 	observationBadge,
+	parseBoundedIntegerInput,
 	readinessCheckBadge,
 	serviceStateBadge,
 	shortId,
@@ -185,5 +186,68 @@ describe('console formatters (P1.8c)', () => {
 		expect(generateRequestId()).toMatch(
 			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 		);
+	});
+
+	it('parses Svelte 5 numeric input bindings safely across numbers, strings, null, and bounds', () => {
+		// Svelte 5 binds JS numbers on edited <input type="number"> and null when cleared.
+		expect(parseBoundedIntegerInput(60, { min: 1, max: 86_400 })).toEqual({
+			status: 'ok',
+			value: 60
+		});
+		expect(parseBoundedIntegerInput(65_536, { min: 0, max: 262_144 })).toEqual({
+			status: 'ok',
+			value: 65_536
+		});
+		expect(parseBoundedIntegerInput(0, { min: 0, max: 262_144 })).toEqual({
+			status: 'ok',
+			value: 0
+		});
+		expect(parseBoundedIntegerInput(-0, { min: 0, max: 262_144 })).toEqual({
+			status: 'ok',
+			value: 0
+		});
+		expect(parseBoundedIntegerInput(-42)).toEqual({ status: 'ok', value: -42 });
+
+		// Strings (initial values or whitespace-padded input)
+		expect(parseBoundedIntegerInput('300', { min: 1, max: 86_400 })).toEqual({
+			status: 'ok',
+			value: 300
+		});
+		expect(parseBoundedIntegerInput('  65536  ', { min: 0, max: 262_144 })).toEqual({
+			status: 'ok',
+			value: 65_536
+		});
+		expect(parseBoundedIntegerInput('-10', { min: -100, max: 100 })).toEqual({
+			status: 'ok',
+			value: -10
+		});
+
+		// Cleared / empty inputs must report empty (never coerce "" to 0 or throw on null.trim())
+		expect(parseBoundedIntegerInput(null, { min: 0, max: 262_144 })).toEqual({ status: 'empty' });
+		expect(parseBoundedIntegerInput(undefined, { min: 0, max: 262_144 })).toEqual({
+			status: 'empty'
+		});
+		expect(parseBoundedIntegerInput('', { min: 0, max: 262_144 })).toEqual({ status: 'empty' });
+		expect(parseBoundedIntegerInput('   ', { min: 0, max: 262_144 })).toEqual({
+			status: 'empty'
+		});
+
+		// Out-of-range and non-integer inputs
+		expect(parseBoundedIntegerInput(0, { min: 1, max: 86_400 })).toEqual({ status: 'invalid' });
+		expect(parseBoundedIntegerInput(86_401, { min: 1, max: 86_400 })).toEqual({
+			status: 'invalid'
+		});
+		expect(parseBoundedIntegerInput(60.5, { min: 1, max: 86_400 })).toEqual({ status: 'invalid' });
+		expect(parseBoundedIntegerInput(Number.NaN, { min: 0, max: 10 })).toEqual({
+			status: 'invalid'
+		});
+		expect(parseBoundedIntegerInput(Number.POSITIVE_INFINITY)).toEqual({ status: 'invalid' });
+		expect(parseBoundedIntegerInput(Number.MAX_SAFE_INTEGER + 1)).toEqual({ status: 'invalid' });
+		expect(parseBoundedIntegerInput('60.5', { min: 1, max: 86_400 })).toEqual({
+			status: 'invalid'
+		});
+		expect(parseBoundedIntegerInput('1e3', { min: 1, max: 86_400 })).toEqual({ status: 'invalid' });
+		expect(parseBoundedIntegerInput('abc', { min: 1, max: 86_400 })).toEqual({ status: 'invalid' });
+		expect(parseBoundedIntegerInput('99999999999999999999')).toEqual({ status: 'invalid' });
 	});
 });

@@ -166,11 +166,14 @@ test.describe(
 
 				await adminPage.getByLabel('Script name').fill('WinDefend Diagnostic');
 				await adminPage.getByLabel('Description').fill('Read-only service health check');
+				await adminPage.getByLabel('Default timeout (seconds)').fill('60');
+				await adminPage.getByLabel('Default output cap (bytes)').fill('65536');
 				await adminPage.getByLabel('Script body').fill('Get-Service $env:TARGET_SVC');
 
 				// Add public parameter TARGET_SVC.
 				await adminPage.getByRole('button', { name: 'Add parameter' }).click();
 				await adminPage.getByLabel('Environment variable name').first().fill('TARGET_SVC');
+				await adminPage.getByLabel('Max UTF-8 bytes (optional)').first().fill('64');
 
 				// Add secret parameter DIAG_TOKEN.
 				await adminPage.getByRole('button', { name: 'Add parameter' }).click();
@@ -182,6 +185,9 @@ test.describe(
 
 				await adminPage.getByRole('button', { name: 'Save script' }).click();
 				await expect(adminPage.getByText(/created with version 1/)).toBeVisible();
+				await expect(
+					adminPage.getByRole('heading', { name: /Version v1 source.*timeout 60s · cap 64\.0 KiB/ })
+				).toBeVisible();
 
 				await adminPage.getByRole('button', { name: 'Approve for technicians' }).click();
 				await expect(

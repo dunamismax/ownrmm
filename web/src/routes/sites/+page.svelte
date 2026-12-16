@@ -13,7 +13,14 @@
 		RequestCancelledError
 	} from '#lib/console/api.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
-	import { badgeClass, formatDateTime, shortId, tokenStatus } from '#lib/console/format.ts';
+	import {
+		badgeClass,
+		formatDateTime,
+		parseBoundedIntegerInput,
+		shortId,
+		tokenStatus,
+		type NumericInputValue
+	} from '#lib/console/format.ts';
 	import {
 		canManageEnrollmentTokens,
 		canManageSites,
@@ -54,7 +61,7 @@
 	// Create enrollment token form
 	let tokenSiteId = $state<string>('');
 	let tokenLifetimeChoice = $state<string>('default');
-	let tokenMaxUses = $state<number | string>(1);
+	let tokenMaxUses = $state<NumericInputValue>(1);
 	let creatingToken = $state(false);
 	let createTokenError = $state<string | null>(null);
 	let issuedToken = $state<CreatedEnrollmentToken | null>(null);
@@ -337,9 +344,8 @@
 			createTokenError = 'Choose a site before creating an enrollment token.';
 			return;
 		}
-		const rawUses = String(tokenMaxUses ?? '').trim();
-		const parsedUses = rawUses === '' ? Number.NaN : Number(rawUses);
-		if (!Number.isInteger(parsedUses) || parsedUses < 1 || parsedUses > 10_000) {
+		const parsedUses = parseBoundedIntegerInput(tokenMaxUses, { min: 1, max: 10_000 });
+		if (parsedUses.status !== 'ok') {
 			createTokenError = 'Maximum uses must be a whole number from 1 to 10,000.';
 			return;
 		}
@@ -351,7 +357,7 @@
 			const created = await consoleStore.api.createEnrollmentToken(tenantId, {
 				site_id: tokenSiteId,
 				lifetime_s: lifetimeS,
-				max_uses: parsedUses
+				max_uses: parsedUses.value
 			});
 			if (consoleStore.selectedTenantId !== tenantId) return;
 			issuedToken = created;

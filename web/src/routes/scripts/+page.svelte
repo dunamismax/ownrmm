@@ -31,8 +31,10 @@
 		generateRequestId,
 		interpreterLabel,
 		osFamilyLabel,
+		parseBoundedIntegerInput,
 		shortId,
-		validateScriptParameterValue
+		validateScriptParameterValue,
+		type NumericInputValue
 	} from '#lib/console/format.ts';
 	import {
 		canEditGlobalLibrary,
@@ -53,9 +55,9 @@
 		required: boolean;
 		secret: boolean;
 		defaultValue: string;
-		min: string;
-		max: string;
-		maxLen: string;
+		min: NumericInputValue;
+		max: NumericInputValue;
+		maxLen: NumericInputValue;
 		choices: string;
 	};
 
@@ -100,8 +102,8 @@
 	let draftInterpreter = $state<Interpreter>('powershell');
 	let draftOsFamilies = $state<OsFamily[]>(['windows']);
 	let draftBody = $state('');
-	let draftTimeoutS = $state('300');
-	let draftOutputCap = $state('262144');
+	let draftTimeoutS = $state<NumericInputValue>('300');
+	let draftOutputCap = $state<NumericInputValue>('262144');
 	let draftParams = $state<ParamDraft[]>([]);
 	let savingDraft = $state(false);
 	let draftError = $state<string | null>(null);
@@ -112,9 +114,9 @@
 	let loadingDevices = $state(false);
 	let selectedDeviceIds = $state<string[]>([]);
 	let paramValues = $state<Record<string, string>>({});
-	let runTimeoutOverride = $state('');
-	let runOutputCapOverride = $state('');
-	let runExpiresInS = $state('86400');
+	let runTimeoutOverride = $state<NumericInputValue>('');
+	let runOutputCapOverride = $state<NumericInputValue>('');
+	let runExpiresInS = $state<NumericInputValue>('86400');
 	let runningScript = $state(false);
 	let runError = $state<string | null>(null);
 	let createdJobs = $state<JobSummary[]>([]);
@@ -465,25 +467,27 @@
 				param.default = draft.defaultValue;
 			}
 			if (draft.type === 'integer') {
-				if (draft.min.trim() !== '') {
-					if (!/^-?\d+$/.test(draft.min.trim())) {
-						return { ok: false, error: `Minimum for "${name}" must be an integer.` };
-					}
-					param.min = Number(draft.min.trim());
+				const parsedMin = parseBoundedIntegerInput(draft.min);
+				if (parsedMin.status === 'invalid') {
+					return { ok: false, error: `Minimum for "${name}" must be an integer.` };
 				}
-				if (draft.max.trim() !== '') {
-					if (!/^-?\d+$/.test(draft.max.trim())) {
-						return { ok: false, error: `Maximum for "${name}" must be an integer.` };
-					}
-					param.max = Number(draft.max.trim());
+				if (parsedMin.status === 'ok') {
+					param.min = parsedMin.value;
+				}
+				const parsedMax = parseBoundedIntegerInput(draft.max);
+				if (parsedMax.status === 'invalid') {
+					return { ok: false, error: `Maximum for "${name}" must be an integer.` };
+				}
+				if (parsedMax.status === 'ok') {
+					param.max = parsedMax.value;
 				}
 			} else if (draft.type === 'string') {
-				if (draft.maxLen.trim() !== '') {
-					const parsedLen = Number(draft.maxLen.trim());
-					if (!Number.isInteger(parsedLen) || parsedLen < 1 || parsedLen > 4096) {
-						return { ok: false, error: `Max byte length for "${name}" must be 1 to 4,096.` };
-					}
-					param.max_len = parsedLen;
+				const parsedLen = parseBoundedIntegerInput(draft.maxLen, { min: 1, max: 4096 });
+				if (parsedLen.status === 'invalid') {
+					return { ok: false, error: `Max byte length for "${name}" must be 1 to 4,096.` };
+				}
+				if (parsedLen.status === 'ok') {
+					param.max_len = parsedLen.value;
 				}
 			} else if (draft.type === 'choice') {
 				const parsedChoices = draft.choices
@@ -515,16 +519,18 @@
 			draftError = 'Enter the script body.';
 			return;
 		}
-		const timeoutS = Number(draftTimeoutS.trim());
-		if (!Number.isInteger(timeoutS) || timeoutS < 1 || timeoutS > 86_400) {
+		const parsedTimeout = parseBoundedIntegerInput(draftTimeoutS, { min: 1, max: 86_400 });
+		if (parsedTimeout.status !== 'ok') {
 			draftError = 'Timeout must be between 1 and 86,400 seconds.';
 			return;
 		}
-		const outputCap = Number(draftOutputCap.trim());
-		if (!Number.isInteger(outputCap) || outputCap < 0 || outputCap > 262_144) {
+		const timeoutS = parsedTimeout.value;
+		const parsedOutputCap = parseBoundedIntegerInput(draftOutputCap, { min: 0, max: 262_144 });
+		if (parsedOutputCap.status !== 'ok') {
 			draftError = 'Output cap must be between 0 and 262,144 bytes.';
 			return;
 		}
+		const outputCap = parsedOutputCap.value;
 		const builtParams = buildScriptParameters();
 		if (!builtParams.ok) {
 			draftError = builtParams.error;
@@ -682,35 +688,29 @@
 			}
 		}
 
-		let timeoutS: number | null = null;
-		if (runTimeoutOverride.trim() !== '') {
-			const parsed = Number(runTimeoutOverride.trim());
-			if (!Number.isInteger(parsed) || parsed < 1 || parsed > 86_400) {
-				runError = 'Timeout override must be between 1 and 86,400 seconds.';
-				return;
-			}
-			timeoutS = parsed;
+		const parsedTimeout = parseBoundedIntegerInput(runTimeoutOverride, { min: 1, max: 86_400 });
+		if (parsedTimeout.status === 'invalid') {
+			runError = 'Timeout override must be between 1 and 86,400 seconds.';
+			return;
 		}
+		const timeoutS = parsedTimeout.status === 'ok' ? parsedTimeout.value : null;
 
-		let outputCap: number | null = null;
-		if (runOutputCapOverride.trim() !== '') {
-			const parsed = Number(runOutputCapOverride.trim());
-			if (!Number.isInteger(parsed) || parsed < 0 || parsed > 262_144) {
-				runError = 'Output cap override must be between 0 and 262,144 bytes.';
-				return;
-			}
-			outputCap = parsed;
+		const parsedOutputCap = parseBoundedIntegerInput(runOutputCapOverride, {
+			min: 0,
+			max: 262_144
+		});
+		if (parsedOutputCap.status === 'invalid') {
+			runError = 'Output cap override must be between 0 and 262,144 bytes.';
+			return;
 		}
+		const outputCap = parsedOutputCap.status === 'ok' ? parsedOutputCap.value : null;
 
-		let expiresInS: number | null = null;
-		if (runExpiresInS.trim() !== '') {
-			const parsed = Number(runExpiresInS.trim());
-			if (!Number.isInteger(parsed) || parsed < 60 || parsed > 2_592_000) {
-				runError = 'Queue expiry must be between 60 and 2,592,000 seconds.';
-				return;
-			}
-			expiresInS = parsed;
+		const parsedExpires = parseBoundedIntegerInput(runExpiresInS, { min: 60, max: 2_592_000 });
+		if (parsedExpires.status === 'invalid') {
+			runError = 'Queue expiry must be between 60 and 2,592,000 seconds.';
+			return;
 		}
+		const expiresInS = parsedExpires.status === 'ok' ? parsedExpires.value : null;
 
 		runningScript = true;
 		const tenantId = selectedTenantId;
