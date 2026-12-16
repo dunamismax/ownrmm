@@ -14,6 +14,22 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step moved from `BUILD.md` on 2026-12-16 (`P1.10a` closed)
+
+- [x] **P1.10a · Write the lab guide** · Track O · Depends on: P1.9
+  - Spec: TM-8, TM-15, TM-24; PR-27 to PR-39; MT-80, MT-88. Touches: docs walkthrough.
+  - [x] A lab-only guide under `docs/`, using synthetic tenants and disposable VMs, goes from setup to first inventory, a harmless diagnostic and its audit entry, and then uninstalls the test agent. It gives a specific diagnosis for one deliberately mismatched TLS hostname.
+  - Evidence: Authored standalone [docs/lab-walkthrough.md](docs/lab-walkthrough.md) (linked from [README.md](README.md)) on 2026-12-16 with owner approval to proceed while `P1.6h` criterion 2 remains open solely for native-hardware ACPI sleep/hibernate. Every script flag, PowerShell 5.1 SSH `-EncodedCommand` command, console route/UI label, step-up trigger, audit action, and `TlsFailureCause::NameMismatch` (`{"event":"tls_failure","cause":"tls_name_mismatch"}`) diagnostic was verified directly against the current repository sources (`scripts/lab-windows.sh`, `scripts/pe-imports.sh`, `installer/windows/*.ps1`, `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/src/tls.rs`, `crates/ownrmm-cli/src/main.rs`, `crates/ownrmm-server/src/`, and `web/src/routes/`), with zero private hostnames, IPs, SSH aliases, or secrets.
+
+## Handoff moved from `BUILD.md` on 2026-12-16 (after `P1.10a` closed)
+
+**2026-12-16 · Track O, S · Closed `P1.9d` (`a49c265`) and proved `P1.9e` live fix-forward cutover, deploy-lock serialization, in-flight draining, host backup + off-site restore (`e067565` / `8b0e3b51`), and isolated scratch-DB anchor + sealing decryption on `ubuntu-vm`; criterion 2 ticked, criteria 1 & 3 await live agent reconnect (`P1.9`) and an external down-alert destination.**
+
+- Closed `P1.9d` (`a49c265`, moved verbatim to `docs/build-history.md`) after owner private `ownrmm-cli bootstrap`, live Tailscale sign-in, and off-host `sealing.env` backup (`Q-48`): verified live DB counts (`1` `super_admin`, `1` sealed `operator_totp`, `1` `operator.bootstrap` platform audit event, `audit-watermark.json` `seq=1`), `ownrmm-cli audit verify` (`1 chains, 0 broken`), and `ownrmm-cli sealing verify` (`1 rows checked, 0 failures`), and fixed `deploy/README.md` to document `web.env` (`OWNRMM_DATABASE_URL`) for `ownrmm-cli bootstrap`.
+- Executed full fix-forward `deploy/update.sh` cutover (`666b9f9` -> `a49c265`) on `ubuntu-vm`: `prepare` outside the lock (`3m 40s`), locked `cutover` verifying disk preflight (`266.0 GB` free), checksummed staging, synchronized `ownrmm-cli backup snapshot` (`489,244 B` dump + anchor), `ownrmm-server migrate`, isolated candidate on `127.0.0.1:4400`/`4401` (`200` `/healthz` with exact `a49c265` and `404` on agent/operator routes), graceful incumbent drain (`drained: true`) + atomic `current` swap, and live `200` `/healthz` + `404` agent `/healthz` + `400` agent `POST /v1/agent/enroll`.
+- Proved deploy-lock refusal (`exit 1` without lock) and `/usr/local/sbin/with-deploy-lock` contention (`exit 75`) + serialization (`2,020 ms`), live in-flight `SIGTERM` connection draining (idle keep-alive closed in `6 ms`, in-flight request held shutdown at `600 ms` and completed `400` in `758 ms`, `drained: true` in `623 ms`), and independent down visibility (`systemctl stop` -> `systemd=inactive`, Caddy `502` on both origins, immediately restored to `200`/`400`).
+- Ran host `ubuntu-vm-backup.service` (`e067565`, restic snapshot `8b0e3b51`, `10m 5.9s`, `1.5G` peak: `bin/coverage` `0` gaps, pre-upload + off-site `postgres-verify` `12/12` DBs incl. `ownrmm`, off-site `applications-verify` `12/12` artifacts incl. `ownrmm-server` `a49c265`, `Q-48` separation verified via `deploy/check-backup-separation.sh` + snapshot inspection), isolated scratch-DB PG 18 restore (`2.5 s`: `audit verify --anchor` `1 chains, 0 broken` matching retained head + `sealing verify` `1 rows checked, 0 failures`), and confirmed all `12` neighboring Caddy sites healthy. **Next:** owner-issued one-time lab enrollment token for `P1.9` (+ `P1.9e` live agent reconnect) and owner decision on an external off-host down-alert destination for `P1.9e` / `P6.3b`.
+
 ## Step moved from `BUILD.md` on 2026-12-16 (`P1.9e` closed)
 
 - [x] **P1.9e · Cut over and prove recovery** · Track O, S · Depends on: P1.9d (closed)

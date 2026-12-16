@@ -265,6 +265,8 @@ ownrmm/
   weakened, and the commands.
 - [CONTRIBUTING.md](CONTRIBUTING.md) says how to set up a machine and run every
   check.
+- [docs/lab-walkthrough.md](docs/lab-walkthrough.md) is the lab-only Windows
+  walkthrough for disposable VMs and synthetic data (pre-1.0, unsigned).
 
 The source is on [GitHub](https://github.com/dunamismax/ownrmm) and
 [Codeberg](https://codeberg.org/dunamismax/ownrmm).
