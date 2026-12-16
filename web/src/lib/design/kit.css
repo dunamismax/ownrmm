@@ -34,6 +34,7 @@
 	samp {
 		font-family: var(--font-mono);
 		font-size: 0.9em;
+		overflow-wrap: anywhere;
 	}
 
 	/*
@@ -55,6 +56,32 @@
 }
 
 @layer components {
+	/*
+	 * Bypass block (WCAG 2.2, 2.4.1): hidden until keyboard focus, then pinned top-left in
+	 * on-accent on accent (5.80 light / 7.64 dark).
+	 */
+	.skip-link {
+		position: fixed;
+		top: 0.5rem;
+		left: 0.5rem;
+		z-index: 100;
+		display: inline-flex;
+		align-items: center;
+		min-height: 2.5rem;
+		padding: 0 1rem;
+		border-radius: var(--radius-control);
+		background-color: var(--accent);
+		color: var(--on-accent);
+		font-size: 0.875rem;
+		font-weight: 600;
+		text-decoration: none;
+		transform: translateY(-200%);
+	}
+
+	.skip-link:focus-visible {
+		transform: translateY(0);
+	}
+
 	/* An image drawn once for each theme: the one place a theme is asked about by name. */
 	.only-dark {
 		display: none;
@@ -179,6 +206,7 @@
 	}
 
 	.field input[aria-invalid='true'],
+	.field select[aria-invalid='true'],
 	.field textarea[aria-invalid='true'] {
 		border-width: 2px;
 		border-color: var(--critical);
@@ -301,8 +329,11 @@
 
 	.theme-switch {
 		display: inline-flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.25rem;
+		min-inline-size: 0;
+		max-width: 100%;
 		padding: 0.25rem;
 		border: 1px solid var(--line-strong);
 		border-radius: var(--radius-control);

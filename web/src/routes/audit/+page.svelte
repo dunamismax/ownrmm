@@ -122,6 +122,7 @@
 					<button
 						type="button"
 						class="button {effectiveScope === 'platform' ? 'button-primary' : ''}"
+						aria-pressed={effectiveScope === 'platform'}
 						onclick={() => {
 							scope = 'platform';
 						}}
@@ -131,6 +132,7 @@
 					<button
 						type="button"
 						class="button {effectiveScope === 'tenant' ? 'button-primary' : ''}"
+						aria-pressed={effectiveScope === 'tenant'}
 						onclick={() => {
 							scope = 'tenant';
 						}}
@@ -167,6 +169,11 @@
 							autocomplete="off"
 							bind:value={filterText}
 						/>
+						<p class="field-hint" role="status">
+							{loading
+								? 'Loading audit entries…'
+								: `${filteredEvents.length} of ${events.length} loaded ${events.length === 1 ? 'entry' : 'entries'}`}
+						</p>
 					</div>
 				</div>
 
@@ -247,6 +254,8 @@
 
 	.section-grid {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		gap: 1rem;
 	}
 

@@ -816,6 +816,7 @@
 						class="tab"
 						role="tab"
 						aria-selected={effectiveLibrary === 'tenant'}
+						aria-controls="scripts-tabpanel"
 						tabindex={effectiveLibrary === 'tenant' ? 0 : -1}
 						onclick={() => {
 							activeLibrary = 'tenant';
@@ -832,6 +833,7 @@
 						class="tab"
 						role="tab"
 						aria-selected={effectiveLibrary === 'global'}
+						aria-controls="scripts-tabpanel"
 						tabindex={effectiveLibrary === 'global' ? 0 : -1}
 						onclick={() => {
 							activeLibrary = 'global';
@@ -1133,7 +1135,14 @@
 				</section>
 			{/if}
 
-			<section class="section-grid" aria-labelledby="scripts-table-heading">
+			<div
+				id="scripts-tabpanel"
+				role="tabpanel"
+				class="section-grid"
+				aria-labelledby={effectiveLibrary === 'global'
+					? 'library-tab-global'
+					: 'library-tab-tenant'}
+			>
 				<div class="heading-row">
 					<h2 id="scripts-table-heading">
 						{effectiveLibrary === 'global' ? 'Global scripts' : 'Tenant scripts'}
@@ -1216,7 +1225,7 @@
 						</button>
 					</div>
 				{/if}
-			</section>
+			</div>
 
 			{#if selectedScript}
 				<section class="panel section-grid" aria-labelledby="selected-script-heading">

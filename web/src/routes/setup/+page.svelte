@@ -273,7 +273,7 @@
 			</p>
 
 			{#if errorMessage}
-				<div class="notice notice-critical" role="alert">{errorMessage}</div>
+				<div id="setup-error" class="notice notice-critical" role="alert">{errorMessage}</div>
 			{/if}
 
 			<div class="field">
@@ -285,7 +285,10 @@
 					autocomplete="off"
 					spellcheck="false"
 					disabled={busy || pendingTotp !== null || pendingPasskeyConfirm !== null}
-					aria-describedby="setup-token-hint"
+					aria-invalid={errorMessage && setupToken.trim() === '' ? 'true' : undefined}
+					aria-describedby={errorMessage && setupToken.trim() === ''
+						? 'setup-error setup-token-hint'
+						: 'setup-token-hint'}
 					bind:value={setupToken}
 				/>
 				<p class="field-hint" id="setup-token-hint">
@@ -422,6 +425,8 @@
 								autocomplete="one-time-code"
 								maxlength="12"
 								disabled={busy}
+								aria-invalid={errorMessage ? 'true' : undefined}
+								aria-describedby={errorMessage ? 'setup-error' : undefined}
 								bind:value={totpCode}
 							/>
 						</div>
@@ -508,6 +513,8 @@
 	.card,
 	.stack {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		gap: 1rem;
 	}
 

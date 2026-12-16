@@ -832,17 +832,17 @@
 	}
 
 	.inline-form .field {
-		min-width: 12rem;
+		min-width: min(100%, 12rem);
 		flex: 1 1 12rem;
 	}
 
 	.inline-form .narrow-field {
-		min-width: 7rem;
+		min-width: min(100%, 7rem);
 		flex: 0 1 8rem;
 	}
 
 	.compact-field {
-		min-width: 11rem;
+		min-width: min(100%, 11rem);
 	}
 
 	.rename-form {

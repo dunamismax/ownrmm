@@ -134,6 +134,7 @@ Each is a class in `kit.css` and is shown on `/style`.
 | Secret box | `secret-box` around `.secret-value` | Monospace display on `surface-sunken` for a one-time setup token or pending TOTP seed |
 | Dialog | `dialog` on a native `<dialog>` | Modal prompt (such as step-up), opened with `showModal()` so Escape and focus trapping work natively |
 | Navigation link | `nav-link` | Top-bar link; `aria-current="page"` highlights the active route |
+| Skip link | `skip-link` | Visually hidden until `:focus-visible`, then pinned top-left in `on-accent` on `accent` to bypass the top bar to `#main-content` |
 | Checkbox | `check` around an `input[type="checkbox"]` | Labelled checkbox with a 2.5rem target height |
 | Tabs | `tabs` (`role="tablist"`) around `tab` (`role="tab"`) | Section switcher; `aria-selected="true"` marks the active tab |
 | Key-value grid | `kv-grid` on `<dl>` with `kv-item`, `kv-label` (`<dt>`) and `kv-value` (`<dd>`) | Responsive structured metadata layout for device and inventory details |
@@ -159,7 +160,7 @@ Each is a class in `kit.css` and is shown on `/style`.
 | The tables of sections 3 and 4 are what `tokens.css` gives, row for row | The same file. It fails when this document and the stylesheet differ |
 | `theme.js` and `theme.ts` use the same key, attribute and values | `web/src/lib/design/theme.spec.ts` |
 | In each of the five browser projects and both themes, every pairing on `/style` resolves to the colours of `tokens.css` and meets its minimum, as the browser computed them | `web/e2e/style.e2e.ts` (`pnpm e2e`) |
-| `/style` and the first page pass axe's WCAG 2.2 AA rules in both themes, with no console error, no inline script or style and no request to another origin | `web/e2e/style.e2e.ts`, `web/e2e/placeholder.e2e.ts` |
+| `/style`, `/`, `/setup`, and all authenticated console routes (including all 7 device inventory tabs, script editor, live job output, and both audit chains) pass axe's WCAG 2.2 AA rules in both themes, work by keyboard alone, reflow at 320px/640px, and emit no console error, inline script/style, or foreign request | `web/e2e/style.e2e.ts`, `web/e2e/placeholder.e2e.ts`, `web/e2e/accessibility.e2e.ts`, [docs/console-accessibility.md](console-accessibility.md) |
 | A chosen theme overrides the system's, survives a reload, and `System` gives the page back to the system | `web/e2e/style.e2e.ts` |
 | No built page or stylesheet holds an inline script or style or reaches another origin | `web/scripts/check-csp.js`, the last step of `pnpm build` |
 
@@ -168,5 +169,5 @@ Each is a class in `kit.css` and is shown on `/style`.
 - **The owner has not reviewed the kit.** `P1.8a` built it for that review.
 - **The core Phase 1 console pages are built.** `P1.8b` added sign-in, operator setup, operator management, account factor management, audit log, navigation, notices, secret boxes, checkboxes and modal dialogs; `P1.8c` added sites, enrollment tokens, the live fleet and tenant device tables, tenant software search, the device detail and inventory viewer, tenant archiving, tabs and key-value grids; `P1.8d` added the tenant and global script libraries, job creation and cancellation, live `ownrmm.operator.v1` job output streaming, auditor output restriction, code blocks and job output logs.
 - **No icons.** The kit has no icon set. One is chosen when a page needs an icon, drawn as SVG in the repository, and recorded in `licenses/`.
-- **Checks by hand** of focus order, zoom to 200% and 400%, and a screen reader's announcements are `P1.8`'s, on real pages.
+- **WCAG 2.2 AA audit complete (`P1.8`, 2026-12-15).** Keyboard focus (including `.skip-link`), 200%/400% zoom reflow (`640px`/`320px`), contrast in both themes, error associations, live status announcements, and a live Windows 11 Pro `26H2` lab VM run are recorded in [docs/console-accessibility.md](console-accessibility.md).
 - **A destructive button's hover** is an underline, not a second colour: the palette has one `critical`.

@@ -382,7 +382,9 @@
 							Assign or remove a role for an operator in this tenant by exact email address.
 						</p>
 						{#if roleError}
-							<div class="notice notice-critical" role="alert">{roleError}</div>
+							<div id="tenant-role-error" class="notice notice-critical" role="alert">
+								{roleError}
+							</div>
 						{/if}
 						{#if roleSuccess}
 							<div class="notice notice-ok" role="status">{roleSuccess}</div>
@@ -395,6 +397,8 @@
 									type="email"
 									autocomplete="off"
 									disabled={savingRole}
+									aria-invalid={roleError ? 'true' : undefined}
+									aria-describedby={roleError ? 'tenant-role-error' : undefined}
 									bind:value={roleEmail}
 								/>
 							</div>
@@ -432,7 +436,9 @@
 			<section class="panel section-grid" aria-labelledby="create-tenant-heading">
 				<h2 id="create-tenant-heading">Create tenant</h2>
 				{#if tenantFormError}
-					<div class="notice notice-critical" role="alert">{tenantFormError}</div>
+					<div id="new-tenant-error" class="notice notice-critical" role="alert">
+						{tenantFormError}
+					</div>
 				{/if}
 				{#if tenantFormSuccess}
 					<div class="notice notice-ok" role="status">{tenantFormSuccess}</div>
@@ -445,6 +451,8 @@
 							type="text"
 							autocomplete="off"
 							disabled={creatingTenant}
+							aria-invalid={tenantFormError ? 'true' : undefined}
+							aria-describedby={tenantFormError ? 'new-tenant-error' : undefined}
 							bind:value={newTenantName}
 						/>
 					</div>
@@ -570,6 +578,8 @@
 
 	.section-grid {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		gap: 1rem;
 	}
 
@@ -579,6 +589,11 @@
 		align-items: flex-start;
 		justify-content: space-between;
 		gap: 1rem;
+	}
+
+	.heading-row > * {
+		min-width: 0;
+		max-width: 100%;
 	}
 
 	.poll-controls {
@@ -608,7 +623,7 @@
 
 	.summary-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
 		gap: 1rem;
 	}
 
@@ -638,7 +653,7 @@
 	}
 
 	.inline-form .field {
-		min-width: 14rem;
+		min-width: min(100%, 14rem);
 		flex: 1 1 14rem;
 	}
 

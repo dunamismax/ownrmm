@@ -1,0 +1,1047 @@
+import { readFileSync } from 'node:fs';
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page } from '@playwright/test';
+import type {
+	AccountFactors,
+	AuditEvent,
+	DeviceInfo,
+	DeviceInventory,
+	DeviceSummary,
+	EnrollmentTokenInfo,
+	FleetDeviceInfo,
+	InventoryHistoryEntry,
+	JobInfo,
+	JobOutputStreamFrame,
+	OperatorInfo,
+	Page as ApiPage,
+	ScriptInfo,
+	ScriptVersionInfo,
+	SessionInfo,
+	SiteInfo,
+	SoftwareSearchHit,
+	TenantInfo,
+	TenantSummary
+} from '../src/lib/api/types.ts';
+import {
+	contrast,
+	parseComputed,
+	parseHex,
+	readTokens,
+	toHex
+} from '../src/lib/design/contrast.ts';
+import { watch, WCAG_TAGS } from './lib/watch.ts';
+
+// Comprehensive P1.8 WCAG 2.2 AA verification across every console route, both themes,
+// keyboard-only navigation (skip link, focus ring, roving tabs, toggle buttons, dialogs, inline
+// validation errors, live status regions), and 320px/640px reflow (400% and 200% zoom of 1280px).
+
+const tokens = readTokens(
+	readFileSync(new URL('../src/lib/design/tokens.css', import.meta.url), 'utf8')
+);
+
+const TENANT_A = '11111111-1111-4111-8111-111111111111';
+const SITE_A1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+const SITE_A2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+const DEV_A1 = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+const SCRIPT_ID = '55555555-5555-4555-8555-555555555551';
+const VERSION_ID = '66666666-6666-4666-8666-666666666661';
+const JOB_ID = '77777777-7777-4777-8777-777777777771';
+const COLLECTED_MS = Date.UTC(2026, 11, 15, 10, 0, 0);
+const RECEIVED_MS = Date.UTC(2026, 11, 15, 10, 0, 2);
+
+function b64url(text: string): string {
+	return Buffer.from(text, 'utf8').toString('base64url');
+}
+
+const ADMIN_SESSION: SessionInfo = {
+	operator: {
+		id: '00000000-0000-4000-8000-000000000001',
+		email: 'admin@example.test',
+		display_name: 'Synthetic Admin',
+		is_super_admin: true
+	},
+	tenants: [{ tenant_id: TENANT_A, name: 'Harbour Clinic', role: 'super_admin' }],
+	expires_ms: Date.now() + 12 * 60 * 60 * 1000,
+	step_up_until_ms: Date.now() + 5 * 60 * 1000
+};
+
+const FULL_INVENTORY: DeviceInventory = {
+	device_id: DEV_A1,
+	site_id: SITE_A1,
+	connected: true,
+	last_seen_ms: RECEIVED_MS,
+	hardware: {
+		generation: 1,
+		section_sha256: 'a'.repeat(64),
+		collected_at_ms: COLLECTED_MS,
+		time_source: 'server_estimate',
+		received_at_ms: RECEIVED_MS,
+		data: {
+			manufacturer: { status: 'ok', value: 'Synthetic Systems' },
+			model: { status: 'ok', value: 'LabStation 900' },
+			serial_number: { status: 'ok', value: 'SN-LAB-0001' },
+			bios: { status: 'ok', value: { vendor: 'LabBIOS', version: '2.1.0' } },
+			cpu: {
+				status: 'ok',
+				value: {
+					name: 'Synthetic x64 CPU',
+					manufacturer: 'Synthetic',
+					arch: 'x86_64',
+					physical_cores: 4,
+					logical_cores: 8
+				}
+			},
+			memory: {
+				status: 'ok',
+				value: { total_kib: 16 * 1024 * 1024, slots_total: 2, slots_used: 2 }
+			},
+			disks: {
+				status: 'ok',
+				value: [
+					{
+						disk_index: 0,
+						device_id: '\\\\.\\PHYSICALDRIVE0',
+						model: 'NVMe Lab 512G',
+						interface_type: 'NVMe',
+						media_type: 'nvme',
+						size_kib: 512 * 1024 * 1024,
+						smart_status: 'healthy'
+					}
+				]
+			},
+			volumes: {
+				status: 'ok',
+				value: [
+					{
+						mount: 'C:\\',
+						filesystem: 'NTFS',
+						total_kib: 500 * 1024 * 1024,
+						bitlocker: {
+							status: 'ok',
+							value: {
+								conversion_status: 'fully_encrypted',
+								protection_status: 'on',
+								lock_status: 'unlocked'
+							}
+						}
+					}
+				]
+			},
+			tpm: {
+				status: 'ok',
+				value: {
+					present: true,
+					enabled: 'yes',
+					activated: 'yes',
+					owned: 'yes',
+					spec_version: '2.0'
+				}
+			},
+			firmware: {
+				status: 'ok',
+				value: { kind: 'uefi', secure_boot_capable: 'yes', secure_boot_enabled: 'yes' }
+			}
+		}
+	},
+	os: {
+		generation: 1,
+		section_sha256: 'b'.repeat(64),
+		collected_at_ms: COLLECTED_MS,
+		time_source: 'server_estimate',
+		received_at_ms: RECEIVED_MS,
+		data: {
+			hostname: 'LAB-WIN11-01',
+			os: {
+				family: 'windows',
+				name: 'Windows 11 Pro',
+				version: '10.0',
+				display_version: '26H2',
+				build: '26300',
+				ubr: 10253,
+				edition: 'Pro',
+				arch: 'x86_64'
+			},
+			activation: { status: 'ok', value: { status: 'licensed', license_channel: 'retail' } },
+			join: { status: 'ok', value: { kind: 'workgroup', workgroup_name: 'WORKGROUP' } },
+			boot_time_ms: { status: 'ok', value: COLLECTED_MS - 3_600_000 },
+			pending_reboot: { status: 'ok', value: { required: false, reasons: [] } },
+			timezone: { iana: 'America/New_York', utc_offset_s: -18000 },
+			capabilities: { conpty: { available: true } }
+		}
+	},
+	network: {
+		generation: 1,
+		section_sha256: 'c'.repeat(64),
+		collected_at_ms: COLLECTED_MS,
+		time_source: 'server_estimate',
+		received_at_ms: RECEIVED_MS,
+		data: {
+			adapters: {
+				status: 'ok',
+				value: [
+					{
+						name: 'Ethernet0',
+						kind: 'ethernet',
+						status: 'up',
+						mac_address: '00:11:22:33:44:55',
+						ipv4_addresses: ['192.0.2.10/24'],
+						ipv6_addresses: [],
+						gateways: ['192.0.2.1'],
+						dns_servers: ['192.0.2.53']
+					}
+				]
+			}
+		}
+	},
+	software: {
+		generation: 1,
+		section_sha256: 'd'.repeat(64),
+		collected_at_ms: COLLECTED_MS,
+		time_source: 'server_estimate',
+		received_at_ms: RECEIVED_MS,
+		data: {
+			packages: {
+				status: 'ok',
+				value: [
+					{
+						name: 'Contoso PDF Reader',
+						version: '2.0.0',
+						publisher: 'Contoso Synthetic',
+						scope: 'machine',
+						arch: 'x86_64',
+						source: 'msi'
+					}
+				]
+			},
+			unloaded_profiles: { status: 'ok', scanned_count: 1, failed_count: 0 }
+		}
+	},
+	services: {
+		generation: 1,
+		section_sha256: 'e'.repeat(64),
+		collected_at_ms: COLLECTED_MS,
+		time_source: 'server_estimate',
+		received_at_ms: RECEIVED_MS,
+		data: {
+			services: {
+				status: 'ok',
+				value: [
+					{
+						name: 'WinDefend',
+						display_name: 'Microsoft Defender Antivirus Service',
+						state: 'running',
+						start_type: 'auto',
+						account: 'LocalSystem',
+						executable_path: 'C:\\ProgramData\\Microsoft\\Windows Defender\\MsMpEng.exe'
+					}
+				]
+			}
+		}
+	},
+	accounts: {
+		generation: 1,
+		section_sha256: 'f'.repeat(64),
+		collected_at_ms: COLLECTED_MS,
+		time_source: 'server_estimate',
+		received_at_ms: RECEIVED_MS,
+		data: {
+			local_administrators: {
+				status: 'ok',
+				value: [
+					{
+						name: 'Administrator',
+						principal_type: 'local_user',
+						enabled: false,
+						source: 'local_sam'
+					}
+				]
+			},
+			signed_in_users: { status: 'ok', value: [] },
+			last_signed_in_user: {
+				status: 'ok',
+				value: { user: { username: 'labuser', last_logon_ms: COLLECTED_MS - 300_000 } }
+			}
+		}
+	},
+	readiness: {
+		generation: 1,
+		section_sha256: '1'.repeat(64),
+		collected_at_ms: COLLECTED_MS,
+		time_source: 'server_estimate',
+		received_at_ms: RECEIVED_MS,
+		data: {
+			windows_11: {
+				applicable: true,
+				eligible: 'yes',
+				checks: {
+					tpm_2_0: { status: 'pass', observed: 'TPM 2.0' },
+					uefi_secure_boot: { status: 'pass', observed: 'UEFI' },
+					cpu_supported: { status: 'pass', observed: 'Synthetic x64' },
+					memory_4gib: { status: 'pass', observed: '16 GiB' },
+					storage_64gb: { status: 'pass', observed: '512 GB' }
+				}
+			},
+			esu: { applicable: false, status: 'not_applicable' },
+			secure_boot_2023: {
+				firmware_capable: 'yes',
+				certificates_present: 'yes',
+				servicing_status: 'updated'
+			}
+		}
+	}
+};
+
+async function mountConsoleFixtures(page: Page) {
+	await page.addInitScript(() => {
+		localStorage.setItem('ownrmm.session', '1');
+	});
+
+	await page.route('**/api/v1/session', async (route) => {
+		if (route.request().method() === 'GET') {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(ADMIN_SESSION)
+			});
+			return;
+		}
+		await route.fallback();
+	});
+	await page.route('**/api/v1/tenants', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 2, devices: 1 }
+				] satisfies TenantSummary[],
+				next_cursor: null
+			})
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				id: TENANT_A,
+				name: 'Harbour Clinic',
+				archived: false,
+				role: 'super_admin'
+			} satisfies TenantInfo)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/sites`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{ id: SITE_A1, name: 'Harbour North', created_ms: COLLECTED_MS },
+					{ id: SITE_A2, name: 'Harbour South', created_ms: COLLECTED_MS }
+				] satisfies SiteInfo[],
+				next_cursor: null
+			})
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/enrollment-tokens**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{
+						id: '99999999-9999-4999-8999-999999999991',
+						site_id: SITE_A1,
+						max_uses: 5,
+						uses: 1,
+						created_by: ADMIN_SESSION.operator.id,
+						created_ms: COLLECTED_MS,
+						expires_ms: Date.now() + 86_400_000,
+						revoked_ms: null
+					}
+				] satisfies EnrollmentTokenInfo[],
+				next_cursor: null
+			})
+		})
+	);
+
+	const devSummary: DeviceSummary = {
+		id: DEV_A1,
+		site_id: SITE_A1,
+		hostname: 'LAB-WIN11-01',
+		os_family: 'windows',
+		os_version: '10.0.26300',
+		arch: 'x86_64',
+		agent_version: '0.1.0',
+		ring: 'standard',
+		connected: true,
+		enrolled_ms: COLLECTED_MS,
+		last_seen_ms: RECEIVED_MS,
+		revoked_ms: null
+	};
+	const devInfo: DeviceInfo = {
+		...devSummary,
+		enrollment_token_id: null,
+		capabilities: { conpty: { available: true }, tpm: { available: true, value: '2.0' } },
+		reported_policy_sha256: null,
+		last_protocol_version: 1
+	};
+	await page.route(`**/api/v1/tenants/${TENANT_A}/devices`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ items: [devSummary], next_cursor: null })
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/devices?*`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ items: [devSummary], next_cursor: null })
+		})
+	);
+	await page.route('**/api/v1/fleet/devices**', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{
+						tenant_id: TENANT_A,
+						tenant_name: 'Harbour Clinic',
+						device_id: DEV_A1,
+						site_id: SITE_A1,
+						hostname: 'LAB-WIN11-01',
+						ring: 'standard',
+						connected: true,
+						last_seen_ms: RECEIVED_MS,
+						revoked: false
+					}
+				] satisfies FleetDeviceInfo[],
+				next_cursor: null
+			})
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(devInfo)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}/inventory`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(FULL_INVENTORY)
+		})
+	);
+	await page.route(
+		`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}/inventory/*/history**`,
+		(route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					items: [
+						{
+							id: '66666666-6666-4666-8666-666666666661',
+							section: 'services',
+							generation: 1,
+							section_sha256: 'e'.repeat(64),
+							collected_at_ms: COLLECTED_MS,
+							time_source: 'server_estimate',
+							received_at_ms: RECEIVED_MS,
+							payload: { section: 'services', data: FULL_INVENTORY.services!.data }
+						}
+					] satisfies InventoryHistoryEntry[],
+					next_cursor: null
+				})
+			})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/inventory/software**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{
+						id: '77777777-7777-4777-8777-777777777771',
+						device_id: DEV_A1,
+						hostname: 'LAB-WIN11-01',
+						site_id: SITE_A1,
+						site_name: 'Harbour North',
+						connected: true,
+						package: FULL_INVENTORY.software!.data.packages.value![0]!,
+						collected_at_ms: COLLECTED_MS,
+						time_source: 'server_estimate',
+						received_at_ms: RECEIVED_MS
+					}
+				] satisfies SoftwareSearchHit[],
+				next_cursor: null
+			})
+		})
+	);
+
+	const sampleScript: ScriptInfo = {
+		id: SCRIPT_ID,
+		library: 'tenant',
+		name: 'WinDefend Status Check',
+		description: 'Read-only service check',
+		created_by: ADMIN_SESSION.operator.id,
+		created_ms: COLLECTED_MS,
+		archived_ms: null
+	};
+	const sampleVersion: ScriptVersionInfo = {
+		id: VERSION_ID,
+		script_id: SCRIPT_ID,
+		library: 'tenant',
+		version: 1,
+		interpreter: 'powershell',
+		body: 'Get-Service WinDefend | Select-Object Name, Status',
+		body_sha256: '1'.repeat(64),
+		parameters: [],
+		os_families: ['windows'],
+		timeout_s: 120,
+		output_cap_bytes: 262_144,
+		approved_for_technicians: true,
+		approved_by: ADMIN_SESSION.operator.id,
+		approved_ms: COLLECTED_MS,
+		created_by: ADMIN_SESSION.operator.id,
+		created_ms: COLLECTED_MS
+	};
+	await page.route(`**/api/v1/tenants/${TENANT_A}/scripts`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [sampleScript],
+				next_cursor: null
+			} satisfies ApiPage<ScriptInfo>)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/scripts/${SCRIPT_ID}/versions`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [sampleVersion],
+				next_cursor: null
+			} satisfies ApiPage<ScriptVersionInfo>)
+		})
+	);
+	await page.route('**/api/v1/scripts', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ items: [], next_cursor: null })
+		})
+	);
+
+	const finishedJob: JobInfo = {
+		id: JOB_ID,
+		device_id: DEV_A1,
+		author_operator_id: ADMIN_SESSION.operator.id,
+		tenant_script_version_id: VERSION_ID,
+		global_script_version_id: null,
+		request_id: '88888888-8888-4888-8888-888888888881',
+		state: 'finished',
+		interpreter: 'powershell',
+		body_sha256: '1'.repeat(64),
+		timeout_s: 120,
+		output_cap_bytes: 262_144,
+		created_ms: COLLECTED_MS,
+		expires_ms: COLLECTED_MS + 86_400_000,
+		started_ms: COLLECTED_MS + 1000,
+		finished_ms: COLLECTED_MS + 3000,
+		cancelled_ms: null,
+		exit_code: 0,
+		output_kept_bytes: 42,
+		output_sha256: '9'.repeat(64),
+		output_mismatch: false,
+		secret_env: [],
+		sent_ms: COLLECTED_MS + 500,
+		acknowledged_ms: COLLECTED_MS + 600,
+		granted_ms: COLLECTED_MS + 900,
+		cancelled_by: null,
+		cancel_resolved_ms: null,
+		result_received_ms: COLLECTED_MS + 3000,
+		restore_lost_ms: null,
+		refusal_reason: null,
+		output_bytes: 42,
+		agent_output_sha256: '9'.repeat(64)
+	};
+	await page.route(`**/api/v1/tenants/${TENANT_A}/jobs`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ items: [finishedJob], next_cursor: null })
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/jobs/${JOB_ID}`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(finishedJob)
+		})
+	);
+	await page.routeWebSocket(
+		`**/api/v1/tenants/${TENANT_A}/jobs/${JOB_ID}/output/stream**`,
+		(ws) => {
+			const stdout = 'WinDefend: Running\n';
+			const stderr = 'Notice: sample stderr line\n';
+			const frames: JobOutputStreamFrame[] = [
+				{
+					type: 'piece',
+					id: 'p1',
+					offset_bytes: 0,
+					stream: 'stdout',
+					data_b64: b64url(stdout),
+					received_ms: COLLECTED_MS + 1500
+				},
+				{
+					type: 'piece',
+					id: 'p2',
+					offset_bytes: Buffer.byteLength(stdout, 'utf8'),
+					stream: 'stderr',
+					data_b64: b64url(stderr),
+					received_ms: COLLECTED_MS + 2000
+				},
+				{
+					type: 'end',
+					job_id: JOB_ID,
+					state: 'finished',
+					exit_code: 0,
+					output_bytes: Buffer.byteLength(stdout + stderr, 'utf8'),
+					output_kept_bytes: Buffer.byteLength(stdout + stderr, 'utf8'),
+					output_sha256: '9'.repeat(64),
+					output_mismatch: false
+				}
+			];
+			for (const frame of frames) ws.send(JSON.stringify(frame));
+			ws.close({ code: 1000, reason: 'ended' });
+		}
+	);
+
+	const operatorsPage: ApiPage<OperatorInfo> = {
+		items: [
+			{
+				id: ADMIN_SESSION.operator.id,
+				email: ADMIN_SESSION.operator.email,
+				display_name: ADMIN_SESSION.operator.display_name,
+				is_super_admin: true,
+				disabled: false,
+				password_totp: true,
+				passkeys: 1,
+				setup_expires_ms: null
+			}
+		],
+		next_cursor: null
+	};
+	await page.route('**/api/v1/operators', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(operatorsPage)
+		})
+	);
+	await page.route('**/api/v1/account/factors', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				password: true,
+				totp: true,
+				passkeys: [
+					{
+						id: '33333333-3333-4333-8333-333333333333',
+						label: 'Workstation Key',
+						algorithm: 'ES256',
+						backup_eligible: false,
+						backup_state: false,
+						created_ms: COLLECTED_MS,
+						last_used_ms: RECEIVED_MS
+					}
+				]
+			} satisfies AccountFactors)
+		})
+	);
+	const auditPage: ApiPage<AuditEvent> = {
+		items: [
+			{
+				seq: 1,
+				time_ms: RECEIVED_MS,
+				actor_kind: 'operator',
+				actor_id: ADMIN_SESSION.operator.id,
+				action: 'job.result',
+				target_kind: 'job',
+				target_id: JOB_ID,
+				detail: { exit_code: 0, output_sha256: '9'.repeat(64) },
+				entry_hash: '0'.repeat(64)
+			}
+		],
+		next_cursor: null
+	};
+	await page.route('**/api/v1/audit**', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(auditPage)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/audit**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(auditPage)
+		})
+	);
+}
+
+async function expectAccessibleNoOverflow(page: Page, label: string) {
+	const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
+	expect(
+		results.violations,
+		`${label} WCAG 2.2 AA violations:\n${JSON.stringify(results.violations, null, 2)}`
+	).toEqual([]);
+	expect(
+		results.passes.some((rule) => rule.id === 'color-contrast'),
+		`${label} contrast`
+	).toBe(true);
+	const inline = await page.evaluate(() => ({
+		scripts: document.querySelectorAll('script:not([src])').length,
+		styles: document.querySelectorAll('style').length,
+		styleAttributes: document.querySelectorAll('[style]').length
+	}));
+	expect(inline, `${label} CSP`).toEqual({ scripts: 0, styles: 0, styleAttributes: 0 });
+	const overflow = await page.evaluate(
+		() => document.documentElement.scrollWidth - document.documentElement.clientWidth
+	);
+	expect(overflow, `${label} horizontal overflow`).toBeLessThanOrEqual(0);
+}
+
+test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive state', () => {
+	test('every route, inventory tab, script editor, job output, and audit chain passes WCAG 2.2 AA in both themes with zero console errors', async ({
+		page,
+		baseURL
+	}) => {
+		test.setTimeout(180_000);
+		await mountConsoleFixtures(page);
+		const seen = watch(page);
+
+		for (const scheme of ['light', 'dark'] as const) {
+			await page.emulateMedia({ colorScheme: scheme });
+
+			// 1. Overview (/)
+			await page.goto('/', { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/ (${scheme})`);
+
+			// 2. Devices (/devices — both Selected tenant and All tenants (Fleet) tabs)
+			await page.goto('/devices', { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'Devices' })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/devices tenant (${scheme})`);
+			await page.getByRole('tab', { name: 'All tenants (Fleet)' }).click();
+			await expect(page.getByRole('heading', { name: 'Fleet devices' })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/devices fleet (${scheme})`);
+
+			// 3. Device detail (/devices/[tenantId]/[deviceId] — ALL 7 tabs + history drawer)
+			await page.goto(`/devices/${TENANT_A}/${DEV_A1}`, { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'LAB-WIN11-01' })).toBeVisible();
+			for (const tabName of [
+				'Hardware',
+				'OS & readiness',
+				'Network',
+				'Software',
+				'Services',
+				'Accounts',
+				'Capabilities'
+			]) {
+				await page.getByRole('tab', { name: tabName }).click();
+				await expect(page.getByRole('tab', { name: tabName })).toHaveAttribute(
+					'aria-selected',
+					'true'
+				);
+				await expectAccessibleNoOverflow(page, `/devices/detail ${tabName} (${scheme})`);
+			}
+			await page.getByRole('tab', { name: 'Services' }).click();
+			await page.getByRole('button', { name: 'View history' }).click();
+			await expect(
+				page.getByRole('heading', { name: 'Inventory history: services' })
+			).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/devices/detail history (${scheme})`);
+
+			// 4. Software (/software)
+			await page.goto('/software', { waitUntil: 'networkidle' });
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Software inventory' })
+			).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/software (${scheme})`);
+
+			// 5. Scripts (/scripts — Tenant list + selected script + Run form + New script editor + Global tab)
+			await page.goto('/scripts', { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'Script library' })).toBeVisible();
+			await page.getByRole('button', { name: 'Inspect & run' }).click();
+			await expect(page.getByTestId('q29-run-warning')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/scripts run (${scheme})`);
+			await page.getByRole('button', { name: 'New script' }).click();
+			await expect(page.getByRole('heading', { name: /Create tenant script/ })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/scripts editor (${scheme})`);
+			await page.getByRole('button', { name: 'Close script editor' }).click();
+			await page.getByRole('tab', { name: 'Global library' }).click();
+			await expectAccessibleNoOverflow(page, `/scripts global (${scheme})`);
+
+			// 6. Jobs (/jobs — with ad-hoc runner open)
+			await page.goto('/jobs', { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'Jobs' })).toBeVisible();
+			await page.getByRole('button', { name: 'Run ad-hoc script' }).click();
+			await expect(page.getByTestId('q29-adhoc-warning')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/jobs adhoc (${scheme})`);
+
+			// 7. Job detail (/jobs/[tenantId]/[jobId] — finished stdout + stderr output)
+			await page.goto(`/jobs/${TENANT_A}/${JOB_ID}`, { waitUntil: 'networkidle' });
+			await expect(page.getByTestId('job-output-log')).toContainText('WinDefend: Running');
+			await expect(page.getByTestId('job-output-log')).toContainText('[stderr]');
+			await expectAccessibleNoOverflow(page, `/jobs/detail (${scheme})`);
+
+			// 8. Sites (/sites)
+			await page.goto('/sites', { waitUntil: 'networkidle' });
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Sites & enrollment tokens' })
+			).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/sites (${scheme})`);
+
+			// 9. Operators (/operators)
+			await page.goto('/operators', { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'Operators' })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/operators (${scheme})`);
+
+			// 10. Audit (/audit — Platform chain + Tenant chain)
+			await page.goto('/audit', { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { name: 'Platform audit entries' })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/audit platform (${scheme})`);
+			await page.getByRole('button', { name: 'Tenant chain' }).click();
+			await expect(page.getByRole('heading', { name: 'Tenant audit entries' })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/audit tenant (${scheme})`);
+
+			// 11. Account (/account)
+			await page.goto('/account', { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'Account security' })).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/account (${scheme})`);
+		}
+
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+});
+
+test.describe('P1.8 keyboard-only operation, focus visibility, and inline error association', () => {
+	test('sign-in inline validation associates errors with inputs and submits by keyboard alone', async ({
+		page,
+		baseURL
+	}) => {
+		const seen = watch(page);
+		await page.emulateMedia({ colorScheme: 'light' });
+		await page.goto('/', { waitUntil: 'networkidle' });
+		await expect(page.getByRole('heading', { level: 1, name: 'Sign in to OwnRMM' })).toBeVisible();
+
+		// Submit empty form via keyboard Enter on submit button -> inline aria-invalid + aria-describedby + role="alert".
+		const submitBtn = page.getByRole('button', { name: 'Sign in with password' });
+		await submitBtn.focus();
+		await page.keyboard.press('Enter');
+
+		const emailInput = page.locator('#sign-in-email');
+		const passwordInput = page.locator('#sign-in-password');
+		const totpInput = page.locator('#sign-in-totp');
+		await expect(page.locator('label[for="sign-in-email"]')).toHaveText('Email address');
+		await expect(page.locator('label[for="sign-in-password"]')).toHaveText('Password');
+		await expect(page.locator('label[for="sign-in-totp"]')).toHaveText('Authenticator code');
+		await expect(page.getByRole('alert')).toContainText(
+			'Enter your email address, password, and six-digit authenticator code.'
+		);
+		await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+		await expect(emailInput).toHaveAttribute('aria-describedby', 'sign-in-email-error');
+		await expect(page.locator('#sign-in-email-error')).toBeVisible();
+		await expect(passwordInput).toHaveAttribute('aria-invalid', 'true');
+		await expect(passwordInput).toHaveAttribute('aria-describedby', 'sign-in-password-error');
+		await expect(totpInput).toHaveAttribute('aria-invalid', 'true');
+		await expect(totpInput).toHaveAttribute(
+			'aria-describedby',
+			'sign-in-totp-error sign-in-totp-hint'
+		);
+
+		// Error state itself passes WCAG 2.2 AA in both themes.
+		await expectAccessibleNoOverflow(page, 'sign-in error (light)');
+		await page.getByRole('group', { name: 'Theme' }).getByText('Dark', { exact: true }).click();
+		await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+		await expectAccessibleNoOverflow(page, 'sign-in error (dark)');
+
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('skip link, roving tabs, toggle buttons, focus rings, and modal Escape work by keyboard alone', async ({
+		page,
+		browserName,
+		baseURL
+	}) => {
+		await mountConsoleFixtures(page);
+		const seen = watch(page);
+		const tabKey = browserName === 'webkit' ? 'Alt+Tab' : 'Tab';
+
+		await page.emulateMedia({ colorScheme: 'dark' });
+		await page.goto('/devices', { waitUntil: 'networkidle' });
+		await expect(page.getByRole('heading', { level: 1, name: 'Devices' })).toBeVisible();
+
+		// 1. First Tab reaches Skip to main content; verify visible focus ring and contrast >= 3:1.
+		await page.keyboard.press(tabKey);
+		const skipLink = page.getByRole('link', { name: 'Skip to main content' });
+		await expect(skipLink).toBeFocused();
+		const skipStyle = await skipLink.evaluate((el) => {
+			const s = getComputedStyle(el);
+			return {
+				outlineStyle: s.outlineStyle,
+				outlineWidth: s.outlineWidth,
+				outlineColor: s.outlineColor,
+				bg: s.backgroundColor,
+				color: s.color
+			};
+		});
+		expect(skipStyle.outlineStyle).toBe('solid');
+		expect(skipStyle.outlineWidth).toBe('2px');
+		const skipFg = parseComputed(skipStyle.color);
+		const skipBg = parseComputed(skipStyle.bg);
+		const surfaceDark = parseHex(tokens.get('surface')?.dark ?? '');
+		const ringColor = parseComputed(skipStyle.outlineColor);
+		expect(skipFg && skipBg && surfaceDark && ringColor).toBeTruthy();
+		if (skipFg && skipBg && surfaceDark && ringColor) {
+			expect(toHex(ringColor)).toBe(tokens.get('accent')?.dark);
+			expect(contrast(skipFg, skipBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrast(ringColor, surfaceDark)).toBeGreaterThanOrEqual(3);
+		}
+
+		// Activate skip link via Enter -> focus moves to #main-content, bypassing the top bar.
+		await page.keyboard.press('Enter');
+		await expect(page.locator('#main-content')).toBeFocused();
+
+		// 2. Device scope tabs operate by ArrowRight / ArrowLeft / Home / End without a mouse.
+		const tenantTab = page.getByRole('tab', { name: 'Selected tenant' });
+		const fleetTab = page.getByRole('tab', { name: 'All tenants (Fleet)' });
+		await tenantTab.focus();
+		await expect(tenantTab).toHaveAttribute('aria-selected', 'true');
+		await page.keyboard.press('ArrowRight');
+		await expect(fleetTab).toBeFocused();
+		await expect(fleetTab).toHaveAttribute('aria-selected', 'true');
+		await expect(page.getByRole('heading', { name: 'Fleet devices' })).toBeVisible();
+		await page.keyboard.press('Home');
+		await expect(tenantTab).toBeFocused();
+		await expect(tenantTab).toHaveAttribute('aria-selected', 'true');
+
+		// 3. Open device detail via keyboard Enter on the device link, cycle tabs, open & Escape dialog.
+		const deviceLink = page.getByRole('link', { name: 'LAB-WIN11-01' });
+		await deviceLink.focus();
+		await page.keyboard.press('Enter');
+		await expect(page.getByRole('heading', { level: 1, name: 'LAB-WIN11-01' })).toBeVisible();
+
+		const servicesTab = page.getByRole('tab', { name: 'Services' });
+		await servicesTab.focus();
+		await page.keyboard.press('Home');
+		await expect(page.getByRole('tab', { name: 'Hardware' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
+		await page.keyboard.press('End');
+		await expect(page.getByRole('tab', { name: 'Capabilities' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
+
+		const revokeBtn = page.getByRole('button', { name: 'Revoke device' });
+		await revokeBtn.focus();
+		await page.keyboard.press('Enter');
+		await expect(page.getByRole('dialog')).toBeVisible();
+		await page.keyboard.press('Escape');
+		await expect(page.getByRole('dialog')).toBeHidden();
+
+		// 4. Script library tabs operate by ArrowRight / ArrowLeft.
+		await page.goto('/scripts', { waitUntil: 'networkidle' });
+		const tenantLibTab = page.getByRole('tab', { name: 'Tenant library' });
+		const globalLibTab = page.getByRole('tab', { name: 'Global library' });
+		await tenantLibTab.focus();
+		await page.keyboard.press('ArrowRight');
+		await expect(globalLibTab).toBeFocused();
+		await expect(globalLibTab).toHaveAttribute('aria-selected', 'true');
+		await page.keyboard.press('ArrowLeft');
+		await expect(tenantLibTab).toBeFocused();
+		await expect(tenantLibTab).toHaveAttribute('aria-selected', 'true');
+
+		// 5. Job output region is keyboard-focusable (`tabindex="0"`).
+		await page.goto(`/jobs/${TENANT_A}/${JOB_ID}`, { waitUntil: 'networkidle' });
+		const outputLog = page.getByTestId('job-output-log');
+		await outputLog.focus();
+		await expect(outputLog).toBeFocused();
+
+		// 6. Audit chain switcher buttons carry aria-pressed and live status count updates on filter.
+		await page.goto('/audit', { waitUntil: 'networkidle' });
+		const platformBtn = page.getByRole('button', { name: 'Platform chain' });
+		const tenantBtn = page.getByRole('button', { name: 'Tenant chain' });
+		await expect(platformBtn).toHaveAttribute('aria-pressed', 'true');
+		await expect(tenantBtn).toHaveAttribute('aria-pressed', 'false');
+		await tenantBtn.focus();
+		await page.keyboard.press('Enter');
+		await expect(tenantBtn).toHaveAttribute('aria-pressed', 'true');
+		await expect(platformBtn).toHaveAttribute('aria-pressed', 'false');
+		await expect(page.getByRole('status')).toContainText('1 of 1 loaded entry');
+
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+});
+
+test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/400%)', () => {
+	for (const viewport of [
+		{ name: '320px (400% zoom of 1280px)', width: 320, height: 640 },
+		{ name: '640px (200% zoom of 1280px)', width: 640, height: 720 }
+	]) {
+		test(`reflows cleanly with zero horizontal overflow at ${viewport.name}`, async ({
+			page,
+			baseURL
+		}) => {
+			await page.setViewportSize({ width: viewport.width, height: viewport.height });
+			await mountConsoleFixtures(page);
+			const seen = watch(page);
+
+			const routes = [
+				'/',
+				'/setup',
+				'/devices',
+				`/devices/${TENANT_A}/${DEV_A1}`,
+				'/software',
+				'/scripts',
+				'/jobs',
+				`/jobs/${TENANT_A}/${JOB_ID}`,
+				'/sites',
+				'/operators',
+				'/audit',
+				'/account'
+			];
+
+			for (const route of routes) {
+				await page.goto(route, { waitUntil: 'networkidle' });
+				await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+				const metrics = await page.evaluate(() => ({
+					scrollWidth: document.documentElement.scrollWidth,
+					clientWidth: document.documentElement.clientWidth
+				}));
+				expect(
+					metrics.scrollWidth,
+					`${route} at ${viewport.width}px (scrollWidth=${metrics.scrollWidth}, clientWidth=${metrics.clientWidth})`
+				).toBeLessThanOrEqual(metrics.clientWidth);
+			}
+
+			expect(seen.errors).toEqual([]);
+			expect(seen.foreign(baseURL)).toEqual([]);
+		});
+	}
+});

@@ -270,6 +270,28 @@
 			void loadFleetDevicesPage(includeRevoked, undefined, false);
 		}
 	}
+
+	function handleScopeTabKeydown(event: KeyboardEvent) {
+		if (selectedTenantId === null) return;
+		if (
+			event.key === 'ArrowRight' ||
+			event.key === 'ArrowLeft' ||
+			event.key === 'Home' ||
+			event.key === 'End'
+		) {
+			event.preventDefault();
+			const next: 'tenant' | 'fleet' =
+				event.key === 'Home'
+					? 'tenant'
+					: event.key === 'End'
+						? 'fleet'
+						: effectiveScope === 'tenant'
+							? 'fleet'
+							: 'tenant';
+			scope = next;
+			document.getElementById(`devices-tab-${next}`)?.focus();
+		}
+	}
 </script>
 
 <svelte:head>
@@ -299,25 +321,33 @@
 		<div class="tabs" role="tablist" aria-label="Device scope">
 			{#if selectedTenantId !== null}
 				<button
+					id="devices-tab-tenant"
 					type="button"
 					class="tab"
 					role="tab"
 					aria-selected={effectiveScope === 'tenant'}
+					aria-controls="devices-tabpanel-tenant"
+					tabindex={effectiveScope === 'tenant' ? 0 : -1}
 					onclick={() => {
 						scope = 'tenant';
 					}}
+					onkeydown={handleScopeTabKeydown}
 				>
 					Selected tenant
 				</button>
 			{/if}
 			<button
+				id="devices-tab-fleet"
 				type="button"
 				class="tab"
 				role="tab"
 				aria-selected={effectiveScope === 'fleet'}
+				aria-controls="devices-tabpanel-fleet"
+				tabindex={effectiveScope === 'fleet' ? 0 : -1}
 				onclick={() => {
 					scope = 'fleet';
 				}}
+				onkeydown={handleScopeTabKeydown}
 			>
 				All tenants (Fleet)
 			</button>
@@ -356,7 +386,12 @@
 		{/if}
 
 		{#if effectiveScope === 'tenant' && selectedTenantId}
-			<section class="section-grid" aria-labelledby="tenant-devices-heading">
+			<div
+				id="devices-tabpanel-tenant"
+				role="tabpanel"
+				class="section-grid"
+				aria-labelledby="devices-tab-tenant"
+			>
 				<h2 id="tenant-devices-heading">Tenant devices</h2>
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div
@@ -445,9 +480,14 @@
 						</button>
 					</div>
 				{/if}
-			</section>
+			</div>
 		{:else}
-			<section class="section-grid" aria-labelledby="fleet-devices-heading">
+			<div
+				id="devices-tabpanel-fleet"
+				role="tabpanel"
+				class="section-grid"
+				aria-labelledby="devices-tab-fleet"
+			>
 				<h2 id="fleet-devices-heading">Fleet devices</h2>
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div
@@ -514,7 +554,7 @@
 						</button>
 					</div>
 				{/if}
-			</section>
+			</div>
 		{/if}
 	</ConsoleShell>
 {:else if consoleStore.status === 'loading'}
@@ -565,7 +605,7 @@
 	}
 
 	.filter-bar .field {
-		min-width: 14rem;
+		min-width: min(100%, 14rem);
 		flex: 0 1 18rem;
 	}
 

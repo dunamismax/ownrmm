@@ -4,6 +4,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type {
+		Capability,
 		DeviceInfo,
 		DeviceInventory,
 		InventoryHistoryEntry,
@@ -145,9 +146,13 @@
 		);
 	});
 
-	const capabilityEntries = $derived(
-		device ? Object.entries(device.capabilities).sort(([a], [b]) => a.localeCompare(b)) : []
-	);
+	const capabilityEntries = $derived.by(() => {
+		const merged: Record<string, Capability> = {
+			...(device?.capabilities ?? {}),
+			...(inventory?.os?.data.capabilities ?? {})
+		};
+		return Object.entries(merged).sort(([a], [b]) => a.localeCompare(b));
+	});
 
 	onMount(() => {
 		ready = true;

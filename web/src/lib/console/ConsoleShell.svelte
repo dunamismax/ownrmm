@@ -95,6 +95,7 @@
 </script>
 
 <div class="shell">
+	<a href="#main-content" class="skip-link">Skip to main content</a>
 	<header class="topbar">
 		<div class="topbar-inner">
 			<div class="topbar-brand">
@@ -209,7 +210,7 @@
 		</div>
 	</header>
 
-	<main class="shell-main" data-ready={ready}>
+	<main id="main-content" class="shell-main" tabindex="-1" data-ready={ready}>
 		{#if signOutError}
 			<div class="notice notice-critical" role="alert">{signOutError}</div>
 		{/if}
@@ -248,6 +249,8 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 1rem;
+		min-width: 0;
+		max-width: 100%;
 	}
 
 	.brand-link {
@@ -266,6 +269,8 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.25rem;
+		min-width: 0;
+		max-width: 100%;
 	}
 
 	.topbar-controls {
@@ -273,9 +278,12 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.75rem;
+		min-width: 0;
+		max-width: 100%;
 	}
 
 	.tenant-picker {
+		min-width: 0;
 		max-width: 100%;
 	}
 

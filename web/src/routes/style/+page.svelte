@@ -86,7 +86,8 @@
 	<title>Design kit · OwnRMM</title>
 </svelte:head>
 
-<main class="kit" data-ready={ready}>
+<a href="#style-main" class="skip-link">Skip to main content</a>
+<main id="style-main" class="kit" tabindex="-1" data-ready={ready}>
 	<header>
 		<div>
 			<p class="eyebrow"><a href={resolve('/')}>OwnRMM</a></p>
@@ -304,10 +305,10 @@
 	</section>
 
 	<section aria-labelledby="controls">
-		<h2 id="controls">Navigation, checkboxes and dialog</h2>
+		<h2 id="controls">Navigation, skip link, checkboxes and dialog</h2>
 		<p>
-			Navigation marks the current page; checkboxes keep a 2.5rem target; dialogs use native modal
-			semantics.
+			The skip link appears on keyboard focus to bypass the top bar; navigation marks the current
+			page; checkboxes keep a 2.5rem target; dialogs use native modal semantics.
 		</p>
 		<div class="row">
 			<a href={resolve('/style')} class="nav-link" aria-current="page">Current page</a>

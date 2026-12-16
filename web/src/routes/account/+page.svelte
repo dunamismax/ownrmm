@@ -611,6 +611,8 @@
 
 	.section-grid {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		gap: 1rem;
 	}
 
@@ -630,7 +632,7 @@
 	}
 
 	.inline-form .field {
-		min-width: 14rem;
+		min-width: min(100%, 14rem);
 		flex: 1 1 14rem;
 	}
 

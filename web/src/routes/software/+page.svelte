@@ -389,7 +389,7 @@
 	}
 
 	.search-form .field {
-		min-width: 12rem;
+		min-width: min(100%, 12rem);
 		flex: 1 1 13rem;
 	}
 

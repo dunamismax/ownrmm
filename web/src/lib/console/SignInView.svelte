@@ -13,6 +13,9 @@
 	let busy = $state(false);
 	let passkeyBusy = $state(false);
 	let errorMessage = $state<string | null>(null);
+	let emailError = $state<string | null>(null);
+	let passwordError = $state<string | null>(null);
+	let totpError = $state<string | null>(null);
 	let webAuthnAvailable = $state(false);
 
 	onMount(() => {
@@ -23,10 +26,16 @@
 		event.preventDefault();
 		if (busy || passkeyBusy) return;
 		errorMessage = null;
+		emailError = null;
+		passwordError = null;
+		totpError = null;
 
 		const trimmedEmail = email.trim();
 		const trimmedCode = totp.replace(/\s+/g, '');
-		if (trimmedEmail === '' || password === '' || trimmedCode === '') {
+		if (trimmedEmail === '') emailError = 'Enter your email address.';
+		if (password === '') passwordError = 'Enter your password.';
+		if (trimmedCode === '') totpError = 'Enter your six-digit authenticator code.';
+		if (emailError || passwordError || totpError) {
 			errorMessage = 'Enter your email address, password, and six-digit authenticator code.';
 			return;
 		}
@@ -120,7 +129,7 @@
 		{/if}
 
 		{#if errorMessage}
-			<div class="notice notice-critical" role="alert">{errorMessage}</div>
+			<div id="sign-in-error" class="notice notice-critical" role="alert">{errorMessage}</div>
 		{/if}
 
 		<div class="passkey-block">
@@ -151,8 +160,13 @@
 					autocomplete="username"
 					required
 					disabled={busy || passkeyBusy}
+					aria-invalid={emailError ? 'true' : undefined}
+					aria-describedby={emailError ? 'sign-in-email-error' : undefined}
 					bind:value={email}
 				/>
+				{#if emailError}
+					<p id="sign-in-email-error" class="field-error">{emailError}</p>
+				{/if}
 			</div>
 
 			<div class="field">
@@ -164,8 +178,13 @@
 					autocomplete="current-password"
 					required
 					disabled={busy || passkeyBusy}
+					aria-invalid={passwordError ? 'true' : undefined}
+					aria-describedby={passwordError ? 'sign-in-password-error' : undefined}
 					bind:value={password}
 				/>
+				{#if passwordError}
+					<p id="sign-in-password-error" class="field-error">{passwordError}</p>
+				{/if}
 			</div>
 
 			<div class="field">
@@ -179,9 +198,15 @@
 					maxlength="12"
 					required
 					disabled={busy || passkeyBusy}
-					aria-describedby="sign-in-totp-hint"
+					aria-invalid={totpError ? 'true' : undefined}
+					aria-describedby={totpError
+						? 'sign-in-totp-error sign-in-totp-hint'
+						: 'sign-in-totp-hint'}
 					bind:value={totp}
 				/>
+				{#if totpError}
+					<p id="sign-in-totp-error" class="field-error">{totpError}</p>
+				{/if}
 				<p class="field-hint" id="sign-in-totp-hint">Six digits from your authenticator app.</p>
 			</div>
 

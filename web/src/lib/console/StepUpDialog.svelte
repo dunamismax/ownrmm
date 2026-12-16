@@ -136,7 +136,7 @@
 			{/if}
 
 			{#if errorMessage}
-				<div class="notice notice-critical" role="alert">{errorMessage}</div>
+				<div id="step-up-error" class="notice notice-critical" role="alert">{errorMessage}</div>
 			{/if}
 
 			{#if canOfferPasskey}
@@ -162,6 +162,8 @@
 							autocomplete="one-time-code"
 							maxlength="12"
 							disabled={busy || passkeyBusy}
+							aria-invalid={errorMessage ? 'true' : undefined}
+							aria-describedby={errorMessage ? 'step-up-error' : undefined}
 							bind:value={totp}
 						/>
 					</div>
