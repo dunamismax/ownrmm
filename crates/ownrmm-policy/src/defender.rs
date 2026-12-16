@@ -2,7 +2,6 @@
 //! `docs/spec/protocol.md`, PR-92 to PR-96, PR-168 to PR-172; `docs/spec/defender-baseline.md`,
 //! sections 4 to 6 and DF-61).
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::api::DeviceRing;
@@ -442,6 +441,3 @@ fn fold_defender_settings(
         unknown_settings: BTreeMap::new(),
     }))
 }
-
-// Keep `Ordering` in use for future diff/strength helpers in `P2.1`.
-const _: Ordering = Ordering::Equal;

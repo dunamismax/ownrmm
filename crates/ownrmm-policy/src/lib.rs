@@ -8,14 +8,35 @@ use std::fmt;
 use ownrmm_proto::DecodeError;
 use ownrmm_proto::policy::{PolicyLevel, ProvenanceSource};
 
+pub mod applicability;
 pub mod defender;
+pub mod diff;
 pub mod fold;
+pub mod weaken;
 
+pub use applicability::{
+    ASR_RULE_OFFICE_MACRO_WIN32, ASR_RULE_WEBSHELL_SERVER, ASR_RULE_WMI_PERSISTENCE, Applicability,
+    CAP_DEFENDER_MODERN, CAP_SECURITY_CENTER2, DefenderApplicability, DeviceProfile, NotApplicableReason,
+    WINDOWS_10_1903_BUILD, WINDOWS_1809_BUILD, WindowsRole, evaluate_defender_applicability,
+};
 pub use defender::{
     CompiledPolicy, DefenderCompileInput, DefenderLayer, compile_defender, compile_defender_unblocked,
     compile_for_device,
 };
+pub use diff::{
+    ASR_WARN_MIN_ENGINE, ASR_WARN_MIN_PLATFORM, AgentAddedExclusion, ComplianceDetail, ComplianceState,
+    DefenderActualState, DefenderDiff, DefenderRunningMode, ExclusionsByKind, MANAGED_DEFENDER_CONFIGMGR,
+    NotAuditableReason, NotEnforcedReason, ObservedAsrRuleMode, ObservedCloudBlockLevel, ObservedSet, ObservedSetting,
+    PolicyOwner, PolicySettingStatus, SIGNATURE_ALERT_GRACE_MS, ScalarDiff, SetDiff, SettingErrorReason, SignatureAge,
+    UnlistedExclusion, UnmetDependency, classify_running_mode, compute_signature_age, diff_defender,
+    normalize_exclusion_for_compare, signature_age_alert_due, tamper_protection_alert_due, version_at_least,
+};
 pub use fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
+pub use weaken::{
+    DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind, WeakeningPass,
+    WeakeningReport, compare_defender_device, compare_defender_empty_target, compare_defender_fleet,
+    compare_defender_global_policy, compare_defender_settings,
+};
 
 /// Why compiling a policy cascade failed (`MT-51`, `MT-52`, `MT-55`, `PR-92`, `PR-168` to `PR-170`).
 #[derive(Debug, Clone, PartialEq, Eq)]
