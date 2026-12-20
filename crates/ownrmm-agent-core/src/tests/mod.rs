@@ -4,6 +4,7 @@
 
 mod cache_and_loop;
 mod defender_enforce;
+mod defender_enforce_asr;
 mod defender_observe;
 mod inventory_delivery;
 mod journal_and_grant;

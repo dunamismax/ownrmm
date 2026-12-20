@@ -36,9 +36,9 @@ use crate::defender::{
     is_tamper_protected_setting,
 };
 use crate::os::{
-    AgentDriver, DefenderBackend, DefenderScalarWrite, DefenderWriteError, EnforcementReport, EventLog, HostTelemetry,
-    KeyCustody, KeySlot, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessRunner, ProcessSpec, Storage,
-    StorageError, TempWriteHandle, validate_relative_dir, validate_relative_path,
+    AgentDriver, DefenderAsrRuleWrite, DefenderBackend, DefenderScalarWrite, DefenderWriteError, EnforcementReport,
+    EventLog, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessRunner,
+    ProcessSpec, Storage, StorageError, TempWriteHandle, validate_relative_dir, validate_relative_path,
 };
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
@@ -1363,12 +1363,16 @@ pub struct SimulatedDefenderBackend {
     pub silent_ignore_settings: BTreeSet<String>,
     /// Optional Win11 `SmartAppControl = Eval` simulation: clamps `PUAProtection = 0` (`off`) back to `2` (`audit`).
     pub clamp_pua_off_to_audit: bool,
-    /// FIFO queue of scripted write outcomes; when empty, falls back to the rules above.
+    /// FIFO queue of scripted scalar write outcomes; when empty, falls back to the rules above.
     pub write_actions: VecDeque<SimulatedWriteAction>,
+    /// FIFO queue of scripted ASR batch write outcomes; when empty, falls back to `silent_ignore_settings`.
+    pub asr_write_actions: VecDeque<SimulatedWriteAction>,
     /// FIFO queue of scripted `read_defender_preferences` outcomes; when empty, returns live `snapshot.preferences`.
     pub pref_read_overrides: Arc<Mutex<VecDeque<Result<RawDefenderPreferences, String>>>>,
-    /// Every write call received in order.
+    /// Every Family 1 scalar write call received in order.
     pub recorded_writes: Vec<DefenderScalarWrite>,
+    /// Every Family 2 ASR `Add` batch received in order (each inner `Vec` preserves exact parallel-list order).
+    pub recorded_asr_writes: Vec<Vec<DefenderAsrRuleWrite>>,
     /// Count of `read_defender_status` calls.
     pub status_read_count: Arc<AtomicU64>,
     /// Count of `read_defender_preferences` calls.
@@ -1385,8 +1389,10 @@ impl SimulatedDefenderBackend {
             silent_ignore_settings: BTreeSet::new(),
             clamp_pua_off_to_audit: false,
             write_actions: VecDeque::new(),
+            asr_write_actions: VecDeque::new(),
             pref_read_overrides: Arc::new(Mutex::new(VecDeque::new())),
             recorded_writes: Vec::new(),
+            recorded_asr_writes: Vec::new(),
             status_read_count: Arc::new(AtomicU64::new(0)),
             preference_read_count: Arc::new(AtomicU64::new(0)),
         }
@@ -1483,6 +1489,30 @@ impl SimulatedDefenderBackend {
             }
         }
     }
+
+    fn apply_asr_rules_to_prefs(&mut self, rules: &[DefenderAsrRuleWrite]) {
+        let Ok(prefs) = self.snapshot.preferences.as_mut() else {
+            return;
+        };
+        let ids = prefs.asr_rule_ids.get_or_insert_with(Vec::new);
+        let actions = prefs.asr_rule_actions.get_or_insert_with(Vec::new);
+        for rule in rules {
+            if self.silent_ignore_settings.contains(&rule.setting_key()) {
+                continue;
+            }
+            let target_guid = rule.rule_id.as_str();
+            let code = u64::from(rule.mode.as_wmi_code());
+            if let Some(idx) = ids.iter().position(|existing| existing.eq_ignore_ascii_case(target_guid)) {
+                ids[idx] = target_guid.to_owned();
+                if idx < actions.len() {
+                    actions[idx] = code;
+                }
+            } else {
+                ids.push(target_guid.to_owned());
+                actions.push(code);
+            }
+        }
+    }
 }
 
 impl DefenderBackend for SimulatedDefenderBackend {
@@ -1539,6 +1569,33 @@ impl DefenderBackend for SimulatedDefenderBackend {
         }
 
         self.apply_scalar_to_prefs(write);
+        Ok(())
+    }
+
+    fn write_defender_asr_rules(&mut self, rules: &[DefenderAsrRuleWrite]) -> Result<(), DefenderWriteError> {
+        self.recorded_asr_writes.push(rules.to_vec());
+        if let Some(action) = self.asr_write_actions.pop_front() {
+            return match action {
+                SimulatedWriteAction::Apply => {
+                    self.apply_asr_rules_to_prefs(rules);
+                    Ok(())
+                }
+                SimulatedWriteAction::SilentIgnore => Ok(()),
+                SimulatedWriteAction::Fail(err) => Err(err),
+                SimulatedWriteAction::FailAndStopDefender(err) => {
+                    if let Ok(ref mut st) = self.snapshot.status {
+                        st.am_service_enabled = Some(false);
+                        st.antivirus_enabled = Some(false);
+                        st.am_running_mode = Some("Not running".to_owned());
+                        st.realtime_protection_enabled = Some(false);
+                    }
+                    self.snapshot.preferences = Err("MSFT_MpPreference: WMI error 0x800106ba".to_owned());
+                    Err(err)
+                }
+            };
+        }
+
+        self.apply_asr_rules_to_prefs(rules);
         Ok(())
     }
 }

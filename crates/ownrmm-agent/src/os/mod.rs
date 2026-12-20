@@ -571,14 +571,14 @@ pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
     Err("`observe-defender` is supported only on Windows".to_owned())
 }
 
-/// Output of one lab-only Family 1 Defender enforcement verification pass (`P2.2c`, `verify-defender-family1`).
+/// Output of one lab-only Defender enforcement verification pass (`P2.2c`, `verify-defender-family1` / `family2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefenderFamily1VerifyOutput {
     /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
     pub running_as_system: bool,
     /// Windows session ID (`0` for Session 0 services/tasks).
     pub session_id: u32,
-    /// Number of `MSFT_MpPreference.Set` calls attempted.
+    /// Number of `MSFT_MpPreference.Set` / `Add` calls attempted.
     pub writes_attempted: u32,
     /// Settings repaired and verified by read-back (`DF-38`, `DF-53`).
     pub settings_repaired: Vec<String>,
@@ -590,6 +590,9 @@ pub struct DefenderFamily1VerifyOutput {
     pub write_errors: Vec<(String, String)>,
     /// Whether the cycle aborted under section 8 after 2 consecutive failures (`DF-51`).
     pub aborted_defender_inactive: bool,
+    /// Raw parallel `(AttackSurfaceReductionRules_Ids, AttackSurfaceReductionRules_Actions)` pairs read back
+    /// from `MSFT_MpPreference` at the end of the cycle.
+    pub raw_asr_pairs: Vec<(String, u64)>,
     /// Canonical JSON encoding of the validated `PR-173` `policy.report` frame.
     pub report_json: String,
 }
@@ -610,6 +613,7 @@ pub fn verify_defender_family1(
         settings_failed_readback: out.settings_failed_readback,
         write_errors: out.write_errors,
         aborted_defender_inactive: out.aborted_defender_inactive,
+        raw_asr_pairs: out.raw_asr_pairs,
         report_json: out.report_json,
     })
 }
@@ -621,4 +625,34 @@ pub fn verify_defender_family1(
     _state_file_path: Option<&Path>,
 ) -> Result<DefenderFamily1VerifyOutput, String> {
     Err("`verify-defender-family1` is supported only on Windows lab VMs".to_owned())
+}
+
+/// Runs one Family 2 Defender ASR enforcement cycle on a disposable Windows lab VM (`P2.2c`).
+#[cfg(windows)]
+pub fn verify_defender_family2(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    let out = windows::defender::verify_defender_family2_lab(policy_json_path, state_file_path)?;
+    Ok(DefenderFamily1VerifyOutput {
+        running_as_system: out.running_as_system,
+        session_id: out.session_id,
+        writes_attempted: out.writes_attempted,
+        settings_repaired: out.settings_repaired,
+        settings_suppressed_no_write: out.settings_suppressed_no_write,
+        settings_failed_readback: out.settings_failed_readback,
+        write_errors: out.write_errors,
+        aborted_defender_inactive: out.aborted_defender_inactive,
+        raw_asr_pairs: out.raw_asr_pairs,
+        report_json: out.report_json,
+    })
+}
+
+/// Runs one Family 2 Defender ASR enforcement cycle (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn verify_defender_family2(
+    _policy_json_path: Option<&Path>,
+    _state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    Err("`verify-defender-family2` is supported only on Windows lab VMs".to_owned())
 }

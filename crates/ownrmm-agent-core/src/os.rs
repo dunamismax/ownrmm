@@ -23,7 +23,8 @@ use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDe
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
-use ownrmm_proto::policy::{CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
+use ownrmm_policy::ObservedAsrRuleMode;
+use ownrmm_proto::policy::{AsrRuleMode, CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
 
 /// Typed error returned by [`Storage`] and [`KeyCustody`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -833,7 +834,87 @@ impl DefenderScalarWrite {
     }
 }
 
-/// Typed failure returned by [`DefenderBackend::write_defender_scalar`] (`DF-10`, `DF-51`).
+/// Writable Microsoft Defender Attack Surface Reduction (ASR) rule action modes (`P2.2c`, `DF-21`).
+///
+/// By construction, `AsrRuleMode::Unmanaged` (never written) and Defender code `5` (`NotConfigured`, never
+/// written) cannot be represented at the write boundary (`DF-21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WritableAsrRuleMode {
+    /// Defender action code `0` (Disabled / Off).
+    Off,
+    /// Defender action code `1` (Enabled / Block).
+    Block,
+    /// Defender action code `2` (Audit mode).
+    Audit,
+    /// Defender action code `6` (Warn mode).
+    Warn,
+}
+
+impl WritableAsrRuleMode {
+    /// Converts a policy [`AsrRuleMode`] to a writable mode, returning `None` for [`AsrRuleMode::Unmanaged`].
+    #[must_use]
+    pub const fn from_asr_rule_mode(mode: AsrRuleMode) -> Option<Self> {
+        match mode {
+            AsrRuleMode::Off => Some(Self::Off),
+            AsrRuleMode::Block => Some(Self::Block),
+            AsrRuleMode::Audit => Some(Self::Audit),
+            AsrRuleMode::Warn => Some(Self::Warn),
+            AsrRuleMode::Unmanaged => None,
+        }
+    }
+
+    /// Exact Defender WMI numeric action code (`0`, `1`, `2`, `6`; never `5`, `DF-21`).
+    #[must_use]
+    pub const fn as_wmi_code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Block => 1,
+            Self::Audit => 2,
+            Self::Warn => 6,
+        }
+    }
+
+    /// Expected [`ObservedAsrRuleMode`] on post-write `DF-38` read-back.
+    #[must_use]
+    pub const fn as_observed(self) -> ObservedAsrRuleMode {
+        match self {
+            Self::Off => ObservedAsrRuleMode::Off,
+            Self::Block => ObservedAsrRuleMode::Block,
+            Self::Audit => ObservedAsrRuleMode::Audit,
+            Self::Warn => ObservedAsrRuleMode::Warn,
+        }
+    }
+
+    /// Equivalent [`AsrRuleMode`] value.
+    #[must_use]
+    pub const fn as_asr_mode(self) -> AsrRuleMode {
+        match self {
+            Self::Off => AsrRuleMode::Off,
+            Self::Block => AsrRuleMode::Block,
+            Self::Audit => AsrRuleMode::Audit,
+            Self::Warn => AsrRuleMode::Warn,
+        }
+    }
+}
+
+/// One typed ASR rule GUID + mode pair to write via `MSFT_MpPreference.Add` (`P2.2c`, `DF-21`, `DF-25`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderAsrRuleWrite {
+    /// Canonical lowercase ASR rule GUID (`DF-25`).
+    pub rule_id: Id,
+    /// Action mode to write (`0`, `1`, `2`, or `6`; never `5` or `unmanaged`, `DF-21`).
+    pub mode: WritableAsrRuleMode,
+}
+
+impl DefenderAsrRuleWrite {
+    /// Canonical Defender policy setting key (`asr_rules.<guid>`).
+    #[must_use]
+    pub fn setting_key(&self) -> String {
+        format!("asr_rules.{}", self.rule_id)
+    }
+}
+
+/// Typed failure returned by [`DefenderBackend`] write operations (`DF-10`, `DF-51`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefenderWriteError {
     /// WMI call exceeded its bounded wall-clock timeout (`DF-10`, `DF-51`).
@@ -890,4 +971,18 @@ pub trait DefenderBackend: fmt::Debug {
     ///
     /// Returns [`DefenderWriteError`] if the WMI call failed or timed out (`DF-10`, `DF-51`).
     fn write_defender_scalar(&mut self, write: &DefenderScalarWrite) -> Result<(), DefenderWriteError>;
+
+    /// Writes one or more Family 2 Attack Surface Reduction (ASR) rules via `MSFT_MpPreference.Add` using
+    /// exact 1-to-1 parallel `AttackSurfaceReductionRules_Ids` and `AttackSurfaceReductionRules_Actions`
+    /// arrays (`DF-21`, `DF-25`, §11 item 10).
+    ///
+    /// Implementations MUST use `Add` (never `Set` and never `Remove` + `Add`), leaving all unrelated,
+    /// unmanaged, and unknown/future machine ASR rules untouched (`DF-25`, `DF-26`). Returning `Ok(())`
+    /// indicates only that the WMI method returned `S_OK` / `0`; callers MUST read back through
+    /// [`Self::read_defender_preferences`] and verify each rule's exact GUID-to-action pair (`DF-38`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DefenderWriteError`] if the WMI call failed or timed out (`DF-10`, `DF-51`).
+    fn write_defender_asr_rules(&mut self, rules: &[DefenderAsrRuleWrite]) -> Result<(), DefenderWriteError>;
 }

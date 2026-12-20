@@ -28,16 +28,19 @@ use windows_sys::Win32::System::Com::{
     CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
 };
-use windows_sys::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+use windows_sys::Win32::System::Ole::{
+    SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayPutElement,
+};
 use windows_sys::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows_sys::Win32::System::Variant::{
     VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I2, VT_I4, VT_I8, VT_NULL, VT_UI1, VT_UI2, VT_UI4, VT_UI8,
     VariantClear, VariantInit,
 };
 use windows_sys::Win32::System::Wmi::{
-    CIM_BOOLEAN, CIM_SINT16, CIM_SINT32, CIM_UINT8, CIM_UINT16, CIM_UINT32, WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS,
-    WBEM_E_INVALID_NAMESPACE, WBEM_E_TYPE_MISMATCH, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_NONSYSTEM_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_NO_ERROR, WBEM_S_TIMEDOUT, WbemLocator,
+    CIM_BOOLEAN, CIM_FLAG_ARRAY, CIM_SINT16, CIM_SINT32, CIM_STRING, CIM_UINT8, CIM_UINT16, CIM_UINT32,
+    WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS, WBEM_E_INVALID_NAMESPACE, WBEM_E_TYPE_MISMATCH, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_NONSYSTEM_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_NO_ERROR, WBEM_S_TIMEDOUT, WbemLocator,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR};
 
@@ -282,11 +285,13 @@ impl WmiRow {
         self.get(name).and_then(WmiValue::as_str_slice)
     }
 
-    /// Returns a `Vec<u64>` decoded from a `U16Array` property when present (e.g. ASR rule actions).
+    /// Returns a `Vec<u64>` decoded from a `U16Array` (or decimal `StringArray`) property when present (e.g.
+    /// ASR rule actions).
     #[must_use]
     pub fn get_u64_vec(&self, name: &str) -> Option<Vec<u64>> {
         match self.get(name) {
             Some(WmiValue::U16Array(items)) => Some(items.iter().map(|&v| u64::from(v)).collect()),
+            Some(WmiValue::StringArray(items)) => items.iter().map(|s| s.trim().parse::<u64>().ok()).collect(),
             _ => None,
         }
     }
@@ -510,6 +515,12 @@ impl OwnedSafeArray {
     fn as_ptr(&self) -> *const SAFEARRAY {
         self.0
     }
+
+    fn into_raw(mut self) -> *mut SAFEARRAY {
+        let raw = self.0;
+        self.0 = ptr::null_mut();
+        raw
+    }
 }
 
 impl Drop for OwnedSafeArray {
@@ -582,6 +593,84 @@ impl OwnedVariant {
         owned.0.Anonymous.Anonymous.vt = VT_I4;
         owned.0.Anonymous.Anonymous.Anonymous.lVal = val;
         owned
+    }
+
+    fn from_string_array(items: &[String]) -> Result<Self, WmiError> {
+        let len = u32::try_from(items.len()).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+        // SAFETY: allocates a 1-D zero-based `SAFEARRAY` of `VT_BSTR`; wrapped immediately in `OwnedSafeArray`.
+        let raw_psa = unsafe { SafeArrayCreateVector(VT_BSTR, 0, len) };
+        let psa = OwnedSafeArray::from_raw(raw_psa).ok_or(WmiError::Unavailable(0))?;
+        for (i, item) in items.iter().enumerate() {
+            let bstr = OwnedBstr::from_str(item)?;
+            let idx = i32::try_from(i).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+            // SAFETY: for `VT_BSTR`, `SafeArrayPutElement` takes the `BSTR` pointer directly (NOT `&bstr`) and
+            // copies its contents; `bstr` frees its own copy on drop.
+            let hr = unsafe { SafeArrayPutElement(psa.as_ptr(), &idx, bstr.raw().cast::<c_void>()) };
+            if hr < 0 {
+                return Err(WmiError::from_hresult(hr));
+            }
+        }
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_ARRAY | VT_BSTR;
+        owned.0.Anonymous.Anonymous.Anonymous.parray = psa.into_raw();
+        Ok(owned)
+    }
+
+    fn from_u8_array(items: &[u8]) -> Result<Self, WmiError> {
+        let len = u32::try_from(items.len()).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+        // SAFETY: allocates a 1-D zero-based `SAFEARRAY` of `VT_UI1`; wrapped immediately in `OwnedSafeArray`.
+        let raw_psa = unsafe { SafeArrayCreateVector(VT_UI1, 0, len) };
+        let psa = OwnedSafeArray::from_raw(raw_psa).ok_or(WmiError::Unavailable(0))?;
+        for (i, &val) in items.iter().enumerate() {
+            let idx = i32::try_from(i).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+            // SAFETY: for scalar value types (`VT_UI1`), `SafeArrayPutElement` copies from a pointer to the value.
+            let hr = unsafe { SafeArrayPutElement(psa.as_ptr(), &idx, ptr::addr_of!(val).cast::<c_void>()) };
+            if hr < 0 {
+                return Err(WmiError::from_hresult(hr));
+            }
+        }
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_ARRAY | VT_UI1;
+        owned.0.Anonymous.Anonymous.Anonymous.parray = psa.into_raw();
+        Ok(owned)
+    }
+
+    fn from_i16_array(items: &[i16]) -> Result<Self, WmiError> {
+        let len = u32::try_from(items.len()).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+        // SAFETY: allocates a 1-D zero-based `SAFEARRAY` of `VT_I2`; wrapped immediately in `OwnedSafeArray`.
+        let raw_psa = unsafe { SafeArrayCreateVector(VT_I2, 0, len) };
+        let psa = OwnedSafeArray::from_raw(raw_psa).ok_or(WmiError::Unavailable(0))?;
+        for (i, &val) in items.iter().enumerate() {
+            let idx = i32::try_from(i).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+            // SAFETY: for `VT_I2`, `SafeArrayPutElement` copies from a pointer to the `i16` value.
+            let hr = unsafe { SafeArrayPutElement(psa.as_ptr(), &idx, ptr::addr_of!(val).cast::<c_void>()) };
+            if hr < 0 {
+                return Err(WmiError::from_hresult(hr));
+            }
+        }
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_ARRAY | VT_I2;
+        owned.0.Anonymous.Anonymous.Anonymous.parray = psa.into_raw();
+        Ok(owned)
+    }
+
+    fn from_i32_array(items: &[i32]) -> Result<Self, WmiError> {
+        let len = u32::try_from(items.len()).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+        // SAFETY: allocates a 1-D zero-based `SAFEARRAY` of `VT_I4`; wrapped immediately in `OwnedSafeArray`.
+        let raw_psa = unsafe { SafeArrayCreateVector(VT_I4, 0, len) };
+        let psa = OwnedSafeArray::from_raw(raw_psa).ok_or(WmiError::Unavailable(0))?;
+        for (i, &val) in items.iter().enumerate() {
+            let idx = i32::try_from(i).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+            // SAFETY: for `VT_I4`, `SafeArrayPutElement` copies from a pointer to the `i32` value.
+            let hr = unsafe { SafeArrayPutElement(psa.as_ptr(), &idx, ptr::addr_of!(val).cast::<c_void>()) };
+            if hr < 0 {
+                return Err(WmiError::from_hresult(hr));
+            }
+        }
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_ARRAY | VT_I4;
+        owned.0.Anonymous.Anonymous.Anonymous.parray = psa.into_raw();
+        Ok(owned)
     }
 
     fn extract(&self) -> WmiValue {
@@ -665,11 +754,14 @@ unsafe fn extract_safearray_bstr(psa: *const SAFEARRAY, max_items: usize) -> Vec
         let idx = lbound.saturating_add(i32::try_from(offset).unwrap_or(0));
         let mut raw_bstr: BSTR = ptr::null_mut();
         // SAFETY: `SafeArrayGetElement` allocates a copy of the `BSTR` element; wrapping it in `OwnedBstr`
-        // ensures deterministic `SysFreeString` release on drop.
-        if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(raw_bstr).cast::<c_void>()) } >= 0
-            && let Some(owned) = OwnedBstr::from_raw(raw_bstr)
-        {
-            out.push(owned.to_rust_string());
+        // ensures deterministic `SysFreeString` release on drop. Preserve exact positional alignment: a NULL
+        // BSTR represents `""` in COM, while a failed element read aborts extraction rather than shifting indices.
+        if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(raw_bstr).cast::<c_void>()) } < 0 {
+            return Vec::new();
+        }
+        match OwnedBstr::from_raw(raw_bstr) {
+            Some(owned) => out.push(owned.to_rust_string()),
+            None => out.push(String::new()),
         }
     }
     out
@@ -692,41 +784,49 @@ unsafe fn extract_safearray_u16(psa: *const SAFEARRAY, elem_vt: u16) -> Vec<u16>
         match elem_vt {
             VT_I4 => {
                 let mut val: i32 = 0;
-                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } >= 0
-                    && let Ok(u) = u16::try_from(val)
-                {
-                    out.push(u);
+                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } < 0 {
+                    return Vec::new();
+                }
+                match u16::try_from(val) {
+                    Ok(u) => out.push(u),
+                    Err(_) => return Vec::new(),
                 }
             }
             VT_UI4 => {
                 let mut val: u32 = 0;
-                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } >= 0
-                    && let Ok(u) = u16::try_from(val)
-                {
-                    out.push(u);
+                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } < 0 {
+                    return Vec::new();
+                }
+                match u16::try_from(val) {
+                    Ok(u) => out.push(u),
+                    Err(_) => return Vec::new(),
                 }
             }
             VT_I2 => {
                 let mut val: i16 = 0;
-                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } >= 0
-                    && let Ok(u) = u16::try_from(val)
-                {
-                    out.push(u);
+                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } < 0 {
+                    return Vec::new();
+                }
+                match u16::try_from(val) {
+                    Ok(u) => out.push(u),
+                    Err(_) => return Vec::new(),
                 }
             }
             VT_UI2 => {
                 let mut val: u16 = 0;
-                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } >= 0 {
-                    out.push(val);
+                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } < 0 {
+                    return Vec::new();
                 }
+                out.push(val);
             }
             VT_UI1 => {
                 let mut val: u8 = 0;
-                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } >= 0 {
-                    out.push(u16::from(val));
+                if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(val).cast::<c_void>()) } < 0 {
+                    return Vec::new();
                 }
+                out.push(u16::from(val));
             }
-            _ => break,
+            _ => return Vec::new(),
         }
     }
     out
@@ -1707,6 +1807,135 @@ pub fn exec_defender_preference_set(params: &[(&str, WmiScalarInput)], timeout: 
             }
         }
         Ok(())
+    })
+}
+
+fn encode_string_array_for_cim_type(items: &[String], cim_type: i32) -> Result<OwnedVariant, WmiError> {
+    if cim_type == (CIM_STRING | CIM_FLAG_ARRAY) {
+        OwnedVariant::from_string_array(items)
+    } else {
+        Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))
+    }
+}
+
+fn encode_u8_array_for_cim_type(items: &[u8], cim_type: i32) -> Result<OwnedVariant, WmiError> {
+    if cim_type == (CIM_UINT8 | CIM_FLAG_ARRAY) {
+        OwnedVariant::from_u8_array(items)
+    } else if cim_type == (CIM_STRING | CIM_FLAG_ARRAY) {
+        let strings: Vec<String> = items.iter().map(u8::to_string).collect();
+        OwnedVariant::from_string_array(&strings)
+    } else if cim_type == (CIM_SINT16 | CIM_FLAG_ARRAY) {
+        let vals: Vec<i16> = items.iter().map(|&b| i16::from(b)).collect();
+        OwnedVariant::from_i16_array(&vals)
+    } else if cim_type == (CIM_UINT16 | CIM_FLAG_ARRAY)
+        || cim_type == (CIM_UINT32 | CIM_FLAG_ARRAY)
+        || cim_type == (CIM_SINT32 | CIM_FLAG_ARRAY)
+    {
+        let vals: Vec<i32> = items.iter().map(|&b| i32::from(b)).collect();
+        OwnedVariant::from_i32_array(&vals)
+    } else {
+        Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))
+    }
+}
+
+/// Invokes static `MSFT_MpPreference.Add` on a dedicated COM MTA thread with `RPC_C_AUTHN_LEVEL_PKT_PRIVACY`
+/// and a bounded wall-clock timeout to add/update Attack Surface Reduction (ASR) rules without touching any
+/// sibling or unmanaged rules (`P2.2c`, `DF-21`, `DF-25`, §11 item 10).
+///
+/// Builds `AttackSurfaceReductionRules_Ids` (lowercase canonical GUIDs) and
+/// `AttackSurfaceReductionRules_Actions` (`0`, `1`, `2`, `6`) in strict 1-to-1 positional lockstep,
+/// introspecting each parameter's exact `CIMTYPE` on `MSFT_MpPreference.Add`'s input signature. Callers MUST
+/// perform `DF-38` read-back verification after `Ok(())`.
+pub fn exec_defender_preference_add_asr_rules(pairs: &[(&str, u8)], timeout: Duration) -> Result<(), WmiError> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Vec::with_capacity(pairs.len());
+    let mut actions = Vec::with_capacity(pairs.len());
+    for &(guid, action_code) in pairs {
+        if guid.is_empty() || !matches!(action_code, 0 | 1 | 2 | 6) {
+            return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+        }
+        ids.push(guid.to_ascii_lowercase());
+        actions.push(action_code);
+    }
+
+    run_on_com_thread(timeout, move || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let pref_class = svc.get_object("MSFT_MpPreference")?;
+        let in_sig = get_method_in_signature(&pref_class, "Add")?;
+        let in_params = spawn_wmi_instance(&in_sig)?;
+
+        let ids_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_Ids")?;
+        let ids_var = encode_string_array_for_cim_type(&ids, ids_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_Ids", &ids_var)?;
+
+        let actions_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_Actions")?;
+        let actions_var = encode_u8_array_for_cim_type(&actions, actions_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_Actions", &actions_var)?;
+
+        let path_bstr = OwnedBstr::from_str("MSFT_MpPreference")?;
+        let method_bstr = OwnedBstr::from_str("Add")?;
+        let mut raw_out: *mut c_void = ptr::null_mut();
+
+        // SAFETY: `svc.ptr` is a valid `IWbemServices` proxy with `RPC_C_AUTHN_LEVEL_PKT_PRIVACY`,
+        // `in_params` is a valid spawned `Add` input parameter instance, and `exec_method` is at its SDK slot.
+        let hr = unsafe {
+            let vtbl = *(svc.ptr.as_ptr() as *const *const IWbemServicesVtbl);
+            ((*vtbl).exec_method)(
+                svc.ptr.as_ptr(),
+                path_bstr.raw(),
+                method_bstr.raw(),
+                0,
+                ptr::null_mut(),
+                in_params.as_ptr(),
+                &mut raw_out,
+                ptr::null_mut(),
+            )
+        };
+        if hr < 0 {
+            return Err(WmiError::from_hresult(hr));
+        }
+        if let Some(out_obj) = ComPtr::new(raw_out) {
+            let row = read_object_props(&out_obj, &["ReturnValue"]);
+            if let Some(code) = row.get_u32("ReturnValue")
+                && code != 0
+            {
+                return Err(WmiError::Unavailable(code as i32));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Strictly read-only test helper verifying `MSFT_MpPreference.Add` ASR `CIMTYPE` discovery, `SAFEARRAY`
+/// encoding, `IWbemClassObject::Put`, and round-trip extraction WITHOUT calling `ExecMethod` (`P2.2c`).
+#[cfg(test)]
+pub fn verify_defender_add_asr_param_encoding_readonly(
+    pairs: &[(&str, u8)],
+    timeout: Duration,
+) -> Result<(i32, i32, Vec<String>, Vec<u64>), WmiError> {
+    let ids: Vec<String> = pairs.iter().map(|&(g, _)| g.to_ascii_lowercase()).collect();
+    let actions: Vec<u8> = pairs.iter().map(|&(_, a)| a).collect();
+    run_on_com_thread(timeout, move || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let pref_class = svc.get_object("MSFT_MpPreference")?;
+        let in_sig = get_method_in_signature(&pref_class, "Add")?;
+        let in_params = spawn_wmi_instance(&in_sig)?;
+
+        let ids_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_Ids")?;
+        let ids_var = encode_string_array_for_cim_type(&ids, ids_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_Ids", &ids_var)?;
+
+        let actions_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_Actions")?;
+        let actions_var = encode_u8_array_for_cim_type(&actions, actions_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_Actions", &actions_var)?;
+
+        let row =
+            read_object_props(&in_params, &["AttackSurfaceReductionRules_Ids", "AttackSurfaceReductionRules_Actions"]);
+        let rb_ids = row.get_str_slice("AttackSurfaceReductionRules_Ids").map(<[String]>::to_vec).unwrap_or_default();
+        let rb_actions = row.get_u64_vec("AttackSurfaceReductionRules_Actions").unwrap_or_default();
+        Ok((ids_cim, actions_cim, rb_ids, rb_actions))
     })
 }
 

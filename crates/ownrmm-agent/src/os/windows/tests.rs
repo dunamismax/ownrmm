@@ -2280,3 +2280,97 @@ fn p2_2c_df_51_df_60_windows_defender_backend_readonly_queries_and_lab_guard() {
         );
     }
 }
+
+#[test]
+fn p2_2c_df_25_df_60_windows_defender_family2_add_schema_and_lab_guard() {
+    use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
+    use ownrmm_agent_core::defender::{
+        DefenderEnforcementState, DefenderObservationContext, DeviceProfile, compile_local_defender_policy,
+        enforce_defender_family2,
+    };
+    use ownrmm_proto::inventory::InventoryTimeSource;
+
+    let _guard = handle_activity_shared();
+
+    // 1. Lab verification helper MUST refuse when `OWNRMM_LAB_DEFENDER_WRITE` is unset (never alter CI/dev Defender).
+    if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+        let err = super::defender::verify_defender_family2_lab(None, None)
+            .expect_err("verify_defender_family2_lab must refuse without OWNRMM_LAB_DEFENDER_WRITE=1");
+        assert!(err.contains("OWNRMM_LAB_DEFENDER_WRITE=1"), "unexpected error: {err}");
+    }
+
+    // 2. Strictly read-only `MSFT_MpPreference.Add` schema CIMTYPE discovery + SAFEARRAY Put round-trip
+    //    (NEVER calls `ExecMethod`, so zero Defender state is altered on CI runners).
+    let sample_pairs = [
+        ("56a863a9-875e-4185-98a7-b882c64b5ce5", 1u8),
+        ("d1e49aac-8f56-4280-b9ba-993a6d77406c", 2u8),
+        ("7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c", 6u8),
+        ("33ddedf1-c6e0-47cb-833e-de6133960387", 0u8),
+    ];
+    let (ids_cim, actions_cim, rb_ids, rb_actions) =
+        super::wmi::verify_defender_add_asr_param_encoding_readonly(&sample_pairs, super::wmi::DEFENDER_WMI_TIMEOUT)
+            .expect("MSFT_MpPreference.Add ASR parameter SAFEARRAY Put round-trip must succeed");
+    assert_ne!(ids_cim, 0, "AttackSurfaceReductionRules_Ids CIMTYPE must be non-zero");
+    assert_ne!(actions_cim, 0, "AttackSurfaceReductionRules_Actions CIMTYPE must be non-zero");
+    assert_eq!(
+        rb_ids,
+        vec![
+            "56a863a9-875e-4185-98a7-b882c64b5ce5",
+            "d1e49aac-8f56-4280-b9ba-993a6d77406c",
+            "7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c",
+            "33ddedf1-c6e0-47cb-833e-de6133960387",
+        ]
+    );
+    assert_eq!(rb_actions, vec![1u64, 2, 6, 0]);
+
+    // 3. On Windows Server (such as CI's `windows-latest` runner), built-in Family 2 enforcement MUST execute
+    //    zero writes (`DF-60`) and report `not_enforced(server_antivirus_undeclared)` on applicable rules and
+    //    `not_applicable(client_only)` on Rule 18 (`DF-24`).
+    let os_info = super::inventory::read_windows_hello_os_info();
+    let is_server =
+        os_info.name.to_ascii_lowercase().contains("server") || os_info.edition.to_ascii_lowercase().contains("server");
+    if is_server {
+        let caps = super::inventory::probe_windows_capabilities(None, None);
+        let profile = DeviceProfile::from_hello(&os_info, &caps);
+        let compiled = compile_local_defender_policy(None).expect("compile built-in policy");
+        let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+        let uptime_ms = WindowsMonotonicClock.now_ms();
+        let report_id = Id::parse("00000000-0000-0000-0000-000000000024").expect("report id");
+        let ctx = DefenderObservationContext::read_only(
+            report_id,
+            1,
+            now_utc_ms,
+            InventoryTimeSource::DeviceWallClock,
+            uptime_ms,
+        );
+        let mut backend = super::defender::WindowsDefenderBackend;
+        let mut state = DefenderEnforcementState::default();
+        let outcome = enforce_defender_family2(
+            &mut backend,
+            &compiled.settings,
+            compiled.sha256,
+            compiled.schema_version,
+            &profile,
+            &ctx,
+            &mut state,
+        )
+        .expect("enforce_defender_family2 on Server undeclared");
+        assert_eq!(outcome.writes_attempted, 0, "DF-60: zero ASR writes on Windows Server undeclared");
+        assert_eq!(
+            outcome.evaluation.report.settings["asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5"].state,
+            ownrmm_proto::policy_report::ComplianceState::NotEnforced
+        );
+        assert_eq!(
+            outcome.evaluation.report.settings["asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5"].reason.as_deref(),
+            Some("server_antivirus_undeclared")
+        );
+        assert_eq!(
+            outcome.evaluation.report.settings["asr_rules.92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b"].state,
+            ownrmm_proto::policy_report::ComplianceState::NotApplicable
+        );
+        assert_eq!(
+            outcome.evaluation.report.settings["asr_rules.92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b"].reason.as_deref(),
+            Some("client_only")
+        );
+    }
+}

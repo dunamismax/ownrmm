@@ -17,9 +17,10 @@ use std::path::Path;
 
 use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
 use ownrmm_agent_core::defender::{
-    DefenderBackend, DefenderEnforcementState, DefenderObservationContext, DefenderObservationSnapshot,
-    DefenderScalarWrite, DefenderWriteError, GpoRegistrySnapshot, MAX_ENFORCEMENT_STATE_BYTES, RawDefenderPreferences,
-    RawDefenderStatus, compile_local_defender_policy, encode_report_canonical_json, enforce_defender_family1,
+    DefenderAsrRuleWrite, DefenderBackend, DefenderEnforcementScope, DefenderEnforcementState,
+    DefenderObservationContext, DefenderObservationSnapshot, DefenderScalarWrite, DefenderWriteError,
+    GpoRegistrySnapshot, MAX_ENFORCEMENT_STATE_BYTES, RawDefenderPreferences, RawDefenderStatus,
+    compile_local_defender_policy, encode_report_canonical_json, enforce_defender_cycle, parse_policy_manager_asr_keys,
 };
 use ownrmm_proto::channel::Capability;
 use ownrmm_proto::encoding::Id;
@@ -29,12 +30,13 @@ use ownrmm_proto::policy::{CloudBlockLevel, ProtectionMode, SampleSubmission, To
 use super::acl::is_current_process_local_system;
 use super::inspect::{current_pid, process_session_id};
 use super::registry::{
-    enum_hklm_value_names, hklm_value_exists, key_value_exists, open_hklm_readonly, read_hklm_u32, read_key_u32,
+    enum_hklm_value_names, hklm_value_exists, key_value_exists, open_hklm_readonly, read_hklm_u32, read_key_string,
+    read_key_u32,
 };
 use super::wmi::{
-    DEFAULT_WMI_TIMEOUT, DEFENDER_WMI_TIMEOUT, WmiError, WmiScalarInput, exec_defender_preference_set,
-    probe_defender_modern_schema, query_defender_preferences_only, query_defender_status_only,
-    query_defender_wmi_readonly, query_wsc_antivirus_products,
+    DEFAULT_WMI_TIMEOUT, DEFENDER_WMI_TIMEOUT, WmiError, WmiScalarInput, exec_defender_preference_add_asr_rules,
+    exec_defender_preference_set, probe_defender_modern_schema, query_defender_preferences_only,
+    query_defender_status_only, query_defender_wmi_readonly, query_wsc_antivirus_products,
 };
 
 /// Maximum GPO list entries enumerated per registry exclusion/ASR subkey (`DF-40`, `DF-59`).
@@ -139,6 +141,13 @@ pub fn collect_defender_registry() -> GpoRegistrySnapshot {
         for (setting_key, value_names) in mdm_checks {
             if value_names.iter().any(|&v| key_value_exists(&pm, v).unwrap_or(false)) {
                 snap.mdm_policy_manager_settings.insert(setting_key.to_owned());
+            }
+        }
+        for asr_val_name in ["ASRRules", "AttackSurfaceReductionRules"] {
+            if let Ok(Some(raw_asr)) = read_key_string(&pm, asr_val_name) {
+                for key in parse_policy_manager_asr_keys(&raw_asr) {
+                    snap.mdm_policy_manager_settings.insert(key);
+                }
             }
         }
     }
@@ -315,16 +324,28 @@ impl DefenderBackend for WindowsDefenderBackend {
             other => DefenderWriteError::Failed(other.detail("MSFT_MpPreference.Set")),
         })
     }
+
+    fn write_defender_asr_rules(&mut self, rules: &[DefenderAsrRuleWrite]) -> Result<(), DefenderWriteError> {
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let pairs: Vec<(&str, u8)> = rules.iter().map(|r| (r.rule_id.as_str(), r.mode.as_wmi_code())).collect();
+        exec_defender_preference_add_asr_rules(&pairs, DEFENDER_WMI_TIMEOUT).map_err(|err| match err {
+            WmiError::TimedOut => DefenderWriteError::TimedOut,
+            WmiError::AccessDenied => DefenderWriteError::AccessDenied,
+            other => DefenderWriteError::Failed(other.detail("MSFT_MpPreference.Add")),
+        })
+    }
 }
 
-/// Output of one lab-only Family 1 enforcement verification run (`verify-defender-family1`).
+/// Output of one lab-only Defender enforcement verification run (`verify-defender-family1` / `family2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefenderFamily1VerifyOutput {
     /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
     pub running_as_system: bool,
     /// Windows session ID (`0` for Session 0 services/tasks).
     pub session_id: u32,
-    /// Number of `MSFT_MpPreference.Set` calls attempted.
+    /// Number of `MSFT_MpPreference.Set` / `Add` calls attempted.
     pub writes_attempted: u32,
     /// Settings repaired and verified by read-back (`DF-38`, `DF-53`).
     pub settings_repaired: Vec<String>,
@@ -336,6 +357,9 @@ pub struct DefenderFamily1VerifyOutput {
     pub write_errors: Vec<(String, String)>,
     /// Whether the cycle aborted under section 8 after 2 consecutive failures (`DF-51`).
     pub aborted_defender_inactive: bool,
+    /// Raw parallel `(AttackSurfaceReductionRules_Ids, AttackSurfaceReductionRules_Actions)` pairs read back
+    /// from `MSFT_MpPreference` at the end of the cycle (empty when no ASR rules are configured or unreadable).
+    pub raw_asr_pairs: Vec<(String, u64)>,
     /// Canonical JSON of the validated `PR-173` `policy.report` frame.
     pub report_json: String,
 }
@@ -348,6 +372,26 @@ pub struct DefenderFamily1VerifyOutput {
 pub fn verify_defender_family1_lab(
     policy_json_path: Option<&Path>,
     state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    verify_defender_family_lab(policy_json_path, state_file_path, DefenderEnforcementScope::Family1Scalars)
+}
+
+/// Runs one Family 2 Defender Attack Surface Reduction (ASR) enforcement cycle on a disposable lab VM (`P2.2c`).
+///
+/// Requires `OWNRMM_LAB_DEFENDER_WRITE=1` in the environment (in addition to the CLI's
+/// `--i-am-a-disposable-lab-vm` flag) so no developer machine or CI runner can ever mutate Defender state
+/// accidentally.
+pub fn verify_defender_family2_lab(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    verify_defender_family_lab(policy_json_path, state_file_path, DefenderEnforcementScope::Family2AsrRules)
+}
+
+fn verify_defender_family_lab(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+    scope: DefenderEnforcementScope,
 ) -> Result<DefenderFamily1VerifyOutput, String> {
     if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
         return Err(
@@ -388,7 +432,7 @@ pub fn verify_defender_family1_lab(
     );
 
     let mut backend = WindowsDefenderBackend;
-    let outcome = enforce_defender_family1(
+    let outcome = enforce_defender_cycle(
         &mut backend,
         &compiled.settings,
         compiled.sha256,
@@ -396,12 +440,22 @@ pub fn verify_defender_family1_lab(
         &profile,
         &ctx,
         &mut state,
+        scope,
     )?;
 
     if let Some(p) = state_file_path {
         let encoded = state.to_canonical_bytes()?;
         fs::write(p, encoded).map_err(|e| format!("failed to persist --state-file: {e}"))?;
     }
+
+    let raw_asr_pairs = match backend.read_defender_preferences() {
+        Ok(RawDefenderPreferences { asr_rule_ids: Some(ids), asr_rule_actions: Some(actions), .. })
+            if ids.len() == actions.len() =>
+        {
+            ids.into_iter().zip(actions).collect()
+        }
+        _ => Vec::new(),
+    };
 
     let report_json = encode_report_canonical_json(&outcome.evaluation.report)?;
     Ok(DefenderFamily1VerifyOutput {
@@ -417,6 +471,7 @@ pub fn verify_defender_family1_lab(
             .collect(),
         write_errors: outcome.write_errors,
         aborted_defender_inactive: outcome.aborted_defender_inactive,
+        raw_asr_pairs,
         report_json,
     })
 }

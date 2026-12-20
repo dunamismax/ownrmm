@@ -27,7 +27,7 @@ use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CLOUD_EXTENDED_TIMEOUT_MAX_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily,
     DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicyDocument, ExclusionKind, MergedSet,
     PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, SchemaVersion, ServerPrimaryAntivirus, Toggle,
-    UnknownPolicyValue,
+    UnknownPolicyValue, asr_rule_by_guid,
 };
 use ownrmm_proto::policy_report::{
     AntivirusRegistrationState, DefenderReportObservation, MAX_REPORT_AV_NAME_BYTES, MAX_REPORT_META_TEXT_BYTES,
@@ -38,7 +38,9 @@ use ownrmm_proto::policy_report::{
 
 pub use ownrmm_policy::DeviceProfile;
 
-pub use crate::os::{DefenderBackend, DefenderScalarWrite, DefenderWriteError};
+pub use crate::os::{
+    DefenderAsrRuleWrite, DefenderBackend, DefenderScalarWrite, DefenderWriteError, WritableAsrRuleMode,
+};
 
 /// Well-known display names Microsoft Defender uses when registering with Windows Security Center (`DF-48`).
 const DEFENDER_WSC_NAMES: [&str; 2] = ["Windows Defender", "Microsoft Defender Antivirus"];
@@ -547,6 +549,38 @@ pub fn decode_cloud_extended_timeout(raw: Option<u64>, read_err: Option<&str>) -
     }
 }
 
+/// Parses a Defender CSP `Policy Manager` ASR rules string (`guid=action|guid=action`) into canonical
+/// `asr_rules.<guid>` setting keys (`DF-39` check 5, `DF-40`).
+#[must_use]
+pub fn parse_policy_manager_asr_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for entry in raw.split('|') {
+        let trimmed = entry.trim();
+        let Some((raw_guid, raw_action)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if raw_action.trim().is_empty() {
+            continue;
+        }
+        let lower = raw_guid.trim().to_ascii_lowercase();
+        if let Ok(id) = Id::parse(&lower) {
+            keys.push(format!("asr_rules.{id}"));
+        }
+    }
+    keys
+}
+
+/// Returns `true` when Defender's parallel `AttackSurfaceReductionRules_Ids` and `_Actions` arrays have
+/// consistent lengths (both absent/empty, or equal length) (`DF-25`).
+#[must_use]
+pub fn asr_parallel_lists_aligned(ids: Option<&[String]>, actions: Option<&[u64]>) -> bool {
+    match (ids, actions) {
+        (None, None) | (Some([]), None) | (None, Some([])) => true,
+        (Some(i), Some(a)) => i.len() == a.len(),
+        _ => false,
+    }
+}
+
 /// Decodes Defender's parallel `AttackSurfaceReductionRules_Ids` and `_Actions` arrays (`DF-21`, `DF-25`,
 /// `DF-26`).
 #[must_use]
@@ -592,7 +626,15 @@ pub fn decode_asr_rules(
             6 => ObservedSetting::Value(ObservedAsrRuleMode::Warn),
             other => ObservedSetting::UnknownValue(other.to_string()),
         };
-        out.insert(id, obs);
+        match out.get(&id) {
+            Some(prev) if prev != &obs => {
+                // Conflicting duplicate GUID in parallel arrays: fail closed for this rule (`DF-25`).
+                out.insert(id, ObservedSetting::ReadError("asr_duplicate_conflicting_guid".to_owned()));
+            }
+            _ => {
+                out.insert(id, obs);
+            }
+        }
     }
     out
 }
@@ -2182,21 +2224,136 @@ fn classify_post_write_owner(
     PolicyOwner::Unknown
 }
 
+/// Which Defender setting families an enforcement cycle writes (`P2.2c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenderEnforcementScope {
+    /// Family 1 only: Core scanning, Network protection, PUA protection, and Cloud protection (`MSFT_MpPreference.Set`).
+    Family1Scalars,
+    /// Family 2 only: Attack Surface Reduction (ASR) rules (`MSFT_MpPreference.Add`, `DF-20` to `DF-27`).
+    Family2AsrRules,
+    /// Families 1 and 2 together in one `DF-51` cycle.
+    Families1And2,
+}
+
+impl DefenderEnforcementScope {
+    const fn includes_family1(self) -> bool {
+        matches!(self, Self::Family1Scalars | Self::Families1And2)
+    }
+
+    const fn includes_family2(self) -> bool {
+        matches!(self, Self::Family2AsrRules | Self::Families1And2)
+    }
+}
+
+/// Planned Family 2 ASR rule item extracted from [`DefenderDiff`].
+struct Family2PlanItem {
+    key: String,
+    write: Option<DefenderAsrRuleWrite>,
+    state: ComplianceState,
+    detail: ComplianceDetail,
+    desired_json: Value,
+    pre_repair_actual: Option<Value>,
+}
+
+fn build_family2_plan(diff: &DefenderDiff) -> Vec<Family2PlanItem> {
+    let mut plan = Vec::with_capacity(diff.asr_rules.len());
+    for (guid, rule_diff) in &diff.asr_rules {
+        let key = format!("asr_rules.{guid}");
+        let write = rule_diff.write_value.and_then(|mode| {
+            // Defense-in-depth (`DF-23`): never schedule `warn` for rules that do not support warn mode
+            // (Rules 2 and 11), even if a compiled policy bypassed server validation.
+            if mode == AsrRuleMode::Warn && asr_rule_by_guid(guid.as_str()).is_some_and(|spec| !spec.supports_warn) {
+                return None;
+            }
+            WritableAsrRuleMode::from_asr_rule_mode(mode)
+                .map(|writable| DefenderAsrRuleWrite { rule_id: guid.clone(), mode: writable })
+        });
+        plan.push(Family2PlanItem {
+            key,
+            write,
+            state: rule_diff.state,
+            detail: rule_diff.detail.clone(),
+            desired_json: policy_value_to_json(&rule_diff.desired, asr_mode_val),
+            pre_repair_actual: rule_diff
+                .actual
+                .as_ref()
+                .and_then(|o| observed_setting_to_json(o, observed_asr_mode_val)),
+        });
+    }
+    plan
+}
+
+/// Verifies a batch of written ASR rules against freshly read-back [`RawDefenderPreferences`] (`DF-25`, `DF-38`,
+/// `DF-39`, `DF-41`, `DF-53`).
+#[expect(clippy::too_many_arguments, reason = "explicit per-cycle accumulators without hidden state")]
+fn verify_asr_readback_batch(
+    batch: &[Family2PlanItem],
+    fresh_prefs: &RawDefenderPreferences,
+    current_tp: Option<bool>,
+    current_platform: Option<&str>,
+    parsed_reg: &ParsedDefenderRegistry,
+    now_utc_ms: i64,
+    state: &mut DefenderEnforcementState,
+    repaired_overrides: &mut BTreeMap<String, Value>,
+    managed_elsewhere_overrides: &mut BTreeMap<String, PolicyOwner>,
+    settings_repaired: &mut Vec<String>,
+    settings_failed_readback: &mut Vec<(String, PolicyOwner)>,
+    write_errors: &mut Vec<(String, String)>,
+) {
+    if !asr_parallel_lists_aligned(fresh_prefs.asr_rule_ids.as_deref(), fresh_prefs.asr_rule_actions.as_deref()) {
+        // Fail closed on misaligned parallel arrays (`DF-25`, `DF-38`): never treat as repaired or managed_elsewhere.
+        for item in batch {
+            write_errors.push((item.key.clone(), "read-back failed: asr_parallel_list_mismatch".to_owned()));
+        }
+        return;
+    }
+
+    let decoded = decode_asr_rules(fresh_prefs.asr_rule_ids.as_deref(), fresh_prefs.asr_rule_actions.as_deref(), None);
+
+    for item in batch {
+        let Some(ref write_cmd) = item.write else {
+            continue;
+        };
+        match decoded.get(&write_cmd.rule_id) {
+            Some(ObservedSetting::Value(obs)) if *obs == write_cmd.mode.as_observed() => {
+                // Write held (`DF-38`): clear suppression, record 7-day repair (`DF-53`), report `repaired`.
+                state.suppressed.remove(&item.key);
+                let _count_7d = state.record_repair(&item.key, now_utc_ms);
+                if let Some(pre) = &item.pre_repair_actual {
+                    repaired_overrides.insert(item.key.clone(), pre.clone());
+                }
+                settings_repaired.push(item.key.clone());
+            }
+            Some(ObservedSetting::ReadError(err)) => {
+                write_errors.push((item.key.clone(), format!("read-back failed: {err}")));
+            }
+            _ => {
+                // `MSFT_MpPreference.Add` returned `S_OK` / apparent success but did NOT hold (`DF-38`, `DF-39`,
+                // `DF-41`). ASR rules are not Tamper Protected (`TP = no`), so checks 5 (`mdm`) and 6 (`unknown`) apply.
+                let owner = classify_post_write_owner(&item.key, current_tp, parsed_reg);
+                state.suppressed.insert(
+                    item.key.clone(),
+                    SuppressedSetting {
+                        owner,
+                        desired_value: item.desired_json.clone(),
+                        observed_tamper_protected: current_tp,
+                        observed_platform_version: current_platform.map(str::to_owned),
+                        observed_managed_defender_product_type: parsed_reg.managed_defender_product_type,
+                        observed_policy_manager_present: parsed_reg.mdm_policy_manager_settings.contains(&item.key),
+                        last_write_utc_ms: now_utc_ms,
+                    },
+                );
+                managed_elsewhere_overrides.insert(item.key.clone(), owner);
+                settings_failed_readback.push((item.key.clone(), owner));
+            }
+        }
+    }
+}
+
 /// Executes one Family 1 Microsoft Defender enforcement-and-verification cycle (`P2.2c`, `DF-38` to `DF-41`,
 /// `DF-51` to `DF-56`, `DF-60`, `DF-61`).
 ///
-/// Covers all 11 Family 1 scalar settings:
-/// - Core scanning (`realtime_protection`, `behavior_monitoring`, `ioav_protection`, `script_scanning`)
-/// - Network protection (`network_protection`, plus Windows Server `AllowNetworkProtectionOnWinServer` per `DF-19`)
-/// - PUA protection (`pua_protection`)
-/// - Cloud protection (`cloud_protection`, `block_at_first_sight`, `sample_submission`, `cloud_block_level`,
-///   `cloud_extended_timeout_s`)
-///
-/// Never writes Tamper Protection (`DF-4`, `DF-13`), performs zero writes when already compliant or stricter
-/// under a built-in floor (`DF-54`, `DF-61`), performs zero writes when Defender is not active (`DF-46`) or on
-/// Windows Server with `server_primary_antivirus != defender` (`DF-60`), performs zero writes when a pre-write
-/// owner or active `DF-41`/`DF-53` suppression exists, reads back every write (`DF-38`), and aborts under
-/// section 8 if two consecutive write/read failures reveal Defender stopped mid-cycle (`DF-51`).
+/// Covers all 11 Family 1 scalar settings via `MSFT_MpPreference.Set`.
 ///
 /// # Errors
 ///
@@ -2210,6 +2367,77 @@ pub fn enforce_defender_family1(
     profile: &DeviceProfile,
     base_ctx: &DefenderObservationContext,
     state: &mut DefenderEnforcementState,
+) -> Result<DefenderEnforcementOutcome, String> {
+    enforce_defender_cycle(
+        backend,
+        desired,
+        policy_sha256,
+        schema_version,
+        profile,
+        base_ctx,
+        state,
+        DefenderEnforcementScope::Family1Scalars,
+    )
+}
+
+/// Executes one Family 2 Microsoft Defender Attack Surface Reduction (ASR) enforcement-and-verification cycle
+/// (`P2.2c`, `DF-20` to `DF-27`, `DF-38` to `DF-41`, `DF-51` to `DF-56`, `DF-60`, `DF-61`).
+///
+/// Covers all 19 catalog ASR rules via `MSFT_MpPreference.Add` with exact 1-to-1 parallel
+/// `AttackSurfaceReductionRules_Ids` and `AttackSurfaceReductionRules_Actions` lists, preserving sibling,
+/// `unmanaged`, GPO-owned, stricter-than-builtin, and unknown/future machine rules untouched.
+///
+/// # Errors
+///
+/// Returns an error string only if the final `PR-173` `policy.report` fails validation (for example, an
+/// invalid `sequence == 0` in `base_ctx`).
+pub fn enforce_defender_family2(
+    backend: &mut dyn DefenderBackend,
+    desired: &CompiledDefenderSettings,
+    policy_sha256: Sha256Hex,
+    schema_version: SchemaVersion,
+    profile: &DeviceProfile,
+    base_ctx: &DefenderObservationContext,
+    state: &mut DefenderEnforcementState,
+) -> Result<DefenderEnforcementOutcome, String> {
+    enforce_defender_cycle(
+        backend,
+        desired,
+        policy_sha256,
+        schema_version,
+        profile,
+        base_ctx,
+        state,
+        DefenderEnforcementScope::Family2AsrRules,
+    )
+}
+
+/// Executes one Microsoft Defender enforcement-and-verification cycle for the requested `scope` (`P2.2c`,
+/// `DF-20` to `DF-27`, `DF-38` to `DF-41`, `DF-51` to `DF-56`, `DF-60`, `DF-61`).
+///
+/// Never writes Tamper Protection (`DF-4`, `DF-13`), performs zero writes when already compliant or stricter
+/// under a built-in floor (`DF-54`, `DF-61`), performs zero writes when Defender is not active (`DF-46`) or on
+/// Windows Server with `server_primary_antivirus != defender` (`DF-60`), performs zero writes when a pre-write
+/// owner or active `DF-41`/`DF-53` suppression exists, reads back every write (`DF-38`), and aborts under
+/// section 8 if two consecutive write/read failures reveal Defender stopped mid-cycle (`DF-51`).
+///
+/// # Errors
+///
+/// Returns an error string only if the final `PR-173` `policy.report` fails validation (for example, an
+/// invalid `sequence == 0` in `base_ctx`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit deterministic DF-51 cycle inputs without hidden clock or state"
+)]
+pub fn enforce_defender_cycle(
+    backend: &mut dyn DefenderBackend,
+    desired: &CompiledDefenderSettings,
+    policy_sha256: Sha256Hex,
+    schema_version: SchemaVersion,
+    profile: &DeviceProfile,
+    base_ctx: &DefenderObservationContext,
+    state: &mut DefenderEnforcementState,
+    scope: DefenderEnforcementScope,
 ) -> Result<DefenderEnforcementOutcome, String> {
     // 1. Read Defender's state, preferences, WSC, and registry (`DF-51`).
     let mut snapshot = backend.observe_defender();
@@ -2288,8 +2516,6 @@ pub fn enforce_defender_family1(
         });
     }
 
-    // 3. Enforce Family 1 scalar settings in deterministic order (`DF-38` to `DF-41`, `DF-51` to `DF-54`).
-    let plan = build_family1_plan(&initial_diff);
     let mut writes_attempted: u32 = 0;
     let mut settings_repaired: Vec<String> = Vec::new();
     let mut settings_suppressed_no_write: Vec<String> = Vec::new();
@@ -2300,131 +2526,325 @@ pub fn enforce_defender_family1(
     let mut consecutive_failures: u32 = 0;
     let mut aborted_defender_inactive = false;
 
-    for item in plan {
-        // Track current TP / platform version from the latest status snapshot.
+    // 3a. Enforce Family 1 scalar settings in deterministic order (`DF-38` to `DF-41`, `DF-51` to `DF-54`).
+    if scope.includes_family1() {
+        let plan = build_family1_plan(&initial_diff);
+        for item in plan {
+            // Track current TP / platform version from the latest status snapshot.
+            let (current_tp, current_platform) = match &snapshot.status {
+                Ok(st) => (st.is_tamper_protected, st.product_version.clone()),
+                Err(_) => (None, None),
+            };
+
+            let Some(write_cmd) = item.write else {
+                // Zero writes needed (`DF-54`, `DF-61`, pre-write owner, flapping, or N/A).
+                if item.state == ComplianceState::Compliant {
+                    state.suppressed.remove(item.key);
+                } else if item.state == ComplianceState::ManagedElsewhere {
+                    if matches!(
+                        item.detail,
+                        ComplianceDetail::ManagedElsewhere(
+                            PolicyOwner::GroupPolicy | PolicyOwner::ControlledConfiguration
+                        )
+                    ) {
+                        state.suppressed.remove(item.key);
+                    } else if flapping_set.contains(item.key) {
+                        settings_suppressed_no_write.push(item.key.to_owned());
+                    }
+                }
+                continue;
+            };
+
+            // Check `DF-41` post-write suppression before attempting any write.
+            if let Some(sup) = state.suppressed.get(item.key) {
+                if suppression_still_active(
+                    item.key,
+                    sup,
+                    &item.desired_json,
+                    current_tp,
+                    current_platform.as_deref(),
+                    &parsed_reg,
+                    base_ctx.now_utc_ms,
+                ) {
+                    managed_elsewhere_overrides.insert(item.key.to_owned(), sup.owner);
+                    settings_suppressed_no_write.push(item.key.to_owned());
+                    continue;
+                }
+                state.suppressed.remove(item.key);
+            }
+
+            // Write the setting once (`DF-5`, `DF-38`).
+            writes_attempted = writes_attempted.saturating_add(1);
+            state.last_write_utc_ms.insert(item.key.to_owned(), base_ctx.now_utc_ms);
+
+            match backend.write_defender_scalar(&write_cmd) {
+                Err(err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    write_errors.push((item.key.to_owned(), err.to_string()));
+                    if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                        if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
+                            aborted_defender_inactive = true;
+                            break;
+                        }
+                        consecutive_failures = 0;
+                    }
+                    continue;
+                }
+                Ok(()) => {
+                    consecutive_failures = 0;
+                }
+            }
+
+            // Mandatory post-write read-back (`DF-38`).
+            let fresh_prefs = match backend.read_defender_preferences() {
+                Ok(p) => {
+                    consecutive_failures = 0;
+                    snapshot.preferences = Ok(p.clone());
+                    p
+                }
+                Err(err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    write_errors.push((item.key.to_owned(), format!("read-back failed: {err}")));
+                    if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                        if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
+                            aborted_defender_inactive = true;
+                            break;
+                        }
+                        consecutive_failures = 0;
+                    }
+                    continue;
+                }
+            };
+
+            if readback_held(&write_cmd, &fresh_prefs) {
+                // Write held: record repair in 7-day history (`DF-53`) and report `repaired` with pre-repair value.
+                state.suppressed.remove(item.key);
+                let _count_7d = state.record_repair(item.key, base_ctx.now_utc_ms);
+                if let Some(pre) = item.pre_repair_actual {
+                    repaired_overrides.insert(item.key.to_owned(), pre);
+                }
+                settings_repaired.push(item.key.to_owned());
+            } else {
+                // Write returned `S_OK` / apparent success but did NOT hold (`DF-38`, `DF-39`, `DF-41`).
+                // Re-read `IsTamperProtected` right now for TP-protected settings (`DF-39` check 4).
+                let (fresh_tp, fresh_platform) = if is_tamper_protected_setting(item.key) {
+                    match backend.read_defender_status() {
+                        Ok(st) => {
+                            let tp = st.is_tamper_protected;
+                            let plat = st.product_version.clone();
+                            snapshot.status = Ok(st);
+                            (tp, plat)
+                        }
+                        Err(_) => (current_tp, current_platform),
+                    }
+                } else {
+                    (current_tp, current_platform)
+                };
+
+                let owner = classify_post_write_owner(item.key, fresh_tp, &parsed_reg);
+                state.suppressed.insert(
+                    item.key.to_owned(),
+                    SuppressedSetting {
+                        owner,
+                        desired_value: item.desired_json,
+                        observed_tamper_protected: fresh_tp,
+                        observed_platform_version: fresh_platform,
+                        observed_managed_defender_product_type: parsed_reg.managed_defender_product_type,
+                        observed_policy_manager_present: parsed_reg.mdm_policy_manager_settings.contains(item.key),
+                        last_write_utc_ms: base_ctx.now_utc_ms,
+                    },
+                );
+                managed_elsewhere_overrides.insert(item.key.to_owned(), owner);
+                settings_failed_readback.push((item.key.to_owned(), owner));
+            }
+        }
+    }
+
+    // 3b. Enforce Family 2 ASR rules via `MSFT_MpPreference.Add` (`DF-20` to `DF-27`, `DF-38` to `DF-41`, `DF-53`).
+    if scope.includes_family2() && !aborted_defender_inactive {
+        let family2_plan = build_family2_plan(&initial_diff);
         let (current_tp, current_platform) = match &snapshot.status {
             Ok(st) => (st.is_tamper_protected, st.product_version.clone()),
             Err(_) => (None, None),
         };
 
-        let Some(write_cmd) = item.write else {
-            // Zero writes needed (`DF-54`, `DF-61`, pre-write owner, flapping, or N/A).
-            if item.state == ComplianceState::Compliant {
-                state.suppressed.remove(item.key);
-            } else if item.state == ComplianceState::ManagedElsewhere {
-                if matches!(
-                    item.detail,
-                    ComplianceDetail::ManagedElsewhere(PolicyOwner::GroupPolicy | PolicyOwner::ControlledConfiguration)
+        let mut asr_batch: Vec<Family2PlanItem> = Vec::new();
+        for item in family2_plan {
+            if item.write.is_none() {
+                // Zero writes needed (`DF-21` unmanaged, `DF-22` ConfigMgr, `DF-24` N/A, `DF-40` GPO, `DF-53`
+                // flapping, `DF-54`/`DF-61` compliant/stricter floor, or read/unknown error).
+                if item.state == ComplianceState::Compliant {
+                    state.suppressed.remove(&item.key);
+                } else if item.state == ComplianceState::ManagedElsewhere {
+                    if matches!(
+                        item.detail,
+                        ComplianceDetail::ManagedElsewhere(
+                            PolicyOwner::GroupPolicy | PolicyOwner::ControlledConfiguration
+                        )
+                    ) {
+                        state.suppressed.remove(&item.key);
+                    } else if flapping_set.contains(&item.key) {
+                        settings_suppressed_no_write.push(item.key);
+                    }
+                }
+                continue;
+            }
+
+            // Check `DF-41` post-write suppression before attempting any write.
+            if let Some(sup) = state.suppressed.get(&item.key) {
+                if suppression_still_active(
+                    &item.key,
+                    sup,
+                    &item.desired_json,
+                    current_tp,
+                    current_platform.as_deref(),
+                    &parsed_reg,
+                    base_ctx.now_utc_ms,
                 ) {
-                    state.suppressed.remove(item.key);
-                } else if flapping_set.contains(item.key) {
-                    settings_suppressed_no_write.push(item.key.to_owned());
+                    managed_elsewhere_overrides.insert(item.key.clone(), sup.owner);
+                    settings_suppressed_no_write.push(item.key);
+                    continue;
                 }
+                state.suppressed.remove(&item.key);
             }
-            continue;
-        };
 
-        // Check `DF-41` post-write suppression before attempting any write.
-        if let Some(sup) = state.suppressed.get(item.key) {
-            if suppression_still_active(
-                item.key,
-                sup,
-                &item.desired_json,
-                current_tp,
-                current_platform.as_deref(),
-                &parsed_reg,
-                base_ctx.now_utc_ms,
-            ) {
-                managed_elsewhere_overrides.insert(item.key.to_owned(), sup.owner);
-                settings_suppressed_no_write.push(item.key.to_owned());
-                continue;
-            }
-            state.suppressed.remove(item.key);
+            asr_batch.push(item);
         }
 
-        // Write the setting once (`DF-5`, `DF-38`).
-        writes_attempted = writes_attempted.saturating_add(1);
-        state.last_write_utc_ms.insert(item.key.to_owned(), base_ctx.now_utc_ms);
+        if !asr_batch.is_empty() {
+            let writes: Vec<DefenderAsrRuleWrite> = asr_batch.iter().filter_map(|i| i.write.clone()).collect();
+            writes_attempted = writes_attempted.saturating_add(1);
+            for item in &asr_batch {
+                state.last_write_utc_ms.insert(item.key.clone(), base_ctx.now_utc_ms);
+            }
 
-        match backend.write_defender_scalar(&write_cmd) {
-            Err(err) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                write_errors.push((item.key.to_owned(), err.to_string()));
-                if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
-                    if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
-                        aborted_defender_inactive = true;
-                        break;
-                    }
+            match backend.write_defender_asr_rules(&writes) {
+                Ok(()) => {
                     consecutive_failures = 0;
-                }
-                continue;
-            }
-            Ok(()) => {
-                consecutive_failures = 0;
-            }
-        }
-
-        // Mandatory post-write read-back (`DF-38`).
-        let fresh_prefs = match backend.read_defender_preferences() {
-            Ok(p) => {
-                consecutive_failures = 0;
-                snapshot.preferences = Ok(p.clone());
-                p
-            }
-            Err(err) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                write_errors.push((item.key.to_owned(), format!("read-back failed: {err}")));
-                if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
-                    if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
-                        aborted_defender_inactive = true;
-                        break;
+                    match backend.read_defender_preferences() {
+                        Ok(fresh_prefs) => {
+                            snapshot.preferences = Ok(fresh_prefs.clone());
+                            verify_asr_readback_batch(
+                                &asr_batch,
+                                &fresh_prefs,
+                                current_tp,
+                                current_platform.as_deref(),
+                                &parsed_reg,
+                                base_ctx.now_utc_ms,
+                                state,
+                                &mut repaired_overrides,
+                                &mut managed_elsewhere_overrides,
+                                &mut settings_repaired,
+                                &mut settings_failed_readback,
+                                &mut write_errors,
+                            );
+                        }
+                        Err(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            for item in &asr_batch {
+                                write_errors.push((item.key.clone(), format!("read-back failed: {err}")));
+                            }
+                            if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT
+                                && check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg)
+                            {
+                                aborted_defender_inactive = true;
+                            }
+                        }
                     }
-                    consecutive_failures = 0;
                 }
-                continue;
-            }
-        };
-
-        if readback_held(&write_cmd, &fresh_prefs) {
-            // Write held: record repair in 7-day history (`DF-53`) and report `repaired` with pre-repair value.
-            state.suppressed.remove(item.key);
-            let _count_7d = state.record_repair(item.key, base_ctx.now_utc_ms);
-            if let Some(pre) = item.pre_repair_actual {
-                repaired_overrides.insert(item.key.to_owned(), pre);
-            }
-            settings_repaired.push(item.key.to_owned());
-        } else {
-            // Write returned `S_OK` / apparent success but did NOT hold (`DF-38`, `DF-39`, `DF-41`).
-            // Re-read `IsTamperProtected` right now for TP-protected settings (`DF-39` check 4).
-            let (fresh_tp, fresh_platform) = if is_tamper_protected_setting(item.key) {
-                match backend.read_defender_status() {
-                    Ok(st) => {
-                        let tp = st.is_tamper_protected;
-                        let plat = st.product_version.clone();
-                        snapshot.status = Ok(st);
-                        (tp, plat)
+                Err(batch_err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if asr_batch.len() == 1 {
+                        if let Some(only) = asr_batch.first() {
+                            write_errors.push((only.key.clone(), batch_err.to_string()));
+                        }
+                        if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT
+                            && check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg)
+                        {
+                            aborted_defender_inactive = true;
+                        }
+                    } else {
+                        // A multi-rule batch failed: if we already hit the 2-failure abort limit and Defender
+                        // stopped, abort immediately (`DF-51`); otherwise isolate rules one by one so one
+                        // failing rule never blocks the rest of the cycle (`DF-10`).
+                        if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                            if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
+                                for item in &asr_batch {
+                                    write_errors.push((item.key.clone(), batch_err.to_string()));
+                                }
+                                aborted_defender_inactive = true;
+                            } else {
+                                consecutive_failures = 0;
+                            }
+                        }
+                        if !aborted_defender_inactive {
+                            for item in asr_batch {
+                                let Some(ref write_cmd) = item.write else {
+                                    continue;
+                                };
+                                writes_attempted = writes_attempted.saturating_add(1);
+                                state.last_write_utc_ms.insert(item.key.clone(), base_ctx.now_utc_ms);
+                                match backend.write_defender_asr_rules(std::slice::from_ref(write_cmd)) {
+                                    Err(err) => {
+                                        consecutive_failures = consecutive_failures.saturating_add(1);
+                                        write_errors.push((item.key.clone(), err.to_string()));
+                                        if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                                            if check_defender_inactive_after_failures(
+                                                backend,
+                                                &mut snapshot,
+                                                &parsed_reg,
+                                            ) {
+                                                aborted_defender_inactive = true;
+                                                break;
+                                            }
+                                            consecutive_failures = 0;
+                                        }
+                                    }
+                                    Ok(()) => {
+                                        consecutive_failures = 0;
+                                        match backend.read_defender_preferences() {
+                                            Ok(fresh_prefs) => {
+                                                consecutive_failures = 0;
+                                                snapshot.preferences = Ok(fresh_prefs.clone());
+                                                verify_asr_readback_batch(
+                                                    std::slice::from_ref(&item),
+                                                    &fresh_prefs,
+                                                    current_tp,
+                                                    current_platform.as_deref(),
+                                                    &parsed_reg,
+                                                    base_ctx.now_utc_ms,
+                                                    state,
+                                                    &mut repaired_overrides,
+                                                    &mut managed_elsewhere_overrides,
+                                                    &mut settings_repaired,
+                                                    &mut settings_failed_readback,
+                                                    &mut write_errors,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                                write_errors
+                                                    .push((item.key.clone(), format!("read-back failed: {err}")));
+                                                if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                                                    if check_defender_inactive_after_failures(
+                                                        backend,
+                                                        &mut snapshot,
+                                                        &parsed_reg,
+                                                    ) {
+                                                        aborted_defender_inactive = true;
+                                                        break;
+                                                    }
+                                                    consecutive_failures = 0;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    Err(_) => (current_tp, current_platform),
                 }
-            } else {
-                (current_tp, current_platform)
-            };
-
-            let owner = classify_post_write_owner(item.key, fresh_tp, &parsed_reg);
-            state.suppressed.insert(
-                item.key.to_owned(),
-                SuppressedSetting {
-                    owner,
-                    desired_value: item.desired_json,
-                    observed_tamper_protected: fresh_tp,
-                    observed_platform_version: fresh_platform,
-                    observed_managed_defender_product_type: parsed_reg.managed_defender_product_type,
-                    observed_policy_manager_present: parsed_reg.mdm_policy_manager_settings.contains(item.key),
-                    last_write_utc_ms: base_ctx.now_utc_ms,
-                },
-            );
-            managed_elsewhere_overrides.insert(item.key.to_owned(), owner);
-            settings_failed_readback.push((item.key.to_owned(), owner));
+            }
         }
     }
 
@@ -2578,6 +2998,14 @@ pub fn self_check_portable() -> Result<(), String> {
     let decoded = DefenderEnforcementState::from_bytes(&encoded)?;
     if decoded != state {
         return Err("DefenderEnforcementState canonical round-trip mismatch".to_owned());
+    }
+    let pm_keys =
+        parse_policy_manager_asr_keys("56A863A9-875E-4185-98A7-B882C64B5CE5=1|d1e49aac-8f56-4280-b9ba-993a6d77406c=2");
+    if pm_keys.len() != 2 || pm_keys[0] != "asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5" {
+        return Err("Policy Manager ASR key parser mismatch".to_owned());
+    }
+    if asr_parallel_lists_aligned(Some(&["56a863a9-875e-4185-98a7-b882c64b5ce5".to_owned()]), Some(&[])) {
+        return Err("ASR parallel-list mismatch must be detected".to_owned());
     }
     Ok(())
 }
