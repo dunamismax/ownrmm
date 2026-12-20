@@ -25,10 +25,13 @@ use ownrmm_proto::inventory::{
     UnloadedProfilesSummary, VolumeInfo, Windows11Checks, Windows11Readiness,
 };
 use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::policy::{ASR_RULES, AsrRuleMode};
+use ownrmm_proto::policy_report::{AntivirusRegistrationState, RegisteredAntivirus};
 use ownrmm_proto::sign::SigningKey;
 
 use crate::agent::{ChannelEvent, ChannelSession, ChannelTransport, OpenedChannel};
 use crate::clock::{MonotonicClock, RandomError, RandomSource, ServerTimeEstimator, WallClock};
+use crate::defender::{DefenderObservationSnapshot, GpoRegistrySnapshot, RawDefenderPreferences, RawDefenderStatus};
 use crate::os::{
     AgentDriver, EnforcementReport, EventLog, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessError, ProcessExit,
     ProcessHandle, ProcessRunner, ProcessSpec, Storage, StorageError, TempWriteHandle, validate_relative_dir,
@@ -1002,6 +1005,8 @@ pub struct SimulatedDriver {
     pending_inventory_collection: Option<Vec<InventorySectionData>>,
     /// Total number of inventory collection passes started.
     pub inventory_collections: Arc<AtomicU64>,
+    /// Simulated read-only Defender observation snapshot (`P2.2b`).
+    pub defender_snapshot: Arc<Mutex<DefenderObservationSnapshot>>,
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1083,6 +1088,14 @@ impl SimulatedDriver {
             inventory: Arc::new(Mutex::new(default_inventory)),
             pending_inventory_collection: None,
             inventory_collections: Arc::new(AtomicU64::new(0)),
+            defender_snapshot: Arc::new(Mutex::new(default_simulated_defender_snapshot())),
+        }
+    }
+
+    /// Replaces the simulated Defender observation snapshot (`P2.2b`).
+    pub fn set_defender_snapshot(&self, snapshot: DefenderObservationSnapshot) {
+        if let Ok(mut guard) = self.defender_snapshot.lock() {
+            *guard = snapshot;
         }
     }
 
@@ -1239,6 +1252,82 @@ impl AgentDriver for SimulatedDriver {
 
     fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
         self.pending_inventory_collection.take()
+    }
+
+    fn observe_defender(&self) -> DefenderObservationSnapshot {
+        self.defender_snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| DefenderObservationSnapshot::unavailable("simulated defender lock poisoned"))
+    }
+}
+
+/// Builds a healthy, active, built-in-compliant simulated Windows 11 Defender snapshot (`P2.2b`).
+#[must_use]
+pub fn default_simulated_defender_snapshot() -> DefenderObservationSnapshot {
+    let mut asr_ids = Vec::new();
+    let mut asr_actions = Vec::new();
+    for rule in ASR_RULES {
+        let code = match rule.builtin_mode {
+            AsrRuleMode::Off | AsrRuleMode::Unmanaged => continue,
+            AsrRuleMode::Audit => 2,
+            AsrRuleMode::Warn => 6,
+            AsrRuleMode::Block => 1,
+        };
+        asr_ids.push(rule.guid.to_owned());
+        asr_actions.push(code);
+    }
+    DefenderObservationSnapshot {
+        defender_modern_available: true,
+        defender_modern_detail: None,
+        security_center_available: Some(true),
+        registered_antivirus: vec![RegisteredAntivirus {
+            name: "Microsoft Defender Antivirus".to_owned(),
+            state: AntivirusRegistrationState::On,
+            signatures_up_to_date: Some(true),
+        }],
+        available_wmi_parameters: None,
+        status: Ok(RawDefenderStatus {
+            am_service_enabled: Some(true),
+            antivirus_enabled: Some(true),
+            am_running_mode: Some("Normal".to_owned()),
+            realtime_protection_enabled: Some(true),
+            is_tamper_protected: Some(true),
+            tamper_protection_source: Some("Signatures".to_owned()),
+            signature_last_updated_raw: Some("20251009080000.000000+000".to_owned()),
+            signature_age_days: Some(0),
+            signature_version: Some("1.425.100.0".to_owned()),
+            product_version: Some("4.18.26110.10".to_owned()),
+            engine_version: Some("1.1.26110.10".to_owned()),
+            service_version: Some("4.18.26110.10".to_owned()),
+            controlled_configuration_state: None,
+        }),
+        preferences: Ok(RawDefenderPreferences {
+            disable_realtime_monitoring: Some(false),
+            disable_behavior_monitoring: Some(false),
+            disable_ioav_protection: Some(false),
+            disable_script_scanning: Some(false),
+            enable_network_protection: Some(2),
+            allow_network_protection_on_win_server: Some(false),
+            pua_protection: Some(2),
+            maps_reporting: Some(2),
+            disable_block_at_first_seen: Some(false),
+            submit_samples_consent: Some(1),
+            cloud_block_level: Some(2),
+            cloud_extended_timeout_s: Some(50),
+            asr_rule_ids: Some(asr_ids),
+            asr_rule_actions: Some(asr_actions),
+            asr_exclusions: Some(Vec::new()),
+            exclusion_paths: Some(Vec::new()),
+            exclusion_extensions: Some(Vec::new()),
+            exclusion_processes: Some(Vec::new()),
+            exclusion_ip_addresses: Some(Vec::new()),
+        }),
+        registry: GpoRegistrySnapshot {
+            managed_defender_product_type: Some(0),
+            disable_antispyware_gpo: Some(None),
+            ..GpoRegistrySnapshot::default()
+        },
     }
 }
 

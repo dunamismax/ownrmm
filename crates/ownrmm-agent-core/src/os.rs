@@ -19,6 +19,7 @@ use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
+use crate::defender::DefenderObservationSnapshot;
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
@@ -767,4 +768,11 @@ pub trait AgentDriver: fmt::Debug {
     ///
     /// Returns `Some(sections)` once collection finishes, or `None` while still in progress.
     fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>>;
+
+    /// Performs a read-only Microsoft Defender observation (`P2.2b`, `DF-1` to `DF-63`).
+    ///
+    /// Implementations must never modify Tamper Protection or any Defender setting in this method (`DF-4`, `DF-13`).
+    fn observe_defender(&self) -> DefenderObservationSnapshot {
+        DefenderObservationSnapshot::unavailable("defender observation not supported on this platform")
+    }
 }

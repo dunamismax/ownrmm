@@ -265,6 +265,7 @@ pub fn self_check_portable() -> Result<(), String> {
             &inventory_readiness_parse::SecureBootServicingProbe::default(),
         ),
     })?;
+    ownrmm_agent_core::defender::self_check_portable()?;
     Ok(())
 }
 
@@ -527,4 +528,45 @@ pub fn verify_inventory_delivery(
     _check_ancestors_admin_only: bool,
 ) -> Result<InventoryDeliveryReport, String> {
     Err("`verify-inventory-delivery` is supported only on Windows in 1.0 (macOS/Linux arrive in Phase 8)".to_owned())
+}
+
+/// Output of a read-only local Defender observation pass (`P2.2b`, `observe-defender`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderObserveOutput {
+    /// Canonical JSON encoding of the validated `PR-173` `policy.report` frame.
+    pub report_json: String,
+    /// Whether `DF-43` Tamper Protection alert is due against built-in policy.
+    pub tamper_protection_alert: bool,
+    /// Whether `DF-14`/`DF-15` signature-age alert is due against built-in policy.
+    pub signature_age_alert: bool,
+    /// Number of `MSFT_MpPreference` schema parameters discovered via `DF-7`.
+    pub wmi_parameter_count: usize,
+}
+
+/// Performs a strictly read-only Windows Defender observation against OwnRMM's built-in baseline (`P2.2b`).
+#[cfg(windows)]
+pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
+    use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
+    use ownrmm_agent_core::defender::{encode_report_canonical_json, observe_with_builtin_policy};
+
+    let os_info = windows::inventory::read_windows_hello_os_info();
+    let capabilities = windows::inventory::probe_windows_capabilities(None, None);
+    let snapshot = windows::defender::observe_windows_defender();
+    let wmi_parameter_count = snapshot.available_wmi_parameters.as_ref().map_or(0, std::collections::BTreeSet::len);
+    let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+    let uptime_ms = windows::driver::WindowsMonotonicClock.now_ms();
+    let eval = observe_with_builtin_policy(&snapshot, &os_info, &capabilities, now_utc_ms, uptime_ms)?;
+    let report_json = encode_report_canonical_json(&eval.report)?;
+    Ok(DefenderObserveOutput {
+        report_json,
+        tamper_protection_alert: eval.tamper_protection_alert,
+        signature_age_alert: eval.signature_age_alert,
+        wmi_parameter_count,
+    })
+}
+
+/// Performs a strictly read-only Defender observation (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
+    Err("`observe-defender` is supported only on Windows".to_owned())
 }

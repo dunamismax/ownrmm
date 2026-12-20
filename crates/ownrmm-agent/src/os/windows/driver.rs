@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, SystemWallClock, WallClock};
+use ownrmm_agent_core::defender::DefenderObservationSnapshot;
 use ownrmm_agent_core::os::{
     AgentDriver, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, ProcessRunner, Storage,
 };
@@ -808,5 +809,9 @@ impl AgentDriver for WindowsAgentDriver {
                 Some(Vec::new())
             }
         }
+    }
+
+    fn observe_defender(&self) -> DefenderObservationSnapshot {
+        super::defender::observe_windows_defender()
     }
 }

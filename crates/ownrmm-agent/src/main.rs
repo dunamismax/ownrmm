@@ -90,6 +90,7 @@ enum Command {
     VerifyScripts { state_dir: PathBuf, require_session_0: bool, allow_temp_ancestors: bool },
     VerifyInventoryDelivery { state_dir: PathBuf, allow_temp_ancestors: bool },
     CollectInventory { sections: Vec<InventorySection> },
+    ObserveDefender,
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -241,6 +242,12 @@ where
         "verify-scripts" => parse_verify_scripts_args(iter),
         "verify-inventory-delivery" => parse_verify_inventory_delivery_args(iter),
         "collect-inventory" => parse_collect_inventory_args(iter),
+        "observe-defender" => {
+            if iter.next().is_some() {
+                return Err("`observe-defender` takes no additional arguments".to_owned());
+            }
+            Ok(Command::ObserveDefender)
+        }
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -1088,6 +1095,7 @@ fn print_usage() {
          \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
          \townrmm-agent verify-inventory-delivery [--state-dir <dir>] [--allow-temp-ancestors]\n\
          \townrmm-agent collect-inventory [--section hardware|os|network|accounts|software|services|readiness|all]\n\
+         \townrmm-agent observe-defender\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
 }
@@ -1293,6 +1301,19 @@ fn main() -> ExitCode {
                     ));
                 }
                 println!("[{}]", parts.join(","));
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::ObserveDefender) => match os::observe_defender() {
+            Ok(out) => {
+                println!(
+                    "{{\"wmi_parameter_count\":{},\"tamper_protection_alert\":{},\"signature_age_alert\":{},\"report_frame\":{}}}",
+                    out.wmi_parameter_count, out.tamper_protection_alert, out.signature_age_alert, out.report_json,
+                );
                 ExitCode::SUCCESS
             }
             Err(message) => {
@@ -1534,6 +1555,10 @@ mod tests {
             Ok(Command::ResetIdentity { enroll_token_stdin: true, restart: true, .. })
         ));
         assert!(parse_args(vec!["reset-identity".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
+
+        // P2.2b: read-only Defender observation subcommand.
+        assert_eq!(parse_args(vec!["observe-defender".to_owned()]), Ok(Command::ObserveDefender));
+        assert!(parse_args(vec!["observe-defender".to_owned(), "--extra".to_owned()]).is_err());
     }
 
     #[test]

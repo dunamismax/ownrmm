@@ -1329,27 +1329,13 @@ pub fn probe_windows_capabilities(
     // 2. `ps_version`: trusted PowerShell 5.1 binary + registry engine version.
     caps.insert("ps_version".to_owned(), probe_powershell_capability());
 
-    // 3. `defender_modern`: `root\Microsoft\Windows\Defender` WMI namespace.
-    caps.insert(
-        "defender_modern".to_owned(),
-        probe_wmi_capability(
-            r"root\Microsoft\Windows\Defender",
-            "SELECT AMServiceEnabled FROM MSFT_MpComputerStatus",
-            &["AMServiceEnabled"],
-            "Defender WMI",
-        ),
-    );
+    // 3. `defender_modern`: `root\Microsoft\Windows\Defender` namespace + both class definitions via
+    // `GetObject` (`DF-11`, §11 item 5: never enumerates `MSFT_MpPreference` instances while Defender is off).
+    caps.insert("defender_modern".to_owned(), super::defender::probe_defender_modern_capability());
 
-    // 4. `security_center2`: `root\SecurityCenter2` (client Windows; not applicable on Windows Server).
-    caps.insert(
-        "security_center2".to_owned(),
-        probe_wmi_capability(
-            r"root\SecurityCenter2",
-            "SELECT displayName FROM AntiVirusProduct",
-            &["displayName"],
-            "SecurityCenter2 WMI",
-        ),
-    );
+    // 4. `security_center2`: documented `IWSCProductList` COM interface via `ole32.dll` (`DF-48`, §11 item 12:
+    // never statically imports `wscapi.dll`; cleanly unavailable on Windows Server).
+    caps.insert("security_center2".to_owned(), super::defender::probe_security_center2_capability());
 
     // 5. `wua_com`: Windows Update Agent `CLSID_UpdateSession` COM availability.
     caps.insert("wua_com".to_owned(), probe_wua_com_capability());

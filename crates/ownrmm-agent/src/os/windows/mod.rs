@@ -4,6 +4,7 @@
 //! `software` + `services` + `readiness` inventory collectors, and handle/listening-port inspection.
 
 pub mod acl;
+pub mod defender;
 pub mod dpapi;
 pub mod driver;
 pub mod handle;

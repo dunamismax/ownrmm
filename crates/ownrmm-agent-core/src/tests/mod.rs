@@ -3,6 +3,7 @@
 //! `P1.5d` durable job journal, parameter custody, and `PR-153`/`PR-154` start-grant engine).
 
 mod cache_and_loop;
+mod defender_observe;
 mod inventory_delivery;
 mod journal_and_grant;
 mod pki;

@@ -2126,3 +2126,83 @@ fn p2_6b_pr_60_windows_telemetry_reads_real_cpu_memory_and_fixed_disks_and_reset
     let post_resume = driver.telemetry();
     assert!(post_resume.cpu_permille <= 1_000);
 }
+
+#[test]
+fn p2_2b_df_7_df_11_df_40_df_48_defender_readonly_observation_and_policy_report() {
+    use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
+    use ownrmm_agent_core::defender::{observe_with_builtin_policy, parse_gpo_registry_snapshot};
+    use ownrmm_proto::channel::{AgentFrame, Framed, decode_agent_frame};
+    use ownrmm_proto::limits::EffectiveLimits;
+
+    let _guard = handle_activity_shared();
+
+    // 1. `DF-11` schema-only capability probe (`GetObject` on `MSFT_MpComputerStatus` + `MSFT_MpPreference`).
+    let def_cap = super::defender::probe_defender_modern_capability();
+    assert!(def_cap.available, "Windows host with Defender WMI must report defender_modern available: {def_cap:?}");
+
+    // 2. `DF-48` WSC COM probe never statically imports `wscapi.dll`; succeeds on Win10/11 client and
+    //    cleanly reports unavailable on Windows Server without crashing.
+    let wsc_cap = super::defender::probe_security_center2_capability();
+    let os_info = super::inventory::read_windows_hello_os_info();
+    let is_server =
+        os_info.name.to_ascii_lowercase().contains("server") || os_info.edition.to_ascii_lowercase().contains("server");
+    if is_server {
+        assert!(!wsc_cap.available, "DF-48: Windows Server must report security_center2 unavailable: {wsc_cap:?}");
+    }
+
+    // 3. `DF-40` read-only registry value enumeration works on standard HKLM keys and `collect_defender_registry`
+    //    never panics or misclassifies empty policy keys.
+    let current_ver_names =
+        super::registry::enum_hklm_value_names(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", 256)
+            .expect("enum CurrentVersion values")
+            .expect("CurrentVersion key exists");
+    assert!(
+        current_ver_names.iter().any(|n| n.eq_ignore_ascii_case("CurrentBuildNumber")),
+        "enum_hklm_value_names must see CurrentBuildNumber"
+    );
+    let reg_snap = super::defender::collect_defender_registry();
+    let _parsed_reg = parse_gpo_registry_snapshot(&reg_snap);
+
+    // 4. Full read-only Defender observation (`observe_windows_defender`) never modifies host Defender state,
+    //    discovers `MSFT_MpPreference` schema parameters (`DF-7`), reads status + Tamper Protection + signature
+    //    age + exclusions, and produces a strictly valid `PR-173` `policy.report` frame.
+    let snapshot = super::defender::observe_windows_defender();
+    assert!(snapshot.defender_modern_available, "snapshot must reflect defender_modern availability");
+    let params = snapshot.available_wmi_parameters.as_ref().expect("DF-7 schema parameters discovered");
+    for required in [
+        "DisableRealtimeMonitoring",
+        "EnableNetworkProtection",
+        "PUAProtection",
+        "CloudBlockLevel",
+        "AttackSurfaceReductionRules_Ids",
+        "ExclusionPath",
+    ] {
+        assert!(params.contains(required), "DF-7: missing expected MSFT_MpPreference parameter {required}");
+    }
+    let status = snapshot.status.as_ref().expect("MSFT_MpComputerStatus readable on Windows host");
+    assert!(status.product_version.is_some(), "AMProductVersion must be present");
+
+    let caps = super::inventory::probe_windows_capabilities(None, None);
+    let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+    let uptime_ms = WindowsMonotonicClock.now_ms();
+    let eval = observe_with_builtin_policy(&snapshot, &os_info, &caps, now_utc_ms, uptime_ms)
+        .expect("observe_with_builtin_policy succeeds read-only");
+    eval.report.validate().expect("PR-173 report validates");
+
+    // Verify wire round-trip through strict protocol decoder.
+    let framed = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(eval.report.clone())) };
+    let wire = framed.encode(&EffectiveLimits::BUILT_IN).expect("policy.report frame encodes");
+    let decoded = decode_agent_frame(&wire, &EffectiveLimits::BUILT_IN).expect("policy.report frame decodes");
+    assert_eq!(decoded, framed);
+
+    // Verify `os::observe_defender()` CLI entry point returns valid output and zero listening ports (`TM-9`).
+    let cli_out = crate::os::observe_defender().expect("os::observe_defender succeeds read-only");
+    assert!(
+        cli_out.wmi_parameter_count >= 50,
+        "expected >= 50 Defender schema parameters, got {}",
+        cli_out.wmi_parameter_count
+    );
+    assert!(cli_out.report_json.contains("\"t\":\"policy.report\""));
+    let ports = process_listening_ports(current_pid()).expect("inspect ports");
+    assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: observation must open zero sockets");
+}

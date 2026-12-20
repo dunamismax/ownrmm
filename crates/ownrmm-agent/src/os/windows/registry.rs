@@ -15,7 +15,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
-    REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 
 use super::handle::to_wide_null;
@@ -290,6 +291,96 @@ pub fn enum_key_subkeys(hkey: &OwnedHkey, max_keys: usize) -> Result<Vec<String>
 /// Enumerates direct top-level subkey names under `HKEY_USERS` (loaded user hives), bounded to `max_keys`.
 pub fn enum_hku_subkeys(max_keys: usize) -> Result<Vec<String>, RegReadError> {
     enum_raw_hkey_subkeys(HKEY_USERS, max_keys)
+}
+
+/// Checks whether a named registry value (of any type) exists directly under an already-opened [`OwnedHkey`].
+///
+/// Used by `DF-40` Group Policy ownership detection so empty policy keys never trigger false positives.
+pub fn key_value_exists(hkey: &OwnedHkey, value_name: &str) -> Result<bool, RegReadError> {
+    let wide_name = to_wide_null(value_name).map_err(|_| RegReadError::InvalidName)?;
+    let mut val_type: REG_VALUE_TYPE = 0;
+    let mut size: u32 = 0;
+    // SAFETY: `hkey` is a valid opened registry key; `wide_name` is NUL-terminated. Passing null `lpData`
+    // queries only existence, type, and byte length without copying value bytes.
+    let rc = unsafe {
+        RegQueryValueExW(hkey.raw(), wide_name.as_ptr(), ptr::null(), &mut val_type, ptr::null_mut(), &mut size)
+    };
+    match rc {
+        ERROR_SUCCESS | ERROR_MORE_DATA => Ok(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        ERROR_ACCESS_DENIED => Err(RegReadError::AccessDenied),
+        other => Err(RegReadError::Win32(other)),
+    }
+}
+
+/// Checks whether a named registry value exists under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`).
+pub fn hklm_value_exists(subkey: &str, value_name: &str) -> Result<bool, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(false);
+    };
+    key_value_exists(&hkey, value_name)
+}
+
+/// Maximum UTF-16 code units allocated for a single registry value name when enumerating (e.g. GPO exclusion
+/// paths stored as value names under `Exclusions\Paths`, `DF-40`).
+const MAX_ENUM_VALUE_NAME_UNITS: usize = 4_096;
+
+/// Enumerates all non-empty value names directly under an already-opened [`OwnedHkey`], bounded to at most
+/// `max_values` entries (`DF-40`, `DF-59`).
+pub fn enum_key_value_names(hkey: &OwnedHkey, max_values: usize) -> Result<Vec<String>, RegReadError> {
+    let mut out = Vec::new();
+    let mut name_buf = vec![0u16; 512];
+    for idx in 0..max_values {
+        let mut attempt_buf_len = name_buf.len();
+        loop {
+            if name_buf.len() < attempt_buf_len {
+                name_buf.resize(attempt_buf_len, 0);
+            }
+            let mut name_len = u32::try_from(name_buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: `hkey` is a valid opened registry key; `name_buf` holds `name_len` UTF-16 code units.
+            // Passing null `lpData` / `lpcbData` enumerates value names only without copying value data.
+            let rc = unsafe {
+                RegEnumValueW(
+                    hkey.raw(),
+                    u32::try_from(idx).unwrap_or(u32::MAX),
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            match rc {
+                ERROR_SUCCESS => {
+                    let len = (name_len as usize).min(name_buf.len());
+                    if len > 0 {
+                        out.push(String::from_utf16_lossy(&name_buf[..len]));
+                    }
+                    break;
+                }
+                ERROR_NO_MORE_ITEMS => return Ok(out),
+                ERROR_MORE_DATA => {
+                    if attempt_buf_len >= MAX_ENUM_VALUE_NAME_UNITS {
+                        break;
+                    }
+                    attempt_buf_len = (attempt_buf_len * 2).min(MAX_ENUM_VALUE_NAME_UNITS);
+                }
+                ERROR_ACCESS_DENIED => return Err(RegReadError::AccessDenied),
+                other => return Err(RegReadError::Win32(other)),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Enumerates all non-empty value names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at
+/// most `max_values` entries. Returns `Ok(None)` when the key does not exist.
+pub fn enum_hklm_value_names(subkey: &str, max_values: usize) -> Result<Option<Vec<String>>, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(None);
+    };
+    enum_key_value_names(&hkey, max_values).map(Some)
 }
 
 /// Enumerates direct subkey names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at

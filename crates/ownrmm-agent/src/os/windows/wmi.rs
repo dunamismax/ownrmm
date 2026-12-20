@@ -10,22 +10,24 @@
 
 #![expect(unsafe_code, reason = "Raw COM/WMI vtable invocation lives exclusively under crates/ownrmm-agent/src/os/")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use ownrmm_agent_core::defender::{RawDefenderPreferences, RawDefenderStatus};
+use ownrmm_proto::policy_report::{AntivirusRegistrationState, MAX_REPORT_REGISTERED_AV, RegisteredAntivirus};
 use windows_sys::Win32::Foundation::{
     E_ACCESSDENIED, REGDB_E_CLASSNOTREG, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString, SysStringLen,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
+    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
 };
-use windows_sys::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+use windows_sys::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows_sys::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows_sys::Win32::System::Variant::{
     VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I2, VT_I4, VT_I8, VT_NULL, VT_UI1, VT_UI2, VT_UI4, VT_UI8,
@@ -33,7 +35,7 @@ use windows_sys::Win32::System::Variant::{
 };
 use windows_sys::Win32::System::Wmi::{
     WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS, WBEM_E_INVALID_NAMESPACE, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_NO_ERROR, WBEM_S_TIMEDOUT, WbemLocator,
+    WBEM_FLAG_NONSYSTEM_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_NO_ERROR, WBEM_S_TIMEDOUT, WbemLocator,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR};
 
@@ -43,11 +45,17 @@ use crate::os::inventory_parse::select_wmi_method_object_path;
 /// Default wall-clock timeout for a single WMI / COM collection batch.
 pub const DEFAULT_WMI_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Per-call wall-clock timeout for Defender WMI operations (`DF-10`).
+pub const DEFENDER_WMI_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Per-row enumeration wait passed to `IEnumWbemClassObject::Next` (milliseconds).
 const WMI_NEXT_TIMEOUT_MS: i32 = 8_000;
 
-/// Maximum elements extracted from a WMI `SAFEARRAY` (e.g. `OperationalStatus`).
-const MAX_SAFEARRAY_ITEMS: usize = 64;
+/// Maximum integer elements extracted from a WMI `SAFEARRAY` (e.g. `OperationalStatus`, ASR rule actions).
+const MAX_SAFEARRAY_ITEMS: usize = 256;
+
+/// Maximum string elements extracted from a WMI `SAFEARRAY` of `BSTR` (e.g. Defender exclusions, `DF-62`).
+const MAX_BSTR_SAFEARRAY_ITEMS: usize = 8_192;
 
 /// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
 pub const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
@@ -57,6 +65,14 @@ const IID_IWBEM_LOCATOR: GUID = GUID::from_u128(0xdc12a687_737f_11cf_884d_00aa00
 
 /// `CLSID_UpdateSession` (`Microsoft.Update.Session`, `{4CB43D7F-7EEE-4906-8698-60DA1C38F2FE}`).
 pub const CLSID_UPDATE_SESSION: GUID = GUID::from_u128(0x4cb43d7f_7eee_4906_8698_60da1c38f2fe);
+
+/// `CLSID_WSCProductList` (`{17072F7B-9ABE-4A74-A261-1EB76B55107A}`, `iwscapi.h`, `DF-48`, §11 item 12).
+/// Instantiated exclusively via `ole32.dll`'s `CoCreateInstance`; never statically imports `wscapi.dll`.
+const CLSID_WSC_PRODUCT_LIST: GUID = GUID::from_u128(0x17072f7b_9abe_4a74_a261_1eb76b55107a);
+/// `IID_IWSCProductList` (`{722A338C-6E8E-4E72-AC27-1417FB0C81C2}`, `iwscapi.h`, `DF-48`, §11 item 12).
+const IID_IWSC_PRODUCT_LIST: GUID = GUID::from_u128(0x722a338c_6e8e_4e72_ac27_1417fb0c81c2);
+/// `WSC_SECURITY_PROVIDER_ANTIVIRUS = 4` (`DF-48`).
+const WSC_SECURITY_PROVIDER_ANTIVIRUS: u32 = 4;
 
 /// `CLSID_NetworkListManager` (`{DCB00C01-570F-4A9B-8D69-199FDBA5723B}`, `netlistmgr.h`).
 const CLSID_NETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
@@ -118,8 +134,10 @@ pub enum WmiValue {
     I64(i64),
     /// Unsigned integer (`VT_UI1`, `VT_UI2`, `VT_UI4`, `VT_UI8`).
     U64(u64),
-    /// Array of integer status codes (`VT_ARRAY | VT_I4/VT_UI2/...`, e.g. `OperationalStatus`).
+    /// Array of integer status codes (`VT_ARRAY | VT_I4/VT_UI2/VT_UI1/...`, e.g. `OperationalStatus`, ASR actions).
     U16Array(Vec<u16>),
+    /// Array of strings (`VT_ARRAY | VT_BSTR`, e.g. Defender exclusions and ASR rule GUIDs).
+    StringArray(Vec<String>),
 }
 
 impl WmiValue {
@@ -185,6 +203,26 @@ impl WmiValue {
             _ => &[],
         }
     }
+
+    /// Returns string slice when `WmiValue::StringArray`.
+    #[must_use]
+    pub fn as_str_slice(&self) -> Option<&[String]> {
+        match self {
+            Self::StringArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns string representation for properties that may be reported as either `VT_BSTR` or an integer.
+    #[must_use]
+    pub fn as_string_or_int(&self) -> Option<String> {
+        match self {
+            Self::String(s) => Some(s.clone()),
+            Self::U64(v) => Some(v.to_string()),
+            Self::I64(v) => Some(v.to_string()),
+            _ => None,
+        }
+    }
 }
 
 /// Property map extracted from one `IWbemClassObject`.
@@ -235,6 +273,27 @@ impl WmiRow {
     pub fn get_u16_slice(&self, name: &str) -> &[u16] {
         self.get(name).map_or(&[], WmiValue::as_u16_slice)
     }
+
+    /// Returns a string array property when present as `VT_ARRAY | VT_BSTR`.
+    #[must_use]
+    pub fn get_str_slice(&self, name: &str) -> Option<&[String]> {
+        self.get(name).and_then(WmiValue::as_str_slice)
+    }
+
+    /// Returns a `Vec<u64>` decoded from a `U16Array` property when present (e.g. ASR rule actions).
+    #[must_use]
+    pub fn get_u64_vec(&self, name: &str) -> Option<Vec<u64>> {
+        match self.get(name) {
+            Some(WmiValue::U16Array(items)) => Some(items.iter().map(|&v| u64::from(v)).collect()),
+            _ => None,
+        }
+    }
+
+    /// Returns a property formatted as string when present as either `VT_BSTR` or integer.
+    #[must_use]
+    pub fn get_string_or_int(&self, name: &str) -> Option<String> {
+        self.get(name).and_then(WmiValue::as_string_or_int)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -270,7 +329,8 @@ struct IWbemServicesVtbl {
     open_namespace: *const c_void,
     cancel_async_call: *const c_void,
     query_object_sink: *const c_void,
-    get_object: *const c_void,
+    get_object:
+        unsafe extern "system" fn(*mut c_void, BSTR, i32, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> HRESULT,
     get_object_async: *const c_void,
     put_class: *const c_void,
     put_class_async: *const c_void,
@@ -316,6 +376,20 @@ struct IWbemClassObjectVtbl {
     base: IUnknownVtbl,
     get_qualifier_set: *const c_void,
     get: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut VARIANT, *mut i32, *mut i32) -> HRESULT,
+    put: *const c_void,
+    delete: *const c_void,
+    get_names: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *const VARIANT, *mut *mut SAFEARRAY) -> HRESULT,
+    begin_enumeration: *const c_void,
+    next: *const c_void,
+    end_enumeration: *const c_void,
+    get_property_qualifier_set: *const c_void,
+    get_object_text: *const c_void,
+    spawn_derived_class: *const c_void,
+    spawn_instance: *const c_void,
+    compare_to: *const c_void,
+    get_property_origin: *const c_void,
+    inherits_from: *const c_void,
+    get_method: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut *mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -405,8 +479,45 @@ impl OwnedBstr {
         Ok(Self(bstr))
     }
 
+    fn from_raw(raw: BSTR) -> Option<Self> {
+        if raw.is_null() { None } else { Some(Self(raw)) }
+    }
+
     fn raw(&self) -> BSTR {
         self.0
+    }
+
+    fn to_rust_string(&self) -> String {
+        // SAFETY: `self.0` is a valid non-null `BSTR` owned by `self`.
+        unsafe {
+            let len = SysStringLen(self.0) as usize;
+            let slice = std::slice::from_raw_parts(self.0, len);
+            String::from_utf16_lossy(slice)
+        }
+    }
+}
+
+struct OwnedSafeArray(*mut SAFEARRAY);
+
+impl OwnedSafeArray {
+    fn from_raw(raw: *mut SAFEARRAY) -> Option<Self> {
+        if raw.is_null() { None } else { Some(Self(raw)) }
+    }
+
+    fn as_ptr(&self) -> *const SAFEARRAY {
+        self.0
+    }
+}
+
+impl Drop for OwnedSafeArray {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned `SAFEARRAY` allocated by WMI `GetNames`.
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
     }
 }
 
@@ -483,6 +594,9 @@ impl OwnedVariant {
                 let elem_vt = vt & !VT_ARRAY;
                 let psa = inner.Anonymous.parray;
                 if !psa.is_null() {
+                    if elem_vt == VT_BSTR {
+                        return WmiValue::StringArray(extract_safearray_bstr(psa, MAX_BSTR_SAFEARRAY_ITEMS));
+                    }
                     return WmiValue::U16Array(extract_safearray_u16(psa, elem_vt));
                 }
             }
@@ -498,6 +612,32 @@ impl Drop for OwnedVariant {
             let _ = VariantClear(&mut self.0);
         }
     }
+}
+
+unsafe fn extract_safearray_bstr(psa: *const SAFEARRAY, max_items: usize) -> Vec<String> {
+    let mut lbound: i32 = 0;
+    let mut ubound: i32 = -1;
+    // SAFETY: `psa` is a non-null 1-D `SAFEARRAY` of `VT_BSTR`.
+    if unsafe { SafeArrayGetLBound(psa, 1, &mut lbound) } < 0 {
+        return Vec::new();
+    }
+    if unsafe { SafeArrayGetUBound(psa, 1, &mut ubound) } < 0 || ubound < lbound {
+        return Vec::new();
+    }
+    let count = (i64::from(ubound) - i64::from(lbound) + 1).min(max_items as i64);
+    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for offset in 0..count {
+        let idx = lbound.saturating_add(i32::try_from(offset).unwrap_or(0));
+        let mut raw_bstr: BSTR = ptr::null_mut();
+        // SAFETY: `SafeArrayGetElement` allocates a copy of the `BSTR` element; wrapping it in `OwnedBstr`
+        // ensures deterministic `SysFreeString` release on drop.
+        if unsafe { SafeArrayGetElement(psa, &idx, ptr::addr_of_mut!(raw_bstr).cast::<c_void>()) } >= 0
+            && let Some(owned) = OwnedBstr::from_raw(raw_bstr)
+        {
+            out.push(owned.to_rust_string());
+        }
+    }
+    out
 }
 
 unsafe fn extract_safearray_u16(psa: *const SAFEARRAY, elem_vt: u16) -> Vec<u16> {
@@ -567,6 +707,16 @@ struct WmiServices {
 
 impl WmiServices {
     fn connect(namespace: &str) -> Result<Self, WmiError> {
+        Self::connect_with_authn_level(namespace, RPC_C_AUTHN_LEVEL_CALL)
+    }
+
+    /// Connects with `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` (`6`), required by `root\Microsoft\Windows\Defender`
+    /// (`P2.2a` §11 item 2: `RPC_C_AUTHN_LEVEL_CALL` fails with `0x80041003` `WBEM_E_ACCESS_DENIED`).
+    fn connect_private(namespace: &str) -> Result<Self, WmiError> {
+        Self::connect_with_authn_level(namespace, RPC_C_AUTHN_LEVEL_PKT_PRIVACY)
+    }
+
+    fn connect_with_authn_level(namespace: &str, authn_level: u32) -> Result<Self, WmiError> {
         let mut raw_locator: *mut c_void = ptr::null_mut();
         // SAFETY: `WbemLocator` CLSID and `IID_IWBEM_LOCATOR` are verified SDK GUIDs; COM is initialized.
         let hr = unsafe {
@@ -599,7 +749,8 @@ impl WmiServices {
         }
         let svc = ComPtr::new(raw_svc).ok_or(WmiError::Unavailable(connect_hr))?;
 
-        // Set impersonation level on the `IWbemServices` proxy so local WMI providers honor caller rights.
+        // Set authentication and impersonation level on the `IWbemServices` proxy so local WMI providers
+        // honor caller rights and encrypted Defender namespace policy.
         // SAFETY: `svc` is a valid COM proxy returned by `ConnectServer`.
         let blanket_hr = unsafe {
             CoSetProxyBlanket(
@@ -607,7 +758,7 @@ impl WmiServices {
                 RPC_C_AUTHN_WINNT,
                 RPC_C_AUTHZ_NONE,
                 ptr::null(),
-                RPC_C_AUTHN_LEVEL_CALL,
+                authn_level,
                 RPC_C_IMP_LEVEL_IMPERSONATE,
                 ptr::null(),
                 EOAC_NONE as u32,
@@ -617,6 +768,21 @@ impl WmiServices {
             return Err(WmiError::from_hresult(blanket_hr));
         }
         Ok(Self { ptr: svc })
+    }
+
+    /// Retrieves a CIM class definition or object by path via `IWbemServices::GetObject` (`DF-7`, `DF-11`).
+    fn get_object(&self, object_path: &str) -> Result<ComPtr, WmiError> {
+        let path_bstr = OwnedBstr::from_str(object_path)?;
+        let mut raw_obj: *mut c_void = ptr::null_mut();
+        // SAFETY: `self.ptr` is a valid `IWbemServices`; `get_object` is slot 6.
+        let hr = unsafe {
+            let vtbl = *(self.ptr.as_ptr() as *const *const IWbemServicesVtbl);
+            ((*vtbl).get_object)(self.ptr.as_ptr(), path_bstr.raw(), 0, ptr::null_mut(), &mut raw_obj, ptr::null_mut())
+        };
+        if hr < 0 {
+            return Err(WmiError::from_hresult(hr));
+        }
+        ComPtr::new(raw_obj).ok_or(WmiError::Unavailable(hr))
     }
 
     fn exec_query(&self, wql: &str, props: &[&str], max_rows: usize) -> Result<Vec<WmiRow>, WmiError> {
@@ -1087,5 +1253,388 @@ pub fn query_network_adapter_metered_map(timeout: Duration) -> Result<BTreeMap<S
             }
         }
         Ok(map)
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Microsoft Defender WMI (`root\Microsoft\Windows\Defender`, `P2.2b`, `DF-5` to `DF-15`, §11 items 1, 2, 5)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Defender WMI namespace (`DF-5`, `DF-11`).
+const DEFENDER_WMI_NAMESPACE: &str = r"root\Microsoft\Windows\Defender";
+
+/// Properties read from `MSFT_MpComputerStatus` (`DF-12` to `DF-15`, `DF-57`, §3).
+const DEFENDER_STATUS_PROPS: &[&str] = &[
+    "AMServiceEnabled",
+    "AntivirusEnabled",
+    "AMRunningMode",
+    "RealTimeProtectionEnabled",
+    "IsTamperProtected",
+    "TamperProtectionSource",
+    "AntivirusSignatureLastUpdated",
+    "AntivirusSignatureAge",
+    "AntivirusSignatureVersion",
+    "AMProductVersion",
+    "AMEngineVersion",
+    "AMServiceVersion",
+    "ControlledConfigurationState",
+];
+
+/// Properties read from `MSFT_MpPreference` (`DF-5` to `DF-7`, §4–§6).
+const DEFENDER_PREFERENCE_PROPS: &[&str] = &[
+    "DisableRealtimeMonitoring",
+    "DisableBehaviorMonitoring",
+    "DisableIOAVProtection",
+    "DisableScriptScanning",
+    "EnableNetworkProtection",
+    "AllowNetworkProtectionOnWinServer",
+    "PUAProtection",
+    "MAPSReporting",
+    "DisableBlockAtFirstSeen",
+    "SubmitSamplesConsent",
+    "CloudBlockLevel",
+    "CloudExtendedTimeout",
+    "AttackSurfaceReductionRules_Ids",
+    "AttackSurfaceReductionRules_Actions",
+    "AttackSurfaceReductionOnlyExclusions",
+    "ExclusionPath",
+    "ExclusionExtension",
+    "ExclusionProcess",
+    "ExclusionIpAddress",
+];
+
+fn read_class_non_system_names(obj: &ComPtr) -> Result<Vec<String>, WmiError> {
+    let mut psa: *mut SAFEARRAY = ptr::null_mut();
+    // SAFETY: `obj` is a valid `IWbemClassObject`; `get_names` is slot 7; `psa` receives an owned `SAFEARRAY`
+    // of `BSTR` freed by `OwnedSafeArray::drop`.
+    let hr = unsafe {
+        let vtbl = *(obj.as_ptr() as *const *const IWbemClassObjectVtbl);
+        ((*vtbl).get_names)(obj.as_ptr(), ptr::null(), WBEM_FLAG_NONSYSTEM_ONLY, ptr::null(), &mut psa)
+    };
+    if hr < 0 {
+        return Err(WmiError::from_hresult(hr));
+    }
+    let Some(owned) = OwnedSafeArray::from_raw(psa) else {
+        return Ok(Vec::new());
+    };
+    // SAFETY: `owned` holds a valid 1-D `SAFEARRAY` of `VT_BSTR` returned by WMI `GetNames`.
+    Ok(unsafe { extract_safearray_bstr(owned.as_ptr(), 1_024) })
+}
+
+fn read_class_method_in_param_names(class_obj: &ComPtr, method_name: &str) -> Result<Vec<String>, WmiError> {
+    let wide = to_wide_null(method_name).map_err(|_| WmiError::Unavailable(0))?;
+    let mut raw_in: *mut c_void = ptr::null_mut();
+    // SAFETY: `class_obj` is a CIM class definition (`IWbemClassObject`); `get_method` is slot 18.
+    let hr = unsafe {
+        let vtbl = *(class_obj.as_ptr() as *const *const IWbemClassObjectVtbl);
+        ((*vtbl).get_method)(class_obj.as_ptr(), wide.as_ptr(), 0, &mut raw_in, ptr::null_mut())
+    };
+    if hr < 0 {
+        return Err(WmiError::from_hresult(hr));
+    }
+    let Some(in_sig) = ComPtr::new(raw_in) else {
+        return Ok(Vec::new());
+    };
+    read_class_non_system_names(&in_sig)
+}
+
+fn introspect_mp_preference_parameters(pref_class: &ComPtr) -> BTreeSet<String> {
+    let mut params = BTreeSet::new();
+    if let Ok(prop_names) = read_class_non_system_names(pref_class) {
+        params.extend(prop_names);
+    }
+    for method in ["Set", "Add", "Remove"] {
+        if let Ok(in_names) = read_class_method_in_param_names(pref_class, method) {
+            params.extend(in_names);
+        }
+    }
+    params
+}
+
+/// Probes `defender_modern` availability strictly via namespace + class-definition `GetObject` lookups
+/// (`MSFT_MpComputerStatus` and `MSFT_MpPreference`), never enumerating `MSFT_MpPreference` instances so a
+/// stopped/disabled `WinDefend` service still reports `defender_modern: true` (`DF-11`, §11 item 5).
+pub fn probe_defender_modern_schema(timeout: Duration) -> Result<bool, WmiError> {
+    run_on_com_thread(timeout, || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let _status_class = svc.get_object("MSFT_MpComputerStatus")?;
+        let _pref_class = svc.get_object("MSFT_MpPreference")?;
+        Ok(true)
+    })
+}
+
+/// Raw read-only Defender WMI observation bundle returned by [`query_defender_wmi_readonly`] (`P2.2b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawDefenderWmiBundle {
+    /// Whether `root\Microsoft\Windows\Defender` and both class definitions exist (`DF-11`).
+    pub defender_modern_available: bool,
+    /// Diagnostic detail when `defender_modern_available == false`.
+    pub defender_modern_detail: Option<String>,
+    /// Discovered `MSFT_MpPreference` schema property and method `[in]` parameter names (`DF-7`).
+    pub available_wmi_parameters: Option<BTreeSet<String>>,
+    /// Decoded `MSFT_MpComputerStatus` row, or error detail.
+    pub status: Result<RawDefenderStatus, String>,
+    /// Decoded `MSFT_MpPreference` row, or error detail (`0x800106ba` expected when `WinDefend` is off).
+    pub preferences: Result<RawDefenderPreferences, String>,
+}
+
+/// Performs a strictly read-only Defender WMI observation on a dedicated COM MTA thread with a bounded
+/// wall-clock timeout and `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` (`DF-5`, `DF-7`, `DF-10`, `DF-11`, §11 items 1, 2, 5).
+///
+/// Uses `SELECT *` with an explicit property allowlist in `read_object_props` so older Defender platforms
+/// lacking optional properties (e.g. `AMRunningMode` on inbox `4.18.1807.18075` or
+/// `ControlledConfigurationState`) never fail the query with `WBEM_E_INVALID_QUERY`.
+#[must_use]
+pub fn query_defender_wmi_readonly(timeout: Duration) -> RawDefenderWmiBundle {
+    match run_on_com_thread(timeout, || {
+        let svc = match WmiServices::connect_private(DEFENDER_WMI_NAMESPACE) {
+            Ok(s) => s,
+            Err(err) => {
+                let detail = err.detail("Defender WMI");
+                return Ok(RawDefenderWmiBundle {
+                    defender_modern_available: false,
+                    defender_modern_detail: Some(detail.clone()),
+                    available_wmi_parameters: None,
+                    status: Err(detail.clone()),
+                    preferences: Err(detail),
+                });
+            }
+        };
+
+        // `DF-11`, §11 item 5: check class definitions via `GetObject` (never instance enumeration).
+        if let Err(err) = svc.get_object("MSFT_MpComputerStatus") {
+            let detail = err.detail("MSFT_MpComputerStatus class");
+            return Ok(RawDefenderWmiBundle {
+                defender_modern_available: false,
+                defender_modern_detail: Some(detail.clone()),
+                available_wmi_parameters: None,
+                status: Err(detail.clone()),
+                preferences: Err(detail),
+            });
+        }
+        let pref_class = match svc.get_object("MSFT_MpPreference") {
+            Ok(c) => c,
+            Err(err) => {
+                let detail = err.detail("MSFT_MpPreference class");
+                return Ok(RawDefenderWmiBundle {
+                    defender_modern_available: false,
+                    defender_modern_detail: Some(detail.clone()),
+                    available_wmi_parameters: None,
+                    status: Err(detail.clone()),
+                    preferences: Err(detail),
+                });
+            }
+        };
+
+        let available_wmi_parameters = Some(introspect_mp_preference_parameters(&pref_class));
+
+        let status = match svc.exec_query("SELECT * FROM MSFT_MpComputerStatus", DEFENDER_STATUS_PROPS, 1) {
+            Ok(rows) => match rows.first() {
+                Some(row) => Ok(RawDefenderStatus {
+                    am_service_enabled: row.get_bool("AMServiceEnabled"),
+                    antivirus_enabled: row.get_bool("AntivirusEnabled"),
+                    am_running_mode: row.get_str("AMRunningMode").map(str::to_owned),
+                    realtime_protection_enabled: row.get_bool("RealTimeProtectionEnabled"),
+                    is_tamper_protected: row.get_bool("IsTamperProtected"),
+                    tamper_protection_source: row.get_str("TamperProtectionSource").map(str::to_owned),
+                    signature_last_updated_raw: row.get_str("AntivirusSignatureLastUpdated").map(str::to_owned),
+                    signature_age_days: row.get_u32("AntivirusSignatureAge"),
+                    signature_version: row.get_str("AntivirusSignatureVersion").map(str::to_owned),
+                    product_version: row.get_str("AMProductVersion").map(str::to_owned),
+                    engine_version: row.get_str("AMEngineVersion").map(str::to_owned),
+                    service_version: row.get_str("AMServiceVersion").map(str::to_owned),
+                    controlled_configuration_state: row.get_string_or_int("ControlledConfigurationState"),
+                }),
+                None => Err("MSFT_MpComputerStatus: no instance returned".to_owned()),
+            },
+            Err(err) => Err(err.detail("MSFT_MpComputerStatus")),
+        };
+
+        // Note (§11 item 5): when `WinDefend` is stopped/disabled, `MSFT_MpPreference` instance enumeration
+        // fails with `0x800106ba` (`WBEM_E_FAILED`); `defender_modern_available` stays `true` regardless.
+        let preferences = match svc.exec_query("SELECT * FROM MSFT_MpPreference", DEFENDER_PREFERENCE_PROPS, 1) {
+            Ok(rows) => match rows.first() {
+                Some(row) => Ok(RawDefenderPreferences {
+                    disable_realtime_monitoring: row.get_bool("DisableRealtimeMonitoring"),
+                    disable_behavior_monitoring: row.get_bool("DisableBehaviorMonitoring"),
+                    disable_ioav_protection: row.get_bool("DisableIOAVProtection"),
+                    disable_script_scanning: row.get_bool("DisableScriptScanning"),
+                    enable_network_protection: row.get_u64("EnableNetworkProtection"),
+                    allow_network_protection_on_win_server: row.get_bool("AllowNetworkProtectionOnWinServer"),
+                    pua_protection: row.get_u64("PUAProtection"),
+                    maps_reporting: row.get_u64("MAPSReporting"),
+                    disable_block_at_first_seen: row.get_bool("DisableBlockAtFirstSeen"),
+                    submit_samples_consent: row.get_u64("SubmitSamplesConsent"),
+                    cloud_block_level: row.get_u64("CloudBlockLevel"),
+                    cloud_extended_timeout_s: row.get_u64("CloudExtendedTimeout"),
+                    asr_rule_ids: row.get_str_slice("AttackSurfaceReductionRules_Ids").map(<[String]>::to_vec),
+                    asr_rule_actions: row.get_u64_vec("AttackSurfaceReductionRules_Actions"),
+                    asr_exclusions: row.get_str_slice("AttackSurfaceReductionOnlyExclusions").map(<[String]>::to_vec),
+                    exclusion_paths: row.get_str_slice("ExclusionPath").map(<[String]>::to_vec),
+                    exclusion_extensions: row.get_str_slice("ExclusionExtension").map(<[String]>::to_vec),
+                    exclusion_processes: row.get_str_slice("ExclusionProcess").map(<[String]>::to_vec),
+                    exclusion_ip_addresses: row.get_str_slice("ExclusionIpAddress").map(<[String]>::to_vec),
+                }),
+                None => Err("MSFT_MpPreference: no instance returned".to_owned()),
+            },
+            Err(err) => Err(err.detail("MSFT_MpPreference")),
+        };
+
+        Ok(RawDefenderWmiBundle {
+            defender_modern_available: true,
+            defender_modern_detail: None,
+            available_wmi_parameters,
+            status,
+            preferences,
+        })
+    }) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            let detail = err.detail("Defender WMI");
+            RawDefenderWmiBundle {
+                defender_modern_available: false,
+                defender_modern_detail: Some(detail.clone()),
+                available_wmi_parameters: None,
+                status: Err(detail.clone()),
+                preferences: Err(detail),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Windows Security Center (`IWSCProductList` / `IWscProduct`, `iwscapi.h`, `DF-48`, §11 item 12)
+// Instantiated via `ole32.dll`'s `CoCreateInstance`; NEVER statically imports `wscapi.dll`.
+// ---------------------------------------------------------------------------------------------------------
+
+#[repr(C)]
+struct IWSCProductListVtbl {
+    base: IDispatchVtbl,
+    initialize: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct IWscProductVtbl {
+    base: IDispatchVtbl,
+    get_product_name: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT,
+    get_product_state: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_signature_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_remediation_path: *const c_void,
+    get_product_state_timestamp: *const c_void,
+    get_product_guid: *const c_void,
+    get_product_is_default: *const c_void,
+}
+
+/// Queries registered antivirus products through Windows Security Center's documented COM interface
+/// (`IWSCProductList` with `WSC_SECURITY_PROVIDER_ANTIVIRUS = 4`) on a bounded COM MTA worker thread
+/// (`DF-48`, §11 item 12).
+///
+/// On Windows Server (`wscapi.dll` absent), `CoCreateInstance` returns `REGDB_E_CLASSNOTREG`, mapped cleanly
+/// to `Err(WmiError::NotApplicable)` with zero static dependency on `wscapi.dll`.
+pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredAntivirus>, WmiError> {
+    run_on_com_thread(timeout, || {
+        let mut raw_list: *mut c_void = ptr::null_mut();
+        // SAFETY: COM MTA is initialized; `CLSID_WSC_PRODUCT_LIST` and `IID_IWSC_PRODUCT_LIST` are verified
+        // SDK GUIDs (§11 item 12). `CLSCTX_INPROC_SERVER` loads `wscapi.dll` via COM only on client OSes.
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_WSC_PRODUCT_LIST,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IWSC_PRODUCT_LIST,
+                &mut raw_list,
+            )
+        };
+        if hr < 0 {
+            return Err(WmiError::from_hresult(hr));
+        }
+        let list = ComPtr::new(raw_list).ok_or(WmiError::Unavailable(hr))?;
+
+        // SAFETY: `list` is a valid `IWSCProductList` interface pointer; `initialize` is slot 7.
+        let init_hr = unsafe {
+            let vtbl = *(list.as_ptr().cast::<*const IWSCProductListVtbl>());
+            ((*vtbl).initialize)(list.as_ptr(), WSC_SECURITY_PROVIDER_ANTIVIRUS)
+        };
+        if init_hr < 0 {
+            return Err(WmiError::from_hresult(init_hr));
+        }
+
+        let mut count: i32 = 0;
+        // SAFETY: `list` is initialized; `get_count` is slot 8.
+        let count_hr = unsafe {
+            let vtbl = *(list.as_ptr().cast::<*const IWSCProductListVtbl>());
+            ((*vtbl).get_count)(list.as_ptr(), &mut count)
+        };
+        if count_hr < 0 {
+            return Err(WmiError::from_hresult(count_hr));
+        }
+
+        let bounded = usize::try_from(count.max(0)).unwrap_or(0).min(MAX_REPORT_REGISTERED_AV);
+        let mut out = Vec::with_capacity(bounded);
+        for idx in 0..bounded {
+            let mut raw_item: *mut c_void = ptr::null_mut();
+            // SAFETY: `list` is valid; `get_item` is slot 9.
+            let item_hr = unsafe {
+                let vtbl = *(list.as_ptr().cast::<*const IWSCProductListVtbl>());
+                ((*vtbl).get_item)(list.as_ptr(), u32::try_from(idx).unwrap_or(0), &mut raw_item)
+            };
+            if item_hr < 0 {
+                continue;
+            }
+            let Some(item) = ComPtr::new(raw_item) else {
+                continue;
+            };
+
+            let mut raw_name: BSTR = ptr::null_mut();
+            // SAFETY: `item` is a valid `IWscProduct`; `get_product_name` is slot 7; freed via `OwnedBstr`.
+            let name_hr = unsafe {
+                let vtbl = *(item.as_ptr().cast::<*const IWscProductVtbl>());
+                ((*vtbl).get_product_name)(item.as_ptr(), &mut raw_name)
+            };
+            let Some(name_bstr) = (name_hr >= 0).then(|| OwnedBstr::from_raw(raw_name)).flatten() else {
+                continue;
+            };
+            let name = name_bstr.to_rust_string();
+
+            let mut raw_state: i32 = -1;
+            // SAFETY: `item` is a valid `IWscProduct`; `get_product_state` is slot 8.
+            let state_hr = unsafe {
+                let vtbl = *(item.as_ptr().cast::<*const IWscProductVtbl>());
+                ((*vtbl).get_product_state)(item.as_ptr(), &mut raw_state)
+            };
+            let state = if state_hr >= 0 {
+                match raw_state {
+                    0 => AntivirusRegistrationState::On,
+                    1 => AntivirusRegistrationState::Off,
+                    2 => AntivirusRegistrationState::Snoozed,
+                    3 => AntivirusRegistrationState::Expired,
+                    _ => AntivirusRegistrationState::Off,
+                }
+            } else {
+                AntivirusRegistrationState::Off
+            };
+
+            let mut raw_sig: i32 = -1;
+            // SAFETY: `item` is a valid `IWscProduct`; `get_signature_status` is slot 9.
+            let sig_hr = unsafe {
+                let vtbl = *(item.as_ptr().cast::<*const IWscProductVtbl>());
+                ((*vtbl).get_signature_status)(item.as_ptr(), &mut raw_sig)
+            };
+            let signatures_up_to_date = if sig_hr >= 0 {
+                match raw_sig {
+                    0 => Some(false), // WSC_SECURITY_PRODUCT_OUT_OF_DATE
+                    1 => Some(true),  // WSC_SECURITY_PRODUCT_UP_TO_DATE
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            out.push(RegisteredAntivirus { name, state, signatures_up_to_date });
+        }
+
+        Ok(out)
     })
 }
