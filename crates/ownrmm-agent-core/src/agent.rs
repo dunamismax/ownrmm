@@ -2164,13 +2164,26 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     fn build_heartbeat(&self, driver: &dyn AgentDriver) -> Heartbeat {
         const MAX_JSON_U64: u64 = MAX_INT as u64;
         let t = driver.telemetry();
+        let mem_total_kib = t.mem_total_kib.min(MAX_JSON_U64);
+        let mem_used_kib = t.mem_used_kib.min(mem_total_kib);
+        let disks = t
+            .disks
+            .into_iter()
+            .filter(|d| !d.mount.is_empty() && d.mount.len() <= 128)
+            .take(16)
+            .map(|mut d| {
+                d.total_kib = d.total_kib.min(MAX_JSON_U64);
+                d.free_kib = d.free_kib.min(d.total_kib);
+                d
+            })
+            .collect();
         Heartbeat {
             time_ms: driver.wall_clock().unix_ms().min(MAX_JSON_U64),
-            uptime_s: t.uptime_s,
+            uptime_s: t.uptime_s.min(MAX_JSON_U64),
             cpu_permille: t.cpu_permille.min(1000),
-            mem_total_kib: t.mem_total_kib,
-            mem_used_kib: t.mem_used_kib,
-            disks: t.disks.into_iter().take(16).collect(),
+            mem_total_kib,
+            mem_used_kib,
+            disks,
             policy_sha256: self.store.policy_sha256(),
             pending_reboot: t.pending_reboot,
             jobs_running: self.job_handler.jobs_running(),

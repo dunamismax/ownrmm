@@ -1857,3 +1857,114 @@ fn p1_6h_tm_41_pr_69_unchanged_hello_probe_is_throttled_to_once_per_minute() {
         "PR-69/TM-41: unchanged hello check must probe at most once per minute (initial + 1 at 60s)"
     );
 }
+
+#[test]
+fn p2_6b_pr_60_pr_149_heartbeat_sanitizes_missing_disks_and_discontinuous_counters_against_old_server() {
+    use ownrmm_proto::channel::{Disk, decode_agent_frame};
+    use ownrmm_proto::limits::EffectiveLimits;
+    use ownrmm_proto::metrics::MetricSampleValues;
+
+    let mut driver = SimulatedDriver::new(2602);
+    let dev = test_id(0x6b);
+    let _ = enroll_driver_directly(&driver, &dev, 0x6b);
+
+    // 1. Discontinuous counters + invalid/excess disks (>16, empty, >128 bytes, free > total, used > total,
+    //    cpu > 1000, u64::MAX uptime/mem) against an OLD server (`features: []`, `PR-149`).
+    driver.telemetry.uptime_s = u64::MAX;
+    driver.telemetry.cpu_permille = 5_000;
+    driver.telemetry.mem_total_kib = 10_000;
+    driver.telemetry.mem_used_kib = 99_999;
+    driver.telemetry.disks = vec![
+        Disk { mount: "".to_owned(), total_kib: 100, free_kib: 50 },
+        Disk { mount: "x".repeat(200), total_kib: 100, free_kib: 50 },
+        Disk { mount: "C:\\".to_owned(), total_kib: 1_000, free_kib: 5_000 },
+    ];
+    for i in 0..20u8 {
+        driver.telemetry.disks.push(Disk {
+            mount: format!("{}:\\", (b'D' + i) as char),
+            total_kib: u64::MAX,
+            free_kib: u64::MAX,
+        });
+    }
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.probation_mode = true; // emit heartbeat immediately after hello
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+
+    // Old server announces ZERO optional features (`with_start_grant = false` -> `features: []`, `PR-149`).
+    let t1 = transport.push_session(
+        make_welcome(1_760_060_400_000, 60, false),
+        vec![
+            ScriptedRecv::Text(
+                Framed {
+                    seq: 1,
+                    re: Some(2),
+                    frame: ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: 1_760_060_400_000 }),
+                }
+                .encode(&EffectiveLimits::BUILT_IN)
+                .expect("encode"),
+            ),
+            ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() },
+        ],
+    );
+    let step = agent.step(&mut driver, &mut transport);
+    assert!(matches!(step, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }));
+
+    let frames1: Vec<_> = t1
+        .sent_frames()
+        .iter()
+        .map(|raw| decode_agent_frame(raw, &EffectiveLimits::BUILT_IN).expect("valid PR-60 frame"))
+        .collect();
+    let hb1 = frames1
+        .iter()
+        .find_map(|f| match &f.frame {
+            AgentFrame::Heartbeat(hb) => Some(hb),
+            _ => None,
+        })
+        .expect("heartbeat emitted against old server");
+    assert_eq!(hb1.cpu_permille, 1_000);
+    assert_eq!(hb1.mem_total_kib, 10_000);
+    assert_eq!(hb1.mem_used_kib, 10_000);
+    assert_eq!(hb1.disks.len(), 16);
+    assert_eq!(hb1.disks[0].mount, "C:\\");
+    assert_eq!(hb1.disks[0].free_kib, 1_000);
+    MetricSampleValues::from_heartbeat(hb1).expect("clamped heartbeat converts cleanly");
+
+    // 2. Missing disks (`disks: []`) also encodes and converts cleanly.
+    driver.telemetry.disks.clear();
+    driver.telemetry.cpu_permille = 250;
+    driver.telemetry.mem_used_kib = 4_000;
+    let t2 = transport.push_session(
+        make_welcome(1_760_060_500_000, 60, false),
+        vec![
+            ScriptedRecv::Text(
+                Framed {
+                    seq: 1,
+                    re: Some(2),
+                    frame: ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: 1_760_060_500_000 }),
+                }
+                .encode(&EffectiveLimits::BUILT_IN)
+                .expect("encode"),
+            ),
+            ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() },
+        ],
+    );
+    let step2 = agent.step(&mut driver, &mut transport);
+    assert!(matches!(step2, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }));
+    let frames2: Vec<_> = t2
+        .sent_frames()
+        .iter()
+        .map(|raw| decode_agent_frame(raw, &EffectiveLimits::BUILT_IN).expect("valid PR-60 frame"))
+        .collect();
+    let hb2 = frames2
+        .iter()
+        .find_map(|f| match &f.frame {
+            AgentFrame::Heartbeat(hb) => Some(hb),
+            _ => None,
+        })
+        .expect("missing-disk heartbeat emitted");
+    assert!(hb2.disks.is_empty());
+    let sample2 = MetricSampleValues::from_heartbeat(hb2).expect("missing-disk converts");
+    assert_eq!((sample2.disk_used_bytes, sample2.disk_total_bytes), (0, 0));
+}

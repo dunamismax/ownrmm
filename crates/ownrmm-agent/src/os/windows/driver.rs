@@ -27,14 +27,16 @@ use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteFileW, FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
-    FlushFileBuffers, GetDiskFreeSpaceExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
+    FindFirstVolumeW, FindNextVolumeW, FlushFileBuffers, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateEventW, GetSystemTimes, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use super::acl::{
     AclPolicy, CustodyError, OwnedSecurityDescriptor, SDDL_STATE_DIR, handle_is_reparse_point, map_win32_error,
@@ -43,14 +45,19 @@ use super::acl::{
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, path_to_wide_null, secure_zero, to_wide_null};
 use super::inventory::{
-    collect_hardware_and_os, collect_hardware_inventory, collect_os_inventory, collect_pending_reboot,
-    probe_windows_capabilities, read_windows_hello_os_info, read_windows_hostname, read_windows_timezone_detailed,
+    OwnedVolumeFindHandle, collect_hardware_and_os, collect_hardware_inventory, collect_os_inventory,
+    collect_pending_reboot, probe_windows_capabilities, read_volume_mount_paths, read_windows_hello_os_info,
+    read_windows_hostname, read_windows_timezone_detailed,
 };
 use super::inventory_net_accounts::{collect_accounts_inventory, collect_network_inventory};
 use super::inventory_readiness::collect_readiness_inventory;
 use super::inventory_software_services::{collect_services_inventory, collect_software_inventory};
 use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
+use crate::os::metrics_parse::{
+    CpuUsageSampler, RawCpuTimes, RawMemoryStatus, build_heartbeat_disk, finalize_heartbeat_disks, parse_memory_kib,
+    select_canonical_volume_mount,
+};
 
 /// Maximum log file size before rotating `agent.log` -> `agent.log.1` (`4 MiB`).
 const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -376,6 +383,7 @@ pub struct WindowsAgentDriver {
     signal: Arc<ServiceSignal>,
     enroll_token_path: PathBuf,
     boot_time_ms: u64,
+    cpu_sampler: Mutex<CpuUsageSampler>,
     inventory_worker: Option<InventoryWorker>,
 }
 
@@ -402,7 +410,12 @@ impl WindowsAgentDriver {
     ) -> Self {
         let mono = WindowsMonotonicClock;
         let wall = SystemWallClock;
-        let boot_time_ms = wall.unix_ms().saturating_sub(mono.now_ms());
+        let now_mono = mono.now_ms();
+        let boot_time_ms = wall.unix_ms().saturating_sub(now_mono);
+        let mut cpu_sampler = CpuUsageSampler::new();
+        if let Some(raw_cpu) = read_windows_cpu_times() {
+            cpu_sampler.seed(now_mono, raw_cpu);
+        }
         let processes = Box::new(WindowsProcessRunner::for_service(storage.clone()));
         Self {
             storage,
@@ -415,6 +428,7 @@ impl WindowsAgentDriver {
             signal,
             enroll_token_path,
             boot_time_ms,
+            cpu_sampler: Mutex::new(cpu_sampler),
             inventory_worker: None,
         }
     }
@@ -432,34 +446,123 @@ impl WindowsAgentDriver {
     }
 }
 
-fn read_windows_telemetry(mono: &WindowsMonotonicClock) -> HostTelemetry {
-    let uptime_s = mono.now_ms() / 1_000;
+/// Maximum volume enumeration iterations when collecting heartbeat disk metrics (`P2.6b`).
+const MAX_HEARTBEAT_VOLUME_ITERATIONS: usize = 512;
+
+/// Reads cumulative idle/kernel/user CPU times via Win32 `GetSystemTimes` (`PR-60`, `P2.6b`).
+pub(super) fn read_windows_cpu_times() -> Option<RawCpuTimes> {
+    let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: all three `FILETIME` out-pointers are valid writable stack structs.
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some(RawCpuTimes::from_filetime_parts(
+        idle.dwLowDateTime,
+        idle.dwHighDateTime,
+        kernel.dwLowDateTime,
+        kernel.dwHighDateTime,
+        user.dwLowDateTime,
+        user.dwHighDateTime,
+    ))
+}
+
+fn query_fixed_disk(mount: &str) -> Option<Disk> {
+    let mount_wide = to_wide_null(mount).ok()?;
+    // SAFETY: `mount_wide` is NUL-terminated UTF-16.
+    let drive_type = unsafe { GetDriveTypeW(mount_wide.as_ptr()) };
+    if drive_type != DRIVE_FIXED {
+        return None;
+    }
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    // SAFETY: `mount_wide` is NUL-terminated UTF-16 and all three output pointers are valid.
+    let ok = unsafe { GetDiskFreeSpaceExW(mount_wide.as_ptr(), &mut free_avail, &mut total_bytes, &mut total_free) };
+    if ok == 0 {
+        return None;
+    }
+    build_heartbeat_disk(mount, total_bytes, total_free)
+}
+
+/// Enumerates all accessible local fixed volumes for `heartbeat.disks` (`PR-60`, `P2.6b`).
+///
+/// Uses `FindFirstVolumeW` / `FindNextVolumeW` with one canonical mount per volume GUID so volumes mounted
+/// at multiple paths are never double-counted; falls back to `GetLogicalDrives()` if volume enumeration is
+/// unavailable (e.g. restricted token). Missing, offline, or zero-byte volumes are skipped cleanly.
+pub(super) fn collect_windows_heartbeat_disks() -> Vec<Disk> {
+    let mut disks = Vec::new();
+    let mut vol_name_buf = [0u16; 128];
+    // SAFETY: `vol_name_buf` is valid for 128 UTF-16 code units.
+    let raw_find = unsafe { FindFirstVolumeW(vol_name_buf.as_mut_ptr(), vol_name_buf.len() as u32) };
+    if let Some(find_handle) = OwnedVolumeFindHandle::new(raw_find) {
+        let mut iterations = 0usize;
+        loop {
+            iterations += 1;
+            let end = vol_name_buf.iter().position(|&u| u == 0).unwrap_or(vol_name_buf.len());
+            if let Some(mounts) = read_volume_mount_paths(&vol_name_buf[..=end.min(vol_name_buf.len() - 1)])
+                && let Some(canonical) = select_canonical_volume_mount(&mounts)
+                && let Some(disk) = query_fixed_disk(&canonical)
+            {
+                disks.push(disk);
+            }
+            if iterations >= MAX_HEARTBEAT_VOLUME_ITERATIONS {
+                break;
+            }
+            vol_name_buf.fill(0);
+            // SAFETY: `find_handle` is valid and `vol_name_buf` holds 128 UTF-16 code units.
+            if unsafe { FindNextVolumeW(find_handle.raw(), vol_name_buf.as_mut_ptr(), vol_name_buf.len() as u32) } == 0
+            {
+                break;
+            }
+        }
+    } else {
+        // Fallback when volume-GUID enumeration is unavailable: scan fixed drive letters `A:\`..`Z:\`.
+        // SAFETY: `GetLogicalDrives` takes no arguments and returns a 26-bit drive mask.
+        let mask = unsafe { GetLogicalDrives() };
+        for bit in 0..26u8 {
+            if (mask & (1u32 << bit)) != 0 {
+                let letter = (b'A' + bit) as char;
+                let mount = format!("{letter}:\\");
+                if let Some(disk) = query_fixed_disk(&mount) {
+                    disks.push(disk);
+                }
+            }
+        }
+    }
+    finalize_heartbeat_disks(disks)
+}
+
+fn read_windows_telemetry(mono: &WindowsMonotonicClock, cpu_sampler: &Mutex<CpuUsageSampler>) -> HostTelemetry {
+    let now_mono = mono.now_ms();
+    let uptime_s = now_mono / 1_000;
+
+    let cpu_permille = {
+        let mut guard = cpu_sampler.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match read_windows_cpu_times() {
+            Some(raw) => guard.record(now_mono, raw),
+            None => {
+                guard.reset();
+                0
+            }
+        }
+    };
+
     let mut mem_status: MEMORYSTATUSEX = unsafe { mem::zeroed() };
     mem_status.dwLength = u32::try_from(size_of::<MEMORYSTATUSEX>()).unwrap_or(0);
     // SAFETY: `dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
-    let (mem_total_kib, mem_used_kib) = if unsafe { GlobalMemoryStatusEx(&mut mem_status) } != 0 {
-        let total = mem_status.ullTotalPhys / 1024;
-        let avail = mem_status.ullAvailPhys / 1024;
-        (total, total.saturating_sub(avail))
+    let raw_mem = if unsafe { GlobalMemoryStatusEx(&mut mem_status) } != 0 {
+        Some(RawMemoryStatus { total_phys_bytes: mem_status.ullTotalPhys, avail_phys_bytes: mem_status.ullAvailPhys })
     } else {
-        (0, 0)
+        None
     };
-
-    let mut disks = Vec::new();
-    if let Ok(drive_wide) = to_wide_null("C:\\") {
-        let mut free_avail: u64 = 0;
-        let mut total_bytes: u64 = 0;
-        let mut total_free: u64 = 0;
-        // SAFETY: `drive_wide` is NUL-terminated UTF-16 and all three output pointers are valid.
-        if unsafe { GetDiskFreeSpaceExW(drive_wide.as_ptr(), &mut free_avail, &mut total_bytes, &mut total_free) } != 0
-        {
-            disks.push(Disk { mount: "C:\\".to_owned(), total_kib: total_bytes / 1024, free_kib: total_free / 1024 });
-        }
-    }
-
+    let (mem_total_kib, mem_used_kib) = parse_memory_kib(raw_mem);
+    let disks = collect_windows_heartbeat_disks();
     let pending_reboot = collect_pending_reboot().value.is_some_and(|p| p.required);
 
-    HostTelemetry { uptime_s, cpu_permille: 0, mem_total_kib, mem_used_kib, disks, pending_reboot }
+    HostTelemetry { uptime_s, cpu_permille, mem_total_kib, mem_used_kib, disks, pending_reboot }
 }
 
 fn read_protected_enroll_token(path: &Path) -> Option<EnrollmentToken> {
@@ -611,7 +714,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn telemetry(&self) -> HostTelemetry {
-        read_windows_telemetry(&self.mono)
+        read_windows_telemetry(&self.mono, &self.cpu_sampler)
     }
 
     fn metered_state(&self) -> MeteredState {
@@ -645,7 +748,16 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn take_resume_event(&mut self) -> bool {
-        self.signal.take_resume_event()
+        let resumed = self.signal.take_resume_event();
+        if resumed {
+            // Re-baseline CPU times on sleep/hibernate resume so sleep intervals never skew cpu_permille.
+            let mut guard = self.cpu_sampler.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.reset();
+            if let Some(raw) = read_windows_cpu_times() {
+                guard.seed(self.mono.now_ms(), raw);
+            }
+        }
+        resumed
     }
 
     fn is_shutdown_requested(&self) -> bool {

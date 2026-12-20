@@ -32,6 +32,7 @@ use crate::guard;
 use crate::health;
 use crate::listener::{self, Serving};
 use crate::log::{Log, Value};
+use crate::metrics_ingest;
 use crate::metrics_maintenance;
 use crate::presence;
 use crate::recompiler;
@@ -122,6 +123,7 @@ pub struct Running {
     listener_task: Option<JoinHandle<Option<JobWakeListener>>>,
     presence_stop: watch::Sender<bool>,
     presence_flusher: Option<JoinHandle<()>>,
+    metrics_ingest_flusher: Option<JoinHandle<()>>,
     watermark_stop: watch::Sender<bool>,
     watermark_task: Option<JoinHandle<()>>,
     state_dir: Option<StateDir>,
@@ -666,6 +668,7 @@ pub(crate) async fn start_candidate_with_builtins(
         listener_task: None,
         presence_stop,
         presence_flusher: None,
+        metrics_ingest_flusher: None,
         watermark_stop,
         watermark_task: None,
         state_dir: None,
@@ -908,7 +911,8 @@ async fn start_with_routes_and_builtins(
     scheduler_tasks.push(tokio::spawn(metrics_maintenance::run_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
-    let presence_flusher = Some(tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen)));
+    let presence_flusher = Some(tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen.clone())));
+    let metrics_ingest_flusher = Some(tokio::spawn(metrics_ingest::run_flusher(state.clone(), presence_stop_seen)));
 
     let (watermark_stop, watermark_stop_seen) = watch::channel(false);
     let watermark_task = match (&state_dir, &state.0.watermark_notify) {
@@ -938,6 +942,7 @@ async fn start_with_routes_and_builtins(
         listener_task,
         presence_stop,
         presence_flusher,
+        metrics_ingest_flusher,
         watermark_stop,
         watermark_task,
         state_dir,
@@ -966,6 +971,7 @@ impl Running {
             listener_task,
             presence_stop,
             presence_flusher,
+            metrics_ingest_flusher,
             watermark_stop,
             watermark_task,
             state_dir,
@@ -1018,12 +1024,31 @@ impl Running {
         } else {
             None
         };
-        // Stop the presence flusher after listeners drain so clean disconnects flush before the pool closes.
+        // Stop the presence and metric-ingest flushers after listeners drain so clean disconnects and
+        // recently received heartbeat metrics flush before the pool closes. Both share one 5-second budget
+        // so a stalled database never stalls or doubles shutdown time.
         let _ = presence_stop.send(true);
-        if let Some(presence_flusher) = presence_flusher {
-            let flusher_abort = presence_flusher.abort_handle();
-            if tokio::time::timeout(Duration::from_secs(5), presence_flusher).await.is_err() {
-                flusher_abort.abort();
+        let presence_abort = presence_flusher.as_ref().map(JoinHandle::abort_handle);
+        let metrics_abort = metrics_ingest_flusher.as_ref().map(JoinHandle::abort_handle);
+        let flushers = async {
+            let p = async {
+                if let Some(handle) = presence_flusher {
+                    let _ = handle.await;
+                }
+            };
+            let m = async {
+                if let Some(handle) = metrics_ingest_flusher {
+                    let _ = handle.await;
+                }
+            };
+            tokio::join!(p, m);
+        };
+        if tokio::time::timeout(Duration::from_secs(5), flushers).await.is_err() {
+            if let Some(abort) = presence_abort {
+                abort.abort();
+            }
+            if let Some(abort) = metrics_abort {
+                abort.abort();
             }
         }
         // Stop background watermark sync and perform one final flush before closing the pool (TM-53).

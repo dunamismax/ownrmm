@@ -1463,15 +1463,26 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             } else {
                                 last_heartbeat_mono_ms = Some(now_mono);
+                                let sampled_ms = state.wall.now_ms();
+                                // P2.6b, MT-124, PR-60: enqueue bounded metric sample asynchronously before
+                                // sending `heartbeat.ack` without touching PostgreSQL on the WebSocket path
+                                // or coupling device liveness to metric persistence (`x_insert_metric_samples`
+                                // skips revoked devices and archived tenants via `skipped_inactive`).
+                                let _ = state.metrics_ingest.enqueue_heartbeat(
+                                    ctx.scope.tenant().clone(),
+                                    ctx.device_id.clone(),
+                                    sampled_ms,
+                                    &hb,
+                                    now_mono,
+                                    &state.log,
+                                );
                                 // PR-61: reply with `heartbeat.ack` carrying `re` and `server_time_ms`.
                                 if send_server_frame(
                                     ws,
                                     &ctx.effective_limits,
                                     &mut send_seq,
                                     Some(framed.seq),
-                                    ServerFrame::HeartbeatAck(HeartbeatAck {
-                                        server_time_ms: state.wall.now_ms(),
-                                    }),
+                                    ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: sampled_ms }),
                                     state.bounds.channel_write_timeout,
                                 )
                                 .await

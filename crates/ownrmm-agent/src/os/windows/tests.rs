@@ -2036,3 +2036,93 @@ fn p1_6h_pr_133_tm_39_protected_token_staging_wipe_and_local_identity_reset() {
     assert!(!log_text.contains(&tok1_raw), "token 1 leaked into agent.log");
     assert!(!log_text.contains(&tok2_raw), "token 2 leaked into agent.log");
 }
+
+#[test]
+fn p2_6b_pr_60_windows_telemetry_reads_real_cpu_memory_and_fixed_disks_and_resets_on_resume() {
+    use super::driver::{collect_windows_heartbeat_disks, read_windows_cpu_times};
+    use crate::os::metrics_parse::CpuUsageSampler;
+    use ownrmm_proto::channel::{AgentFrame, Framed, Heartbeat};
+    use ownrmm_proto::metrics::MetricSampleValues;
+
+    let _shared = handle_activity_shared();
+
+    // 1. Real Win32 `GetSystemTimes` returns positive kernel ticks and tracks CPU work cleanly.
+    let t0 = read_windows_cpu_times().expect("GetSystemTimes succeeds on Windows");
+    assert!(t0.kernel > 0, "cumulative kernel ticks must be positive");
+    let mut sampler = CpuUsageSampler::new();
+    sampler.seed(1_000, t0);
+
+    // Perform brief CPU work + wait >1 system timer tick (15.6 ms) so GetSystemTimes advances.
+    let spin_start = std::time::Instant::now();
+    let mut acc = 0u64;
+    while spin_start.elapsed() < std::time::Duration::from_millis(60) {
+        acc = acc.wrapping_add(1);
+    }
+    std::hint::black_box(acc);
+    let t1 = read_windows_cpu_times().expect("second GetSystemTimes succeeds");
+    let permille = sampler.record(1_060, t1);
+    assert!(permille <= 1_000, "cpu_permille must be in 0..=1000, got {permille}");
+    assert!(t1.kernel >= t0.kernel && t1.user >= t0.user, "system CPU counters advanced");
+
+    // 2. Real Win32 fixed-volume enumeration returns bounded, deduplicated fixed disks.
+    let disks = collect_windows_heartbeat_disks();
+    assert!(!disks.is_empty(), "Windows host must report at least one fixed disk");
+    assert!(disks.len() <= 16, "PR-60 caps disks at 16, got {}", disks.len());
+    for d in &disks {
+        assert!(!d.mount.is_empty() && d.mount.len() <= 128);
+        assert!(d.total_kib > 0);
+        assert!(d.free_kib <= d.total_kib);
+    }
+
+    // 3. Full `WindowsAgentDriver::telemetry()` produces a valid, encodable PR-60 Heartbeat and
+    //    converts cleanly through `MetricSampleValues::from_heartbeat`, and `take_resume_event()` resets CPU.
+    let root = TempTestDir::new("p26b-telemetry");
+    let state_dir = root.path().join("state");
+    let logs_dir = state_dir.join("logs");
+    let keys_dir = state_dir.join("keys");
+    ensure_protected_dir(&state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("state dir");
+    ensure_protected_dir(&logs_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("logs dir");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("protected storage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(keys_dir).expect("protected keys");
+    let signal = Arc::new(ServiceSignal::new().expect("signal"));
+    let mut driver = WindowsAgentDriver::new(
+        storage,
+        keys,
+        logs_dir.join("agent.log"),
+        state_dir.join("enroll.token"),
+        Arc::clone(&signal),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let telem = driver.telemetry();
+    assert!(telem.mem_total_kib > 0, "GlobalMemoryStatusEx must report physical memory");
+    assert!(telem.mem_used_kib <= telem.mem_total_kib);
+    assert!(telem.cpu_permille <= 1_000);
+    assert!(!telem.disks.is_empty());
+
+    let hb = Heartbeat {
+        time_ms: driver.wall_clock().unix_ms(),
+        uptime_s: telem.uptime_s,
+        cpu_permille: telem.cpu_permille,
+        mem_total_kib: telem.mem_total_kib,
+        mem_used_kib: telem.mem_used_kib,
+        disks: telem.disks,
+        policy_sha256: None,
+        pending_reboot: telem.pending_reboot,
+        jobs_running: 0,
+    };
+    let encoded = Framed { seq: 1, re: None, frame: AgentFrame::Heartbeat(hb.clone()) }
+        .encode(&ownrmm_proto::limits::Limits::defaults().effective())
+        .expect("PR-60 heartbeat encodes");
+    assert!(encoded.len() <= 4_096, "PR-60 heartbeat must fit 4 KiB");
+    let sample = MetricSampleValues::from_heartbeat(&hb).expect("MetricSampleValues converts cleanly");
+    assert!(sample.memory_total_bytes > 0);
+    assert!(sample.disk_total_bytes > 0);
+    sample.validate().expect("sample satisfies metric_samples_ranges");
+
+    // Power resume re-baselines CPU sampler without panicking or reporting >1000.
+    signal.notify_resume();
+    assert!(driver.take_resume_event());
+    let post_resume = driver.telemetry();
+    assert!(post_resume.cpu_permille <= 1_000);
+}

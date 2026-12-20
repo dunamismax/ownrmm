@@ -20,6 +20,7 @@ mod jobs_integration;
 mod library_and_jobs;
 mod lifecycle;
 mod lifetime;
+mod metrics_ingest;
 mod metrics_maintenance;
 mod operators;
 mod output_stream;

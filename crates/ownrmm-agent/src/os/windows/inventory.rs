@@ -77,14 +77,14 @@ const MAX_VOLUME_ENUM_ITERATIONS: usize = 512;
 // RAII guards for Win32 volume search & NetAPI allocations
 // ---------------------------------------------------------------------------------------------------------
 
-struct OwnedVolumeFindHandle(HANDLE);
+pub(super) struct OwnedVolumeFindHandle(HANDLE);
 
 impl OwnedVolumeFindHandle {
-    fn new(raw: HANDLE) -> Option<Self> {
+    pub(super) fn new(raw: HANDLE) -> Option<Self> {
         if raw.is_null() || raw == INVALID_HANDLE_VALUE { None } else { Some(Self(raw)) }
     }
 
-    fn raw(&self) -> HANDLE {
+    pub(super) fn raw(&self) -> HANDLE {
         self.0
     }
 }
@@ -722,7 +722,7 @@ fn collect_volumes_and_bitlocker() -> (Observed<Vec<VolumeInfo>>, Capability) {
     (cap_and_finalize_volumes(volumes, None), bl_cap)
 }
 
-fn read_volume_mount_paths(volume_guid_wide: &[u16]) -> Option<Vec<String>> {
+pub(super) fn read_volume_mount_paths(volume_guid_wide: &[u16]) -> Option<Vec<String>> {
     let mut needed: u32 = 0;
     // SAFETY: size query with null output buffer.
     let _ = unsafe { GetVolumePathNamesForVolumeNameW(volume_guid_wide.as_ptr(), ptr::null_mut(), 0, &mut needed) };

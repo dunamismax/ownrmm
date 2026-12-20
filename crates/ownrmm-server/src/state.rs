@@ -31,6 +31,7 @@ use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
+use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGEST_QUEUE_MAX, MetricIngester};
 use crate::metrics_maintenance::MetricsMaintenance;
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
@@ -384,6 +385,12 @@ pub struct Bounds {
     pub metric_rollup_max_batches_per_pass: usize,
     /// Maximum samples submitted per `app.x_insert_metric_samples` batch (`MT-124`, `MT-126`: 5,000).
     pub metric_sample_batch_max: usize,
+    /// Periodic background flush interval for queued heartbeat metric samples (`P2.6b`, `MT-124`, `Q-104`:
+    /// 5 seconds).
+    pub metric_ingest_interval: Duration,
+    /// Maximum metric samples buffered in memory across all devices before evicting the oldest sample
+    /// (`P2.6b`, `MT-124`, `Q-104`: 10,000).
+    pub metric_ingest_queue_max: usize,
 }
 
 impl Bounds {
@@ -547,6 +554,8 @@ impl Default for Bounds {
             metric_rollup_hours_per_call: 4,
             metric_rollup_max_batches_per_pass: 24,
             metric_sample_batch_max: METRIC_SAMPLE_BATCH_MAX,
+            metric_ingest_interval: DEFAULT_METRIC_INGEST_INTERVAL,
+            metric_ingest_queue_max: DEFAULT_METRIC_INGEST_QUEUE_MAX,
         }
     }
 }
@@ -623,6 +632,8 @@ pub(crate) struct Shared {
     pub(crate) recompiler: Arc<PolicyRecompiler>,
     /// Metric partition rolling and hourly rollup maintenance coordinator (`MT-84`, `MT-125`, `MT-126`).
     pub(crate) metrics_maintenance: Arc<MetricsMaintenance>,
+    /// Bounded asynchronous heartbeat metric sample ingester (`P2.6b`, `MT-124`).
+    pub(crate) metrics_ingest: Arc<MetricIngester>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -841,6 +852,7 @@ impl AppState {
             builtins,
             recompiler: PolicyRecompiler::new(),
             metrics_maintenance: MetricsMaintenance::new(),
+            metrics_ingest: MetricIngester::new(bounds.metric_ingest_queue_max, bounds.metric_sample_batch_max),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -1078,9 +1090,12 @@ mod tests {
         assert_eq!(bounds.metric_rollup_hours_per_call, 4);
         assert_eq!(bounds.metric_rollup_max_batches_per_pass, 24);
         assert_eq!(bounds.metric_sample_batch_max, METRIC_SAMPLE_BATCH_MAX);
+        assert_eq!(bounds.metric_ingest_interval, Duration::from_secs(5));
+        assert_eq!(bounds.metric_ingest_queue_max, 10_000);
         assert!((1..=ownrmm_proto::metrics::METRIC_ROLLUP_HOURS_MAX).contains(&bounds.metric_rollup_hours_per_call));
         assert!(bounds.metric_rollup_interval <= bounds.partition_roll_interval);
         assert!((1..=METRIC_SAMPLE_BATCH_MAX).contains(&bounds.metric_sample_batch_max));
+        assert!(bounds.metric_ingest_queue_max >= bounds.metric_sample_batch_max);
         assert!(bounds.metric_rollup_max_batches_per_pass >= 1);
     }
 
