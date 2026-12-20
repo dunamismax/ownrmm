@@ -1815,6 +1815,24 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     Ok(verified) => {
                         let sha256 = verified.sha256;
                         let version = verified.version;
+                        // PR-94, P2.4: a duplicate `policy.set` carrying the exact verified `sha256` already
+                        // persisted locally causes no repeated cache write and no repeated enforcement cycle;
+                        // still acknowledge idempotently so the server updates `reported_policy_sha256`.
+                        if self.store.policy().is_some_and(|cur| cur.sha256 == sha256)
+                            && !self.policy_engine.is_corrupt_cache_report_pending()
+                        {
+                            let ack = PolicyAck { sha256, accepted: true, reason: None };
+                            return send_agent_frame(
+                                session,
+                                limits,
+                                send_seq,
+                                None,
+                                AgentFrame::PolicyAck(ack),
+                                driver.rng(),
+                            )
+                            .err()
+                            .map(|e| e.to_connection_ending());
+                        }
                         let save_res = if let Some(policy_cache) = driver.policy_cache() {
                             self.store.save_policy_with_custody(policy_cache, verified, driver.rng())
                         } else {

@@ -1086,3 +1086,301 @@ fn p2_4b_pr_149_pr_177_old_server_without_policy_report_feature() {
         "queued report must stay spooled until connected to a server supporting policy.report.v1"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 8: `P2.4` duplicate `policy.set` causes NO repeated action (`PR-93`, `PR-94`, `DF-54`)
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4_pr_94_duplicate_policy_set_causes_no_repeated_action() {
+    let device_id = test_id(0x08);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.cloud_extended_timeout_s = Some(10);
+    }
+    let mut driver = SimulatedDriver::new(808).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open agent");
+
+    let ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument {
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(41)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(30)),
+            ..Default::default()
+        },
+    );
+
+    // 1. First delivery: accept, persist, enforce ONCE, and upload seq 1.
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let transcript1 = transport.push_session(
+        make_welcome(1_760_000_010_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(1, None, ServerFrame::PolicySet(ps.clone()))),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                2,
+                Some(3),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: test_id(0x88),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 1,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(1),
+                    accepted_report_id: Some(test_id(0x88)),
+                    reason: None,
+                }),
+            )),
+            // Duplicate `policy.set` on the SAME connection with identical `sha256`!
+            ScriptedRecv::Text(encode_server_frame(3, None, ServerFrame::PolicySet(ps.clone()))),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            // Tampered `policy.set` claiming the SAME `sha256` with altered bytes MUST STILL be refused (`PR-93`).
+            ScriptedRecv::Text(encode_server_frame(
+                4,
+                None,
+                ServerFrame::PolicySet(PolicySet {
+                    version: 1,
+                    sha256: ps.sha256,
+                    document: Bytes(b"{\"tampered\":true}".to_vec()),
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+
+    assert_eq!(current_prefs(&driver).cloud_extended_timeout_s, Some(41));
+    let writes_after_first = total_recorded_writes(&driver);
+    assert!(writes_after_first > 0, "initial policy enforcement must repair Defender");
+    assert_eq!(
+        agent.enforced_count(),
+        1,
+        "duplicate policy.set on the same connection must NOT trigger a second enforcement cycle"
+    );
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 0);
+
+    let frames1 = decode_sent_frames(&transcript1.sent_frames());
+    let acks_accepted = frames1
+        .iter()
+        .filter(|f| matches!(&f.frame, AgentFrame::PolicyAck(a) if a.sha256 == ps.sha256 && a.accepted))
+        .count();
+    let acks_hash_mismatch = frames1
+        .iter()
+        .filter(|f| {
+            matches!(
+                &f.frame,
+                AgentFrame::PolicyAck(a)
+                    if a.sha256 == ps.sha256 && !a.accepted && a.reason == Some(PolicyRefusal::HashMismatch)
+            )
+        })
+        .count();
+    let reports_sent = frames1.iter().filter(|f| matches!(&f.frame, AgentFrame::PolicyReport(_))).count();
+    assert_eq!(acks_accepted, 2, "both initial and duplicate policy.set must be acknowledged idempotently");
+    assert_eq!(acks_hash_mismatch, 1, "tampered frame claiming same sha256 must still be refused with HashMismatch");
+    assert_eq!(reports_sent, 1, "duplicate policy.set must NOT generate a second policy.report");
+
+    // 2. Reconnect and receive another duplicate `policy.set` (e.g., lost ack retry): still ZERO repeated action!
+    driver.clock.advance_both_ms(5_000);
+    let transcript2 = transport.push_session(
+        make_welcome(1_760_000_020_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(1, None, ServerFrame::PolicySet(ps.clone()))),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+
+    let frames2 = decode_sent_frames(&transcript2.sent_frames());
+    assert!(
+        frames2.iter().any(|f| matches!(&f.frame, AgentFrame::PolicyAck(a) if a.sha256 == ps.sha256 && a.accepted)),
+        "duplicate policy.set after reconnect must still be acknowledged"
+    );
+    assert!(
+        !frames2.iter().any(|f| matches!(&f.frame, AgentFrame::PolicyReport(_))),
+        "duplicate policy.set after reconnect must NOT generate a repeated policy.report"
+    );
+    assert_eq!(agent.enforced_count(), 1, "duplicate policy.set after reconnect must NOT run a second cycle");
+    assert_eq!(
+        total_recorded_writes(&driver),
+        writes_after_first,
+        "duplicate policy.set after reconnect must issue ZERO Defender writes"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 9: `P2.4` 180-day stale peer offline cycles, timezone change, spool cap, stale ack & reconvergence (`TM-52`)
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4_tm_52_pr_146_pr_149_180_day_stale_peer_offline_cycles_and_reconvergence() {
+    const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    const DAYS_180_MS: u64 = 180 * ONE_DAY_MS;
+
+    let device_id = test_id(0x09);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.cloud_extended_timeout_s = Some(10);
+    }
+    let mut driver = SimulatedDriver::new(909).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open agent");
+
+    // Day 0: online session delivers P1 (`cloud_extended_timeout_s = 35`, `drift_interval_minutes = 30`).
+    let t0_ms: u64 = 1_760_000_000_000;
+    let ps1 = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument {
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(35)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(30)),
+            ..Default::default()
+        },
+    );
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let _t1 = transport.push_session(
+        make_welcome(t0_ms, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(1, None, ServerFrame::PolicySet(ps1.clone()))),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                2,
+                Some(3),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: test_id(0x91),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 1,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(1),
+                    accepted_report_id: Some(test_id(0x91)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    assert_eq!(current_prefs(&driver).cloud_extended_timeout_s, Some(35));
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 0);
+
+    // Offline for 180 days (zero real sleep — simulated clock only!):
+    // - Run 70 periodic offline cycles across 180 days, mutating settings on days 1, 2, 3 (triggering DF-53
+    //   flapping), then advancing past 7 days + 180 days total to prove DF-53 history prunes cleanly and
+    //   a day-179 drift is repaired immediately without overflow.
+    // - Change endpoint timezone (`TM-52`).
+    for day in 1..=3u64 {
+        driver.clock.advance_both_ms(ONE_DAY_MS);
+        driver.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").cloud_extended_timeout_s =
+            Some(12);
+        agent.tick_policy_offline(&mut driver);
+        assert_eq!(current_prefs(&driver).cloud_extended_timeout_s, Some(35), "day {day} repair must hold");
+    }
+    // Pump 65 more offline cycles spread across the remaining 176 days so spool evicts oldest (>64 cap).
+    let remaining_days_ms = DAYS_180_MS - 4 * ONE_DAY_MS;
+    let step_ms = remaining_days_ms / 65;
+    for _ in 0..65 {
+        driver.clock.advance_both_ms(step_ms);
+        agent.tick_policy_offline(&mut driver);
+    }
+    // Day 179: timezone changes (`TM-52`), manual drift introduced -> old 7-day flapping window has long expired
+    // so setting MUST repair immediately offline!
+    driver.timezone.iana = Some("UTC".to_owned());
+    driver.timezone.utc_offset_s = 0;
+    driver.clock.advance_both_ms(ONE_DAY_MS);
+    driver.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").cloud_extended_timeout_s = Some(9);
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(
+        current_prefs(&driver).cloud_extended_timeout_s,
+        Some(35),
+        "after 180 days offline, expired DF-53 history must not block repairing day-179 drift"
+    );
+    assert_eq!(
+        agent.store().policy_store().queued_reports().len(),
+        MAX_POLICY_REPORT_SPOOL_ENTRIES,
+        "180-day offline spool must stay bounded at 64 entries"
+    );
+    let head_seq = agent.store().policy_store().queued_reports()[0].sequence;
+    let head_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+    assert!(head_seq > 1, "oldest reports must have been evicted during 180-day absence (head_seq={head_seq})");
+
+    // Day 180: reconnect with server clock 180 days later (`T0 + 180d`)!
+    // Server answers head report with `Stale` (accepted_sequence = 500) AND delivers updated policy `P2`!
+    let t180_ms = t0_ms + DAYS_180_MS;
+    let ps2 = compile_policy_set(
+        &device_id,
+        2,
+        DefenderPolicyDocument {
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(48)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(30)),
+            ..Default::default()
+        },
+    );
+    let transcript180 = transport.push_session(
+        make_welcome(t180_ms, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(1, None, ServerFrame::PolicySet(ps2.clone()))),
+            ScriptedRecv::Text(encode_server_frame(
+                2,
+                Some(2),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: head_id,
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: head_seq,
+                    status: PolicyReportAckStatus::Stale,
+                    accepted_sequence: Some(500),
+                    accepted_report_id: Some(test_id(0xfe)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                3,
+                Some(4),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: test_id(0xff),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 501,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(501),
+                    accepted_report_id: Some(test_id(0xff)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+
+    // Verify 180-day reconvergence:
+    // - ServerTimeEstimator synchronized cleanly to T0 + 180d (no backward-jump error)
+    // - P2 stored and enforced (`cloud_extended_timeout_s = 48`)
+    // - Stale spool cleared, sequence fast-forwarded to 501, and fresh P2 report uploaded and accepted!
+    let mono_now = driver.clock.now_ms();
+    let est = agent.time_estimator().estimate_ms(mono_now).expect("time estimator synchronized at day 180");
+    assert!(est >= t180_ms, "estimate {est} must be >= day-180 welcome {t180_ms}");
+    assert_eq!(agent.store().policy_sha256(), Some(ps2.sha256));
+    assert_eq!(current_prefs(&driver).cloud_extended_timeout_s, Some(48));
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 0);
+    let frames180 = decode_sent_frames(&transcript180.sent_frames());
+    assert!(
+        frames180.iter().any(|f| matches!(
+            &f.frame,
+            AgentFrame::PolicyReport(r) if r.sequence == 501 && r.policy_sha256 == Some(ps2.sha256)
+        )),
+        "after 180-day stale ack + P2 delivery, agent must emit fresh seq 501 report for P2"
+    );
+}

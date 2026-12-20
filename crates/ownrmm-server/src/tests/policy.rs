@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ownrmm_db::{Hold, PolicyTarget, TenantScope};
-use ownrmm_proto::channel::{AgentFrame, ErrorFrame, PolicyAck, PolicyRefusal, PolicySet, SUBPROTOCOL_V1, ServerFrame};
+use ownrmm_proto::channel::{
+    AgentFrame, Auth, Challenge, ErrorFrame, PolicyAck, PolicyRefusal, PolicySet, SUBPROTOCOL_V1, ServerFrame, close,
+};
 use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryTimeSource};
 use ownrmm_proto::job::START_GRANT_FEATURE;
@@ -23,7 +25,7 @@ use ownrmm_proto::policy_report::{
     ComplianceState, DefenderReportObservation, DefenderRunningMode, POLICY_REPORT_FEATURE, PolicyOwner, PolicyReport,
     PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason, PolicySettingReport, dependency_code,
 };
-use ownrmm_proto::sign::SigningKey;
+use ownrmm_proto::sign::{Envelope, Purpose, SigningKey};
 
 use super::authority::until;
 use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_heartbeat, sample_hello};
@@ -1003,5 +1005,497 @@ fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
             drop(ws);
             world.stop().await;
         }
+    });
+}
+
+/// `P2.4`, `PR-47`, `PR-48`, `PR-93`, `PR-168`, `PR-174`, `PR-175`, `TM-4`, `MT-29`:
+/// Wrong-device peer isolation across both a second enrolled device in the **same tenant** and an enrolled
+/// device in a **foreign tenant**:
+/// - Handshake impersonation (Device A2's key signing for Device A1, foreign Device B1's key signing for A1,
+///   or `key_id = A2` with mismatched payload `device_id = A1`) closes `4401` and leaves A1 untouched.
+/// - Device A1 refuses Device A2's compiled `policy.set` (`PolicyRefusal::Invalid`).
+/// - Authenticated A2 (same tenant) and B1 (foreign tenant) sending `policy.ack` naming A1's `policy_sha256`
+///   (both accepted and refused) or replaying A1's exact `(report_id, sequence, policy_sha256)` with hostile
+///   `defender_off` settings cannot modify or corrupt A1's `reported_policy_sha256`, `policy_refused_*`,
+///   `device_policy_reports`, or `app.compliance`.
+#[test]
+fn p2_4_wrong_device_peer_isolation_same_tenant_and_foreign_tenant() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { policy_set_min_interval: Duration::from_millis(50), ..quick_bounds() };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant_a = world.tenant(&cookie, "Clinic A").await;
+        let tenant_b = world.tenant(&cookie, "Clinic B").await;
+
+        let (dev_a1, key_a1) = enroll_device(&world, &cookie, &tenant_a, "HQ", 0x91).await;
+        let (dev_a2, key_a2) = enroll_device(&world, &cookie, &tenant_a, "Branch", 0x92).await;
+        let (dev_b1, key_b1) = enroll_device(&world, &cookie, &tenant_b, "Foreign HQ", 0x93).await;
+        let scope_a = TenantScope::for_device(&world.db, &dev_a1).await.expect("scope a").expect("found");
+        let scope_b = TenantScope::for_device(&world.db, &dev_b1).await.expect("scope b").expect("found");
+
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+
+        // 1. Device A1 connects, receives its compiled policy `HA1`, acks it, and submits `seq = 1` (compliant).
+        let (mut ws_a1, mut seq_a1) = connect_and_hello(
+            &world,
+            &dev_a1,
+            &key_a1,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), None),
+            true,
+        )
+        .await;
+        let set_a1 = recv_policy_set(&mut ws_a1).await;
+        ws_a1
+            .send_agent_frame(
+                seq_a1,
+                None,
+                AgentFrame::PolicyAck(PolicyAck { sha256: set_a1.sha256, accepted: true, reason: None }),
+            )
+            .await;
+        seq_a1 += 1;
+
+        let rep_a1_id = new_id().expect("id");
+        let rep_a1 = PolicyReport {
+            report_id: rep_a1_id.clone(),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(set_a1.sha256),
+            collected_at_ms: world.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            settings: BTreeMap::from([(
+                "cloud_extended_timeout_s".to_owned(),
+                PolicySettingReport {
+                    state: ComplianceState::Compliant,
+                    reason: None,
+                    owner: None,
+                    desired: Some(Value::Int(50)),
+                    actual: Some(Value::Int(50)),
+                    unmet_dependencies: Vec::new(),
+                },
+            )]),
+            defender: Some(sample_defender_observation()),
+        };
+        let ack_a1 = send_report_and_read_ack(&mut ws_a1, &mut seq_a1, rep_a1.clone()).await;
+        assert_eq!(ack_a1.status, PolicyReportAckStatus::Accepted);
+
+        let (a1_delivery_before, a1_report_before, a1_compliance_before) = {
+            let mut tx = scope_a.begin_read(&world.db).await.expect("read a1");
+            let del = tx.device_policy_delivery_state(&dev_a1).await.expect("del").expect("row");
+            let rep = tx.device_policy_report(&dev_a1, DEFENDER_FAMILY).await.expect("rep").expect("row");
+            let comp = tx.device_compliance(&dev_a1, DEFENDER_FAMILY).await.expect("comp");
+            let _ = tx.rollback().await;
+            (del, rep, comp)
+        };
+
+        // 2. Wrong-device handshake impersonation attempts (same tenant + foreign tenant + mismatched key_id/payload):
+        let agent_addr = world.server.address(Listener::Agent);
+        for (label, key_for_sig, key_id_device, payload_device) in [
+            ("same-tenant key signing for A1", &key_a2, &dev_a1, &dev_a1),
+            ("foreign-tenant key signing for A1", &key_b1, &dev_a1, &dev_a1),
+            ("A2 key_id with A1 payload device_id", &key_a2, &dev_a2, &dev_a1),
+        ] {
+            let mut ws_bad = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+            let challenge = Challenge::decode(&ws_bad.expect_text().await).expect("challenge");
+            let auth_bytes = if key_id_device == payload_device {
+                Auth::build(
+                    key_for_sig,
+                    payload_device,
+                    &challenge,
+                    AGENT_ORIGIN,
+                    Version::parse("0.1.0").expect("v"),
+                    world.now_ms(),
+                )
+                .expect("auth")
+            } else {
+                // Build raw envelope with `key_id = A2` and signed payload naming `device_id = A1` (`PR-47`).
+                let payload = ownrmm_proto::json::to_canonical(&Value::Object(BTreeMap::from([
+                    ("agent_version".to_owned(), Value::Str("0.1.0".to_owned())),
+                    ("audience".to_owned(), Value::Str(AGENT_ORIGIN.to_owned())),
+                    ("device_id".to_owned(), Value::Str(payload_device.to_string())),
+                    ("nonce".to_owned(), Value::Str(ownrmm_proto::encoding::b64_encode(&challenge.nonce.0))),
+                    ("protocol".to_owned(), Value::Int(1)),
+                    ("time_ms".to_owned(), Value::Int(i64::try_from(world.now_ms()).expect("i64"))),
+                ])));
+                let env =
+                    Envelope::seal(key_for_sig, Purpose::Handshake, &key_id_device.to_string(), payload).expect("seal");
+                let env_bytes = ownrmm_proto::json::encode(&env, 4096).expect("encode env");
+                let env_val = ownrmm_proto::json::parse(&env_bytes, 4096).expect("parse env");
+                let mut obj = BTreeMap::new();
+                obj.insert("t".to_owned(), Value::Str("auth".to_owned()));
+                obj.insert("proof".to_owned(), env_val);
+                ownrmm_proto::json::to_canonical(&Value::Object(obj))
+            };
+            ws_bad.send_text(&auth_bytes).await;
+            let _ = ws_bad.expect_close(close::NOT_AUTHENTICATED).await;
+            let _ = label;
+        }
+
+        // 3. Connect Device A2 (same tenant) and Device B1 (foreign tenant). Verify compiled policies are bound
+        //    strictly to their own `device_id` (`PR-168`) and rejected by the wrong device (`PR-93`, `PR-171`).
+        let (mut ws_a2, mut seq_a2) = connect_and_hello(
+            &world,
+            &dev_a2,
+            &key_a2,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), None),
+            true,
+        )
+        .await;
+        let set_a2 = recv_policy_set(&mut ws_a2).await;
+        assert_ne!(set_a2.sha256, set_a1.sha256, "per-device compiled policy hashes must differ by device_id");
+        assert!(
+            CompiledPolicyDocument::decode_policy_set(&set_a2, &dev_a1, &schemas).is_err(),
+            "device A1 must refuse device A2's compiled policy (PR-93, PR-171)"
+        );
+
+        let (mut ws_b1, mut seq_b1) = connect_and_hello(
+            &world,
+            &dev_b1,
+            &key_b1,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), None),
+            true,
+        )
+        .await;
+        let set_b1 = recv_policy_set(&mut ws_b1).await;
+        assert_ne!(set_b1.sha256, set_a1.sha256);
+
+        // 4. Both A2 (same tenant) and B1 (foreign tenant) try to:
+        //    (a) refuse A1's `policy_sha256` (`policy.ack` accepted: false),
+        //    (b) accept A1's `policy_sha256` (`policy.ack` accepted: true), and
+        //    (c) replay A1's exact `(report_id, sequence, policy_sha256)` with hostile `defender_off` settings!
+        let mut hostile_replay = rep_a1.clone();
+        hostile_replay.settings.insert(
+            "cloud_extended_timeout_s".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::DefenderOff,
+                reason: Some("spoofed_from_other_device".to_owned()),
+                owner: None,
+                desired: Some(Value::Int(50)),
+                actual: None,
+                unmet_dependencies: Vec::new(),
+            },
+        );
+        for (ws_other, seq_other, own_set) in [(&mut ws_a2, &mut seq_a2, &set_a2), (&mut ws_b1, &mut seq_b1, &set_b1)] {
+            world.state().0.clock.advance_ms(200);
+            ws_other
+                .send_agent_frame(
+                    *seq_other,
+                    None,
+                    AgentFrame::PolicyAck(PolicyAck {
+                        sha256: set_a1.sha256,
+                        accepted: false,
+                        reason: Some(PolicyRefusal::Invalid),
+                    }),
+                )
+                .await;
+            *seq_other += 1;
+            let redeliver1 = recv_policy_set(ws_other).await;
+            assert_eq!(redeliver1.sha256, own_set.sha256, "stale refusal of A1's hash must redeliver peer's own hash");
+
+            world.state().0.clock.advance_ms(200);
+            ws_other
+                .send_agent_frame(
+                    *seq_other,
+                    None,
+                    AgentFrame::PolicyAck(PolicyAck { sha256: set_a1.sha256, accepted: true, reason: None }),
+                )
+                .await;
+            *seq_other += 1;
+            let redeliver2 = recv_policy_set(ws_other).await;
+            assert_eq!(redeliver2.sha256, own_set.sha256, "stale accept of A1's hash must redeliver peer's own hash");
+
+            // Replay A1's exact `report_id` + `sequence` + `policy_sha256` from the other device:
+            let ack_other = send_report_and_read_ack(ws_other, seq_other, hostile_replay.clone()).await;
+            assert_eq!(
+                ack_other.status,
+                PolicyReportAckStatus::Accepted,
+                "other device's report is scoped strictly to its own device row without cross-device conflict"
+            );
+        }
+
+        // 5. Verify Device A1's persisted delivery state, policy report, and compliance are 100% untouched!
+        {
+            let mut tx = scope_a.begin_read(&world.db).await.expect("re-read a1");
+            let del = tx.device_policy_delivery_state(&dev_a1).await.expect("del").expect("row");
+            let rep = tx.device_policy_report(&dev_a1, DEFENDER_FAMILY).await.expect("rep").expect("row");
+            let comp = tx.device_compliance(&dev_a1, DEFENDER_FAMILY).await.expect("comp");
+            let _ = tx.rollback().await;
+            assert_eq!(del, a1_delivery_before, "wrong-device peer must not alter A1 delivery/refusal state");
+            assert_eq!(rep, a1_report_before, "wrong-device peer must not alter A1 device_policy_reports");
+            assert_eq!(comp, a1_compliance_before, "wrong-device peer must not alter A1 app.compliance");
+        }
+        // Verify Device B1's report landed strictly inside Tenant B (never leaking into Tenant A).
+        {
+            let mut tx = scope_b.begin_read(&world.db).await.expect("read b1");
+            let b1_rep = tx.device_policy_report(&dev_b1, DEFENDER_FAMILY).await.expect("rep").expect("row");
+            assert_eq!(b1_rep.sequence, 1);
+            assert_eq!(tx.device_policy_report(&dev_a1, DEFENDER_FAMILY).await.expect("a1 in b"), None);
+            let _ = tx.rollback().await;
+        }
+
+        drop((ws_a1, ws_a2, ws_b1));
+        world.stop().await;
+    });
+}
+
+/// `P2.4`, `PR-95`, `PR-108`, `PR-146`, `PR-149`, `PR-174`, `PR-176`, `TM-52`:
+/// A peer offline for **180 days** (clock injected via `Wall::advance_ms` + `MonotonicClock::advance_ms`, zero
+/// real sleep) while tenant policy changed:
+/// - Reconnecting at Day 180 immediately receives the new compiled `policy.set(H2)` without rate-limit blocking.
+/// - A 180-day-old offline report evaluated against `H1` is ingested with exact `collected_at_ms` beside Day-180
+///   `received_at_ms` (`PR-176`) and retains `policy_sha256 = H1` (never falsely marking `H2` compliant).
+/// - Replaying a stale report (`seq < stored_seq` or `seq == stored_seq` with different `report_id`) answers
+///   `stale` and writes NOTHING (cannot overwrite current compliance).
+/// - Accepting `H2` and submitting a fresh Day-180 `policy.report(policy_sha256 = H2)` converges compliance cleanly
+///   with zero redundant deliveries or loops.
+/// - A 180-day stale peer with incompatible `policy_schemas: {}` gets `unsupported_families = ["defender"]` and
+///   receives NO empty `policy.set` (`PR-108`, `PR-149`, `TM-52`).
+#[test]
+fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale_report() {
+    const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    const DAYS_30_MS: u64 = 30 * ONE_DAY_MS;
+    const DAYS_150_MS: u64 = 150 * ONE_DAY_MS;
+
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(quick_bounds()).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "180-Day Laptop Clinic").await;
+        let (device_id, key) = enroll_device(&world, &cookie, &tenant, "Remote", 0x94).await;
+        let (stale_schema_dev, stale_schema_key) = enroll_device(&world, &cookie, &tenant, "Remote-Old", 0x95).await;
+        let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("found");
+
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+        let t0 = world.now_ms();
+
+        // Day 0: Device connects, accepts P1 (`H1`), reports seq 1 (`compliant`), then goes offline for 180 days.
+        let (mut ws, mut seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), None),
+            true,
+        )
+        .await;
+        let set1 = recv_policy_set(&mut ws).await;
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+
+        let r1_id = new_id().expect("id");
+        let rep1 = PolicyReport {
+            report_id: r1_id.clone(),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(set1.sha256),
+            collected_at_ms: t0,
+            time_source: InventoryTimeSource::ServerEstimate,
+            settings: BTreeMap::from([(
+                "pua_protection".to_owned(),
+                PolicySettingReport {
+                    state: ComplianceState::Compliant,
+                    reason: None,
+                    owner: None,
+                    desired: Some(Value::Str("audit".to_owned())),
+                    actual: Some(Value::Str("audit".to_owned())),
+                    unmet_dependencies: Vec::new(),
+                },
+            )]),
+            defender: Some(sample_defender_observation()),
+        };
+        assert_eq!(
+            send_report_and_read_ack(&mut ws, &mut seq, rep1.clone()).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        drop(ws);
+
+        // Day 30: Policy changes while device is offline (`pua_protection = block` -> compiles `H2 != H1`).
+        world.wall().advance_ms(DAYS_30_MS);
+        world.state().0.clock.advance_ms(DAYS_30_MS);
+        let doc2 = DefenderPolicyDocument {
+            pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+            ..DefenderPolicyDocument::default()
+        };
+        let policy_id = create_tenant_policy(&world, &scope, &admin.id, "Day30 Hardening", &doc2).await;
+        let summary = assign_policy_and_compile(
+            &world.state().0,
+            &scope,
+            &policy_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Tenant,
+            &admin.id,
+        )
+        .await
+        .expect("assign day 30");
+        assert!(summary.changed_devices.contains(&device_id));
+
+        // Day 180 (150 more days later = 180 full days offline, ZERO real sleep!):
+        world.wall().advance_ms(DAYS_150_MS);
+        world.state().0.clock.advance_ms(DAYS_150_MS);
+        let t180 = world.now_ms();
+        assert!(t180 >= t0 + DAYS_30_MS + DAYS_150_MS);
+
+        let (mut ws, mut seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), Some(set1.sha256)),
+            true,
+        )
+        .await;
+
+        // 1. Server immediately delivers updated `H2` on reconnect after 180 days!
+        let set2 = recv_policy_set(&mut ws).await;
+        assert_ne!(set2.sha256, set1.sha256);
+
+        // 2. Peer uploads a queued offline report collected 179 days ago against `H1` (`PR-176`):
+        //    Server stores exact `collected_at_ms` beside Day-180 `received_at_ms` and keeps `policy_sha256 = H1`.
+        let r2_id = new_id().expect("id");
+        let rep2_old_offline = PolicyReport {
+            report_id: r2_id.clone(),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(set1.sha256),
+            collected_at_ms: t0 + ONE_DAY_MS,
+            time_source: InventoryTimeSource::DeviceWallClock,
+            settings: BTreeMap::from([(
+                "pua_protection".to_owned(),
+                PolicySettingReport {
+                    state: ComplianceState::Repaired,
+                    reason: None,
+                    owner: None,
+                    desired: Some(Value::Str("audit".to_owned())),
+                    actual: Some(Value::Str("off".to_owned())),
+                    unmet_dependencies: Vec::new(),
+                },
+            )]),
+            defender: Some(sample_defender_observation()),
+        };
+        let ack2 = send_report_and_read_ack(&mut ws, &mut seq, rep2_old_offline).await;
+        assert_eq!(ack2.status, PolicyReportAckStatus::Accepted);
+
+        let (rep2_row, comp2_rows) = {
+            let mut tx = scope.begin_read(&world.db).await.expect("read day 180 offline report");
+            let r = tx.device_policy_report(&device_id, DEFENDER_FAMILY).await.expect("rep").expect("row");
+            let c = tx.device_compliance(&device_id, DEFENDER_FAMILY).await.expect("comp");
+            let _ = tx.rollback().await;
+            (r, c)
+        };
+        assert_eq!(rep2_row.sequence, 2);
+        assert_eq!(rep2_row.policy_sha256, Some(set1.sha256.0), "old offline report must stay tagged with H1, not H2");
+        assert_eq!(rep2_row.collected_at_ms, t0 + ONE_DAY_MS);
+        assert!(rep2_row.received_at_ms >= t180, "received_at_ms must use server Day-180 clock");
+        assert_eq!(rep2_row.time_source, InventoryTimeSource::DeviceWallClock);
+
+        // 3. Stale report replay (`seq = 1` AND `seq = 2` with different `report_id`) -> `stale`, ZERO overwrites!
+        let ack_stale1 = send_report_and_read_ack(&mut ws, &mut seq, rep1).await;
+        assert_eq!(ack_stale1.status, PolicyReportAckStatus::Stale);
+        assert_eq!(ack_stale1.accepted_sequence, Some(2));
+        assert_eq!(ack_stale1.accepted_report_id, Some(r2_id.clone()));
+
+        let mut rep2_conflict = PolicyReport {
+            report_id: new_id().expect("conflict id"),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(set2.sha256),
+            collected_at_ms: t180,
+            time_source: InventoryTimeSource::ServerEstimate,
+            settings: BTreeMap::new(),
+            defender: Some(sample_defender_observation()),
+        };
+        rep2_conflict.policy_sha256 = None;
+        let ack_stale2 = send_report_and_read_ack(&mut ws, &mut seq, rep2_conflict).await;
+        assert_eq!(ack_stale2.status, PolicyReportAckStatus::Stale);
+        assert_eq!(ack_stale2.accepted_sequence, Some(2));
+        assert_eq!(ack_stale2.accepted_report_id, Some(r2_id));
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("verify no stale overwrite");
+            assert_eq!(
+                tx.device_policy_report(&device_id, DEFENDER_FAMILY).await.expect("rep").expect("row"),
+                rep2_row
+            );
+            assert_eq!(tx.device_compliance(&device_id, DEFENDER_FAMILY).await.expect("comp"), comp2_rows);
+            let _ = tx.rollback().await;
+        }
+
+        // 4. Device accepts `H2` and submits fresh Day-180 report (`seq = 3`, `policy_sha256 = H2`) -> converged!
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+
+        let r3_id = new_id().expect("id");
+        let rep3_converged = PolicyReport {
+            report_id: r3_id.clone(),
+            sequence: 3,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(set2.sha256),
+            collected_at_ms: t180,
+            time_source: InventoryTimeSource::ServerEstimate,
+            settings: BTreeMap::from([(
+                "pua_protection".to_owned(),
+                PolicySettingReport {
+                    state: ComplianceState::Repaired,
+                    reason: None,
+                    owner: None,
+                    desired: Some(Value::Str("block".to_owned())),
+                    actual: Some(Value::Str("audit".to_owned())),
+                    unmet_dependencies: Vec::new(),
+                },
+            )]),
+            defender: Some(sample_defender_observation()),
+        };
+        assert_eq!(
+            send_report_and_read_ack(&mut ws, &mut seq, rep3_converged).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        assert_no_pending_server_frame(&mut ws).await;
+
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read converged");
+            let r = tx.device_policy_report(&device_id, DEFENDER_FAMILY).await.expect("rep").expect("row");
+            let c = tx.device_compliance(&device_id, DEFENDER_FAMILY).await.expect("comp");
+            assert_eq!(r.sequence, 3);
+            assert_eq!(r.report_id, r3_id);
+            assert_eq!(r.policy_sha256, Some(set2.sha256.0));
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].state, ComplianceState::Repaired);
+            assert_eq!(c[0].desired_json.as_deref(), Some("\"block\""));
+            assert_eq!(c[0].actual_json.as_deref(), Some("\"audit\""));
+            let _ = tx.rollback().await;
+        }
+
+        // 5. A 180-day stale peer returning with empty/outdated `policy_schemas: {}` gets `unsupported_families`
+        //    and receives NO empty `policy.set`, preserving its cached protections (`PR-108`, `PR-149`, `TM-52`).
+        let (mut ws_old, _) = connect_and_hello(
+            &world,
+            &stale_schema_dev,
+            &stale_schema_key,
+            defender_hello(&[], BTreeMap::new(), None),
+            true,
+        )
+        .await;
+        assert_no_pending_server_frame(&mut ws_old).await;
+        {
+            let mut tx = scope.begin_read(&world.db).await.expect("read stale schema");
+            let state = tx.device_policy_delivery_state(&stale_schema_dev).await.expect("state").expect("row");
+            assert_eq!(state.compiled.expect("compiled").unsupported_families, vec![DEFENDER_FAMILY.to_owned()]);
+            let _ = tx.rollback().await;
+        }
+
+        drop((ws, ws_old));
+        world.stop().await;
     });
 }

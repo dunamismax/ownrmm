@@ -42,11 +42,14 @@ use super::pki::TestCa;
 use crate::agent::{AgentLoop, AgentLoopConfig, LiveTransport, LoopStep};
 use crate::clock::{MonotonicClock, OsRandom, RandomSource, StdMonotonicClock, SystemWallClock, WallClock};
 use crate::os::{
-    AgentDriver, EnforcementReport, EventLog, FsStorage, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessExit,
-    ProcessRunner, Storage,
+    AgentDriver, DefenderBackend, EnforcementReport, EventLog, FsStorage, HostTelemetry, KeyCustody, KeySlot, LogEvent,
+    ProcessExit, ProcessRunner, Storage,
 };
 use crate::retry::{ConnectionEnding, MeteredState};
-use crate::sim::{ScriptedRecv, SimulatedDriver, SimulatedFsKeyCustody, SimulatedProcessPlan, SimulatedTransport};
+use crate::sim::{
+    ScriptedRecv, SimulatedDefenderBackend, SimulatedDriver, SimulatedFsKeyCustody, SimulatedProcessPlan,
+    SimulatedTransport,
+};
 use crate::store::{
     IDENTITY_CACHE_PATH, IdentityState, POLICY_CACHE_PATH, SpooledOutputChunk, VerifiedPolicy, validate_policy_set,
 };
@@ -314,8 +317,11 @@ struct TlsAgentProxy {
     addr: SocketAddr,
     captured_agent_bytes: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
+    network_cut: Arc<AtomicBool>,
     drop_server_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
     dropped_server_frame: Arc<AtomicBool>,
+    drop_client_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    dropped_client_frame: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -326,25 +332,38 @@ impl TlsAgentProxy {
         let addr = listener.local_addr().expect("proxy addr");
         let captured_agent_bytes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let network_cut = Arc::new(AtomicBool::new(false));
         let drop_server_frame_matching = Arc::new(Mutex::new(None));
         let dropped_server_frame = Arc::new(AtomicBool::new(false));
+        let drop_client_frame_matching = Arc::new(Mutex::new(None));
+        let dropped_client_frame = Arc::new(AtomicBool::new(false));
 
         let stop_bg = Arc::clone(&stop);
+        let cut_bg = Arc::clone(&network_cut);
         let cap_bg = Arc::clone(&captured_agent_bytes);
         let drop_match_bg = Arc::clone(&drop_server_frame_matching);
         let dropped_bg = Arc::clone(&dropped_server_frame);
+        let drop_client_match_bg = Arc::clone(&drop_client_frame_matching);
+        let dropped_client_bg = Arc::clone(&dropped_client_frame);
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((client_tcp, _)) => {
+                        if cut_bg.load(Ordering::SeqCst) {
+                            drop(client_tcp);
+                            continue;
+                        }
                         let cfg = Arc::clone(&server_config);
                         let cap = Arc::clone(&cap_bg);
                         let stop_w = Arc::clone(&stop_bg);
+                        let cut_w = Arc::clone(&cut_bg);
                         let dm = Arc::clone(&drop_match_bg);
                         let df = Arc::clone(&dropped_bg);
+                        let dcm = Arc::clone(&drop_client_match_bg);
+                        let dcf = Arc::clone(&dropped_client_bg);
                         workers.push(thread::spawn(move || {
-                            proxy_one_connection(client_tcp, cfg, upstream, cap, stop_w, dm, df);
+                            proxy_one_connection(client_tcp, cfg, upstream, cap, stop_w, cut_w, dm, df, dcm, dcf);
                         }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -362,14 +381,23 @@ impl TlsAgentProxy {
             addr,
             captured_agent_bytes,
             stop,
+            network_cut,
             drop_server_frame_matching,
             dropped_server_frame,
+            drop_client_frame_matching,
+            dropped_client_frame,
             accept_thread: Some(accept_thread),
         }
     }
 
     fn captured_bytes(&self) -> Vec<Vec<u8>> {
         self.captured_agent_bytes.lock().expect("lock").clone()
+    }
+
+    /// Cuts or restores the network between the agent and `ownrmm-server`: when cut, active TLS connections are
+    /// severed immediately and new TCP connections are dropped without completing a handshake.
+    fn set_network_cut(&self, cut: bool) {
+        self.network_cut.store(cut, Ordering::SeqCst);
     }
 
     /// Arms a one-shot fault that drops the next server->agent packet containing all `needles` and severs
@@ -382,6 +410,17 @@ impl TlsAgentProxy {
     fn did_drop_server_frame(&self) -> bool {
         self.dropped_server_frame.load(Ordering::SeqCst)
     }
+
+    /// Arms a one-shot fault that drops the next client->server WebSocket text frame whose unmasked payload
+    /// contains all `needles` and severs the TCP connection BEFORE those bytes reach `ownrmm-server`.
+    fn arm_drop_client_frame_once(&self, needles: Vec<Vec<u8>>) {
+        self.dropped_client_frame.store(false, Ordering::SeqCst);
+        *self.drop_client_frame_matching.lock().expect("lock") = Some(needles);
+    }
+
+    fn did_drop_client_frame(&self) -> bool {
+        self.dropped_client_frame.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for TlsAgentProxy {
@@ -393,14 +432,59 @@ impl Drop for TlsAgentProxy {
     }
 }
 
+/// Best-effort RFC 6455 client-masked WebSocket payload extractor for proxy fault-injection matching.
+fn extract_ws_client_payload_prefix(buf: &[u8]) -> Option<Vec<u8>> {
+    if buf.len() < 6 {
+        return None;
+    }
+    let b1 = buf[1];
+    if (b1 & 0x80) == 0 {
+        return None;
+    }
+    let (len_field, mut pos) = (b1 & 0x7f, 2usize);
+    let payload_len = if len_field < 126 {
+        usize::from(len_field)
+    } else if len_field == 126 {
+        if buf.len() < 8 {
+            return None;
+        }
+        pos = 4;
+        usize::from(u16::from_be_bytes([buf[2], buf[3]]))
+    } else {
+        if buf.len() < 14 {
+            return None;
+        }
+        pos = 10;
+        usize::try_from(u64::from_be_bytes([buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]])).ok()?
+    };
+    if buf.len() < pos + 4 {
+        return None;
+    }
+    let mask = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+    let start = pos + 4;
+    let avail = buf.len().saturating_sub(start).min(payload_len);
+    if avail == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(avail);
+    for (i, &b) in buf[start..start + avail].iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    Some(out)
+}
+
+#[expect(clippy::too_many_arguments, reason = "test TLS reverse proxy fault-injection handles")]
 fn proxy_one_connection(
     mut client_tcp: TcpStream,
     server_config: Arc<ServerConfig>,
     upstream_addr: SocketAddr,
     captured: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
+    network_cut: Arc<AtomicBool>,
     drop_server_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
     dropped_server_frame: Arc<AtomicBool>,
+    drop_client_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    dropped_client_frame: Arc<AtomicBool>,
 ) {
     let _ = client_tcp.set_nonblocking(false);
     let _ = client_tcp.set_nodelay(true);
@@ -507,7 +591,7 @@ fn proxy_one_connection(
     let mut upstream_eof = false;
     let mut to_upstream_pos = 0usize;
 
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) && !network_cut.load(Ordering::SeqCst) {
         let mut progressed = false;
 
         // 1. Read TLS bytes from client and feed into rustls.
@@ -543,8 +627,24 @@ fn proxy_one_connection(
             }
         }
 
-        // 2. Write plaintext client bytes to upstream `ownrmm-server`.
+        // 2. Write plaintext client bytes to upstream `ownrmm-server` (or drop mid-send if armed).
         if to_upstream_pos < to_upstream.len() {
+            let should_drop_client = {
+                let mut guard = drop_client_frame_matching.lock().expect("lock");
+                if let Some(needles) = guard.as_ref()
+                    && let Some(unmasked) = extract_ws_client_payload_prefix(&to_upstream[to_upstream_pos..])
+                    && needles.iter().all(|needle| contains_subslice(&unmasked, needle))
+                {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_drop_client {
+                dropped_client_frame.store(true, Ordering::SeqCst);
+                break;
+            }
             match upstream_tcp.write(&to_upstream[to_upstream_pos..]) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -1014,6 +1114,55 @@ impl RealServerHarness {
     fn server_log_snapshot(&self) -> String {
         self.server_logs.lock().expect("lock logs").join("\n")
     }
+
+    fn create_defender_policy(&self, tenant_id: &Id, name: &str, document_json: &str) -> Id {
+        let body = format!("{{\"family\":\"defender\",\"name\":\"{name}\",\"document\":{document_json}}}");
+        let resp = operator_request(
+            self.operator_addr,
+            "POST",
+            &format!("/api/v1/tenants/{tenant_id}/policies"),
+            Some(&self.session_cookie),
+            Some(body.as_bytes()),
+        );
+        assert_eq!(resp.status, 201, "create policy failed: {}", String::from_utf8_lossy(&resp.body));
+        let Value::Object(map) = json::parse(&resp.body, 65_536).expect("parse PolicyInfo") else {
+            panic!("expected PolicyInfo object");
+        };
+        let Some(Value::Str(id_str)) = map.get("id") else {
+            panic!("missing policy id");
+        };
+        Id::parse(id_str).expect("valid policy id")
+    }
+
+    fn assign_tenant_policy(&self, tenant_id: &Id, policy_id: &Id, base_policy_version: u64) {
+        let body = format!(
+            "{{\"policy_id\":\"{policy_id}\",\"target\":{{\"level\":\"tenant\"}},\"base_policy_version\":{base_policy_version},\"base_tenant_revision\":null,\"base_global_version\":null}}"
+        );
+        let resp = operator_request(
+            self.operator_addr,
+            "PUT",
+            &format!("/api/v1/tenants/{tenant_id}/policy-assignments"),
+            Some(&self.session_cookie),
+            Some(body.as_bytes()),
+        );
+        assert_eq!(resp.status, 200, "assign policy failed: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    /// Runs a read-only SQL query against the throwaway test PostgreSQL database and returns stdout trimmed.
+    fn query_db_lines(&self, sql: &str) -> Vec<String> {
+        let target_url = replace_db_name_in_url(&self.admin_url, &self.db_name, None);
+        let out = Command::new("psql")
+            .args(["-v", "ON_ERROR_STOP=1", "-At", "-F", "|", &target_url, "-c", sql])
+            .output()
+            .expect("spawn psql query");
+        assert!(
+            out.status.success(),
+            "psql query failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8").lines().map(ToOwned::to_owned).collect()
+    }
 }
 
 impl Drop for RealServerHarness {
@@ -1068,7 +1217,7 @@ struct RealFsSimDriver {
     inner: SimulatedDriver,
     storage: Arc<FsStorage>,
     keys: SimulatedFsKeyCustody,
-    mono: OffsetMonotonicClock,
+    mono: Arc<OffsetMonotonicClock>,
     wall: SystemWallClock,
     rng: OsRandom,
     skip_sleep: bool,
@@ -1084,11 +1233,28 @@ impl RealFsSimDriver {
             inner,
             storage,
             keys,
-            mono: OffsetMonotonicClock::new(),
+            mono: Arc::new(OffsetMonotonicClock::new()),
             wall: SystemWallClock,
             rng: OsRandom,
             skip_sleep: true,
         }
+    }
+
+    fn with_defender_backend(mut self, backend: SimulatedDefenderBackend) -> Self {
+        self.inner = self.inner.with_defender_backend(backend);
+        self
+    }
+}
+
+#[derive(Debug)]
+struct SharedOffsetClock(Arc<OffsetMonotonicClock>);
+
+impl MonotonicClock for SharedOffsetClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+    fn counts_sleep(&self) -> bool {
+        self.0.counts_sleep()
     }
 }
 
@@ -1100,7 +1266,19 @@ impl AgentDriver for RealFsSimDriver {
         &self.keys
     }
     fn mono_clock(&self) -> &dyn MonotonicClock {
-        &self.mono
+        self.mono.as_ref()
+    }
+    fn clone_mono_clock(&self) -> Option<Box<dyn MonotonicClock>> {
+        Some(Box::new(SharedOffsetClock(Arc::clone(&self.mono))))
+    }
+    fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
+        self.inner.defender_backend()
+    }
+    fn take_wsc_change_event(&mut self) -> bool {
+        self.inner.take_wsc_change_event()
+    }
+    fn observe_defender(&self) -> crate::defender::DefenderObservationSnapshot {
+        self.inner.observe_defender()
     }
     fn wall_clock(&self) -> &dyn WallClock {
         &self.wall
@@ -2611,4 +2789,365 @@ fn p1_6h_pr_133_interrupted_enrollment_and_http_connect_proxy_reconnect() {
     assert!(!server_logs.contains(&tok_stray.token), "token 2 leaked in server logs");
     assert!(!driver.inner.log.contains_text(&single_use.token), "token 1 leaked in agent logs");
     assert!(!driver.inner.log.contains_text(&tok_stray.token), "token 2 leaked in agent logs");
+}
+
+/// `P2.4` real-socket end-to-end integration test (`ownrmm-agent-core` over real TLS 1.3 WebSocket +
+/// real `ownrmm-server` + PostgreSQL 18):
+/// 1. Enrolls a device, assigns a tenant Defender policy via the real operator API, delivers `policy.set`,
+///    enforces Defender, and verifies PostgreSQL `app.device_policy_reports` and `app.compliance`.
+/// 2. Cuts the network (`TlsAgentProxy::set_network_cut(true)`), mutates a Defender setting by hand while
+///    completely unreachable, runs offline enforcement to restore it, and verifies spooled `policy.report`.
+/// 3. Disconnects mid-send BEFORE `policy.report` reaches `ownrmm-server` (proxy drops client frame), then
+///    disconnects AFTER `ownrmm-server` commits `policy.report` and BEFORE `policy.report_ack` reaches the
+///    agent (proxy drops ack), then reconnects to replay -> server acknowledges `duplicate` and PostgreSQL
+///    row IDs, timestamps, and audit counts prove **exact single transition** (zero duplicate write).
+/// 4. Cuts the network, mutates another setting, enforces offline, **restarts the agent process** from the
+///    same on-disk `FsStorage`, proves `DF-55` state & spooled `policy.report` survive restart, proves the
+///    post-restart cycle issues **zero Defender writes** (`DF-54`), reconnects cleanly, uploads in ascending
+///    sequence order, and verifies zero redundant `policy.set` delivery.
+#[test]
+fn p2_4_offline_cut_network_restore_disconnect_replay_restart_and_duplicate_policy() {
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    let tenant = harness.create_tenant("P24 Offline Enforcement Clinic");
+    let site = harness.create_site(&tenant.id, "Main Office");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+
+    // Assign a tenant Defender policy via the real operator API BEFORE enrollment so `hello` compiles and
+    // delivers it immediately (`cloud_extended_timeout_s = 37`, `pua_protection = block`, `drift_interval = 15m`).
+    let policy_id = harness.create_defender_policy(
+        &tenant.id,
+        "P24 Strict Baseline",
+        r#"{"cloud_extended_timeout_s":{"value":37,"locked":false},"pua_protection":{"value":"block","locked":false},"drift_interval_minutes":{"value":15,"locked":false}}"#,
+    );
+    harness.assign_tenant_policy(&tenant.id, &policy_id, 1);
+
+    let state_dir = TempDir::new("ownrmm-p24-offline");
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.cloud_extended_timeout_s = Some(10);
+        prefs.pua_protection = Some(2); // Audit -> policy wants Block (1)
+    }
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "P24-WIN11-01").with_defender_backend(backend);
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("valid token"));
+    let log_handle = driver.inner.log.clone();
+
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    cfg.poll_slice_ms = 25;
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open agent");
+    let mut transport = harness.agent_transport();
+
+    // 1. Enroll over real TLS 1.3.
+    let device_id = match agent.step(&mut driver, &mut transport) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("expected Enrolled, got {other:?}"),
+    };
+
+    let query_report = |h: &RealServerHarness| -> Option<(String, u64, String, String, String)> {
+        let sql = format!(
+            "SELECT id::text, sequence, report_id::text, encode(policy_sha256, 'hex'), \
+             (extract(epoch FROM received_at) * 1000000)::bigint::text \
+             FROM app.device_policy_reports \
+             WHERE tenant_id = '{}' AND device_id = '{}' AND family = 'defender'",
+            tenant.id, device_id
+        );
+        h.query_db_lines(&sql).into_iter().next().map(|line| {
+            let parts: Vec<&str> = line.split('|').collect();
+            assert_eq!(parts.len(), 5, "unexpected report row: {line}");
+            (
+                parts[0].to_owned(),
+                parts[1].parse::<u64>().expect("seq"),
+                parts[2].to_owned(),
+                parts[3].to_owned(),
+                parts[4].to_owned(),
+            )
+        })
+    };
+
+    let query_setting = |h: &RealServerHarness, setting: &str| -> Option<(String, String, String, String, String)> {
+        let sql = format!(
+            "SELECT id::text, state, COALESCE(desired::text, ''), COALESCE(actual::text, ''), \
+             (extract(epoch FROM reported_at) * 1000000)::bigint::text \
+             FROM app.compliance \
+             WHERE tenant_id = '{}' AND device_id = '{}' AND family = 'defender' AND setting = '{setting}'",
+            tenant.id, device_id
+        );
+        h.query_db_lines(&sql).into_iter().next().map(|line| {
+            let parts: Vec<&str> = line.split('|').collect();
+            assert_eq!(parts.len(), 5, "unexpected compliance row: {line}");
+            (parts[0].to_owned(), parts[1].to_owned(), parts[2].to_owned(), parts[3].to_owned(), parts[4].to_owned())
+        })
+    };
+
+    let count_audit = |h: &RealServerHarness| -> i64 {
+        let sql = format!("SELECT count(*) FROM app.audit_events WHERE tenant_id = '{}'", tenant.id);
+        h.query_db_lines(&sql).into_iter().next().expect("audit count").parse().expect("i64")
+    };
+
+    // Helper: run `agent.run` in background until `pred` returns true, then cleanly signal shutdown and join.
+    let run_until = |mut a: AgentLoop,
+                     mut d: RealFsSimDriver,
+                     mut t: LiveTransport,
+                     label: &str,
+                     pred: &dyn Fn() -> bool|
+     -> (AgentLoop, RealFsSimDriver) {
+        let stop = Arc::clone(&d.inner.shutdown_requested);
+        stop.store(false, Ordering::SeqCst);
+        let bg = thread::spawn(move || {
+            a.run(&mut d, &mut t);
+            (a, d)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for: {label}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let (a_out, d_out) = bg.join().expect("join agent thread");
+        d_out.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (a_out, d_out)
+    };
+
+    // 2. Initial online session: receive `policy.set`, enforce, upload seq 1 -> ingested into PostgreSQL.
+    let (mut agent, mut driver) =
+        run_until(agent, driver, harness.agent_transport(), "initial policy report seq 1", &|| {
+            query_report(&harness).is_some_and(|(_, seq, _, _, _)| seq >= 1)
+        });
+    let policy_sha = agent.store().policy_sha256().expect("policy cached locally");
+    let (_, seq1, _, sha1_db, _) = query_report(&harness).expect("seq 1 row");
+    assert_eq!(seq1, 1);
+    assert_eq!(sha1_db, policy_sha.to_string());
+    let (_, state_t1, desired_t1, actual_t1, _) =
+        query_setting(&harness, "cloud_extended_timeout_s").expect("timeout row");
+    assert_eq!(state_t1, "repaired");
+    assert_eq!(desired_t1, "37");
+    assert_eq!(actual_t1, "10");
+    assert_eq!(
+        driver
+            .inner
+            .defender_backend
+            .as_ref()
+            .expect("backend")
+            .snapshot
+            .preferences
+            .as_ref()
+            .expect("prefs")
+            .cloud_extended_timeout_s,
+        Some(37)
+    );
+    assert_eq!(
+        driver
+            .inner
+            .defender_backend
+            .as_ref()
+            .expect("backend")
+            .snapshot
+            .preferences
+            .as_ref()
+            .expect("prefs")
+            .pua_protection,
+        Some(1)
+    );
+    assert_eq!(agent.store().policy_store().queued_len(), 0, "seq 1 must be acknowledged and dequeued");
+
+    // 3. CUT THE NETWORK -> mutate Defender setting by hand -> enforce completely offline -> restored + spooled!
+    harness.proxy.set_network_cut(true);
+    driver.inner.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").cloud_extended_timeout_s =
+        Some(12);
+    // Advance monotonic clock past 15-min drift interval + 10% max jitter (`16.5 min = 990s`).
+    driver.mono.fast_forward_ms(1_000_000);
+    // Attempting a channel step while network is cut MUST fail cleanly and still enforce offline!
+    let mut cut_transport = harness.agent_transport();
+    let offline_step = agent.step(&mut driver, &mut cut_transport);
+    assert!(
+        matches!(
+            offline_step,
+            LoopStep::SessionEnded { ending: ConnectionEnding::NetworkError | ConnectionEnding::TlsFailure(_), .. }
+        ),
+        "cut network must fail connection + back off, got {offline_step:?}"
+    );
+    assert_eq!(
+        driver
+            .inner
+            .defender_backend
+            .as_ref()
+            .expect("backend")
+            .snapshot
+            .preferences
+            .as_ref()
+            .expect("prefs")
+            .cloud_extended_timeout_s,
+        Some(37),
+        "agent must restore manually drifted setting completely offline"
+    );
+    assert_eq!(agent.store().policy_store().queued_len(), 1, "offline repair must spool seq 2");
+    assert_eq!(agent.store().policy_store().queued_reports()[0].sequence, 2);
+    let rep2_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+
+    // 4a. Disconnect MID-SEND BEFORE `policy.report` reaches `ownrmm-server`!
+    //     Use a single `agent.step(...)` so the agent cannot auto-reconnect before we verify PostgreSQL stayed at seq 1.
+    harness.proxy.arm_drop_client_frame_once(vec![b"\"policy.report\"".to_vec()]);
+    harness.proxy.set_network_cut(false);
+    let mut step_transport = harness.agent_transport();
+    let step_4a = agent.step(&mut driver, &mut step_transport);
+    assert!(
+        matches!(step_4a, LoopStep::SessionEnded { .. }),
+        "dropped pre-server policy.report must end the session cleanly, got {step_4a:?}"
+    );
+    assert!(harness.proxy.did_drop_client_frame(), "proxy must have dropped client policy.report frame mid-send");
+    assert_eq!(
+        query_report(&harness).expect("still seq 1").1,
+        1,
+        "dropped pre-server policy.report must NOT have transitioned server past seq 1"
+    );
+    assert_eq!(
+        agent.store().policy_store().queued_len(),
+        1,
+        "agent must retain unacknowledged seq 2 after mid-send disconnect"
+    );
+
+    // 4b. Disconnect AFTER `ownrmm-server` commits seq 2 and BEFORE `policy.report_ack` reaches agent!
+    //     Again use a single `agent.step(...)` so we inspect the exact post-commit / pre-replay DB state cleanly.
+    harness.proxy.arm_drop_server_frame_once(vec![b"\"policy.report_ack\"".to_vec()]);
+    let step_4b = agent.step(&mut driver, &mut step_transport);
+    assert!(
+        matches!(step_4b, LoopStep::SessionEnded { .. }),
+        "dropped policy.report_ack must end the session cleanly, got {step_4b:?}"
+    );
+    assert!(harness.proxy.did_drop_server_frame(), "proxy must have dropped committed policy.report_ack");
+    let report_snap_before_replay = query_report(&harness).expect("seq 2 committed");
+    assert_eq!(report_snap_before_replay.1, 2);
+    assert_eq!(report_snap_before_replay.2, rep2_id.to_string());
+    let setting_snap_before_replay = query_setting(&harness, "cloud_extended_timeout_s").expect("seq 2 repaired row");
+    assert_eq!(setting_snap_before_replay.1, "repaired");
+    assert_eq!(setting_snap_before_replay.2, "37");
+    assert_eq!(setting_snap_before_replay.3, "12");
+    let audit_before_replay = count_audit(&harness);
+    assert_eq!(
+        agent.store().policy_store().queued_len(),
+        1,
+        "agent must STILL hold seq 2 in spool because policy.report_ack was dropped"
+    );
+
+    // 4c. Reconnect -> agent replays seq 2 -> server returns `duplicate` -> EXACTLY ONE transition in PostgreSQL!
+    let log_for_dup = log_handle.clone();
+    let (mut agent, mut driver) = run_until(
+        agent,
+        driver,
+        harness.agent_transport(),
+        "duplicate ack dequeues replayed seq 2",
+        &|| {
+            log_for_dup.events().iter().any(|ev| {
+                matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 2, duplicate: true } if family == "defender")
+            })
+        },
+    );
+    assert_eq!(agent.store().policy_store().queued_len(), 0, "duplicate ack must dequeue seq 2");
+    assert_eq!(
+        query_report(&harness).expect("seq 2 after replay"),
+        report_snap_before_replay,
+        "duplicate replay must leave device_policy_reports row ID and received_at bit-for-bit identical"
+    );
+    assert_eq!(
+        query_setting(&harness, "cloud_extended_timeout_s").expect("setting after replay"),
+        setting_snap_before_replay,
+        "duplicate replay must leave app.compliance row ID and reported_at bit-for-bit identical (1 transition)"
+    );
+    assert_eq!(count_audit(&harness), audit_before_replay, "duplicate replay must write zero extra audit entries");
+
+    // 5. Restart the agent after an offline repair:
+    //    Cut network -> mutate `pua_protection` by hand (1 Block -> 2 Audit) -> offline cycle repairs it ->
+    //    DROP `AgentLoop` completely and reopen from the same `FsStorage` directory -> prove `DF-55` state and
+    //    spooled `seq = 3` survive restart, post-restart startup cycle issues ZERO Defender writes (`DF-54`),
+    //    reconnect uploads seq 3 and seq 4 cleanly in ascending order, and server pushes NO duplicate `policy.set`.
+    harness.proxy.set_network_cut(true);
+    driver.inner.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").pua_protection = Some(2);
+    driver.mono.fast_forward_ms(1_000_000);
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(
+        driver
+            .inner
+            .defender_backend
+            .as_ref()
+            .expect("backend")
+            .snapshot
+            .preferences
+            .as_ref()
+            .expect("prefs")
+            .pua_protection,
+        Some(1),
+        "offline cycle must restore manually drifted pua_protection back to Block (1)"
+    );
+    assert_eq!(agent.store().policy_store().queued_len(), 1);
+    assert_eq!(agent.store().policy_store().queued_reports()[0].sequence, 3);
+    let rep3_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+
+    let writes_before_restart = {
+        let b = driver.inner.defender_backend.as_ref().expect("backend");
+        b.recorded_writes.len() + b.recorded_asr_writes.len() + b.recorded_exclusion_writes.len()
+    };
+
+    // Simulate full process restart from disk (`FsStorage`):
+    drop(agent);
+    let mut restarted = AgentLoop::open(cfg, &driver).expect("reopen agent after offline repair");
+    assert_eq!(restarted.store().policy_sha256(), Some(policy_sha), "cached policy must survive restart (DF-55)");
+    assert!(
+        restarted
+            .store()
+            .policy_store()
+            .defender_state()
+            .recent_repair_count("pua_protection", i64::try_from(driver.wall_clock().unix_ms()).unwrap_or(0))
+            >= 1,
+        "DF-55 repair history must survive restart"
+    );
+    assert_eq!(restarted.store().policy_store().queued_len(), 1, "spooled seq 3 must survive restart (DF-55)");
+    assert_eq!(restarted.store().policy_store().queued_reports()[0].report_id, rep3_id);
+
+    // Run post-restart startup cycle offline: setting is already compliant -> ZERO Defender writes (`DF-54`)!
+    restarted.tick_policy_offline(&mut driver);
+    let writes_after_restart = {
+        let b = driver.inner.defender_backend.as_ref().expect("backend");
+        b.recorded_writes.len() + b.recorded_asr_writes.len() + b.recorded_exclusion_writes.len()
+    };
+    assert_eq!(
+        writes_after_restart, writes_before_restart,
+        "DF-54: post-restart cycle must NOT re-write already-repaired Defender settings"
+    );
+    let queued_seqs: Vec<u64> = restarted.store().policy_store().queued_reports().iter().map(|r| r.sequence).collect();
+    assert_eq!(queued_seqs, vec![3, 4], "spool must hold repaired seq 3 followed by compliant seq 4");
+
+    // Restore network -> reconnect -> uploads seq 3 and seq 4 in order; server sends NO duplicate `policy.set`!
+    harness.proxy.set_network_cut(false);
+    let policy_accepted_before =
+        log_handle.events().iter().filter(|e| matches!(e, LogEvent::PolicyAccepted { .. })).count();
+    let log_for_seq4 = log_handle.clone();
+    let (restarted, _driver) =
+        run_until(restarted, driver, harness.agent_transport(), "post-restart upload reaches seq 4", &|| {
+            query_report(&harness).is_some_and(|(_, seq, _, _, _)| seq == 4)
+                && log_for_seq4.events().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        LogEvent::PolicyReportDelivered { family, sequence: 4, duplicate: false }
+                            if family == "defender"
+                    )
+                })
+        });
+    assert_eq!(restarted.store().policy_store().queued_len(), 0, "both seq 3 and seq 4 must be acknowledged");
+    let (_, pua_state, pua_desired, pua_actual, _) =
+        query_setting(&harness, "pua_protection").expect("pua_protection compliance row");
+    assert_eq!(pua_state, "compliant");
+    assert_eq!(pua_desired, "\"block\"");
+    assert_eq!(pua_actual, "\"block\"");
+    let policy_accepted_after =
+        log_handle.events().iter().filter(|e| matches!(e, LogEvent::PolicyAccepted { .. })).count();
+    assert_eq!(
+        policy_accepted_after, policy_accepted_before,
+        "reconnecting with matching cached policy_sha256 must receive ZERO redundant policy.set"
+    );
 }
