@@ -2453,3 +2453,102 @@ fn p2_2c_df_32_df_60_q_105_windows_defender_family3_exclusion_schema_and_lab_gua
         );
     }
 }
+
+#[test]
+fn p2_2_df_41_df_60_df_63_windows_defender_integration_all_scope_and_lab_guard() {
+    use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
+    use ownrmm_agent_core::defender::{
+        DefenderEnforcementState, DefenderObservationContext, DeviceProfile, compile_local_defender_policy,
+        enforce_defender_all,
+    };
+    use ownrmm_proto::channel::{AgentFrame, Framed, decode_agent_frame};
+    use ownrmm_proto::inventory::InventoryTimeSource;
+    use ownrmm_proto::limits::EffectiveLimits;
+
+    let _guard = handle_activity_shared();
+
+    // 1. Unified lab integration helper MUST refuse when `OWNRMM_LAB_DEFENDER_WRITE` is unset (never alter CI/dev
+    //    Defender state).
+    if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+        let err = super::defender::verify_defender_integration_lab(None, None)
+            .expect_err("verify_defender_integration_lab must refuse without OWNRMM_LAB_DEFENDER_WRITE=1");
+        assert!(err.contains("OWNRMM_LAB_DEFENDER_WRITE=1"), "unexpected error: {err}");
+    }
+
+    // 2. On Windows Server (such as CI's `windows-latest` runner), unified `DefenderEnforcementScope::All`
+    //    under built-in policy (`server_primary_antivirus = undeclared`) MUST execute zero writes (`DF-60`),
+    //    produce a strictly valid `PR-173` `policy.report` frame covering all three families, and open zero
+    //    listening sockets (`TM-9`).
+    let os_info = super::inventory::read_windows_hello_os_info();
+    let is_server =
+        os_info.name.to_ascii_lowercase().contains("server") || os_info.edition.to_ascii_lowercase().contains("server");
+    if is_server {
+        let caps = super::inventory::probe_windows_capabilities(None, None);
+        let profile = DeviceProfile::from_hello(&os_info, &caps);
+        let compiled = compile_local_defender_policy(None).expect("compile built-in policy");
+        let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+        let uptime_ms = WindowsMonotonicClock.now_ms();
+        let report_id = Id::parse("00000000-0000-0000-0000-000000000026").expect("report id");
+        let ctx = DefenderObservationContext::read_only(
+            report_id,
+            1,
+            now_utc_ms,
+            InventoryTimeSource::DeviceWallClock,
+            uptime_ms,
+        );
+        let mut backend = super::defender::WindowsDefenderBackend;
+        let mut state = DefenderEnforcementState::default();
+        let outcome = enforce_defender_all(
+            &mut backend,
+            &compiled.settings,
+            compiled.sha256,
+            compiled.schema_version,
+            &profile,
+            &ctx,
+            &mut state,
+        )
+        .expect("enforce_defender_all on Server undeclared");
+        assert_eq!(outcome.writes_attempted, 0, "DF-60: zero unified writes on Windows Server undeclared");
+        assert!(outcome.write_errors.is_empty());
+        assert!(outcome.settings_failed_readback.is_empty());
+
+        for key in ["realtime_protection", "asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5", "exclusion_paths"] {
+            assert_eq!(
+                outcome.evaluation.report.settings[key].state,
+                ownrmm_proto::policy_report::ComplianceState::NotEnforced,
+                "{key}"
+            );
+            assert_eq!(
+                outcome.evaluation.report.settings[key].reason.as_deref(),
+                Some("server_antivirus_undeclared"),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            outcome.evaluation.report.settings["asr_rules.92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b"].state,
+            ownrmm_proto::policy_report::ComplianceState::NotApplicable
+        );
+        assert_eq!(
+            outcome.evaluation.report.settings["asr_rules.92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b"].reason.as_deref(),
+            Some("client_only")
+        );
+
+        // Verify `PR-173` wire round-trip and `DF-55` canonical state persistence round-trip.
+        outcome.evaluation.report.validate().expect("PR-173 report validates");
+        let framed =
+            Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(outcome.evaluation.report.clone())) };
+        let wire = framed.encode(&EffectiveLimits::BUILT_IN).expect("policy.report frame encodes");
+        let decoded = decode_agent_frame(&wire, &EffectiveLimits::BUILT_IN).expect("policy.report frame decodes");
+        assert_eq!(decoded, framed);
+
+        let state_bytes = state.to_canonical_bytes().expect("DF-55 encode state");
+        let restored = DefenderEnforcementState::from_bytes(&state_bytes).expect("DF-55 decode state");
+        assert_eq!(restored, state);
+
+        let ports = process_listening_ports(current_pid()).expect("inspect ports");
+        assert!(
+            ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(),
+            "TM-9: unified read-only check must open zero sockets"
+        );
+    }
+}

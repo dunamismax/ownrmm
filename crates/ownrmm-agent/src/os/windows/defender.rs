@@ -459,6 +459,21 @@ pub fn verify_defender_family3_lab(
     verify_defender_family_lab(policy_json_path, state_file_path, DefenderEnforcementScope::Family3Exclusions)
 }
 
+/// Runs one unified Defender integration enforcement cycle across all three families
+/// ([`DefenderEnforcementScope::All`]: scalars + ASR rules + global & per-rule exclusions) on a disposable
+/// Windows lab VM (`P2.2`, `DF-1` to `DF-63`, `Q-28`, `Q-105`).
+///
+/// Persists [`DefenderEnforcementState`] to `state_file_path` across separate OS process invocations (real
+/// agent restarts) and requires `OWNRMM_LAB_DEFENDER_WRITE=1` in the environment (in addition to the CLI's
+/// `--i-am-a-disposable-lab-vm` flag) so no developer machine or CI runner can ever mutate Defender state
+/// accidentally.
+pub fn verify_defender_integration_lab(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    verify_defender_family_lab(policy_json_path, state_file_path, DefenderEnforcementScope::All)
+}
+
 fn verify_defender_family_lab(
     policy_json_path: Option<&Path>,
     state_file_path: Option<&Path>,

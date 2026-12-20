@@ -1606,6 +1606,28 @@ fn build_defender_policy_report(
             let entry = set_report(&key, desired_set, actual_set, rule_set_diff, rep, me);
             insert_setting(key, entry);
         }
+        // `DF-63`: when the agent removes its last OwnRMM-tracked per-rule exclusion for a rule GUID no longer
+        // present in `desired_cfg.asr_rule_exclusions`, the post-removal `d.asr_rule_exclusions` no longer lists
+        // that GUID; emit the recorded `repaired` report entry with its pre-repair actual value in this cycle.
+        for (key, pre_val) in rep {
+            if key
+                .strip_prefix("asr_rule_exclusions.")
+                .and_then(|guid| Id::parse(guid).ok())
+                .is_some_and(|guid| !d.asr_rule_exclusions.contains_key(&guid))
+            {
+                insert_setting(
+                    key.clone(),
+                    PolicySettingReport {
+                        state: ComplianceState::Repaired,
+                        reason: None,
+                        owner: None,
+                        desired: Some(Value::Array(Vec::new())),
+                        actual: Some(sanitize_json_no_nul(pre_val.clone())),
+                        unmet_dependencies: Vec::new(),
+                    },
+                );
+            }
+        }
         insert_setting(
             "exclusion_paths".to_owned(),
             set_report(
