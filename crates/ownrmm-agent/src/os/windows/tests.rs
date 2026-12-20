@@ -2225,8 +2225,16 @@ fn p2_2c_df_51_df_60_windows_defender_backend_readonly_queries_and_lab_guard() {
         assert!(err.contains("OWNRMM_LAB_DEFENDER_WRITE=1"), "unexpected error: {err}");
     }
 
-    // 2. Lightweight post-write read-back WMI queries (`DF-38`, `DF-39`, `DF-51`) succeed under PKT_PRIVACY.
+    // 2. Lightweight post-write read-back WMI queries (`DF-38`, `DF-39`, `DF-51`) succeed under PKT_PRIVACY,
+    //    and `DF-7` method-signature introspection (`IWbemClassObject::GetMethod` slot 19) discovers `Force`
+    //    (a `Set`/`Add`/`Remove` `[in]` parameter that is NOT a class property of `MSFT_MpPreference`).
     let mut backend = super::defender::WindowsDefenderBackend;
+    let obs = backend.observe_defender();
+    let params = obs.available_wmi_parameters.as_ref().expect("DF-7 schema parameters discovered");
+    assert!(
+        params.contains("Force"),
+        "DF-7: IWbemClassObject::GetMethod('Set') must discover method-only [in] parameter `Force`"
+    );
     let status = backend.read_defender_status().expect("query_defender_status_only succeeds");
     assert!(status.product_version.is_some(), "AMProductVersion must be present");
     let _prefs = backend.read_defender_preferences().expect("query_defender_preferences_only succeeds");

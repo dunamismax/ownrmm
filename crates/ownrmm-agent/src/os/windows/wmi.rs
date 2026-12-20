@@ -385,6 +385,7 @@ struct IWbemClassObjectVtbl {
     next: *const c_void,
     end_enumeration: *const c_void,
     get_property_qualifier_set: *const c_void,
+    clone: *const c_void,
     get_object_text: *const c_void,
     spawn_derived_class: *const c_void,
     spawn_instance: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT,
@@ -1358,7 +1359,7 @@ fn read_class_non_system_names(obj: &ComPtr) -> Result<Vec<String>, WmiError> {
 fn read_class_method_in_param_names(class_obj: &ComPtr, method_name: &str) -> Result<Vec<String>, WmiError> {
     let wide = to_wide_null(method_name).map_err(|_| WmiError::Unavailable(0))?;
     let mut raw_in: *mut c_void = ptr::null_mut();
-    // SAFETY: `class_obj` is a CIM class definition (`IWbemClassObject`); `get_method` is slot 18.
+    // SAFETY: `class_obj` is a CIM class definition (`IWbemClassObject`); `get_method` is slot 19.
     let hr = unsafe {
         let vtbl = *(class_obj.as_ptr() as *const *const IWbemClassObjectVtbl);
         ((*vtbl).get_method)(class_obj.as_ptr(), wide.as_ptr(), 0, &mut raw_in, ptr::null_mut())
@@ -1578,7 +1579,7 @@ pub enum WmiScalarInput {
 fn get_method_in_signature(class_obj: &ComPtr, method_name: &str) -> Result<ComPtr, WmiError> {
     let wide = to_wide_null(method_name).map_err(|_| WmiError::Unavailable(0))?;
     let mut raw_in: *mut c_void = ptr::null_mut();
-    // SAFETY: `class_obj` is a valid CIM class definition (`IWbemClassObject`); `get_method` is slot 18.
+    // SAFETY: `class_obj` is a valid CIM class definition (`IWbemClassObject`); `get_method` is slot 19.
     let hr = unsafe {
         let vtbl = *(class_obj.as_ptr() as *const *const IWbemClassObjectVtbl);
         ((*vtbl).get_method)(class_obj.as_ptr(), wide.as_ptr(), 0, &mut raw_in, ptr::null_mut())
@@ -1591,7 +1592,7 @@ fn get_method_in_signature(class_obj: &ComPtr, method_name: &str) -> Result<ComP
 
 fn spawn_wmi_instance(class_obj: &ComPtr) -> Result<ComPtr, WmiError> {
     let mut raw_inst: *mut c_void = ptr::null_mut();
-    // SAFETY: `class_obj` is a valid `IWbemClassObject`; `spawn_instance` is slot 14.
+    // SAFETY: `class_obj` is a valid `IWbemClassObject`; `spawn_instance` is slot 15.
     let hr = unsafe {
         let vtbl = *(class_obj.as_ptr() as *const *const IWbemClassObjectVtbl);
         ((*vtbl).spawn_instance)(class_obj.as_ptr(), 0, &mut raw_inst)
