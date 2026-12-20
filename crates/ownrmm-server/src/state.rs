@@ -23,6 +23,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
+use ownrmm_proto::metrics::METRIC_SAMPLE_BATCH_MAX;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::sign::PublicKey;
 
@@ -30,6 +31,7 @@ use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
+use crate::metrics_maintenance::MetricsMaintenance;
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::recompiler::PolicyRecompiler;
@@ -369,6 +371,19 @@ pub struct Bounds {
     pub policy_recompile_batch_limit: u32,
     /// Maximum batches drained in one pass before yielding (`MT-122`: 25).
     pub policy_recompile_max_batches_per_pass: usize,
+    /// Periodic daily cadence for `app.x_roll_partitions()` and full rollup-before-drop passes (`MT-84`,
+    /// `MT-126`: 24 hours).
+    pub partition_roll_interval: Duration,
+    /// Periodic rollup cadence for completed UTC hours and late-arriving samples (`MT-125`, `MT-126`:
+    /// 15 minutes).
+    pub metric_rollup_interval: Duration,
+    /// Completed UTC hours rolled up per `app.x_rollup_metrics` call (`MT-23`, `MT-125`, `MT-126`: 4,
+    /// clamped to `1..=24`).
+    pub metric_rollup_hours_per_call: u32,
+    /// Maximum `app.x_rollup_metrics` calls per maintenance pass before yielding (`MT-126`: 24).
+    pub metric_rollup_max_batches_per_pass: usize,
+    /// Maximum samples submitted per `app.x_insert_metric_samples` batch (`MT-124`, `MT-126`: 5,000).
+    pub metric_sample_batch_max: usize,
 }
 
 impl Bounds {
@@ -527,6 +542,11 @@ impl Default for Bounds {
             policy_recompile_sweep_interval: Duration::from_secs(60),
             policy_recompile_batch_limit: 100,
             policy_recompile_max_batches_per_pass: 25,
+            partition_roll_interval: Duration::from_secs(24 * 60 * 60),
+            metric_rollup_interval: Duration::from_secs(15 * 60),
+            metric_rollup_hours_per_call: 4,
+            metric_rollup_max_batches_per_pass: 24,
+            metric_sample_batch_max: METRIC_SAMPLE_BATCH_MAX,
         }
     }
 }
@@ -601,6 +621,8 @@ pub(crate) struct Shared {
     pub(crate) builtins: DefenderBuiltins,
     /// Cross-tenant policy recompilation sweep coordinator (`MT-86`, `MT-121`, `MT-122`).
     pub(crate) recompiler: Arc<PolicyRecompiler>,
+    /// Metric partition rolling and hourly rollup maintenance coordinator (`MT-84`, `MT-125`, `MT-126`).
+    pub(crate) metrics_maintenance: Arc<MetricsMaintenance>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -818,6 +840,7 @@ impl AppState {
             scheduler: JobScheduler::new(),
             builtins,
             recompiler: PolicyRecompiler::new(),
+            metrics_maintenance: MetricsMaintenance::new(),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -1049,6 +1072,16 @@ mod tests {
             ),
             (200, 10, 10)
         );
+        // `docs/spec/multi-tenancy.md`, MT-126; `docs/security.md`, section 6.
+        assert_eq!(bounds.partition_roll_interval, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(bounds.metric_rollup_interval, Duration::from_secs(15 * 60));
+        assert_eq!(bounds.metric_rollup_hours_per_call, 4);
+        assert_eq!(bounds.metric_rollup_max_batches_per_pass, 24);
+        assert_eq!(bounds.metric_sample_batch_max, METRIC_SAMPLE_BATCH_MAX);
+        assert!((1..=ownrmm_proto::metrics::METRIC_ROLLUP_HOURS_MAX).contains(&bounds.metric_rollup_hours_per_call));
+        assert!(bounds.metric_rollup_interval <= bounds.partition_roll_interval);
+        assert!((1..=METRIC_SAMPLE_BATCH_MAX).contains(&bounds.metric_sample_batch_max));
+        assert!(bounds.metric_rollup_max_batches_per_pass >= 1);
     }
 
     #[test]

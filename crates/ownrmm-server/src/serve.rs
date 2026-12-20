@@ -32,6 +32,7 @@ use crate::guard;
 use crate::health;
 use crate::listener::{self, Serving};
 use crate::log::{Log, Value};
+use crate::metrics_maintenance;
 use crate::presence;
 use crate::recompiler;
 use crate::room::Stage;
@@ -807,6 +808,19 @@ async fn start_with_routes_and_builtins(
                     log.warn("policy_builtin_version_deferred", &[("kind", Value::Text("Timeout"))]);
                 }
             }
+            // MT-84, MT-126.2: ensure upcoming partitions exist BEFORE serving listeners so reconnecting
+            // agents after downtime immediately have today's partition; defers cleanly on transient failure.
+            match tokio::time::timeout(bounds.health_timeout, metrics_maintenance::run_startup_roll(&state.0)).await {
+                Ok(Ok(changed)) => {
+                    log.info("partitions_rolled", &[("changed", Value::Number(u64::from(changed)))]);
+                }
+                Ok(Err(error)) => {
+                    log.warn("partitions_roll_deferred", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+                }
+                Err(_) => {
+                    log.warn("partitions_roll_deferred", &[("kind", Value::Text("Timeout"))]);
+                }
+            }
             (true, None)
         }
         Ok(Err(error)) => (false, Some(format!("{:?}", error.kind()))),
@@ -837,7 +851,7 @@ async fn start_with_routes_and_builtins(
     };
 
     let (scheduler_stop, scheduler_stop_seen) = watch::channel(false);
-    let mut scheduler_tasks = Vec::with_capacity(3);
+    let mut scheduler_tasks = Vec::with_capacity(4);
 
     if db_ready_at_start {
         // PR-146, PR-157: record any jobs that expired while the server was stopped BEFORE dispatching.
@@ -890,7 +904,8 @@ async fn start_with_routes_and_builtins(
         scheduler_stop_seen.clone(),
     )));
     scheduler_tasks.push(tokio::spawn(scheduler::run_periodic(state.clone(), scheduler_stop_seen.clone())));
-    scheduler_tasks.push(tokio::spawn(recompiler::run_periodic(state.clone(), scheduler_stop_seen)));
+    scheduler_tasks.push(tokio::spawn(recompiler::run_periodic(state.clone(), scheduler_stop_seen.clone())));
+    scheduler_tasks.push(tokio::spawn(metrics_maintenance::run_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
     let presence_flusher = Some(tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen)));

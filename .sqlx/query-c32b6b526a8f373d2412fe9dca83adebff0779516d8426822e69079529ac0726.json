@@ -1,0 +1,111 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      device_id,\n                      (extract(epoch FROM sampled_at) * 1000)::bigint AS \"sampled_ms!\",\n                      cpu_per_mille,\n                      memory_used_bytes,\n                      memory_total_bytes,\n                      disk_used_bytes,\n                      disk_total_bytes\n               FROM app.metric_samples\n               WHERE tenant_id = $1\n                 AND device_id = $2\n                 AND sampled_at >= timezone(\n                     'UTC',\n                     'epoch'::timestamp\n                         + make_interval(days => ($3::bigint / 86400000)::integer)\n                         + ($3::bigint % 86400000) * interval '1 millisecond'\n                 )\n                 AND sampled_at < timezone(\n                     'UTC',\n                     'epoch'::timestamp\n                         + make_interval(days => ($4::bigint / 86400000)::integer)\n                         + ($4::bigint % 86400000) * interval '1 millisecond'\n                 )\n               ORDER BY sampled_at DESC\n               LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "metric_samples",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "metric_samples",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "sampled_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "cpu_per_mille",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "metric_samples",
+            "name": "cpu_per_mille"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "memory_used_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_samples",
+            "name": "memory_used_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "memory_total_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_samples",
+            "name": "memory_total_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "disk_used_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_samples",
+            "name": "disk_used_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "disk_total_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_samples",
+            "name": "disk_total_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c32b6b526a8f373d2412fe9dca83adebff0779516d8426822e69079529ac0726"
+}

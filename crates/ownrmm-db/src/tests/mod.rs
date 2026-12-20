@@ -12,6 +12,7 @@ mod ceremonies;
 mod inventory;
 mod isolation;
 mod job_transitions;
+mod metrics;
 mod operators;
 mod output_retention;
 mod paths;
@@ -70,6 +71,7 @@ pub(crate) const PLATFORM_TABLES: &[&str] = &[
     "global_policies",
     "global_script_versions",
     "global_scripts",
+    "metric_rollup_hours",
     "operator_passkeys",
     "operator_passwords",
     "operator_setup_tokens",
@@ -90,10 +92,12 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_due_job_expiry",
     "x_due_recompile",
     "x_enrollment_token_tenant",
+    "x_insert_metric_samples",
     "x_operator_tenants",
     "x_presence_flush",
     "x_purge_expired_job_output",
     "x_roll_partitions",
+    "x_rollup_metrics",
     "x_sa_devices",
     "x_sa_tenants",
 ];

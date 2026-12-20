@@ -1,0 +1,147 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      device_id,\n                      (extract(epoch FROM hour) * 1000)::bigint AS \"hour_ms!\",\n                      samples,\n                      cpu_per_mille_avg,\n                      cpu_per_mille_max,\n                      memory_used_bytes_avg,\n                      memory_used_bytes_max,\n                      memory_total_bytes,\n                      disk_used_bytes_max,\n                      disk_total_bytes\n               FROM app.metric_rollups\n               WHERE tenant_id = $1\n                 AND device_id = $2\n                 AND hour >= timezone(\n                     'UTC',\n                     'epoch'::timestamp\n                         + make_interval(days => ($3::bigint / 86400000)::integer)\n                         + ($3::bigint % 86400000) * interval '1 millisecond'\n                 )\n                 AND hour < timezone(\n                     'UTC',\n                     'epoch'::timestamp\n                         + make_interval(days => ($4::bigint / 86400000)::integer)\n                         + ($4::bigint % 86400000) * interval '1 millisecond'\n                 )\n               ORDER BY hour ASC\n               LIMIT $5",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "hour_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "samples",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "samples"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "cpu_per_mille_avg",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "cpu_per_mille_avg"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "cpu_per_mille_max",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "cpu_per_mille_max"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "memory_used_bytes_avg",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "memory_used_bytes_avg"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "memory_used_bytes_max",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "memory_used_bytes_max"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "memory_total_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "memory_total_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "disk_used_bytes_max",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "disk_used_bytes_max"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "disk_total_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "metric_rollups",
+            "name": "disk_total_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "89372cbe71c0bc63f672e666f6781c7dc9169373fe376e1c33ef3b8a1e04bbf5"
+}

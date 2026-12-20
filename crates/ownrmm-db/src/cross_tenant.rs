@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
+use ownrmm_proto::metrics::{METRIC_ROLLUP_HOURS_MAX, METRIC_SAMPLE_BATCH_MAX, MetricSampleValues};
 use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
 
@@ -266,6 +267,181 @@ pub(crate) async fn roll_partitions_on(connection: &mut PgConnection) -> Result<
     let changed =
         sqlx::query_scalar!(r#"SELECT app.x_roll_partitions() AS "changed!""#).fetch_one(&mut *connection).await?;
     u32::try_from(changed).map_err(|_| Error::new(ErrorKind::Invalid, "a stored number is negative"))
+}
+
+/// One metric sample submitted to [`insert_metric_samples`] (`MT-124.4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricSampleInput {
+    /// Fresh caller-generated UUID for this sample (`MT-12`, `MT-84`).
+    pub id: Id,
+    /// Owning tenant, resolved by the server from the device's authenticated channel.
+    pub tenant: Id,
+    /// Owning device.
+    pub device: Id,
+    /// UTC sample timestamp in Unix milliseconds.
+    pub sampled_ms: u64,
+    /// Validated CPU, memory and disk figures (`MT-124.3`).
+    pub values: MetricSampleValues,
+}
+
+/// Counts returned by [`insert_metric_samples`] (`MT-124.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetricSampleInsertReport {
+    /// Rows newly inserted into `app.metric_samples`.
+    pub inserted: u32,
+    /// Rows skipped because `(tenant_id, device_id, sampled_at)` duplicated another row in the batch or DB.
+    pub skipped_duplicate: u32,
+    /// Rows skipped because the device is unknown/revoked or its tenant is archived (`MT-7`, `PR-110`).
+    pub skipped_inactive: u32,
+    /// Rows skipped because no daily `app.metric_samples_YYYYMMDD` partition is attached for `sampled_ms`.
+    pub skipped_out_of_window: u32,
+}
+
+/// Counts returned by [`rollup_metrics`] (`MT-125.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetricRollupReport {
+    /// Completed UTC hours whose `rolled_seq` advanced in `app.metric_rollup_hours` (including expired hours).
+    pub hours_rolled: u32,
+    /// Rows newly inserted or modified in `app.metric_rollups` (`0` on unchanged idempotent re-runs).
+    pub rows_upserted: u32,
+    /// Dirty completed hours skipped because their target `app.metric_rollups_YYYYMM` partition is missing.
+    pub skipped_missing_partition: u32,
+}
+
+fn metric_i64(value: u64) -> Result<i64, Error> {
+    i64::try_from(value).map_err(|_| Error::new(ErrorKind::Invalid, "metric byte count exceeds i64::MAX"))
+}
+
+fn non_negative_u32(value: i32) -> Result<u32, Error> {
+    u32::try_from(value).map_err(|_| Error::new(ErrorKind::Invalid, "a stored number is negative"))
+}
+
+/// MT-124.4: inserts up to [`METRIC_SAMPLE_BATCH_MAX`] (5,000) metric samples in one statement, skipping
+/// revoked devices, archived tenants, timestamps without an attached daily partition, and duplicate
+/// `(tenant_id, device_id, sampled_at)` rows, while atomically bumping `app.metric_rollup_hours.dirty_seq`
+/// for each UTC hour that received a new row.
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] for batches over 5,000, invalid metric ranges, duplicate sample IDs, or
+/// out-of-range timestamps, or a database error.
+pub async fn insert_metric_samples(db: &Db, batch: &[MetricSampleInput]) -> Result<MetricSampleInsertReport, Error> {
+    if batch.is_empty() {
+        return Ok(MetricSampleInsertReport::default());
+    }
+    if batch.len() > METRIC_SAMPLE_BATCH_MAX {
+        return Err(Error::new(ErrorKind::Invalid, "a metric sample batch holds more than 5000 rows"));
+    }
+
+    let mut ids = Vec::with_capacity(batch.len());
+    let mut tenants = Vec::with_capacity(batch.len());
+    let mut devices = Vec::with_capacity(batch.len());
+    let mut sampled_ms = Vec::with_capacity(batch.len());
+    let mut cpu = Vec::with_capacity(batch.len());
+    let mut mem_used = Vec::with_capacity(batch.len());
+    let mut mem_total = Vec::with_capacity(batch.len());
+    let mut disk_used = Vec::with_capacity(batch.len());
+    let mut disk_total = Vec::with_capacity(batch.len());
+
+    for item in batch {
+        item.values.validate().map_err(|_| Error::new(ErrorKind::Invalid, "metric sample values are out of range"))?;
+        ids.push(convert::uuid(&item.id)?);
+        tenants.push(convert::uuid(&item.tenant)?);
+        devices.push(convert::uuid(&item.device)?);
+        sampled_ms.push(convert::ms(item.sampled_ms)?);
+        cpu.push(i32::from(item.values.cpu_per_mille));
+        mem_used.push(metric_i64(item.values.memory_used_bytes)?);
+        mem_total.push(metric_i64(item.values.memory_total_bytes)?);
+        disk_used.push(metric_i64(item.values.disk_used_bytes)?);
+        disk_total.push(metric_i64(item.values.disk_total_bytes)?);
+    }
+
+    let row = sqlx::query!(
+        r#"SELECT inserted AS "inserted!",
+                  skipped_duplicate AS "skipped_duplicate!",
+                  skipped_inactive AS "skipped_inactive!",
+                  skipped_out_of_window AS "skipped_out_of_window!"
+           FROM app.x_insert_metric_samples(
+               $1,
+               $2,
+               $3,
+               ARRAY(
+                   SELECT timezone(
+                       'UTC',
+                       'epoch'::timestamp
+                           + make_interval(days => (t.ms / 86400000)::integer)
+                           + (t.ms % 86400000) * interval '1 millisecond'
+                   )
+                   FROM unnest($4::bigint[]) WITH ORDINALITY AS t (ms, position)
+                   ORDER BY t.position
+               ),
+               $5,
+               $6,
+               $7,
+               $8,
+               $9
+           )"#,
+        &ids,
+        &tenants,
+        &devices,
+        &sampled_ms,
+        &cpu,
+        &mem_used,
+        &mem_total,
+        &disk_used,
+        &disk_total,
+    )
+    .fetch_one(&db.pool)
+    .await?;
+
+    Ok(MetricSampleInsertReport {
+        inserted: non_negative_u32(row.inserted)?,
+        skipped_duplicate: non_negative_u32(row.skipped_duplicate)?,
+        skipped_inactive: non_negative_u32(row.skipped_inactive)?,
+        skipped_out_of_window: non_negative_u32(row.skipped_out_of_window)?,
+    })
+}
+
+/// MT-125.1, MT-125.2: idempotently rolls up at most `max_hours` (clamped to `0..=24`) dirty completed
+/// UTC hours from `app.metric_samples` into `app.metric_rollups` oldest-first across all tenants.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn rollup_metrics(db: &Db, max_hours: u32) -> Result<MetricRollupReport, Error> {
+    let clamped = i32::try_from(max_hours.min(METRIC_ROLLUP_HOURS_MAX)).unwrap_or(24);
+    let row = sqlx::query!(
+        r#"SELECT hours_rolled AS "hours_rolled!",
+                  rows_upserted AS "rows_upserted!",
+                  skipped_missing_partition AS "skipped_missing_partition!"
+           FROM app.x_rollup_metrics($1)"#,
+        clamped,
+    )
+    .fetch_one(&db.pool)
+    .await?;
+
+    Ok(MetricRollupReport {
+        hours_rolled: non_negative_u32(row.hours_rolled)?,
+        rows_upserted: non_negative_u32(row.rows_upserted)?,
+        skipped_missing_partition: non_negative_u32(row.skipped_missing_partition)?,
+    })
+}
+
+/// MT-124.2: read-only count of dirty completed UTC hours awaiting rollup in `app.metric_rollup_hours`.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn pending_metric_rollup_hours(db: &Db) -> Result<u64, Error> {
+    let count = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!"
+           FROM app.metric_rollup_hours
+           WHERE rolled_seq < dirty_seq
+             AND hour < date_trunc('hour', now(), 'UTC')"#
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    convert::unsigned(count)
 }
 
 /// MT-97, MT-111: deletes up to `limit` (at most [`OUTPUT_PURGE_BATCH`]) expired `job_output` rows across all

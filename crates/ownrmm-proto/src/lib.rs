@@ -31,6 +31,7 @@ pub mod job;
 pub mod json;
 pub mod limits;
 pub mod manifest;
+pub mod metrics;
 pub mod policy;
 pub mod policy_report;
 pub mod sign;

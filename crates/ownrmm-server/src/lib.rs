@@ -62,6 +62,7 @@ pub mod jobs;
 pub mod library;
 pub mod listener;
 pub mod log;
+pub mod metrics_maintenance;
 pub mod operators;
 pub mod password;
 pub mod policy;

@@ -341,8 +341,8 @@ fn mt_77_every_security_definer_function_is_on_the_list_and_built_as_mt_35_says(
             for keyword in ["update ", "insert into ", "delete from "] {
                 for (at, _) in lowered.match_indices(keyword) {
                     let before = lowered.get(..at).unwrap_or_default().trim_end();
-                    if before.ends_with("for") || before.ends_with("for no key") {
-                        continue; // FOR [NO KEY] UPDATE OF <alias>
+                    if before.ends_with("for") || before.ends_with("for no key") || before.ends_with("do") {
+                        continue; // FOR [NO KEY] UPDATE OF <alias> or ON CONFLICT ... DO UPDATE SET
                     }
                     let rest = lowered.get(at + keyword.len()..).unwrap_or_default().trim_start();
                     assert!(rest.starts_with("app."), "{function}: `{keyword}` names a table with no schema");
@@ -393,6 +393,23 @@ fn mt_78_the_web_role_cannot_rewrite_the_audit_log_run_ddl_or_become_the_owner()
         )
         .await;
         assert_eq!(grants, 4);
+
+        // MT-20, MT-124.1, MT-124.2: metric_samples is append-only (no UPDATE/DELETE); metric_rollups and
+        // metric_rollup_hours are read-only to the web role (written only by x_rollup_metrics /
+        // x_insert_metric_samples / x_roll_partitions).
+        for statement in [
+            "UPDATE app.metric_samples SET cpu_per_mille = 0",
+            "DELETE FROM app.metric_samples",
+            "INSERT INTO app.metric_rollups (id, tenant_id, device_id, hour, samples, cpu_per_mille_avg, cpu_per_mille_max, memory_used_bytes_avg, memory_used_bytes_max, memory_total_bytes, disk_used_bytes_max, disk_total_bytes) VALUES ('00000000-0000-4000-8000-000000000099', '00000001-0000-4000-8000-000000000001', '00000001-0000-4000-8000-000000000006', date_trunc('hour', now(), 'UTC'), 1, 1, 1, 1, 1, 1, 1, 1)",
+            "UPDATE app.metric_rollups SET samples = 1",
+            "DELETE FROM app.metric_rollups",
+            "INSERT INTO app.metric_rollup_hours (hour) VALUES (date_trunc('hour', now(), 'UTC'))",
+            "UPDATE app.metric_rollup_hours SET rolled_seq = dirty_seq",
+            "DELETE FROM app.metric_rollup_hours",
+        ] {
+            denied(exec(&mut web, statement).await, statement);
+            denied(super::in_tenant(&mut web, Some(&tenant), statement).await, statement);
+        }
 
         // MT-21: no DDL in schema app, of any kind.
         for statement in [

@@ -25,6 +25,7 @@ mod jobs;
 mod library;
 mod listen;
 pub mod maintenance;
+mod metrics;
 mod migrate;
 pub mod platform;
 mod policy;
@@ -74,6 +75,7 @@ pub use listen::{
     ACTIVE_FENCE_KEY_HI, ACTIVE_FENCE_KEY_LO, FenceAttempt, JOB_WAKE_CHANNEL, JobWakeListener,
     LISTENER_APPLICATION_NAME, WakeEvent,
 };
+pub use metrics::{METRIC_QUERY_LIMIT_MAX, StoredMetricRollup, StoredMetricSample};
 #[cfg(any(test, feature = "test-support"))]
 pub use migrate::migrate_up_to;
 pub use migrate::{

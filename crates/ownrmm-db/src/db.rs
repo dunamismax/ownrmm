@@ -172,6 +172,16 @@ impl Db {
                     WHERE n.nspname = 'app' AND c.relname = 'tenants' AND a.attname = 'policy_revision'
                       AND NOT a.attisdropped
                 )
+                AND to_regclass('app.metric_rollup_hours') IS NOT NULL
+                AND to_regprocedure('app.x_insert_metric_samples(uuid[],uuid[],uuid[],timestamptz[],integer[],bigint[],bigint[],bigint[],bigint[])') IS NOT NULL
+                AND to_regprocedure('app.x_rollup_metrics(integer)') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_constraint x
+                    JOIN pg_catalog.pg_class c ON c.oid = x.conrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'metric_samples'
+                      AND x.conname = 'metric_samples_tenant_device_time_key'
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

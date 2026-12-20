@@ -11,13 +11,16 @@ use crate::testing::run;
 use crate::{CreatedSite, Db, ErrorKind, Hold, NewDevice, NewJob, SITES_PER_TENANT, TenantScope};
 
 /// The tables on which the web role lacks UPDATE, or DELETE (MT-20): there the attempt is refused outright.
-const NO_UPDATE: &[&str] = &["audit_events", "device_inventory_history", "job_output"];
+const NO_UPDATE: &[&str] =
+    &["audit_events", "device_inventory_history", "job_output", "metric_rollups", "metric_samples"];
 const NO_DELETE: &[&str] = &[
     "audit_chain_heads",
     "audit_events",
     "device_keys",
     "enrollment_tokens",
     "job_output",
+    "metric_rollups",
+    "metric_samples",
     "tenant_script_versions",
     "tenant_settings",
     "tenants",

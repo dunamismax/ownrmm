@@ -1,0 +1,365 @@
+//! Metric partition lifecycle and hourly rollup worker (`P2.6a`; `docs/spec/multi-tenancy.md`,
+//! `MT-23`, `MT-84`, `MT-124`, `MT-125`, `MT-126`; `Q-12`, `Q-41`).
+//!
+//! One sequential background task (`ServerMode::Active` only; never started in `ServerMode::Candidate`)
+//! uses at most one pool connection at a time (`MT-23`, `Q-15`):
+//! - At startup (bounded by `Bounds::health_timeout` before serving listeners when the database is up,
+//!   retried with bounded backoff inside the background task when deferred) and every
+//!   `Bounds::partition_roll_interval` (24 hours), runs a full maintenance pass:
+//!   1. `cross_tenant::roll_partitions(&db)` — creates upcoming/current partitions plus any missing
+//!      non-expired `metric_rollups_YYYYMM` partition needed by dirty hours, while deferring drops of
+//!      expiring `metric_samples` partitions that still hold unrolled data.
+//!   2. Drains `cross_tenant::rollup_metrics(&db, bounds.metric_rollup_hours_per_call)` in bounded
+//!      batches oldest-first until clean or capped.
+//!   3. Re-calls `cross_tenant::roll_partitions(&db)` when any hours were rolled up or any missing
+//!      target partition was observed, immediately dropping deferred expiring `metric_samples`
+//!      partitions now that their rollups have committed.
+//! - Every `Bounds::metric_rollup_interval` (15 minutes), drains due completed hourly rollups
+//!   (escalating to a full pass if a missing target rollup partition is encountered).
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ownrmm_db::cross_tenant;
+use ownrmm_proto::metrics::METRIC_ROLLUP_HOURS_MAX;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::log::Value as Logged;
+use crate::state::{AppState, Shared};
+
+/// Summary of one maintenance pass (`MT-126.2`, `MT-126.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MaintenancePassReport {
+    /// Partitions created or dropped by the initial `app.x_roll_partitions()` call.
+    pub partitions_changed: u32,
+    /// Completed UTC hours rolled up across all batches in this pass.
+    pub hours_rolled: u32,
+    /// Metric rollup rows inserted or updated across all batches in this pass.
+    pub rows_upserted: u32,
+    /// Dirty completed hours skipped because their target `app.metric_rollups_YYYYMM` partition was missing.
+    pub skipped_missing_partition: u32,
+    /// Partitions created or dropped by the post-rollup `app.x_roll_partitions()` call.
+    pub deferred_drop_changed: u32,
+    /// `true` when the pass hit `Bounds::metric_rollup_max_batches_per_pass` cleanly with more hours due.
+    pub truncated: bool,
+    /// `true` when shutdown was signaled before the pass completed.
+    pub stopped: bool,
+}
+
+/// Process-wide coordinator for metric partition rolling and hourly rollups (`MT-126`).
+pub struct MetricsMaintenance {
+    initial_roll_done: AtomicBool,
+    daily_passes_completed: AtomicU64,
+    rollup_passes_completed: AtomicU64,
+}
+
+impl fmt::Debug for MetricsMaintenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetricsMaintenance")
+            .field("initial_roll_done", &self.initial_roll_done.load(Ordering::Acquire))
+            .field("daily_passes_completed", &self.daily_passes_completed.load(Ordering::Acquire))
+            .field("rollup_passes_completed", &self.rollup_passes_completed.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl MetricsMaintenance {
+    /// Creates initial maintenance coordinator state.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            initial_roll_done: AtomicBool::new(false),
+            daily_passes_completed: AtomicU64::new(0),
+            rollup_passes_completed: AtomicU64::new(0),
+        })
+    }
+
+    /// Whether `app.x_roll_partitions()` has succeeded at least once since process start.
+    #[must_use]
+    pub fn is_initial_roll_done(&self) -> bool {
+        self.initial_roll_done.load(Ordering::Acquire)
+    }
+
+    /// Marks the initial startup partition roll complete.
+    pub(crate) fn mark_initial_roll_done(&self) {
+        self.initial_roll_done.store(true, Ordering::Release);
+    }
+
+    /// Number of completed full (startup/daily) maintenance passes since process start.
+    #[must_use]
+    pub fn daily_passes_completed(&self) -> u64 {
+        self.daily_passes_completed.load(Ordering::Acquire)
+    }
+
+    /// Number of completed rollup passes since process start.
+    #[must_use]
+    pub fn rollup_passes_completed(&self) -> u64 {
+        self.rollup_passes_completed.load(Ordering::Acquire)
+    }
+}
+
+/// Runs the pre-listener active-startup `app.x_roll_partitions()` call (`MT-126.2`).
+///
+/// # Errors
+///
+/// A database error from `app.x_roll_partitions()`.
+pub(crate) async fn run_startup_roll(state: &Shared) -> Result<u32, ownrmm_db::Error> {
+    let changed = cross_tenant::roll_partitions(&state.db).await?;
+    state.metrics_maintenance.mark_initial_roll_done();
+    Ok(changed)
+}
+
+async fn drain_rollup_batches(
+    state: &Shared,
+    stop: &watch::Receiver<bool>,
+) -> Result<(u32, u32, u32, bool, bool), ownrmm_db::Error> {
+    let hours_per_call = state.bounds.metric_rollup_hours_per_call.clamp(1, METRIC_ROLLUP_HOURS_MAX);
+    let max_batches = state.bounds.metric_rollup_max_batches_per_pass.max(1);
+    let mut total_hours = 0u32;
+    let mut total_rows = 0u32;
+    let mut total_missing = 0u32;
+
+    for batch_idx in 0..max_batches {
+        if *stop.borrow() {
+            return Ok((total_hours, total_rows, total_missing, false, true));
+        }
+        let rep = cross_tenant::rollup_metrics(&state.db, hours_per_call).await?;
+        total_hours = total_hours.saturating_add(rep.hours_rolled);
+        total_rows = total_rows.saturating_add(rep.rows_upserted);
+        total_missing = total_missing.saturating_add(rep.skipped_missing_partition);
+
+        // Break immediately when drained or blocked by missing target partitions (MT-126.2).
+        if rep.hours_rolled < hours_per_call || rep.skipped_missing_partition > 0 {
+            return Ok((total_hours, total_rows, total_missing, false, false));
+        }
+        if batch_idx + 1 == max_batches {
+            return Ok((total_hours, total_rows, total_missing, true, false));
+        }
+    }
+    Ok((total_hours, total_rows, total_missing, false, false))
+}
+
+/// Executes one full maintenance pass: `roll_partitions` -> bounded `rollup_metrics` -> post-rollup
+/// `roll_partitions` when rollups ran or missing partitions were observed (`MT-126.2`).
+///
+/// # Errors
+///
+/// A database error from `roll_partitions` or `rollup_metrics`.
+pub(crate) async fn run_full_maintenance_pass(
+    state: &Shared,
+    stop: &watch::Receiver<bool>,
+) -> Result<MaintenancePassReport, ownrmm_db::Error> {
+    if *stop.borrow() {
+        return Ok(MaintenancePassReport { stopped: true, ..MaintenancePassReport::default() });
+    }
+
+    let partitions_changed = cross_tenant::roll_partitions(&state.db).await?;
+    state.metrics_maintenance.mark_initial_roll_done();
+
+    let (hours_rolled, rows_upserted, skipped_missing_partition, truncated, stopped) =
+        drain_rollup_batches(state, stop).await?;
+
+    let mut deferred_drop_changed = 0u32;
+    if !stopped && (hours_rolled > 0 || skipped_missing_partition > 0) {
+        deferred_drop_changed = cross_tenant::roll_partitions(&state.db).await?;
+    }
+
+    if !stopped {
+        state.metrics_maintenance.daily_passes_completed.fetch_add(1, Ordering::AcqRel);
+        state.metrics_maintenance.rollup_passes_completed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    if partitions_changed > 0 || deferred_drop_changed > 0 || hours_rolled > 0 || skipped_missing_partition > 0 {
+        state.log.info(
+            "metrics_maintenance_pass",
+            &[
+                ("partitions_changed", Logged::Number(u64::from(partitions_changed + deferred_drop_changed))),
+                ("hours_rolled", Logged::Number(u64::from(hours_rolled))),
+                ("rows_upserted", Logged::Number(u64::from(rows_upserted))),
+                ("skipped_missing_partition", Logged::Number(u64::from(skipped_missing_partition))),
+            ],
+        );
+    }
+
+    Ok(MaintenancePassReport {
+        partitions_changed,
+        hours_rolled,
+        rows_upserted,
+        skipped_missing_partition,
+        deferred_drop_changed,
+        truncated,
+        stopped,
+    })
+}
+
+/// Executes one periodic rollup pass, escalating to a full pass if any target rollup partition is missing
+/// (`MT-126.3`).
+///
+/// # Errors
+///
+/// A database error from `rollup_metrics` or escalated `roll_partitions`.
+pub(crate) async fn run_rollup_only_pass(
+    state: &Shared,
+    stop: &watch::Receiver<bool>,
+) -> Result<MaintenancePassReport, ownrmm_db::Error> {
+    if *stop.borrow() {
+        return Ok(MaintenancePassReport { stopped: true, ..MaintenancePassReport::default() });
+    }
+
+    let (hours_rolled, rows_upserted, skipped_missing_partition, truncated, stopped) =
+        drain_rollup_batches(state, stop).await?;
+    if !stopped && skipped_missing_partition > 0 {
+        return run_full_maintenance_pass(state, stop).await;
+    }
+
+    if !stopped {
+        state.metrics_maintenance.rollup_passes_completed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    if hours_rolled > 0 {
+        state.log.info(
+            "metrics_rollup_pass",
+            &[
+                ("hours_rolled", Logged::Number(u64::from(hours_rolled))),
+                ("rows_upserted", Logged::Number(u64::from(rows_upserted))),
+            ],
+        );
+    }
+
+    Ok(MaintenancePassReport {
+        partitions_changed: 0,
+        hours_rolled,
+        rows_upserted,
+        skipped_missing_partition,
+        deferred_drop_changed: 0,
+        truncated,
+        stopped,
+    })
+}
+
+/// Runs the active server's sequential metric partition and rollup loop until `stop` becomes `true`
+/// (`MT-126.1` to `MT-126.3`).
+pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
+    let shared = &state.0;
+    let initial_backoff = shared.bounds.job_listen_reconnect_initial;
+    let max_backoff = shared.bounds.metric_rollup_interval.max(initial_backoff);
+    let mut backoff = initial_backoff;
+
+    // Startup full maintenance pass (retries with bounded backoff if DB was unavailable at startup).
+    let mut next_daily = Instant::now();
+    let mut next_rollup = Instant::now();
+    let mut pending_post_catchup_drop = false;
+
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+
+        let now = Instant::now();
+        let due_daily = now >= next_daily;
+        let due_rollup = now >= next_rollup;
+
+        if due_daily || due_rollup {
+            let stop_for_pass = stop.clone();
+            let result = tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+                res = async {
+                    if due_daily {
+                        run_full_maintenance_pass(shared, &stop_for_pass).await
+                    } else {
+                        run_rollup_only_pass(shared, &stop_for_pass).await
+                    }
+                } => res,
+            };
+
+            match result {
+                Ok(report) => {
+                    if report.stopped || *stop.borrow() {
+                        return;
+                    }
+                    backoff = initial_backoff;
+                    let after = Instant::now();
+                    if due_daily {
+                        next_daily = after + shared.bounds.partition_roll_interval;
+                    }
+                    next_rollup = after + shared.bounds.metric_rollup_interval;
+
+                    // Continue draining cleanly if a catch-up pass hit the batch cap with real progress
+                    // and no missing-partition stall (MT-126.2). Remember to re-run roll_partitions
+                    // once a truncated daily catch-up finishes so deferred expiring drops complete at once.
+                    if report.truncated && report.hours_rolled > 0 && report.skipped_missing_partition == 0 {
+                        if due_daily {
+                            pending_post_catchup_drop = true;
+                        }
+                        tokio::task::yield_now().await;
+                        next_rollup = Instant::now();
+                        continue;
+                    }
+                    if pending_post_catchup_drop && report.skipped_missing_partition == 0 {
+                        pending_post_catchup_drop = false;
+                        let drop_res = tokio::select! {
+                            biased;
+                            changed = stop.changed() => {
+                                if changed.is_err() || *stop.borrow() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            res = cross_tenant::roll_partitions(&shared.db) => res,
+                        };
+                        if let Err(error) = drop_res {
+                            shared.log.warn(
+                                "metrics_maintenance_failed",
+                                &[
+                                    ("kind", Logged::Text(&format!("{:?}", error.kind()))),
+                                    ("daily", Logged::Text("true")),
+                                ],
+                            );
+                            next_daily = Instant::now() + backoff;
+                            backoff = backoff.saturating_mul(2).min(max_backoff);
+                        }
+                    }
+                }
+                Err(error) => {
+                    shared.log.warn(
+                        "metrics_maintenance_failed",
+                        &[
+                            ("kind", Logged::Text(&format!("{:?}", error.kind()))),
+                            ("daily", Logged::Text(if due_daily { "true" } else { "false" })),
+                        ],
+                    );
+                    let retry_at = Instant::now() + backoff;
+                    if due_daily {
+                        // Retry failed daily roll after bounded backoff (<= metric_rollup_interval) rather
+                        // than waiting another 24 hours (MT-126.2).
+                        next_daily = retry_at;
+                    } else {
+                        next_rollup = retry_at;
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+            }
+        }
+
+        let next_tick = next_daily.min(next_rollup);
+        let sleep = tokio::time::sleep_until(next_tick);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+            () = &mut sleep => {}
+        }
+    }
+}

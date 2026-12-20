@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT inserted AS \"inserted!\",\n                  skipped_duplicate AS \"skipped_duplicate!\",\n                  skipped_inactive AS \"skipped_inactive!\",\n                  skipped_out_of_window AS \"skipped_out_of_window!\"\n           FROM app.x_insert_metric_samples(\n               $1,\n               $2,\n               $3,\n               ARRAY(\n                   SELECT timezone(\n                       'UTC',\n                       'epoch'::timestamp\n                           + make_interval(days => (t.ms / 86400000)::integer)\n                           + (t.ms % 86400000) * interval '1 millisecond'\n                   )\n                   FROM unnest($4::bigint[]) WITH ORDINALITY AS t (ms, position)\n                   ORDER BY t.position\n               ),\n               $5,\n               $6,\n               $7,\n               $8,\n               $9\n           )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "inserted!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "skipped_duplicate!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "skipped_inactive!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "skipped_out_of_window!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Int8Array",
+        "Int4Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b940a3debc8c1bcc724c83b7b83dc37b10d41d2839477842e1e762a2c9f1ce35"
+}

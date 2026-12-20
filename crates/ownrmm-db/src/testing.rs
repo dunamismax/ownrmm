@@ -714,6 +714,183 @@ impl TestDatabase {
         }
     }
 
+    /// Returns the database clock's current UTC day start in Unix milliseconds (`P2.6a` server tests).
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn utc_today_start_ms(&self) -> u64 {
+        let mut connection = self.connect_as_superuser(true).await;
+        let result: Result<i64, sqlx::Error> = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM ((now() AT TIME ZONE 'UTC')::date::timestamp AT TIME ZONE 'UTC')) * 1000)::bigint",
+        )
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match result {
+            Ok(ms) => match u64::try_from(ms) {
+                Ok(val) => val,
+                Err(_) => panic!("utc_today_start_ms returned negative timestamp {ms}"),
+            },
+            Err(error) => panic!("utc_today_start_ms failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Creates `app.metric_samples_YYYYMMDD` for `(today + offset_days)` as `<db>_owner` with RLS and
+    /// `REVOKE ALL` from `<db>_web` (`MT-84`, `P2.6a` server tests).
+    ///
+    /// # Panics
+    ///
+    /// If DDL fails.
+    pub async fn create_metric_sample_partition_offset(&self, offset_days: i32) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let owner = format!("{}_owner", self.name);
+        let web = format!("{}_web", self.name);
+        let sql = format!(
+            "SET ROLE {owner};
+             DO $do$
+             DECLARE
+                 d date := (now() AT TIME ZONE 'UTC')::date + ({offset_days});
+                 p name := 'metric_samples_' || to_char(d, 'YYYYMMDD');
+             BEGIN
+                 IF to_regclass(format('app.%I', p)) IS NULL THEN
+                     EXECUTE format(
+                         'CREATE TABLE app.%I PARTITION OF app.metric_samples FOR VALUES FROM (%L) TO (%L)',
+                         p, d::timestamp AT TIME ZONE 'UTC', (d + 1)::timestamp AT TIME ZONE 'UTC'
+                     );
+                     EXECUTE format('ALTER TABLE app.%I ENABLE ROW LEVEL SECURITY', p);
+                     EXECUTE format(
+                         'CREATE POLICY tenant_isolation ON app.%I FOR ALL TO {web} '
+                         'USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant())',
+                         p
+                     );
+                     EXECUTE format('REVOKE ALL ON app.%I FROM {web}', p);
+                 END IF;
+             END
+             $do$;
+             RESET ROLE;"
+        );
+        let result = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut connection).await;
+        let _ = connection.close().await;
+        if let Err(error) = result {
+            panic!("create sample partition failed: {}", crate::Error::from(error));
+        }
+    }
+
+    /// Detaches and drops `app.metric_samples_YYYYMMDD` for `(today + offset_days)` if present.
+    ///
+    /// # Panics
+    ///
+    /// If DDL fails.
+    pub async fn drop_metric_sample_partition_offset(&self, offset_days: i32) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let owner = format!("{}_owner", self.name);
+        let sql = format!(
+            "SET ROLE {owner};
+             DO $do$
+             DECLARE
+                 d date := (now() AT TIME ZONE 'UTC')::date + ({offset_days});
+                 p name := 'metric_samples_' || to_char(d, 'YYYYMMDD');
+             BEGIN
+                 IF to_regclass(format('app.%I', p)) IS NOT NULL THEN
+                     EXECUTE format('ALTER TABLE app.metric_samples DETACH PARTITION app.%I', p);
+                     EXECUTE format('DROP TABLE app.%I', p);
+                 END IF;
+             END
+             $do$;
+             RESET ROLE;"
+        );
+        let result = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut connection).await;
+        let _ = connection.close().await;
+        if let Err(error) = result {
+            panic!("drop sample partition failed: {}", crate::Error::from(error));
+        }
+    }
+
+    /// Detaches and drops `app.metric_rollups_YYYYMM` for `(this_month + offset_months)` if present.
+    ///
+    /// # Panics
+    ///
+    /// If DDL fails.
+    pub async fn drop_metric_rollup_partition_offset(&self, offset_months: i32) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let owner = format!("{}_owner", self.name);
+        let sql = format!(
+            "SET ROLE {owner};
+             DO $do$
+             DECLARE
+                 m date := (date_trunc('month', now() AT TIME ZONE 'UTC') + make_interval(months => {offset_months}))::date;
+                 p name := 'metric_rollups_' || to_char(m, 'YYYYMM');
+             BEGIN
+                 IF to_regclass(format('app.%I', p)) IS NOT NULL THEN
+                     EXECUTE format('ALTER TABLE app.metric_rollups DETACH PARTITION app.%I', p);
+                     EXECUTE format('DROP TABLE app.%I', p);
+                 END IF;
+             END
+             $do$;
+             RESET ROLE;"
+        );
+        let result = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut connection).await;
+        let _ = connection.close().await;
+        if let Err(error) = result {
+            panic!("drop rollup partition failed: {}", crate::Error::from(error));
+        }
+    }
+
+    /// Returns whether `app.metric_samples_YYYYMMDD` for `(today + offset_days)` is currently attached.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn metric_sample_partition_exists_offset(&self, offset_days: i32) -> bool {
+        let mut connection = self.connect_as_superuser(true).await;
+        let result: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_inherits i
+                 JOIN pg_class c ON c.oid = i.inhrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE i.inhparent = 'app.metric_samples'::regclass
+                   AND n.nspname = 'app'
+                   AND c.relname = 'metric_samples_' || to_char((now() AT TIME ZONE 'UTC')::date + $1, 'YYYYMMDD')
+             )",
+        )
+        .bind(offset_days)
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match result {
+            Ok(exists) => exists,
+            Err(error) => panic!("check sample partition failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Returns whether `app.metric_rollups_YYYYMM` for `(this_month + offset_months)` is currently attached.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn metric_rollup_partition_exists_offset(&self, offset_months: i32) -> bool {
+        let mut connection = self.connect_as_superuser(true).await;
+        let result: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_inherits i
+                 JOIN pg_class c ON c.oid = i.inhrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE i.inhparent = 'app.metric_rollups'::regclass
+                   AND n.nspname = 'app'
+                   AND c.relname = 'metric_rollups_' || to_char((date_trunc('month', now() AT TIME ZONE 'UTC') + make_interval(months => $1))::date, 'YYYYMM')
+             )",
+        )
+        .bind(offset_months)
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match result {
+            Ok(exists) => exists,
+            Err(error) => panic!("check rollup partition failed: {}", crate::Error::from(error)),
+        }
+    }
+
     /// A pool as a role that has the web role's grants and `BYPASSRLS`, so that only a statement's own tenant
     /// condition holds it (MT-27, MT-75). The role exists in tests alone.
     #[cfg(test)]

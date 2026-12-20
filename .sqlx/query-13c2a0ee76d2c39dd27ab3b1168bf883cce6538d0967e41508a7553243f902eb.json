@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\n           FROM app.metric_rollup_hours\n           WHERE rolled_seq < dirty_seq\n             AND hour < date_trunc('hour', now(), 'UTC')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "13c2a0ee76d2c39dd27ab3b1168bf883cce6538d0967e41508a7553243f902eb"
+}
