@@ -1,24 +1,40 @@
-//! Strictly read-only native Windows Microsoft Defender observation (`P2.2b`, `DF-1` to `DF-63`,
-//! `PR-67`, `PR-96`, §11 items 1–13).
+//! Native Windows Microsoft Defender observation and Family 1 enforcement (`P2.2b`, `P2.2c`, `DF-1` to
+//! `DF-63`, `PR-67`, `PR-96`, §11 items 1–13).
 //!
 //! Combines:
 //! 1. Bounded-thread WMI reads of `MSFT_MpComputerStatus`, `MSFT_MpPreference`, and `MSFT_MpPreference`
 //!    schema introspection (`GetObject` + `GetNames` + `GetMethod`) under `RPC_C_AUTHN_LEVEL_PKT_PRIVACY`.
-//! 2. Documented Windows Security Center COM enumeration (`IWSCProductList`) via `ole32.dll`
+//! 2. Bounded-thread COM `IWbemServices::ExecMethod` writes to `MSFT_MpPreference.Set` for Family 1 scalar
+//!    settings (`DF-5`, `DF-10`, `DF-19`, `DF-38`, §11 items 1–2) — never writing Tamper Protection (`DF-4`).
+//! 3. Documented Windows Security Center COM enumeration (`IWSCProductList`) via `ole32.dll`
 //!    `CoCreateInstance` (never statically importing `wscapi.dll`, §11 item 12).
-//! 3. Read-only `HKLM` registry inspection of every `WindowsDefender.admx` (`DF-40`) GPO key/value,
-//!    `Policy Manager` MDM governance values (`HideExclusionsFromLocalAdmins`, `DisableLocalAdminMerge`),
+//! 4. Read-only `HKLM` registry inspection of every `WindowsDefender.admx` (`DF-40`) GPO key/value,
+//!    `Policy Manager` MDM governance & setting values (`DF-36`, `DF-37`, `DF-39` check 5),
 //!    `ManagedDefenderProductType`, `DisableAntiSpyware`, and `ForceDefenderPassiveMode`.
-//!
-//! Zero writes occur anywhere in this module (`DF-4`, `DF-13`).
 
-use ownrmm_agent_core::defender::{DefenderObservationSnapshot, GpoRegistrySnapshot};
+use std::fs;
+use std::path::Path;
+
+use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
+use ownrmm_agent_core::defender::{
+    DefenderBackend, DefenderEnforcementState, DefenderObservationContext, DefenderObservationSnapshot,
+    DefenderScalarWrite, DefenderWriteError, GpoRegistrySnapshot, MAX_ENFORCEMENT_STATE_BYTES, RawDefenderPreferences,
+    RawDefenderStatus, compile_local_defender_policy, encode_report_canonical_json, enforce_defender_family1,
+};
 use ownrmm_proto::channel::Capability;
+use ownrmm_proto::encoding::Id;
+use ownrmm_proto::inventory::InventoryTimeSource;
+use ownrmm_proto::policy::{CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
 
-use super::registry::{enum_hklm_value_names, hklm_value_exists, open_hklm_readonly, read_hklm_u32, read_key_u32};
+use super::acl::is_current_process_local_system;
+use super::inspect::{current_pid, process_session_id};
+use super::registry::{
+    enum_hklm_value_names, hklm_value_exists, key_value_exists, open_hklm_readonly, read_hklm_u32, read_key_u32,
+};
 use super::wmi::{
-    DEFAULT_WMI_TIMEOUT, DEFENDER_WMI_TIMEOUT, WmiError, probe_defender_modern_schema, query_defender_wmi_readonly,
-    query_wsc_antivirus_products,
+    DEFAULT_WMI_TIMEOUT, DEFENDER_WMI_TIMEOUT, WmiError, WmiScalarInput, exec_defender_preference_set,
+    probe_defender_modern_schema, query_defender_preferences_only, query_defender_status_only,
+    query_defender_wmi_readonly, query_wsc_antivirus_products,
 };
 
 /// Maximum GPO list entries enumerated per registry exclusion/ASR subkey (`DF-40`, `DF-59`).
@@ -105,6 +121,26 @@ pub fn collect_defender_registry() -> GpoRegistrySnapshot {
     if let Ok(Some(pm)) = open_hklm_readonly(DEFENDER_POLICY_MANAGER_KEY) {
         snap.disable_local_admin_merge_mdm = read_key_u32(&pm, "DisableLocalAdminMerge").ok().flatten();
         snap.hide_exclusions_from_local_admins_mdm = read_key_u32(&pm, "HideExclusionsFromLocalAdmins").ok().flatten();
+        // `DF-39` check 5 / `DF-40`: inspect explicit named values under `Policy Manager` (never bare key
+        // existence, since clean Windows 10/11 ship an empty `Policy Manager` key).
+        let mdm_checks: [(&str, &[&str]); 11] = [
+            ("realtime_protection", &["AllowRealtimeMonitoring", "DisableRealtimeMonitoring"]),
+            ("behavior_monitoring", &["AllowBehaviorMonitoring", "DisableBehaviorMonitoring"]),
+            ("ioav_protection", &["AllowIOAVProtection", "DisableIOAVProtection"]),
+            ("script_scanning", &["AllowScriptScanning", "DisableScriptScanning"]),
+            ("network_protection", &["EnableNetworkProtection", "AllowNetworkProtectionOnWinServer"]),
+            ("pua_protection", &["PUAProtection"]),
+            ("cloud_protection", &["AllowCloudProtection", "MAPSReporting", "SpynetReporting"]),
+            ("block_at_first_sight", &["DisableBlockAtFirstSeen"]),
+            ("sample_submission", &["SubmitSamplesConsent"]),
+            ("cloud_block_level", &["CloudBlockLevel", "MpCloudBlockLevel"]),
+            ("cloud_extended_timeout_s", &["CloudExtendedTimeout", "MpBafsExtendedTimeout"]),
+        ];
+        for (setting_key, value_names) in mdm_checks {
+            if value_names.iter().any(|&v| key_value_exists(&pm, v).unwrap_or(false)) {
+                snap.mdm_policy_manager_settings.insert(setting_key.to_owned());
+            }
+        }
     }
 
     if let Ok(Some(rtp)) = open_hklm_readonly(DEFENDER_POLICY_RTP_KEY) {
@@ -183,4 +219,204 @@ pub fn observe_windows_defender() -> DefenderObservationSnapshot {
         preferences: wmi_bundle.preferences,
         registry,
     }
+}
+
+/// Native Windows [`DefenderBackend`] backed by COM WMI `MSFT_MpPreference.Set` (`P2.2c`, `DF-5`, `DF-10`,
+/// `DF-38`, §11 items 1–2).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowsDefenderBackend;
+
+impl DefenderBackend for WindowsDefenderBackend {
+    fn observe_defender(&self) -> DefenderObservationSnapshot {
+        observe_windows_defender()
+    }
+
+    fn read_defender_status(&self) -> Result<RawDefenderStatus, String> {
+        query_defender_status_only(DEFENDER_WMI_TIMEOUT)
+    }
+
+    fn read_defender_preferences(&self) -> Result<RawDefenderPreferences, String> {
+        query_defender_preferences_only(DEFENDER_WMI_TIMEOUT)
+    }
+
+    fn write_defender_scalar(&mut self, write: &DefenderScalarWrite) -> Result<(), DefenderWriteError> {
+        let mut params: Vec<(&'static str, WmiScalarInput)> = Vec::with_capacity(2);
+        match *write {
+            DefenderScalarWrite::RealtimeProtection(t) => {
+                params.push(("DisableRealtimeMonitoring", WmiScalarInput::Bool(t == Toggle::Off)));
+            }
+            DefenderScalarWrite::BehaviorMonitoring(t) => {
+                params.push(("DisableBehaviorMonitoring", WmiScalarInput::Bool(t == Toggle::Off)));
+            }
+            DefenderScalarWrite::IoavProtection(t) => {
+                params.push(("DisableIOAVProtection", WmiScalarInput::Bool(t == Toggle::Off)));
+            }
+            DefenderScalarWrite::ScriptScanning(t) => {
+                params.push(("DisableScriptScanning", WmiScalarInput::Bool(t == Toggle::Off)));
+            }
+            DefenderScalarWrite::NetworkProtection { mode, allow_on_win_server } => {
+                if let Some(allow) = allow_on_win_server {
+                    params.push(("AllowNetworkProtectionOnWinServer", WmiScalarInput::Bool(allow)));
+                }
+                if let Some(m) = mode {
+                    let code = match m {
+                        ProtectionMode::Off => 0,
+                        ProtectionMode::Block => 1,
+                        ProtectionMode::Audit => 2,
+                    };
+                    params.push(("EnableNetworkProtection", WmiScalarInput::U32(code)));
+                }
+            }
+            DefenderScalarWrite::PuaProtection(m) => {
+                let code = match m {
+                    ProtectionMode::Off => 0,
+                    ProtectionMode::Block => 1,
+                    ProtectionMode::Audit => 2,
+                };
+                params.push(("PUAProtection", WmiScalarInput::U32(code)));
+            }
+            DefenderScalarWrite::CloudProtection(t) => {
+                let code = match t {
+                    Toggle::Off => 0,
+                    Toggle::On => 2,
+                };
+                params.push(("MAPSReporting", WmiScalarInput::U32(code)));
+            }
+            DefenderScalarWrite::BlockAtFirstSight(t) => {
+                params.push(("DisableBlockAtFirstSeen", WmiScalarInput::Bool(t == Toggle::Off)));
+            }
+            DefenderScalarWrite::SampleSubmission(s) => {
+                let code = match s {
+                    SampleSubmission::Prompt => 0,
+                    SampleSubmission::Safe => 1,
+                    SampleSubmission::Never => 2,
+                    SampleSubmission::All => 3,
+                };
+                params.push(("SubmitSamplesConsent", WmiScalarInput::U32(code)));
+            }
+            DefenderScalarWrite::CloudBlockLevel(c) => {
+                let code = match c {
+                    CloudBlockLevel::Default => 0,
+                    CloudBlockLevel::High => 2,
+                    CloudBlockLevel::HighPlus => 4,
+                    CloudBlockLevel::ZeroTolerance => 6,
+                };
+                params.push(("CloudBlockLevel", WmiScalarInput::U32(code)));
+            }
+            DefenderScalarWrite::CloudExtendedTimeoutS(secs) => {
+                let clamped = u32::try_from(secs).unwrap_or(50);
+                params.push(("CloudExtendedTimeout", WmiScalarInput::U32(clamped)));
+            }
+        }
+
+        exec_defender_preference_set(&params, DEFENDER_WMI_TIMEOUT).map_err(|err| match err {
+            WmiError::TimedOut => DefenderWriteError::TimedOut,
+            WmiError::AccessDenied => DefenderWriteError::AccessDenied,
+            other => DefenderWriteError::Failed(other.detail("MSFT_MpPreference.Set")),
+        })
+    }
+}
+
+/// Output of one lab-only Family 1 enforcement verification run (`verify-defender-family1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderFamily1VerifyOutput {
+    /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Number of `MSFT_MpPreference.Set` calls attempted.
+    pub writes_attempted: u32,
+    /// Settings repaired and verified by read-back (`DF-38`, `DF-53`).
+    pub settings_repaired: Vec<String>,
+    /// Settings skipped with zero writes under `DF-41` / `DF-53` suppression.
+    pub settings_suppressed_no_write: Vec<String>,
+    /// Settings whose write returned `S_OK` but did not hold, with classified owner (`DF-38`, `DF-39`).
+    pub settings_failed_readback: Vec<(String, String)>,
+    /// Settings whose write or read-back returned a WMI error (`DF-10`, `DF-51`).
+    pub write_errors: Vec<(String, String)>,
+    /// Whether the cycle aborted under section 8 after 2 consecutive failures (`DF-51`).
+    pub aborted_defender_inactive: bool,
+    /// Canonical JSON of the validated `PR-173` `policy.report` frame.
+    pub report_json: String,
+}
+
+/// Runs one Family 1 Defender enforcement cycle on a disposable lab VM (`P2.2c`).
+///
+/// Requires `OWNRMM_LAB_DEFENDER_WRITE=1` in the environment (in addition to the CLI's
+/// `--i-am-a-disposable-lab-vm` flag) so no developer machine or CI runner can ever mutate Defender state
+/// accidentally.
+pub fn verify_defender_family1_lab(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+        return Err(
+            "refusing to write Defender preferences without OWNRMM_LAB_DEFENDER_WRITE=1 on a disposable lab VM"
+                .to_owned(),
+        );
+    }
+
+    let policy_bytes = match policy_json_path {
+        Some(p) => Some(fs::read(p).map_err(|e| format!("failed to read --policy-json file: {e}"))?),
+        None => None,
+    };
+    let compiled = compile_local_defender_policy(policy_bytes.as_deref())?;
+
+    let mut state = match state_file_path {
+        Some(p) if p.exists() => {
+            let raw = fs::read(p).map_err(|e| format!("failed to read --state-file: {e}"))?;
+            if raw.len() > MAX_ENFORCEMENT_STATE_BYTES {
+                return Err("state file exceeds 64 KiB cap".to_owned());
+            }
+            DefenderEnforcementState::from_bytes(&raw)?
+        }
+        _ => DefenderEnforcementState::default(),
+    };
+
+    let os_info = super::inventory::read_windows_hello_os_info();
+    let capabilities = super::inventory::probe_windows_capabilities(None, None);
+    let profile = ownrmm_agent_core::defender::DeviceProfile::from_hello(&os_info, &capabilities);
+    let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+    let uptime_ms = super::driver::WindowsMonotonicClock.now_ms();
+    let report_id = Id::parse("00000000-0000-0000-0000-000000000022").map_err(|e| format!("report id: {e}"))?;
+    let ctx = DefenderObservationContext::read_only(
+        report_id,
+        1,
+        now_utc_ms,
+        InventoryTimeSource::DeviceWallClock,
+        uptime_ms,
+    );
+
+    let mut backend = WindowsDefenderBackend;
+    let outcome = enforce_defender_family1(
+        &mut backend,
+        &compiled.settings,
+        compiled.sha256,
+        compiled.schema_version,
+        &profile,
+        &ctx,
+        &mut state,
+    )?;
+
+    if let Some(p) = state_file_path {
+        let encoded = state.to_canonical_bytes()?;
+        fs::write(p, encoded).map_err(|e| format!("failed to persist --state-file: {e}"))?;
+    }
+
+    let report_json = encode_report_canonical_json(&outcome.evaluation.report)?;
+    Ok(DefenderFamily1VerifyOutput {
+        running_as_system: is_current_process_local_system().unwrap_or(false),
+        session_id: process_session_id(current_pid()).unwrap_or(u32::MAX),
+        writes_attempted: outcome.writes_attempted,
+        settings_repaired: outcome.settings_repaired,
+        settings_suppressed_no_write: outcome.settings_suppressed_no_write,
+        settings_failed_readback: outcome
+            .settings_failed_readback
+            .into_iter()
+            .map(|(k, owner)| (k, owner.as_str().to_owned()))
+            .collect(),
+        write_errors: outcome.write_errors,
+        aborted_defender_inactive: outcome.aborted_defender_inactive,
+        report_json,
+    })
 }

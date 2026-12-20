@@ -4,7 +4,7 @@
 //! Allows the entire [`crate::agent::AgentLoop`] and durable cache to run on any operating system without
 //! privilege, without real wall-clock sleeps, and with deterministic fault injection at every write boundary.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,17 +25,20 @@ use ownrmm_proto::inventory::{
     UnloadedProfilesSummary, VolumeInfo, Windows11Checks, Windows11Readiness,
 };
 use ownrmm_proto::job::Interpreter;
-use ownrmm_proto::policy::{ASR_RULES, AsrRuleMode};
+use ownrmm_proto::policy::{ASR_RULES, AsrRuleMode, CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
 use ownrmm_proto::policy_report::{AntivirusRegistrationState, RegisteredAntivirus};
 use ownrmm_proto::sign::SigningKey;
 
 use crate::agent::{ChannelEvent, ChannelSession, ChannelTransport, OpenedChannel};
 use crate::clock::{MonotonicClock, RandomError, RandomSource, ServerTimeEstimator, WallClock};
-use crate::defender::{DefenderObservationSnapshot, GpoRegistrySnapshot, RawDefenderPreferences, RawDefenderStatus};
+use crate::defender::{
+    DefenderObservationSnapshot, GpoRegistrySnapshot, RawDefenderPreferences, RawDefenderStatus,
+    is_tamper_protected_setting,
+};
 use crate::os::{
-    AgentDriver, EnforcementReport, EventLog, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessError, ProcessExit,
-    ProcessHandle, ProcessRunner, ProcessSpec, Storage, StorageError, TempWriteHandle, validate_relative_dir,
-    validate_relative_path,
+    AgentDriver, DefenderBackend, DefenderScalarWrite, DefenderWriteError, EnforcementReport, EventLog, HostTelemetry,
+    KeyCustody, KeySlot, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessRunner, ProcessSpec, Storage,
+    StorageError, TempWriteHandle, validate_relative_dir, validate_relative_path,
 };
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
@@ -1328,6 +1331,215 @@ pub fn default_simulated_defender_snapshot() -> DefenderObservationSnapshot {
             disable_antispyware_gpo: Some(None),
             ..GpoRegistrySnapshot::default()
         },
+    }
+}
+
+/// Scripted action for one [`SimulatedDefenderBackend::write_defender_scalar`] call (`P2.2c`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimulatedWriteAction {
+    /// Apply the write to the in-memory `RawDefenderPreferences` and return `Ok(())`.
+    Apply,
+    /// Return `Ok(())` (apparent `S_OK` success) WITHOUT mutating `RawDefenderPreferences` (`DF-38`, §11 item 2).
+    SilentIgnore,
+    /// Fail the WMI call with the given [`DefenderWriteError`] (`DF-10`, `DF-51`).
+    Fail(DefenderWriteError),
+    /// Fail the WMI call AND immediately mark Defender `Not running` / stopped (`DF-51` mid-cycle stop).
+    FailAndStopDefender(DefenderWriteError),
+}
+
+/// Deterministic in-memory [`DefenderBackend`] for cross-platform Family 1 enforcement tests (`P2.2c`).
+///
+/// Simulates real Windows Defender WMI `MSFT_MpPreference.Set` behavior including Tamper Protection apparent
+/// `S_OK` without persistence (`DF-38`), Win11 Smart App Control `PUAProtection` clamping, MDM / unknown silent
+/// refusals, and mid-cycle Defender service stops (`DF-51`).
+#[derive(Debug, Clone)]
+pub struct SimulatedDefenderBackend {
+    /// Current machine Defender observation snapshot (mutated in place when writes apply).
+    pub snapshot: DefenderObservationSnapshot,
+    /// When `true` and `snapshot.status` has `is_tamper_protected == Some(true)`, writes to TP-protected
+    /// settings return `Ok(())` (`S_OK`) without mutating preferences (matching `P2.2a` item 2).
+    pub tamper_blocks_tp_settings: bool,
+    /// Setting keys whose writes return `Ok(())` without mutating preferences (e.g. MDM or unknown owner).
+    pub silent_ignore_settings: BTreeSet<String>,
+    /// Optional Win11 `SmartAppControl = Eval` simulation: clamps `PUAProtection = 0` (`off`) back to `2` (`audit`).
+    pub clamp_pua_off_to_audit: bool,
+    /// FIFO queue of scripted write outcomes; when empty, falls back to the rules above.
+    pub write_actions: VecDeque<SimulatedWriteAction>,
+    /// FIFO queue of scripted `read_defender_preferences` outcomes; when empty, returns live `snapshot.preferences`.
+    pub pref_read_overrides: Arc<Mutex<VecDeque<Result<RawDefenderPreferences, String>>>>,
+    /// Every write call received in order.
+    pub recorded_writes: Vec<DefenderScalarWrite>,
+    /// Count of `read_defender_status` calls.
+    pub status_read_count: Arc<AtomicU64>,
+    /// Count of `read_defender_preferences` calls.
+    pub preference_read_count: Arc<AtomicU64>,
+}
+
+impl SimulatedDefenderBackend {
+    /// Creates a new simulated backend initialized with `snapshot`.
+    #[must_use]
+    pub fn new(snapshot: DefenderObservationSnapshot) -> Self {
+        Self {
+            snapshot,
+            tamper_blocks_tp_settings: false,
+            silent_ignore_settings: BTreeSet::new(),
+            clamp_pua_off_to_audit: false,
+            write_actions: VecDeque::new(),
+            pref_read_overrides: Arc::new(Mutex::new(VecDeque::new())),
+            recorded_writes: Vec::new(),
+            status_read_count: Arc::new(AtomicU64::new(0)),
+            preference_read_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Pushes one scripted outcome for the next [`DefenderBackend::read_defender_preferences`] call.
+    pub fn push_pref_read_override(&self, outcome: Result<RawDefenderPreferences, String>) {
+        if let Ok(mut q) = self.pref_read_overrides.lock() {
+            q.push_back(outcome);
+        }
+    }
+
+    /// Creates a healthy, active, built-in-compliant simulated Windows 11 Defender backend.
+    #[must_use]
+    pub fn default_win11() -> Self {
+        Self::new(default_simulated_defender_snapshot())
+    }
+
+    /// Returns a mutable reference to the underlying `RawDefenderPreferences` if `Ok`.
+    pub fn prefs_mut(&mut self) -> Option<&mut RawDefenderPreferences> {
+        self.snapshot.preferences.as_mut().ok()
+    }
+
+    /// Returns a mutable reference to the underlying `RawDefenderStatus` if `Ok`.
+    pub fn status_mut(&mut self) -> Option<&mut RawDefenderStatus> {
+        self.snapshot.status.as_mut().ok()
+    }
+
+    fn apply_scalar_to_prefs(&mut self, write: &DefenderScalarWrite) {
+        let Ok(prefs) = self.snapshot.preferences.as_mut() else {
+            return;
+        };
+        match *write {
+            DefenderScalarWrite::RealtimeProtection(t) => {
+                prefs.disable_realtime_monitoring = Some(t == Toggle::Off);
+            }
+            DefenderScalarWrite::BehaviorMonitoring(t) => {
+                prefs.disable_behavior_monitoring = Some(t == Toggle::Off);
+            }
+            DefenderScalarWrite::IoavProtection(t) => {
+                prefs.disable_ioav_protection = Some(t == Toggle::Off);
+            }
+            DefenderScalarWrite::ScriptScanning(t) => {
+                prefs.disable_script_scanning = Some(t == Toggle::Off);
+            }
+            DefenderScalarWrite::NetworkProtection { mode, allow_on_win_server } => {
+                if let Some(m) = mode {
+                    prefs.enable_network_protection = Some(match m {
+                        ProtectionMode::Off => 0,
+                        ProtectionMode::Block => 1,
+                        ProtectionMode::Audit => 2,
+                    });
+                }
+                if let Some(allow) = allow_on_win_server {
+                    prefs.allow_network_protection_on_win_server = Some(allow);
+                }
+            }
+            DefenderScalarWrite::PuaProtection(m) => {
+                let raw = match m {
+                    ProtectionMode::Off if self.clamp_pua_off_to_audit => 2,
+                    ProtectionMode::Off => 0,
+                    ProtectionMode::Block => 1,
+                    ProtectionMode::Audit => 2,
+                };
+                prefs.pua_protection = Some(raw);
+            }
+            DefenderScalarWrite::CloudProtection(t) => {
+                prefs.maps_reporting = Some(match t {
+                    Toggle::Off => 0,
+                    Toggle::On => 2,
+                });
+            }
+            DefenderScalarWrite::BlockAtFirstSight(t) => {
+                prefs.disable_block_at_first_seen = Some(t == Toggle::Off);
+            }
+            DefenderScalarWrite::SampleSubmission(s) => {
+                prefs.submit_samples_consent = Some(match s {
+                    SampleSubmission::Prompt => 0,
+                    SampleSubmission::Safe => 1,
+                    SampleSubmission::Never => 2,
+                    SampleSubmission::All => 3,
+                });
+            }
+            DefenderScalarWrite::CloudBlockLevel(c) => {
+                prefs.cloud_block_level = Some(match c {
+                    CloudBlockLevel::Default => 0,
+                    CloudBlockLevel::High => 2,
+                    CloudBlockLevel::HighPlus => 4,
+                    CloudBlockLevel::ZeroTolerance => 6,
+                });
+            }
+            DefenderScalarWrite::CloudExtendedTimeoutS(secs) => {
+                prefs.cloud_extended_timeout_s = Some(secs);
+            }
+        }
+    }
+}
+
+impl DefenderBackend for SimulatedDefenderBackend {
+    fn observe_defender(&self) -> DefenderObservationSnapshot {
+        self.snapshot.clone()
+    }
+
+    fn read_defender_status(&self) -> Result<RawDefenderStatus, String> {
+        self.status_read_count.fetch_add(1, Ordering::SeqCst);
+        self.snapshot.status.clone()
+    }
+
+    fn read_defender_preferences(&self) -> Result<RawDefenderPreferences, String> {
+        self.preference_read_count.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut q) = self.pref_read_overrides.lock()
+            && let Some(override_res) = q.pop_front()
+        {
+            return override_res;
+        }
+        self.snapshot.preferences.clone()
+    }
+
+    fn write_defender_scalar(&mut self, write: &DefenderScalarWrite) -> Result<(), DefenderWriteError> {
+        self.recorded_writes.push(*write);
+        if let Some(action) = self.write_actions.pop_front() {
+            return match action {
+                SimulatedWriteAction::Apply => {
+                    self.apply_scalar_to_prefs(write);
+                    Ok(())
+                }
+                SimulatedWriteAction::SilentIgnore => Ok(()),
+                SimulatedWriteAction::Fail(err) => Err(err),
+                SimulatedWriteAction::FailAndStopDefender(err) => {
+                    if let Ok(ref mut st) = self.snapshot.status {
+                        st.am_service_enabled = Some(false);
+                        st.antivirus_enabled = Some(false);
+                        st.am_running_mode = Some("Not running".to_owned());
+                        st.realtime_protection_enabled = Some(false);
+                    }
+                    self.snapshot.preferences = Err("MSFT_MpPreference: WMI error 0x800106ba".to_owned());
+                    Err(err)
+                }
+            };
+        }
+
+        let key = write.setting_key();
+        let tp_active = self.snapshot.status.as_ref().ok().and_then(|s| s.is_tamper_protected) == Some(true);
+        if self.tamper_blocks_tp_settings && tp_active && is_tamper_protected_setting(key) {
+            // `DF-38`, §11 item 2: Tamper Protection returns `S_OK` while ignoring the write.
+            return Ok(());
+        }
+        if self.silent_ignore_settings.contains(key) {
+            return Ok(());
+        }
+
+        self.apply_scalar_to_prefs(write);
+        Ok(())
     }
 }
 

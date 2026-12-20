@@ -21,6 +21,7 @@ use ownrmm_agent_core::defender::{RawDefenderPreferences, RawDefenderStatus};
 use ownrmm_proto::policy_report::{AntivirusRegistrationState, MAX_REPORT_REGISTERED_AV, RegisteredAntivirus};
 use windows_sys::Win32::Foundation::{
     E_ACCESSDENIED, REGDB_E_CLASSNOTREG, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString, SysStringLen,
+    VARIANT_FALSE, VARIANT_TRUE,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -34,8 +35,9 @@ use windows_sys::Win32::System::Variant::{
     VariantClear, VariantInit,
 };
 use windows_sys::Win32::System::Wmi::{
-    WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS, WBEM_E_INVALID_NAMESPACE, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_NONSYSTEM_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_NO_ERROR, WBEM_S_TIMEDOUT, WbemLocator,
+    CIM_BOOLEAN, CIM_SINT16, CIM_SINT32, CIM_UINT8, CIM_UINT16, CIM_UINT32, WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS,
+    WBEM_E_INVALID_NAMESPACE, WBEM_E_TYPE_MISMATCH, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_NONSYSTEM_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_NO_ERROR, WBEM_S_TIMEDOUT, WbemLocator,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR};
 
@@ -376,7 +378,7 @@ struct IWbemClassObjectVtbl {
     base: IUnknownVtbl,
     get_qualifier_set: *const c_void,
     get: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut VARIANT, *mut i32, *mut i32) -> HRESULT,
-    put: *const c_void,
+    put: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *const VARIANT, i32) -> HRESULT,
     delete: *const c_void,
     get_names: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *const VARIANT, *mut *mut SAFEARRAY) -> HRESULT,
     begin_enumeration: *const c_void,
@@ -385,7 +387,7 @@ struct IWbemClassObjectVtbl {
     get_property_qualifier_set: *const c_void,
     get_object_text: *const c_void,
     spawn_derived_class: *const c_void,
-    spawn_instance: *const c_void,
+    spawn_instance: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT,
     compare_to: *const c_void,
     get_property_origin: *const c_void,
     inherits_from: *const c_void,
@@ -547,6 +549,38 @@ impl OwnedVariant {
 
     fn as_mut_ptr(&mut self) -> *mut VARIANT {
         &mut self.0
+    }
+
+    fn as_ptr(&self) -> *const VARIANT {
+        &self.0
+    }
+
+    fn from_bool(val: bool) -> Self {
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_BOOL;
+        owned.0.Anonymous.Anonymous.Anonymous.boolVal = if val { VARIANT_TRUE } else { VARIANT_FALSE };
+        owned
+    }
+
+    fn from_u8(val: u8) -> Self {
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_UI1;
+        owned.0.Anonymous.Anonymous.Anonymous.bVal = val;
+        owned
+    }
+
+    fn from_i16(val: i16) -> Self {
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_I2;
+        owned.0.Anonymous.Anonymous.Anonymous.iVal = val;
+        owned
+    }
+
+    fn from_i32(val: i32) -> Self {
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_I4;
+        owned.0.Anonymous.Anonymous.Anonymous.lVal = val;
+        owned
     }
 
     fn extract(&self) -> WmiValue {
@@ -1427,58 +1461,10 @@ pub fn query_defender_wmi_readonly(timeout: Duration) -> RawDefenderWmiBundle {
         };
 
         let available_wmi_parameters = Some(introspect_mp_preference_parameters(&pref_class));
-
-        let status = match svc.exec_query("SELECT * FROM MSFT_MpComputerStatus", DEFENDER_STATUS_PROPS, 1) {
-            Ok(rows) => match rows.first() {
-                Some(row) => Ok(RawDefenderStatus {
-                    am_service_enabled: row.get_bool("AMServiceEnabled"),
-                    antivirus_enabled: row.get_bool("AntivirusEnabled"),
-                    am_running_mode: row.get_str("AMRunningMode").map(str::to_owned),
-                    realtime_protection_enabled: row.get_bool("RealTimeProtectionEnabled"),
-                    is_tamper_protected: row.get_bool("IsTamperProtected"),
-                    tamper_protection_source: row.get_str("TamperProtectionSource").map(str::to_owned),
-                    signature_last_updated_raw: row.get_str("AntivirusSignatureLastUpdated").map(str::to_owned),
-                    signature_age_days: row.get_u32("AntivirusSignatureAge"),
-                    signature_version: row.get_str("AntivirusSignatureVersion").map(str::to_owned),
-                    product_version: row.get_str("AMProductVersion").map(str::to_owned),
-                    engine_version: row.get_str("AMEngineVersion").map(str::to_owned),
-                    service_version: row.get_str("AMServiceVersion").map(str::to_owned),
-                    controlled_configuration_state: row.get_string_or_int("ControlledConfigurationState"),
-                }),
-                None => Err("MSFT_MpComputerStatus: no instance returned".to_owned()),
-            },
-            Err(err) => Err(err.detail("MSFT_MpComputerStatus")),
-        };
-
+        let status = query_defender_status_on_svc(&svc);
         // Note (§11 item 5): when `WinDefend` is stopped/disabled, `MSFT_MpPreference` instance enumeration
         // fails with `0x800106ba` (`WBEM_E_FAILED`); `defender_modern_available` stays `true` regardless.
-        let preferences = match svc.exec_query("SELECT * FROM MSFT_MpPreference", DEFENDER_PREFERENCE_PROPS, 1) {
-            Ok(rows) => match rows.first() {
-                Some(row) => Ok(RawDefenderPreferences {
-                    disable_realtime_monitoring: row.get_bool("DisableRealtimeMonitoring"),
-                    disable_behavior_monitoring: row.get_bool("DisableBehaviorMonitoring"),
-                    disable_ioav_protection: row.get_bool("DisableIOAVProtection"),
-                    disable_script_scanning: row.get_bool("DisableScriptScanning"),
-                    enable_network_protection: row.get_u64("EnableNetworkProtection"),
-                    allow_network_protection_on_win_server: row.get_bool("AllowNetworkProtectionOnWinServer"),
-                    pua_protection: row.get_u64("PUAProtection"),
-                    maps_reporting: row.get_u64("MAPSReporting"),
-                    disable_block_at_first_seen: row.get_bool("DisableBlockAtFirstSeen"),
-                    submit_samples_consent: row.get_u64("SubmitSamplesConsent"),
-                    cloud_block_level: row.get_u64("CloudBlockLevel"),
-                    cloud_extended_timeout_s: row.get_u64("CloudExtendedTimeout"),
-                    asr_rule_ids: row.get_str_slice("AttackSurfaceReductionRules_Ids").map(<[String]>::to_vec),
-                    asr_rule_actions: row.get_u64_vec("AttackSurfaceReductionRules_Actions"),
-                    asr_exclusions: row.get_str_slice("AttackSurfaceReductionOnlyExclusions").map(<[String]>::to_vec),
-                    exclusion_paths: row.get_str_slice("ExclusionPath").map(<[String]>::to_vec),
-                    exclusion_extensions: row.get_str_slice("ExclusionExtension").map(<[String]>::to_vec),
-                    exclusion_processes: row.get_str_slice("ExclusionProcess").map(<[String]>::to_vec),
-                    exclusion_ip_addresses: row.get_str_slice("ExclusionIpAddress").map(<[String]>::to_vec),
-                }),
-                None => Err("MSFT_MpPreference: no instance returned".to_owned()),
-            },
-            Err(err) => Err(err.detail("MSFT_MpPreference")),
-        };
+        let preferences = query_defender_preferences_on_svc(&svc);
 
         Ok(RawDefenderWmiBundle {
             defender_modern_available: true,
@@ -1500,6 +1486,227 @@ pub fn query_defender_wmi_readonly(timeout: Duration) -> RawDefenderWmiBundle {
             }
         }
     }
+}
+
+fn query_defender_status_on_svc(svc: &WmiServices) -> Result<RawDefenderStatus, String> {
+    match svc.exec_query("SELECT * FROM MSFT_MpComputerStatus", DEFENDER_STATUS_PROPS, 1) {
+        Ok(rows) => match rows.first() {
+            Some(row) => Ok(RawDefenderStatus {
+                am_service_enabled: row.get_bool("AMServiceEnabled"),
+                antivirus_enabled: row.get_bool("AntivirusEnabled"),
+                am_running_mode: row.get_str("AMRunningMode").map(str::to_owned),
+                realtime_protection_enabled: row.get_bool("RealTimeProtectionEnabled"),
+                is_tamper_protected: row.get_bool("IsTamperProtected"),
+                tamper_protection_source: row.get_str("TamperProtectionSource").map(str::to_owned),
+                signature_last_updated_raw: row.get_str("AntivirusSignatureLastUpdated").map(str::to_owned),
+                signature_age_days: row.get_u32("AntivirusSignatureAge"),
+                signature_version: row.get_str("AntivirusSignatureVersion").map(str::to_owned),
+                product_version: row.get_str("AMProductVersion").map(str::to_owned),
+                engine_version: row.get_str("AMEngineVersion").map(str::to_owned),
+                service_version: row.get_str("AMServiceVersion").map(str::to_owned),
+                controlled_configuration_state: row.get_string_or_int("ControlledConfigurationState"),
+            }),
+            None => Err("MSFT_MpComputerStatus: no instance returned".to_owned()),
+        },
+        Err(err) => Err(err.detail("MSFT_MpComputerStatus")),
+    }
+}
+
+fn query_defender_preferences_on_svc(svc: &WmiServices) -> Result<RawDefenderPreferences, String> {
+    match svc.exec_query("SELECT * FROM MSFT_MpPreference", DEFENDER_PREFERENCE_PROPS, 1) {
+        Ok(rows) => match rows.first() {
+            Some(row) => Ok(RawDefenderPreferences {
+                disable_realtime_monitoring: row.get_bool("DisableRealtimeMonitoring"),
+                disable_behavior_monitoring: row.get_bool("DisableBehaviorMonitoring"),
+                disable_ioav_protection: row.get_bool("DisableIOAVProtection"),
+                disable_script_scanning: row.get_bool("DisableScriptScanning"),
+                enable_network_protection: row.get_u64("EnableNetworkProtection"),
+                allow_network_protection_on_win_server: row.get_bool("AllowNetworkProtectionOnWinServer"),
+                pua_protection: row.get_u64("PUAProtection"),
+                maps_reporting: row.get_u64("MAPSReporting"),
+                disable_block_at_first_seen: row.get_bool("DisableBlockAtFirstSeen"),
+                submit_samples_consent: row.get_u64("SubmitSamplesConsent"),
+                cloud_block_level: row.get_u64("CloudBlockLevel"),
+                cloud_extended_timeout_s: row.get_u64("CloudExtendedTimeout"),
+                asr_rule_ids: row.get_str_slice("AttackSurfaceReductionRules_Ids").map(<[String]>::to_vec),
+                asr_rule_actions: row.get_u64_vec("AttackSurfaceReductionRules_Actions"),
+                asr_exclusions: row.get_str_slice("AttackSurfaceReductionOnlyExclusions").map(<[String]>::to_vec),
+                exclusion_paths: row.get_str_slice("ExclusionPath").map(<[String]>::to_vec),
+                exclusion_extensions: row.get_str_slice("ExclusionExtension").map(<[String]>::to_vec),
+                exclusion_processes: row.get_str_slice("ExclusionProcess").map(<[String]>::to_vec),
+                exclusion_ip_addresses: row.get_str_slice("ExclusionIpAddress").map(<[String]>::to_vec),
+            }),
+            None => Err("MSFT_MpPreference: no instance returned".to_owned()),
+        },
+        Err(err) => Err(err.detail("MSFT_MpPreference")),
+    }
+}
+
+/// Re-reads `MSFT_MpComputerStatus` alone under `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` with a bounded timeout
+/// (`DF-10`, `DF-39` check 4, `DF-51`).
+pub fn query_defender_status_only(timeout: Duration) -> Result<RawDefenderStatus, String> {
+    match run_on_com_thread(timeout, || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        Ok(query_defender_status_on_svc(&svc))
+    }) {
+        Ok(inner) => inner,
+        Err(err) => Err(err.detail("MSFT_MpComputerStatus")),
+    }
+}
+
+/// Re-reads `MSFT_MpPreference` alone under `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` with a bounded timeout for
+/// mandatory post-write read-back (`DF-10`, `DF-38`).
+pub fn query_defender_preferences_only(timeout: Duration) -> Result<RawDefenderPreferences, String> {
+    match run_on_com_thread(timeout, || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        Ok(query_defender_preferences_on_svc(&svc))
+    }) {
+        Ok(inner) => inner,
+        Err(err) => Err(err.detail("MSFT_MpPreference")),
+    }
+}
+
+/// Typed scalar parameter input for `MSFT_MpPreference.Set` (`P2.2c`, `DF-5`, §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmiScalarInput {
+    /// CIM `boolean` (`VT_BOOL`).
+    Bool(bool),
+    /// CIM unsigned integer (`uint8`, `uint16`, or `uint32`; coerced to exact schema `CIMTYPE`).
+    U32(u32),
+}
+
+fn get_method_in_signature(class_obj: &ComPtr, method_name: &str) -> Result<ComPtr, WmiError> {
+    let wide = to_wide_null(method_name).map_err(|_| WmiError::Unavailable(0))?;
+    let mut raw_in: *mut c_void = ptr::null_mut();
+    // SAFETY: `class_obj` is a valid CIM class definition (`IWbemClassObject`); `get_method` is slot 18.
+    let hr = unsafe {
+        let vtbl = *(class_obj.as_ptr() as *const *const IWbemClassObjectVtbl);
+        ((*vtbl).get_method)(class_obj.as_ptr(), wide.as_ptr(), 0, &mut raw_in, ptr::null_mut())
+    };
+    if hr < 0 {
+        return Err(WmiError::from_hresult(hr));
+    }
+    ComPtr::new(raw_in).ok_or(WmiError::Unavailable(hr))
+}
+
+fn spawn_wmi_instance(class_obj: &ComPtr) -> Result<ComPtr, WmiError> {
+    let mut raw_inst: *mut c_void = ptr::null_mut();
+    // SAFETY: `class_obj` is a valid `IWbemClassObject`; `spawn_instance` is slot 14.
+    let hr = unsafe {
+        let vtbl = *(class_obj.as_ptr() as *const *const IWbemClassObjectVtbl);
+        ((*vtbl).spawn_instance)(class_obj.as_ptr(), 0, &mut raw_inst)
+    };
+    if hr < 0 {
+        return Err(WmiError::from_hresult(hr));
+    }
+    ComPtr::new(raw_inst).ok_or(WmiError::Unavailable(hr))
+}
+
+fn query_property_cim_type(obj: &ComPtr, prop_name: &str) -> Result<i32, WmiError> {
+    let wide = to_wide_null(prop_name).map_err(|_| WmiError::Unavailable(0))?;
+    let mut var = OwnedVariant::new();
+    let mut cim_type: i32 = 0;
+    // SAFETY: `obj` is a valid `IWbemClassObject`; `get` is slot 4; `var` is initialized by `VariantInit` and
+    // cleared on drop.
+    let hr = unsafe {
+        let vtbl = *(obj.as_ptr() as *const *const IWbemClassObjectVtbl);
+        ((*vtbl).get)(obj.as_ptr(), wide.as_ptr(), 0, var.as_mut_ptr(), &mut cim_type, ptr::null_mut())
+    };
+    if hr < 0 {
+        return Err(WmiError::from_hresult(hr));
+    }
+    Ok(cim_type)
+}
+
+fn put_wmi_property(obj: &ComPtr, prop_name: &str, val: &OwnedVariant) -> Result<(), WmiError> {
+    let wide = to_wide_null(prop_name).map_err(|_| WmiError::Unavailable(0))?;
+    // SAFETY: `obj` is a valid spawned `IWbemClassObject`; `put` is slot 5; `val` is a valid `VARIANT`.
+    let hr = unsafe {
+        let vtbl = *(obj.as_ptr() as *const *const IWbemClassObjectVtbl);
+        ((*vtbl).put)(obj.as_ptr(), wide.as_ptr(), 0, val.as_ptr(), 0)
+    };
+    if hr < 0 {
+        return Err(WmiError::from_hresult(hr));
+    }
+    Ok(())
+}
+
+fn encode_scalar_for_cim_type(input: WmiScalarInput, cim_type: i32) -> Result<OwnedVariant, WmiError> {
+    match (input, cim_type) {
+        (WmiScalarInput::Bool(b), t) if t == CIM_BOOLEAN => Ok(OwnedVariant::from_bool(b)),
+        (WmiScalarInput::U32(v), t) if t == CIM_UINT8 => {
+            let byte = u8::try_from(v).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+            Ok(OwnedVariant::from_u8(byte))
+        }
+        (WmiScalarInput::U32(v), t) if t == CIM_SINT16 => {
+            let signed = i16::try_from(v).map_err(|_| WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))?;
+            Ok(OwnedVariant::from_i16(signed))
+        }
+        (WmiScalarInput::U32(v), t) if t == CIM_UINT16 || t == CIM_UINT32 || t == CIM_SINT32 => {
+            // WMI COM Automation expects `VT_I4` for CIM `uint16`, `uint32`, and `sint32`.
+            Ok(OwnedVariant::from_i32(v as i32))
+        }
+        _ => Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH)),
+    }
+}
+
+/// Invokes static `MSFT_MpPreference.Set` on a dedicated COM MTA thread with `RPC_C_AUTHN_LEVEL_PKT_PRIVACY`
+/// and a bounded wall-clock timeout (`P2.2c`, `DF-5`, `DF-10`, §11 items 1–2).
+///
+/// Inspects each parameter's exact `CIMTYPE` on the `Set` input signature before encoding its `VARIANT` so
+/// `Put` matches Defender's schema across every supported Windows version. Returns `Ok(())` when `ExecMethod`
+/// returns `S_OK` with `ppOutParams == NULL` or `ReturnValue == 0`; callers MUST perform `DF-38` read-back.
+pub fn exec_defender_preference_set(params: &[(&str, WmiScalarInput)], timeout: Duration) -> Result<(), WmiError> {
+    if params.is_empty() {
+        return Ok(());
+    }
+    let owned_params: Vec<(String, WmiScalarInput)> =
+        params.iter().map(|&(name, val)| (name.to_owned(), val)).collect();
+
+    run_on_com_thread(timeout, move || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let pref_class = svc.get_object("MSFT_MpPreference")?;
+        let in_sig = get_method_in_signature(&pref_class, "Set")?;
+        let in_params = spawn_wmi_instance(&in_sig)?;
+
+        for (name, input) in &owned_params {
+            let cim_type = query_property_cim_type(&in_sig, name)?;
+            let var = encode_scalar_for_cim_type(*input, cim_type)?;
+            put_wmi_property(&in_params, name, &var)?;
+        }
+
+        let path_bstr = OwnedBstr::from_str("MSFT_MpPreference")?;
+        let method_bstr = OwnedBstr::from_str("Set")?;
+        let mut raw_out: *mut c_void = ptr::null_mut();
+
+        // SAFETY: `svc.ptr` is a valid `IWbemServices` proxy with `RPC_C_AUTHN_LEVEL_PKT_PRIVACY`,
+        // `in_params` is a valid spawned `Set` input parameter instance, and `exec_method` is at its SDK slot.
+        let hr = unsafe {
+            let vtbl = *(svc.ptr.as_ptr() as *const *const IWbemServicesVtbl);
+            ((*vtbl).exec_method)(
+                svc.ptr.as_ptr(),
+                path_bstr.raw(),
+                method_bstr.raw(),
+                0,
+                ptr::null_mut(),
+                in_params.as_ptr(),
+                &mut raw_out,
+                ptr::null_mut(),
+            )
+        };
+        if hr < 0 {
+            return Err(WmiError::from_hresult(hr));
+        }
+        if let Some(out_obj) = ComPtr::new(raw_out) {
+            let row = read_object_props(&out_obj, &["ReturnValue"]);
+            if let Some(code) = row.get_u32("ReturnValue")
+                && code != 0
+            {
+                return Err(WmiError::Unavailable(code as i32));
+            }
+        }
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------

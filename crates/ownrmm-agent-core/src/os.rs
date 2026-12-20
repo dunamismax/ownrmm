@@ -19,10 +19,11 @@ use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
-use crate::defender::DefenderObservationSnapshot;
+use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
+use ownrmm_proto::policy::{CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
 
 /// Typed error returned by [`Storage`] and [`KeyCustody`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -775,4 +776,118 @@ pub trait AgentDriver: fmt::Debug {
     fn observe_defender(&self) -> DefenderObservationSnapshot {
         DefenderObservationSnapshot::unavailable("defender observation not supported on this platform")
     }
+}
+
+/// One typed scalar preference write for Microsoft Defender Family 1 (`P2.2c`, `DF-4`, `DF-5`, §4).
+///
+/// By construction, Tamper Protection, `DisableAntiSpyware`, passive/active mode toggles, and
+/// `AllowDatagramProcessingOnWinServer` cannot be represented or written (`DF-4`, `DF-13`, `DF-19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenderScalarWrite {
+    /// `DisableRealtimeMonitoring` (`Toggle::On` -> `false`, `Toggle::Off` -> `true`).
+    RealtimeProtection(Toggle),
+    /// `DisableBehaviorMonitoring` (`Toggle::On` -> `false`, `Toggle::Off` -> `true`).
+    BehaviorMonitoring(Toggle),
+    /// `DisableIOAVProtection` (`Toggle::On` -> `false`, `Toggle::Off` -> `true`).
+    IoavProtection(Toggle),
+    /// `DisableScriptScanning` (`Toggle::On` -> `false`, `Toggle::Off` -> `true`).
+    ScriptScanning(Toggle),
+    /// `EnableNetworkProtection` (`0`/`1`/`2`) and/or `AllowNetworkProtectionOnWinServer` (`bool`, `DF-19`).
+    NetworkProtection {
+        /// New `EnableNetworkProtection` mode, if it differs from the observed value.
+        mode: Option<ProtectionMode>,
+        /// `Some(true)` on Windows Server when `AllowNetworkProtectionOnWinServer` must be enabled (`DF-19`).
+        allow_on_win_server: Option<bool>,
+    },
+    /// `PUAProtection` (`0`/`1`/`2`).
+    PuaProtection(ProtectionMode),
+    /// `MAPSReporting` (`Toggle::Off` -> `0`, `Toggle::On` -> `2` Advanced).
+    CloudProtection(Toggle),
+    /// `DisableBlockAtFirstSeen` (`Toggle::On` -> `false`, `Toggle::Off` -> `true`).
+    BlockAtFirstSight(Toggle),
+    /// `SubmitSamplesConsent` (`0`/`1`/`2`/`3`).
+    SampleSubmission(SampleSubmission),
+    /// `CloudBlockLevel` (`0`/`2`/`4`/`6`).
+    CloudBlockLevel(CloudBlockLevel),
+    /// `CloudExtendedTimeout` (`0..=50` seconds).
+    CloudExtendedTimeoutS(u64),
+}
+
+impl DefenderScalarWrite {
+    /// Canonical Defender policy setting key targeted by this write (`DF-6`, §4).
+    #[must_use]
+    pub const fn setting_key(&self) -> &'static str {
+        match self {
+            Self::RealtimeProtection(_) => "realtime_protection",
+            Self::BehaviorMonitoring(_) => "behavior_monitoring",
+            Self::IoavProtection(_) => "ioav_protection",
+            Self::ScriptScanning(_) => "script_scanning",
+            Self::NetworkProtection { .. } => "network_protection",
+            Self::PuaProtection(_) => "pua_protection",
+            Self::CloudProtection(_) => "cloud_protection",
+            Self::BlockAtFirstSight(_) => "block_at_first_sight",
+            Self::SampleSubmission(_) => "sample_submission",
+            Self::CloudBlockLevel(_) => "cloud_block_level",
+            Self::CloudExtendedTimeoutS(_) => "cloud_extended_timeout_s",
+        }
+    }
+}
+
+/// Typed failure returned by [`DefenderBackend::write_defender_scalar`] (`DF-10`, `DF-51`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefenderWriteError {
+    /// WMI call exceeded its bounded wall-clock timeout (`DF-10`, `DF-51`).
+    TimedOut,
+    /// WMI namespace or method denied access (`WBEM_E_ACCESS_DENIED` / `E_ACCESSDENIED`).
+    AccessDenied,
+    /// WMI method or transport returned a non-zero error.
+    Failed(String),
+}
+
+impl fmt::Display for DefenderWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("Defender WMI write timed out"),
+            Self::AccessDenied => f.write_str("Defender WMI write access denied"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for DefenderWriteError {}
+
+/// Operating-system backend trait for Microsoft Defender observation and enforcement (`P2.2b`, `P2.2c`,
+/// `DF-5`, `DF-10`, `DF-38`, `DF-39`, `DF-51`).
+///
+/// Implemented in memory by [`crate::sim::SimulatedDefenderBackend`] for cross-platform tests and in
+/// `crates/ownrmm-agent/src/os/windows/defender.rs` using bounded-thread COM `IWbemServices::ExecMethod`
+/// (`RPC_C_AUTHN_LEVEL_PKT_PRIVACY`) on Windows.
+pub trait DefenderBackend: fmt::Debug {
+    /// Collects a full read-only Defender observation snapshot (schema, status, preferences, WSC, registry).
+    fn observe_defender(&self) -> DefenderObservationSnapshot;
+
+    /// Re-reads `MSFT_MpComputerStatus` alone for post-write `IsTamperProtected` attribution (`DF-39` check 4)
+    /// and consecutive-failure liveness checks (`DF-51`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error detail string if reading status failed or timed out (`DF-10`).
+    fn read_defender_status(&self) -> Result<RawDefenderStatus, String>;
+
+    /// Re-reads `MSFT_MpPreference` alone for mandatory post-write read-back verification (`DF-38`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error detail string if reading preferences failed or timed out (`DF-10`).
+    fn read_defender_preferences(&self) -> Result<RawDefenderPreferences, String>;
+
+    /// Writes one Family 1 scalar setting through `MSFT_MpPreference.Set` (`DF-5`, `DF-38`).
+    ///
+    /// Returning `Ok(())` indicates only that the WMI method returned `S_OK` / `0`; callers MUST read back
+    /// through [`Self::read_defender_preferences`] to determine whether the value held (`DF-38`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DefenderWriteError`] if the WMI call failed or timed out (`DF-10`, `DF-51`).
+    fn write_defender_scalar(&mut self, write: &DefenderScalarWrite) -> Result<(), DefenderWriteError>;
 }

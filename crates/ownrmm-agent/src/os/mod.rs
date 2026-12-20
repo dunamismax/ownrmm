@@ -570,3 +570,55 @@ pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
 pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
     Err("`observe-defender` is supported only on Windows".to_owned())
 }
+
+/// Output of one lab-only Family 1 Defender enforcement verification pass (`P2.2c`, `verify-defender-family1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderFamily1VerifyOutput {
+    /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Number of `MSFT_MpPreference.Set` calls attempted.
+    pub writes_attempted: u32,
+    /// Settings repaired and verified by read-back (`DF-38`, `DF-53`).
+    pub settings_repaired: Vec<String>,
+    /// Settings skipped with zero writes under `DF-41` / `DF-53` suppression.
+    pub settings_suppressed_no_write: Vec<String>,
+    /// Settings whose write returned `S_OK` but did not hold, with classified owner (`DF-38`, `DF-39`).
+    pub settings_failed_readback: Vec<(String, String)>,
+    /// Settings whose write or read-back returned a WMI error (`DF-10`, `DF-51`).
+    pub write_errors: Vec<(String, String)>,
+    /// Whether the cycle aborted under section 8 after 2 consecutive failures (`DF-51`).
+    pub aborted_defender_inactive: bool,
+    /// Canonical JSON encoding of the validated `PR-173` `policy.report` frame.
+    pub report_json: String,
+}
+
+/// Runs one Family 1 Defender enforcement cycle on a disposable Windows lab VM (`P2.2c`).
+#[cfg(windows)]
+pub fn verify_defender_family1(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    let out = windows::defender::verify_defender_family1_lab(policy_json_path, state_file_path)?;
+    Ok(DefenderFamily1VerifyOutput {
+        running_as_system: out.running_as_system,
+        session_id: out.session_id,
+        writes_attempted: out.writes_attempted,
+        settings_repaired: out.settings_repaired,
+        settings_suppressed_no_write: out.settings_suppressed_no_write,
+        settings_failed_readback: out.settings_failed_readback,
+        write_errors: out.write_errors,
+        aborted_defender_inactive: out.aborted_defender_inactive,
+        report_json: out.report_json,
+    })
+}
+
+/// Runs one Family 1 Defender enforcement cycle (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn verify_defender_family1(
+    _policy_json_path: Option<&Path>,
+    _state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    Err("`verify-defender-family1` is supported only on Windows lab VMs".to_owned())
+}

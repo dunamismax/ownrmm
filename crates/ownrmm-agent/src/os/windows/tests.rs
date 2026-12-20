@@ -2206,3 +2206,69 @@ fn p2_2b_df_7_df_11_df_40_df_48_defender_readonly_observation_and_policy_report(
     let ports = process_listening_ports(current_pid()).expect("inspect ports");
     assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: observation must open zero sockets");
 }
+
+#[test]
+fn p2_2c_df_51_df_60_windows_defender_backend_readonly_queries_and_lab_guard() {
+    use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
+    use ownrmm_agent_core::defender::{
+        DefenderBackend, DefenderEnforcementState, DefenderObservationContext, DeviceProfile,
+        compile_local_defender_policy, enforce_defender_family1,
+    };
+    use ownrmm_proto::inventory::InventoryTimeSource;
+
+    let _guard = handle_activity_shared();
+
+    // 1. Lab verification helper MUST refuse when `OWNRMM_LAB_DEFENDER_WRITE` is unset (never alter CI/dev Defender).
+    if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+        let err = super::defender::verify_defender_family1_lab(None, None)
+            .expect_err("verify_defender_family1_lab must refuse without OWNRMM_LAB_DEFENDER_WRITE=1");
+        assert!(err.contains("OWNRMM_LAB_DEFENDER_WRITE=1"), "unexpected error: {err}");
+    }
+
+    // 2. Lightweight post-write read-back WMI queries (`DF-38`, `DF-39`, `DF-51`) succeed under PKT_PRIVACY.
+    let mut backend = super::defender::WindowsDefenderBackend;
+    let status = backend.read_defender_status().expect("query_defender_status_only succeeds");
+    assert!(status.product_version.is_some(), "AMProductVersion must be present");
+    let _prefs = backend.read_defender_preferences().expect("query_defender_preferences_only succeeds");
+
+    // 3. On Windows Server (such as CI's `windows-latest` runner), built-in policy (`server_primary_antivirus =
+    //    undeclared`) MUST execute zero writes (`DF-60`) and report `not_enforced(server_antivirus_undeclared)`.
+    let os_info = super::inventory::read_windows_hello_os_info();
+    let is_server =
+        os_info.name.to_ascii_lowercase().contains("server") || os_info.edition.to_ascii_lowercase().contains("server");
+    if is_server {
+        let caps = super::inventory::probe_windows_capabilities(None, None);
+        let profile = DeviceProfile::from_hello(&os_info, &caps);
+        let compiled = compile_local_defender_policy(None).expect("compile built-in policy");
+        let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+        let uptime_ms = WindowsMonotonicClock.now_ms();
+        let report_id = Id::parse("00000000-0000-0000-0000-000000000023").expect("report id");
+        let ctx = DefenderObservationContext::read_only(
+            report_id,
+            1,
+            now_utc_ms,
+            InventoryTimeSource::DeviceWallClock,
+            uptime_ms,
+        );
+        let mut state = DefenderEnforcementState::default();
+        let outcome = enforce_defender_family1(
+            &mut backend,
+            &compiled.settings,
+            compiled.sha256,
+            compiled.schema_version,
+            &profile,
+            &ctx,
+            &mut state,
+        )
+        .expect("enforce_defender_family1 on Server undeclared");
+        assert_eq!(outcome.writes_attempted, 0, "DF-60: zero writes on Windows Server undeclared");
+        assert_eq!(
+            outcome.evaluation.report.settings["realtime_protection"].state,
+            ownrmm_proto::policy_report::ComplianceState::NotEnforced
+        );
+        assert_eq!(
+            outcome.evaluation.report.settings["realtime_protection"].reason.as_deref(),
+            Some("server_antivirus_undeclared")
+        );
+    }
+}

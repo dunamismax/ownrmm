@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::{
     AgentAddedExclusion, ComplianceDetail, ComplianceState, DefenderActualState, DefenderCompileInput, DefenderDiff,
-    DefenderRunningMode, DeviceProfile, ExclusionsByKind, ObservedAsrRuleMode, ObservedCloudBlockLevel, ObservedSet,
-    ObservedSetting, PolicySettingStatus, ScalarDiff, SetDiff, SignatureAge, UnmetDependency, classify_running_mode,
-    compile_defender, compute_signature_age, diff_defender, is_hidden_exclusion_sentinel,
+    DefenderLayer, DefenderRunningMode, ExclusionsByKind, ObservedAsrRuleMode, ObservedCloudBlockLevel, ObservedSet,
+    ObservedSetting, PolicyOwner, PolicySettingStatus, ScalarDiff, SetDiff, SignatureAge, UnmetDependency,
+    classify_running_mode, compile_defender, compute_signature_age, diff_defender, is_hidden_exclusion_sentinel,
 };
 use ownrmm_proto::channel::{AgentFrame, Capability, Framed, OsInfo};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
@@ -25,8 +25,9 @@ use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, FRAME_BYTES_TO_SERVER};
 use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CLOUD_EXTENDED_TIMEOUT_MAX_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily,
-    DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, ExclusionKind, MergedSet, PolicyValue,
-    ProtectionMode, SampleSubmission, SchemaVersion, ServerPrimaryAntivirus, Toggle, UnknownPolicyValue,
+    DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicyDocument, ExclusionKind, MergedSet,
+    PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, SchemaVersion, ServerPrimaryAntivirus, Toggle,
+    UnknownPolicyValue,
 };
 use ownrmm_proto::policy_report::{
     AntivirusRegistrationState, DefenderReportObservation, MAX_REPORT_AV_NAME_BYTES, MAX_REPORT_META_TEXT_BYTES,
@@ -34,6 +35,10 @@ use ownrmm_proto::policy_report::{
     MAX_REPORT_UNMANAGED_ASR_RULES, PolicyReport, PolicySettingReport, RegisteredAntivirus, UnlistedExclusionBucket,
     UnlistedExclusionEntry, dependency_code, is_valid_defender_v1_0_setting_key,
 };
+
+pub use ownrmm_policy::DeviceProfile;
+
+pub use crate::os::{DefenderBackend, DefenderScalarWrite, DefenderWriteError};
 
 /// Well-known display names Microsoft Defender uses when registering with Windows Security Center (`DF-48`).
 const DEFENDER_WSC_NAMES: [&str; 2] = ["Windows Defender", "Microsoft Defender Antivirus"];
@@ -184,9 +189,12 @@ pub struct GpoRegistrySnapshot {
     pub gpo_exclusion_ip_addresses_toggle: Option<u32>,
     /// Named IP values under `Exclusions\IpAddresses` (`DF-40`, `DF-59`).
     pub gpo_exclusion_ip_addresses: Vec<String>,
+    /// Setting keys whose explicit named policy value exists under
+    /// `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Policy Manager` (`DF-39` check 5, `DF-40`).
+    pub mdm_policy_manager_settings: BTreeSet<String>,
 }
 
-/// Interpreted registry facts derived from [`GpoRegistrySnapshot`] (`DF-12`, `DF-36`, `DF-37`, `DF-40`,
+/// Interpreted registry facts derived from [`GpoRegistrySnapshot`] (`DF-12`, `DF-36`, `DF-37`, `DF-39`, `DF-40`,
 /// `DF-46`, `DF-59`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedDefenderRegistry {
@@ -203,6 +211,8 @@ pub struct ParsedDefenderRegistry {
     pub hide_exclusions_from_local_admins: bool,
     /// Setting keys owned by Group Policy (`DF-39` check 3, `DF-40`).
     pub group_policy_owned: BTreeSet<String>,
+    /// Setting keys with explicit named values under `Policy Manager` (`DF-39` check 5, `DF-40`).
+    pub mdm_policy_manager_settings: BTreeSet<String>,
     /// Exclusions present under Group Policy's exclusions registry keys (`DF-59`).
     pub group_policy_exclusions: ExclusionsByKind<String>,
 }
@@ -285,6 +295,7 @@ pub fn parse_gpo_registry_snapshot(raw: &GpoRegistrySnapshot) -> ParsedDefenderR
         disable_local_admin_merge,
         hide_exclusions_from_local_admins,
         group_policy_owned,
+        mdm_policy_manager_settings: raw.mdm_policy_manager_settings.clone(),
         group_policy_exclusions,
     }
 }
@@ -641,6 +652,9 @@ pub struct DefenderObservationContext {
     /// Optional pre-repair values for settings that were repaired during an enforcement pass (`P2.2c`, `DF-53`).
     /// Always empty during read-only `P2.2b` observation.
     pub repaired_overrides: BTreeMap<String, Value>,
+    /// Optional post-write or `DF-41`-suppressed `managed_elsewhere` owners discovered during enforcement
+    /// (`P2.2c`, `DF-38`, `DF-39`, `DF-41`). Always empty during read-only `P2.2b` observation.
+    pub managed_elsewhere_overrides: BTreeMap<String, PolicyOwner>,
 }
 
 impl DefenderObservationContext {
@@ -664,6 +678,7 @@ impl DefenderObservationContext {
             sequence,
             max_frame_bytes: FRAME_BYTES_TO_SERVER,
             repaired_overrides: BTreeMap::new(),
+            managed_elsewhere_overrides: BTreeMap::new(),
         }
     }
 }
@@ -1137,6 +1152,7 @@ fn scalar_report<D, A>(
     encode_desired: impl Fn(&D) -> Value,
     encode_actual: impl Fn(&A) -> Value,
     repaired_overrides: &BTreeMap<String, Value>,
+    managed_elsewhere_overrides: &BTreeMap<String, PolicyOwner>,
 ) -> PolicySettingReport {
     let desired = Some(policy_value_to_json(&diff.desired, encode_desired));
     let unmet_dependencies = map_unmet_dependencies(&diff.unmet_dependencies);
@@ -1150,8 +1166,18 @@ fn scalar_report<D, A>(
             unmet_dependencies,
         };
     }
-    let (reason, owner) = state_reason_and_owner(diff.state, &diff.detail);
     let actual = diff.actual.as_ref().and_then(|obs| observed_setting_to_json(obs, encode_actual));
+    if let Some(&owner) = managed_elsewhere_overrides.get(setting_key) {
+        return PolicySettingReport {
+            state: ComplianceState::ManagedElsewhere,
+            reason: None,
+            owner: Some(owner),
+            desired,
+            actual,
+            unmet_dependencies,
+        };
+    }
+    let (reason, owner) = state_reason_and_owner(diff.state, &diff.detail);
     PolicySettingReport { state: diff.state, reason, owner, desired, actual, unmet_dependencies }
 }
 
@@ -1296,6 +1322,7 @@ fn build_defender_policy_report(
     let mut settings = BTreeMap::new();
     if let (Some(desired_cfg), Some(d), Some(_sha)) = (desired, diff, policy_sha256) {
         let rep = &ctx.repaired_overrides;
+        let me = &ctx.managed_elsewhere_overrides;
         let mut insert_setting = |key: String, entry: PolicySettingReport| {
             // `PR-174`: on schema `1.0` the server enforces the exact 1.0 setting key allowlist.
             if schema_version == DEFENDER_SCHEMA_V1_0 && !is_valid_defender_v1_0_setting_key(&key) {
@@ -1306,52 +1333,73 @@ fn build_defender_policy_report(
 
         insert_setting(
             "realtime_protection".to_owned(),
-            scalar_report("realtime_protection", &d.realtime_protection, toggle_val, toggle_val, rep),
+            scalar_report("realtime_protection", &d.realtime_protection, toggle_val, toggle_val, rep, me),
         );
         insert_setting(
             "behavior_monitoring".to_owned(),
-            scalar_report("behavior_monitoring", &d.behavior_monitoring, toggle_val, toggle_val, rep),
+            scalar_report("behavior_monitoring", &d.behavior_monitoring, toggle_val, toggle_val, rep, me),
         );
         insert_setting(
             "ioav_protection".to_owned(),
-            scalar_report("ioav_protection", &d.ioav_protection, toggle_val, toggle_val, rep),
+            scalar_report("ioav_protection", &d.ioav_protection, toggle_val, toggle_val, rep, me),
         );
         insert_setting(
             "script_scanning".to_owned(),
-            scalar_report("script_scanning", &d.script_scanning, toggle_val, toggle_val, rep),
+            scalar_report("script_scanning", &d.script_scanning, toggle_val, toggle_val, rep, me),
         );
         insert_setting(
             "network_protection".to_owned(),
-            scalar_report("network_protection", &d.network_protection, protection_mode_val, protection_mode_val, rep),
+            scalar_report(
+                "network_protection",
+                &d.network_protection,
+                protection_mode_val,
+                protection_mode_val,
+                rep,
+                me,
+            ),
         );
         insert_setting(
             "pua_protection".to_owned(),
-            scalar_report("pua_protection", &d.pua_protection, protection_mode_val, protection_mode_val, rep),
+            scalar_report("pua_protection", &d.pua_protection, protection_mode_val, protection_mode_val, rep, me),
         );
         insert_setting(
             "cloud_protection".to_owned(),
-            scalar_report("cloud_protection", &d.cloud_protection, toggle_val, toggle_val, rep),
+            scalar_report("cloud_protection", &d.cloud_protection, toggle_val, toggle_val, rep, me),
         );
         insert_setting(
             "block_at_first_sight".to_owned(),
-            scalar_report("block_at_first_sight", &d.block_at_first_sight, toggle_val, toggle_val, rep),
+            scalar_report("block_at_first_sight", &d.block_at_first_sight, toggle_val, toggle_val, rep, me),
         );
         insert_setting(
             "sample_submission".to_owned(),
-            scalar_report("sample_submission", &d.sample_submission, sample_submission_val, sample_submission_val, rep),
+            scalar_report(
+                "sample_submission",
+                &d.sample_submission,
+                sample_submission_val,
+                sample_submission_val,
+                rep,
+                me,
+            ),
         );
         insert_setting(
             "cloud_block_level".to_owned(),
-            scalar_report("cloud_block_level", &d.cloud_block_level, cloud_block_val, observed_cloud_block_val, rep),
+            scalar_report(
+                "cloud_block_level",
+                &d.cloud_block_level,
+                cloud_block_val,
+                observed_cloud_block_val,
+                rep,
+                me,
+            ),
         );
         insert_setting(
             "cloud_extended_timeout_s".to_owned(),
-            scalar_report("cloud_extended_timeout_s", &d.cloud_extended_timeout_s, u64_val, u64_val, rep),
+            scalar_report("cloud_extended_timeout_s", &d.cloud_extended_timeout_s, u64_val, u64_val, rep, me),
         );
 
         for (guid, rule_diff) in &d.asr_rules {
             let key = format!("asr_rules.{guid}");
-            let entry = scalar_report(&key, rule_diff, asr_mode_val, observed_asr_mode_val, rep);
+            let entry = scalar_report(&key, rule_diff, asr_mode_val, observed_asr_mode_val, rep, me);
             insert_setting(key, entry);
         }
 
@@ -1525,7 +1573,974 @@ fn estimate_report_bytes(report: &PolicyReport) -> Option<usize> {
     }
 }
 
-/// Portable self-check exercising Defender observation decoding and `diff_defender` without touching the OS.
+// ---------------------------------------------------------------------------------------------------------
+// Family 1 Defender enforcement engine (`P2.2c`, `DF-38` to `DF-41`, `DF-51` to `DF-55`, `DF-60`, `DF-61`)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Sliding window for `DF-53` flapping detection (7 days in milliseconds).
+pub const FLAPPING_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Minimum repair count within [`FLAPPING_WINDOW_MS`] that triggers `DF-53` flapping suppression.
+pub const FLAPPING_REPAIR_THRESHOLD: usize = 3;
+
+/// Minimum wait before retrying a setting whose owner is `unknown` (`DF-41`, `DF-53`: once per 24 hours).
+pub const UNKNOWN_RETRY_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Consecutive write/read failures or timeouts after which the cycle re-checks Defender state and aborts
+/// under section 8 if Defender is no longer active (`DF-51`).
+pub const CONSECUTIVE_FAILURE_ABORT_LIMIT: u32 = 2;
+
+/// Maximum repair timestamps kept per setting in [`DefenderEnforcementState`] (bounded state, `DF-55`).
+const MAX_REPAIR_HISTORY_PER_SETTING: usize = 32;
+
+/// Maximum serialized byte size of [`DefenderEnforcementState`] (`DF-55`).
+pub const MAX_ENFORCEMENT_STATE_BYTES: usize = 65_536;
+
+/// Returns `true` if `setting_key` is marked tamper-protected ("TP = yes") in `docs/spec/defender-baseline.md`
+/// section 4 (`DF-39` check 4).
+#[must_use]
+pub const fn is_tamper_protected_setting(setting_key: &str) -> bool {
+    matches!(
+        setting_key.as_bytes(),
+        b"realtime_protection"
+            | b"behavior_monitoring"
+            | b"ioav_protection"
+            | b"script_scanning"
+            | b"cloud_protection"
+            | b"cloud_block_level"
+    )
+}
+
+/// Persisted post-write `managed_elsewhere` suppression state for one setting (`DF-41`, `DF-55`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuppressedSetting {
+    /// Post-write owner determined by `DF-39` checks 4–6 (`TamperProtection`, `Mdm`, or `Unknown`).
+    pub owner: PolicyOwner,
+    /// Canonical JSON value the policy wanted when the write did not hold (`DF-41` TP policy-change check).
+    pub desired_value: Value,
+    /// `IsTamperProtected` read immediately after the write failed (`DF-39` check 4, `DF-41`).
+    pub observed_tamper_protected: Option<bool>,
+    /// Defender platform version (`AMProductVersion`) when the write failed (`DF-41`).
+    pub observed_platform_version: Option<String>,
+    /// `ManagedDefenderProductType` when the write failed (`DF-39` check 5, `DF-41`).
+    pub observed_managed_defender_product_type: Option<u32>,
+    /// Whether the setting had an explicit named value under `Policy Manager` when the write failed (`DF-39` check 5).
+    pub observed_policy_manager_present: bool,
+    /// UTC timestamp (ms) of the last write attempt for this setting (`DF-41` 24 h cap for `unknown`).
+    pub last_write_utc_ms: i64,
+}
+
+impl SuppressedSetting {
+    fn to_json_value(&self) -> Value {
+        let mut map = BTreeMap::new();
+        map.insert("owner".to_owned(), Value::Str(self.owner.as_str().to_owned()));
+        map.insert("desired_value".to_owned(), sanitize_json_no_nul(self.desired_value.clone()));
+        if let Some(tp) = self.observed_tamper_protected {
+            map.insert("observed_tamper_protected".to_owned(), Value::Bool(tp));
+        }
+        if let Some(pv) = &self.observed_platform_version {
+            map.insert("observed_platform_version".to_owned(), sanitize_json_no_nul(Value::Str(pv.clone())));
+        }
+        if let Some(pt) = self.observed_managed_defender_product_type {
+            map.insert("observed_managed_defender_product_type".to_owned(), Value::Int(i64::from(pt)));
+        }
+        map.insert("observed_policy_manager_present".to_owned(), Value::Bool(self.observed_policy_manager_present));
+        map.insert("last_write_utc_ms".to_owned(), Value::Int(self.last_write_utc_ms.clamp(-MAX_INT, MAX_INT)));
+        Value::Object(map)
+    }
+
+    fn from_json_value(value: &Value) -> Result<Self, String> {
+        let Value::Object(map) = value else {
+            return Err("suppressed setting entry must be an object".to_owned());
+        };
+        let owner_str = match map.get("owner") {
+            Some(Value::Str(s)) => s.as_str(),
+            _ => return Err("suppressed setting missing string owner".to_owned()),
+        };
+        let owner = parse_policy_owner(owner_str)?;
+        let desired_value =
+            map.get("desired_value").cloned().ok_or_else(|| "suppressed setting missing desired_value".to_owned())?;
+        let observed_tamper_protected = match map.get("observed_tamper_protected") {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            _ => return Err("observed_tamper_protected must be boolean".to_owned()),
+        };
+        let observed_platform_version = match map.get("observed_platform_version") {
+            None => None,
+            Some(Value::Str(s)) => Some(s.clone()),
+            _ => return Err("observed_platform_version must be string".to_owned()),
+        };
+        let observed_managed_defender_product_type = match map.get("observed_managed_defender_product_type") {
+            None => None,
+            Some(Value::Int(n)) => Some(
+                u32::try_from(*n).map_err(|_| "observed_managed_defender_product_type out of u32 range".to_owned())?,
+            ),
+            _ => return Err("observed_managed_defender_product_type must be integer".to_owned()),
+        };
+        let observed_policy_manager_present = match map.get("observed_policy_manager_present") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err("observed_policy_manager_present must be boolean".to_owned()),
+        };
+        let last_write_utc_ms = match map.get("last_write_utc_ms") {
+            Some(Value::Int(n)) => *n,
+            _ => return Err("suppressed setting missing integer last_write_utc_ms".to_owned()),
+        };
+        Ok(Self {
+            owner,
+            desired_value,
+            observed_tamper_protected,
+            observed_platform_version,
+            observed_managed_defender_product_type,
+            observed_policy_manager_present,
+            last_write_utc_ms,
+        })
+    }
+}
+
+/// Serializable, deterministic Defender enforcement state persisted across restarts (`DF-41`, `DF-53`,
+/// `DF-55`, `DF-63`).
+///
+/// Designed for direct sealing into `AgentStore` in `P2.4b` via canonical [`ownrmm_proto::json`] encoding.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DefenderEnforcementState {
+    /// Last observed Defender running mode (`DF-47` handover re-check).
+    pub last_running_mode: Option<DefenderRunningMode>,
+    /// Per-setting repair timestamps in UTC ms within the 7-day sliding window (`DF-53`, `DF-55`).
+    pub repair_history_utc_ms: BTreeMap<String, Vec<i64>>,
+    /// Per-setting UTC ms of the most recent write attempt (`DF-41`, `DF-53`, `DF-55`).
+    pub last_write_utc_ms: BTreeMap<String, i64>,
+    /// Per-setting active post-write `managed_elsewhere` suppression (`DF-41`, `DF-55`).
+    pub suppressed: BTreeMap<String, SuppressedSetting>,
+    /// Exclusions OwnRMM itself added and tracks for safe removal (`DF-63`, `DF-55`).
+    pub agent_added_exclusions: ExclusionsByKind<AgentAddedExclusion>,
+}
+
+impl DefenderEnforcementState {
+    /// Prunes repair timestamps older than [`FLAPPING_WINDOW_MS`] (7 days) relative to `now_utc_ms` (`DF-53`).
+    pub fn prune_repair_history(&mut self, now_utc_ms: i64) {
+        let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
+        self.repair_history_utc_ms.retain(|_, timestamps| {
+            timestamps.retain(|&ts| ts >= cutoff && ts <= now_utc_ms);
+            if timestamps.len() > MAX_REPAIR_HISTORY_PER_SETTING {
+                let excess = timestamps.len() - MAX_REPAIR_HISTORY_PER_SETTING;
+                timestamps.drain(0..excess);
+            }
+            !timestamps.is_empty()
+        });
+    }
+
+    /// Records a successful repair for `setting_key` at `now_utc_ms` and returns the updated 7-day count
+    /// (`DF-53`, `DF-55`).
+    pub fn record_repair(&mut self, setting_key: &str, now_utc_ms: i64) -> usize {
+        self.last_write_utc_ms.insert(setting_key.to_owned(), now_utc_ms);
+        let entry = self.repair_history_utc_ms.entry(setting_key.to_owned()).or_default();
+        entry.push(now_utc_ms);
+        let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
+        entry.retain(|&ts| ts >= cutoff && ts <= now_utc_ms);
+        if entry.len() > MAX_REPAIR_HISTORY_PER_SETTING {
+            let excess = entry.len() - MAX_REPAIR_HISTORY_PER_SETTING;
+            entry.drain(0..excess);
+        }
+        entry.len()
+    }
+
+    /// Returns the number of recorded repairs for `setting_key` inside the 7-day window at `now_utc_ms`.
+    #[must_use]
+    pub fn recent_repair_count(&self, setting_key: &str, now_utc_ms: i64) -> usize {
+        let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
+        self.repair_history_utc_ms
+            .get(setting_key)
+            .map_or(0, |ts| ts.iter().filter(|&&t| t >= cutoff && t <= now_utc_ms).count())
+    }
+
+    /// Returns the set of settings currently suppressed by `DF-53` flapping (`>= 3` repairs in 7 days AND
+    /// last write `< 24 h` ago).
+    ///
+    /// Once 24 hours have elapsed since the setting's last write, it is omitted from the returned set so the
+    /// enforcement cycle performs at most one daily retry (`DF-41`, `DF-53`).
+    #[must_use]
+    pub fn active_flapping_suppressed(&self, now_utc_ms: i64) -> BTreeSet<String> {
+        let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
+        let mut out = BTreeSet::new();
+        for (key, timestamps) in &self.repair_history_utc_ms {
+            let count = timestamps.iter().filter(|&&t| t >= cutoff && t <= now_utc_ms).count();
+            if count < FLAPPING_REPAIR_THRESHOLD {
+                continue;
+            }
+            let last_write = self.last_write_utc_ms.get(key).copied().or_else(|| timestamps.last().copied());
+            let still_within_24h = last_write
+                .is_some_and(|lw| now_utc_ms.checked_sub(lw).is_none_or(|elapsed| elapsed < UNKNOWN_RETRY_INTERVAL_MS));
+            if still_within_24h {
+                out.insert(key.clone());
+            }
+        }
+        out
+    }
+
+    /// Encodes this enforcement state to deterministic canonical JSON bytes (`DF-55`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoded state exceeds [`MAX_ENFORCEMENT_STATE_BYTES`].
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut root = BTreeMap::new();
+        root.insert("schema_version".to_owned(), Value::Int(1));
+        if let Some(mode) = self.last_running_mode {
+            root.insert("last_running_mode".to_owned(), Value::Str(mode.as_str().to_owned()));
+        }
+
+        let mut repairs_map = BTreeMap::new();
+        for (k, list) in &self.repair_history_utc_ms {
+            let arr = list.iter().map(|&t| Value::Int(t.clamp(-MAX_INT, MAX_INT))).collect();
+            repairs_map.insert(k.clone(), Value::Array(arr));
+        }
+        root.insert("repair_history_utc_ms".to_owned(), Value::Object(repairs_map));
+
+        let mut last_writes = BTreeMap::new();
+        for (k, &t) in &self.last_write_utc_ms {
+            last_writes.insert(k.clone(), Value::Int(t.clamp(-MAX_INT, MAX_INT)));
+        }
+        root.insert("last_write_utc_ms".to_owned(), Value::Object(last_writes));
+
+        let mut supp_map = BTreeMap::new();
+        for (k, sup) in &self.suppressed {
+            supp_map.insert(k.clone(), sup.to_json_value());
+        }
+        root.insert("suppressed".to_owned(), Value::Object(supp_map));
+
+        let encode_added = |items: &[AgentAddedExclusion]| -> Value {
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| {
+                        let mut m = BTreeMap::new();
+                        m.insert("policy_text".to_owned(), sanitize_json_no_nul(Value::Str(item.policy_text.clone())));
+                        m.insert(
+                            "readback_text".to_owned(),
+                            sanitize_json_no_nul(Value::Str(item.readback_text.clone())),
+                        );
+                        Value::Object(m)
+                    })
+                    .collect(),
+            )
+        };
+        let mut added_map = BTreeMap::new();
+        added_map.insert("paths".to_owned(), encode_added(&self.agent_added_exclusions.paths));
+        added_map.insert("extensions".to_owned(), encode_added(&self.agent_added_exclusions.extensions));
+        added_map.insert("processes".to_owned(), encode_added(&self.agent_added_exclusions.processes));
+        added_map.insert("ip_addresses".to_owned(), encode_added(&self.agent_added_exclusions.ip_addresses));
+        added_map.insert("asr_paths".to_owned(), encode_added(&self.agent_added_exclusions.asr_paths));
+        root.insert("agent_added_exclusions".to_owned(), Value::Object(added_map));
+
+        let bytes = json::to_canonical(&Value::Object(root));
+        if bytes.len() > MAX_ENFORCEMENT_STATE_BYTES {
+            return Err("encoded DefenderEnforcementState exceeds 64 KiB cap".to_owned());
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes a [`DefenderEnforcementState`] from canonical JSON bytes (`DF-55`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on oversized, malformed, or unsupported-version JSON.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let value = json::parse(bytes, MAX_ENFORCEMENT_STATE_BYTES)
+            .map_err(|e| format!("invalid enforcement state JSON: {e}"))?;
+        let Value::Object(root) = value else {
+            return Err("enforcement state root must be an object".to_owned());
+        };
+        match root.get("schema_version") {
+            Some(Value::Int(1)) => {}
+            _ => return Err("unsupported or missing enforcement state schema_version".to_owned()),
+        }
+
+        let last_running_mode = match root.get("last_running_mode") {
+            None => None,
+            Some(Value::Str(s)) => Some(parse_running_mode(s)?),
+            _ => return Err("last_running_mode must be string".to_owned()),
+        };
+
+        let mut repair_history_utc_ms = BTreeMap::new();
+        if let Some(val) = root.get("repair_history_utc_ms") {
+            let Value::Object(map) = val else {
+                return Err("repair_history_utc_ms must be an object".to_owned());
+            };
+            for (k, v) in map {
+                let Value::Array(arr) = v else {
+                    return Err("repair_history_utc_ms entry must be an array".to_owned());
+                };
+                let mut list = Vec::with_capacity(arr.len().min(MAX_REPAIR_HISTORY_PER_SETTING));
+                for item in arr.iter().take(MAX_REPAIR_HISTORY_PER_SETTING) {
+                    let Value::Int(ts) = item else {
+                        return Err("repair timestamp must be integer".to_owned());
+                    };
+                    list.push(*ts);
+                }
+                repair_history_utc_ms.insert(k.clone(), list);
+            }
+        }
+
+        let mut last_write_utc_ms = BTreeMap::new();
+        if let Some(val) = root.get("last_write_utc_ms") {
+            let Value::Object(map) = val else {
+                return Err("last_write_utc_ms must be an object".to_owned());
+            };
+            for (k, v) in map {
+                let Value::Int(ts) = v else {
+                    return Err("last_write_utc_ms value must be integer".to_owned());
+                };
+                last_write_utc_ms.insert(k.clone(), *ts);
+            }
+        }
+
+        let mut suppressed = BTreeMap::new();
+        if let Some(val) = root.get("suppressed") {
+            let Value::Object(map) = val else {
+                return Err("suppressed must be an object".to_owned());
+            };
+            for (k, v) in map {
+                suppressed.insert(k.clone(), SuppressedSetting::from_json_value(v)?);
+            }
+        }
+
+        let mut agent_added_exclusions = ExclusionsByKind::default();
+        if let Some(val) = root.get("agent_added_exclusions") {
+            let Value::Object(map) = val else {
+                return Err("agent_added_exclusions must be an object".to_owned());
+            };
+            let decode_added = |field: &str| -> Result<Vec<AgentAddedExclusion>, String> {
+                let Some(v) = map.get(field) else {
+                    return Ok(Vec::new());
+                };
+                let Value::Array(arr) = v else {
+                    return Err(format!("agent_added_exclusions.{field} must be an array"));
+                };
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Value::Object(obj) = item else {
+                        return Err(format!("agent_added_exclusions.{field} item must be an object"));
+                    };
+                    let Some(Value::Str(policy_text)) = obj.get("policy_text") else {
+                        return Err("agent_added_exclusion missing policy_text".to_owned());
+                    };
+                    let Some(Value::Str(readback_text)) = obj.get("readback_text") else {
+                        return Err("agent_added_exclusion missing readback_text".to_owned());
+                    };
+                    out.push(AgentAddedExclusion {
+                        policy_text: policy_text.clone(),
+                        readback_text: readback_text.clone(),
+                    });
+                }
+                Ok(out)
+            };
+            agent_added_exclusions.paths = decode_added("paths")?;
+            agent_added_exclusions.extensions = decode_added("extensions")?;
+            agent_added_exclusions.processes = decode_added("processes")?;
+            agent_added_exclusions.ip_addresses = decode_added("ip_addresses")?;
+            agent_added_exclusions.asr_paths = decode_added("asr_paths")?;
+        }
+
+        Ok(Self { last_running_mode, repair_history_utc_ms, last_write_utc_ms, suppressed, agent_added_exclusions })
+    }
+}
+
+fn parse_policy_owner(s: &str) -> Result<PolicyOwner, String> {
+    match s {
+        "other_antivirus" => Ok(PolicyOwner::OtherAntivirus),
+        "controlled_configuration" => Ok(PolicyOwner::ControlledConfiguration),
+        "group_policy" => Ok(PolicyOwner::GroupPolicy),
+        "tamper_protection" => Ok(PolicyOwner::TamperProtection),
+        "mdm" => Ok(PolicyOwner::Mdm),
+        "unknown" => Ok(PolicyOwner::Unknown),
+        other => Err(format!("unknown PolicyOwner: {other}")),
+    }
+}
+
+fn parse_running_mode(s: &str) -> Result<DefenderRunningMode, String> {
+    match s {
+        "active" => Ok(DefenderRunningMode::Active),
+        "passive" => Ok(DefenderRunningMode::Passive),
+        "off" => Ok(DefenderRunningMode::Off),
+        other => Err(format!("unknown DefenderRunningMode: {other}")),
+    }
+}
+
+/// Complete outcome of one Family 1 Defender enforcement cycle (`P2.2c`, `DF-38` to `DF-41`, `DF-51` to `DF-56`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderEnforcementOutcome {
+    /// Final end-of-cycle observation, diff, alert flags, and strictly validated `PR-173` `policy.report`.
+    pub evaluation: DefenderObservationEvaluation,
+    /// Total `MSFT_MpPreference.Set` calls attempted during this cycle (`0` when compliant/suppressed/inactive).
+    pub writes_attempted: u32,
+    /// Setting keys that drifted, were written, and held on read-back (`DF-38`, `DF-53`).
+    pub settings_repaired: Vec<String>,
+    /// Setting keys skipped with zero writes because of active `DF-41` or `DF-53` suppression.
+    pub settings_suppressed_no_write: Vec<String>,
+    /// Setting keys whose write returned `S_OK` / apparent success but failed read-back, with classified owner
+    /// (`DF-38`, `DF-39`).
+    pub settings_failed_readback: Vec<(String, PolicyOwner)>,
+    /// Setting keys whose write or read-back returned a WMI/COM error or timeout (`DF-10`, `DF-51`).
+    pub write_errors: Vec<(String, String)>,
+    /// `true` if the cycle aborted early under section 8 after 2 consecutive failures revealed Defender is no
+    /// longer active (`DF-51`).
+    pub aborted_defender_inactive: bool,
+}
+
+/// Planned Family 1 scalar write item extracted from [`DefenderDiff`].
+struct Family1PlanItem {
+    key: &'static str,
+    write: Option<DefenderScalarWrite>,
+    state: ComplianceState,
+    detail: ComplianceDetail,
+    desired_json: Value,
+    pre_repair_actual: Option<Value>,
+}
+
+fn build_family1_plan(diff: &DefenderDiff) -> Vec<Family1PlanItem> {
+    let toggle_item =
+        |key: &'static str, sd: &ScalarDiff<Toggle>, mk: fn(Toggle) -> DefenderScalarWrite| Family1PlanItem {
+            key,
+            write: sd.write_value.map(mk),
+            state: sd.state,
+            detail: sd.detail.clone(),
+            desired_json: policy_value_to_json(&sd.desired, toggle_val),
+            pre_repair_actual: sd.actual.as_ref().and_then(|o| observed_setting_to_json(o, toggle_val)),
+        };
+
+    let np = &diff.network_protection;
+    let np_write = if np.needs_write() {
+        Some(DefenderScalarWrite::NetworkProtection {
+            mode: np.write_value,
+            allow_on_win_server: np.set_allow_network_protection_on_win_server.then_some(true),
+        })
+    } else {
+        None
+    };
+
+    let pua = &diff.pua_protection;
+    let ss = &diff.sample_submission;
+    let cbl = &diff.cloud_block_level;
+    let cto = &diff.cloud_extended_timeout_s;
+
+    vec![
+        toggle_item("realtime_protection", &diff.realtime_protection, DefenderScalarWrite::RealtimeProtection),
+        toggle_item("behavior_monitoring", &diff.behavior_monitoring, DefenderScalarWrite::BehaviorMonitoring),
+        toggle_item("ioav_protection", &diff.ioav_protection, DefenderScalarWrite::IoavProtection),
+        toggle_item("script_scanning", &diff.script_scanning, DefenderScalarWrite::ScriptScanning),
+        Family1PlanItem {
+            key: "network_protection",
+            write: np_write,
+            state: np.state,
+            detail: np.detail.clone(),
+            desired_json: policy_value_to_json(&np.desired, protection_mode_val),
+            pre_repair_actual: np.actual.as_ref().and_then(|o| observed_setting_to_json(o, protection_mode_val)),
+        },
+        Family1PlanItem {
+            key: "pua_protection",
+            write: pua.write_value.map(DefenderScalarWrite::PuaProtection),
+            state: pua.state,
+            detail: pua.detail.clone(),
+            desired_json: policy_value_to_json(&pua.desired, protection_mode_val),
+            pre_repair_actual: pua.actual.as_ref().and_then(|o| observed_setting_to_json(o, protection_mode_val)),
+        },
+        toggle_item("cloud_protection", &diff.cloud_protection, DefenderScalarWrite::CloudProtection),
+        toggle_item("block_at_first_sight", &diff.block_at_first_sight, DefenderScalarWrite::BlockAtFirstSight),
+        Family1PlanItem {
+            key: "sample_submission",
+            write: ss.write_value.map(DefenderScalarWrite::SampleSubmission),
+            state: ss.state,
+            detail: ss.detail.clone(),
+            desired_json: policy_value_to_json(&ss.desired, sample_submission_val),
+            pre_repair_actual: ss.actual.as_ref().and_then(|o| observed_setting_to_json(o, sample_submission_val)),
+        },
+        Family1PlanItem {
+            key: "cloud_block_level",
+            write: cbl.write_value.map(DefenderScalarWrite::CloudBlockLevel),
+            state: cbl.state,
+            detail: cbl.detail.clone(),
+            desired_json: policy_value_to_json(&cbl.desired, cloud_block_val),
+            pre_repair_actual: cbl.actual.as_ref().and_then(|o| observed_setting_to_json(o, observed_cloud_block_val)),
+        },
+        Family1PlanItem {
+            key: "cloud_extended_timeout_s",
+            write: cto.write_value.map(DefenderScalarWrite::CloudExtendedTimeoutS),
+            state: cto.state,
+            detail: cto.detail.clone(),
+            desired_json: policy_value_to_json(&cto.desired, u64_val),
+            pre_repair_actual: cto.actual.as_ref().and_then(|o| observed_setting_to_json(o, u64_val)),
+        },
+    ]
+}
+
+/// Checks whether a Family 1 [`DefenderScalarWrite`] held in the freshly read back [`RawDefenderPreferences`]
+/// (`DF-19`, `DF-38`).
+fn readback_held(write: &DefenderScalarWrite, prefs: &RawDefenderPreferences) -> bool {
+    match *write {
+        DefenderScalarWrite::RealtimeProtection(expected) => {
+            decode_disable_toggle(prefs.disable_realtime_monitoring, None, "DisableRealtimeMonitoring")
+                == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::BehaviorMonitoring(expected) => {
+            decode_disable_toggle(prefs.disable_behavior_monitoring, None, "DisableBehaviorMonitoring")
+                == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::IoavProtection(expected) => {
+            decode_disable_toggle(prefs.disable_ioav_protection, None, "DisableIOAVProtection")
+                == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::ScriptScanning(expected) => {
+            decode_disable_toggle(prefs.disable_script_scanning, None, "DisableScriptScanning")
+                == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::NetworkProtection { mode, allow_on_win_server } => {
+            let mode_ok = mode.is_none_or(|expected| {
+                decode_protection_mode(prefs.enable_network_protection, None, "EnableNetworkProtection")
+                    == ObservedSetting::Value(expected)
+            });
+            let server_ok = allow_on_win_server
+                .is_none_or(|expected| prefs.allow_network_protection_on_win_server == Some(expected));
+            mode_ok && server_ok
+        }
+        DefenderScalarWrite::PuaProtection(expected) => {
+            decode_protection_mode(prefs.pua_protection, None, "PUAProtection") == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::CloudProtection(expected) => {
+            decode_maps_reporting(prefs.maps_reporting, None) == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::BlockAtFirstSight(expected) => {
+            decode_disable_toggle(prefs.disable_block_at_first_seen, None, "DisableBlockAtFirstSeen")
+                == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::SampleSubmission(expected) => {
+            decode_sample_submission(prefs.submit_samples_consent, None) == ObservedSetting::Value(expected)
+        }
+        DefenderScalarWrite::CloudBlockLevel(expected) => {
+            decode_cloud_block_level(prefs.cloud_block_level, None)
+                == ObservedSetting::Value(ObservedCloudBlockLevel::from(expected))
+        }
+        DefenderScalarWrite::CloudExtendedTimeoutS(expected) => {
+            decode_cloud_extended_timeout(prefs.cloud_extended_timeout_s, None) == ObservedSetting::Value(expected)
+        }
+    }
+}
+
+/// Checks whether an existing `DF-41` post-write suppression record still holds for `setting_key`.
+fn suppression_still_active(
+    setting_key: &str,
+    sup: &SuppressedSetting,
+    desired_json: &Value,
+    current_is_tamper_protected: Option<bool>,
+    current_platform_version: Option<&str>,
+    parsed_reg: &ParsedDefenderRegistry,
+    now_utc_ms: i64,
+) -> bool {
+    match sup.owner {
+        PolicyOwner::TamperProtection => {
+            // `DF-41`: retry when `IsTamperProtected`, the policy's value, or Defender's platform version changed.
+            sup.observed_tamper_protected == current_is_tamper_protected
+                && &sup.desired_value == desired_json
+                && sup.observed_platform_version.as_deref() == current_platform_version
+        }
+        PolicyOwner::Mdm => {
+            // `DF-41`: retry only when the MDM owner is gone (`ManagedDefenderProductType` no longer 6/7 AND
+            // `Policy Manager` value absent).
+            let product_type_still_mdm = sup
+                .observed_managed_defender_product_type
+                .is_some_and(|prev| matches!(prev, 6 | 7) && parsed_reg.managed_defender_product_type == Some(prev));
+            let policy_manager_still_present =
+                sup.observed_policy_manager_present && parsed_reg.mdm_policy_manager_settings.contains(setting_key);
+            product_type_still_mdm || policy_manager_still_present
+        }
+        PolicyOwner::Unknown => {
+            // `DF-41`: an unknown owner is written again at most once per 24 hours.
+            now_utc_ms.checked_sub(sup.last_write_utc_ms).is_none_or(|elapsed| elapsed < UNKNOWN_RETRY_INTERVAL_MS)
+        }
+        PolicyOwner::OtherAntivirus | PolicyOwner::ControlledConfiguration | PolicyOwner::GroupPolicy => false,
+    }
+}
+
+/// Classifies the post-write owner for a write that returned `S_OK` / apparent success but failed read-back
+/// (`DF-39` checks 4, 5, and 6).
+fn classify_post_write_owner(
+    setting_key: &str,
+    fresh_is_tamper_protected: Option<bool>,
+    parsed_reg: &ParsedDefenderRegistry,
+) -> PolicyOwner {
+    // Check 4: `tamper_protection` when `IsTamperProtected` (re-read right now) is true and TP = yes.
+    if fresh_is_tamper_protected == Some(true) && is_tamper_protected_setting(setting_key) {
+        return PolicyOwner::TamperProtection;
+    }
+    // Check 5: `mdm` when `ManagedDefenderProductType` is 6 or 7, or explicit value under `Policy Manager`.
+    if matches!(parsed_reg.managed_defender_product_type, Some(6 | 7))
+        || parsed_reg.mdm_policy_manager_settings.contains(setting_key)
+    {
+        return PolicyOwner::Mdm;
+    }
+    // Check 6: `unknown`.
+    PolicyOwner::Unknown
+}
+
+/// Executes one Family 1 Microsoft Defender enforcement-and-verification cycle (`P2.2c`, `DF-38` to `DF-41`,
+/// `DF-51` to `DF-56`, `DF-60`, `DF-61`).
+///
+/// Covers all 11 Family 1 scalar settings:
+/// - Core scanning (`realtime_protection`, `behavior_monitoring`, `ioav_protection`, `script_scanning`)
+/// - Network protection (`network_protection`, plus Windows Server `AllowNetworkProtectionOnWinServer` per `DF-19`)
+/// - PUA protection (`pua_protection`)
+/// - Cloud protection (`cloud_protection`, `block_at_first_sight`, `sample_submission`, `cloud_block_level`,
+///   `cloud_extended_timeout_s`)
+///
+/// Never writes Tamper Protection (`DF-4`, `DF-13`), performs zero writes when already compliant or stricter
+/// under a built-in floor (`DF-54`, `DF-61`), performs zero writes when Defender is not active (`DF-46`) or on
+/// Windows Server with `server_primary_antivirus != defender` (`DF-60`), performs zero writes when a pre-write
+/// owner or active `DF-41`/`DF-53` suppression exists, reads back every write (`DF-38`), and aborts under
+/// section 8 if two consecutive write/read failures reveal Defender stopped mid-cycle (`DF-51`).
+///
+/// # Errors
+///
+/// Returns an error string only if the final `PR-173` `policy.report` fails validation (for example, an
+/// invalid `sequence == 0` in `base_ctx`).
+pub fn enforce_defender_family1(
+    backend: &mut dyn DefenderBackend,
+    desired: &CompiledDefenderSettings,
+    policy_sha256: Sha256Hex,
+    schema_version: SchemaVersion,
+    profile: &DeviceProfile,
+    base_ctx: &DefenderObservationContext,
+    state: &mut DefenderEnforcementState,
+) -> Result<DefenderEnforcementOutcome, String> {
+    // 1. Read Defender's state, preferences, WSC, and registry (`DF-51`).
+    let mut snapshot = backend.observe_defender();
+    let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
+
+    state.prune_repair_history(base_ctx.now_utc_ms);
+
+    let mut effective_profile = profile.clone();
+    effective_profile.defender_modern_available = snapshot.defender_modern_available;
+    effective_profile.defender_modern_detail = snapshot.defender_modern_detail.clone();
+    if let Some(sc_avail) = snapshot.security_center_available {
+        effective_profile.security_center2_available = sc_avail;
+    }
+    if let Some(params) = &snapshot.available_wmi_parameters {
+        effective_profile = effective_profile.with_wmi_parameters(params.iter().cloned());
+    }
+
+    let initial_running_mode = snapshot.status.as_ref().map_or(DefenderRunningMode::Off, |st| {
+        classify_running_mode(
+            st.am_service_enabled.unwrap_or(false),
+            st.am_running_mode.as_deref(),
+            parsed_reg.force_defender_passive_mode,
+        )
+    });
+
+    // `DF-47`: when Defender transitions back to `Active` from `Passive`/`Off`, clear prior post-write
+    // suppressions so every setting is checked and applied cleanly on handover.
+    if state.last_running_mode.is_some_and(|prev| prev != DefenderRunningMode::Active)
+        && initial_running_mode == DefenderRunningMode::Active
+    {
+        state.suppressed.clear();
+    }
+
+    let flapping_set = state.active_flapping_suppressed(base_ctx.now_utc_ms);
+
+    let initial_actual = build_defender_actual_state(
+        &snapshot,
+        base_ctx.now_utc_ms,
+        base_ctx.fallback_tz_offset_min,
+        base_ctx.active_or_passive_duration_ms,
+        state.agent_added_exclusions.clone(),
+        flapping_set.clone(),
+    );
+    let initial_diff = diff_defender(desired, &initial_actual, &effective_profile);
+
+    // 2. Section 8 / `DF-46` / `DF-51` / `DF-60` gate: zero writes if Defender is unavailable/inactive or
+    //    Windows Server primary AV is not declared as `defender`.
+    let server_blocks_writes = effective_profile.requires_server_primary_av_declaration()
+        && !matches!(desired.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::Defender));
+    if !snapshot.defender_modern_available
+        || initial_actual.running_mode != DefenderRunningMode::Active
+        || server_blocks_writes
+    {
+        state.last_running_mode = Some(initial_actual.running_mode);
+        let mut final_ctx = base_ctx.clone();
+        final_ctx.agent_added_exclusions = state.agent_added_exclusions.clone();
+        final_ctx.flapping_managed_elsewhere = flapping_set;
+        final_ctx.repaired_overrides.clear();
+        final_ctx.managed_elsewhere_overrides.clear();
+        let evaluation = evaluate_defender_observation(
+            &snapshot,
+            Some(desired),
+            Some(policy_sha256),
+            schema_version,
+            profile,
+            &final_ctx,
+        )?;
+        return Ok(DefenderEnforcementOutcome {
+            evaluation,
+            writes_attempted: 0,
+            settings_repaired: Vec::new(),
+            settings_suppressed_no_write: Vec::new(),
+            settings_failed_readback: Vec::new(),
+            write_errors: Vec::new(),
+            aborted_defender_inactive: false,
+        });
+    }
+
+    // 3. Enforce Family 1 scalar settings in deterministic order (`DF-38` to `DF-41`, `DF-51` to `DF-54`).
+    let plan = build_family1_plan(&initial_diff);
+    let mut writes_attempted: u32 = 0;
+    let mut settings_repaired: Vec<String> = Vec::new();
+    let mut settings_suppressed_no_write: Vec<String> = Vec::new();
+    let mut settings_failed_readback: Vec<(String, PolicyOwner)> = Vec::new();
+    let mut write_errors: Vec<(String, String)> = Vec::new();
+    let mut repaired_overrides: BTreeMap<String, Value> = BTreeMap::new();
+    let mut managed_elsewhere_overrides: BTreeMap<String, PolicyOwner> = BTreeMap::new();
+    let mut consecutive_failures: u32 = 0;
+    let mut aborted_defender_inactive = false;
+
+    for item in plan {
+        // Track current TP / platform version from the latest status snapshot.
+        let (current_tp, current_platform) = match &snapshot.status {
+            Ok(st) => (st.is_tamper_protected, st.product_version.clone()),
+            Err(_) => (None, None),
+        };
+
+        let Some(write_cmd) = item.write else {
+            // Zero writes needed (`DF-54`, `DF-61`, pre-write owner, flapping, or N/A).
+            if item.state == ComplianceState::Compliant {
+                state.suppressed.remove(item.key);
+            } else if item.state == ComplianceState::ManagedElsewhere {
+                if matches!(
+                    item.detail,
+                    ComplianceDetail::ManagedElsewhere(PolicyOwner::GroupPolicy | PolicyOwner::ControlledConfiguration)
+                ) {
+                    state.suppressed.remove(item.key);
+                } else if flapping_set.contains(item.key) {
+                    settings_suppressed_no_write.push(item.key.to_owned());
+                }
+            }
+            continue;
+        };
+
+        // Check `DF-41` post-write suppression before attempting any write.
+        if let Some(sup) = state.suppressed.get(item.key) {
+            if suppression_still_active(
+                item.key,
+                sup,
+                &item.desired_json,
+                current_tp,
+                current_platform.as_deref(),
+                &parsed_reg,
+                base_ctx.now_utc_ms,
+            ) {
+                managed_elsewhere_overrides.insert(item.key.to_owned(), sup.owner);
+                settings_suppressed_no_write.push(item.key.to_owned());
+                continue;
+            }
+            state.suppressed.remove(item.key);
+        }
+
+        // Write the setting once (`DF-5`, `DF-38`).
+        writes_attempted = writes_attempted.saturating_add(1);
+        state.last_write_utc_ms.insert(item.key.to_owned(), base_ctx.now_utc_ms);
+
+        match backend.write_defender_scalar(&write_cmd) {
+            Err(err) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                write_errors.push((item.key.to_owned(), err.to_string()));
+                if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                    if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
+                        aborted_defender_inactive = true;
+                        break;
+                    }
+                    consecutive_failures = 0;
+                }
+                continue;
+            }
+            Ok(()) => {
+                consecutive_failures = 0;
+            }
+        }
+
+        // Mandatory post-write read-back (`DF-38`).
+        let fresh_prefs = match backend.read_defender_preferences() {
+            Ok(p) => {
+                consecutive_failures = 0;
+                snapshot.preferences = Ok(p.clone());
+                p
+            }
+            Err(err) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                write_errors.push((item.key.to_owned(), format!("read-back failed: {err}")));
+                if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                    if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
+                        aborted_defender_inactive = true;
+                        break;
+                    }
+                    consecutive_failures = 0;
+                }
+                continue;
+            }
+        };
+
+        if readback_held(&write_cmd, &fresh_prefs) {
+            // Write held: record repair in 7-day history (`DF-53`) and report `repaired` with pre-repair value.
+            state.suppressed.remove(item.key);
+            let _count_7d = state.record_repair(item.key, base_ctx.now_utc_ms);
+            if let Some(pre) = item.pre_repair_actual {
+                repaired_overrides.insert(item.key.to_owned(), pre);
+            }
+            settings_repaired.push(item.key.to_owned());
+        } else {
+            // Write returned `S_OK` / apparent success but did NOT hold (`DF-38`, `DF-39`, `DF-41`).
+            // Re-read `IsTamperProtected` right now for TP-protected settings (`DF-39` check 4).
+            let (fresh_tp, fresh_platform) = if is_tamper_protected_setting(item.key) {
+                match backend.read_defender_status() {
+                    Ok(st) => {
+                        let tp = st.is_tamper_protected;
+                        let plat = st.product_version.clone();
+                        snapshot.status = Ok(st);
+                        (tp, plat)
+                    }
+                    Err(_) => (current_tp, current_platform),
+                }
+            } else {
+                (current_tp, current_platform)
+            };
+
+            let owner = classify_post_write_owner(item.key, fresh_tp, &parsed_reg);
+            state.suppressed.insert(
+                item.key.to_owned(),
+                SuppressedSetting {
+                    owner,
+                    desired_value: item.desired_json,
+                    observed_tamper_protected: fresh_tp,
+                    observed_platform_version: fresh_platform,
+                    observed_managed_defender_product_type: parsed_reg.managed_defender_product_type,
+                    observed_policy_manager_present: parsed_reg.mdm_policy_manager_settings.contains(item.key),
+                    last_write_utc_ms: base_ctx.now_utc_ms,
+                },
+            );
+            managed_elsewhere_overrides.insert(item.key.to_owned(), owner);
+            settings_failed_readback.push((item.key.to_owned(), owner));
+        }
+    }
+
+    // 4. Build final end-of-cycle evaluation & `PR-173` `policy.report` (`DF-52`, `DF-56`, `DF-57`).
+    let final_running_mode = snapshot.status.as_ref().map_or(DefenderRunningMode::Off, |st| {
+        classify_running_mode(
+            st.am_service_enabled.unwrap_or(false),
+            st.am_running_mode.as_deref(),
+            parsed_reg.force_defender_passive_mode,
+        )
+    });
+    state.last_running_mode = Some(final_running_mode);
+
+    let mut final_ctx = base_ctx.clone();
+    final_ctx.agent_added_exclusions = state.agent_added_exclusions.clone();
+    final_ctx.flapping_managed_elsewhere = flapping_set;
+    if aborted_defender_inactive {
+        // Section 8 governs the entire report when Defender stopped mid-cycle (`DF-51`).
+        final_ctx.repaired_overrides.clear();
+        final_ctx.managed_elsewhere_overrides.clear();
+    } else {
+        final_ctx.repaired_overrides = repaired_overrides;
+        final_ctx.managed_elsewhere_overrides = managed_elsewhere_overrides;
+    }
+
+    let evaluation = evaluate_defender_observation(
+        &snapshot,
+        Some(desired),
+        Some(policy_sha256),
+        schema_version,
+        profile,
+        &final_ctx,
+    )?;
+
+    Ok(DefenderEnforcementOutcome {
+        evaluation,
+        writes_attempted,
+        settings_repaired,
+        settings_suppressed_no_write,
+        settings_failed_readback,
+        write_errors,
+        aborted_defender_inactive,
+    })
+}
+
+/// Re-reads Defender status after 2 consecutive failures (`DF-51`) and returns `true` if Defender is no longer
+/// `Active`, updating `snapshot.status` so section 8 governs the aborted cycle report.
+fn check_defender_inactive_after_failures(
+    backend: &dyn DefenderBackend,
+    snapshot: &mut DefenderObservationSnapshot,
+    parsed_reg: &ParsedDefenderRegistry,
+) -> bool {
+    match backend.read_defender_status() {
+        Ok(fresh_status) => {
+            let mode = classify_running_mode(
+                fresh_status.am_service_enabled.unwrap_or(false),
+                fresh_status.am_running_mode.as_deref(),
+                parsed_reg.force_defender_passive_mode,
+            );
+            snapshot.status = Ok(fresh_status);
+            mode != DefenderRunningMode::Active
+        }
+        Err(err) => {
+            snapshot.status = Err(err);
+            true
+        }
+    }
+}
+
+/// Locally compiled Defender policy for lab verification (`verify-defender-family1`).
+#[derive(Debug, Clone)]
+pub struct LocalCompiledDefenderPolicy {
+    /// Compiled Defender settings (built-in plus optional tenant-level overrides).
+    pub settings: CompiledDefenderSettings,
+    /// Deterministic SHA-256 of the compiled policy document.
+    pub sha256: Sha256Hex,
+    /// Schema version of the Defender family.
+    pub schema_version: SchemaVersion,
+}
+
+/// Compiles OwnRMM's built-in Defender baseline with an optional `PR-170` tenant-level override JSON document
+/// for lab verification (`verify-defender-family1`).
+///
+/// # Errors
+///
+/// Returns an error string if the JSON document fails `PR-170` validation or compilation fails.
+pub fn compile_local_defender_policy(override_json: Option<&[u8]>) -> Result<LocalCompiledDefenderPolicy, String> {
+    let local_device_id =
+        Id::parse("00000000-0000-0000-0000-000000000001").map_err(|e| format!("local device id: {e}"))?;
+    let mut layers = Vec::new();
+    if let Some(raw) = override_json {
+        let doc = DefenderPolicyDocument::decode(raw).map_err(|e| format!("invalid Defender policy JSON: {e}"))?;
+        let tenant_id = Id::parse("00000000-0000-0000-0000-000000000010").map_err(|e| format!("tenant id: {e}"))?;
+        let policy_id = Id::parse("00000000-0000-0000-0000-000000000011").map_err(|e| format!("policy id: {e}"))?;
+        layers.push(DefenderLayer { source: ProvenanceSource::tenant(&tenant_id, policy_id, 1), document: doc });
+    }
+    let compiled = compile_defender(&DefenderCompileInput {
+        device_id: local_device_id,
+        builtin_version: DEFENDER_BUILTIN_VERSION,
+        layers,
+    })
+    .map_err(|e| format!("failed to compile Defender policy: {e}"))?;
+    let CompiledFamily::Defender { schema_version, settings } = compiled
+        .document
+        .families
+        .get(DEFENDER_FAMILY)
+        .ok_or_else(|| "compiled policy missing defender family".to_owned())?;
+    Ok(LocalCompiledDefenderPolicy {
+        settings: (**settings).clone(),
+        sha256: compiled.sha256,
+        schema_version: *schema_version,
+    })
+}
+
+/// Portable self-check exercising Defender observation decoding, `diff_defender`, and `DF-55` enforcement
+/// state canonical serialization without touching the OS.
 ///
 /// # Errors
 ///
@@ -1541,6 +2556,28 @@ pub fn self_check_portable() -> Result<(), String> {
     let sentinel = vec![ownrmm_policy::HIDDEN_EXCLUSIONS_SENTINEL.to_owned()];
     if decode_exclusion_set(Some(&sentinel), false, None) != ObservedSet::Hidden {
         return Err("hidden exclusions sentinel did not map to ObservedSet::Hidden".to_owned());
+    }
+    let mut state = DefenderEnforcementState {
+        last_running_mode: Some(DefenderRunningMode::Active),
+        ..DefenderEnforcementState::default()
+    };
+    let _ = state.record_repair("pua_protection", 1_766_200_000_000);
+    state.suppressed.insert(
+        "realtime_protection".to_owned(),
+        SuppressedSetting {
+            owner: PolicyOwner::TamperProtection,
+            desired_value: Value::Str("off".to_owned()),
+            observed_tamper_protected: Some(true),
+            observed_platform_version: Some("4.18.26110.10".to_owned()),
+            observed_managed_defender_product_type: Some(0),
+            observed_policy_manager_present: false,
+            last_write_utc_ms: 1_766_200_000_000,
+        },
+    );
+    let encoded = state.to_canonical_bytes()?;
+    let decoded = DefenderEnforcementState::from_bytes(&encoded)?;
+    if decoded != state {
+        return Err("DefenderEnforcementState canonical round-trip mismatch".to_owned());
     }
     Ok(())
 }

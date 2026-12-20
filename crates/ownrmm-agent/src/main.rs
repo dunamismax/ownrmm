@@ -91,6 +91,7 @@ enum Command {
     VerifyInventoryDelivery { state_dir: PathBuf, allow_temp_ancestors: bool },
     CollectInventory { sections: Vec<InventorySection> },
     ObserveDefender,
+    VerifyDefenderFamily1 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -248,6 +249,7 @@ where
             }
             Ok(Command::ObserveDefender)
         }
+        "verify-defender-family1" => parse_verify_defender_family1_args(iter),
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -642,6 +644,44 @@ where
         sections.extend_from_slice(&IMPLEMENTED_SECTIONS);
     }
     Ok(Command::CollectInventory { sections })
+}
+
+fn parse_verify_defender_family1_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut confirmed_lab = false;
+    let mut policy_json: Option<PathBuf> = None;
+    let mut state_file: Option<PathBuf> = None;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--i-am-a-disposable-lab-vm" => {
+                confirmed_lab = true;
+            }
+            "--policy-json" => {
+                let val = iter.next().ok_or_else(|| "--policy-json requires a file path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--policy-json path cannot be empty".to_owned());
+                }
+                policy_json = Some(PathBuf::from(val));
+            }
+            "--state-file" => {
+                let val = iter.next().ok_or_else(|| "--state-file requires a file path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-file path cannot be empty".to_owned());
+                }
+                state_file = Some(PathBuf::from(val));
+            }
+            other => return Err(format!("unknown `verify-defender-family1` option: {other}")),
+        }
+    }
+    if !confirmed_lab {
+        return Err(
+            "`verify-defender-family1` mutates Defender settings and requires `--i-am-a-disposable-lab-vm` and `OWNRMM_LAB_DEFENDER_WRITE=1`"
+                .to_owned(),
+        );
+    }
+    Ok(Command::VerifyDefenderFamily1 { policy_json, state_file })
 }
 
 fn run_probe() -> ExitCode {
@@ -1321,6 +1361,82 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Command::VerifyDefenderFamily1 { policy_json, state_file }) => {
+            if env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+                eprintln!(
+                    "error: refusing to mutate Defender settings without OWNRMM_LAB_DEFENDER_WRITE=1 on a disposable lab VM"
+                );
+                return ExitCode::FAILURE;
+            }
+            match os::verify_defender_family1(policy_json.as_deref(), state_file.as_deref()) {
+                Ok(out) => {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("running_as_system".to_owned(), ownrmm_proto::json::Value::Bool(out.running_as_system));
+                    obj.insert("session_id".to_owned(), ownrmm_proto::json::Value::Int(i64::from(out.session_id)));
+                    obj.insert(
+                        "writes_attempted".to_owned(),
+                        ownrmm_proto::json::Value::Int(i64::from(out.writes_attempted)),
+                    );
+                    obj.insert(
+                        "settings_repaired".to_owned(),
+                        ownrmm_proto::json::Value::Array(
+                            out.settings_repaired.into_iter().map(ownrmm_proto::json::Value::Str).collect(),
+                        ),
+                    );
+                    obj.insert(
+                        "settings_suppressed_no_write".to_owned(),
+                        ownrmm_proto::json::Value::Array(
+                            out.settings_suppressed_no_write.into_iter().map(ownrmm_proto::json::Value::Str).collect(),
+                        ),
+                    );
+                    obj.insert(
+                        "settings_failed_readback".to_owned(),
+                        ownrmm_proto::json::Value::Array(
+                            out.settings_failed_readback
+                                .into_iter()
+                                .map(|(setting, owner)| {
+                                    let mut pair = BTreeMap::new();
+                                    pair.insert("setting".to_owned(), ownrmm_proto::json::Value::Str(setting));
+                                    pair.insert("owner".to_owned(), ownrmm_proto::json::Value::Str(owner));
+                                    ownrmm_proto::json::Value::Object(pair)
+                                })
+                                .collect(),
+                        ),
+                    );
+                    obj.insert(
+                        "write_errors".to_owned(),
+                        ownrmm_proto::json::Value::Array(
+                            out.write_errors
+                                .into_iter()
+                                .map(|(setting, error)| {
+                                    let mut pair = BTreeMap::new();
+                                    pair.insert("setting".to_owned(), ownrmm_proto::json::Value::Str(setting));
+                                    pair.insert("error".to_owned(), ownrmm_proto::json::Value::Str(error));
+                                    ownrmm_proto::json::Value::Object(pair)
+                                })
+                                .collect(),
+                        ),
+                    );
+                    obj.insert(
+                        "aborted_defender_inactive".to_owned(),
+                        ownrmm_proto::json::Value::Bool(out.aborted_defender_inactive),
+                    );
+                    if let Ok(report_val) = ownrmm_proto::json::parse(
+                        out.report_json.as_bytes(),
+                        ownrmm_proto::limits::FRAME_BYTES_TO_SERVER,
+                    ) {
+                        obj.insert("report_frame".to_owned(), report_val);
+                    }
+                    let canonical = ownrmm_proto::json::to_canonical(&ownrmm_proto::json::Value::Object(obj));
+                    println!("{}", String::from_utf8_lossy(&canonical));
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Err(message) => {
             eprintln!("error: {message}");
             print_usage();
@@ -1559,6 +1675,39 @@ mod tests {
         // P2.2b: read-only Defender observation subcommand.
         assert_eq!(parse_args(vec!["observe-defender".to_owned()]), Ok(Command::ObserveDefender));
         assert!(parse_args(vec!["observe-defender".to_owned(), "--extra".to_owned()]).is_err());
+
+        // P2.2c: lab-only Defender Family 1 verification subcommand MUST refuse without explicit lab flag.
+        assert!(parse_args(vec!["verify-defender-family1".to_owned()]).is_err());
+        assert!(
+            parse_args(vec![
+                "verify-defender-family1".to_owned(),
+                "--policy-json".to_owned(),
+                "policy.json".to_owned(),
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            parse_args(vec![
+                "verify-defender-family1".to_owned(),
+                "--i-am-a-disposable-lab-vm".to_owned(),
+                "--policy-json".to_owned(),
+                r"C:\Windows\Temp\policy.json".to_owned(),
+                "--state-file".to_owned(),
+                r"C:\Windows\Temp\state.json".to_owned(),
+            ]),
+            Ok(Command::VerifyDefenderFamily1 {
+                policy_json: Some(PathBuf::from(r"C:\Windows\Temp\policy.json")),
+                state_file: Some(PathBuf::from(r"C:\Windows\Temp\state.json")),
+            })
+        );
+        assert!(
+            parse_args(vec![
+                "verify-defender-family1".to_owned(),
+                "--i-am-a-disposable-lab-vm".to_owned(),
+                "--unknown".to_owned(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]
