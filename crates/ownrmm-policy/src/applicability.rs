@@ -18,7 +18,7 @@ pub const CAP_DEFENDER_MODERN: &str = "defender_modern";
 /// Capability name for Windows Security Center (`PR-67`, `DF-48`).
 pub const CAP_SECURITY_CENTER2: &str = "security_center2";
 
-/// ASR rule 3 (WMI event subscription): Windows 10 1903+ (`18362`) on client editions (`DF-24`, §5).
+/// ASR rule 3 (WMI event subscription): OS build `>= 18362` on both clients and servers (`DF-24`, §5, §11 item 11).
 pub const ASR_RULE_WMI_PERSISTENCE: &str = "e6db77e5-3df2-4cf1-b95a-636979351e5b";
 /// ASR rule 17 (Webshell creation for Servers): Windows Server only (`DF-24`, §5).
 pub const ASR_RULE_WEBSHELL_SERVER: &str = "a8f5898e-1dc8-49a9-9878-85004b8a61e6";
@@ -437,10 +437,7 @@ fn evaluate_asr_rule_os_applicability(guid: &Id, profile: &DeviceProfile) -> App
         ASR_RULE_OFFICE_MACRO_WIN32 if matches!(profile.windows_role, Some(WindowsRole::Server)) => {
             Applicability::NotApplicable(NotApplicableReason::ClientOnly)
         }
-        ASR_RULE_WMI_PERSISTENCE
-            if matches!(profile.windows_role, Some(WindowsRole::Client))
-                && profile.windows_build.is_some_and(|build| build < WINDOWS_10_1903_BUILD) =>
-        {
+        ASR_RULE_WMI_PERSISTENCE if profile.windows_build.is_some_and(|build| build < WINDOWS_10_1903_BUILD) => {
             Applicability::NotApplicable(NotApplicableReason::UnsupportedOsVersion)
         }
         _ => Applicability::Applicable,

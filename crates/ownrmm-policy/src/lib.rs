@@ -26,11 +26,12 @@ pub use defender::{
 };
 pub use diff::{
     ASR_WARN_MIN_ENGINE, ASR_WARN_MIN_PLATFORM, AgentAddedExclusion, ComplianceDetail, ComplianceState,
-    DefenderActualState, DefenderDiff, DefenderRunningMode, ExclusionsByKind, MANAGED_DEFENDER_CONFIGMGR,
-    NotAuditableReason, NotEnforcedReason, ObservedAsrRuleMode, ObservedCloudBlockLevel, ObservedSet, ObservedSetting,
-    PolicyOwner, PolicySettingStatus, SIGNATURE_ALERT_GRACE_MS, ScalarDiff, SetDiff, SettingErrorReason, SignatureAge,
-    UnlistedExclusion, UnmetDependency, classify_running_mode, compute_signature_age, diff_defender,
-    normalize_exclusion_for_compare, signature_age_alert_due, tamper_protection_alert_due, version_at_least,
+    DefenderActualState, DefenderDiff, DefenderRunningMode, ExclusionsByKind, HIDDEN_EXCLUSIONS_SENTINEL,
+    MANAGED_DEFENDER_CONFIGMGR, NotAuditableReason, NotEnforcedReason, ObservedAsrRuleMode, ObservedCloudBlockLevel,
+    ObservedSet, ObservedSetting, PolicyOwner, PolicySettingStatus, SIGNATURE_ALERT_GRACE_MS, ScalarDiff, SetDiff,
+    SettingErrorReason, SignatureAge, UnlistedExclusion, UnmetDependency, classify_running_mode, compute_signature_age,
+    diff_defender, is_hidden_exclusion_sentinel, normalize_exclusion_for_compare, signature_age_alert_due,
+    tamper_protection_alert_due, version_at_least,
 };
 pub use fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
 pub use weaken::{

@@ -1,6 +1,6 @@
 # The Defender baseline: what Microsoft's documentation says
 
-The record behind [defender-baseline.md](defender-baseline.md): what each page of Microsoft's documentation said on **2026-12-10**, with the page's address and the date it carried, plus the **2026-12-20** `P2.2a` Group 1 and Group 2 verification records appended at the end (ASR re-check, OS release builds, `WindowsDefender.admx` extraction, Windows SDK COM identifiers, ASR event/warn-mode/update docs, and live lab measurements for Tamper Protection, GPO precedence, ASR `Add`, and Warn mode). The baseline cites this file by section. It is a record of sources, not a set of rules: where it and the baseline differ, the baseline is the specification and this file shows what it was built from.
+The record behind [defender-baseline.md](defender-baseline.md): what each page of Microsoft's documentation said on **2026-12-10**, with the page's address and the date it carried, plus the **2026-12-20** `P2.2a` Group 1, Group 2, and Group 3 verification records appended at the end (ASR re-check, OS release builds, `WindowsDefender.admx` extraction, Windows SDK COM identifiers, ASR event/warn-mode/update docs, `ProtectionManagement.dll` / `MSFT_MpPreference.cdxml` inspection, and live lab measurements for all 13 section 11 checks). The baseline cites this file by section. It is a record of sources, not a set of rules: where it and the baseline differ, the baseline is the specification and this file shows what it was built from.
 
 How it was made:
 
@@ -1010,3 +1010,70 @@ Measured across `Win10 Pro 22H2`, `Win10 LTSC 21H2`, and `Win11 Pro 26H2` (`IsTa
 - **Warn mode (`6`) on older inbox platform `4.18.1807.18075` (`< 4.18.2008.9`) on Windows Server 2019 (`10.0.17763.9625`):**
   - After `MpCmdRun.exe -ResetPlatform` (`AMProductVersion = 4.18.1807.18075`, `AMEngineVersion = 1.1.26110.10`, `RealTimeProtectionEnabled = True`, `AMRunningMode` absent): WMI `Set` accepted `6` with zero error and read back `6`; triggering Rule 13 blocked (`ReturnValue = 2`) with Event ID `1121` (identical to Block `1`, while Audit `2` returned `0` with Event ID `1122`).
   - After `MpCmdRun.exe -RemoveDefinitions -All` (`AMProductVersion = 4.18.1807.18075`, `AMEngineVersion = 0.0.0.0`): WMI `Set` still accepted and read back `6`, while no ASR mode (`Audit`, `Block`, or `Warn`) enforced without an engine (`ReturnValue = 0`, zero `1121`/`1122`). An authentic pre-August-2020 engine binary (`< 1.1.17400.5`) is EOL and not retained after updates.
+
+---
+
+## P2.2a Group 3 verification record (2026-12-20)
+
+Resolves the final four items (**5, 6, 7 and 8**) of [defender-baseline.md, section 11](defender-baseline.md#11-what-microsofts-documentation-does-not-settle) from re-fetched primary Microsoft Learn documentation, Microsoft's shipped `ProtectionManagement.dll` (`4.18.26110.10-0`) and Windows 11 `MSFT_MpPreference.cdxml`, and live `NT AUTHORITY\SYSTEM` (Session 0) + Local Administrator probes across the four clean lab VMs (all restored to clean checkpoints and verified via `./scripts/lab-windows.sh reset` + `check-clean` between rounds and at completion):
+
+- **Windows 10 Pro `22H2`** (`10.0.19045.6456`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`)
+- **Windows 10 IoT Enterprise LTSC `21H2`** (`10.0.19044.7943`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`)
+- **Windows 11 Pro `26H2`** (`10.0.26300.10253`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `SmartAppControlState=Eval`)
+- **Windows Server 2019 Standard `1809`** (`10.0.17763.9625`, `ProductType=3`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=False`, `TamperProtectionSource=N/A`)
+
+### G3.1 Re-fetched primary Microsoft Learn sources (2026-12-20)
+
+- `https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-windows` (`updated_at: 2026-11-17T23:36:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-compatibility` (`updated_at: 2026-11-17T23:36:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-passive-mode` (`updated_at: 2026-12-05T08:32:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/edr-in-block-mode` (`updated_at: 2026-11-17T23:36:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-windows-server-configure` (`updated_at: 2026-11-17T23:36:00Z`)
+- `https://learn.microsoft.com/en-us/windows/client-management/mdm/defender-csp` (`updated_at: 2026-12-07T06:53:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-exclusions-overview` and `-configure` (`updated_at: 2026-12-05T08:32:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/attack-surface-reduction-rules-overview` and `-configure` (`updated_at: 2026-12-14T08:35:00Z`) — 0 mentions of `RuleSpecificExclusions`.
+- `https://learn.microsoft.com/en-us/powershell/module/defender/set-mppreference?view=windowsserver2025-ps` (`updated_at: 2026-12-11T19:26:00Z`), `add-mppreference` (`2025-05-14`), `remove-mppreference` (`2026-05-07`) — 0 mentions of `RuleSpecificExclusions` or `HideExclusionsFromLocalAdmins`.
+
+### G3.2 `AMRunningMode`, disabled Defender, namespace availability, and `ForceDefenderPassiveMode` (Items 5 and 6, DF-11/DF-12)
+
+- **Exact `AMRunningMode` string table in `ProtectionManagement.dll`** (`C:\ProgramData\Microsoft\Windows Defender\platform\4.18.26110.10-0\ProtectionManagement.dll`, registered as WMI provider `ProtectionManagement`, CLSID `{A7C452EF-8E9F-42EB-9F2B-245613CA0DC9}`): contiguous UTF-16LE table `Normal`, `Passive Mode` (capital `M`), `SxS Passive Mode`, `EDR Block Mode`, `Passive Audit Mode`, `Not running` (lowercase `r`), plus `TamperProtectionSource` literals (`Signatures`, `E3 transition`, `E5 transition`, `Intune`, `PS\WMI`) and the hidden-exclusions sentinel `N/A: Administrators are not allowed to view exclusions`.
+- **Clean non-MDE baseline across all four VMs:** `HKLM\SOFTWARE\Policies\Microsoft\Windows Advanced Threat Protection` exists as an **empty key** (`ForceDefenderPassiveMode` is absent, never `0`).
+- **Setting `ForceDefenderPassiveMode = 1` without MDE onboarding:** Checked immediately (3 s) on Win10 LTSC, Win11 Pro, and Server 2019, and after a full OS reboot on Windows Server 2019 (`IsTamperProtected = False`): `WinDefend` remained `Running`, `AMRunningMode = "Normal"`, `AMServiceEnabled = True`, `AntivirusEnabled = True`, `RealTimeProtectionEnabled = True`, `ProductStatus = 524288`. Confirms `ForceDefenderPassiveMode` requires MDE onboarding (`DF-1`) and confirms `DF-12`'s fail-safe handling of `EDR Block Mode` when `ForceDefenderPassiveMode` is absent.
+- **Disabled/stopped Defender (`DisableAntiSpyware = 1` + reboot on Windows Server 2019, `NT AUTHORITY\SYSTEM`, Session 0):**
+
+| Probe | Observed result (`WinDefend` Stopped / Manual) |
+| --- | --- |
+| `ROOT\Microsoft\Windows\Defender` namespace (`__Namespace`) | **Exists** (`True`) |
+| `MSFT_MpComputerStatus` class definition (`Get-CimClass` & `[wmiclass]`) | **Exists** (`59` properties) |
+| `MSFT_MpPreference` class definition (`Get-CimClass` & `[wmiclass]`) | **Exists** (`141` properties, `141` `Set` params) |
+| `MSFT_MpComputerStatus` instance query (CIM, classic WMI, `Get-MpComputerStatus`) | **Answers:** `AMRunningMode = "Not running"`, `AMServiceEnabled = False`, `AntivirusEnabled = False`, `AntispywareEnabled = False`, `RealTimeProtectionEnabled = False`, `ProductStatus = 1` |
+| `MSFT_MpPreference` instance enumeration (CIM & classic WMI) | **Fails:** CIM `0x800106ba` (`CimException`, `NativeErrorCode = Failed`), classic WMI `WBEM_E_FAILED` (`"Generic failure"`) |
+
+### G3.3 Exclusion storage normalization and `HideExclusionsFromLocalAdmins` / `LocalUsers` (Item 7, DF-32/DF-36/DF-63)
+
+Identical across all four clean VMs (`Win10 Pro 22H2`, `Win10 LTSC 21H2`, `Win11 Pro 26H2`, `Server 2019 1809`; platform `4.18.26110.10`):
+
+| Exclusion kind | Inputs added via WMI `Add` | Stored & read back via WMI & registry | Deduplication & `Remove` behaviour |
+| --- | --- | --- | --- |
+| `ExclusionPath` | `C:\MixedCase\SubDir`, `C:\TrailBack\`, `C:\MultiTrail\\\`, `C:/Forward/Slash/`, `C:\Mix/Slash\Dir/`, `%ProgramFiles%\MyApp\`, `%SYSTEMROOT%\Temp\TestFile.log`, `C:\Wild\*\Test?.exe`, `C:\Wild\**\Sub`, `\\Server01\Share\Folder\`, `C:\DupPath\` + `c:\duppath` | **100% verbatim** (no case fold, slash conversion, trailing-slash strip, env-var expansion, or wildcard rewrite); both `C:\DupPath\` and `c:\duppath` stored | Case-insensitive exact match: `Remove('c:\removecase')` left `C:\RemoveCase\` intact; `Remove('c:\removecase\')` removed it |
+| `ExclusionExtension` | `.TMP`, `BAK`, `.MyExt`, `*.abc`, `*.XYZ`, `..DoubleDot`, `.DupExt` + `dupext` | **100% verbatim**; both `.DupExt` and `dupext` stored | `Remove` ignores leading `.`: `Remove('remext')` removed `.RemExt`, `Remove('.nodotrem')` removed `NoDotRem`, `Remove('.dupext')` removed **both** `.DupExt` and `dupext` |
+| `ExclusionProcess` | `C:\Program Files\MyApp\Worker.EXE`, `MyTool.EXE`, `C:\Apps\TrailProc.exe\`, `C:/Apps/FwdProc.exe`, `%ProgramFiles%\Vendor\*\Agent?.exe`, `C:\DupProc\App.exe` + `c:\dupproc\app.EXE` | **100% verbatim**; `C:\DupProc\App.exe` + `c:\dupproc\app.EXE` deduplicated to `C:\DupProc\App.exe` | Case-insensitive exact match: `Remove('c:\remproc\tool.exe')` removed `C:\RemProc\Tool.EXE` |
+| `ExclusionIpAddress` | `192.0.2.10`, `192.0.2.0/24`, `198.51.100.5/32`, `2001:0DB8:0000:0000:0000:0000:0000:0001`, `2001:db8::2`, `2001:0DB8::/32`, `2001:db8::1`, `not-an-ip` | **100% verbatim** (no IPv6 canonicalization, no IP validation); uncompressed & compressed IPv6 stored separately | Case-insensitive exact match: `Remove('2001:db8::1')` removed only `2001:db8::1`, leaving uncompressed IPv6 intact |
+| `AttackSurfaceReductionOnlyExclusions` | `C:\AsrMixed\Dir\`, `C:/AsrFwd/Sub/`, `%ProgramFiles%\AsrApp\*.exe`, `C:\AsrDup\Sub\` + `c:\asrdup\sub` | **100% verbatim**; both `C:\AsrDup\Sub\` and `c:\asrdup\sub` stored | Case-insensitive exact match: `Remove('c:\asrrem\sub')` left `C:\AsrRem\Sub\` intact; `Remove('c:\asrrem\sub\')` removed it |
+
+Hidden-exclusion policy checks (`DF-36`):
+
+- `MSFT_MpPreference` exposes `HideExclusionsFromLocalUsers: Boolean` (default **`True`** on all four clean OSes; GPO `0`/`1` flips it to `False`/`True`) and does **not** expose `HideExclusionsFromLocalAdmins`. Setting `HideExclusionsFromLocalUsers = 1` does not hide exclusions from `SYSTEM` or Local Admins.
+- Setting `HideExclusionsFromLocalAdmins = 1` under `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender` (all 4 OSes) or `...\Policy Manager` (Win10 Pro, Win10 LTSC, Win11 Pro; where Defender also denies Local Admins registry read access to `Policy Manager` and `HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\*` while `SYSTEM` retains registry read access) causes WMI `MSFT_MpPreference` (CIM, classic WMI, and `Get-MpPreference`) to return the 1-element sentinel array `["N/A: Administrators are not allowed to view exclusions"]` even to **`NT AUTHORITY\SYSTEM` (Session 0)** across all six exclusion properties (`ExclusionPath`, `ExclusionExtension`, `ExclusionProcess`, `ExclusionIpAddress`, `AttackSurfaceReductionOnlyExclusions`, and `AttackSurfaceReductionRules_RuleSpecificExclusions*`).
+- Calling `MSFT_MpPreference.Add` while `HideExclusionsFromLocalAdmins = 1` silently succeeded (`OK`) and persisted `C:\AddedWhilePolHidden` into Defender (verified after removing the hide policy), while WMI read-back continued returning the sentinel.
+
+### G3.4 Local per-rule ASR exclusions via `MSFT_MpPreference` (Item 8, DF-29/Q-28)
+
+Probed as `NT AUTHORITY\SYSTEM` (Session 0) across clean `Win10 Pro 22H2`, `Win10 LTSC 21H2`, `Win11 Pro 26H2`, and `Server 2019 1809` (all on platform `4.18.26110.10`, engine `1.1.26110.10`):
+
+- **Schema & CDXML:** `MSFT_MpPreference` exposes `AttackSurfaceReductionRules_RuleSpecificExclusions_Id` and `AttackSurfaceReductionRules_RuleSpecificExclusions` as `StringArray` in class properties, `Set`, and `Add`, and as **scalar `String`** in `Remove` (passing `StringArray` to `Remove` throws `Type mismatch`). All three cmdlets (`Set-`/`Add-`/`Remove-MpPreference`) expose both parameters (explicitly declared in Windows 11 `26H2` `C:\Windows\System32\WindowsPowerShell\v1.0\Modules\Defender\MSFT_MpPreference.cdxml`, lines 1000–2068).
+- **Storage & zero GPO writes (`Q-28`):** WMI `Add`/`Set` writes exclusively to Defender's local store `HKLM\SOFTWARE\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\ASROnlyPerRuleExclusions` (value name = rule GUID, `REG_SZ` data = `>`-delimited paths); WMI reads back `|`-delimited paths per rule GUID; `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR` remained absent throughout. Repeated `Add` for the same rule GUID appends and deduplicates (`asr_a\whoami.exe|asr_c\extra.exe|asr_e\multi.exe`); adding a second rule preserves existing rules; scalar `Remove(Id, Exclusions)` removes one path from a multi-path rule; scalar `Remove(Id)` removes all local exclusions for that rule. When GPO `ASROnlyPerRuleExclusions` sets the same rule GUID, WMI read-back returns the GPO value for that GUID while keeping non-conflicting local rule GUIDs.
+- **Live per-rule enforcement proof (Rule 13 `d1e49aac-...` vs Rule 16 `c0033c00-...`, identical across all four OSes):**
+  1. Baseline (Rule 13 = Block `1`, zero global or per-rule exclusions): WMI `Win32_Process.Create` blocked both `C:\Windows\Temp\asr_a\whoami.exe` and `C:\Windows\Temp\asr_b\whoami.exe` (`ReturnValue = 2`, Event `1121` `D1E49AAC`).
+  2. Local per-rule exclusion **for Rule 13 only** on `C:\Windows\Temp\asr_a\whoami.exe` (`AttackSurfaceReductionOnlyExclusions = <null>`, `GPO_ASR_EXISTS = False`): WMI `Win32_Process.Create` **allowed** `asr_a\whoami.exe` (`ReturnValue = 0`, spawned PID) while `asr_b\whoami.exe` stayed **blocked** (`ReturnValue = 2`).
+  3. Removed Rule 13's per-rule exclusion and added a local per-rule exclusion **for Rule 16 only** (`c0033c00-...`) on the exact same `C:\Windows\Temp\asr_a\whoami.exe`: WMI `Win32_Process.Create` on `asr_a\whoami.exe` was **blocked again** (`ReturnValue = 2`, Event `1121` `D1E49AAC`), proving local per-rule exclusions do not broaden to global exclusions.

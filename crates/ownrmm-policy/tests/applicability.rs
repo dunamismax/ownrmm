@@ -66,6 +66,17 @@ fn server_2019_os() -> OsInfo {
     }
 }
 
+fn server_2022_os() -> OsInfo {
+    OsInfo {
+        family: OsFamily::Windows,
+        name: "Microsoft Windows Server 2022 Standard".to_owned(),
+        version: "10.0".to_owned(),
+        build: "20348.2760".to_owned(),
+        edition: "ServerStandard".to_owned(),
+        arch: Arch::X86_64,
+    }
+}
+
 fn linux_os() -> OsInfo {
     OsInfo {
         family: OsFamily::Linux,
@@ -201,17 +212,34 @@ fn mt_59_df_2_df_11_df_24_df_29_df_48_server_and_agent_applicability_reasons() {
     let app_no_wsc = evaluate_defender_applicability(settings, &client_no_wsc);
     assert_eq!(app_no_wsc.server_primary_antivirus, Applicability::Applicable);
 
-    // 4. Windows Server 2019: rule 17 applies, rule 18 is `client_only`, `server_primary_antivirus` applies.
+    // 4. Windows Server 2019 (`17763`): rule 3 is `unsupported_os_version` (`DF-24`, §11 item 11),
+    //    rule 17 applies, rule 18 is `client_only`, `server_primary_antivirus` applies.
     let srv2019 = DeviceProfile::from_hello(&server_2019_os(), &caps(Some(cap_ok()), None));
     assert_eq!(srv2019.windows_role, Some(WindowsRole::Server));
     assert_eq!(srv2019.windows_build, Some(17763));
     let app_srv = evaluate_defender_applicability(settings, &srv2019);
+    assert_eq!(
+        app_srv.asr_rules[&rule_id(ASR_RULE_WMI_PERSISTENCE)],
+        Applicability::NotApplicable(NotApplicableReason::UnsupportedOsVersion)
+    );
     assert_eq!(app_srv.asr_rules[&rule_id(ASR_RULE_WEBSHELL_SERVER)], Applicability::Applicable);
     assert_eq!(
         app_srv.asr_rules[&rule_id(ASR_RULE_OFFICE_MACRO_WIN32)],
         Applicability::NotApplicable(NotApplicableReason::ClientOnly)
     );
     assert_eq!(app_srv.server_primary_antivirus, Applicability::Applicable);
+
+    // 4b. Windows Server 2022 (`20348 >= 18362`): rule 3 applies (`DF-24`).
+    let srv2022 = DeviceProfile::from_hello(&server_2022_os(), &caps(Some(cap_ok()), None));
+    assert_eq!(srv2022.windows_role, Some(WindowsRole::Server));
+    assert_eq!(srv2022.windows_build, Some(20348));
+    let app_srv2022 = evaluate_defender_applicability(settings, &srv2022);
+    assert_eq!(app_srv2022.asr_rules[&rule_id(ASR_RULE_WMI_PERSISTENCE)], Applicability::Applicable);
+    assert_eq!(app_srv2022.asr_rules[&rule_id(ASR_RULE_WEBSHELL_SERVER)], Applicability::Applicable);
+    assert_eq!(
+        app_srv2022.asr_rules[&rule_id(ASR_RULE_OFFICE_MACRO_WIN32)],
+        Applicability::NotApplicable(NotApplicableReason::ClientOnly)
+    );
 
     // 5. Missing or unavailable `defender_modern` (`PR-68`, `DF-11`): every Defender setting is `not_applicable`.
     let no_def_detail =

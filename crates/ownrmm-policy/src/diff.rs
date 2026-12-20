@@ -30,6 +30,9 @@ pub const ASR_WARN_MIN_ENGINE: (u32, u32, u32, u32) = (1, 1, 17400, 5);
 pub const SIGNATURE_ALERT_GRACE_MS: u64 = 4 * 60 * 60 * 1_000;
 /// `ManagedDefenderProductType` value indicating Configuration Manager (`DF-22`, §3).
 pub const MANAGED_DEFENDER_CONFIGMGR: u32 = 7;
+/// Sentinel string returned by `MSFT_MpPreference` exclusion properties (even to `NT AUTHORITY\SYSTEM`)
+/// when `HideExclusionsFromLocalAdmins = 1` (`DF-36`, §11 item 7).
+pub const HIDDEN_EXCLUSIONS_SENTINEL: &str = "N/A: Administrators are not allowed to view exclusions";
 
 /// Why the agent deliberately held back from enforcing a setting (`DF-56`, `DF-19`, `DF-22`, `DF-60`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,7 +138,11 @@ pub enum UnmetDependency {
     },
 }
 
-/// Classifies `MSFT_MpComputerStatus` running mode per `DF-12`.
+/// Classifies `MSFT_MpComputerStatus` running mode per `DF-12` (§11 items 5 and 6).
+///
+/// Matches both Microsoft's documentation strings (`"Passive"`, `"Passive mode"`) and the exact string table
+/// emitted by `ProtectionManagement.dll` (`"Normal"`, `"Passive Mode"`, `"SxS Passive Mode"`,
+/// `"EDR Block Mode"`, `"Passive Audit Mode"`, `"Not running"`).
 #[must_use]
 pub fn classify_running_mode(
     am_service_enabled: bool,
@@ -150,7 +157,9 @@ pub fn classify_running_mode(
     };
     match raw {
         "Normal" => DefenderRunningMode::Active,
-        "Passive" | "Passive mode" | "SxS Passive Mode" => DefenderRunningMode::Passive,
+        "Passive" | "Passive mode" | "Passive Mode" | "SxS Passive Mode" | "Passive Audit Mode" => {
+            DefenderRunningMode::Passive
+        }
         "EDR Block Mode" => {
             if force_defender_passive_mode == Some(0) {
                 DefenderRunningMode::Active
@@ -160,6 +169,17 @@ pub fn classify_running_mode(
         }
         _ => DefenderRunningMode::Off,
     }
+}
+
+/// Returns `true` if a raw WMI exclusion array carries Defender's hidden-exclusions sentinel (`DF-36`, §11 item 7).
+///
+/// When `HideExclusionsFromLocalAdmins = 1`, `MSFT_MpPreference` returns a 1-element string array containing
+/// [`HIDDEN_EXCLUSIONS_SENTINEL`] even to `NT AUTHORITY\SYSTEM` rather than an empty list. Callers should combine
+/// this check with a registry check of `HideExclusionsFromLocalAdmins` under both `Policies` and `Policy Manager`
+/// for locale-independent detection.
+#[must_use]
+pub fn is_hidden_exclusion_sentinel(entries: &[String]) -> bool {
+    entries.iter().any(|entry| entry.trim().eq_ignore_ascii_case(HIDDEN_EXCLUSIONS_SENTINEL))
 }
 
 /// Signature freshness calculated from UTC timestamps (`DF-14`).

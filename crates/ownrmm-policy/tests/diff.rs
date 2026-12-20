@@ -9,11 +9,11 @@ use ownrmm_policy::{
     ASR_RULE_OFFICE_MACRO_WIN32, ASR_RULE_WEBSHELL_SERVER, ASR_RULE_WMI_PERSISTENCE, ASR_WARN_MIN_ENGINE,
     ASR_WARN_MIN_PLATFORM, AgentAddedExclusion, CAP_DEFENDER_MODERN, CAP_SECURITY_CENTER2, ComplianceDetail,
     ComplianceState, DefenderActualState, DefenderCompileInput, DefenderLayer, DefenderRunningMode, DeviceProfile,
-    ExclusionsByKind, MANAGED_DEFENDER_CONFIGMGR, NotAuditableReason, NotEnforcedReason, ObservedAsrRuleMode,
-    ObservedCloudBlockLevel, ObservedSet, ObservedSetting, PolicyOwner, SIGNATURE_ALERT_GRACE_MS, SettingErrorReason,
-    SignatureAge, UnlistedExclusion, UnmetDependency, classify_running_mode, compile_defender, compute_signature_age,
-    diff_defender, normalize_exclusion_for_compare, signature_age_alert_due, tamper_protection_alert_due,
-    version_at_least,
+    ExclusionsByKind, HIDDEN_EXCLUSIONS_SENTINEL, MANAGED_DEFENDER_CONFIGMGR, NotAuditableReason, NotEnforcedReason,
+    ObservedAsrRuleMode, ObservedCloudBlockLevel, ObservedSet, ObservedSetting, PolicyOwner, SIGNATURE_ALERT_GRACE_MS,
+    SettingErrorReason, SignatureAge, UnlistedExclusion, UnmetDependency, classify_running_mode, compile_defender,
+    compute_signature_age, diff_defender, is_hidden_exclusion_sentinel, normalize_exclusion_for_compare,
+    signature_age_alert_due, tamper_protection_alert_due, version_at_least,
 };
 use ownrmm_proto::channel::{Capability, OsInfo};
 use ownrmm_proto::encoding::{Arch, Id, OsFamily};
@@ -77,6 +77,20 @@ fn server_2019_profile() -> DeviceProfile {
         name: "Microsoft Windows Server 2019 Standard".to_owned(),
         version: "10.0".to_owned(),
         build: "17763.9625".to_owned(),
+        edition: "ServerStandard".to_owned(),
+        arch: Arch::X86_64,
+    };
+    let caps =
+        BTreeMap::from([(CAP_DEFENDER_MODERN.to_owned(), Capability { available: true, value: None, detail: None })]);
+    DeviceProfile::from_hello(&os, &caps)
+}
+
+fn server_2022_profile() -> DeviceProfile {
+    let os = OsInfo {
+        family: OsFamily::Windows,
+        name: "Microsoft Windows Server 2022 Standard".to_owned(),
+        version: "10.0".to_owned(),
+        build: "20348.2760".to_owned(),
         edition: "ServerStandard".to_owned(),
         arch: Arch::X86_64,
     };
@@ -268,7 +282,9 @@ fn df_19_df_22_df_46_df_48_df_60_server_gates_and_not_enforced_precedence() {
     // 3. Windows Server with `server_primary_antivirus = defender`:
     //    - `realtime_protection` drifts and writes `On`.
     //    - Built-in `network_protection` is `not_enforced (server_opt_in)` (`DF-19`).
-    //    - On ConfigMgr (`ManagedDefenderProductType == 7`), built-in ASR rule 3 is `not_enforced (configuration_manager)` (`DF-22`).
+    //    - On Server 2019 (`17763`), ASR rule 3 is `not_applicable (unsupported_os_version)` (`DF-24`, §11 item 11).
+    //    - On Server 2022 (`20348`) with ConfigMgr (`ManagedDefenderProductType == 7`), built-in ASR rule 3 is
+    //      `not_enforced (configuration_manager)` (`DF-22`).
     let mut def_srv_in = DefenderCompileInput::new(device_id.clone());
     def_srv_in.layers.push(DefenderLayer::global(
         id(0x33),
@@ -278,12 +294,9 @@ fn df_19_df_22_df_46_df_48_df_60_server_gates_and_not_enforced_precedence() {
             ..Default::default()
         },
     ));
+    let def_srv_doc = compile_defender(&def_srv_in).expect("compiles");
     actual.managed_defender_product_type = Some(MANAGED_DEFENDER_CONFIGMGR);
-    let diff_srv = diff_defender(
-        defender_settings(&compile_defender(&def_srv_in).expect("compiles").document),
-        &actual,
-        &srv_profile,
-    );
+    let diff_srv = diff_defender(defender_settings(&def_srv_doc.document), &actual, &srv_profile);
     assert_eq!(diff_srv.realtime_protection.state, ComplianceState::Drift);
     assert_eq!(diff_srv.realtime_protection.write_value, Some(Toggle::On));
     assert_eq!(diff_srv.network_protection.state, ComplianceState::NotEnforced);
@@ -291,10 +304,20 @@ fn df_19_df_22_df_46_df_48_df_60_server_gates_and_not_enforced_precedence() {
     assert!(!diff_srv.network_protection.needs_write());
     assert_eq!(
         diff_srv.asr_rules[&Id::parse(ASR_RULE_WMI_PERSISTENCE).expect("guid")].state,
-        ComplianceState::NotEnforced
+        ComplianceState::NotApplicable
     );
     assert_eq!(
         diff_srv.asr_rules[&Id::parse(ASR_RULE_WMI_PERSISTENCE).expect("guid")].detail,
+        ComplianceDetail::NotApplicable(ownrmm_policy::NotApplicableReason::UnsupportedOsVersion)
+    );
+    // On Server 2022 (`20348 >= 18362`) under ConfigMgr, built-in ASR rule 3 is `not_enforced (configuration_manager)` (`DF-22`).
+    let diff_srv2022 = diff_defender(defender_settings(&def_srv_doc.document), &actual, &server_2022_profile());
+    assert_eq!(
+        diff_srv2022.asr_rules[&Id::parse(ASR_RULE_WMI_PERSISTENCE).expect("guid")].state,
+        ComplianceState::NotEnforced
+    );
+    assert_eq!(
+        diff_srv2022.asr_rules[&Id::parse(ASR_RULE_WMI_PERSISTENCE).expect("guid")].detail,
         ComplianceDetail::NotEnforced(NotEnforcedReason::ConfigurationManager)
     );
     // Rule 17 (Webshell for Servers) is built-in `unmanaged` -> `Compliant` with zero writes (`DF-21`).
@@ -518,17 +541,27 @@ fn df_18_df_23_df_26_df_27_unmet_dependencies_and_extra_machine_asr_rules() {
 
 #[test]
 fn df_12_df_14_df_15_df_23_df_32_df_43_pure_helper_edge_cases() {
-    // `DF-12` running mode classification.
+    // `DF-12` running mode classification (including exact `ProtectionManagement.dll` strings from §11 item 5).
     assert_eq!(classify_running_mode(true, Some("Normal"), None), DefenderRunningMode::Active);
     assert_eq!(classify_running_mode(false, Some("Normal"), None), DefenderRunningMode::Off);
     assert_eq!(classify_running_mode(true, Some("Passive"), None), DefenderRunningMode::Passive);
     assert_eq!(classify_running_mode(true, Some("Passive mode"), None), DefenderRunningMode::Passive);
+    assert_eq!(classify_running_mode(true, Some("Passive Mode"), None), DefenderRunningMode::Passive);
     assert_eq!(classify_running_mode(true, Some("SxS Passive Mode"), None), DefenderRunningMode::Passive);
+    assert_eq!(classify_running_mode(true, Some("Passive Audit Mode"), None), DefenderRunningMode::Passive);
     assert_eq!(classify_running_mode(true, Some("EDR Block Mode"), None), DefenderRunningMode::Passive);
     assert_eq!(classify_running_mode(true, Some("EDR Block Mode"), Some(1)), DefenderRunningMode::Passive);
     assert_eq!(classify_running_mode(true, Some("EDR Block Mode"), Some(0)), DefenderRunningMode::Active);
+    assert_eq!(classify_running_mode(true, Some("Not running"), None), DefenderRunningMode::Off);
+    assert_eq!(classify_running_mode(false, Some("Not running"), None), DefenderRunningMode::Off);
     assert_eq!(classify_running_mode(true, Some("SomethingNew"), None), DefenderRunningMode::Off);
     assert_eq!(classify_running_mode(true, None, None), DefenderRunningMode::Off);
+
+    // `DF-36` hidden-exclusions sentinel detection (§11 item 7).
+    assert!(is_hidden_exclusion_sentinel(&[HIDDEN_EXCLUSIONS_SENTINEL.to_owned()]));
+    assert!(is_hidden_exclusion_sentinel(&["  n/a: administrators are not allowed to view exclusions  ".to_owned()]));
+    assert!(!is_hidden_exclusion_sentinel(&[r"C:\App\Tool.exe".to_owned()]));
+    assert!(!is_hidden_exclusion_sentinel(&[]));
 
     // `DF-14` / `DF-15` signature age: exact 48h does NOT alert, 49h DOES alert, grace period < 4h does NOT alert.
     let now = 1_750_000_000_000i64;
