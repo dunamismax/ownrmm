@@ -15,16 +15,15 @@ use std::collections::BTreeSet;
 
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::policy::{
-    ASR_RULES, CLOUD_EXTENDED_TIMEOUT_BUILTIN_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily,
-    DEFENDER_FAMILY, DRIFT_INTERVAL_BUILTIN_MINUTES, DefenderPolicyDocument, MergedScalar, MergedSet, PolicyLevel,
-    PolicyValue, ProtectionMode, SIGNATURE_MAX_AGE_BUILTIN_HOURS, SampleSubmission, ScalarOverride,
-    ServerPrimaryAntivirus, SetOverride, Toggle,
+    ASR_RULES, CompiledDefenderSettings, CompiledFamily, DEFENDER_FAMILY, DefenderPolicyDocument, MergedScalar,
+    MergedSet, PolicyLevel, PolicyValue, ScalarOverride, SetOverride,
 };
 
 use crate::CompileError;
 use crate::applicability::ASR_RULE_WMI_PERSISTENCE;
 use crate::defender::{
-    CompiledPolicy, DefenderCompileInput, DefenderLayer, compile_defender, compile_defender_unblocked,
+    CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, compile_defender,
+    compile_defender_unblocked, compile_defender_unblocked_with_builtins, compile_defender_with_builtins,
 };
 
 /// Synthetic device identifier used to evaluate an empty target (e.g. a tag, site, ring or tenant with zero
@@ -151,8 +150,25 @@ pub fn compare_defender_device_with_output(
     before: &DefenderCompileInput,
     after: &DefenderCompileInput,
 ) -> Result<DeviceComparison, CompileError> {
-    let after_compiled = compile_defender(after)?;
-    let before_compiled = match compile_defender(before) {
+    let mut builtins = DefenderBuiltins::v1();
+    builtins.version = after.builtin_version;
+    compare_defender_device_with_builtins(before, after, &builtins)
+}
+
+/// Variant of [`compare_defender_device_with_output`] evaluated against explicit [`DefenderBuiltins`]
+/// (`MT-63`, `MT-96`, `MT-117`, `MT-121`).
+///
+/// # Errors
+///
+/// [`CompileError`] if `builtins`, `after`, or `before` fails validation or `after` exceeds `MT-55`/`PR-92`
+/// limits.
+pub fn compare_defender_device_with_builtins(
+    before: &DefenderCompileInput,
+    after: &DefenderCompileInput,
+    builtins: &DefenderBuiltins,
+) -> Result<DeviceComparison, CompileError> {
+    let after_compiled = compile_defender_with_builtins(after, builtins)?;
+    let before_compiled = match compile_defender_with_builtins(before, builtins) {
         Ok(compiled) => compiled,
         Err(CompileError::SetLimitExceeded { .. } | CompileError::DocumentTooLarge { .. }) => {
             let mut report = WeakeningReport::default();
@@ -162,8 +178,8 @@ pub fn compare_defender_device_with_output(
         Err(err) => return Err(err),
     };
 
-    let before_unblocked = compile_defender_unblocked(before)?;
-    let after_unblocked = compile_defender_unblocked(after)?;
+    let before_unblocked = compile_defender_unblocked_with_builtins(before, builtins)?;
+    let after_unblocked = compile_defender_unblocked_with_builtins(after, builtins)?;
 
     let before_locked = extract_defender_settings(&before_compiled.document);
     let after_locked = extract_defender_settings(&after_compiled.document);
@@ -189,9 +205,28 @@ pub fn compare_defender_target_with_output(
     after_layers: Vec<DefenderLayer>,
     builtin_version: u64,
 ) -> Result<DeviceComparison, CompileError> {
-    let before = DefenderCompileInput { device_id: device_id.clone(), builtin_version, layers: before_layers };
-    let after = DefenderCompileInput { device_id, builtin_version, layers: after_layers };
-    compare_defender_device_with_output(&before, &after)
+    let mut builtins = DefenderBuiltins::v1();
+    builtins.version = builtin_version;
+    compare_defender_target_with_builtins(device_id, before_layers, after_layers, &builtins)
+}
+
+/// Variant of [`compare_defender_target_with_output`] evaluated against explicit [`DefenderBuiltins`]
+/// (`MT-117`, `MT-121`).
+///
+/// # Errors
+///
+/// [`CompileError`] if `builtins`, `after_layers`, or `before_layers` fails validation or `after_layers`
+/// exceeds `MT-55`/`PR-92` limits.
+pub fn compare_defender_target_with_builtins(
+    device_id: Id,
+    before_layers: Vec<DefenderLayer>,
+    after_layers: Vec<DefenderLayer>,
+    builtins: &DefenderBuiltins,
+) -> Result<DeviceComparison, CompileError> {
+    let before =
+        DefenderCompileInput { device_id: device_id.clone(), builtin_version: builtins.version, layers: before_layers };
+    let after = DefenderCompileInput { device_id, builtin_version: builtins.version, layers: after_layers };
+    compare_defender_device_with_builtins(&before, &after, builtins)
 }
 
 /// Judges whether changing one device's Defender cascade from `before` to `after` weakens protection (`MT-63`,
@@ -286,6 +321,22 @@ pub fn compare_defender_global_policy(
     before: Option<&DefenderPolicyDocument>,
     after: Option<&DefenderPolicyDocument>,
 ) -> Result<WeakeningReport, CompileError> {
+    compare_defender_global_policy_with_builtins(before, after, &DefenderBuiltins::v1())
+}
+
+/// Variant of [`compare_defender_global_policy`] evaluated against explicit [`DefenderBuiltins`] (`MT-63`,
+/// `MT-121`).
+///
+/// # Errors
+///
+/// [`CompileError::InvalidBuiltins`] / [`CompileError::InvalidBuiltinVersion`] if `builtins` is invalid, or
+/// [`CompileError::InvalidSourceDocument`] if `before` or `after` fails `PR-170` validation.
+pub fn compare_defender_global_policy_with_builtins(
+    before: Option<&DefenderPolicyDocument>,
+    after: Option<&DefenderPolicyDocument>,
+    builtins: &DefenderBuiltins,
+) -> Result<WeakeningReport, CompileError> {
+    builtins.validate()?;
     let placeholder_source = ownrmm_proto::policy::ProvenanceSource::global(Id::from_bytes([0; 16]), 1);
     if let Some(doc) = before {
         doc.validate()
@@ -302,7 +353,7 @@ pub fn compare_defender_global_policy(
 
     compare_global_graded(
         "realtime_protection",
-        Toggle::On,
+        builtins.realtime_protection,
         b.realtime_protection.as_ref(),
         a.realtime_protection.as_ref(),
         Ord::cmp,
@@ -311,7 +362,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "behavior_monitoring",
-        Toggle::On,
+        builtins.behavior_monitoring,
         b.behavior_monitoring.as_ref(),
         a.behavior_monitoring.as_ref(),
         Ord::cmp,
@@ -320,7 +371,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "ioav_protection",
-        Toggle::On,
+        builtins.ioav_protection,
         b.ioav_protection.as_ref(),
         a.ioav_protection.as_ref(),
         Ord::cmp,
@@ -329,7 +380,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "script_scanning",
-        Toggle::On,
+        builtins.script_scanning,
         b.script_scanning.as_ref(),
         a.script_scanning.as_ref(),
         Ord::cmp,
@@ -338,7 +389,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "network_protection",
-        ProtectionMode::Audit,
+        builtins.network_protection,
         b.network_protection.as_ref(),
         a.network_protection.as_ref(),
         Ord::cmp,
@@ -347,7 +398,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "pua_protection",
-        ProtectionMode::Audit,
+        builtins.pua_protection,
         b.pua_protection.as_ref(),
         a.pua_protection.as_ref(),
         Ord::cmp,
@@ -356,7 +407,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "cloud_protection",
-        Toggle::On,
+        builtins.cloud_protection,
         b.cloud_protection.as_ref(),
         a.cloud_protection.as_ref(),
         Ord::cmp,
@@ -365,7 +416,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "block_at_first_sight",
-        Toggle::On,
+        builtins.block_at_first_sight,
         b.block_at_first_sight.as_ref(),
         a.block_at_first_sight.as_ref(),
         Ord::cmp,
@@ -374,7 +425,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "sample_submission",
-        SampleSubmission::Safe,
+        builtins.sample_submission,
         b.sample_submission.as_ref(),
         a.sample_submission.as_ref(),
         Ord::cmp,
@@ -383,7 +434,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "cloud_block_level",
-        CloudBlockLevel::High,
+        builtins.cloud_block_level,
         b.cloud_block_level.as_ref(),
         a.cloud_block_level.as_ref(),
         Ord::cmp,
@@ -392,7 +443,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "cloud_extended_timeout_s",
-        CLOUD_EXTENDED_TIMEOUT_BUILTIN_S,
+        builtins.cloud_extended_timeout_s,
         b.cloud_extended_timeout_s.as_ref(),
         a.cloud_extended_timeout_s.as_ref(),
         Ord::cmp,
@@ -403,9 +454,10 @@ pub fn compare_defender_global_policy(
     for rule in ASR_RULES {
         #[expect(clippy::expect_used, reason = "ASR_RULES contains compile-time-constant canonical UUIDs")]
         let guid = Id::parse(rule.guid).expect("static canonical ASR GUID");
+        let builtin_mode = builtins.asr_rules.get(&guid).copied().unwrap_or(rule.builtin_mode);
         compare_global_graded(
             &format!("asr_rules.{guid}"),
-            rule.builtin_mode,
+            builtin_mode,
             b.asr_rules.get(&guid),
             a.asr_rules.get(&guid),
             Ord::cmp,
@@ -448,7 +500,7 @@ pub fn compare_defender_global_policy(
 
     compare_global_graded(
         "remove_unlisted_exclusions",
-        Toggle::Off,
+        builtins.remove_unlisted_exclusions,
         b.remove_unlisted_exclusions.as_ref(),
         a.remove_unlisted_exclusions.as_ref(),
         Ord::cmp,
@@ -457,14 +509,14 @@ pub fn compare_defender_global_policy(
     );
     compare_global_choice(
         "server_primary_antivirus",
-        ServerPrimaryAntivirus::Undeclared,
+        builtins.server_primary_antivirus,
         b.server_primary_antivirus.as_ref(),
         a.server_primary_antivirus.as_ref(),
         &mut report,
     );
     compare_global_graded(
         "expect_tamper_protection",
-        Toggle::On,
+        builtins.expect_tamper_protection,
         b.expect_tamper_protection.as_ref(),
         a.expect_tamper_protection.as_ref(),
         Ord::cmp,
@@ -473,7 +525,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "signature_max_age_hours",
-        SIGNATURE_MAX_AGE_BUILTIN_HOURS,
+        builtins.signature_max_age_hours,
         b.signature_max_age_hours.as_ref(),
         a.signature_max_age_hours.as_ref(),
         |x, y| y.cmp(x),
@@ -482,7 +534,7 @@ pub fn compare_defender_global_policy(
     );
     compare_global_graded(
         "drift_interval_minutes",
-        DRIFT_INTERVAL_BUILTIN_MINUTES,
+        builtins.drift_interval_minutes,
         b.drift_interval_minutes.as_ref(),
         a.drift_interval_minutes.as_ref(),
         |x, y| y.cmp(x),

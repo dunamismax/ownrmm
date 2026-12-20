@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ownrmm_db::credentials::{Decoy, PasswordHash};
 use ownrmm_db::recovery::{AuditWatermark, QuarantineReason, QuarantineState, StateDir};
 use ownrmm_db::{Db, FenceAttempt, JobWakeListener, cross_tenant, platform};
+use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -32,6 +33,7 @@ use crate::health;
 use crate::listener::{self, Serving};
 use crate::log::{Log, Value};
 use crate::presence;
+use crate::recompiler;
 use crate::room::Stage;
 use crate::routes::{self, Verb};
 use crate::scheduler;
@@ -510,6 +512,16 @@ pub async fn start(config: &Config, bounds: Bounds, log: Log) -> Result<Running,
 /// A [`StartError`] when the database/schema/sealing readiness fails, quarantine is active, or a listener
 /// cannot be bound.
 pub async fn start_candidate(config: &Config, bounds: Bounds, log: Log) -> Result<Running, StartError> {
+    start_candidate_with_builtins(config, bounds, DefenderBuiltins::v1(), log).await
+}
+
+/// Variant of [`start_candidate`] accepting explicit [`DefenderBuiltins`] (`MT-121.2`).
+pub(crate) async fn start_candidate_with_builtins(
+    config: &Config,
+    bounds: Bounds,
+    builtins: DefenderBuiltins,
+    log: Log,
+) -> Result<Running, StartError> {
     let salt = Salt::new(random_bytes().map_err(StartError::Entropy)?);
     // Clamp candidate pool to 1 connection so it always fits inside `<db>_web`'s 12-connection limit beside
     // a saturated active server (<= 10 pool + 1 LISTEN/fence + 1 candidate <= 12; MT-23, Q-15).
@@ -523,12 +535,10 @@ pub async fn start_candidate(config: &Config, bounds: Bounds, log: Log) -> Resul
         }
     }
 
-    // Prove DB connectivity, schema readiness (migrations 0001..0009), and sealing-key readiness BEFORE
+    // Prove DB connectivity, schema readiness (migrations 0001..0011), and sealing-key readiness BEFORE
     // binding candidate listeners so a broken candidate fails fast with exit 1.
     match tokio::time::timeout(bounds.health_timeout, db.check_candidate_readiness(&config.sealing_keys)).await {
-        Ok(Ok(())) => {
-            log.info("candidate_ready", &[("revision", Value::Text(build_revision()))]);
-        }
+        Ok(Ok(())) => {}
         Ok(Err(error)) => {
             log.error("candidate_readiness_failed", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
             let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
@@ -537,6 +547,32 @@ pub async fn start_candidate(config: &Config, bounds: Bounds, log: Log) -> Resul
                 ownrmm_db::ErrorKind::Denied => "database role permission denied",
                 _ => "database unavailable",
             }));
+        }
+        Err(_) => {
+            log.error("candidate_readiness_failed", &[("kind", Value::Text("Timeout"))]);
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(StartError::CandidateNotReady("database readiness check timed out"));
+        }
+    }
+
+    // MT-121.2: read-only check that `platform_state.builtin_policy_version <= builtins.version` so a
+    // downgraded candidate fails before stopping the incumbent.
+    match tokio::time::timeout(bounds.health_timeout, cross_tenant::builtin_policy_version(&db)).await {
+        Ok(Ok(db_builtin)) if db_builtin > builtins.version => {
+            log.error(
+                "policy_builtin_version_ahead",
+                &[("db_version", Value::Number(db_builtin)), ("server_version", Value::Number(builtins.version))],
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(StartError::CandidateNotReady("database built-in policy version is ahead of this build"));
+        }
+        Ok(Ok(_)) => {
+            log.info("candidate_ready", &[("revision", Value::Text(build_revision()))]);
+        }
+        Ok(Err(error)) => {
+            log.error("candidate_readiness_failed", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+            let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+            return Err(StartError::CandidateNotReady("database unavailable"));
         }
         Err(_) => {
             log.error("candidate_readiness_failed", &[("kind", Value::Text("Timeout"))]);
@@ -556,7 +592,7 @@ pub async fn start_candidate(config: &Config, bounds: Bounds, log: Log) -> Resul
     let passkey_decoy = Decoy::new(&random_bytes().map_err(StartError::Entropy)?);
     let handshake_dummy_key =
         SigningKey::from_seed(KeyFamily::Device, &random_bytes().map_err(StartError::Entropy)?).public_key();
-    let state = AppState::new_with_mode(
+    let state = AppState::new_with_mode_and_builtins(
         config,
         bounds,
         db.clone(),
@@ -566,6 +602,7 @@ pub async fn start_candidate(config: &Config, bounds: Bounds, log: Log) -> Resul
         passkey_decoy,
         handshake_dummy_key,
         ServerMode::Candidate,
+        builtins,
     );
 
     let (agent_socket, agent) = bound(Listener::Agent, config.agent_listen).await?;
@@ -649,6 +686,29 @@ pub(crate) async fn start_with_routes(
     agent_routes: Vec<routes::Route>,
     operator_routes: Vec<routes::Route>,
 ) -> Result<Running, StartError> {
+    start_with_routes_and_builtins(config, bounds, DefenderBuiltins::v1(), log, agent_routes, operator_routes).await
+}
+
+/// [`start`], with explicit [`DefenderBuiltins`] (`MT-121`) for testing built-in defaults upgrades and downgrades.
+#[cfg(test)]
+pub(crate) async fn start_with_builtins(
+    config: &Config,
+    bounds: Bounds,
+    builtins: DefenderBuiltins,
+    log: Log,
+) -> Result<Running, StartError> {
+    start_with_routes_and_builtins(config, bounds, builtins, log, routes::agent_routes(), routes::operator_routes())
+        .await
+}
+
+async fn start_with_routes_and_builtins(
+    config: &Config,
+    bounds: Bounds,
+    builtins: DefenderBuiltins,
+    log: Log,
+    agent_routes: Vec<routes::Route>,
+    operator_routes: Vec<routes::Route>,
+) -> Result<Running, StartError> {
     let salt = Salt::new(random_bytes().map_err(StartError::Entropy)?);
     let db = Db::connect_lazy(config.database_url.expose(), config.pool_size).map_err(StartError::Database)?;
 
@@ -694,8 +754,64 @@ pub(crate) async fn start_with_routes(
     // An agent channel handshake claiming an unknown device still verifies against a fixed dummy key (PR-48).
     let handshake_dummy_key =
         SigningKey::from_seed(KeyFamily::Device, &random_bytes().map_err(StartError::Entropy)?).public_key();
-    let state =
-        AppState::new(config, bounds, db.clone(), log.clone(), salt, decoy_hash, passkey_decoy, handshake_dummy_key);
+    let state = AppState::new_with_mode_and_builtins(
+        config,
+        bounds,
+        db.clone(),
+        log.clone(),
+        salt,
+        decoy_hash,
+        passkey_decoy,
+        handshake_dummy_key,
+        ServerMode::Active,
+        builtins,
+    );
+
+    // MT-121.2: synchronize `app.platform_state.builtin_policy_version` BEFORE binding either listener so
+    // arriving operator requests and agent `hello` frames observe the current version immediately.
+    let (db_ready_at_start, startup_db_err) = match tokio::time::timeout(bounds.health_timeout, db.ping()).await {
+        Ok(Ok(())) => {
+            log.info("database_ready", &[("pool", Value::Number(u64::from(config.pool_size)))]);
+            match tokio::time::timeout(bounds.health_timeout, cross_tenant::take_presence_epoch(&db)).await {
+                Ok(Ok(epoch)) => {
+                    state.0.presence.set_epoch(epoch);
+                    log.info("presence_epoch", &[("epoch", Value::Number(epoch))]);
+                }
+                Ok(Err(error)) => {
+                    log.warn("presence_epoch_deferred", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+                }
+                Err(_) => {
+                    log.warn("presence_epoch_deferred", &[("kind", Value::Text("Timeout"))]);
+                }
+            }
+            match tokio::time::timeout(bounds.health_timeout, recompiler::sync_builtin_version(&state.0)).await {
+                Ok(Ok(stored)) if stored > state.0.builtins.version => {
+                    log.error(
+                        "policy_builtin_version_ahead",
+                        &[
+                            ("db_version", Value::Number(stored)),
+                            ("server_version", Value::Number(state.0.builtins.version)),
+                        ],
+                    );
+                }
+                Ok(Ok(stored)) => {
+                    log.info("policy_builtin_version", &[("version", Value::Number(stored))]);
+                }
+                Ok(Err(error)) => {
+                    log.warn(
+                        "policy_builtin_version_deferred",
+                        &[("kind", Value::Text(&format!("{:?}", error.kind())))],
+                    );
+                }
+                Err(_) => {
+                    log.warn("policy_builtin_version_deferred", &[("kind", Value::Text("Timeout"))]);
+                }
+            }
+            (true, None)
+        }
+        Ok(Err(error)) => (false, Some(format!("{:?}", error.kind()))),
+        Err(_) => (false, Some("Timeout".to_owned())),
+    };
 
     // Both addresses are bound before either is served, so a port that is taken stops the start whole.
     let (agent_socket, agent) = match bound(Listener::Agent, config.agent_listen).await {
@@ -721,38 +837,18 @@ pub(crate) async fn start_with_routes(
     };
 
     let (scheduler_stop, scheduler_stop_seen) = watch::channel(false);
-    let mut scheduler_tasks = Vec::with_capacity(2);
+    let mut scheduler_tasks = Vec::with_capacity(3);
 
-    // Acquire a fresh presence epoch BEFORE spawning listeners so devices left connected by a crashed prior
-    // process never appear connected during startup (MT-40).
-    match tokio::time::timeout(bounds.health_timeout, db.ping()).await {
-        Ok(Ok(())) => {
-            log.info("database_ready", &[("pool", Value::Number(u64::from(config.pool_size)))]);
-            match tokio::time::timeout(bounds.health_timeout, cross_tenant::take_presence_epoch(&db)).await {
-                Ok(Ok(epoch)) => {
-                    state.0.presence.set_epoch(epoch);
-                    log.info("presence_epoch", &[("epoch", Value::Number(epoch))]);
-                }
-                Ok(Err(error)) => {
-                    log.warn("presence_epoch_deferred", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
-                }
-                Err(_) => {
-                    log.warn("presence_epoch_deferred", &[("kind", Value::Text("Timeout"))]);
-                }
-            }
-            // PR-146, PR-157: record any jobs that expired while the server was stopped BEFORE dispatching.
-            // Run in a dedicated non-cancelable task so a `health_timeout` wait never cancels an active sweep.
-            scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
-            let _ = scheduler::wait_for_startup_expiry(&state.0, bounds.health_timeout).await;
+    if db_ready_at_start {
+        // PR-146, PR-157: record any jobs that expired while the server was stopped BEFORE dispatching.
+        // Run in a dedicated non-cancelable task so a `health_timeout` wait never cancels an active sweep.
+        scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
+        let _ = scheduler::wait_for_startup_expiry(&state.0, bounds.health_timeout).await;
+    } else {
+        if let Some(kind) = startup_db_err {
+            log.error("database_unavailable_at_start", &[("kind", Value::Text(&kind))]);
         }
-        Ok(Err(error)) => {
-            log.error("database_unavailable_at_start", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
-            scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
-        }
-        Err(_) => {
-            log.error("database_unavailable_at_start", &[("kind", Value::Text("Timeout"))]);
-            scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
-        }
+        scheduler_tasks.push(scheduler::spawn_startup_expiry(state.clone(), scheduler_stop_seen.clone()));
     }
 
     let (closing, closing_seen) = watch::channel(false);
@@ -793,7 +889,8 @@ pub(crate) async fn start_with_routes(
         initial_listener,
         scheduler_stop_seen.clone(),
     )));
-    scheduler_tasks.push(tokio::spawn(scheduler::run_periodic(state.clone(), scheduler_stop_seen)));
+    scheduler_tasks.push(tokio::spawn(scheduler::run_periodic(state.clone(), scheduler_stop_seen.clone())));
+    scheduler_tasks.push(tokio::spawn(recompiler::run_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
     let presence_flusher = Some(tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen)));

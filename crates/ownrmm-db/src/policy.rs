@@ -12,7 +12,7 @@ use ownrmm_proto::channel::{PolicyAck, PolicyRefusal};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
-use ownrmm_proto::policy::{DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY};
+use ownrmm_proto::policy::DEFENDER_FAMILY;
 use ownrmm_proto::policy_report::{ComplianceState, PolicyOwner, PolicyReport};
 
 use crate::authority::{Hold, Place};
@@ -150,7 +150,7 @@ pub struct DevicePolicyCascade {
     pub policy_schemas: BTreeMap<String, u16>,
     /// `platform_state.global_policy_version` read in the same snapshot as `global_defender`.
     pub global_policy_version: u64,
-    /// `platform_state.builtin_policy_version` (clamped to `>= DEFENDER_BUILTIN_VERSION`).
+    /// `platform_state.builtin_policy_version` read in the same snapshot as `global_defender` (`MT-121.2`).
     pub builtin_policy_version: u64,
     /// Global Defender policy layer, if any.
     pub global_defender: Option<CascadeLayerRow>,
@@ -314,6 +314,83 @@ pub enum CommitPolicyReportOutcome {
         /// Currently stored latest report identifier.
         accepted_report_id: Id,
     },
+}
+
+/// Result of locking one claimed device for background recompilation (`MT-41`, `MT-86`, `MT-122`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecompileDeviceCheck {
+    /// Device no longer exists in this tenant or has been revoked.
+    RevokedOrMissing,
+    /// `compiled_policies` already satisfies `>= platform_state.{global,builtin}_policy_version`.
+    AlreadyCurrent {
+        /// Whether `devices.policy_lease_until` is currently non-null and should be cleared.
+        has_lease: bool,
+        /// `platform_state.global_policy_version` observed under the device lock.
+        global_policy_version: u64,
+        /// `platform_state.builtin_policy_version` observed under the device lock.
+        builtin_policy_version: u64,
+    },
+    /// Device requires recompilation against the current platform policy versions.
+    Due {
+        /// `platform_state.global_policy_version` observed under the device lock.
+        global_policy_version: u64,
+        /// `platform_state.builtin_policy_version` observed under the device lock.
+        builtin_policy_version: u64,
+    },
+}
+
+/// Structured detail for an `MT-55` / `PR-92` `policy_compile_limit` alert (`MT-123.1`, `PR-144`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyCompileLimitDetail {
+    /// An effective set exceeded its family limit (`> 64` exclusions).
+    SetLimitExceeded {
+        /// Policy family name (e.g. `"defender"`).
+        family: String,
+        /// Effective set name (e.g. `"exclusion_paths"`).
+        setting: String,
+        /// Effective entry count produced.
+        count: usize,
+        /// Maximum permitted entries.
+        limit: usize,
+        /// Global policy version snapshot during failed compilation.
+        global_policy_version: u64,
+        /// Built-in defaults version snapshot during failed compilation.
+        builtin_policy_version: u64,
+    },
+    /// Canonical compiled document exceeded `POLICY_BYTES` (`262,144` bytes).
+    DocumentTooLarge {
+        /// Maximum permitted document size in bytes.
+        limit: usize,
+        /// Global policy version snapshot during failed compilation.
+        global_policy_version: u64,
+        /// Built-in defaults version snapshot during failed compilation.
+        builtin_policy_version: u64,
+    },
+}
+
+impl PolicyCompileLimitDetail {
+    fn to_canonical_json(&self) -> Result<String, Error> {
+        let mut map = BTreeMap::new();
+        match self {
+            Self::SetLimitExceeded { family, setting, count, limit, global_policy_version, builtin_policy_version } => {
+                map.insert("builtin_policy_version".to_owned(), Value::Int(convert::ms(*builtin_policy_version)?));
+                map.insert("count".to_owned(), Value::Int(i64::try_from(*count).unwrap_or(i64::MAX)));
+                map.insert("family".to_owned(), Value::Str(family.clone()));
+                map.insert("global_policy_version".to_owned(), Value::Int(convert::ms(*global_policy_version)?));
+                map.insert("kind".to_owned(), Value::Str("set_limit_exceeded".to_owned()));
+                map.insert("limit".to_owned(), Value::Int(i64::try_from(*limit).unwrap_or(i64::MAX)));
+                map.insert("setting".to_owned(), Value::Str(setting.clone()));
+            }
+            Self::DocumentTooLarge { limit, global_policy_version, builtin_policy_version } => {
+                map.insert("builtin_policy_version".to_owned(), Value::Int(convert::ms(*builtin_policy_version)?));
+                map.insert("global_policy_version".to_owned(), Value::Int(convert::ms(*global_policy_version)?));
+                map.insert("kind".to_owned(), Value::Str("document_too_large".to_owned()));
+                map.insert("limit".to_owned(), Value::Int(i64::try_from(*limit).unwrap_or(i64::MAX)));
+            }
+        }
+        String::from_utf8(json::to_canonical(&Value::Object(map)))
+            .map_err(|_| Error::new(ErrorKind::Invalid, "an alert detail is not UTF-8"))
+    }
 }
 
 /// Stored row from `app.device_policy_reports` (`PR-173`, `MT-113`).
@@ -636,8 +713,7 @@ impl TenantTx {
         .await?;
 
         let global_policy_version = convert::unsigned(global_row.global_policy_version)?;
-        let builtin_policy_version =
-            convert::unsigned(global_row.builtin_policy_version)?.max(DEFENDER_BUILTIN_VERSION);
+        let builtin_policy_version = convert::unsigned(global_row.builtin_policy_version)?;
         let global_defender =
             match (global_row.global_policy_id, global_row.global_doc_version, global_row.global_document_json) {
                 (Some(pid), Some(ver), Some(doc)) => Some(CascadeLayerRow {
@@ -755,7 +831,7 @@ impl TenantTx {
         self.held.take(Place::CompiledPolicy, device_uuid, Hold::Exclusive)?;
 
         let existing = sqlx::query!(
-            "SELECT version, sha256
+            "SELECT version, sha256, global_policy_version, builtin_policy_version
              FROM app.compiled_policies
              WHERE tenant_id = $1 AND device_id = $2
              FOR NO KEY UPDATE",
@@ -768,6 +844,14 @@ impl TenantTx {
         let global_v = convert::ms(input.global_policy_version)?;
         let builtin_v = convert::ms(input.builtin_policy_version)?;
         let compiled_ms = convert::ms(input.compiled_ms)?;
+
+        if let Some(row) = &existing {
+            let existing_global_v = convert::unsigned(row.global_policy_version)?;
+            let existing_builtin_v = convert::unsigned(row.builtin_policy_version)?;
+            if input.global_policy_version < existing_global_v || input.builtin_policy_version < existing_builtin_v {
+                return Err(Error::new(ErrorKind::Invalid, "compiled policy platform versions must not regress"));
+            }
+        }
 
         let outcome = match existing {
             None => {
@@ -874,10 +958,15 @@ impl TenantTx {
             r#"SELECT d.revoked_at IS NOT NULL AS "revoked!",
                       d.policy_schemas::text AS "policy_schemas_json!",
                       d.policy_refused_sha256,
+                      (d.policy_lease_until IS NOT NULL AND d.policy_lease_until > now()) AS "lease_active!",
                       EXISTS (
                           SELECT 1 FROM app.compiled_policies AS c
-                          WHERE c.tenant_id = d.tenant_id AND c.device_id = d.id
-                      ) AS "has_compiled!"
+                          CROSS JOIN app.platform_state AS s
+                          WHERE c.tenant_id = d.tenant_id
+                            AND c.device_id = d.id
+                            AND c.global_policy_version >= s.global_policy_version
+                            AND c.builtin_policy_version >= s.builtin_policy_version
+                      ) AS "compiled_current!"
                FROM app.devices AS d
                WHERE d.tenant_id = $1 AND d.id = $2
                FOR NO KEY UPDATE"#,
@@ -939,7 +1028,235 @@ impl TenantTx {
             .await?;
         }
 
-        Ok(RecordHelloPolicyOutcome::Updated { schemas_changed, needs_compile: schemas_changed || !dev.has_compiled })
+        Ok(RecordHelloPolicyOutcome::Updated {
+            schemas_changed,
+            needs_compile: schemas_changed || (!dev.compiled_current && !dev.lease_active),
+        })
+    }
+
+    /// Locks one claimed device at place 11 (`FOR NO KEY UPDATE`) and checks whether its compiled policy is
+    /// still behind `app.platform_state` (`MT-41`, `MT-86`, `MT-122.3`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the tenant row is not held or place 11 is out of order, or a database error.
+    pub async fn lock_device_for_recompile(&mut self, device_id: &Id) -> Result<RecompileDeviceCheck, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device_id)?;
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+
+        let Some(row) = sqlx::query!(
+            r#"SELECT d.revoked_at IS NOT NULL AS "revoked!",
+                      d.policy_lease_until IS NOT NULL AS "has_lease!",
+                      s.global_policy_version AS "global_policy_version!",
+                      s.builtin_policy_version AS "builtin_policy_version!",
+                      EXISTS (
+                          SELECT 1 FROM app.compiled_policies AS c
+                          WHERE c.tenant_id = d.tenant_id
+                            AND c.device_id = d.id
+                            AND c.global_policy_version >= s.global_policy_version
+                            AND c.builtin_policy_version >= s.builtin_policy_version
+                      ) AS "compiled_current!"
+               FROM app.devices AS d
+               CROSS JOIN app.platform_state AS s
+               WHERE d.tenant_id = $1 AND d.id = $2 AND s.singleton
+               FOR NO KEY UPDATE OF d"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(RecompileDeviceCheck::RevokedOrMissing);
+        };
+
+        if row.revoked {
+            return Ok(RecompileDeviceCheck::RevokedOrMissing);
+        }
+        let global_policy_version = convert::unsigned(row.global_policy_version)?;
+        let builtin_policy_version = convert::unsigned(row.builtin_policy_version)?;
+        if row.compiled_current {
+            Ok(RecompileDeviceCheck::AlreadyCurrent {
+                has_lease: row.has_lease,
+                global_policy_version,
+                builtin_policy_version,
+            })
+        } else {
+            Ok(RecompileDeviceCheck::Due { global_policy_version, builtin_policy_version })
+        }
+    }
+
+    /// Clears `devices.policy_lease_until` on an already-locked device (`MT-122.3`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the device is not held exclusively at place 11, or a database error.
+    pub async fn clear_device_policy_lease(&mut self, device_id: &Id) -> Result<(), Error> {
+        let device_uuid = convert::uuid(device_id)?;
+        self.held.require_exclusive(Place::Device, device_uuid)?;
+        sqlx::query!(
+            "UPDATE app.devices
+             SET policy_lease_until = NULL
+             WHERE tenant_id = $1 AND id = $2 AND policy_lease_until IS NOT NULL",
+            self.tenant,
+            device_uuid,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Sets `devices.policy_lease_until = now() + interval '5 minutes'` (database clock, `MT-93`) on an
+    /// already-locked device after an `MT-55`/`PR-92` compilation overflow during `hello` (`MT-123.1`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the device is not held exclusively at place 11, or a database error.
+    pub async fn set_device_policy_lease(&mut self, device_id: &Id) -> Result<(), Error> {
+        let device_uuid = convert::uuid(device_id)?;
+        self.held.require_exclusive(Place::Device, device_uuid)?;
+        sqlx::query!(
+            "UPDATE app.devices
+             SET policy_lease_until = now() + interval '5 minutes'
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            device_uuid,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Upserts one deduplicated high-severity `policy_compile_limit` alert when compiling a device hits
+    /// `MT-55` (`> 64` exclusions) or `PR-92` (`> 262,144` bytes) (`MT-123.1`, `PR-144`).
+    ///
+    /// Returns `true` when a new open alert was inserted and `false` when an existing open alert was updated.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the tenant row is not held or `Place::Alert` is out of order, or a database error.
+    pub async fn record_policy_compile_limit_alert(
+        &mut self,
+        alert_id: &Id,
+        device_id: &Id,
+        detail: &PolicyCompileLimitDetail,
+        now_ms: u64,
+    ) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Alert)?;
+        let alert_uuid = convert::uuid(alert_id)?;
+        let device_uuid = convert::uuid(device_id)?;
+        let dedup_key = format!("policy_compile_limit:{device_id}");
+        let detail_json = detail.to_canonical_json()?;
+        let now = convert::ms(now_ms)?;
+
+        let row = sqlx::query!(
+            r#"INSERT INTO app.alerts
+                   (id, tenant_id, device_id, kind, severity, dedup_key, state, title, detail,
+                    occurrences, opened_at, last_seen_at, notify_due_at)
+               VALUES ($1, $2, $3, 'policy_compile_limit', 'high', $4, 'open',
+                       'Policy compilation limit exceeded', $5::text::jsonb,
+                       1,
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond')
+               ON CONFLICT (tenant_id, dedup_key) WHERE state <> 'resolved'
+               DO UPDATE SET
+                   occurrences = CASE
+                       WHEN app.alerts.occurrences < 2147483647 THEN app.alerts.occurrences + 1
+                       ELSE 2147483647
+                   END,
+                   last_seen_at = EXCLUDED.last_seen_at,
+                   detail = EXCLUDED.detail
+               RETURNING id, (xmax = 0) AS "opened!""#,
+            alert_uuid,
+            self.tenant,
+            device_uuid,
+            dedup_key,
+            detail_json,
+            now,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        Ok(row.opened)
+    }
+
+    /// Resolves any open `policy_compile_limit` alert for one device after a successful Defender compile
+    /// (`MT-123.2`). Must run strictly after `Place::CompiledPolicy`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the tenant row is not held or `Place::Alert` is out of order, or a database error.
+    pub async fn resolve_policy_compile_limit_alert(&mut self, device_id: &Id, now_ms: u64) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Alert)?;
+        let dedup_key = format!("policy_compile_limit:{device_id}");
+        let now = convert::ms(now_ms)?;
+        let row = sqlx::query_scalar!(
+            "UPDATE app.alerts
+             SET state = 'resolved',
+                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 notify_due_at = NULL,
+                 lease_until = NULL
+             WHERE tenant_id = $1 AND dedup_key = $2 AND state <> 'resolved'
+             RETURNING id",
+            self.tenant,
+            dedup_key,
+            now,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if let Some(id) = row {
+            self.held.take(Place::Alert, id, Hold::Exclusive)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Resolves open `policy_compile_limit` alerts for a batch of devices in one ascending-ID ordered
+    /// statement (`MT-123.2`, `MT-119`). Must run strictly **after all** `Place::CompiledPolicy` upserts
+    /// complete and before `TenantHead` (place 14).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the tenant row is not held or `Place::Alert` batch is out of order, or a
+    /// database error.
+    pub async fn resolve_policy_compile_limit_alerts(&mut self, device_ids: &[Id], now_ms: u64) -> Result<u64, Error> {
+        if device_ids.is_empty() {
+            return Ok(0);
+        }
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.take_batch(Place::Alert, Hold::Exclusive)?;
+        let uuids: Vec<sqlx::types::Uuid> = device_ids.iter().map(convert::uuid).collect::<Result<_, _>>()?;
+        let now = convert::ms(now_ms)?;
+        let updated = sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT a.id
+                 FROM app.alerts AS a
+                 WHERE a.tenant_id = $1
+                   AND a.kind = 'policy_compile_limit'
+                   AND a.state <> 'resolved'
+                   AND a.device_id = ANY($2)
+                 ORDER BY a.id ASC
+                 FOR UPDATE OF a
+             )
+             UPDATE app.alerts AS a
+             SET state = 'resolved',
+                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 notify_due_at = NULL,
+                 lease_until = NULL
+             FROM targets
+             WHERE a.tenant_id = $1 AND a.id = targets.id",
+            self.tenant,
+            &uuids,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+        Ok(updated)
     }
 
     /// Updates `devices.reported_policy_sha256` from a `heartbeat` frame under the device's lock (`PR-95`,

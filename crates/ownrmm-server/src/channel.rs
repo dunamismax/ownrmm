@@ -2130,23 +2130,124 @@ async fn handle_hello(
         }
     }
 
-    if needs_compile
-        && let Err(err) =
-            policy::compile_and_save_device(&mut tx, ctx.scope.tenant(), &ctx.device_id, state.wall.now_ms()).await
-    {
-        let _ = tx.rollback().await;
-        state.log.error("policy_compile_error", &[("kind", Logged::Text(&format!("{err:?}")))]);
-        return JobStep::CloseGoingAway;
-    }
-
-    let delivery_state = match tx.device_policy_delivery_state(&ctx.device_id).await {
-        Ok(delivery) => delivery,
-        Err(err) => {
-            let _ = tx.rollback().await;
-            state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-            return JobStep::CloseGoingAway;
+    if needs_compile {
+        let now_ms = state.wall.now_ms();
+        let cascade = match tx.load_device_policy_cascade(&ctx.device_id).await {
+            Ok(cascade) => cascade,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        if let Some(cascade) = cascade {
+            match policy::compile_from_cascade_with_builtins(&cascade, ctx.scope.tenant(), &state.builtins) {
+                Ok(output) => {
+                    let Ok(row_id) = new_id() else {
+                        let _ = tx.rollback().await;
+                        return JobStep::CloseGoingAway;
+                    };
+                    if let Err(err) = tx
+                        .save_compiled_policy(&ownrmm_db::SaveCompiledPolicyInput {
+                            row_id,
+                            device_id: ctx.device_id.clone(),
+                            sha256: output.compiled.sha256.0,
+                            document: &output.compiled.canonical_bytes,
+                            unsupported_families: &output.unsupported_families,
+                            global_policy_version: output.global_policy_version,
+                            builtin_policy_version: output.builtin_policy_version,
+                            compiled_ms: now_ms,
+                        })
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        state
+                            .log
+                            .error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                        return JobStep::CloseGoingAway;
+                    }
+                    // MT-123.2: resolve an open `policy_compile_limit` alert ONLY when `defender` compiled into `families`.
+                    let defender_compiled =
+                        !output.unsupported_families.iter().any(|f| f == ownrmm_proto::policy::DEFENDER_FAMILY);
+                    if defender_compiled
+                        && let Err(err) = tx.resolve_policy_compile_limit_alert(&ctx.device_id, now_ms).await
+                    {
+                        let _ = tx.rollback().await;
+                        state
+                            .log
+                            .error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                        return JobStep::CloseGoingAway;
+                    }
+                }
+                Err(policy::PolicyServiceError::Compile(ref err))
+                    if policy::limit_detail_from_compile_error(
+                        err,
+                        cascade.global_policy_version,
+                        cascade.builtin_policy_version,
+                    )
+                    .is_some() =>
+                {
+                    // MT-55, MT-123.1: keep any existing compiled_policies row untouched, do not disconnect the
+                    // agent channel, set the 5-minute backoff lease, and upsert one deduplicated alert.
+                    if let Some(detail) = policy::limit_detail_from_compile_error(
+                        err,
+                        cascade.global_policy_version,
+                        cascade.builtin_policy_version,
+                    ) {
+                        let Ok(alert_id) = new_id() else {
+                            let _ = tx.rollback().await;
+                            return JobStep::CloseGoingAway;
+                        };
+                        if let Err(db_err) = tx.set_device_policy_lease(&ctx.device_id).await {
+                            let _ = tx.rollback().await;
+                            state.log.error(
+                                "policy_database_error",
+                                &[("kind", Logged::Text(&format!("{:?}", db_err.kind())))],
+                            );
+                            return JobStep::CloseGoingAway;
+                        }
+                        if let Err(db_err) =
+                            tx.record_policy_compile_limit_alert(&alert_id, &ctx.device_id, &detail, now_ms).await
+                        {
+                            let _ = tx.rollback().await;
+                            state.log.error(
+                                "policy_database_error",
+                                &[("kind", Logged::Text(&format!("{:?}", db_err.kind())))],
+                            );
+                            return JobStep::CloseGoingAway;
+                        }
+                    }
+                }
+                Err(policy::PolicyServiceError::BuiltinVersionMismatch { db_version, server_version }) => {
+                    // MT-121.3: do not roll back `hello` or drop the agent channel; skip compiling until built-in
+                    // versions match.
+                    if db_version < server_version {
+                        state.recompiler.request_sweep();
+                        state.log.warn(
+                            "policy_builtin_version_unsynced",
+                            &[
+                                ("db_version", Logged::Number(db_version)),
+                                ("server_version", Logged::Number(server_version)),
+                            ],
+                        );
+                    } else {
+                        state.log.error(
+                            "policy_builtin_version_ahead",
+                            &[
+                                ("db_version", Logged::Number(db_version)),
+                                ("server_version", Logged::Number(server_version)),
+                            ],
+                        );
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    state.log.error("policy_compile_error", &[("kind", Logged::Text(&format!("{err:?}")))]);
+                    return JobStep::CloseGoingAway;
+                }
+            }
         }
-    };
+    }
 
     if let Err(err) = tx.commit().await {
         state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
@@ -2167,21 +2268,12 @@ async fn handle_hello(
         return step;
     }
 
-    // PR-95, PR-175: deliver `policy.set` after `hello` if the device's hash differs from its compiled policy.
-    if let Some(delivery) = delivery_state {
-        let pstep = deliver_policy_from_state(
-            state,
-            ctx,
-            ws,
-            send_seq,
-            &delivery,
-            last_compiled_policy_sha256,
-            policy_retry_deadline,
-        )
-        .await;
-        if !matches!(pstep, JobStep::Continue) {
-            return pstep;
-        }
+    // PR-95, PR-175, MT-122.3: read fresh delivery state AFTER `mark_hello` so no concurrent compile can slip
+    // through a lost-wakeup window or send a stale pre-commit snapshot on the wire.
+    let pstep =
+        deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline).await;
+    if !matches!(pstep, JobStep::Continue) {
+        return pstep;
     }
 
     // Wake queued-job dispatch after reconnect replay so newly eligible queued jobs arrive strictly after
@@ -2321,7 +2413,7 @@ async fn handle_heartbeat_policy(
                 return JobStep::CloseGoingAway;
             }
         }
-        let delivery = match tx.record_heartbeat_policy_sha256(&ctx.device_id, reported.map(|h| h.0)).await {
+        let _delivery = match tx.record_heartbeat_policy_sha256(&ctx.device_id, reported.map(|h| h.0)).await {
             Ok(Some(delivery)) => delivery,
             Ok(None) => {
                 let _ = tx.rollback().await;
@@ -2338,16 +2430,9 @@ async fn handle_heartbeat_policy(
             return JobStep::CloseGoingAway;
         }
         *last_reported_policy_sha256 = reported;
-        return deliver_policy_from_state(
-            state,
-            ctx,
-            ws,
-            send_seq,
-            &delivery,
-            last_compiled_policy_sha256,
-            policy_retry_deadline,
-        )
-        .await;
+        // MT-122.3: read fresh post-commit delivery state so a concurrent compile never loses to a pre-commit snapshot.
+        return deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline)
+            .await;
     }
 
     if last_compiled_policy_sha256.is_some_and(|compiled| Some(compiled) != reported) {
@@ -2451,44 +2536,16 @@ async fn handle_policy_ack(
             JobStep::Continue
         }
         RecordPolicyAckOutcome::StaleAccepted => {
-            let delivery = tx.device_policy_delivery_state(&ctx.device_id).await.ok().flatten();
             if let Err(err) = tx.commit().await {
                 state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return JobStep::CloseGoingAway;
             }
             *last_reported_policy_sha256 = Some(ack.sha256);
-            if let Some(delivery) = delivery {
-                deliver_policy_from_state(
-                    state,
-                    ctx,
-                    ws,
-                    send_seq,
-                    &delivery,
-                    last_compiled_policy_sha256,
-                    policy_retry_deadline,
-                )
-                .await
-            } else {
-                JobStep::Continue
-            }
+            deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline).await
         }
         RecordPolicyAckOutcome::StaleRefused => {
-            let delivery = tx.device_policy_delivery_state(&ctx.device_id).await.ok().flatten();
             let _ = tx.rollback().await;
-            if let Some(delivery) = delivery {
-                deliver_policy_from_state(
-                    state,
-                    ctx,
-                    ws,
-                    send_seq,
-                    &delivery,
-                    last_compiled_policy_sha256,
-                    policy_retry_deadline,
-                )
-                .await
-            } else {
-                JobStep::Continue
-            }
+            deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline).await
         }
     }
 }

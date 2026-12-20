@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.platform_state\n         SET builtin_policy_version = GREATEST(builtin_policy_version, $1)\n         WHERE singleton\n         RETURNING builtin_policy_version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "builtin_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "builtin_policy_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c4b87fc3420d76fe339a55c0dc0c653118b2be12c1d99dae453934cd8e3b9060"
+}

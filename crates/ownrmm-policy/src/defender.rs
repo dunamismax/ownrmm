@@ -10,15 +10,126 @@ use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex};
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::POLICY_BYTES;
 use ownrmm_proto::policy::{
-    ASR_RULES, AsrRuleMode, CLOUD_EXTENDED_TIMEOUT_BUILTIN_S, CloudBlockLevel, CompiledDefenderSettings,
-    CompiledFamily, CompiledPolicyDocument, DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0,
-    DRIFT_INTERVAL_BUILTIN_MINUTES, DefenderPolicyDocument, MAX_EFFECTIVE_EXCLUSIONS, POLICY_DOCUMENT_FORMAT_V1,
-    PolicyLevel, PolicySource, ProtectionMode, ProvenanceSource, SIGNATURE_MAX_AGE_BUILTIN_HOURS, SampleSubmission,
+    ASR_RULES, AsrRuleMode, CLOUD_EXTENDED_TIMEOUT_BUILTIN_S, CLOUD_EXTENDED_TIMEOUT_MAX_S,
+    CLOUD_EXTENDED_TIMEOUT_MIN_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument,
+    DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DRIFT_INTERVAL_BUILTIN_MINUTES,
+    DRIFT_INTERVAL_MAX_MINUTES, DRIFT_INTERVAL_MIN_MINUTES, DefenderPolicyDocument, MAX_EFFECTIVE_EXCLUSIONS,
+    POLICY_DOCUMENT_FORMAT_V1, PolicyLevel, PolicySource, ProtectionMode, ProvenanceSource,
+    SIGNATURE_MAX_AGE_BUILTIN_HOURS, SIGNATURE_MAX_AGE_MAX_HOURS, SIGNATURE_MAX_AGE_MIN_HOURS, SampleSubmission,
     ScalarOverride, ServerPrimaryAntivirus, SetOverride, Toggle,
 };
 
 use crate::CompileError;
 use crate::fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
+
+/// Compiled-in Defender built-in defaults for one baseline version (`MT-86`, `MT-121`, `DF-61`).
+///
+/// Production builds use [`DefenderBuiltins::v1`]. Every setting resolved from `builtin` retains
+/// `source.level = "builtin"` and `source.policy_version = builtins.version` (`PR-168`, `PR-169`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderBuiltins {
+    /// Monotonic built-in defaults version (`1..=2^53 - 1`).
+    pub version: u64,
+    /// Built-in real-time protection toggle.
+    pub realtime_protection: Toggle,
+    /// Built-in behaviour monitoring toggle.
+    pub behavior_monitoring: Toggle,
+    /// Built-in IOAV protection toggle.
+    pub ioav_protection: Toggle,
+    /// Built-in script scanning toggle.
+    pub script_scanning: Toggle,
+    /// Built-in network protection mode (`Q-30`: `audit` in v1).
+    pub network_protection: ProtectionMode,
+    /// Built-in PUA protection mode (`Q-30`: `audit` in v1).
+    pub pua_protection: ProtectionMode,
+    /// Built-in cloud protection toggle.
+    pub cloud_protection: Toggle,
+    /// Built-in block at first sight toggle.
+    pub block_at_first_sight: Toggle,
+    /// Built-in sample submission mode.
+    pub sample_submission: SampleSubmission,
+    /// Built-in cloud block level.
+    pub cloud_block_level: CloudBlockLevel,
+    /// Built-in cloud extended timeout in seconds (`0..=50`).
+    pub cloud_extended_timeout_s: u64,
+    /// Built-in ASR rule modes for all 19 schema `1.0` rules (`DF-22`).
+    pub asr_rules: BTreeMap<Id, AsrRuleMode>,
+    /// Built-in unlisted-exclusion removal toggle.
+    pub remove_unlisted_exclusions: Toggle,
+    /// Built-in Windows Server primary antivirus declaration (`Q-31`: `undeclared` in v1).
+    pub server_primary_antivirus: ServerPrimaryAntivirus,
+    /// Built-in Tamper Protection expectation toggle.
+    pub expect_tamper_protection: Toggle,
+    /// Built-in signature max age threshold in hours (`12..=168`).
+    pub signature_max_age_hours: u64,
+    /// Built-in offline drift check interval in minutes (`15..=60`).
+    pub drift_interval_minutes: u64,
+}
+
+impl DefenderBuiltins {
+    /// Canonical v1 Defender built-in baseline (`DEFENDER_BUILTIN_VERSION = 1`, `defender-baseline.md`).
+    #[must_use]
+    pub fn v1() -> Self {
+        Self {
+            version: DEFENDER_BUILTIN_VERSION,
+            realtime_protection: Toggle::On,
+            behavior_monitoring: Toggle::On,
+            ioav_protection: Toggle::On,
+            script_scanning: Toggle::On,
+            network_protection: ProtectionMode::Audit,
+            pua_protection: ProtectionMode::Audit,
+            cloud_protection: Toggle::On,
+            block_at_first_sight: Toggle::On,
+            sample_submission: SampleSubmission::Safe,
+            cloud_block_level: CloudBlockLevel::High,
+            cloud_extended_timeout_s: CLOUD_EXTENDED_TIMEOUT_BUILTIN_S,
+            asr_rules: builtin_asr_rules(),
+            remove_unlisted_exclusions: Toggle::Off,
+            server_primary_antivirus: ServerPrimaryAntivirus::Undeclared,
+            expect_tamper_protection: Toggle::On,
+            signature_max_age_hours: SIGNATURE_MAX_AGE_BUILTIN_HOURS,
+            drift_interval_minutes: DRIFT_INTERVAL_BUILTIN_MINUTES,
+        }
+    }
+
+    /// Validates version range, `PR-170` integer bounds, and exact 19-rule ASR map (`MT-121.1`).
+    ///
+    /// # Errors
+    ///
+    /// [`CompileError::InvalidBuiltinVersion`] if `version` is `0` or `> MAX_INT`, or
+    /// [`CompileError::InvalidBuiltins`] if any setting or ASR rule violates `PR-170`.
+    pub fn validate(&self) -> Result<(), CompileError> {
+        if self.version == 0 || self.version > MAX_INT as u64 {
+            return Err(CompileError::InvalidBuiltinVersion);
+        }
+        if !(CLOUD_EXTENDED_TIMEOUT_MIN_S..=CLOUD_EXTENDED_TIMEOUT_MAX_S).contains(&self.cloud_extended_timeout_s)
+            || !(SIGNATURE_MAX_AGE_MIN_HOURS..=SIGNATURE_MAX_AGE_MAX_HOURS).contains(&self.signature_max_age_hours)
+            || !(DRIFT_INTERVAL_MIN_MINUTES..=DRIFT_INTERVAL_MAX_MINUTES).contains(&self.drift_interval_minutes)
+        {
+            return Err(CompileError::InvalidBuiltins);
+        }
+        if self.asr_rules.len() != ASR_RULES.len() {
+            return Err(CompileError::InvalidBuiltins);
+        }
+        for rule in ASR_RULES {
+            #[expect(clippy::expect_used, reason = "ASR_RULES contains 19 compile-time-constant canonical UUIDs")]
+            let guid = Id::parse(rule.guid).expect("static canonical ASR GUID");
+            let Some(&mode) = self.asr_rules.get(&guid) else {
+                return Err(CompileError::InvalidBuiltins);
+            };
+            if mode == AsrRuleMode::Warn && !rule.supports_warn {
+                return Err(CompileError::InvalidBuiltins);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for DefenderBuiltins {
+    fn default() -> Self {
+        Self::v1()
+    }
+}
 
 /// One assigned Defender policy layer at a specific cascade level (`MT-50` to `MT-52`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,19 +227,35 @@ impl CompiledPolicy {
     }
 }
 
-/// Compiles the Defender family (`schema 1.0`) for one device (`PR-168` to `PR-172`, `MT-85`).
+/// Compiles the Defender family (`schema 1.0`) for one device using [`DefenderBuiltins::v1`] defaults
+/// (`PR-168` to `PR-172`, `MT-85`).
 ///
 /// # Errors
 ///
 /// [`CompileError`] on invalid inputs, duplicate cascade slots/priorities, set limit overflow (`> 64`), or
 /// canonical document size overflow (`> 262,144` bytes).
 pub fn compile_defender(input: &DefenderCompileInput) -> Result<CompiledPolicy, CompileError> {
+    let mut builtins = DefenderBuiltins::v1();
+    builtins.version = input.builtin_version;
+    compile_defender_with_builtins(input, &builtins)
+}
+
+/// Compiles the Defender family (`schema 1.0`) for one device using explicit [`DefenderBuiltins`] (`MT-121`).
+///
+/// # Errors
+///
+/// [`CompileError`] on invalid built-ins, mismatched `builtin_version`, duplicate cascade slots/priorities,
+/// set limit overflow (`> 64`), or canonical document size overflow (`> 262,144` bytes).
+pub fn compile_defender_with_builtins(
+    input: &DefenderCompileInput,
+    builtins: &DefenderBuiltins,
+) -> Result<CompiledPolicy, CompileError> {
     let supported = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), DEFENDER_SCHEMA_V1_0.major)]);
-    compile_for_device(input, &supported)
+    compile_for_device_with_builtins(input, &supported, builtins)
 }
 
 /// Compiles a device's effective policy filtered by the family major versions the agent announced in
-/// `hello.policy_schemas` (`PR-95`, `PR-168`).
+/// `hello.policy_schemas` using [`DefenderBuiltins::v1`] defaults (`PR-95`, `PR-168`).
 ///
 /// If the agent did not list `defender` at major `>= 1`, `defender` is omitted from both `families` and
 /// `sources` (`PR-95`), while input layers are still validated so invalid server state is never hidden.
@@ -141,7 +268,24 @@ pub fn compile_for_device(
     input: &DefenderCompileInput,
     supported_schemas: &BTreeMap<String, u16>,
 ) -> Result<CompiledPolicy, CompileError> {
-    let (builtin_source, ordered) = validate_and_order_layers(input)?;
+    let mut builtins = DefenderBuiltins::v1();
+    builtins.version = input.builtin_version;
+    compile_for_device_with_builtins(input, supported_schemas, &builtins)
+}
+
+/// Compiles a device's effective policy filtered by `supported_schemas` against explicit [`DefenderBuiltins`]
+/// (`PR-95`, `PR-168`, `MT-121`).
+///
+/// # Errors
+///
+/// [`CompileError`] on invalid built-ins, mismatched `builtin_version`, duplicate cascade slots/priorities,
+/// set limit overflow (`> 64`), or canonical document size overflow (`> 262,144` bytes).
+pub fn compile_for_device_with_builtins(
+    input: &DefenderCompileInput,
+    supported_schemas: &BTreeMap<String, u16>,
+    builtins: &DefenderBuiltins,
+) -> Result<CompiledPolicy, CompileError> {
+    let (builtin_source, ordered) = validate_and_order_layers(input, builtins)?;
 
     let include_defender = supported_schemas.get(DEFENDER_FAMILY).copied().unwrap_or(0) >= DEFENDER_SCHEMA_V1_0.major;
 
@@ -153,7 +297,7 @@ pub fn compile_for_device(
         for layer in &ordered {
             sources.push(PolicySource { family: DEFENDER_FAMILY.to_owned(), provenance: layer.source.clone() });
         }
-        let settings = fold_defender_settings(&builtin_source, &ordered, FoldMode::EnforceLocks)?;
+        let settings = fold_defender_settings(&builtin_source, builtins, &ordered, FoldMode::EnforceLocks)?;
         families.insert(
             DEFENDER_FAMILY.to_owned(),
             CompiledFamily::Defender { schema_version: DEFENDER_SCHEMA_V1_0, settings },
@@ -183,17 +327,33 @@ pub fn compile_for_device(
 ///
 /// [`CompileError`] if any input layer or provenance is invalid or duplicated.
 pub fn compile_defender_unblocked(input: &DefenderCompileInput) -> Result<Box<CompiledDefenderSettings>, CompileError> {
-    let (builtin_source, ordered) = validate_and_order_layers(input)?;
-    fold_defender_settings(&builtin_source, &ordered, FoldMode::IgnoreLocks)
+    let mut builtins = DefenderBuiltins::v1();
+    builtins.version = input.builtin_version;
+    compile_defender_unblocked_with_builtins(input, &builtins)
 }
 
-fn validate_and_order_layers(
+/// Folds the validated Defender cascade with locks ignored against explicit [`DefenderBuiltins`] (`MT-121`).
+///
+/// # Errors
+///
+/// [`CompileError`] if built-ins, `builtin_version`, or any input layer/provenance is invalid or duplicated.
+pub fn compile_defender_unblocked_with_builtins(
     input: &DefenderCompileInput,
-) -> Result<(ProvenanceSource, Vec<&DefenderLayer>), CompileError> {
-    if input.builtin_version == 0 || input.builtin_version > MAX_INT as u64 {
+    builtins: &DefenderBuiltins,
+) -> Result<Box<CompiledDefenderSettings>, CompileError> {
+    let (builtin_source, ordered) = validate_and_order_layers(input, builtins)?;
+    fold_defender_settings(&builtin_source, builtins, &ordered, FoldMode::IgnoreLocks)
+}
+
+fn validate_and_order_layers<'a>(
+    input: &'a DefenderCompileInput,
+    builtins: &DefenderBuiltins,
+) -> Result<(ProvenanceSource, Vec<&'a DefenderLayer>), CompileError> {
+    builtins.validate()?;
+    if input.builtin_version != builtins.version {
         return Err(CompileError::InvalidBuiltinVersion);
     }
-    let builtin_source = ProvenanceSource::builtin(input.builtin_version);
+    let builtin_source = ProvenanceSource::builtin(builtins.version);
 
     let mut seen_non_tag: BTreeSet<PolicyLevel> = BTreeSet::new();
     let mut seen_tag_priorities: BTreeSet<i32> = BTreeSet::new();
@@ -266,6 +426,7 @@ fn builtin_asr_rules() -> BTreeMap<Id, AsrRuleMode> {
 
 fn fold_defender_settings(
     builtin: &ProvenanceSource,
+    builtins: &DefenderBuiltins,
     ordered: &[&DefenderLayer],
     mode: FoldMode,
 ) -> Result<Box<CompiledDefenderSettings>, CompileError> {
@@ -279,83 +440,83 @@ fn fold_defender_settings(
 
     Ok(Box::new(CompiledDefenderSettings {
         realtime_protection: fold_graded(
-            Toggle::On,
+            builtins.realtime_protection,
             builtin,
             &collect_scalar(ordered, |d| d.realtime_protection.as_ref()),
             Ord::cmp,
             mode,
         ),
         behavior_monitoring: fold_graded(
-            Toggle::On,
+            builtins.behavior_monitoring,
             builtin,
             &collect_scalar(ordered, |d| d.behavior_monitoring.as_ref()),
             Ord::cmp,
             mode,
         ),
         ioav_protection: fold_graded(
-            Toggle::On,
+            builtins.ioav_protection,
             builtin,
             &collect_scalar(ordered, |d| d.ioav_protection.as_ref()),
             Ord::cmp,
             mode,
         ),
         script_scanning: fold_graded(
-            Toggle::On,
+            builtins.script_scanning,
             builtin,
             &collect_scalar(ordered, |d| d.script_scanning.as_ref()),
             Ord::cmp,
             mode,
         ),
         network_protection: fold_graded(
-            ProtectionMode::Audit,
+            builtins.network_protection,
             builtin,
             &collect_scalar(ordered, |d| d.network_protection.as_ref()),
             Ord::cmp,
             mode,
         ),
         pua_protection: fold_graded(
-            ProtectionMode::Audit,
+            builtins.pua_protection,
             builtin,
             &collect_scalar(ordered, |d| d.pua_protection.as_ref()),
             Ord::cmp,
             mode,
         ),
         cloud_protection: fold_graded(
-            Toggle::On,
+            builtins.cloud_protection,
             builtin,
             &collect_scalar(ordered, |d| d.cloud_protection.as_ref()),
             Ord::cmp,
             mode,
         ),
         block_at_first_sight: fold_graded(
-            Toggle::On,
+            builtins.block_at_first_sight,
             builtin,
             &collect_scalar(ordered, |d| d.block_at_first_sight.as_ref()),
             Ord::cmp,
             mode,
         ),
         sample_submission: fold_graded(
-            SampleSubmission::Safe,
+            builtins.sample_submission,
             builtin,
             &collect_scalar(ordered, |d| d.sample_submission.as_ref()),
             Ord::cmp,
             mode,
         ),
         cloud_block_level: fold_graded(
-            CloudBlockLevel::High,
+            builtins.cloud_block_level,
             builtin,
             &collect_scalar(ordered, |d| d.cloud_block_level.as_ref()),
             Ord::cmp,
             mode,
         ),
         cloud_extended_timeout_s: fold_graded(
-            CLOUD_EXTENDED_TIMEOUT_BUILTIN_S,
+            builtins.cloud_extended_timeout_s,
             builtin,
             &collect_scalar(ordered, |d| d.cloud_extended_timeout_s.as_ref()),
             asc,
             mode,
         ),
-        asr_rules: fold_map_graded(&builtin_asr_rules(), builtin, &asr_rule_layers, Ord::cmp, mode),
+        asr_rules: fold_map_graded(&builtins.asr_rules, builtin, &asr_rule_layers, Ord::cmp, mode),
         asr_exclusions: fold_set(
             &collect_set(ordered, |d| d.asr_exclusions.as_ref()),
             SetGrowth::LargerIsWeaker,
@@ -405,34 +566,34 @@ fn fold_defender_settings(
             mode,
         )?,
         remove_unlisted_exclusions: fold_graded(
-            Toggle::Off,
+            builtins.remove_unlisted_exclusions,
             builtin,
             &collect_scalar(ordered, |d| d.remove_unlisted_exclusions.as_ref()),
             Ord::cmp,
             mode,
         ),
         server_primary_antivirus: fold_choice(
-            ServerPrimaryAntivirus::Undeclared,
+            builtins.server_primary_antivirus,
             builtin,
             &collect_scalar(ordered, |d| d.server_primary_antivirus.as_ref()),
             mode,
         ),
         expect_tamper_protection: fold_graded(
-            Toggle::On,
+            builtins.expect_tamper_protection,
             builtin,
             &collect_scalar(ordered, |d| d.expect_tamper_protection.as_ref()),
             Ord::cmp,
             mode,
         ),
         signature_max_age_hours: fold_graded(
-            SIGNATURE_MAX_AGE_BUILTIN_HOURS,
+            builtins.signature_max_age_hours,
             builtin,
             &collect_scalar(ordered, |d| d.signature_max_age_hours.as_ref()),
             desc,
             mode,
         ),
         drift_interval_minutes: fold_graded(
-            DRIFT_INTERVAL_BUILTIN_MINUTES,
+            builtins.drift_interval_minutes,
             builtin,
             &collect_scalar(ordered, |d| d.drift_interval_minutes.as_ref()),
             desc,

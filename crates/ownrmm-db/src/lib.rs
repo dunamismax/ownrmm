@@ -83,8 +83,9 @@ pub use migrate::{
 pub use platform::PlatformTx;
 pub use policy::{
     CascadeLayerRow, CommitPolicyReportInput, CommitPolicyReportOutcome, CompiledPolicyRow, DevicePolicyCascade,
-    DevicePolicyDeliveryState, PolicyTarget, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, SaveCompiledPolicyInput,
-    SaveCompiledPolicyOutcome, StoredComplianceSetting, StoredPolicyReport, TagCascadeLayerRow,
+    DevicePolicyDeliveryState, PolicyCompileLimitDetail, PolicyTarget, RecompileDeviceCheck, RecordHelloPolicyOutcome,
+    RecordPolicyAckOutcome, SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, StoredComplianceSetting,
+    StoredPolicyReport, TagCascadeLayerRow,
 };
 pub use policy_authoring::{
     ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DevicePlacementRow, GlobalPolicyRow, GlobalPolicySnapshot,

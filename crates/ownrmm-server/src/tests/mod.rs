@@ -26,6 +26,7 @@ mod passkeys;
 mod permissions;
 mod policy;
 mod policy_authoring;
+mod policy_recompile;
 mod revoke_archive;
 mod signin;
 mod sites_tokens;

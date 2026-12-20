@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.revoked_at IS NOT NULL AS \"revoked!\",\n                      d.policy_lease_until IS NOT NULL AS \"has_lease!\",\n                      s.global_policy_version AS \"global_policy_version!\",\n                      s.builtin_policy_version AS \"builtin_policy_version!\",\n                      EXISTS (\n                          SELECT 1 FROM app.compiled_policies AS c\n                          WHERE c.tenant_id = d.tenant_id\n                            AND c.device_id = d.id\n                            AND c.global_policy_version >= s.global_policy_version\n                            AND c.builtin_policy_version >= s.builtin_policy_version\n                      ) AS \"compiled_current!\"\n               FROM app.devices AS d\n               CROSS JOIN app.platform_state AS s\n               WHERE d.tenant_id = $1 AND d.id = $2 AND s.singleton\n               FOR NO KEY UPDATE OF d",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "has_lease!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "global_policy_version!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "builtin_policy_version!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "builtin_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "compiled_current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "98ba82dd742273ac1e682f01c68df39c352708cc0da98fbd094a5d48764a757f"
+}

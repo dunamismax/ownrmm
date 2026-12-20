@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                 SELECT a.id\n                 FROM app.alerts AS a\n                 WHERE a.tenant_id = $1\n                   AND a.kind = 'policy_compile_limit'\n                   AND a.state <> 'resolved'\n                   AND a.device_id = ANY($2)\n                 ORDER BY a.id ASC\n                 FOR UPDATE OF a\n             )\n             UPDATE app.alerts AS a\n             SET state = 'resolved',\n                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 notify_due_at = NULL,\n                 lease_until = NULL\n             FROM targets\n             WHERE a.tenant_id = $1 AND a.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f10fb4279f28cf2a097f3e9525a8ab79ef8a1c5ff93549509d11d5d36d3ca35f"
+}

@@ -20,8 +20,9 @@ pub use applicability::{
     WINDOWS_10_1903_BUILD, WINDOWS_1809_BUILD, WindowsRole, evaluate_defender_applicability,
 };
 pub use defender::{
-    CompiledPolicy, DefenderCompileInput, DefenderLayer, compile_defender, compile_defender_unblocked,
-    compile_for_device,
+    CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, compile_defender,
+    compile_defender_unblocked, compile_defender_unblocked_with_builtins, compile_defender_with_builtins,
+    compile_for_device, compile_for_device_with_builtins,
 };
 pub use diff::{
     ASR_WARN_MIN_ENGINE, ASR_WARN_MIN_PLATFORM, AgentAddedExclusion, ComplianceDetail, ComplianceState,
@@ -34,9 +35,10 @@ pub use diff::{
 pub use fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
 pub use weaken::{
     DeviceComparison, DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind,
-    WeakeningPass, WeakeningReport, compare_defender_device, compare_defender_device_with_output,
-    compare_defender_empty_target, compare_defender_fleet, compare_defender_global_policy, compare_defender_settings,
-    compare_defender_target_with_output,
+    WeakeningPass, WeakeningReport, compare_defender_device, compare_defender_device_with_builtins,
+    compare_defender_device_with_output, compare_defender_empty_target, compare_defender_fleet,
+    compare_defender_global_policy, compare_defender_global_policy_with_builtins, compare_defender_settings,
+    compare_defender_target_with_builtins, compare_defender_target_with_output,
 };
 
 /// Why compiling a policy cascade failed (`MT-51`, `MT-52`, `MT-55`, `PR-92`, `PR-168` to `PR-170`).
@@ -51,8 +53,10 @@ pub enum CompileError {
     },
     /// A layer's provenance violated `PR-168` (or tried to pass `PolicyLevel::Builtin` as an assigned layer).
     InvalidLayerSource(DecodeError),
-    /// `builtin_version` was 0 or exceeded `2^53 - 1`.
+    /// `builtin_version` was 0, exceeded `2^53 - 1`, or did not match `DefenderBuiltins::version`.
     InvalidBuiltinVersion,
+    /// A [`DefenderBuiltins`] baseline failed `PR-170` validation (`MT-121`).
+    InvalidBuiltins,
     /// Two layers occupied the same non-tag cascade level (`MT-51`).
     DuplicateLevel(PolicyLevel),
     /// Two tag layers shared the same `tag_priority` (`MT-52`).
@@ -85,6 +89,7 @@ impl fmt::Display for CompileError {
             }
             Self::InvalidLayerSource(error) => write!(f, "invalid policy layer source: {error}"),
             Self::InvalidBuiltinVersion => write!(f, "invalid built-in policy version"),
+            Self::InvalidBuiltins => write!(f, "invalid built-in policy defaults"),
             Self::DuplicateLevel(level) => write!(f, "duplicate policy assignment at level {}", level.as_str()),
             Self::DuplicateTagPriority(priority) => write!(f, "duplicate tag priority {priority}"),
             Self::DuplicateTagId(tag_id) => write!(f, "duplicate tag assignment for {tag_id}"),

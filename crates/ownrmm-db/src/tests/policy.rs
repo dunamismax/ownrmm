@@ -876,3 +876,163 @@ fn mt_119_global_policy_place_1_and_place_7_lock_order() {
         database.destroy().await;
     });
 }
+
+#[test]
+fn mt_121_mt_122_mt_123_builtin_sync_monotonic_save_recompile_check_and_limit_alerts() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let tenant_a = id(&fixture_id(1, 1));
+        let dev_a = id(&fixture_id(1, 6));
+        sqlx::query("DELETE FROM app.compiled_policies WHERE tenant_id = $1::uuid AND device_id = $2::uuid")
+            .bind(tenant_a.as_str())
+            .bind(dev_a.as_str())
+            .execute(&mut admin)
+            .await
+            .expect("clear seeded compiled policy");
+        let db = Db::connect(&database.web_url(), 2).await.expect("connect web");
+        let scope_a = TenantScope::for_device(&db, &dev_a).await.expect("scope").expect("device scope");
+
+        // MT-121.2: sync_builtin_policy_version refuses 0, raises monotonically with GREATEST, and never downgrades.
+        assert_eq!(
+            crate::cross_tenant::sync_builtin_policy_version(&db, 0).await.expect_err("0 refused").kind(),
+            ErrorKind::Invalid
+        );
+        assert_eq!(crate::cross_tenant::builtin_policy_version(&db).await.expect("read v1"), 1);
+        assert_eq!(crate::cross_tenant::sync_builtin_policy_version(&db, 3).await.expect("sync 3"), 3);
+        assert_eq!(crate::cross_tenant::sync_builtin_policy_version(&db, 2).await.expect("no downgrade"), 3);
+        assert_eq!(crate::cross_tenant::builtin_policy_version(&db).await.expect("still 3"), 3);
+
+        // MT-122.3: save_compiled_policy enforces monotonic (global_policy_version, builtin_policy_version).
+        let mut tx = scope_a.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        assert!(matches!(
+            tx.lock_device_for_recompile(&dev_a).await.expect("due"),
+            crate::RecompileDeviceCheck::Due { global_policy_version: 0, builtin_policy_version: 3 }
+        ));
+        let doc1 = br#"{"format_version":1}"#;
+        let saved = tx
+            .save_compiled_policy(&SaveCompiledPolicyInput {
+                row_id: new_id(501),
+                device_id: dev_a.clone(),
+                sha256: [0x11; 32],
+                document: doc1,
+                unsupported_families: &[],
+                global_policy_version: 2,
+                builtin_policy_version: 3,
+                compiled_ms: T0,
+            })
+            .await
+            .expect("save initial");
+        assert_eq!(saved.version, 1);
+        tx.commit().await.expect("commit");
+
+        // Regression on global_policy_version (1 < 2) or builtin_policy_version (2 < 3) is refused with Invalid.
+        for (gv, bv) in [(1, 3), (2, 2)] {
+            let mut tx = scope_a.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            let _ = tx.lock_device_for_recompile(&dev_a).await.expect("check");
+            let err = tx
+                .save_compiled_policy(&SaveCompiledPolicyInput {
+                    row_id: new_id(502),
+                    device_id: dev_a.clone(),
+                    sha256: [0x22; 32],
+                    document: doc1,
+                    unsupported_families: &[],
+                    global_policy_version: gv,
+                    builtin_policy_version: bv,
+                    compiled_ms: T0 + 1,
+                })
+                .await
+                .expect_err("must refuse version regression");
+            assert_eq!(err.kind(), ErrorKind::Invalid);
+            let _ = tx.rollback().await;
+        }
+
+        // MT-122.3: AlreadyCurrent check + clear_device_policy_lease.
+        let mut tx = scope_a.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        assert!(matches!(
+            tx.lock_device_for_recompile(&dev_a).await.expect("current"),
+            crate::RecompileDeviceCheck::AlreadyCurrent { has_lease: false, .. }
+        ));
+        tx.set_device_policy_lease(&dev_a).await.expect("set lease");
+        tx.commit().await.expect("commit lease");
+
+        let mut tx = scope_a.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        assert!(matches!(
+            tx.lock_device_for_recompile(&dev_a).await.expect("current with lease"),
+            crate::RecompileDeviceCheck::AlreadyCurrent { has_lease: true, .. }
+        ));
+        tx.clear_device_policy_lease(&dev_a).await.expect("clear lease");
+        tx.commit().await.expect("commit clear");
+
+        // MT-123: policy_compile_limit alert upsert deduplication, notify_due_at preservation, and batch resolution.
+        let detail_set = crate::PolicyCompileLimitDetail::SetLimitExceeded {
+            family: DEFENDER_FAMILY.to_owned(),
+            setting: "exclusion_paths".to_owned(),
+            count: 70,
+            limit: 64,
+            global_policy_version: 2,
+            builtin_policy_version: 3,
+        };
+        let mut tx = scope_a.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        let _ = tx.lock_device_for_recompile(&dev_a).await.expect("lock dev");
+        assert!(tx.record_policy_compile_limit_alert(&new_id(510), &dev_a, &detail_set, T0 + 100).await.expect("open"));
+        tx.commit().await.expect("commit open alert");
+
+        let detail_doc = crate::PolicyCompileLimitDetail::DocumentTooLarge {
+            limit: 262_144,
+            global_policy_version: 3,
+            builtin_policy_version: 3,
+        };
+        let mut tx = scope_a.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        let _ = tx.lock_device_for_recompile(&dev_a).await.expect("lock dev");
+        assert!(
+            !tx.record_policy_compile_limit_alert(&new_id(511), &dev_a, &detail_doc, T0 + 200).await.expect("dedup")
+        );
+        tx.commit().await.expect("commit dedup alert");
+
+        let (occurrences, notify_ms, detail_text): (i32, Option<i64>, String) = sqlx::query_as(
+            "SELECT occurrences, (extract(epoch FROM notify_due_at) * 1000)::bigint, detail::text
+             FROM app.alerts
+             WHERE tenant_id = $1::uuid AND kind = 'policy_compile_limit'",
+        )
+        .bind(tenant_a.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("read alert");
+        assert_eq!(occurrences, 2);
+        assert_eq!(notify_ms, Some((T0 + 100) as i64), "notify_due_at stays at initial open timestamp");
+        assert!(detail_text.contains("\"document_too_large\""));
+        assert!(!detail_text.contains("\"family\""));
+
+        // Batch resolution resolves open alert and clears notify_due_at + lease_until.
+        let mut tx = scope_a.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("lock"), Some(false));
+        assert_eq!(
+            tx.resolve_policy_compile_limit_alerts(std::slice::from_ref(&dev_a), T0 + 300).await.expect("resolve"),
+            1
+        );
+        tx.commit().await.expect("commit resolve");
+
+        let (state, notify_after, lease_after): (String, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT state, (extract(epoch FROM notify_due_at) * 1000)::bigint,
+                    (extract(epoch FROM lease_until) * 1000)::bigint
+             FROM app.alerts
+             WHERE tenant_id = $1::uuid AND kind = 'policy_compile_limit'",
+        )
+        .bind(tenant_a.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("read resolved alert");
+        assert_eq!(state, "resolved");
+        assert_eq!(notify_after, None);
+        assert_eq!(lease_after, None);
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

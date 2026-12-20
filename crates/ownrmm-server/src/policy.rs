@@ -3,10 +3,13 @@
 //! `MT-50` to `MT-63`, `MT-86`, `MT-95`, `MT-113` to `MT-115`).
 
 use ownrmm_db::{
-    DevicePolicyCascade, DevicePolicyDeliveryState, Error as DbError, Hold, PolicyTarget, SaveCompiledPolicyInput,
-    SaveCompiledPolicyOutcome, TenantScope, TenantTx,
+    DevicePolicyCascade, DevicePolicyDeliveryState, Error as DbError, Hold, PolicyCompileLimitDetail, PolicyTarget,
+    SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, TenantScope, TenantTx,
 };
-use ownrmm_policy::{CompileError, CompiledPolicy, DefenderCompileInput, DefenderLayer, compile_for_device};
+use ownrmm_policy::{
+    CompileError, CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer,
+    compile_for_device_with_builtins,
+};
 use ownrmm_proto::channel::PolicySet;
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex};
 use ownrmm_proto::json::{self, Value};
@@ -26,6 +29,14 @@ pub enum PolicyServiceError {
     InvalidStoredDocument,
     /// `ownrmm-policy` rejected the cascade (`MT-51`, `MT-52`, `MT-55`, `PR-92`).
     Compile(CompileError),
+    /// `app.platform_state.builtin_policy_version` did not match the running server's `DefenderBuiltins::version`
+    /// (`MT-121.3`).
+    BuiltinVersionMismatch {
+        /// Version stored in `app.platform_state.builtin_policy_version`.
+        db_version: u64,
+        /// Version compiled into this running server binary.
+        server_version: u64,
+    },
     /// Tenant does not exist or is archived (`MT-7`).
     TenantArchived,
     /// Operating system random source failed while generating row identifiers.
@@ -72,17 +83,76 @@ pub struct PolicyMutationSummary {
     pub changed_devices: Vec<Id>,
 }
 
-/// Compiles one device's effective policy from raw database cascade inputs (`MT-50` to `MT-62`, `PR-95`,
-/// `PR-168` to `PR-172`).
+/// Result of compiling and persisting one device's effective policy (`MT-62`, `MT-123.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileSaveResult {
+    /// Stored per-device document version and hash-changed flag.
+    pub saved: SaveCompiledPolicyOutcome,
+    /// `true` iff `"defender"` was compiled into `families` (not omitted into `unsupported_families`, `MT-123.2`).
+    pub defender_compiled: bool,
+}
+
+/// Maps `MT-55` (`SetLimitExceeded`) or `PR-92` (`DocumentTooLarge`) compile errors into a structured
+/// `policy_compile_limit` alert detail (`MT-123.1`, `PR-144`). Returns `None` for any other error.
+#[must_use]
+pub fn limit_detail_from_compile_error(
+    err: &CompileError,
+    global_policy_version: u64,
+    builtin_policy_version: u64,
+) -> Option<PolicyCompileLimitDetail> {
+    match err {
+        CompileError::SetLimitExceeded { family, setting, count, limit } => {
+            Some(PolicyCompileLimitDetail::SetLimitExceeded {
+                family: (*family).to_owned(),
+                setting: (*setting).to_owned(),
+                count: *count,
+                limit: *limit,
+                global_policy_version,
+                builtin_policy_version,
+            })
+        }
+        CompileError::DocumentTooLarge { limit } => Some(PolicyCompileLimitDetail::DocumentTooLarge {
+            limit: *limit,
+            global_policy_version,
+            builtin_policy_version,
+        }),
+        _ => None,
+    }
+}
+
+/// Compiles one device's effective policy from raw database cascade inputs using [`DefenderBuiltins::v1`]
+/// (`MT-50` to `MT-62`, `PR-95`, `PR-168` to `PR-172`).
 ///
 /// # Errors
 ///
-/// [`PolicyServiceError::InvalidStoredDocument`] if a stored source policy document fails `PR-170`, or
-/// [`PolicyServiceError::Compile`] if folding hits a set/document limit or cascade invariant error.
+/// [`PolicyServiceError::InvalidStoredDocument`], [`PolicyServiceError::BuiltinVersionMismatch`], or
+/// [`PolicyServiceError::Compile`].
 pub fn compile_from_cascade(
     cascade: &DevicePolicyCascade,
     tenant_id: &Id,
 ) -> Result<CompiledDeviceOutput, PolicyServiceError> {
+    compile_from_cascade_with_builtins(cascade, tenant_id, &DefenderBuiltins::v1())
+}
+
+/// Compiles one device's effective policy from raw database cascade inputs against `builtins` (`MT-50` to
+/// `MT-62`, `MT-121`, `PR-95`, `PR-168` to `PR-172`).
+///
+/// # Errors
+///
+/// [`PolicyServiceError::BuiltinVersionMismatch`] if `cascade.builtin_policy_version != builtins.version`,
+/// [`PolicyServiceError::InvalidStoredDocument`] if a stored source policy document fails `PR-170`, or
+/// [`PolicyServiceError::Compile`] if folding hits a set/document limit or cascade invariant error.
+pub fn compile_from_cascade_with_builtins(
+    cascade: &DevicePolicyCascade,
+    tenant_id: &Id,
+    builtins: &DefenderBuiltins,
+) -> Result<CompiledDeviceOutput, PolicyServiceError> {
+    if cascade.builtin_policy_version != builtins.version {
+        return Err(PolicyServiceError::BuiltinVersionMismatch {
+            db_version: cascade.builtin_policy_version,
+            server_version: builtins.version,
+        });
+    }
     let mut layers = Vec::new();
     if let Some(layer) = &cascade.global_defender {
         let doc = DefenderPolicyDocument::decode(layer.document_json.as_bytes())
@@ -121,12 +191,9 @@ pub fn compile_from_cascade(
         layers.push(DefenderLayer::device(&cascade.device_id, layer.policy_id.clone(), layer.policy_version, doc));
     }
 
-    let input = DefenderCompileInput {
-        device_id: cascade.device_id.clone(),
-        builtin_version: cascade.builtin_policy_version,
-        layers,
-    };
-    let compiled = compile_for_device(&input, &cascade.policy_schemas)?;
+    let input =
+        DefenderCompileInput { device_id: cascade.device_id.clone(), builtin_version: builtins.version, layers };
+    let compiled = compile_for_device_with_builtins(&input, &cascade.policy_schemas, builtins)?;
 
     let mut unsupported_families = Vec::new();
     if !compiled.document.families.contains_key(DEFENDER_FAMILY) {
@@ -137,26 +204,45 @@ pub fn compile_from_cascade(
         compiled,
         unsupported_families,
         global_policy_version: cascade.global_policy_version,
-        builtin_policy_version: cascade.builtin_policy_version,
+        builtin_policy_version: builtins.version,
     })
 }
 
-/// Loads one already-locked device's cascade inside `tx`, compiles it, and persists `app.compiled_policies`
-/// (`MT-62`, `MT-114` item 1 & 2, `PR-175` item 2).
+/// Loads one already-locked device's cascade inside `tx`, compiles it with [`DefenderBuiltins::v1`], and
+/// persists `app.compiled_policies` (`MT-62`, `MT-114` item 1 & 2, `PR-175` item 2).
 ///
 /// # Errors
 ///
-/// [`PolicyServiceError`] on DB, decode, compile, or entropy failure.
+/// [`PolicyServiceError`] on DB, version mismatch, decode, compile, or entropy failure.
 pub async fn compile_and_save_device(
     tx: &mut TenantTx,
     tenant_id: &Id,
     device_id: &Id,
     now_ms: u64,
 ) -> Result<Option<SaveCompiledPolicyOutcome>, PolicyServiceError> {
+    Ok(compile_and_save_device_with_builtins(tx, tenant_id, device_id, now_ms, &DefenderBuiltins::v1())
+        .await?
+        .map(|r| r.saved))
+}
+
+/// Loads one already-locked device's cascade inside `tx`, compiles it against `builtins`, and persists
+/// `app.compiled_policies` (`MT-62`, `MT-114`, `MT-121`, `MT-123`).
+///
+/// # Errors
+///
+/// [`PolicyServiceError`] on DB, version mismatch, decode, compile, or entropy failure.
+pub async fn compile_and_save_device_with_builtins(
+    tx: &mut TenantTx,
+    tenant_id: &Id,
+    device_id: &Id,
+    now_ms: u64,
+    builtins: &DefenderBuiltins,
+) -> Result<Option<CompileSaveResult>, PolicyServiceError> {
     let Some(cascade) = tx.load_device_policy_cascade(device_id).await? else {
         return Ok(None);
     };
-    let output = compile_from_cascade(&cascade, tenant_id)?;
+    let output = compile_from_cascade_with_builtins(&cascade, tenant_id, builtins)?;
+    let defender_compiled = !output.unsupported_families.iter().any(|f| f == DEFENDER_FAMILY);
     let row_id = new_id()?;
     let saved = tx
         .save_compiled_policy(&SaveCompiledPolicyInput {
@@ -170,7 +256,7 @@ pub async fn compile_and_save_device(
             compiled_ms: now_ms,
         })
         .await?;
-    Ok(Some(saved))
+    Ok(Some(CompileSaveResult { saved, defender_compiled }))
 }
 
 /// Assigns a policy to `target`, compiles every affected active device in `MT-114` item 2 lock order, commits,
@@ -207,13 +293,20 @@ pub(crate) async fn assign_policy_and_compile(
     tx.assign_policy(&assignment_id, policy_id, family, target, assigned_by, now_ms).await?;
 
     let mut changed_devices = Vec::new();
+    let mut defender_compiled_devices = Vec::new();
     for device_id in &device_ids {
-        if let Some(saved) = compile_and_save_device(&mut tx, scope.tenant(), device_id, now_ms).await?
-            && saved.hash_changed
+        if let Some(res) =
+            compile_and_save_device_with_builtins(&mut tx, scope.tenant(), device_id, now_ms, &state.builtins).await?
         {
-            changed_devices.push(device_id.clone());
+            if res.saved.hash_changed {
+                changed_devices.push(device_id.clone());
+            }
+            if res.defender_compiled {
+                defender_compiled_devices.push(device_id.clone());
+            }
         }
     }
+    tx.resolve_policy_compile_limit_alerts(&defender_compiled_devices, now_ms).await?;
     tx.commit().await?;
 
     // MT-115: non-blocking post-commit live wakeup.
@@ -261,13 +354,20 @@ pub(crate) async fn update_policy_and_compile(
     };
 
     let mut changed_devices = Vec::new();
+    let mut defender_compiled_devices = Vec::new();
     for device_id in &device_ids {
-        if let Some(saved) = compile_and_save_device(&mut tx, scope.tenant(), device_id, now_ms).await?
-            && saved.hash_changed
+        if let Some(res) =
+            compile_and_save_device_with_builtins(&mut tx, scope.tenant(), device_id, now_ms, &state.builtins).await?
         {
-            changed_devices.push(device_id.clone());
+            if res.saved.hash_changed {
+                changed_devices.push(device_id.clone());
+            }
+            if res.defender_compiled {
+                defender_compiled_devices.push(device_id.clone());
+            }
         }
     }
+    tx.resolve_policy_compile_limit_alerts(&defender_compiled_devices, now_ms).await?;
     tx.commit().await?;
 
     for device_id in &changed_devices {

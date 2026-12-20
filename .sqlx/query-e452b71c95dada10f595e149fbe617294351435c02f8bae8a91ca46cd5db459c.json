@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n             SET policy_lease_until = now() + interval '5 minutes'\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e452b71c95dada10f595e149fbe617294351435c02f8bae8a91ca46cd5db459c"
+}

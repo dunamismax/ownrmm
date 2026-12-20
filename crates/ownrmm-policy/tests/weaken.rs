@@ -885,3 +885,82 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn mt_121_df_61_defender_builtins_validation_provenance_and_global_weakening() {
+    use ownrmm_policy::{
+        CompileError, DefenderBuiltins, compare_defender_global_policy_with_builtins, compile_defender_with_builtins,
+    };
+    use ownrmm_proto::policy::{CompiledFamily, PolicyLevel, PolicyValue};
+
+    // Validation catches version 0, out-of-range integer defaults, missing ASR rule, and unsupported `warn`.
+    let mut bad_ver = DefenderBuiltins::v1();
+    bad_ver.version = 0;
+    assert_eq!(bad_ver.validate(), Err(CompileError::InvalidBuiltinVersion));
+
+    let mut bad_sig = DefenderBuiltins::v1();
+    bad_sig.signature_max_age_hours = 11;
+    assert_eq!(bad_sig.validate(), Err(CompileError::InvalidBuiltins));
+
+    let mut bad_asr_missing = DefenderBuiltins::v1();
+    let first_guid = bad_asr_missing.asr_rules.keys().next().expect("guid").clone();
+    bad_asr_missing.asr_rules.remove(&first_guid);
+    assert_eq!(bad_asr_missing.validate(), Err(CompileError::InvalidBuiltins));
+
+    let mut bad_warn = DefenderBuiltins::v1();
+    let no_warn_guid = Id::parse(ASR_RULES.iter().find(|r| !r.supports_warn).expect("rule 2/11").guid).expect("guid");
+    bad_warn.asr_rules.insert(no_warn_guid, AsrRuleMode::Warn);
+    assert_eq!(bad_warn.validate(), Err(CompileError::InvalidBuiltins));
+
+    // Upgraded built-ins v2: network_protection = block, signature_max_age_hours = 24.
+    let mut v2 = DefenderBuiltins::v1();
+    v2.version = 2;
+    v2.network_protection = ProtectionMode::Block;
+    v2.signature_max_age_hours = 24;
+    v2.validate().expect("v2 valid");
+
+    // Mismatched input.builtin_version vs builtins.version is refused (`MT-121.1`).
+    let dev = id(0x42);
+    let mismatched = DefenderCompileInput { device_id: dev.clone(), builtin_version: 1, layers: vec![] };
+    assert_eq!(compile_defender_with_builtins(&mismatched, &v2), Err(CompileError::InvalidBuiltinVersion));
+
+    // Compiled document preserves DF-61 `builtin` floor provenance at `policy_version = 2`.
+    let input_v1 = DefenderCompileInput { device_id: dev.clone(), builtin_version: 1, layers: vec![] };
+    let input_v2 = DefenderCompileInput { device_id: dev, builtin_version: 2, layers: vec![] };
+    let compiled_v1 = compile_defender_with_builtins(&input_v1, &DefenderBuiltins::v1()).expect("v1");
+    let compiled_v2 = compile_defender_with_builtins(&input_v2, &v2).expect("v2");
+    assert_ne!(compiled_v1.sha256, compiled_v2.sha256);
+
+    let CompiledFamily::Defender { settings, .. } = compiled_v2.document.families.get("defender").expect("defender");
+    assert_eq!(settings.network_protection.value, PolicyValue::Known(ProtectionMode::Block));
+    assert_eq!(settings.network_protection.source.level, PolicyLevel::Builtin);
+    assert_eq!(settings.network_protection.source.policy_version, 2);
+    assert_eq!(settings.signature_max_age_hours.value, PolicyValue::Known(24));
+    assert_eq!(settings.signature_max_age_hours.source.level, PolicyLevel::Builtin);
+    assert_eq!(settings.signature_max_age_hours.source.policy_version, 2);
+
+    // Global policy weakening judgement uses `v2`: setting `signature_max_age_hours = 36` (stronger than v1's 48,
+    // weaker than v2's 24) MUST be flagged as `ValueWeakened` under v2, and `network_protection = block`
+    // (stronger than v1's audit, equal to v2's block) MUST be flagged as `BuiltinFloorToExplicit` under v2!
+    let doc = DefenderPolicyDocument {
+        network_protection: Some(ScalarOverride { value: ProtectionMode::Block, locked: false }),
+        signature_max_age_hours: Some(ScalarOverride { value: 36, locked: false }),
+        ..Default::default()
+    };
+    let rep_v1 = compare_defender_global_policy_with_builtins(None, Some(&doc), &DefenderBuiltins::v1()).expect("v1");
+    assert!(!rep_v1.is_weakening(), "under v1, block > audit and 36h < 48h are tightenings");
+    let rep_v2 = compare_defender_global_policy_with_builtins(None, Some(&doc), &v2).expect("v2");
+    assert!(rep_v2.is_weakening(), "under v2, block == builtin (DF-61) and 36h > 24h weaken");
+    assert!(
+        rep_v2
+            .findings
+            .iter()
+            .any(|f| f.setting == "network_protection" && f.kind == WeakeningKind::BuiltinFloorToExplicit)
+    );
+    assert!(
+        rep_v2
+            .findings
+            .iter()
+            .any(|f| f.setting == "signature_max_age_hours" && f.kind == WeakeningKind::ValueWeakened)
+    );
+}

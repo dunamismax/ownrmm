@@ -96,6 +96,42 @@ pub async fn take_presence_epoch(db: &Db) -> Result<u64, Error> {
     convert::unsigned(epoch)
 }
 
+/// MT-86, MT-121: monotonically advances `app.platform_state.builtin_policy_version` to at least `version`
+/// (`GREATEST(builtin_policy_version, $1)`) at active server startup, and returns the resulting stored version.
+/// Never downgrades the database row if an older binary starts against a newer database.
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] when `version` is `0` or exceeds `2^53 - 1`, or a database error.
+pub async fn sync_builtin_policy_version(db: &Db, version: u64) -> Result<u64, Error> {
+    if version == 0 {
+        return Err(Error::new(ErrorKind::Invalid, "builtin policy version must be at least 1"));
+    }
+    let stored = sqlx::query_scalar!(
+        "UPDATE app.platform_state
+         SET builtin_policy_version = GREATEST(builtin_policy_version, $1)
+         WHERE singleton
+         RETURNING builtin_policy_version",
+        convert::ms(version)?,
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    convert::unsigned(stored)
+}
+
+/// MT-121: read-only lookup of `app.platform_state.builtin_policy_version` (used by `ServerMode::Candidate`
+/// readiness checks so candidate mode never writes to PostgreSQL).
+///
+/// # Errors
+///
+/// A database error.
+pub async fn builtin_policy_version(db: &Db) -> Result<u64, Error> {
+    let stored = sqlx::query_scalar!("SELECT builtin_policy_version FROM app.platform_state WHERE singleton")
+        .fetch_one(&db.pool)
+        .await?;
+    convert::unsigned(stored)
+}
+
 /// One device's presence, from the server's own record of authenticated connections (MT-40).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Presence {

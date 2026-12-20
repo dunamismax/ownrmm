@@ -14,9 +14,9 @@ use ownrmm_db::{
     PolicyRow, PolicyTarget, SaveCompiledPolicyInput, TagRow, TenantDefenderState, UpdatedPolicy, UpdatedTag,
 };
 use ownrmm_policy::{
-    CompileError, CompiledPolicy, DefenderCompileInput, DefenderLayer, IMAGINED_DEVICE_ID_BYTES, WeakeningKind,
-    WeakeningPass, compare_defender_device_with_output, compare_defender_global_policy,
-    compare_defender_target_with_output, compile_defender, compile_for_device,
+    CompileError, CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, IMAGINED_DEVICE_ID_BYTES,
+    WeakeningKind, WeakeningPass, compare_defender_device_with_builtins, compare_defender_global_policy_with_builtins,
+    compare_defender_target_with_builtins, compile_defender_with_builtins, compile_for_device_with_builtins,
 };
 use ownrmm_proto::api::{
     ApiPolicyTarget, AssignPolicyRequest, CreatePolicyRequest, CreateTagRequest, DeviceEffectivePolicy,
@@ -277,15 +277,44 @@ fn check_optional_revisions(
 
 // ------------------------------------------------------------------- shared cascade simulation engine
 
+/// Enforces `MT-121.3` fail-closed exact built-in version match on every operator compile, preview, and
+/// weakening-judgement path (`503 unavailable` when `db_builtin_version != server.builtins.version`).
+fn check_builtin_version(state: &Shared, db_builtin_version: u64) -> Result<(), Refusal> {
+    if db_builtin_version == state.builtins.version {
+        return Ok(());
+    }
+    if db_builtin_version < state.builtins.version {
+        state.recompiler.request_sweep();
+        state.log.warn(
+            "policy_builtin_version_unsynced",
+            &[
+                ("db_version", crate::log::Value::Number(db_builtin_version)),
+                ("server_version", crate::log::Value::Number(state.builtins.version)),
+            ],
+        );
+    } else {
+        state.log.error(
+            "policy_builtin_version_ahead",
+            &[
+                ("db_version", crate::log::Value::Number(db_builtin_version)),
+                ("server_version", crate::log::Value::Number(state.builtins.version)),
+            ],
+        );
+    }
+    Err(Refusal::Unavailable)
+}
+
 #[derive(Clone)]
 struct ParsedGlobalSnapshot {
     global_policy_version: u64,
     builtin_policy_version: u64,
+    builtins: DefenderBuiltins,
     defender: Option<(Id, u64, DefenderPolicyDocument)>,
 }
 
 impl ParsedGlobalSnapshot {
-    fn from_raw(raw: &GlobalPolicySnapshot) -> Result<Self, Refusal> {
+    fn from_raw(state: &Shared, raw: &GlobalPolicySnapshot) -> Result<Self, Refusal> {
+        check_builtin_version(state, raw.builtin_policy_version)?;
         let defender = match &raw.policy {
             Some(row) => Some((row.id.clone(), row.version, parse_stored_defender(&row.document_json)?)),
             None => None,
@@ -293,6 +322,7 @@ impl ParsedGlobalSnapshot {
         Ok(Self {
             global_policy_version: raw.global_policy_version,
             builtin_policy_version: raw.builtin_policy_version,
+            builtins: state.builtins.clone(),
             defender,
         })
     }
@@ -474,7 +504,8 @@ fn evaluate_tenant_change(
         let after_input =
             after_state.build_device_input(tenant_id, global, &dev.device_id, after_site, after_ring, after_tags);
 
-        let cmp = compare_defender_device_with_output(&before_input, &after_input).map_err(map_compile_err)?;
+        let cmp = compare_defender_device_with_builtins(&before_input, &after_input, &global.builtins)
+            .map_err(map_compile_err)?;
         let hash_changed = cmp.before_sha256.as_ref() != Some(&cmp.after.sha256);
         let weakens = cmp.report.is_weakening();
         if hash_changed {
@@ -505,7 +536,8 @@ fn evaluate_tenant_change(
                 sample_devices_truncated = true;
             }
         } else {
-            let compiled = compile_for_device(&after_input, &dev.policy_schemas).map_err(map_compile_err)?;
+            let compiled = compile_for_device_with_builtins(&after_input, &dev.policy_schemas, &global.builtins)
+                .map_err(map_compile_err)?;
             let mut unsupported_families = Vec::new();
             if !compiled.document.families.contains_key(DEFENDER_FAMILY) {
                 unsupported_families.push(DEFENDER_FAMILY.to_owned());
@@ -542,13 +574,8 @@ fn evaluate_tenant_change(
         }
         let (before_dev_id, before_layers) = before_state.build_target_layers(tenant_id, global, &target);
         let (_after_dev_id, after_layers) = after_state.build_target_layers(tenant_id, global, &target);
-        let cmp = compare_defender_target_with_output(
-            before_dev_id,
-            before_layers,
-            after_layers,
-            global.builtin_policy_version,
-        )
-        .map_err(map_compile_err)?;
+        let cmp = compare_defender_target_with_builtins(before_dev_id, before_layers, after_layers, &global.builtins)
+            .map_err(map_compile_err)?;
         let hash_changed = cmp.before_sha256.as_ref() != Some(&cmp.after.sha256);
         let weakens = cmp.report.is_weakening();
         if empty_scope {
@@ -620,6 +647,7 @@ async fn persist_delivery_compiles(
 ) -> Result<(u64, Vec<Id>, Option<(u64, String)>), Refusal> {
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut changed_devices = Vec::new();
+    let mut defender_compiled_devices = Vec::new();
     let mut last_saved = None;
     for item in compiles {
         let row_id = new_id().map_err(|_| Refusal::Internal)?;
@@ -639,8 +667,14 @@ async fn persist_delivery_compiles(
         if saved.hash_changed {
             changed_devices.push(item.device_id.clone());
         }
+        if !item.unsupported_families.iter().any(|f| f == DEFENDER_FAMILY) {
+            defender_compiled_devices.push(item.device_id.clone());
+        }
         last_saved = Some((saved.version, item.compiled.sha256.to_string()));
     }
+    // MT-119, MT-123.2: single ascending-ID batch resolution at Place::Alert strictly AFTER all
+    // Place::CompiledPolicy upserts complete and before TenantHead (place 14).
+    tx.resolve_policy_compile_limit_alerts(&defender_compiled_devices, now_ms).await.map_err(failed)?;
     let compiled_count = u64::try_from(compiles.len()).unwrap_or(u64::MAX);
     Ok((compiled_count, changed_devices, last_saved))
 }
@@ -827,7 +861,7 @@ async fn try_update_policy(
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
     let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
     let existing = raw_tenant.policies.get(&policy_id).cloned().ok_or(Refusal::NotFound)?;
 
@@ -1031,7 +1065,7 @@ async fn try_delete_policy(
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
     let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
     let existing = raw_tenant.policies.get(&policy_id).cloned().ok_or(Refusal::NotFound)?;
 
@@ -1242,7 +1276,7 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
     let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
 
     let policy = raw_tenant.policies.get(&req.policy_id).cloned().ok_or(Refusal::NotFound)?;
@@ -1411,7 +1445,7 @@ async fn try_delete_assignment(
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
     let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
     let existing = raw_tenant.assignments.iter().find(|a| a.id == assignment_id).cloned().ok_or(Refusal::NotFound)?;
 
@@ -1524,7 +1558,7 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
     }
 
     let raw_global = reading.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = reading.tx.load_tenant_defender_state().await.map_err(failed)?;
     let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
 
@@ -1763,19 +1797,20 @@ async fn try_show_device_policy(
     let delivery =
         reading.tx.device_policy_delivery_state(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     let raw_global = reading.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = reading.tx.load_tenant_defender_state().await.map_err(failed)?;
     let tenant_state = ParsedTenantState::from_raw(&raw_tenant)?;
     let tag_ids: Vec<Id> = placement.tags.iter().map(|t| t.id.clone()).collect();
     let input =
         tenant_state.build_device_input(&tenant_id, &global, &device_id, &placement.site_id, placement.ring, &tag_ids);
 
-    let (effective_document, effective_sha256, compile_error) = match compile_defender(&input) {
-        Ok(compiled) => (Some(compiled.document.to_json_value().into()), Some(compiled.sha256.to_string()), None),
-        Err(CompileError::SetLimitExceeded { .. }) => (None, None, Some(PolicyCompileErrorKind::SetLimitExceeded)),
-        Err(CompileError::DocumentTooLarge { .. }) => (None, None, Some(PolicyCompileErrorKind::DocumentTooLarge)),
-        Err(_) => return Err(Refusal::Internal),
-    };
+    let (effective_document, effective_sha256, compile_error) =
+        match compile_defender_with_builtins(&input, &global.builtins) {
+            Ok(compiled) => (Some(compiled.document.to_json_value().into()), Some(compiled.sha256.to_string()), None),
+            Err(CompileError::SetLimitExceeded { .. }) => (None, None, Some(PolicyCompileErrorKind::SetLimitExceeded)),
+            Err(CompileError::DocumentTooLarge { .. }) => (None, None, Some(PolicyCompileErrorKind::DocumentTooLarge)),
+            Err(_) => return Err(Refusal::Internal),
+        };
 
     let (compiled_version, compiled_sha256, compiled_ms, unsupported_families) = match delivery.compiled {
         Some(c) => (Some(c.version), Some(hex_encode(&c.sha256)), Some(c.compiled_ms), c.unsupported_families),
@@ -1871,7 +1906,7 @@ async fn try_update_device_placement(
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
     let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
 
     let placement = change.tx.lock_device_for_placement(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
@@ -2140,7 +2175,7 @@ async fn try_update_tag(
     // Unconditionally check base_tenant_revision and base_global_version before no-op (`MT-117.2`, `MT-119.7`).
     let global_opt = if priority_changed || req.base_global_version.is_some() {
         let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-        let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+        let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
         check_optional_revisions(
             req.base_tenant_revision,
             raw_tenant.policy_revision,
@@ -2288,7 +2323,7 @@ async fn try_delete_tag(
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
     let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(&raw_global)?;
+    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
     let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
     let _existing = raw_tenant.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
 
@@ -2412,8 +2447,10 @@ async fn try_preview_global_policy(
 
     let mut reading = cleared.platform_read(state).await?;
     let snap = reading.tx.read_global_policy(family).await.map_err(failed)?;
+    check_builtin_version(state, snap.builtin_policy_version)?;
     let before_doc = snap.policy.as_ref().map(|p| parse_stored_defender(&p.document_json)).transpose()?;
-    let report = compare_defender_global_policy(before_doc.as_ref(), Some(&after_doc)).map_err(map_compile_err)?;
+    let report = compare_defender_global_policy_with_builtins(before_doc.as_ref(), Some(&after_doc), &state.builtins)
+        .map_err(map_compile_err)?;
     let weakens_defender = report.is_weakening();
     let findings = report
         .findings
@@ -2463,6 +2500,7 @@ async fn try_update_global_policy(
     let mut change = cleared.platform_change_under_state(state).await?;
     let now_ms = change.now_ms;
     let snap = change.tx.lock_global_policy(family).await.map_err(failed)?;
+    check_builtin_version(state, snap.builtin_policy_version)?;
     let current_version = snap.policy.as_ref().map_or(0, |p| p.version);
     if req.base_version != current_version {
         return Err(Refusal::Conflict);
@@ -2479,7 +2517,8 @@ async fn try_update_global_policy(
         return Ok(respond::body(StatusCode::OK, &GlobalPolicyUpdateResponse { policy: info, weakened: false }));
     }
 
-    let report = compare_defender_global_policy(before_doc.as_ref(), Some(&after_doc)).map_err(map_compile_err)?;
+    let report = compare_defender_global_policy_with_builtins(before_doc.as_ref(), Some(&after_doc), &state.builtins)
+        .map_err(map_compile_err)?;
     let weakened = report.is_weakening();
     let facts = if weakened {
         Facts::none().holds(Condition::GlobalScriptOrWeakerPolicy)
@@ -2512,7 +2551,12 @@ async fn try_update_global_policy(
         policy: Some(updated),
     };
     let info = global_policy_info(family, &updated_snap)?;
-    change.commit(state).await?;
+    let recompiler = state.recompiler.clone();
+    change
+        .commit_then(state, move || {
+            recompiler.request_sweep();
+        })
+        .await?;
     Ok(respond::body(StatusCode::OK, &GlobalPolicyUpdateResponse { policy: info, weakened }))
 }
 

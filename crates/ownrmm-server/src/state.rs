@@ -14,6 +14,7 @@ use ownrmm_db::{
     POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE,
     TAGS_PAGE, TAGS_PER_TENANT,
 };
+use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_LIFETIME_DEFAULT_S, ENROLLMENT_TOKEN_LIFETIME_MAX_S, ENROLLMENT_TOKEN_LIFETIME_MIN_S,
     ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX, JOB_DEVICES_MAX, JOB_EXPIRY_DEFAULT_S, JOB_EXPIRY_MAX_S,
@@ -31,6 +32,7 @@ use crate::entropy::{Clock, Wall};
 use crate::log::Log;
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
+use crate::recompiler::PolicyRecompiler;
 use crate::registry::ChannelRegistry;
 use crate::room::{Room, Stage};
 use crate::scheduler::JobScheduler;
@@ -361,6 +363,12 @@ pub struct Bounds {
     pub policy_preview_sample_devices_max: usize,
     /// Maximum target-baseline previews returned in one preview response (`MT-118`: 10).
     pub policy_preview_targets_max: usize,
+    /// Periodic fallback sweep cadence for cross-tenant policy recompilation (`MT-86`, `MT-122`: 60 seconds).
+    pub policy_recompile_sweep_interval: Duration,
+    /// Maximum devices claimed per `app.x_due_recompile` batch (`MT-93`, `MT-122`: 100, clamped to `1..=500`).
+    pub policy_recompile_batch_limit: u32,
+    /// Maximum batches drained in one pass before yielding (`MT-122`: 25).
+    pub policy_recompile_max_batches_per_pass: usize,
 }
 
 impl Bounds {
@@ -516,6 +524,9 @@ impl Default for Bounds {
             policy_preview_findings_max: 200,
             policy_preview_sample_devices_max: 10,
             policy_preview_targets_max: 10,
+            policy_recompile_sweep_interval: Duration::from_secs(60),
+            policy_recompile_batch_limit: 100,
+            policy_recompile_max_batches_per_pass: 25,
         }
     }
 }
@@ -586,6 +597,10 @@ pub(crate) struct Shared {
     pub(crate) presence: Arc<PresenceTracker>,
     /// Job dispatch scheduler, startup expiry gate, and per-tenant reconcile coordinator (PR-145, PR-146).
     pub(crate) scheduler: Arc<JobScheduler>,
+    /// Immutable compiled-in Defender baseline defaults used across compilation and weakening checks (`MT-121`).
+    pub(crate) builtins: DefenderBuiltins,
+    /// Cross-tenant policy recompilation sweep coordinator (`MT-86`, `MT-121`, `MT-122`).
+    pub(crate) recompiler: Arc<PolicyRecompiler>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -712,6 +727,38 @@ impl AppState {
         handshake_dummy_key: PublicKey,
         mode: ServerMode,
     ) -> Self {
+        Self::new_with_mode_and_builtins(
+            config,
+            bounds,
+            db,
+            log,
+            salt,
+            decoy_hash,
+            passkey_decoy,
+            handshake_dummy_key,
+            mode,
+            DefenderBuiltins::v1(),
+        )
+    }
+
+    /// Constructs [`AppState`] with explicit [`ServerMode`] and [`DefenderBuiltins`] (`MT-121`).
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructed once at server start with explicit cryptographic inputs and built-ins"
+    )]
+    pub fn new_with_mode_and_builtins(
+        config: &Config,
+        bounds: Bounds,
+        db: Db,
+        log: Log,
+        salt: Salt,
+        decoy_hash: PasswordHash,
+        passkey_decoy: Decoy,
+        handshake_dummy_key: PublicKey,
+        mode: ServerMode,
+        builtins: DefenderBuiltins,
+    ) -> Self {
         let relying_party = RelyingParty::of_origin(&config.operator_origin);
         if relying_party.is_none() {
             // Said once, when the server starts (OA-3). The origin is a setting, and is not shown.
@@ -769,6 +816,8 @@ impl AppState {
             ),
             presence: PresenceTracker::new(bounds.presence_flush_interval, bounds.presence_batch_max),
             scheduler: JobScheduler::new(),
+            builtins,
+            recompiler: PolicyRecompiler::new(),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,

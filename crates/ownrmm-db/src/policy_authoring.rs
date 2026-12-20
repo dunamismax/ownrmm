@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
-use ownrmm_proto::policy::DEFENDER_BUILTIN_VERSION;
 use sqlx::types::Uuid;
 
 use crate::authority::{Hold, ONE, Place};
@@ -52,7 +51,7 @@ pub struct GlobalPolicyRow {
 pub struct GlobalPolicySnapshot {
     /// `platform_state.global_policy_version`.
     pub global_policy_version: u64,
-    /// `platform_state.builtin_policy_version` (clamped to `>= DEFENDER_BUILTIN_VERSION`).
+    /// `platform_state.builtin_policy_version` (`MT-121.2`).
     pub builtin_policy_version: u64,
     /// Global policy row for the requested family, if persisted.
     pub policy: Option<GlobalPolicyRow>,
@@ -357,7 +356,7 @@ impl TenantTx {
         .await?;
 
         let global_policy_version = convert::unsigned(row.global_policy_version)?;
-        let builtin_policy_version = convert::unsigned(row.builtin_policy_version)?.max(DEFENDER_BUILTIN_VERSION);
+        let builtin_policy_version = convert::unsigned(row.builtin_policy_version)?;
         let policy = match (
             row.policy_id,
             row.policy_family,
@@ -1521,7 +1520,7 @@ impl PlatformTx {
         .await?;
 
         let global_policy_version = convert::unsigned(row.global_policy_version)?;
-        let builtin_policy_version = convert::unsigned(row.builtin_policy_version)?.max(DEFENDER_BUILTIN_VERSION);
+        let builtin_policy_version = convert::unsigned(row.builtin_policy_version)?;
         let policy = match (
             row.policy_id,
             row.policy_family,
@@ -1586,7 +1585,7 @@ impl PlatformTx {
 
         Ok(GlobalPolicySnapshot {
             global_policy_version: convert::unsigned(state_row.global_policy_version)?,
-            builtin_policy_version: convert::unsigned(state_row.builtin_policy_version)?.max(DEFENDER_BUILTIN_VERSION),
+            builtin_policy_version: convert::unsigned(state_row.builtin_policy_version)?,
             policy,
         })
     }

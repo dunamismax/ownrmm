@@ -144,6 +144,18 @@ async fn sweep(base: &PgConnectOptions, base_name: &str) {
     let _ = connection.close().await;
 }
 
+/// Alert row fields read by [`TestDatabase::alert_states_of_kind`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertStateRow {
+    pub id: ownrmm_proto::encoding::Id,
+    pub state: String,
+    pub severity: String,
+    pub occurrences: i32,
+    pub detail_json: String,
+    pub has_notify_due: bool,
+    pub has_lease: bool,
+}
+
 impl TestDatabase {
     /// Makes a database for one test. `None` means the test must return at once without asserting anything:
     /// [`URL_VARIABLE`] is not set, and a line on standard error says so.
@@ -382,6 +394,124 @@ impl TestDatabase {
         match rows {
             Ok(rows) => rows.into_iter().map(|(id, sev, occ, det)| (crate::convert::id(id), sev, occ, det)).collect(),
             Err(error) => panic!("querying {kind} alerts failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Returns `(alert_id, state, severity, occurrences, detail_json, notify_due_set, lease_set)` for every
+    /// alert of `kind` on `(tenant, device)`. Test-only inspection helper (`MT-123`).
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn alert_states_of_kind(
+        &self,
+        tenant: &ownrmm_proto::encoding::Id,
+        device: &ownrmm_proto::encoding::Id,
+        kind: &str,
+    ) -> Vec<AlertStateRow> {
+        let mut connection = self.connect_as_superuser(true).await;
+        let tenant_uuid = match crate::convert::uuid(tenant) {
+            Ok(uuid) => uuid,
+            Err(error) => panic!("invalid tenant id in test helper: {error}"),
+        };
+        let device_uuid = match crate::convert::uuid(device) {
+            Ok(uuid) => uuid,
+            Err(error) => panic!("invalid device id in test helper: {error}"),
+        };
+        type RawAlertRow = (sqlx::types::Uuid, String, String, i32, String, bool, bool);
+        let rows: Result<Vec<RawAlertRow>, sqlx::Error> = sqlx::query_as(
+            "SELECT id, state, severity, occurrences, detail::text,
+                    notify_due_at IS NOT NULL, lease_until IS NOT NULL
+             FROM app.alerts
+             WHERE tenant_id = $1 AND device_id = $2 AND kind = $3
+             ORDER BY opened_at ASC",
+        )
+        .bind(tenant_uuid)
+        .bind(device_uuid)
+        .bind(kind)
+        .fetch_all(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match rows {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(id, state, severity, occurrences, detail_json, has_notify_due, has_lease)| AlertStateRow {
+                    id: crate::convert::id(id),
+                    state,
+                    severity,
+                    occurrences,
+                    detail_json,
+                    has_notify_due,
+                    has_lease,
+                })
+                .collect(),
+            Err(error) => panic!("querying {kind} alert states failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Sets `app.devices.policy_lease_until` to `now() + offset_secs` (or clears it when `None`) for a test
+    /// simulating a crashed recompile worker or lease expiry (`MT-41`, `MT-122`).
+    ///
+    /// # Panics
+    ///
+    /// If the update fails.
+    pub async fn set_device_policy_lease_offset_secs(
+        &self,
+        device: &ownrmm_proto::encoding::Id,
+        offset_secs: Option<i64>,
+    ) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let device_uuid = match crate::convert::uuid(device) {
+            Ok(uuid) => uuid,
+            Err(error) => panic!("invalid device id in test helper: {error}"),
+        };
+        let res = match offset_secs {
+            Some(secs) => {
+                sqlx::query(
+                    "UPDATE app.devices
+                     SET policy_lease_until = now() + ($2::bigint * interval '1 second')
+                     WHERE id = $1",
+                )
+                .bind(device_uuid)
+                .bind(secs)
+                .execute(&mut connection)
+                .await
+            }
+            None => {
+                sqlx::query("UPDATE app.devices SET policy_lease_until = NULL WHERE id = $1")
+                    .bind(device_uuid)
+                    .execute(&mut connection)
+                    .await
+            }
+        };
+        let _ = connection.close().await;
+        if let Err(error) = res {
+            panic!("updating policy_lease_until failed: {}", crate::Error::from(error));
+        }
+    }
+
+    /// Returns whether `app.devices.policy_lease_until` is currently strictly in the future on the DB clock.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn device_policy_lease_active(&self, device: &ownrmm_proto::encoding::Id) -> bool {
+        let mut connection = self.connect_as_superuser(true).await;
+        let device_uuid = match crate::convert::uuid(device) {
+            Ok(uuid) => uuid,
+            Err(error) => panic!("invalid device id in test helper: {error}"),
+        };
+        let active: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT (policy_lease_until IS NOT NULL AND policy_lease_until > now())
+             FROM app.devices WHERE id = $1",
+        )
+        .bind(device_uuid)
+        .fetch_one(&mut connection)
+        .await;
+        let _ = connection.close().await;
+        match active {
+            Ok(v) => v,
+            Err(error) => panic!("querying policy_lease_until failed: {}", crate::Error::from(error)),
         }
     }
 

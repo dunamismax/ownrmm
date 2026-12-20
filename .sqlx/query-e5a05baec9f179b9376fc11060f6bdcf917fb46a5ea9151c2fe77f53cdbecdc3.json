@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.revoked_at IS NOT NULL AS \"revoked!\",\n                      d.policy_schemas::text AS \"policy_schemas_json!\",\n                      d.policy_refused_sha256,\n                      (d.policy_lease_until IS NOT NULL AND d.policy_lease_until > now()) AS \"lease_active!\",\n                      EXISTS (\n                          SELECT 1 FROM app.compiled_policies AS c\n                          CROSS JOIN app.platform_state AS s\n                          WHERE c.tenant_id = d.tenant_id\n                            AND c.device_id = d.id\n                            AND c.global_policy_version >= s.global_policy_version\n                            AND c.builtin_policy_version >= s.builtin_policy_version\n                      ) AS \"compiled_current!\"\n               FROM app.devices AS d\n               WHERE d.tenant_id = $1 AND d.id = $2\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "policy_schemas_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_refused_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_refused_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "lease_active!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "compiled_current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "e5a05baec9f179b9376fc11060f6bdcf917fb46a5ea9151c2fe77f53cdbecdc3"
+}

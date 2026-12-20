@@ -206,6 +206,22 @@ impl World {
         tx.audit_entries(0, 500).await.expect("the entries")
     }
 
+    /// Stops the current server instance cleanly and starts a fresh server on the same database with
+    /// `bounds` and `builtins` (testing release upgrades, downgrades, and sweep stop/resume; `MT-121`, `MT-122`).
+    pub(crate) async fn restart_with_builtins(self, bounds: Bounds, builtins: ownrmm_policy::DefenderBuiltins) -> Self {
+        let Self { database, server, db } = self;
+        let prev_now_ms = server.running.state.0.wall.now_ms();
+        assert!(server.stop().await);
+        let (log, captured) = Log::captured();
+        let cfg = config(&database.web_url(), POOL);
+        let running = crate::serve::start_with_builtins(&cfg, bounds, builtins, log).await.expect("restart server");
+        let cur_now_ms = running.state.0.wall.now_ms();
+        if prev_now_ms > cur_now_ms {
+            running.state.0.wall.advance_ms(prev_now_ms - cur_now_ms);
+        }
+        Self { database, server: TestServer { running, log: captured }, db }
+    }
+
     pub(crate) async fn stop(self) {
         let Self { database, server, db } = self;
         db.close().await;
