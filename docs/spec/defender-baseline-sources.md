@@ -1,6 +1,6 @@
 # The Defender baseline: what Microsoft's documentation says
 
-The record behind [defender-baseline.md](defender-baseline.md): what each page of Microsoft's documentation said on **2026-12-10**, with the page's address and the date it carried, plus the **2026-12-20** `P2.2a` Group 1 verification record appended at the end (ASR re-check, OS release builds, `WindowsDefender.admx` extraction, Windows SDK COM identifiers and live lab measurements). The baseline cites this file by section. It is a record of sources, not a set of rules: where it and the baseline differ, the baseline is the specification and this file shows what it was built from.
+The record behind [defender-baseline.md](defender-baseline.md): what each page of Microsoft's documentation said on **2026-12-10**, with the page's address and the date it carried, plus the **2026-12-20** `P2.2a` Group 1 and Group 2 verification records appended at the end (ASR re-check, OS release builds, `WindowsDefender.admx` extraction, Windows SDK COM identifiers, ASR event/warn-mode/update docs, and live lab measurements for Tamper Protection, GPO precedence, ASR `Add`, and Warn mode). The baseline cites this file by section. It is a record of sources, not a set of rules: where it and the baseline differ, the baseline is the specification and this file shows what it was built from.
 
 How it was made:
 
@@ -922,3 +922,91 @@ Live execution as `NT AUTHORITY\SYSTEM` in Session 0:
 - **WMI schema & write/read-back (Item 1):** Identical across all four clean VMs (`141` properties, `141` `Set` params, `17` `Add` params, `140` `Remove` params; `0` parameters in `Set-MpPreference` missing from WMI `Set`). All 27 live `SYSTEM` WMI calls covering omitted settings (`EnableNetworkProtection`, `AllowNetworkProtectionOnWinServer`, `PUAProtection`, `DisableBlockAtFirstSeen`, `SubmitSamplesConsent`, `CloudBlockLevel`, `CloudExtendedTimeout`, `AttackSurfaceReductionRules_Ids`/`_Actions`, `AttackSurfaceReductionOnlyExclusions`, `ExclusionPath`/`Extension`/`Process`/`IpAddress`), `Force` omitted/`false`/`true` (via both `Invoke-CimMethod` and classic `[wmiclass]` `ExecMethod`), and `Remove` on missing exclusions produced identical successful results and exact read-back across all four OSes. No `DF-8` PowerShell fallback is needed.
 - **Note for Item 8 (`Q-28`):** `MSFT_MpPreference.Add` on platform `4.18.26110.10` also lists `AttackSurfaceReductionRules_RuleSpecificExclusions` (`StringArray`) and `AttackSurfaceReductionRules_RuleSpecificExclusions_Id` (`StringArray`); left unverified for Item 8.
 - **ASR Rule 3 (`e6db77e5-3df2-4cf1-b95a-636979351e5b`) on Windows Server 2019 (Item 11):** On Windows 10 Pro `22H2`, Windows 10 IoT Enterprise LTSC `21H2`, and Windows 11 Pro `26H2`, creating a harmless `root\subscription` `__EventFilter` + `CommandLineEventConsumer` + `__FilterToConsumerBinding` triggered Event ID `1122` in Audit (`2`) and was blocked (`Generic failure`) with Event ID `1121` in Block (`1`). On Windows Server 2019 Standard `1809` (`17763.9625`), ASR positive control rule 13 (`d1e49aac-8f56-4280-b9ba-993a6d77406c`) logged `1122` in Audit and blocked `Win32_Process.Create` (`ReturnValue=2`) with `1121` in Block, proving ASR works there — yet rule 3 was silently accepted and read back via WMI (`5007` logged) while allowing permanent WMI event subscription creation unimpeded in both Audit and Block modes with zero `1121`/`1122` events. Rule 3 does not apply below OS build `18362`.
+
+---
+
+## P2.2a Group 2 verification record (2026-12-20)
+
+Resolves items **2, 3, 9 and 10** of [defender-baseline.md, section 11](defender-baseline.md#11-what-microsofts-documentation-does-not-settle) from re-fetched primary Microsoft Learn documentation and live `NT AUTHORITY\SYSTEM` (Session 0) probes across the same four clean lab VMs (all restored to clean checkpoints and verified via `./scripts/lab-windows.sh reset` + `check-clean` between and after runs):
+
+- **Windows 10 Pro `22H2`** (`10.0.19045.6456`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `SmartAppControlState=Off`, `ManagedDefenderProductType=0`, `TPExclusions=0`, `Microsoft-Windows-Windows Defender/Operational` enabled / `16,777,216` B circular)
+- **Windows 10 IoT Enterprise LTSC `21H2`** (`10.0.19044.7943`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `ManagedDefenderProductType=0`, `TPExclusions=0`)
+- **Windows 11 Pro `26H2`** (`10.0.26300.10253`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `SmartAppControlState=Eval`, `VerifiedAndReputableTrustModeEnabled=1`, `ManagedDefenderProductType=0`, `TPExclusions=0`)
+- **Windows Server 2019 Standard `1809`** (`10.0.17763.9625`, `ProductType=3`, Defender platform `4.18.26110.10` and transiently rolled back via `MpCmdRun.exe -ResetPlatform` to inbox `4.18.1807.18075`, engine `1.1.26110.10` and `0.0.0.0`, `AMRunningMode=Normal`, `IsTamperProtected=False`, `TamperProtectionSource=N/A`, `ManagedDefenderProductType=0`, `TPExclusions=0`)
+
+### G2.1 Re-fetched primary Microsoft Learn sources (2026-12-20)
+
+- `https://learn.microsoft.com/en-us/defender-endpoint/attack-surface-reduction-rules-overview` (`updated_at: 2026-12-14T08:35:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/attack-surface-reduction-rules-configure` (`updated_at: 2026-12-14T08:35:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/attack-surface-reduction-rules-reference` (`updated_at: 2026-12-14T08:35:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/attack-surface-reduction-windows-events` (`updated_at: 2026-12-14T08:35:00Z`) — documents ASR Operational Event IDs `1121` (Block), `1122` (Audit), `1129` (user override in Warn mode), and `5007` (settings changed).
+- `https://learn.microsoft.com/en-us/defender-endpoint/tamper-protection-overview` (`updated_at: 2026-12-08T18:41:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/tamper-protection-troubleshoot` (`updated_at: 2026-12-08T13:34:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/troubleshoot-microsoft-defender-antivirus` (`updated_at: 2026-12-05T08:32:00Z`) — Event `5007` (`MALWAREPROTECTION_CONFIG_CHANGED`), Event `5013` ("Tamper protection blocked a change to Microsoft Defender Antivirus").
+- `https://learn.microsoft.com/en-us/defender-endpoint/configuration-management-reference-microsoft-defender-antivirus` (`updated_at: 2026-12-05T08:32:00Z`)
+- `https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-updates` (`updated_at: 2026-12-05`) — documents `MpCmdRun.exe -ResetPlatform`, `-RemoveDefinitions -All`, N-2 platform/engine support policy, and inbox versions (Windows 10 `1809` RS5 / Windows Server 2019: platform `4.18.1807.5`, engine `1.1.15000.2`, technical upgrade support only).
+
+### G2.2 Blocked write return values and Operational events 5013 / 5007 (Item 2, DF-38/DF-39/DF-54)
+
+| Call / transport (as `NT AUTHORITY\SYSTEM`, Session 0) | Win10 Pro / LTSC / Win11 Pro (`IsTamperProtected=True`) | Windows Server 2019 (`IsTamperProtected=False`) |
+| --- | --- | --- |
+| `Invoke-CimMethod` `Set(DisableRealtimeMonitoring=true)` | Silent success (empty `ReturnValue`, 0 errors), read-back `False`; async Event `5013` | Silent success, read-back `True`; async Event `5007` |
+| Classic `ManagementClass.InvokeMethod` `Set(DisableRealtimeMonitoring=true)` | `outParams = null`, 0 errors, read-back `False`; async Event `5013` | `outParams = null`, read-back `True` |
+| Raw COM `IWbemServices::ExecMethod` `Set(DisableRealtimeMonitoring=true)` | `HRESULT = 0x00000000` (`S_OK`), `ppOutParams = NULL`, read-back `False`; Event `5013` (~64–96 ms in isolation) | n/a (not TP-protected) |
+| Raw COM `IWbemServices::ExecMethod` `Set(CloudExtendedTimeout=25)` (allowed) | `HRESULT = 0x00000000` (`S_OK`), `ppOutParams = NULL`, read-back `25`; Event `5007` (~550 ms) | Same (`S_OK`) |
+| Raw COM `IWbemServices::ExecMethod` `Set(DisableRealtimeMonitoring=false)` (idempotent no-op) | `HRESULT = 0x00000000` (`S_OK`), `ppOutParams = NULL`, read-back `False`; **still emitted Event `5013`** on both Win10 Pro and Win11 Pro | n/a |
+| Raw COM `Add`/`Remove`/`Remove` missing `ExclusionPath` | `HRESULT = 0x00000000` (`S_OK`), `ppOutParams = NULL` for all three | Same |
+| Raw COM `Set(CloudBlockLevel=99)` (out-of-range enum) | `HRESULT = 0x00000000` (`S_OK`), stored `0x63` (`99`) and read back `99` (no WMI range check) | Same |
+| Single mixed `Set(DisableRealtimeMonitoring=true, CloudExtendedTimeout=37)` | Silent `S_OK`: `CloudExtendedTimeout` changed `0 -> 37`, `DisableRealtimeMonitoring` stayed `False` + Event `5013` | Both changed (`True`, `37`) |
+| Direct registry write `HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection\DisableRealtimeMonitoring = 1` | `UnauthorizedAccessException` (`ERROR_ACCESS_DENIED`) + Event `5013` | `UnauthorizedAccessException` (`ERROR_ACCESS_DENIED`), 0 Event `5013` |
+
+- **COM proxy security requirement for `P2.2b`/`P2.2c`:** Calling `IWbemServices::ExecMethod` on `root\Microsoft\Windows\Defender` requires `CoSetProxyBlanket` on the `IWbemServices` interface pointer with `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` (`6`) and `RPC_C_IMP_LEVEL_IMPERSONATE` (`3`); `RPC_C_AUTHN_LEVEL_CALL` (`3`) fails with `0x80041003` (`WBEM_E_ACCESS_DENIED`).
+- **Why `5013` and `5007` are unsuitable as required `DF-39` signals:**
+  - `5013` arrives asynchronously (~60–100 ms isolated, > 600 ms–2 s under consecutive writes), carries no caller PID/WMI correlation (naming only the registry value, with `"Blocked"` for local/WMI writes and `"Ignored"` for GPO writes), fires false positives on idempotent no-op writes (`DisableRealtimeMonitoring = false`), and does not fire for GPO overrides or Windows 11 Smart App Control clamps.
+  - `5007` arrives asynchronously (~500 ms–2 s), coalesces rapid consecutive writes (e.g. `PUAProtection` `0 -> 2 -> 1` emitted a single `0x0 -> 0x1` event), and on Windows 11 Pro (`SmartAppControl = Eval`) logged `Old value: PUAProtection = 0x1 -> New value: 0x0` even while Defender immediately clamped read-back to `2`.
+
+### G2.3 Group Policy vs local precedence in `MSFT_MpPreference` (Item 3, DF-37/DF-38/DF-40)
+
+Probed across all four clean VMs (`Win10 Pro 22H2`, `Win10 LTSC 21H2`, `Win11 Pro 26H2`, `Server 2019 1809`) by writing local WMI settings first, then transiently writing conflicting GPO values under `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender`, calling WMI `Set`/`Add` under GPO, toggling `DisableLocalAdminMerge`, and removing the GPO keys (clean checkpoints restored afterward per `Q-28`):
+
+| Setting | Local value (Step 1) | Conflicting GPO value (Step 2) | `MSFT_MpPreference` read-back under GPO (2 s, no `gpupdate`) | Local WMI write under GPO (Step 3) -> read-back under GPO -> read-back after GPO removed (Step 5) |
+| --- | --- | --- | --- | --- |
+| `DisableRealtimeMonitoring` / `DisableBehaviorMonitoring` | `False` / `False` | `1` / `1` | **Win10/11 (TP=True):** `False` / `False` (TP logged `5013` `"Ignored"`). **Server 2019 (TP=False):** `True` / `True` (`RTP=False`, `5007`) | n/a |
+| `EnableNetworkProtection` | `2` | `1` | **`1` (GPO)** on all 4 OSes | Set `0` (`S_OK`) -> read back **`1` (GPO)** -> after GPO removed: **`0` (Step 3 local)** |
+| `AllowNetworkProtectionOnWinServer` (Server 2019) | `True` | `0` | **`False` (GPO)** | After GPO removed: **`True` (Step 1 local)** |
+| `PUAProtection` | `2` | `1` | **`1` (GPO)** on all 4 OSes | Set `0` (`S_OK`) -> read back **`1` (GPO)** -> after GPO removed: **`0`** |
+| `MAPSReporting` (`SpynetReporting`) | `2` | `0` | **`0` (GPO)** on all 4 OSes (including TP=True `Signatures`) | After GPO removed: **`2`** |
+| `DisableBlockAtFirstSeen` | `False` | `1` | **`True` (GPO)** on all 4 OSes | After GPO removed: **`False`** |
+| `SubmitSamplesConsent` | `3` | `1` | **`1` (GPO)** on all 4 OSes | Set `2` (`S_OK`) -> read back **`1` (GPO)** -> after GPO removed: **`2`** |
+| `CloudBlockLevel` (`MpCloudBlockLevel`) | `4` | `2` | **`2` (GPO)** on all 4 OSes (including TP=True `Signatures`) | Set `6` (`S_OK`) -> read back **`2` (GPO)** -> after GPO removed: **`6`** |
+| `CloudExtendedTimeout` (`MpBafsExtendedTimeout`) | `45` | `15` | **`15` (GPO)** on all 4 OSes | Set `30` (`S_OK`) -> read back **`15` (GPO)** -> after GPO removed: **`30`** |
+| ASR rules (`R4`, `R13`, `R14`) | `R4=2, R13=2` | `R13=1, R14=1` | **`R14=1, R4=2, R13=1`** (merged; GPO wins conflict on `R13`) | `Add(R13=0)` (`S_OK`) -> read back **`R13=1` (GPO)** -> after GPO removed: **`R4=2, R13=0`** |
+| `ExclusionPath` / `AttackSurfaceReductionOnlyExclusions` | `C:\LocalOnlyExcl` / `C:\LocalAsrExcl` | `C:\GpoOnlyExcl` / `C:\GpoAsrExcl` | **Both** GPO and local entries returned (merged) | After GPO removed: local entries only |
+
+- **`DisableLocalAdminMerge` ADMX polarity & WMI read-back:** Inspected live `C:\Windows\PolicyDefinitions\WindowsDefender.admx`: Windows 10 `22H2` maps `<enabledValue>0</enabledValue>` / `<disabledValue>1</disabledValue>`; Windows 11 `26H2` maps `<enabledValue>1</enabledValue>` / `<disabledValue>0</disabledValue>` — so registry DWORD `1` unambiguously disables merge on every OS. Setting `DisableLocalAdminMerge = 1` under `Policies\Microsoft\Windows Defender` (logged Event `5007`: `Default\DisableLocalAdminMerge = 0x0 -> 0x1`) or under `Policy Manager` did **not** remove `C:\LocalOnlyExcl`, `C:\LocalAsrExcl`, or local ASR rule `R4` from `MSFT_MpPreference` read-back on any OS, confirming `DF-37`'s registry check is required.
+
+### G2.4 Strengthen vs weaken matrix under Tamper Protection (Item 9, section 4)
+
+Measured across `Win10 Pro 22H2`, `Win10 LTSC 21H2`, and `Win11 Pro 26H2` (`IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `ManagedDefenderProductType=0`, `TPExclusions=0`, platform `4.18.26110.10`, engine `1.1.26110.10`), with `Server 2019 1809` (`IsTamperProtected=False`) confirming every setting weakens unimpeded without TP:
+
+| Setting | Result under `TamperProtectionSource=Signatures` | Events observed |
+| --- | --- | --- |
+| `DisableRealtimeMonitoring`, `DisableBehaviorMonitoring`, `DisableIOAVProtection`, `DisableScriptScanning`, `DisableArchiveScanning` | **Blocked** (`False -> False` on both WMI `Set` and GPO write) | `5013` (`Blocked` / `Ignored`) |
+| `CloudBlockLevel` | **Allowed both ways:** `0 -> 1 -> 2 -> 4 -> 6 -> 4 -> 2 -> 0 -> 2` all held (CIM & raw COM WMI); GPO `2` also overrode local `4` | `5007`, zero `5013` |
+| `MAPSReporting` | **Allowed both ways:** `2 -> 0` (persisted 10 s+), `0 -> 1 -> 2` all held; GPO `SpynetReporting = 0` also applied | `5007`, zero `5013` |
+| `DisableBlockAtFirstSeen`, `SubmitSamplesConsent`, `CloudExtendedTimeout`, `EnableNetworkProtection`, `ExclusionPath`, `AttackSurfaceReductionOnlyExclusions` | **Allowed both ways** on all 3 clients | `5007`, zero `5013` |
+| `PUAProtection` | **Win10 Pro & LTSC (`SmartAppControl=Off`):** `0 -> 2 -> 1 -> 2 -> 0 -> 1` all held. **Win11 Pro (`SmartAppControl=Eval`):** started at `2`; `2 -> 1` and `1 -> 2` held; direct local `Set(PUAProtection=0)` read back `2` in both `MSFT_MpPreference` and `HKLM\SOFTWARE\Microsoft\Windows Defender\PUAProtection` | `5007` (even on Win11 `0x1 -> 0x0` before clamp), zero `5013` |
+
+### G2.5 `MSFT_MpPreference.Add` on existing ASR rules and Warn mode (`6`) behavior (Item 10, DF-23/DF-25)
+
+- **`Add` on existing ASR rules (`DF-25`):** Identical across all four OSes on platform `4.18.26110.10` AND on Windows Server 2019 rolled back to inbox `4.18.1807.18075` (both CIM and classic `ManagementClass`):
+  - `Add([R13, R4], [2, 1])` -> `R4=1, R13=2`.
+  - `Add([R13], [1])` -> `R4=1, R13=1`; classic WMI `Add([R13], [6])` -> `R4=1, R13=6`; `Add([R13], [0])` -> `R4=1, R13=0`; uppercase `Add([R13.ToUpper()], [2])` -> `R4=1, R13=2` (lowercase normalized, zero duplicates).
+  - Mixed `Add([R13, R14], [1, 2])` -> `R14=2, R4=1, R13=1` (updated existing + added new in one call, `R4` preserved).
+  - `Remove([R13])` (IDs only) and `Remove([R4], [1])` each removed only the targeted rule.
+- **Warn mode (`6`) on current platform `4.18.26110.10` / engine `1.1.26110.10` (`DF-23`):**
+  - Across all four OSes (with `RealTimeProtectionEnabled = True`), setting Rule 13 (`d1e49aac-8f56-4280-b9ba-993a6d77406c`) to `6` read back `6` and triggering via WMI `Win32_Process.Create` in Session 0 (`SYSTEM`) blocked (`ReturnValue = 2`) with Event ID `1121` (matching Block `1`; Audit `2` returned `ReturnValue = 0` with Event ID `1122`).
+  - Rules 2 (`9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2`, LSASS) and 11 (`75668c1f-73b5-4cf0-bb93-3ecf5cb7cc84`, Office injection) — documented as not supporting Warn — plus Rule 14 (`33ddedf1-c6e0-47cb-833e-de6133960387`, no notification) were silently accepted and read back as `6` on all four OSes, confirming `DF-23`'s server-side refusal for Rules 2 and 11.
+- **Warn mode (`6`) on older inbox platform `4.18.1807.18075` (`< 4.18.2008.9`) on Windows Server 2019 (`10.0.17763.9625`):**
+  - After `MpCmdRun.exe -ResetPlatform` (`AMProductVersion = 4.18.1807.18075`, `AMEngineVersion = 1.1.26110.10`, `RealTimeProtectionEnabled = True`, `AMRunningMode` absent): WMI `Set` accepted `6` with zero error and read back `6`; triggering Rule 13 blocked (`ReturnValue = 2`) with Event ID `1121` (identical to Block `1`, while Audit `2` returned `0` with Event ID `1122`).
+  - After `MpCmdRun.exe -RemoveDefinitions -All` (`AMProductVersion = 4.18.1807.18075`, `AMEngineVersion = 0.0.0.0`): WMI `Set` still accepted and read back `6`, while no ASR mode (`Audit`, `Block`, or `Warn`) enforced without an engine (`ReturnValue = 0`, zero `1121`/`1122`). An authentic pre-August-2020 engine binary (`< 1.1.17400.5`) is EOL and not retained after updates.
