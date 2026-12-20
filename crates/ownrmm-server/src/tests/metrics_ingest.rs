@@ -562,14 +562,25 @@ fn p2_6b_verify_verbatim_windows_heartbeat_observations_against_real_server() {
         let tenant = world.tenant(&admin_cookie, "Lab Heartbeat Tenant").await;
 
         let today_ms = world.database.utc_today_start_ms().await;
+        let limits = ownrmm_proto::limits::Limits::defaults().effective();
+
+        // Enroll all lab devices up front while the wall clock is at session time before backdating samples
+        // into the previous completed UTC hour for immediate `app.x_rollup_metrics` verification.
+        let mut enrolled = Vec::with_capacity(paths.len());
+        for (idx, path) in paths.iter().enumerate() {
+            let seed_byte = u8::try_from(0x60 + idx).expect("seed byte");
+            let site_name = format!("Lab Site {idx}");
+            let (device_id, key) = enroll_device(&world, &admin_cookie, &tenant, &site_name, seed_byte).await;
+            enrolled.push((path.clone(), device_id, key));
+        }
+
         // Anchor samples in a completed UTC hour earlier today (or yesterday if within first UTC hour)
         // so `app.x_rollup_metrics` can immediately aggregate the real Windows samples into `metric_rollups`.
         let now_ms = world.now_ms();
         let base_hour_ms = (now_ms / MS_PER_HOUR).saturating_sub(1) * MS_PER_HOUR;
-        let limits = ownrmm_proto::limits::Limits::defaults().effective();
 
         let mut total_frames = 0usize;
-        for (idx, path) in paths.iter().enumerate() {
+        for (path, device_id, key) in &enrolled {
             let bytes = std::fs::read(path).expect("read observe-heartbeat JSON");
             let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("parse observe-heartbeat JSON");
             assert_eq!(doc["running_as_system"], serde_json::Value::Bool(true), "{path} must run as SYSTEM");
@@ -579,9 +590,6 @@ fn p2_6b_verify_verbatim_windows_heartbeat_observations_against_real_server() {
 
             let frames_arr = doc["frames"].as_array().expect("frames array");
             assert!(frames_arr.len() >= 2, "{path} must include at least 2 heartbeat frames");
-
-            let seed_byte = u8::try_from(0x60 + idx).expect("seed byte");
-            let (device_id, key) = enroll_device(&world, &admin_cookie, &tenant, "Lab Site", seed_byte).await;
 
             let mut expected = Vec::new();
             for (f_idx, frame_val) in frames_arr.iter().enumerate() {
@@ -598,7 +606,7 @@ fn p2_6b_verify_verbatim_windows_heartbeat_observations_against_real_server() {
                 world.wall().set_ms(sample_t);
 
                 let mut ws =
-                    connect_and_hello(&world.server, &device_id, &key, &[START_GRANT_FEATURE], "203.0.113.60").await;
+                    connect_and_hello(&world.server, device_id, key, &[START_GRANT_FEATURE], "203.0.113.60").await;
                 ws.send_agent_frame(2, None, AgentFrame::Heartbeat(hb.clone())).await;
                 let ack = ws.recv_server_frame().await;
                 assert!(matches!(ack.frame, ServerFrame::HeartbeatAck(a) if a.server_time_ms == sample_t));
@@ -621,7 +629,7 @@ fn p2_6b_verify_verbatim_windows_heartbeat_observations_against_real_server() {
             };
             world.wall().set_ms(expected[0].0);
             let mut ws_dup =
-                connect_and_hello(&world.server, &device_id, &key, &[START_GRANT_FEATURE], "203.0.113.60").await;
+                connect_and_hello(&world.server, device_id, key, &[START_GRANT_FEATURE], "203.0.113.60").await;
             ws_dup.send_agent_frame(2, None, AgentFrame::Heartbeat(hb0)).await;
             assert!(matches!(ws_dup.recv_server_frame().await.frame, ServerFrame::HeartbeatAck(_)));
             drop(ws_dup);
@@ -630,10 +638,10 @@ fn p2_6b_verify_verbatim_windows_heartbeat_observations_against_real_server() {
             assert_eq!(dup_rep.skipped_duplicate, 1);
 
             // Read back stored partitioned rows under tenant RLS and verify exact parity.
-            let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("t");
+            let scope = TenantScope::for_device(&world.db, device_id).await.expect("scope").expect("t");
             let mut rtx = scope.begin_read(&world.db).await.expect("read");
             let stored = rtx
-                .metric_samples(&device_id, today_ms.saturating_sub(MS_PER_DAY), now_ms + MS_PER_DAY, 20)
+                .metric_samples(device_id, today_ms.saturating_sub(MS_PER_DAY), now_ms + MS_PER_DAY, 20)
                 .await
                 .expect("samples");
             assert_eq!(stored.len(), expected.len());
@@ -657,11 +665,21 @@ fn p2_6b_verify_verbatim_windows_heartbeat_observations_against_real_server() {
             );
         }
 
+        world.wall().set_ms(now_ms);
         // Roll up the completed UTC hour and roll partitions cleanly on PostgreSQL 18.7.
         let rollup_rep = cross_tenant::rollup_metrics(&world.db, 4).await.expect("rollup metrics");
         assert!(rollup_rep.hours_rolled >= 1, "expected at least 1 rolled hour, got {rollup_rep:?}");
         assert!(rollup_rep.rows_upserted as usize >= paths.len(), "expected rollup row per lab VM");
         cross_tenant::roll_partitions(&world.db).await.expect("roll partitions");
+        for (_, device_id, _) in &enrolled {
+            let scope = TenantScope::for_device(&world.db, device_id).await.expect("scope").expect("t");
+            let mut rtx = scope.begin_read(&world.db).await.expect("read rollups");
+            let rollups =
+                rtx.metric_rollups(device_id, base_hour_ms, base_hour_ms + MS_PER_HOUR, 10).await.expect("rollups");
+            assert_eq!(rollups.len(), 1, "expected 1 hourly rollup for {device_id}");
+            assert_eq!(rollups[0].samples, 2);
+            drop(rtx);
+        }
         eprintln!(
             "verified_windows_lab_rollup_and_partitions vms={} total_frames={} hours_rolled={} rollup_rows={}",
             paths.len(),
