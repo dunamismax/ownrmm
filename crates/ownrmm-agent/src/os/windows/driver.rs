@@ -485,7 +485,7 @@ impl WindowsAgentDriver {
 const MAX_HEARTBEAT_VOLUME_ITERATIONS: usize = 512;
 
 /// Reads cumulative idle/kernel/user CPU times via Win32 `GetSystemTimes` (`PR-60`, `P2.6b`).
-pub(super) fn read_windows_cpu_times() -> Option<RawCpuTimes> {
+pub(crate) fn read_windows_cpu_times() -> Option<RawCpuTimes> {
     let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -570,7 +570,10 @@ pub(super) fn collect_windows_heartbeat_disks() -> Vec<Disk> {
     finalize_heartbeat_disks(disks)
 }
 
-fn read_windows_telemetry(mono: &WindowsMonotonicClock, cpu_sampler: &Mutex<CpuUsageSampler>) -> HostTelemetry {
+pub(crate) fn read_windows_telemetry(
+    mono: &WindowsMonotonicClock,
+    cpu_sampler: &Mutex<CpuUsageSampler>,
+) -> HostTelemetry {
     let now_mono = mono.now_ms();
     let uptime_s = now_mono / 1_000;
 

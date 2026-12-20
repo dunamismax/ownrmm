@@ -2125,6 +2125,31 @@ fn p2_6b_pr_60_windows_telemetry_reads_real_cpu_memory_and_fixed_disks_and_reset
     assert!(driver.take_resume_event());
     let post_resume = driver.telemetry();
     assert!(post_resume.cpu_permille <= 1_000);
+
+    // 4. Read-only `observe_heartbeat` helper emits valid PR-60 framed heartbeats with zero listening ports.
+    let observed = crate::os::observe_heartbeat(2, 150).expect("observe_heartbeat succeeds on Windows");
+    assert_eq!(observed.count, 2);
+    assert_eq!(observed.interval_ms, 150);
+    assert_eq!(observed.listening_tcp_ports, 0);
+    assert_eq!(observed.bound_udp_ports, 0);
+    assert_eq!(observed.frames_json.len(), 2);
+    let limits = ownrmm_proto::limits::Limits::defaults().effective();
+    let f1 = ownrmm_proto::channel::decode_agent_frame(observed.frames_json[0].as_bytes(), &limits)
+        .expect("decode observed heartbeat 1");
+    let f2 = ownrmm_proto::channel::decode_agent_frame(observed.frames_json[1].as_bytes(), &limits)
+        .expect("decode observed heartbeat 2");
+    assert_eq!(f1.seq, 1);
+    assert_eq!(f2.seq, 2);
+    match (f1.frame, f2.frame) {
+        (AgentFrame::Heartbeat(h1), AgentFrame::Heartbeat(h2)) => {
+            assert!(h1.mem_total_kib > 0 && h1.mem_used_kib <= h1.mem_total_kib);
+            assert!(h2.mem_total_kib > 0 && h2.mem_used_kib <= h2.mem_total_kib);
+            assert!(!h1.disks.is_empty() && !h2.disks.is_empty());
+            assert!(h2.time_ms >= h1.time_ms);
+            assert!(h2.uptime_s >= h1.uptime_s);
+        }
+        other => panic!("expected two Heartbeat frames, got {other:?}"),
+    }
 }
 
 #[test]

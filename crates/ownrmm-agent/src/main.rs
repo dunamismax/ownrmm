@@ -91,6 +91,7 @@ enum Command {
     VerifyScripts { state_dir: PathBuf, require_session_0: bool, allow_temp_ancestors: bool },
     VerifyInventoryDelivery { state_dir: PathBuf, allow_temp_ancestors: bool },
     CollectInventory { sections: Vec<InventorySection> },
+    ObserveHeartbeat { count: u32, interval_ms: u64 },
     ObserveDefender { policy_json: Option<PathBuf> },
     VerifyDefenderFamily1 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
     VerifyDefenderFamily2 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
@@ -248,6 +249,7 @@ where
         "verify-scripts" => parse_verify_scripts_args(iter),
         "verify-inventory-delivery" => parse_verify_inventory_delivery_args(iter),
         "collect-inventory" => parse_collect_inventory_args(iter),
+        "observe-heartbeat" => parse_observe_heartbeat_args(iter),
         "observe-defender" => parse_observe_defender_args(iter),
         "verify-defender-family1" => parse_verify_defender_family_args("verify-defender-family1", iter)
             .map(|(policy_json, state_file)| Command::VerifyDefenderFamily1 { policy_json, state_file }),
@@ -652,6 +654,38 @@ where
         sections.extend_from_slice(&IMPLEMENTED_SECTIONS);
     }
     Ok(Command::CollectInventory { sections })
+}
+
+fn parse_observe_heartbeat_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut count: u32 = 2;
+    let mut interval_ms: u64 = 1_000;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--count" => {
+                let val = iter.next().ok_or_else(|| "--count requires an integer between 1 and 10".to_owned())?;
+                let parsed: u32 = val.parse().map_err(|_| "--count must be an integer between 1 and 10".to_owned())?;
+                if parsed == 0 || parsed > 10 {
+                    return Err("--count must be between 1 and 10".to_owned());
+                }
+                count = parsed;
+            }
+            "--interval-ms" => {
+                let val =
+                    iter.next().ok_or_else(|| "--interval-ms requires an integer between 100 and 65000".to_owned())?;
+                let parsed: u64 =
+                    val.parse().map_err(|_| "--interval-ms must be an integer between 100 and 65000".to_owned())?;
+                if !(100..=65_000).contains(&parsed) {
+                    return Err("--interval-ms must be between 100 and 65000".to_owned());
+                }
+                interval_ms = parsed;
+            }
+            other => return Err(format!("unknown `observe-heartbeat` option: {other}")),
+        }
+    }
+    Ok(Command::ObserveHeartbeat { count, interval_ms })
 }
 
 fn parse_observe_defender_args<I>(mut iter: I) -> Result<Command, String>
@@ -1330,6 +1364,7 @@ fn print_usage() {
          \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
          \townrmm-agent verify-inventory-delivery [--state-dir <dir>] [--allow-temp-ancestors]\n\
          \townrmm-agent collect-inventory [--section hardware|os|network|accounts|software|services|readiness|all]\n\
+         \townrmm-agent observe-heartbeat [--count <1..=10>] [--interval-ms <100..=65000>]\n\
          \townrmm-agent observe-defender\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
@@ -1536,6 +1571,57 @@ fn main() -> ExitCode {
                     ));
                 }
                 println!("[{}]", parts.join(","));
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::ObserveHeartbeat { count, interval_ms }) => match os::observe_heartbeat(count, interval_ms) {
+            Ok(out) => {
+                let mut frames = Vec::with_capacity(out.frames_json.len());
+                for frame_json in &out.frames_json {
+                    let parsed =
+                        ownrmm_proto::json::parse(frame_json.as_bytes(), ownrmm_proto::limits::FRAME_BYTES_TO_SERVER);
+                    match parsed {
+                        Ok(val) => frames.push(val),
+                        Err(err) => {
+                            eprintln!("error: failed to serialize heartbeat frame: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                let mut os_obj = BTreeMap::new();
+                os_obj.insert("name".to_owned(), ownrmm_proto::json::Value::Str(out.os_name));
+                os_obj.insert("version".to_owned(), ownrmm_proto::json::Value::Str(out.os_version));
+                os_obj.insert("build".to_owned(), ownrmm_proto::json::Value::Str(out.os_build));
+                os_obj.insert("edition".to_owned(), ownrmm_proto::json::Value::Str(out.os_edition));
+                os_obj.insert("arch".to_owned(), ownrmm_proto::json::Value::Str(out.os_arch));
+
+                let mut obj = BTreeMap::new();
+                obj.insert("running_as_system".to_owned(), ownrmm_proto::json::Value::Bool(out.running_as_system));
+                obj.insert("session_id".to_owned(), ownrmm_proto::json::Value::Int(i64::from(out.session_id)));
+                obj.insert("os".to_owned(), ownrmm_proto::json::Value::Object(os_obj));
+                obj.insert("count".to_owned(), ownrmm_proto::json::Value::Int(i64::from(out.count)));
+                obj.insert(
+                    "interval_ms".to_owned(),
+                    ownrmm_proto::json::Value::Int(i64::try_from(out.interval_ms).unwrap_or(-1)),
+                );
+                obj.insert(
+                    "listening_tcp_ports".to_owned(),
+                    ownrmm_proto::json::Value::Int(i64::try_from(out.listening_tcp_ports).unwrap_or(-1)),
+                );
+                obj.insert(
+                    "bound_udp_ports".to_owned(),
+                    ownrmm_proto::json::Value::Int(i64::try_from(out.bound_udp_ports).unwrap_or(-1)),
+                );
+                obj.insert("handles_before".to_owned(), ownrmm_proto::json::Value::Int(i64::from(out.handles_before)));
+                obj.insert("handles_after".to_owned(), ownrmm_proto::json::Value::Int(i64::from(out.handles_after)));
+                obj.insert("frames".to_owned(), ownrmm_proto::json::Value::Array(frames));
+
+                let canonical = ownrmm_proto::json::to_canonical(&ownrmm_proto::json::Value::Object(obj));
+                println!("{}", String::from_utf8_lossy(&canonical));
                 ExitCode::SUCCESS
             }
             Err(message) => {
@@ -2002,6 +2088,28 @@ mod tests {
             ])
             .is_err()
         );
+        // P2.6b: read-only heartbeat telemetry observation subcommand parses bounds strictly.
+        assert_eq!(
+            parse_args(vec!["observe-heartbeat".to_owned()]),
+            Ok(Command::ObserveHeartbeat { count: 2, interval_ms: 1_000 })
+        );
+        assert_eq!(
+            parse_args(vec![
+                "observe-heartbeat".to_owned(),
+                "--count".to_owned(),
+                "3".to_owned(),
+                "--interval-ms".to_owned(),
+                "60000".to_owned(),
+            ]),
+            Ok(Command::ObserveHeartbeat { count: 3, interval_ms: 60_000 })
+        );
+        assert!(parse_args(vec!["observe-heartbeat".to_owned(), "--count".to_owned(), "0".to_owned()]).is_err());
+        assert!(parse_args(vec!["observe-heartbeat".to_owned(), "--count".to_owned(), "11".to_owned()]).is_err());
+        assert!(parse_args(vec!["observe-heartbeat".to_owned(), "--interval-ms".to_owned(), "99".to_owned()]).is_err());
+        assert!(
+            parse_args(vec!["observe-heartbeat".to_owned(), "--interval-ms".to_owned(), "65001".to_owned()]).is_err()
+        );
+        assert!(parse_args(vec!["observe-heartbeat".to_owned(), "--unknown".to_owned()]).is_err());
     }
 
     #[test]

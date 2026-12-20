@@ -535,3 +535,141 @@ fn p2_6b_pr_110_tm_56_revoked_and_archived_samples_skipped_and_candidate_runs_no
         world.stop().await;
     });
 }
+
+/// P2.6b opt-in lab-frame verifier (`OWNRMM_WINDOWS_HEARTBEAT_FILES=path1,path2,...`):
+/// ingests verbatim `PR-60` `heartbeat` wire frames captured by `ownrmm-agent.exe observe-heartbeat` on
+/// clean Windows 10, Windows 11, and Windows Server 2019 lab VMs over real WebSockets into `ownrmm-server`
+/// and PostgreSQL 18.7, verifying `heartbeat.ack`, daily partitioned `metric_samples` storage parity,
+/// duplicate-frame deduplication, hourly `metric_rollups` aggregation, and `x_roll_partitions`.
+#[test]
+#[ignore = "opt-in Windows lab verbatim heartbeat ingestion verifier; set OWNRMM_WINDOWS_HEARTBEAT_FILES"]
+fn p2_6b_verify_verbatim_windows_heartbeat_observations_against_real_server() {
+    let paths_raw = std::env::var("OWNRMM_WINDOWS_HEARTBEAT_FILES")
+        .expect("set OWNRMM_WINDOWS_HEARTBEAT_FILES to comma-separated observe-heartbeat JSON outputs");
+    let paths: Vec<String> = paths_raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+    assert!(!paths.is_empty(), "OWNRMM_WINDOWS_HEARTBEAT_FILES must list at least one file");
+
+    run(async {
+        let bounds = Bounds {
+            channel_heartbeat_interval_s: 60,
+            metric_ingest_interval: Duration::from_secs(3600),
+            ..roomy_bounds()
+        };
+        let Some(world) = World::start(bounds).await else { return };
+
+        let admin = world.operator("p26b-lab-admin", true).await;
+        let admin_cookie = world.session(&admin).await;
+        let tenant = world.tenant(&admin_cookie, "Lab Heartbeat Tenant").await;
+
+        let today_ms = world.database.utc_today_start_ms().await;
+        // Anchor samples in a completed UTC hour earlier today (or yesterday if within first UTC hour)
+        // so `app.x_rollup_metrics` can immediately aggregate the real Windows samples into `metric_rollups`.
+        let now_ms = world.now_ms();
+        let base_hour_ms = (now_ms / MS_PER_HOUR).saturating_sub(1) * MS_PER_HOUR;
+        let limits = ownrmm_proto::limits::Limits::defaults().effective();
+
+        let mut total_frames = 0usize;
+        for (idx, path) in paths.iter().enumerate() {
+            let bytes = std::fs::read(path).expect("read observe-heartbeat JSON");
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("parse observe-heartbeat JSON");
+            assert_eq!(doc["running_as_system"], serde_json::Value::Bool(true), "{path} must run as SYSTEM");
+            assert_eq!(doc["session_id"], serde_json::json!(0), "{path} must run in Session 0");
+            assert_eq!(doc["listening_tcp_ports"], serde_json::json!(0), "{path} must open 0 TCP ports");
+            assert_eq!(doc["bound_udp_ports"], serde_json::json!(0), "{path} must bind 0 UDP ports");
+
+            let frames_arr = doc["frames"].as_array().expect("frames array");
+            assert!(frames_arr.len() >= 2, "{path} must include at least 2 heartbeat frames");
+
+            let seed_byte = u8::try_from(0x60 + idx).expect("seed byte");
+            let (device_id, key) = enroll_device(&world, &admin_cookie, &tenant, "Lab Site", seed_byte).await;
+
+            let mut expected = Vec::new();
+            for (f_idx, frame_val) in frames_arr.iter().enumerate() {
+                let raw_frame = serde_json::to_vec(frame_val).expect("serialize frame");
+                let decoded = ownrmm_proto::channel::decode_agent_frame(&raw_frame, &limits)
+                    .expect("verbatim Windows frame must decode cleanly");
+                let hb = match decoded.frame {
+                    AgentFrame::Heartbeat(hb) => hb,
+                    other => panic!("expected Heartbeat frame in {path}, got {other:?}"),
+                };
+                assert!(hb.mem_total_kib > 0 && hb.mem_used_kib <= hb.mem_total_kib);
+                assert!(!hb.disks.is_empty(), "{path} reported empty disks");
+                let sample_t = base_hour_ms + 5_000 + u64::try_from(f_idx).expect("f_idx") * 60_000;
+                world.wall().set_ms(sample_t);
+
+                let mut ws =
+                    connect_and_hello(&world.server, &device_id, &key, &[START_GRANT_FEATURE], "203.0.113.60").await;
+                ws.send_agent_frame(2, None, AgentFrame::Heartbeat(hb.clone())).await;
+                let ack = ws.recv_server_frame().await;
+                assert!(matches!(ack.frame, ServerFrame::HeartbeatAck(a) if a.server_time_ms == sample_t));
+                drop(ws);
+
+                expected.push((sample_t, MetricSampleValues::from_heartbeat(&hb).expect("expected sample")));
+                total_frames += 1;
+            }
+
+            let rep = world.server.running.state.0.metrics_ingest.flush_once(&world.db).await.expect("flush");
+            assert_eq!(rep.inserted as usize, frames_arr.len(), "all frames inserted for {path}");
+            assert_eq!(rep.skipped_duplicate, 0);
+
+            // Replay frame 0 at the exact same timestamp -> deduplicated cleanly (`skipped_duplicate == 1`).
+            let raw0 = serde_json::to_vec(&frames_arr[0]).expect("serialize frame 0");
+            let AgentFrame::Heartbeat(hb0) =
+                ownrmm_proto::channel::decode_agent_frame(&raw0, &limits).expect("decode frame 0").frame
+            else {
+                unreachable!();
+            };
+            world.wall().set_ms(expected[0].0);
+            let mut ws_dup =
+                connect_and_hello(&world.server, &device_id, &key, &[START_GRANT_FEATURE], "203.0.113.60").await;
+            ws_dup.send_agent_frame(2, None, AgentFrame::Heartbeat(hb0)).await;
+            assert!(matches!(ws_dup.recv_server_frame().await.frame, ServerFrame::HeartbeatAck(_)));
+            drop(ws_dup);
+            let dup_rep = world.server.running.state.0.metrics_ingest.flush_once(&world.db).await.expect("flush dup");
+            assert_eq!(dup_rep.inserted, 0);
+            assert_eq!(dup_rep.skipped_duplicate, 1);
+
+            // Read back stored partitioned rows under tenant RLS and verify exact parity.
+            let scope = TenantScope::for_device(&world.db, &device_id).await.expect("scope").expect("t");
+            let mut rtx = scope.begin_read(&world.db).await.expect("read");
+            let stored = rtx
+                .metric_samples(&device_id, today_ms.saturating_sub(MS_PER_DAY), now_ms + MS_PER_DAY, 20)
+                .await
+                .expect("samples");
+            assert_eq!(stored.len(), expected.len());
+            for (row, (exp_t, exp_val)) in stored.iter().rev().zip(expected.iter()) {
+                assert_eq!(row.sampled_ms, *exp_t);
+                assert_eq!(row.values, *exp_val);
+            }
+            drop(rtx);
+
+            eprintln!(
+                "verified_windows_lab_ingestion file={path} os={} {} ({}) frames={} cpu_0={} cpu_1={} mem_mib={}/{} disks={} dup_skipped=1",
+                doc["os"]["name"].as_str().unwrap_or("?"),
+                doc["os"]["edition"].as_str().unwrap_or("?"),
+                doc["os"]["build"].as_str().unwrap_or("?"),
+                expected.len(),
+                expected[0].1.cpu_per_mille,
+                expected[1].1.cpu_per_mille,
+                expected[1].1.memory_used_bytes / (1024 * 1024),
+                expected[1].1.memory_total_bytes / (1024 * 1024),
+                frames_arr[1]["disks"].as_array().map_or(0, Vec::len),
+            );
+        }
+
+        // Roll up the completed UTC hour and roll partitions cleanly on PostgreSQL 18.7.
+        let rollup_rep = cross_tenant::rollup_metrics(&world.db, 4).await.expect("rollup metrics");
+        assert!(rollup_rep.hours_rolled >= 1, "expected at least 1 rolled hour, got {rollup_rep:?}");
+        assert!(rollup_rep.rows_upserted as usize >= paths.len(), "expected rollup row per lab VM");
+        cross_tenant::roll_partitions(&world.db).await.expect("roll partitions");
+        eprintln!(
+            "verified_windows_lab_rollup_and_partitions vms={} total_frames={} hours_rolled={} rollup_rows={}",
+            paths.len(),
+            total_frames,
+            rollup_rep.hours_rolled,
+            rollup_rep.rows_upserted,
+        );
+
+        world.stop().await;
+    });
+}

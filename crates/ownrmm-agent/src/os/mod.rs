@@ -847,6 +847,164 @@ pub fn verify_offline_policy(
     Err("`verify-offline-policy` is supported only on Windows lab VMs".to_owned())
 }
 
+/// Output of a strictly read-only heartbeat telemetry observation pass (`P2.6b`, `PR-59`, `PR-60`,
+/// `observe-heartbeat`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatObserveOutput {
+    /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Operating system display name (`hello.os.name`).
+    pub os_name: String,
+    /// Operating system version (`hello.os.version`).
+    pub os_version: String,
+    /// Operating system build (`hello.os.build`).
+    pub os_build: String,
+    /// Operating system edition (`hello.os.edition`).
+    pub os_edition: String,
+    /// Operating system architecture (`hello.os.arch`).
+    pub os_arch: String,
+    /// Number of heartbeat frames observed.
+    pub count: u32,
+    /// Inter-heartbeat interval in milliseconds.
+    pub interval_ms: u64,
+    /// Listening TCP ports owned by this process (must be 0, `TM-9`).
+    pub listening_tcp_ports: usize,
+    /// Bound UDP ports owned by this process (must be 0, `TM-9`).
+    pub bound_udp_ports: usize,
+    /// OS handle count before sampling.
+    pub handles_before: u32,
+    /// OS handle count after sampling.
+    pub handles_after: u32,
+    /// Canonical JSON wire encodings of each validated `PR-60` framed `heartbeat` message.
+    pub frames_json: Vec<String>,
+}
+
+/// Performs a strictly read-only Windows heartbeat telemetry observation pass (`P2.6b`, `PR-59`, `PR-60`).
+///
+/// Seeds `CpuUsageSampler` from `GetSystemTimes` exactly as `WindowsAgentDriver::new` does, waits 250 ms
+/// before the first sample so sample 1 carries a real CPU interval, and waits `interval_ms` between
+/// subsequent samples. Every emitted frame is encoded through `ownrmm_proto::channel::Framed::encode`,
+/// verified <= 4 KiB (`PR-60`), decoded back with `decode_agent_frame`, and validated through
+/// `MetricSampleValues::from_heartbeat`.
+#[cfg(windows)]
+pub fn observe_heartbeat(count: u32, interval_ms: u64) -> Result<HeartbeatObserveOutput, String> {
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+
+    use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
+    use ownrmm_proto::channel::{AgentFrame, Framed, Heartbeat, decode_agent_frame};
+    use ownrmm_proto::json::MAX_INT;
+    use ownrmm_proto::limits::Limits;
+    use ownrmm_proto::metrics::MetricSampleValues;
+
+    if count == 0 || count > 10 {
+        return Err("`--count` must be between 1 and 10".to_owned());
+    }
+    if !(100..=65_000).contains(&interval_ms) {
+        return Err("`--interval-ms` must be between 100 and 65000".to_owned());
+    }
+
+    const MAX_JSON_U64: u64 = MAX_INT as u64;
+    let pid = windows::inspect::current_pid();
+    let running_as_system = windows::acl::is_current_process_local_system().unwrap_or(false);
+    let session_id = windows::inspect::process_session_id(pid).unwrap_or(u32::MAX);
+    let handles_before = windows::inspect::current_process_handle_count().unwrap_or(0);
+    let os_info = windows::inventory::read_windows_hello_os_info();
+
+    let mono = windows::driver::WindowsMonotonicClock;
+    let wall = SystemWallClock;
+    let mut sampler = metrics_parse::CpuUsageSampler::new();
+    if let Some(raw_cpu) = windows::driver::read_windows_cpu_times() {
+        sampler.seed(mono.now_ms(), raw_cpu);
+    }
+    let cpu_sampler = Mutex::new(sampler);
+    let limits = Limits::defaults().effective();
+    let mut frames_json = Vec::with_capacity(usize::try_from(count).unwrap_or(2));
+
+    for idx in 0..count {
+        if idx == 0 {
+            thread::sleep(Duration::from_millis(250));
+        } else {
+            thread::sleep(Duration::from_millis(interval_ms));
+        }
+
+        let t = windows::driver::read_windows_telemetry(&mono, &cpu_sampler);
+        let mem_total_kib = t.mem_total_kib.min(MAX_JSON_U64);
+        let mem_used_kib = t.mem_used_kib.min(mem_total_kib);
+        let disks = t
+            .disks
+            .into_iter()
+            .filter(|d| !d.mount.is_empty() && d.mount.len() <= 128)
+            .take(16)
+            .map(|mut d| {
+                d.total_kib = d.total_kib.min(MAX_JSON_U64);
+                d.free_kib = d.free_kib.min(d.total_kib);
+                d
+            })
+            .collect();
+        let hb = Heartbeat {
+            time_ms: wall.unix_ms().min(MAX_JSON_U64),
+            uptime_s: t.uptime_s.min(MAX_JSON_U64),
+            cpu_permille: t.cpu_permille.min(1_000),
+            mem_total_kib,
+            mem_used_kib,
+            disks,
+            policy_sha256: None,
+            pending_reboot: t.pending_reboot,
+            jobs_running: 0,
+        };
+        let encoded = Framed { seq: u64::from(idx) + 1, re: None, frame: AgentFrame::Heartbeat(hb.clone()) }
+            .encode(&limits)
+            .map_err(|e| format!("failed to encode PR-60 heartbeat frame: {e:?}"))?;
+        if encoded.len() > 4_096 {
+            return Err(format!("encoded heartbeat frame exceeded 4096 bytes: {}", encoded.len()));
+        }
+        let decoded = decode_agent_frame(&encoded, &limits)
+            .map_err(|e| format!("failed to round-trip PR-60 heartbeat: {e:?}"))?;
+        if !matches!(decoded.frame, AgentFrame::Heartbeat(_)) {
+            return Err("round-tripped frame was not heartbeat".to_owned());
+        }
+        let sample = MetricSampleValues::from_heartbeat(&hb)
+            .map_err(|e| format!("MetricSampleValues::from_heartbeat failed: {e}"))?;
+        sample.validate().map_err(|e| format!("MetricSampleValues::validate failed: {e}"))?;
+        let text = String::from_utf8(encoded).map_err(|e| format!("encoded heartbeat is not UTF-8: {e}"))?;
+        frames_json.push(text);
+    }
+
+    let ports = windows::inspect::process_listening_ports(pid).unwrap_or_default();
+    let handles_after = windows::inspect::current_process_handle_count().unwrap_or(0);
+
+    Ok(HeartbeatObserveOutput {
+        running_as_system,
+        session_id,
+        os_name: os_info.name,
+        os_version: os_info.version,
+        os_build: os_info.build,
+        os_edition: os_info.edition,
+        os_arch: match os_info.arch {
+            ownrmm_proto::encoding::Arch::X86_64 => "x86_64",
+            ownrmm_proto::encoding::Arch::Aarch64 => "aarch64",
+        }
+        .to_owned(),
+        count,
+        interval_ms,
+        listening_tcp_ports: ports.tcp_listening.len(),
+        bound_udp_ports: ports.udp_bound.len(),
+        handles_before,
+        handles_after,
+        frames_json,
+    })
+}
+
+/// Performs a strictly read-only heartbeat telemetry observation (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn observe_heartbeat(_count: u32, _interval_ms: u64) -> Result<HeartbeatObserveOutput, String> {
+    Err("`observe-heartbeat` is supported only on Windows".to_owned())
+}
+
 /// Runs one unified Defender integration enforcement cycle (unsupported on non-Windows platforms).
 #[cfg(not(windows))]
 pub fn verify_defender_integration(
