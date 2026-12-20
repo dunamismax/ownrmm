@@ -6,13 +6,17 @@ import {
 	canCancelJob,
 	canCreateTenant,
 	canEditGlobalLibrary,
+	canEditGlobalPolicy,
 	canEditTenantLibrary,
 	canManageEnrollmentTokens,
 	canManageOperators,
+	canManagePolicies,
 	canManageSites,
+	canManageTags,
 	canManageTenantRoles,
 	canManageTotp,
 	canModifyOperatorAuthority,
+	canPlaceDevice,
 	canReadGlobalScriptLibrary,
 	canReadJobOutput,
 	canReadPlatformAudit,
@@ -27,6 +31,7 @@ import {
 	canSeeEnrollmentTokens,
 	canSeeJobs,
 	canSeeOperators,
+	canSeePolicies,
 	effectiveTenantRole,
 	MAX_PASSKEYS,
 	usableMethodCount
@@ -255,5 +260,39 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canReadJobOutput(multi, 't-audit', libraryJob)).toBe(false);
 		expect(canReadJobOutput(multi, 't-audit', adHocJob)).toBe(false);
 		expect(canCancelJob(multi, 't-audit', false, libraryJob)).toBe(false);
+	});
+
+	it('gates policies, tags, device placement, and global policy per MT-116', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canEditGlobalPolicy(sa)).toBe(true);
+		expect(canEditGlobalPolicy(multi)).toBe(false);
+
+		expect(canSeePolicies(sa, 't-admin')).toBe(true);
+		expect(canSeePolicies(multi, 't-admin')).toBe(true);
+		expect(canSeePolicies(multi, 't-tech')).toBe(true);
+		expect(canSeePolicies(multi, 't-audit')).toBe(true);
+		expect(canSeePolicies(multi, 't-other')).toBe(false);
+
+		expect(canManagePolicies(sa, 't-admin', false)).toBe(true);
+		expect(canManagePolicies(sa, 't-admin', true)).toBe(false);
+		expect(canManagePolicies(multi, 't-admin', false)).toBe(true);
+		expect(canManagePolicies(multi, 't-admin', true)).toBe(false);
+		expect(canManagePolicies(multi, 't-tech', false)).toBe(false);
+		expect(canManagePolicies(multi, 't-audit', false)).toBe(false);
+
+		expect(canManageTags(multi, 't-admin', false)).toBe(true);
+		expect(canManageTags(multi, 't-admin', true)).toBe(false);
+		expect(canManageTags(multi, 't-tech', false)).toBe(false);
+
+		expect(canPlaceDevice(multi, 't-admin', false)).toBe(true);
+		expect(canPlaceDevice(multi, 't-admin', true)).toBe(false);
+		expect(canPlaceDevice(multi, 't-tech', false)).toBe(false);
+		expect(canPlaceDevice(multi, 't-audit', false)).toBe(false);
 	});
 });

@@ -142,6 +142,49 @@ export function canEditGlobalLibrary(session: SessionInfo | null): boolean {
 	return session?.operator.is_super_admin === true;
 }
 
+/** MT-116: every role in a tenant may see policies, assignments, tags, and a device's effective policy. */
+export function canSeePolicies(session: SessionInfo | null, tenantId: string | null): boolean {
+	return effectiveTenantRole(session, tenantId) !== null;
+}
+
+/** MT-116: creating, editing, deleting, previewing, or assigning tenant policies requires admin role on an active tenant. */
+export function canManagePolicies(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/** MT-116: creating, editing, or deleting tags requires admin role on an active tenant. */
+export function canManageTags(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/** MT-116: moving a device between sites, rings, or tags requires admin role on an active tenant. */
+export function canPlaceDevice(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/** MT-116: reading, previewing, and editing the platform-wide global policy is super_admin only. */
+export function canEditGlobalPolicy(session: SessionInfo | null): boolean {
+	return session?.operator.is_super_admin === true;
+}
+
 /** MT-70: technicians may run approved library scripts; admins may run any library script. */
 export function canRunLibraryScript(
 	session: SessionInfo | null,

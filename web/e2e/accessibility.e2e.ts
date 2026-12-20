@@ -4,24 +4,32 @@ import { expect, test, type Page } from '@playwright/test';
 import type {
 	AccountFactors,
 	AuditEvent,
+	DeviceEffectivePolicy,
 	DeviceInfo,
 	DeviceInventory,
+	DevicePlacementInfo,
 	DeviceSummary,
 	EnrollmentTokenInfo,
 	FleetDeviceInfo,
+	GlobalPolicyInfo,
 	InventoryHistoryEntry,
 	JobInfo,
 	JobOutputStreamFrame,
 	OperatorInfo,
 	Page as ApiPage,
+	PolicyAssignmentInfo,
+	PolicyInfo,
+	PolicySummary,
 	ScriptInfo,
 	ScriptVersionInfo,
 	SessionInfo,
 	SiteInfo,
 	SoftwareSearchHit,
+	TagInfo,
 	TenantInfo,
 	TenantSummary
 } from '../src/lib/api/types.ts';
+import { ASR_RULES } from '../src/lib/console/policy.ts';
 import {
 	contrast,
 	parseComputed,
@@ -697,6 +705,166 @@ async function mountConsoleFixtures(page: Page) {
 			body: JSON.stringify(auditPage)
 		})
 	);
+
+	// P2.5b policy, assignment, tag, placement, and global policy fixtures.
+	const POLICY_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
+	const TAG_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+	const builtin = { level: 'builtin', policy_version: 1 };
+	const asrRules: Record<string, unknown> = {};
+	for (const rule of ASR_RULES) {
+		asrRules[rule.guid] = { value: rule.builtinMode, source: builtin };
+	}
+	const compiledDoc: Record<string, unknown> = {
+		format_version: 1,
+		device_id: DEV_A1,
+		sources: [{ family: 'defender', ...builtin }],
+		families: {
+			defender: {
+				schema_version: '1.0',
+				settings: {
+					realtime_protection: { value: 'on', source: builtin },
+					behavior_monitoring: { value: 'on', source: builtin },
+					ioav_protection: { value: 'on', source: builtin },
+					script_scanning: { value: 'on', source: builtin },
+					network_protection: { value: 'audit', source: builtin },
+					pua_protection: { value: 'audit', source: builtin },
+					cloud_protection: { value: 'on', source: builtin },
+					block_at_first_sight: { value: 'on', source: builtin },
+					sample_submission: { value: 'safe', source: builtin },
+					cloud_block_level: { value: 'high', source: builtin },
+					cloud_extended_timeout_s: { value: 50, source: builtin },
+					asr_rules: asrRules,
+					asr_exclusions: { members: [] },
+					asr_rule_exclusions: {},
+					exclusion_paths: { members: [] },
+					exclusion_extensions: { members: [] },
+					exclusion_processes: { members: [] },
+					exclusion_ip_addresses: { members: [] },
+					remove_unlisted_exclusions: { value: 'off', source: builtin },
+					server_primary_antivirus: { value: 'undeclared', source: builtin },
+					enforcement_mode: { value: 'enforce', source: builtin },
+					expect_tamper_protection: { value: 'on', source: builtin },
+					signature_max_age_hours: { value: 48, source: builtin },
+					drift_interval_minutes: { value: 30, source: builtin }
+				}
+			}
+		}
+	};
+	await page.route(`**/api/v1/tenants/${TENANT_A}/policies**`, (route) => {
+		if (route.request().url().includes(`/${POLICY_ID}`)) {
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					id: POLICY_ID,
+					family: 'defender',
+					name: 'Clinic Standard',
+					version: 1,
+					document: { network_protection: { value: 'block' } },
+					updated_by: ADMIN_SESSION.operator.id,
+					updated_ms: RECEIVED_MS,
+					tenant_revision: 1
+				} satisfies PolicyInfo)
+			});
+		}
+		return route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{
+						id: POLICY_ID,
+						family: 'defender',
+						name: 'Clinic Standard',
+						version: 1,
+						updated_by: ADMIN_SESSION.operator.id,
+						updated_ms: RECEIVED_MS
+					}
+				],
+				next_cursor: null
+			} satisfies ApiPage<PolicySummary>)
+		});
+	});
+	await page.route(`**/api/v1/tenants/${TENANT_A}/policy-assignments**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{
+						id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1',
+						policy_id: POLICY_ID,
+						family: 'defender',
+						target: { level: 'tenant' },
+						assigned_by: ADMIN_SESSION.operator.id,
+						assigned_ms: RECEIVED_MS
+					}
+				],
+				next_cursor: null
+			} satisfies ApiPage<PolicyAssignmentInfo>)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/tags**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [{ id: TAG_ID, name: 'Workstations', priority: 10, created_ms: RECEIVED_MS }],
+				next_cursor: null
+			} satisfies ApiPage<TagInfo>)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}/policy`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				device_id: DEV_A1,
+				effective_document: compiledDoc,
+				effective_sha256: 'a'.repeat(64),
+				compile_error: null,
+				compiled_version: 1,
+				compiled_sha256: 'a'.repeat(64),
+				compiled_ms: RECEIVED_MS,
+				unsupported_families: [],
+				global_policy_version: 0,
+				builtin_policy_version: 1,
+				tenant_revision: 1,
+				reported_policy_sha256: 'a'.repeat(64),
+				policy_refused_sha256: null,
+				policy_refused_reason: null
+			} satisfies DeviceEffectivePolicy)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}/placement`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				device_id: DEV_A1,
+				site_id: SITE_A1,
+				ring: 'standard',
+				tags: [{ id: TAG_ID, name: 'Workstations', priority: 10, created_ms: RECEIVED_MS }],
+				tenant_revision: 1
+			} satisfies DevicePlacementInfo)
+		})
+	);
+	await page.route('**/api/v1/policies/global/defender', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				id: null,
+				family: 'defender',
+				version: 0,
+				global_policy_version: 0,
+				builtin_policy_version: 1,
+				document: {},
+				updated_by: null,
+				updated_ms: null
+			} satisfies GlobalPolicyInfo)
+		})
+	);
 }
 
 async function expectAccessibleNoOverflow(page: Page, label: string) {
@@ -746,7 +914,7 @@ test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive
 			await expect(page.getByRole('heading', { name: 'Fleet devices' })).toBeVisible();
 			await expectAccessibleNoOverflow(page, `/devices fleet (${scheme})`);
 
-			// 3. Device detail (/devices/[tenantId]/[deviceId] — ALL 7 tabs + history drawer)
+			// 3. Device detail (/devices/[tenantId]/[deviceId] — inventory tabs + history drawer)
 			await page.goto(`/devices/${TENANT_A}/${DEV_A1}`, { waitUntil: 'networkidle' });
 			await expect(page.getByRole('heading', { level: 1, name: 'LAB-WIN11-01' })).toBeVisible();
 			for (const tabName of [
@@ -829,6 +997,43 @@ test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive
 			await page.goto('/account', { waitUntil: 'networkidle' });
 			await expect(page.getByRole('heading', { level: 1, name: 'Account security' })).toBeVisible();
 			await expectAccessibleNoOverflow(page, `/account (${scheme})`);
+		}
+
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('Defender policy tabs and Device detail Policy tab pass WCAG 2.2 AA in both themes with zero console errors', async ({
+		page,
+		baseURL
+	}) => {
+		await mountConsoleFixtures(page);
+		const seen = watch(page);
+
+		for (const scheme of ['light', 'dark'] as const) {
+			await page.emulateMedia({ colorScheme: scheme });
+
+			await page.goto(`/devices/${TENANT_A}/${DEV_A1}`, { waitUntil: 'networkidle' });
+			await expect(page.getByRole('heading', { level: 1, name: 'LAB-WIN11-01' })).toBeVisible();
+			await page.getByRole('tab', { name: 'Policy' }).click();
+			await expect(page.getByRole('tab', { name: 'Policy' })).toHaveAttribute(
+				'aria-selected',
+				'true'
+			);
+			await expectAccessibleNoOverflow(page, `/devices/detail Policy (${scheme})`);
+
+			await page.goto('/policies', { waitUntil: 'networkidle' });
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Defender policies' })
+			).toBeVisible();
+			for (const tabName of ['Policies', 'Assignments', 'Tags', 'Global default']) {
+				await page.getByRole('tab', { name: tabName }).click();
+				await expect(page.getByRole('tab', { name: tabName })).toHaveAttribute(
+					'aria-selected',
+					'true'
+				);
+				await expectAccessibleNoOverflow(page, `/policies ${tabName} (${scheme})`);
+			}
 		}
 
 		expect(seen.errors).toEqual([]);
@@ -952,7 +1157,7 @@ test.describe('P1.8 keyboard-only operation, focus visibility, and inline error 
 			'true'
 		);
 		await page.keyboard.press('End');
-		await expect(page.getByRole('tab', { name: 'Capabilities' })).toHaveAttribute(
+		await expect(page.getByRole('tab', { name: 'Policy' })).toHaveAttribute(
 			'aria-selected',
 			'true'
 		);
@@ -1017,6 +1222,7 @@ test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/
 				'/setup',
 				'/devices',
 				`/devices/${TENANT_A}/${DEV_A1}`,
+				'/policies',
 				'/software',
 				'/scripts',
 				'/jobs',
@@ -1030,13 +1236,24 @@ test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/
 			for (const route of routes) {
 				await page.goto(route, { waitUntil: 'networkidle' });
 				await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-				const metrics = await page.evaluate(() => ({
-					scrollWidth: document.documentElement.scrollWidth,
-					clientWidth: document.documentElement.clientWidth
-				}));
+				const metrics = await page.evaluate(() => {
+					const vw = document.documentElement.clientWidth;
+					const offenders = Array.from(document.querySelectorAll('*'))
+						.filter((el) => el.getBoundingClientRect().right > vw + 1)
+						.slice(0, 8)
+						.map((el) => {
+							const r = el.getBoundingClientRect();
+							return `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}.${String(el.className || '').replace(/\s+/g, '.')}(right=${Math.round(r.right)},w=${Math.round(r.width)})`;
+						});
+					return {
+						scrollWidth: document.documentElement.scrollWidth,
+						clientWidth: vw,
+						offenders
+					};
+				});
 				expect(
 					metrics.scrollWidth,
-					`${route} at ${viewport.width}px (scrollWidth=${metrics.scrollWidth}, clientWidth=${metrics.clientWidth})`
+					`${route} at ${viewport.width}px (scrollWidth=${metrics.scrollWidth}, clientWidth=${metrics.clientWidth}, offenders=${metrics.offenders.join(', ')})`
 				).toBeLessThanOrEqual(metrics.clientWidth);
 			}
 

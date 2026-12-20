@@ -5,12 +5,18 @@
 	import { page } from '$app/state';
 	import type {
 		Capability,
+		DeviceEffectivePolicy,
 		DeviceInfo,
 		DeviceInventory,
+		DevicePlacementInfo,
+		DeviceRing,
 		InventoryHistoryEntry,
 		InventorySection,
 		Observed,
+		PolicyPreviewResponse,
+		PolicySummary,
 		SiteInfo,
+		TagInfo,
 		TenantInfo
 	} from '#lib/api/types.ts';
 	import {
@@ -43,14 +49,35 @@
 		timeSourceLabel,
 		triStateBadge
 	} from '#lib/console/format.ts';
-	import { canRevokeDevice, canRunLibraryScript } from '#lib/console/permissions.ts';
+	import {
+		canPlaceDevice,
+		canRevokeDevice,
+		canRunLibraryScript
+	} from '#lib/console/permissions.ts';
+	import {
+		compileErrorLabel,
+		DEFENDER_FAMILY,
+		MAX_TAGS_PER_DEVICE,
+		parseCompiledDefenderDocument,
+		policyRefusalLabel,
+		type PolicyNameResolvers
+	} from '#lib/console/policy.ts';
+	import EffectivePolicyView from '#lib/console/policy/EffectivePolicyView.svelte';
+	import PolicyPreviewPanel from '#lib/console/policy/PolicyPreviewPanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
 	const LIVE_POLL_MS = 2_500;
 
 	type TabId =
-		'hardware' | 'os' | 'network' | 'software' | 'services' | 'accounts' | 'capabilities';
+		| 'hardware'
+		| 'os'
+		| 'network'
+		| 'software'
+		| 'services'
+		| 'accounts'
+		| 'capabilities'
+		| 'policy';
 
 	const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
 		{ id: 'hardware', label: 'Hardware' },
@@ -59,7 +86,8 @@
 		{ id: 'software', label: 'Software' },
 		{ id: 'services', label: 'Services' },
 		{ id: 'accounts', label: 'Accounts' },
-		{ id: 'capabilities', label: 'Capabilities' }
+		{ id: 'capabilities', label: 'Capabilities' },
+		{ id: 'policy', label: 'Policy' }
 	];
 
 	let ready = $state(false);
@@ -91,8 +119,29 @@
 	let loadingHistory = $state(false);
 	let historyError = $state<string | null>(null);
 
+	// Device effective policy & placement (loaded lazily when the Policy tab opens)
+	let effectivePolicy = $state<DeviceEffectivePolicy | null>(null);
+	let placement = $state<DevicePlacementInfo | null>(null);
+	let tenantTags = $state<TagInfo[]>([]);
+	let tenantPolicies = $state<PolicySummary[]>([]);
+	let loadingPolicy = $state(false);
+	let policyLoadedFor = $state<string | null>(null);
+	let policyError = $state<string | null>(null);
+	let policyNotice = $state<string | null>(null);
+
+	let draftSiteId = $state('');
+	let draftRing = $state<DeviceRing>('standard');
+	let draftTagIds = $state<string[]>([]);
+	let placementPreview = $state<PolicyPreviewResponse | null>(null);
+	let placementPreviewStale = $state(false);
+	let placementPreviewConflict = $state<string | null>(null);
+	let placementCommitError = $state<string | null>(null);
+	let loadingPlacementPreview = $state(false);
+	let committingPlacement = $state(false);
+
 	let loadSeq = 0;
 	let historySeq = 0;
+	let policySeq = 0;
 	let syncedRouteTenantId: string | null = null;
 
 	const routeTenantId = $derived(page.params.tenantId ?? '');
@@ -111,6 +160,40 @@
 			device.revoked_ms === null &&
 			canRunLibraryScript(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
+	const allowPlacement = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			canPlaceDevice(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
+	const parsedEffectivePolicy = $derived(
+		parseCompiledDefenderDocument(effectivePolicy?.effective_document ?? null)
+	);
+	const policyNameResolvers = $derived.by((): PolicyNameResolvers => ({
+		tenantName: tenantInfo?.name,
+		policyNames: new Map(tenantPolicies.map((p) => [p.id, p.name])),
+		siteNames: new Map(sites.map((s) => [s.id, s.name])),
+		tagNames: new Map(tenantTags.map((t) => [t.id, t.name])),
+		deviceNames: device
+			? new Map([[device.id, device.hostname ?? `Unnamed (${shortId(device.id)})`]])
+			: undefined
+	}));
+	const policySyncBadge = $derived.by(() => {
+		if (!effectivePolicy) return null;
+		if (effectivePolicy.policy_refused_reason !== null) {
+			return { label: 'Refused by agent', tone: 'critical' as const };
+		}
+		if (
+			effectivePolicy.compiled_sha256 !== null &&
+			effectivePolicy.reported_policy_sha256 !== null &&
+			effectivePolicy.compiled_sha256 === effectivePolicy.reported_policy_sha256
+		) {
+			return { label: 'Synced on agent', tone: 'ok' as const };
+		}
+		if (effectivePolicy.compiled_sha256 !== null) {
+			return { label: 'Pending agent sync', tone: 'warn' as const };
+		}
+		return { label: 'Not compiled yet', tone: 'neutral' as const };
+	});
 	const awaitingFirstInventory = $derived(
 		inventory !== null &&
 			inventory.hardware === null &&
@@ -156,6 +239,19 @@
 
 	onMount(() => {
 		ready = true;
+		const tabParam = new URLSearchParams(window.location.search).get('tab');
+		if (
+			tabParam === 'hardware' ||
+			tabParam === 'os' ||
+			tabParam === 'network' ||
+			tabParam === 'software' ||
+			tabParam === 'services' ||
+			tabParam === 'accounts' ||
+			tabParam === 'capabilities' ||
+			tabParam === 'policy'
+		) {
+			activeTab = tabParam;
+		}
 		void consoleStore.ensureLoaded({ forceCheck: true });
 	});
 
@@ -178,6 +274,7 @@
 		if (consoleStore.status !== 'signed_in') {
 			loadSeq += 1;
 			historySeq += 1;
+			policySeq += 1;
 			syncedRouteTenantId = null;
 			tenantInfo = null;
 			sites = [];
@@ -190,6 +287,7 @@
 			historySection = null;
 			historyEntries = [];
 			historyNextCursor = null;
+			clearPolicyState();
 			return;
 		}
 		const tenantId = routeTenantId;
@@ -214,7 +312,19 @@
 		historySection = null;
 		historyEntries = [];
 		historyNextCursor = null;
+		clearPolicyState();
 		void loadDeviceAndInventory(tenantId, deviceId, false);
+	});
+
+	// Lazily load device effective policy & placement only when the Policy tab is opened.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in' || activeTab !== 'policy') return;
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (tenantId === '' || deviceId === '') return;
+		const key = `${tenantId}:${deviceId}`;
+		if (policyLoadedFor === key || loadingPolicy) return;
+		void loadDevicePolicyData(tenantId, deviceId);
 	});
 
 	// Live presence poll: read-only GET of device metadata (never renews session, Q-45).
@@ -267,6 +377,158 @@
 			if (!silent && seq === loadSeq) {
 				loading = false;
 			}
+		}
+	}
+
+	function clearPolicyState() {
+		policySeq += 1;
+		effectivePolicy = null;
+		placement = null;
+		tenantTags = [];
+		tenantPolicies = [];
+		loadingPolicy = false;
+		policyLoadedFor = null;
+		policyError = null;
+		policyNotice = null;
+		draftSiteId = '';
+		draftRing = 'standard';
+		draftTagIds = [];
+		placementPreview = null;
+		placementPreviewStale = false;
+		placementPreviewConflict = null;
+		placementCommitError = null;
+	}
+
+	async function loadDevicePolicyData(tenantId: string, deviceId: string) {
+		const seq = ++policySeq;
+		loadingPolicy = true;
+		policyError = null;
+		try {
+			const [eff, place, tagPage, policyPage] = await Promise.all([
+				consoleStore.api.getDevicePolicy(tenantId, deviceId),
+				consoleStore.api.getDevicePlacement(tenantId, deviceId),
+				consoleStore.api.listTags(tenantId).catch(() => ({ items: [], next_cursor: null })),
+				consoleStore.api
+					.listPolicies(tenantId, { family: DEFENDER_FAMILY })
+					.catch(() => ({ items: [], next_cursor: null }))
+			]);
+			if (seq !== policySeq || routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			effectivePolicy = eff;
+			placement = place;
+			tenantTags = tagPage.items;
+			tenantPolicies = policyPage.items;
+			draftSiteId = place.site_id;
+			draftRing = place.ring;
+			draftTagIds = place.tags.map((t) => t.id);
+			policyLoadedFor = `${tenantId}:${deviceId}`;
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (seq !== policySeq) return;
+			policyError =
+				error instanceof ConsoleApiError
+					? error.message
+					: 'Could not load effective policy for this device.';
+		} finally {
+			if (seq === policySeq) loadingPolicy = false;
+		}
+	}
+
+	function toggleDraftTag(tagId: string, checked: boolean) {
+		if (checked) {
+			if (!draftTagIds.includes(tagId) && draftTagIds.length < MAX_TAGS_PER_DEVICE) {
+				draftTagIds = [...draftTagIds, tagId];
+			}
+		} else {
+			draftTagIds = draftTagIds.filter((id) => id !== tagId);
+		}
+		if (placementPreview) placementPreviewStale = true;
+	}
+
+	async function handlePreviewPlacement(event?: SubmitEvent) {
+		event?.preventDefault();
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (!tenantId || !deviceId || !allowPlacement || loadingPlacementPreview) return;
+		if (draftSiteId === '') {
+			policyError = 'Select a site for this device.';
+			return;
+		}
+		loadingPlacementPreview = true;
+		policyError = null;
+		policyNotice = null;
+		placementPreviewConflict = null;
+		placementCommitError = null;
+		try {
+			const preview = await consoleStore.api.previewPolicyChange(tenantId, {
+				kind: 'place_device',
+				device_id: deviceId,
+				site_id: draftSiteId,
+				ring: draftRing,
+				tag_ids: draftTagIds
+			});
+			if (routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			placementPreview = preview;
+			placementPreviewStale = false;
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			policyError =
+				error instanceof ConsoleApiError ? error.message : 'Could not preview placement change.';
+		} finally {
+			loadingPlacementPreview = false;
+		}
+	}
+
+	async function handleCommitPlacement() {
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		const preview = placementPreview;
+		if (
+			!tenantId ||
+			!deviceId ||
+			!preview ||
+			committingPlacement ||
+			placementPreviewStale ||
+			!allowPlacement
+		) {
+			return;
+		}
+		committingPlacement = true;
+		placementPreviewConflict = null;
+		placementCommitError = null;
+		policyNotice = null;
+		try {
+			const res = await consoleStore.api.updateDevicePlacement(tenantId, deviceId, {
+				site_id: draftSiteId,
+				ring: draftRing,
+				tag_ids: draftTagIds,
+				base_tenant_revision: preview.tenant_revision,
+				base_global_version: preview.global_policy_version
+			});
+			if (routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			placementPreview = null;
+			placement = res.placement;
+			if (device) {
+				device = { ...device, site_id: res.placement.site_id, ring: res.placement.ring };
+			}
+			policyNotice = res.hash_changed
+				? `Device placement saved. Effective policy recompiled (v${res.compiled_version ?? '?'}).`
+				: 'Device placement saved. Effective Defender policy was unchanged.';
+			await loadDevicePolicyData(tenantId, deviceId);
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (error instanceof ConsoleApiError && error.status === 409) {
+				placementPreviewConflict = error.message;
+			} else {
+				placementCommitError =
+					error instanceof ConsoleApiError ? error.message : 'Could not save device placement.';
+			}
+		} finally {
+			committingPlacement = false;
 		}
 	}
 
@@ -1381,6 +1643,234 @@
 							</div>
 						{/if}
 					</div>
+				{:else if activeTab === 'policy'}
+					<div
+						id="device-tabpanel-policy"
+						role="tabpanel"
+						aria-labelledby="device-tab-policy"
+						class="panel section-grid"
+					>
+						<div class="heading-row">
+							<div>
+								<h2>Defender policy &amp; placement</h2>
+								<p class="field-hint">
+									Every Defender setting compiled for this device, with the cascade level, policy
+									version, active locks, and any narrower values refused by a lock (MT-58).
+								</p>
+							</div>
+							<div class="row-actions">
+								<a href={resolve('/policies')} class="button">Manage policies</a>
+								<button
+									type="button"
+									class="button"
+									disabled={loadingPolicy}
+									onclick={() => void loadDevicePolicyData(routeTenantId, routeDeviceId)}
+								>
+									Refresh policy
+								</button>
+							</div>
+						</div>
+
+						{#if policyError}
+							<div class="notice notice-critical" role="alert">{policyError}</div>
+						{/if}
+						{#if policyNotice}
+							<div class="notice notice-ok" role="status">{policyNotice}</div>
+						{/if}
+
+						{#if loadingPolicy && !effectivePolicy}
+							<p class="text-muted" role="status">Loading effective Defender policy…</p>
+						{:else if effectivePolicy}
+							{#if effectivePolicy.compile_error}
+								<div class="notice notice-critical" role="alert">
+									<strong>Policy compilation error:</strong>
+									{compileErrorLabel(effectivePolicy.compile_error)}
+								</div>
+							{/if}
+
+							{#if effectivePolicy.policy_refused_reason}
+								<div class="notice notice-critical" role="alert">
+									<strong>Agent refused policy:</strong>
+									{policyRefusalLabel(effectivePolicy.policy_refused_reason)}
+									{#if effectivePolicy.policy_refused_sha256}
+										(<code>{shortId(effectivePolicy.policy_refused_sha256)}</code>)
+									{/if}
+								</div>
+							{/if}
+
+							<dl class="kv-grid">
+								<div class="kv-item">
+									<dt class="kv-label">Sync status</dt>
+									<dd class="kv-value">
+										{#if policySyncBadge}
+											<span class={badgeClass(policySyncBadge.tone)}>
+												{policySyncBadge.label}
+											</span>
+										{:else}
+											—
+										{/if}
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Compiled version</dt>
+									<dd class="kv-value">
+										<code>
+											{effectivePolicy.compiled_version !== null
+												? `v${effectivePolicy.compiled_version}`
+												: 'Not persisted'}
+										</code>
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Effective SHA-256</dt>
+									<dd class="kv-value" data-testid="device-effective-sha256">
+										<code>{effectivePolicy.effective_sha256 ?? '—'}</code>
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Agent reported SHA-256</dt>
+									<dd class="kv-value">
+										<code>{effectivePolicy.reported_policy_sha256 ?? 'None reported'}</code>
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Snapshot revisions</dt>
+									<dd class="kv-value">
+										<code>
+											tenant r{effectivePolicy.tenant_revision} · global v{effectivePolicy.global_policy_version}
+											· built-in v{effectivePolicy.builtin_policy_version}
+										</code>
+									</dd>
+								</div>
+								<div class="kv-item">
+									<dt class="kv-label">Last compiled</dt>
+									<dd class="kv-value">{formatDateTime(effectivePolicy.compiled_ms)}</dd>
+								</div>
+							</dl>
+
+							{#if placement}
+								<div class="subpanel">
+									<h3>Device placement (site, ring &amp; tags)</h3>
+									{#if allowPlacement}
+										<form class="section-grid" onsubmit={handlePreviewPlacement} novalidate>
+											<div class="placement-row">
+												<div class="field">
+													<label for="device-placement-site">Site</label>
+													<select
+														id="device-placement-site"
+														bind:value={draftSiteId}
+														onchange={() => {
+															if (placementPreview) placementPreviewStale = true;
+														}}
+													>
+														{#each sites as site (site.id)}
+															<option value={site.id}>{site.name}</option>
+														{/each}
+													</select>
+												</div>
+												<div class="field">
+													<label for="device-placement-ring">Update ring</label>
+													<select
+														id="device-placement-ring"
+														bind:value={draftRing}
+														onchange={() => {
+															if (placementPreview) placementPreviewStale = true;
+														}}
+													>
+														<option value="canary">Canary (+0 days)</option>
+														<option value="standard">Standard (+7 days)</option>
+														<option value="critical">Critical (+14 days)</option>
+													</select>
+												</div>
+											</div>
+
+											<fieldset class="tag-picker">
+												<legend>
+													Tags (ordered by cascade priority · {draftTagIds.length}/{MAX_TAGS_PER_DEVICE})
+												</legend>
+												{#if tenantTags.length === 0}
+													<p class="field-hint">
+														No tags exist in this tenant yet. Create tags on the Policies page.
+													</p>
+												{:else}
+													<div class="tag-checks">
+														{#each tenantTags as tag (tag.id)}
+															<label class="check">
+																<input
+																	type="checkbox"
+																	checked={draftTagIds.includes(tag.id)}
+																	onchange={(event) =>
+																		toggleDraftTag(
+																			tag.id,
+																			(event.currentTarget as HTMLInputElement).checked
+																		)}
+																/>
+																{tag.name} (priority {tag.priority})
+															</label>
+														{/each}
+													</div>
+												{/if}
+											</fieldset>
+
+											<div class="row-actions">
+												<button
+													type="submit"
+													class="button button-primary"
+													disabled={loadingPlacementPreview || committingPlacement}
+												>
+													{loadingPlacementPreview
+														? 'Generating preview…'
+														: 'Preview placement change'}
+												</button>
+											</div>
+										</form>
+									{:else}
+										<p class="field-hint">
+											Tags:
+											{#if placement.tags.length === 0}
+												None
+											{:else}
+												{placement.tags.map((t) => `${t.name} (priority ${t.priority})`).join(', ')}
+											{/if}
+										</p>
+									{/if}
+								</div>
+							{/if}
+
+							{#if placementPreview}
+								<PolicyPreviewPanel
+									actionTitle={`Update placement for ${device.hostname ?? shortId(device.id)}`}
+									confirmLabel="Confirm placement"
+									tenantPreview={placementPreview}
+									resolvers={policyNameResolvers}
+									stale={placementPreviewStale}
+									conflictMessage={placementPreviewConflict}
+									commitError={placementCommitError}
+									committing={committingPlacement}
+									refreshing={loadingPlacementPreview}
+									idPrefix="device-placement-preview"
+									onconfirm={() => void handleCommitPlacement()}
+									onrefresh={() => void handlePreviewPlacement()}
+									ondismiss={() => {
+										placementPreview = null;
+										placementPreviewConflict = null;
+										placementCommitError = null;
+									}}
+								/>
+							{/if}
+
+							{#if parsedEffectivePolicy}
+								<div class="subpanel">
+									<EffectivePolicyView
+										policy={parsedEffectivePolicy}
+										resolvers={policyNameResolvers}
+										title="Compiled Defender settings & provenance"
+										idPrefix="device-effective"
+									/>
+								</div>
+							{/if}
+						{/if}
+					</div>
 				{/if}
 			</section>
 
@@ -1547,6 +2037,40 @@
 		gap: 0.875rem;
 		border-top: 1px solid var(--line);
 		padding-top: 1rem;
+	}
+
+	.placement-row {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+		gap: 0.875rem;
+		min-width: 0;
+	}
+
+	.tag-picker {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 0.5rem;
+		min-width: 0;
+		min-inline-size: 0;
+		max-width: 100%;
+		margin: 0;
+		padding: 0.875rem 1rem;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-control);
+		background-color: var(--surface);
+	}
+
+	.tag-picker legend {
+		padding: 0 0.375rem;
+		font-size: 0.875rem;
+		font-weight: 600;
+		color: var(--ink);
+	}
+
+	.tag-checks {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 1.25rem;
 	}
 
 	h1 {

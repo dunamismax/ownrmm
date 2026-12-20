@@ -324,4 +324,94 @@ describe('ApiClient invariants (P1.8b)', () => {
 		expect(seenBodies).toHaveLength(2);
 		expect(seenBodies[0]).toBe(seenBodies[1]);
 	});
+
+	it('formats policy, tag, assignment, and global policy queries and replays after step-up (P2.5b)', async () => {
+		const calls: Array<{ url: string; method: string; body: string | null }> = [];
+		const seenStepUp = new Set<string>();
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const body = typeof init?.body === 'string' ? init.body : null;
+			calls.push({ url, method, body });
+
+			if (
+				(method === 'PUT' && url.includes('/policies/')) ||
+				(method === 'DELETE' && url.includes('/policies/'))
+			) {
+				const key = `${method}:${url}`;
+				if (!seenStepUp.has(key)) {
+					seenStepUp.add(key);
+					return jsonResponse(403, { error: 'step_up_required', message: 'Step-up required.' });
+				}
+			}
+			if (method === 'DELETE') {
+				return new Response(null, { status: 204 });
+			}
+			if (url.includes('/policies/global/defender') && method === 'PUT') {
+				return jsonResponse(200, {
+					policy: {
+						id: 'gp1',
+						family: 'defender',
+						version: 1,
+						global_policy_version: 1,
+						builtin_policy_version: 1,
+						document: {},
+						updated_by: 'op1',
+						updated_ms: 10
+					},
+					weakened: true
+				});
+			}
+			if (url.includes('/tenants/t1/policies/p1') && method === 'PUT') {
+				return jsonResponse(200, {
+					policy: {
+						id: 'p1',
+						family: 'defender',
+						name: 'Updated',
+						version: 2,
+						document: {},
+						updated_by: 'op1',
+						updated_ms: 10,
+						tenant_revision: 4
+					},
+					weakened: true,
+					compiled_devices: 1,
+					changed_devices: 1
+				});
+			}
+			return jsonResponse(200, { items: [], next_cursor: null });
+		});
+		const onStepUpRequired = vi.fn(async () => true);
+		const client = new ApiClient({ fetchFn, onStepUpRequired });
+
+		await client.listTags('t1', 0);
+		await client.listPolicyAssignments('t1', { family: 'defender', level: 'tag', after: 'a1' });
+		await client.deletePolicy('t1', 'p1', {
+			baseVersion: 2,
+			baseTenantRevision: 3,
+			baseGlobalVersion: 0
+		});
+		await client.unassignPolicy('t1', 'as1', { baseTenantRevision: 4, baseGlobalVersion: 1 });
+		await client.updatePolicy('t1', 'p1', {
+			base_version: 1,
+			base_tenant_revision: 3,
+			base_global_version: 0,
+			name: 'Updated',
+			document: {}
+		});
+		await client.updateGlobalPolicy('defender', { base_version: 0, document: {} });
+
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			'GET /api/v1/tenants/t1/tags?after=0',
+			'GET /api/v1/tenants/t1/policy-assignments?family=defender&level=tag&after=a1',
+			'DELETE /api/v1/tenants/t1/policies/p1?base_version=2&base_tenant_revision=3&base_global_version=0',
+			'DELETE /api/v1/tenants/t1/policies/p1?base_version=2&base_tenant_revision=3&base_global_version=0',
+			'DELETE /api/v1/tenants/t1/policy-assignments/as1?base_tenant_revision=4&base_global_version=1',
+			'PUT /api/v1/tenants/t1/policies/p1',
+			'PUT /api/v1/tenants/t1/policies/p1',
+			'PUT /api/v1/policies/global/defender',
+			'PUT /api/v1/policies/global/defender'
+		]);
+		expect(onStepUpRequired).toHaveBeenCalledTimes(3);
+	});
 });

@@ -5,11 +5,13 @@
 	import ThemeSwitch from '#lib/design/ThemeSwitch.svelte';
 	import Wordmark from '#lib/design/Wordmark.svelte';
 	import {
+		canEditGlobalPolicy,
 		canReadGlobalScriptLibrary,
 		canReadScriptLibrary,
 		canSeeAnyAudit,
 		canSeeEnrollmentTokens,
 		canSeeOperators,
+		canSeePolicies,
 		effectiveTenantRole,
 		roleLabel
 	} from './permissions.ts';
@@ -19,6 +21,7 @@
 	type NavRoute =
 		| '/'
 		| '/devices'
+		| '/policies'
 		| '/software'
 		| '/scripts'
 		| '/jobs'
@@ -35,6 +38,9 @@
 
 	const session = $derived(consoleStore.session);
 	const tenants = $derived(consoleStore.tenants);
+	const showPolicies = $derived(
+		canSeePolicies(session, consoleStore.selectedTenantId) || canEditGlobalPolicy(session)
+	);
 	const showScripts = $derived(
 		canReadScriptLibrary(session, consoleStore.selectedTenantId) ||
 			canReadGlobalScriptLibrary(session)
@@ -117,6 +123,15 @@
 					>
 						Devices
 					</a>
+					{#if showPolicies}
+						<a
+							href={resolve('/policies')}
+							class="nav-link"
+							aria-current={current === '/policies' ? 'page' : undefined}
+						>
+							Policies
+						</a>
+					{/if}
 					<a
 						href={resolve('/software')}
 						class="nav-link"

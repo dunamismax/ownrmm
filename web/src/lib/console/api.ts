@@ -2,6 +2,7 @@ import type {
 	AccountFactors,
 	ApiError,
 	ArchivedTenant,
+	AssignPolicyRequest,
 	AuditEvent,
 	CancelJobResponse,
 	ChangeOperatorRequest,
@@ -13,16 +14,24 @@ import type {
 	CreatedScript,
 	CreateEnrollmentTokenRequest,
 	CreateOperatorRequest,
+	CreatePolicyRequest,
 	CreateScriptRequest,
 	CreateScriptVersionRequest,
 	CreateSiteRequest,
+	CreateTagRequest,
 	CreateTenantRequest,
+	DeviceEffectivePolicy,
 	DeviceInfo,
 	DeviceInventory,
 	DeviceInventorySection,
+	DevicePlacementInfo,
+	DevicePlacementResponse,
 	DeviceSummary,
 	EnrollmentTokenInfo,
 	FleetDeviceInfo,
+	GlobalPolicyInfo,
+	GlobalPolicyPreviewResponse,
+	GlobalPolicyUpdateResponse,
 	InventoryHistoryEntry,
 	InventorySection,
 	IssuedSetupToken,
@@ -38,6 +47,14 @@ import type {
 	PasskeyRegistrationCeremony,
 	PasskeyRegistrationRequest,
 	PendingTotp,
+	PolicyAssignmentInfo,
+	PolicyAssignmentResponse,
+	PolicyInfo,
+	PolicyPreviewRequest,
+	PolicyPreviewResponse,
+	PolicySummary,
+	PolicyUpdateResponse,
+	PreviewGlobalPolicyRequest,
 	RenameSiteRequest,
 	RunAdHocScriptRequest,
 	RunLibraryScriptRequest,
@@ -55,8 +72,14 @@ import type {
 	SiteInfo,
 	SoftwareSearchHit,
 	StepUpRequest,
+	TagInfo,
+	TagUpdateResponse,
 	TenantInfo,
-	TenantSummary
+	TenantSummary,
+	UpdateDevicePlacementRequest,
+	UpdateGlobalPolicyRequest,
+	UpdatePolicyRequest,
+	UpdateTagRequest
 } from '#lib/api/types.ts';
 
 /**
@@ -1158,6 +1181,309 @@ export class ApiClient {
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/jobs/${encodeURIComponent(jobId)}/output${query}`,
 			authenticated: true,
 			tenantScoped: true
+		});
+	}
+
+	// ---- Policies, assignments, tags, device placement & global policy (MT-116 to MT-120) ----
+
+	listPolicies(
+		tenantId: string,
+		options: { family?: string; after?: string } = {}
+	): Promise<Page<PolicySummary>> {
+		const query = buildQuery({ family: options.family, after: options.after });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policies${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createPolicy(tenantId: string, body: CreatePolicyRequest): Promise<PolicyInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policies`,
+			body,
+			authenticated: true,
+			submissionKey: `create-policy:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	getPolicy(tenantId: string, policyId: string): Promise<PolicyInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policies/${encodeURIComponent(policyId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	updatePolicy(
+		tenantId: string,
+		policyId: string,
+		body: UpdatePolicyRequest
+	): Promise<PolicyUpdateResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policies/${encodeURIComponent(policyId)}`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'save this Defender policy change',
+			submissionKey: `update-policy:${policyId}`,
+			tenantScoped: true
+		});
+	}
+
+	deletePolicy(
+		tenantId: string,
+		policyId: string,
+		options: {
+			baseVersion: number;
+			baseTenantRevision?: number | null;
+			baseGlobalVersion?: number | null;
+		}
+	): Promise<void> {
+		const query = buildQuery({
+			base_version: String(options.baseVersion),
+			base_tenant_revision:
+				options.baseTenantRevision !== undefined && options.baseTenantRevision !== null
+					? String(options.baseTenantRevision)
+					: undefined,
+			base_global_version:
+				options.baseGlobalVersion !== undefined && options.baseGlobalVersion !== null
+					? String(options.baseGlobalVersion)
+					: undefined
+		});
+		return this.#send({
+			method: 'DELETE',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policies/${encodeURIComponent(policyId)}${query}`,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'delete this Defender policy',
+			submissionKey: `delete-policy:${policyId}`,
+			tenantScoped: true,
+			expectEmpty: true
+		});
+	}
+
+	listPolicyAssignments(
+		tenantId: string,
+		options: { family?: string; policyId?: string; level?: string; after?: string } = {}
+	): Promise<Page<PolicyAssignmentInfo>> {
+		const query = buildQuery({
+			family: options.family,
+			policy_id: options.policyId,
+			level: options.level,
+			after: options.after
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policy-assignments${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	assignPolicy(tenantId: string, body: AssignPolicyRequest): Promise<PolicyAssignmentResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policy-assignments`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'assign this Defender policy',
+			submissionKey: `assign-policy:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	unassignPolicy(
+		tenantId: string,
+		assignmentId: string,
+		options: {
+			baseTenantRevision?: number | null;
+			baseGlobalVersion?: number | null;
+		} = {}
+	): Promise<void> {
+		const query = buildQuery({
+			base_tenant_revision:
+				options.baseTenantRevision !== undefined && options.baseTenantRevision !== null
+					? String(options.baseTenantRevision)
+					: undefined,
+			base_global_version:
+				options.baseGlobalVersion !== undefined && options.baseGlobalVersion !== null
+					? String(options.baseGlobalVersion)
+					: undefined
+		});
+		return this.#send({
+			method: 'DELETE',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policy-assignments/${encodeURIComponent(assignmentId)}${query}`,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'remove this Defender policy assignment',
+			submissionKey: `unassign-policy:${assignmentId}`,
+			tenantScoped: true,
+			expectEmpty: true
+		});
+	}
+
+	previewPolicyChange(
+		tenantId: string,
+		body: PolicyPreviewRequest
+	): Promise<PolicyPreviewResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/policies/preview`,
+			body,
+			authenticated: true,
+			submissionKey: `preview-policy:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	getDevicePolicy(tenantId: string, deviceId: string): Promise<DeviceEffectivePolicy> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/policy`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	getDevicePlacement(tenantId: string, deviceId: string): Promise<DevicePlacementInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/placement`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	updateDevicePlacement(
+		tenantId: string,
+		deviceId: string,
+		body: UpdateDevicePlacementRequest
+	): Promise<DevicePlacementResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/placement`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'update this device’s site, ring, or tags',
+			submissionKey: `update-device-placement:${deviceId}`,
+			tenantScoped: true
+		});
+	}
+
+	listTags(tenantId: string, after?: number): Promise<Page<TagInfo>> {
+		const query = buildQuery({ after: after !== undefined ? String(after) : undefined });
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/tags${query}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createTag(tenantId: string, body: CreateTagRequest): Promise<TagInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/tags`,
+			body,
+			authenticated: true,
+			submissionKey: `create-tag:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	getTag(tenantId: string, tagId: string): Promise<TagInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/tags/${encodeURIComponent(tagId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	updateTag(tenantId: string, tagId: string, body: UpdateTagRequest): Promise<TagUpdateResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/tags/${encodeURIComponent(tagId)}`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'update this tag',
+			submissionKey: `update-tag:${tagId}`,
+			tenantScoped: true
+		});
+	}
+
+	deleteTag(
+		tenantId: string,
+		tagId: string,
+		options: {
+			baseTenantRevision?: number | null;
+			baseGlobalVersion?: number | null;
+		} = {}
+	): Promise<void> {
+		const query = buildQuery({
+			base_tenant_revision:
+				options.baseTenantRevision !== undefined && options.baseTenantRevision !== null
+					? String(options.baseTenantRevision)
+					: undefined,
+			base_global_version:
+				options.baseGlobalVersion !== undefined && options.baseGlobalVersion !== null
+					? String(options.baseGlobalVersion)
+					: undefined
+		});
+		return this.#send({
+			method: 'DELETE',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/tags/${encodeURIComponent(tagId)}${query}`,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'delete this tag',
+			submissionKey: `delete-tag:${tagId}`,
+			tenantScoped: true,
+			expectEmpty: true
+		});
+	}
+
+	getGlobalPolicy(family: string = 'defender'): Promise<GlobalPolicyInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/policies/global/${encodeURIComponent(family)}`,
+			authenticated: true
+		});
+	}
+
+	previewGlobalPolicy(
+		family: string,
+		body: PreviewGlobalPolicyRequest
+	): Promise<GlobalPolicyPreviewResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/policies/global/${encodeURIComponent(family)}/preview`,
+			body,
+			authenticated: true,
+			submissionKey: `preview-global-policy:${family}`
+		});
+	}
+
+	updateGlobalPolicy(
+		family: string,
+		body: UpdateGlobalPolicyRequest
+	): Promise<GlobalPolicyUpdateResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/policies/global/${encodeURIComponent(family)}`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'save the global Defender policy',
+			submissionKey: `update-global-policy:${family}`
 		});
 	}
 
