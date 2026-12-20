@@ -53,16 +53,61 @@ fn default_schemas() -> BTreeMap<String, u16> {
 }
 
 fn make_policy_doc(device_id: &Id, schemas: &[(&str, &str)], extra_setting: &str) -> Vec<u8> {
-    let mut s_map = BTreeMap::new();
-    for &(family, ver) in schemas {
-        s_map.insert(family.to_owned(), Value::Str(ver.to_owned()));
+    use ownrmm_policy::{DefenderCompileInput, DefenderLayer, compile_defender};
+    use ownrmm_proto::policy::{DEFENDER_BUILTIN_VERSION, DefenderPolicyDocument, SetOverride};
+
+    let mut input = DefenderCompileInput::new(device_id.clone());
+    input.layers.push(DefenderLayer::global(
+        test_id(0x55),
+        1,
+        DefenderPolicyDocument {
+            exclusion_paths: Some(SetOverride::unlocked([format!(r"C:\Marker\{extra_setting}")])),
+            ..Default::default()
+        },
+    ));
+    let compiled = compile_defender(&input).expect("compile defender fixture");
+    let mut root = match compiled.document.to_json_value() {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    };
+    let defender_compiled_val = match root.get("families") {
+        Some(Value::Object(fams)) => fams.get("defender").cloned().expect("defender family"),
+        _ => unreachable!(),
+    };
+    let defender_sources = match root.get("sources") {
+        Some(Value::Array(arr)) => arr.clone(),
+        _ => unreachable!(),
+    };
+
+    let mut families = BTreeMap::new();
+    let mut sources = Vec::new();
+    let mut sorted_schemas: Vec<(&str, &str)> = schemas.to_vec();
+    sorted_schemas.sort_by_key(|(fam, _)| *fam);
+    for (family, ver) in sorted_schemas {
+        if family == "defender" {
+            let mut fam_obj = match defender_compiled_val.clone() {
+                Value::Object(m) => m,
+                _ => unreachable!(),
+            };
+            fam_obj.insert("schema_version".to_owned(), Value::Str(ver.to_owned()));
+            families.insert(family.to_owned(), Value::Object(fam_obj));
+            sources.extend(defender_sources.iter().cloned());
+        } else {
+            let mut fam_obj = BTreeMap::new();
+            fam_obj.insert("schema_version".to_owned(), Value::Str(ver.to_owned()));
+            fam_obj.insert("settings".to_owned(), Value::Object(BTreeMap::new()));
+            families.insert(family.to_owned(), Value::Object(fam_obj));
+
+            let mut src = BTreeMap::new();
+            src.insert("family".to_owned(), Value::Str(family.to_owned()));
+            src.insert("level".to_owned(), Value::Str("builtin".to_owned()));
+            src.insert("policy_version".to_owned(), Value::Int(DEFENDER_BUILTIN_VERSION as i64));
+            sources.push(Value::Object(src));
+        }
     }
-    let mut obj = BTreeMap::new();
-    obj.insert("device_id".to_owned(), Value::Str(device_id.to_string()));
-    obj.insert("format".to_owned(), Value::Int(1));
-    obj.insert("marker".to_owned(), Value::Str(extra_setting.to_owned()));
-    obj.insert("schemas".to_owned(), Value::Object(s_map));
-    json::to_canonical(&Value::Object(obj))
+    root.insert("families".to_owned(), Value::Object(families));
+    root.insert("sources".to_owned(), Value::Array(sources));
+    json::to_canonical(&Value::Object(root))
 }
 
 fn make_policy_set(device_id: &Id, version: u64, schemas: &[(&str, &str)], marker: &str) -> PolicySet {

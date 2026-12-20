@@ -1000,6 +1000,8 @@ pub struct SimulatedDriver {
     pub enforced_policies: Vec<EnforcementReport>,
     /// Pending machine resume flag (`PR-53`, `PR-146`).
     pub resume_pending: Arc<AtomicBool>,
+    /// Pending Windows Security Center antivirus provider-change notification (`DF-47`, `DF-50`).
+    pub wsc_change_pending: Arc<AtomicBool>,
     /// Shutdown flag.
     pub shutdown_requested: Arc<AtomicBool>,
     /// Total simulated milliseconds waited via `wait_ms`.
@@ -1013,6 +1015,8 @@ pub struct SimulatedDriver {
     pub inventory_collections: Arc<AtomicU64>,
     /// Simulated read-only Defender observation snapshot (`P2.2b`).
     pub defender_snapshot: Arc<Mutex<DefenderObservationSnapshot>>,
+    /// Optional read-write simulated Defender backend for offline/online policy enforcement tests (`P2.4b`).
+    pub defender_backend: Option<SimulatedDefenderBackend>,
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1089,13 +1093,27 @@ impl SimulatedDriver {
             enrollment_token: None,
             enforced_policies: Vec::new(),
             resume_pending: Arc::new(AtomicBool::new(false)),
+            wsc_change_pending: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             total_waited_ms: 0,
             inventory: Arc::new(Mutex::new(default_inventory)),
             pending_inventory_collection: None,
             inventory_collections: Arc::new(AtomicU64::new(0)),
             defender_snapshot: Arc::new(Mutex::new(default_simulated_defender_snapshot())),
+            defender_backend: None,
         }
+    }
+
+    /// Attaches a simulated read-write [`SimulatedDefenderBackend`] for `P2.4b` offline enforcement tests.
+    #[must_use]
+    pub fn with_defender_backend(mut self, backend: SimulatedDefenderBackend) -> Self {
+        self.defender_backend = Some(backend);
+        self
+    }
+
+    /// Triggers one simulated Windows Security Center antivirus provider-change event (`DF-47`).
+    pub fn trigger_wsc_change(&self) {
+        self.wsc_change_pending.store(true, Ordering::SeqCst);
     }
 
     /// Replaces the simulated Defender observation snapshot (`P2.2b`).
@@ -1147,6 +1165,10 @@ impl AgentDriver for SimulatedDriver {
 
     fn mono_clock(&self) -> &dyn MonotonicClock {
         self.clock.as_ref()
+    }
+
+    fn clone_mono_clock(&self) -> Option<Box<dyn MonotonicClock>> {
+        Some(Box::new(ClonedSimulatedClock(Arc::clone(&self.clock))))
     }
 
     fn wall_clock(&self) -> &dyn WallClock {
@@ -1233,6 +1255,10 @@ impl AgentDriver for SimulatedDriver {
         self.resume_pending.swap(false, Ordering::SeqCst)
     }
 
+    fn take_wsc_change_event(&mut self) -> bool {
+        self.wsc_change_pending.swap(false, Ordering::SeqCst)
+    }
+
     fn is_shutdown_requested(&self) -> bool {
         self.shutdown_requested.load(Ordering::SeqCst)
     }
@@ -1261,10 +1287,30 @@ impl AgentDriver for SimulatedDriver {
     }
 
     fn observe_defender(&self) -> DefenderObservationSnapshot {
+        if let Some(backend) = &self.defender_backend {
+            return backend.observe_defender();
+        }
         self.defender_snapshot
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| DefenderObservationSnapshot::unavailable("simulated defender lock poisoned"))
+    }
+
+    fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
+        self.defender_backend.as_mut().map(|b| b as &mut dyn DefenderBackend)
+    }
+}
+
+#[derive(Debug)]
+struct ClonedSimulatedClock(Arc<SimulatedClock>);
+
+impl MonotonicClock for ClonedSimulatedClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+
+    fn counts_sleep(&self) -> bool {
+        self.0.counts_sleep()
     }
 }
 

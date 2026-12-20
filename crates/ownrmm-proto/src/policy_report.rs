@@ -54,9 +54,9 @@ pub const MAX_REPORT_AV_NAME_BYTES: usize = 128;
 
 const MAX_INT_U64: u64 = MAX_INT as u64;
 
-/// All 21 Defender schema `1.0` scalar and set setting names accepted in `policy.report.settings` (`PR-174`).
+/// All 22 Defender schema `1.0` scalar and set setting names accepted in `policy.report.settings` (`PR-174`).
 /// Bare map names (`asr_rules`, `asr_rule_exclusions`) are excluded because map entries are reported per GUID.
-pub const DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS: [&str; 21] = [
+pub const DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS: [&str; 22] = [
     "realtime_protection",
     "behavior_monitoring",
     "ioav_protection",
@@ -68,11 +68,12 @@ pub const DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS: [&str; 21] = [
     "cloud_extended_timeout_s",
     "block_at_first_sight",
     "sample_submission",
-    "maps_reporting",
+    "remove_unlisted_exclusions",
     "expect_tamper_protection",
     "signature_max_age_hours",
     "drift_interval_minutes",
     "server_primary_antivirus",
+    "enforcement_mode",
     "exclusion_paths",
     "exclusion_extensions",
     "exclusion_processes",
@@ -1160,7 +1161,12 @@ impl PolicyReport {
         Ok(report)
     }
 
-    pub(crate) fn to_json(&self) -> Result<serde_json::Value, DecodeError> {
+    /// Encodes this validated report into a canonical [`Value`] object (`PR-173`).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] if the report violates any `PR-173` invariant.
+    pub fn to_value(&self) -> Result<Value, DecodeError> {
         self.validate()?;
         let mut map = BTreeMap::new();
         map.insert("report_id".to_owned(), Value::Str(self.report_id.as_str().to_owned()));
@@ -1183,7 +1189,11 @@ impl PolicyReport {
         if let Some(defender) = &self.defender {
             map.insert("defender".to_owned(), defender.to_value());
         }
-        Ok(Value::Object(map).into())
+        Ok(Value::Object(map))
+    }
+
+    pub(crate) fn to_json(&self) -> Result<serde_json::Value, DecodeError> {
+        Ok(self.to_value()?.into())
     }
 }
 

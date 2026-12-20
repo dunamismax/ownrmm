@@ -13,8 +13,8 @@ use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CLOUD_EXTENDED_TIMEOUT_BUILTIN_S, CLOUD_EXTENDED_TIMEOUT_MAX_S,
     CLOUD_EXTENDED_TIMEOUT_MIN_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument,
     DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DRIFT_INTERVAL_BUILTIN_MINUTES,
-    DRIFT_INTERVAL_MAX_MINUTES, DRIFT_INTERVAL_MIN_MINUTES, DefenderPolicyDocument, MAX_EFFECTIVE_EXCLUSIONS,
-    POLICY_DOCUMENT_FORMAT_V1, PolicyLevel, PolicySource, ProtectionMode, ProvenanceSource,
+    DRIFT_INTERVAL_MAX_MINUTES, DRIFT_INTERVAL_MIN_MINUTES, DefenderPolicyDocument, EnforcementMode,
+    MAX_EFFECTIVE_EXCLUSIONS, POLICY_DOCUMENT_FORMAT_V1, PolicyLevel, PolicySource, ProtectionMode, ProvenanceSource,
     SIGNATURE_MAX_AGE_BUILTIN_HOURS, SIGNATURE_MAX_AGE_MAX_HOURS, SIGNATURE_MAX_AGE_MIN_HOURS, SampleSubmission,
     ScalarOverride, ServerPrimaryAntivirus, SetOverride, Toggle,
 };
@@ -58,6 +58,8 @@ pub struct DefenderBuiltins {
     pub remove_unlisted_exclusions: Toggle,
     /// Built-in Windows Server primary antivirus declaration (`Q-31`: `undeclared` in v1).
     pub server_primary_antivirus: ServerPrimaryAntivirus,
+    /// Built-in enforcement mode (`DF-64`: `enforce` in v1).
+    pub enforcement_mode: EnforcementMode,
     /// Built-in Tamper Protection expectation toggle.
     pub expect_tamper_protection: Toggle,
     /// Built-in signature max age threshold in hours (`12..=168`).
@@ -86,6 +88,7 @@ impl DefenderBuiltins {
             asr_rules: builtin_asr_rules(),
             remove_unlisted_exclusions: Toggle::Off,
             server_primary_antivirus: ServerPrimaryAntivirus::Undeclared,
+            enforcement_mode: EnforcementMode::Enforce,
             expect_tamper_protection: Toggle::On,
             signature_max_age_hours: SIGNATURE_MAX_AGE_BUILTIN_HOURS,
             drift_interval_minutes: DRIFT_INTERVAL_BUILTIN_MINUTES,
@@ -576,6 +579,12 @@ fn fold_defender_settings(
             builtins.server_primary_antivirus,
             builtin,
             &collect_scalar(ordered, |d| d.server_primary_antivirus.as_ref()),
+            mode,
+        ),
+        enforcement_mode: fold_choice(
+            builtins.enforcement_mode,
+            builtin,
+            &collect_scalar(ordered, |d| d.enforcement_mode.as_ref()),
             mode,
         ),
         expect_tamper_protection: fold_graded(

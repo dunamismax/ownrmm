@@ -1,0 +1,1088 @@
+//! Cross-platform tests for `P2.4b` offline policy enforcement, protected integrity-verified cache,
+//! `DF-64` observation-only mode (`P6.4`), monotonic-clock scheduling (`DF-47`, `DF-49`, `DF-50`),
+//! crash-safe `DF-55` state & report spooling, and `PR-108`/`PR-149`/`PR-173`–`PR-177` wire delivery.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use ownrmm_policy::{ComplianceState, DefenderCompileInput, DefenderLayer, compile_defender};
+use ownrmm_proto::channel::{
+    AgentFrame, ErrorFrame, Framed, PolicyRefusal, PolicySet, ServerFrame, Welcome, decode_agent_frame,
+};
+use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, Version};
+use ownrmm_proto::limits::{EffectiveLimits, Limits};
+use ownrmm_proto::policy::{
+    DEFENDER_FAMILY, DefenderPolicyDocument, EnforcementMode, ExclusionKind, ScalarOverride, SetOverride, Toggle,
+};
+use ownrmm_proto::policy_report::{
+    POLICY_REPORT_FEATURE, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason,
+};
+use ownrmm_proto::sign::{KeyFamily, SigningKey};
+
+use crate::agent::{AgentLoop, AgentLoopConfig, LoopStep};
+use crate::clock::{MonotonicClock, RandomError, RandomSource};
+use crate::defender::{
+    DefenderAsrRuleWrite, DefenderExclusionWrite, DefenderObservationSnapshot, DefenderScalarWrite, DefenderWriteError,
+    RawDefenderPreferences, RawDefenderStatus, enforce_defender_cycle_with_deadline,
+};
+use crate::os::{DefenderBackend, KeyCustody, KeySlot, LogEvent, Storage};
+use crate::policy_engine::{
+    DEFENDER_STATE_PATH, MAX_POLICY_REPORT_SPOOL_ENTRIES, POLICY_REPORTS_SPOOL_PATH,
+    compute_next_cycle_deadline_mono_ms,
+};
+use crate::sim::{ScriptedRecv, SimulatedClock, SimulatedDefenderBackend, SimulatedDriver, SimulatedTransport};
+use crate::store::{AgentStore, IdentityState, POLICY_CACHE_PATH, SpoolLimits, validate_policy_set, write_atomic};
+use crate::transport::TransportError;
+
+// ---------------------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------------------
+
+fn test_id(byte: u8) -> Id {
+    Id::from_bytes([byte; 16])
+}
+
+fn encode_server_frame(seq: u64, re: Option<u64>, frame: ServerFrame) -> Vec<u8> {
+    Framed { seq, re, frame }.encode(&EffectiveLimits::BUILT_IN).expect("valid server frame")
+}
+
+fn decode_sent_frames(raw: &[Vec<u8>]) -> Vec<Framed<AgentFrame>> {
+    raw.iter().map(|b| decode_agent_frame(b, &EffectiveLimits::BUILT_IN).expect("valid agent frame")).collect()
+}
+
+fn make_welcome(server_time_ms: u64, features: Vec<String>) -> Welcome {
+    Welcome {
+        session_id: test_id(0xaa),
+        server_time_ms,
+        heartbeat_interval_s: 30,
+        limits: Limits::defaults(),
+        features,
+    }
+}
+
+fn compile_policy_set(device_id: &Id, version: u64, doc: DefenderPolicyDocument) -> PolicySet {
+    let mut input = DefenderCompileInput::new(device_id.clone());
+    input.layers.push(DefenderLayer::tenant(&test_id(0x11), test_id(0x22), 1, doc));
+    let compiled = compile_defender(&input).expect("compile defender policy");
+    compiled.to_policy_set(version)
+}
+
+/// Seeds an enrolled device identity + real Ed25519 key in `driver`.
+fn seed_enrolled_driver(driver: &SimulatedDriver, device_id: &Id) {
+    let seed = [0x42; 32];
+    driver.keys.store_seed(KeySlot::Active, &seed).expect("store active seed");
+    let pk = SigningKey::from_seed(KeyFamily::Device, &seed).public_key().to_bytes();
+    let (mut store, _) = AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+        .expect("open store");
+    store
+        .save_identity(
+            &driver.storage,
+            IdentityState::Enrolled {
+                device_id: device_id.clone(),
+                public_key: pk,
+                revoked: false,
+                pending_reenroll: None,
+            },
+            &*driver.rng,
+        )
+        .expect("save identity");
+}
+
+#[derive(Debug)]
+struct FixedU64Random(u64);
+
+impl RandomSource for FixedU64Random {
+    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), RandomError> {
+        let bytes = self.0.to_le_bytes();
+        for (i, slot) in dest.iter_mut().enumerate() {
+            *slot = bytes[i % 8];
+        }
+        Ok(())
+    }
+}
+
+/// Wrapper backend that advances a `SimulatedClock` on every write so we can test the `DF-50` half-drift-interval
+/// write cutoff deterministically.
+#[derive(Debug)]
+struct SlowWriteBackend {
+    inner: SimulatedDefenderBackend,
+    clock: Arc<SimulatedClock>,
+    ms_per_write: u64,
+}
+
+impl DefenderBackend for SlowWriteBackend {
+    fn observe_defender(&self) -> DefenderObservationSnapshot {
+        self.inner.observe_defender()
+    }
+
+    fn read_defender_status(&self) -> Result<RawDefenderStatus, String> {
+        self.inner.read_defender_status()
+    }
+
+    fn read_defender_preferences(&self) -> Result<RawDefenderPreferences, String> {
+        self.inner.read_defender_preferences()
+    }
+
+    fn write_defender_scalar(&mut self, write: &DefenderScalarWrite) -> Result<(), DefenderWriteError> {
+        self.clock.advance_both_ms(self.ms_per_write);
+        self.inner.write_defender_scalar(write)
+    }
+
+    fn write_defender_asr_rules(&mut self, rules: &[DefenderAsrRuleWrite]) -> Result<(), DefenderWriteError> {
+        self.clock.advance_both_ms(self.ms_per_write);
+        self.inner.write_defender_asr_rules(rules)
+    }
+
+    fn write_defender_exclusion(&mut self, write: &DefenderExclusionWrite) -> Result<(), DefenderWriteError> {
+        self.clock.advance_both_ms(self.ms_per_write);
+        self.inner.write_defender_exclusion(write)
+    }
+}
+
+fn current_prefs(driver: &SimulatedDriver) -> &RawDefenderPreferences {
+    driver.defender_backend.as_ref().expect("backend").snapshot.preferences.as_ref().expect("preferences")
+}
+
+fn total_recorded_writes(driver: &SimulatedDriver) -> usize {
+    let b = driver.defender_backend.as_ref().expect("backend");
+    b.recorded_writes.len() + b.recorded_asr_writes.len() + b.recorded_exclusion_writes.len()
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 1: Offline drift check + repair + queued report upload on reconnect & all ack statuses
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4b_pr_173_pr_176_offline_drift_repair_and_queued_report_upload_on_reconnect() {
+    let device_id = test_id(0x01);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    let mut driver = SimulatedDriver::new(101).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open agent");
+
+    // 1. Online session 1: receive `policy.set` -> verify `policy.ack(accepted: true)` + immediate cycle + report upload.
+    let ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument {
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(37)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(15)),
+            ..Default::default()
+        },
+    );
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let transcript1 = transport.push_session(
+        make_welcome(1_760_000_010_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(1, None, ServerFrame::PolicySet(ps.clone()))),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                2,
+                Some(2),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: test_id(0x91),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 1,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(1),
+                    accepted_report_id: Some(test_id(0x91)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+
+    let frames1 = decode_sent_frames(&transcript1.sent_frames());
+    assert!(
+        frames1.iter().any(|f| matches!(
+            &f.frame,
+            AgentFrame::PolicyAck(a) if a.sha256 == ps.sha256 && a.accepted && a.reason.is_none()
+        )),
+        "must send policy.ack(accepted: true) after storing policy.set"
+    );
+    assert!(
+        frames1.iter().any(|f| matches!(
+            &f.frame,
+            AgentFrame::PolicyReport(r) if r.sequence == 1 && r.policy_sha256 == Some(ps.sha256)
+        )),
+        "must upload sequence 1 policy.report immediately when online"
+    );
+    assert_eq!(
+        current_prefs(&driver).cloud_extended_timeout_s,
+        Some(37),
+        "online cycle must repair cloud_extended_timeout_s to 37"
+    );
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 0, "accepted report removed from spool");
+
+    // 2. Introduce local Defender drift while completely disconnected (server unreachable).
+    driver.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").cloud_extended_timeout_s = Some(12);
+    // Advance past one full 15-min drift interval + 10% max jitter (16.5 min = 990s).
+    driver.clock.advance_both_ms(1_000_000);
+    transport.push_channel_error(TransportError::DnsFailed);
+    let _ = agent.step(&mut driver, &mut transport);
+
+    assert_eq!(
+        current_prefs(&driver).cloud_extended_timeout_s,
+        Some(37),
+        "offline cycle must repair drifted Defender setting with zero network connection"
+    );
+    assert_eq!(
+        agent.store().policy_store().queued_reports().len(),
+        1,
+        "offline cycle must spool policy.report locally"
+    );
+    assert_eq!(agent.store().policy_store().queued_reports()[0].sequence, 2);
+
+    // 3. Introduce a second drift offline and run another cycle -> two queued reports (seq 2, seq 3).
+    driver.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").cloud_extended_timeout_s = Some(19);
+    driver.clock.advance_both_ms(1_000_000);
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(current_prefs(&driver).cloud_extended_timeout_s, Some(37));
+    let queued_seqs: Vec<u64> = agent.store().policy_store().queued_reports().iter().map(|r| r.sequence).collect();
+    assert_eq!(queued_seqs, vec![2, 3]);
+    let rep2_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+    let rep3_id = agent.store().policy_store().queued_reports()[1].report_id.clone();
+
+    // 4. Reconnect: verify queued reports upload in strict ascending sequence order (2 then 3),
+    //    `duplicate` removes seq 2, `stale` with `accepted_sequence = 10` drops seq 3, bumps next_sequence to 11,
+    //    and triggers an immediate fresh cycle emitting sequence 11 (`PR-176`)!
+    let transcript2 = transport.push_session(
+        make_welcome(1_760_002_010_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(1),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: rep2_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 2,
+                    status: PolicyReportAckStatus::Duplicate,
+                    accepted_sequence: Some(2),
+                    accepted_report_id: Some(rep2_id),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Text(encode_server_frame(
+                2,
+                Some(2),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: rep3_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 3,
+                    status: PolicyReportAckStatus::Stale,
+                    accepted_sequence: Some(10),
+                    accepted_report_id: Some(test_id(0x9a)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                3,
+                Some(3),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: test_id(0x9b),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 11,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(11),
+                    accepted_report_id: Some(test_id(0x9b)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    let frames2 = decode_sent_frames(&transcript2.sent_frames());
+    let report_seqs: Vec<u64> = frames2
+        .iter()
+        .filter_map(|f| match &f.frame {
+            AgentFrame::PolicyReport(r) => Some(r.sequence),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        report_seqs,
+        vec![2, 3, 11],
+        "queued reports must upload in ascending order, and stale must jump to accepted_sequence + 1 and re-run immediately"
+    );
+    assert!(agent.store().policy_store().queued_reports().is_empty());
+    assert!(driver.log.events().iter().any(|e| matches!(e, LogEvent::PolicyReportStale { accepted_sequence: 10, .. })));
+
+    // 5. Verify `rejected(invalid_report)` drops only the bad report, whereas `rejected(archived_tenant)` keeps the
+    //    report queued and pauses uploads for the rest of the session (`PR-176`).
+    driver.clock.advance_both_ms(1_000_000);
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    let bad_seq = agent.store().policy_store().queued_reports()[0].sequence;
+    let bad_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+    assert_eq!(bad_seq, 12);
+
+    let _t3 = transport.push_session(
+        make_welcome(1_760_003_010_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(1),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: bad_id,
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: bad_seq,
+                    status: PolicyReportAckStatus::Rejected,
+                    accepted_sequence: None,
+                    accepted_report_id: None,
+                    reason: Some(PolicyReportRejectReason::InvalidReport),
+                }),
+            )),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    assert!(agent.store().policy_store().queued_reports().is_empty(), "invalid_report must drop that single report");
+
+    // Now test `archived_tenant`: report stays queued and is not re-sent during the same session.
+    driver.clock.advance_both_ms(1_000_000);
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    let archived_seq = agent.store().policy_store().queued_reports()[0].sequence;
+    let archived_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+
+    let transcript4 = transport.push_session(
+        make_welcome(1_760_004_010_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(1),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: archived_id,
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: archived_seq,
+                    status: PolicyReportAckStatus::Rejected,
+                    accepted_sequence: None,
+                    accepted_report_id: None,
+                    reason: Some(PolicyReportRejectReason::ArchivedTenant),
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    assert_eq!(
+        agent.store().policy_store().queued_reports().len(),
+        1,
+        "archived_tenant must pause uploads without dropping queued report"
+    );
+    let sent4_reports = decode_sent_frames(&transcript4.sent_frames())
+        .into_iter()
+        .filter(|f| matches!(f.frame, AgentFrame::PolicyReport(_)))
+        .count();
+    assert_eq!(sent4_reports, 1, "must not resend after archived_tenant pause in the same session");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 2: Corrupt cache discarded & reported (never applied) + corrupt incoming policy preserves good cache
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4b_df_55_pr_108_corrupt_cache_discarded_reported_never_applied_and_corrupt_incoming_preserves_good_cache() {
+    let device_id = test_id(0x02);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.cloud_extended_timeout_s = Some(9); // Deliberately drifted from policy.
+    }
+    let mut driver = SimulatedDriver::new(202).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    // Save a valid policy first so `policy.cache` exists on storage.
+    let good_ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument { cloud_extended_timeout_s: Some(ScalarOverride::unlocked(41)), ..Default::default() },
+    );
+    {
+        let (mut store, _) =
+            AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+                .expect("open store");
+        let verified = validate_policy_set(&good_ps, Some(&device_id), &driver.policy_schemas, 262_144)
+            .expect("validate good policy");
+        store.save_policy(&driver.storage, verified, &*driver.rng).expect("save good policy");
+    }
+
+    // Corrupt one byte inside `policy.cache`!
+    let mut raw = driver.storage.read_file(POLICY_CACHE_PATH, 1024 * 1024).expect("read policy.cache");
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0x5a;
+    write_atomic(&driver.storage, POLICY_CACHE_PATH, &raw, &*driver.rng)
+        .expect("overwrite with corrupted policy.cache");
+
+    // Open `AgentLoop`: corrupt cache MUST NOT be loaded, MUST NOT be applied, and MUST spool a `policy_sha256: null`
+    // corrupt-cache report BEFORE erasing the corrupt cache file (`DF-55`, `PR-108`).
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open agent with corrupt cache");
+    assert!(agent.store().policy().is_none(), "corrupt cached policy must never be loaded");
+    assert!(agent.policy_engine().is_corrupt_cache_report_pending());
+    assert!(driver.log.events().iter().any(|e| matches!(e, LogEvent::PolicyCacheCorrupt)));
+
+    // Run offline tick: ZERO writes to Defender, corrupt report spooled, corrupt file deleted!
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(total_recorded_writes(&driver), 0, "corrupt cache must never trigger any Defender writes");
+    assert_eq!(
+        current_prefs(&driver).cloud_extended_timeout_s,
+        Some(9),
+        "Defender setting must remain untouched when cache is corrupt"
+    );
+    assert!(
+        driver.storage.read_file(POLICY_CACHE_PATH, 1024 * 1024).is_err(),
+        "corrupt policy.cache must be discarded from disk after corrupt report is persisted"
+    );
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    let corrupt_rep = &agent.store().policy_store().queued_reports()[0];
+    let corrupt_rep_id = corrupt_rep.report_id.clone();
+    assert_eq!(corrupt_rep.policy_sha256, None);
+    assert!(corrupt_rep.settings.is_empty());
+
+    // Now reconnect: agent declares `policy_sha256: null` in `hello`, uploads corrupt-cache report, accepts a fresh
+    // good `policy.set`, and then rejects corrupt incoming `policy.set` frames WITHOUT touching the good cache!
+    let mut bad_hash_ps = good_ps.clone();
+    bad_hash_ps.version = 2;
+    bad_hash_ps.document.0[0] = b'X';
+
+    let bad_json_bytes = b"not-valid-json".to_vec();
+    let bad_json_ps = PolicySet { version: 3, sha256: Sha256Hex::of(&bad_json_bytes), document: Bytes(bad_json_bytes) };
+
+    let wrong_device_ps = compile_policy_set(&test_id(0xee), 4, DefenderPolicyDocument::default());
+
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let transcript = transport.push_session(
+        make_welcome(1_760_000_050_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(1),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: corrupt_rep_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 1,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(1),
+                    accepted_report_id: Some(corrupt_rep_id),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Text(encode_server_frame(2, None, ServerFrame::PolicySet(good_ps.clone()))),
+            ScriptedRecv::Text(encode_server_frame(3, None, ServerFrame::PolicySet(bad_hash_ps.clone()))),
+            ScriptedRecv::Text(encode_server_frame(4, None, ServerFrame::PolicySet(bad_json_ps.clone()))),
+            ScriptedRecv::Text(encode_server_frame(5, None, ServerFrame::PolicySet(wrong_device_ps.clone()))),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+
+    let frames = decode_sent_frames(&transcript.sent_frames());
+    assert!(
+        frames.iter().any(|f| matches!(&f.frame, AgentFrame::Hello(h) if h.policy_sha256.is_none())),
+        "hello after corrupt cache must declare policy_sha256: null"
+    );
+    assert!(
+        frames.iter().any(|f| matches!(
+            &f.frame,
+            AgentFrame::PolicyReport(r) if r.sequence == 1 && r.policy_sha256.is_none() && r.settings.is_empty()
+        )),
+        "corrupt-cache report must be uploaded on reconnect"
+    );
+    assert!(frames.iter().any(|f| matches!(
+        &f.frame,
+        AgentFrame::PolicyAck(a)
+            if a.sha256 == bad_hash_ps.sha256 && !a.accepted && a.reason == Some(PolicyRefusal::HashMismatch)
+    )));
+    assert!(frames.iter().any(|f| matches!(
+        &f.frame,
+        AgentFrame::PolicyAck(a)
+            if a.sha256 == bad_json_ps.sha256 && !a.accepted && a.reason == Some(PolicyRefusal::Invalid)
+    )));
+    assert!(frames.iter().any(|f| matches!(
+        &f.frame,
+        AgentFrame::PolicyAck(a)
+            if a.sha256 == wrong_device_ps.sha256 && !a.accepted && a.reason == Some(PolicyRefusal::Invalid)
+    )));
+    // And the good cached policy MUST remain intact in memory AND on storage!
+    assert_eq!(agent.store().policy_sha256(), Some(good_ps.sha256));
+    let (reopened_store, load_rep) =
+        AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+            .expect("reopen store");
+    assert!(!load_rep.policy_corrupt);
+    assert_eq!(reopened_store.policy_sha256(), Some(good_ps.sha256));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 3: `DF-64` / `P6.4` observation-only policy makes ZERO local writes across crash and reboot
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4b_df_64_p6_4_observation_only_zero_writes_across_crash_and_reboot() {
+    let device_id = test_id(0x03);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        // Heavily drifted settings + unlisted exclusions + remove_unlisted_exclusions = on!
+        prefs.disable_realtime_monitoring = Some(true);
+        prefs.cloud_extended_timeout_s = Some(5);
+        prefs.enable_network_protection = Some(0);
+        prefs.exclusion_paths = Some(vec![r"C:\LegacyClinicApp".to_owned()]);
+    }
+    let prefs_before = backend.snapshot.preferences.clone();
+    let mut driver = SimulatedDriver::new(303).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    // Store an explicit observation-only policy (`enforcement_mode = observe`, `remove_unlisted_exclusions = on`).
+    let observe_ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+            realtime_protection: Some(ScalarOverride::unlocked(Toggle::On)),
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(50)),
+            remove_unlisted_exclusions: Some(ScalarOverride::unlocked(Toggle::On)),
+            exclusion_paths: Some(SetOverride::unlocked([r"C:\PolicyOnlyPath".to_owned()])),
+            ..Default::default()
+        },
+    );
+    {
+        let (mut store, _) =
+            AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+                .expect("open store");
+        let verified = validate_policy_set(&observe_ps, Some(&device_id), &driver.policy_schemas, 262_144)
+            .expect("validate observe policy");
+        store.save_policy(&driver.storage, verified, &*driver.rng).expect("save observe policy");
+    }
+
+    // Boot 1: open agent, run offline cycle -> ZERO writes, full report emitted with `observation_only` + unlisted exclusions!
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent1 = AgentLoop::open(cfg.clone(), &driver).expect("open boot 1");
+    assert!(agent1.store().policy().expect("policy").is_defender_observation_only());
+    agent1.tick_policy_offline(&mut driver);
+
+    assert_eq!(
+        total_recorded_writes(&driver),
+        0,
+        "DF-64: observation-only mode must perform ZERO Defender writes on boot 1"
+    );
+    assert_eq!(
+        driver.defender_backend.as_ref().expect("backend").snapshot.preferences,
+        prefs_before,
+        "Defender preferences must be bit-for-bit unchanged"
+    );
+    let rep1 = agent1.store().policy_store().last_report().expect("last report boot 1");
+    assert_eq!(rep1.policy_sha256, Some(observe_ps.sha256));
+    assert_eq!(
+        rep1.settings.get("cloud_extended_timeout_s").and_then(|s| s.reason.as_deref()),
+        Some("observation_only")
+    );
+    assert_eq!(rep1.settings.get("enforcement_mode").map(|s| s.state), Some(ComplianceState::Compliant));
+    assert!(
+        rep1.defender
+            .as_ref()
+            .and_then(|d| d.unlisted_exclusions.get(&ExclusionKind::Path))
+            .is_some_and(|bucket| bucket.entries.iter().any(|e| e.value.eq_ignore_ascii_case(r"C:\LegacyClinicApp"))),
+        "observation-only mode must still report unlisted exclusions read-only"
+    );
+
+    // Simulate OS crash + full reboot: drop `agent1`, bump `boot_time_ms`, reset monotonic clock to fresh boot,
+    // keep the exact same persisted `driver.storage` + `driver.defender_backend`.
+    drop(agent1);
+    driver.boot_time_ms += 300_000;
+    driver.clock = Arc::new(SimulatedClock::new(5_000, 1_760_000_300_000, true));
+
+    // Boot 2: reopen `AgentLoop`, run offline cycle -> STILL ZERO writes!
+    let mut agent2 = AgentLoop::open(cfg, &driver).expect("open boot 2 after reboot");
+    assert_eq!(agent2.store().policy_sha256(), Some(observe_ps.sha256));
+    assert!(agent2.store().policy().expect("policy").is_defender_observation_only());
+    agent2.tick_policy_offline(&mut driver);
+
+    assert_eq!(
+        total_recorded_writes(&driver),
+        0,
+        "DF-64: observation-only mode must perform ZERO Defender writes across crash and reboot"
+    );
+    assert_eq!(driver.defender_backend.as_ref().expect("backend").snapshot.preferences, prefs_before);
+    assert_eq!(
+        agent2.store().policy_store().queued_reports().len(),
+        2,
+        "both pre-reboot and post-reboot observation reports must be queued"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 4: Monotonic clock deadlines, ±10% DF-50 jitter, DF-47 handover deadline clamp, and half-interval cutoff
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4b_df_47_df_50_monotonic_clock_jitter_handover_deadline_clamp_and_half_interval_cutoff() {
+    let interval_ms = 30 * 60 * 1_000; // 30 minutes = 1_800_000 ms
+    let status_read_mono_ms = 100_000;
+    let cycle_end_mono_ms = 102_000;
+
+    // 1. Active mode (`defender_was_active = true`): jitter spans [0.9 * interval, 1.1 * interval] from cycle_end.
+    let active_span = 2 * (interval_ms / 10);
+    let min_active = compute_next_cycle_deadline_mono_ms(
+        status_read_mono_ms,
+        cycle_end_mono_ms,
+        interval_ms,
+        true,
+        &FixedU64Random(0),
+    );
+    let max_active = compute_next_cycle_deadline_mono_ms(
+        status_read_mono_ms,
+        cycle_end_mono_ms,
+        interval_ms,
+        true,
+        &FixedU64Random(active_span),
+    );
+    assert_eq!(min_active, cycle_end_mono_ms + (interval_ms - interval_ms / 10));
+    assert_eq!(max_active, cycle_end_mono_ms + (interval_ms + interval_ms / 10));
+
+    // 2. Handover mode (`defender_was_active = false`): `DF-47` deadline (`status_read_mono_ms + drift_interval_ms`)
+    //    MUST WIN over `DF-50`'s +10% jitter even at worst-case RNG extremes!
+    let handover_span = interval_ms / 10;
+    for raw in [0u64, 1, handover_span / 2, handover_span, active_span, u64::MAX] {
+        let deadline = compute_next_cycle_deadline_mono_ms(
+            status_read_mono_ms,
+            cycle_end_mono_ms,
+            interval_ms,
+            false,
+            &FixedU64Random(raw),
+        );
+        assert!(
+            deadline <= status_read_mono_ms + interval_ms,
+            "DF-47 deadline ({}) must never be exceeded by DF-50 jitter (got {deadline} for rng={raw})",
+            status_read_mono_ms + interval_ms
+        );
+        assert!(
+            deadline >= status_read_mono_ms + (interval_ms - interval_ms / 10),
+            "handover deadline should stay within [-10%, 0%] below status_read + interval"
+        );
+    }
+
+    // Even if the cycle itself ran longer than the drift interval, deadline clamps safely to `cycle_end_mono_ms`
+    // (immediate re-check, never wrapping or panicking).
+    let overdue =
+        compute_next_cycle_deadline_mono_ms(100_000, 2_500_000, interval_ms, false, &FixedU64Random(u64::MAX));
+    assert_eq!(overdue, 2_500_000);
+
+    // 3. Verify wall-clock jumps NEVER affect monotonic cycle scheduling (`DF-50`)!
+    let device_id = test_id(0x04);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    let mut driver = SimulatedDriver::new(404).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+    let ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument { drift_interval_minutes: Some(ScalarOverride::unlocked(15)), ..Default::default() },
+    );
+    {
+        let (mut store, _) =
+            AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+                .expect("open store");
+        let verified = validate_policy_set(&ps, Some(&device_id), &driver.policy_schemas, 262_144).expect("valid");
+        store.save_policy(&driver.storage, verified, &*driver.rng).expect("save");
+    }
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    let scheduled_deadline = agent
+        .policy_engine()
+        .next_wake_mono_ms(driver.clock.now_ms(), agent.store(), false, 15_000)
+        .expect("scheduled deadline");
+
+    // Jump wall clock forward by +24 hours WITHOUT advancing monotonic clock -> cycle MUST NOT fire early!
+    driver.clock.set_wall_ms(1_760_000_000_000 + 86_400_000);
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(
+        agent.store().policy_store().queued_reports().len(),
+        1,
+        "huge forward wall-clock jump must NOT trigger a monotonic-clock cycle"
+    );
+    // Jump wall clock backward by -24 hours WITHOUT advancing monotonic clock -> deadline unchanged!
+    driver.clock.set_wall_ms(1_760_000_000_000 - 86_400_000);
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(
+        agent.policy_engine().next_wake_mono_ms(driver.clock.now_ms(), agent.store(), false, 15_000),
+        Some(scheduled_deadline)
+    );
+
+    // WSC provider change event (`DF-47`) triggers an immediate cycle before the monotonic deadline!
+    driver.trigger_wsc_change();
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(
+        agent.store().policy_store().queued_reports().len(),
+        2,
+        "WSC antivirus change event must trigger an immediate handover check"
+    );
+
+    // 4. Verify `DF-50` half-drift-interval cutoff stops issuing writes and tags remaining drifted settings
+    //    with `reason: Some("cycle_timeout")`!
+    let slow_clock = Arc::new(SimulatedClock::new(10_000, 1_760_000_000_000, true));
+    let mut inner = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = inner.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = inner.prefs_mut() {
+        prefs.disable_realtime_monitoring = Some(true);
+        prefs.disable_behavior_monitoring = Some(true);
+        prefs.disable_ioav_protection = Some(true);
+        prefs.disable_script_scanning = Some(true);
+        prefs.cloud_extended_timeout_s = Some(1);
+    }
+    let mut slow_backend = SlowWriteBackend { inner, clock: Arc::clone(&slow_clock), ms_per_write: 400_000 };
+    let compiled = compile_defender(&DefenderCompileInput::new(device_id)).expect("compile");
+    let ownrmm_proto::policy::CompiledFamily::Defender { schema_version, settings } =
+        compiled.document.families.get(DEFENDER_FAMILY).expect("defender");
+    let profile = ownrmm_policy::DeviceProfile::from_hello(&driver.os_info, &driver.capabilities);
+    let ctx = crate::defender::DefenderObservationContext::read_only(
+        test_id(0x99),
+        1,
+        1_760_000_000_000,
+        ownrmm_proto::inventory::InventoryTimeSource::ServerEstimate,
+        1_000_000,
+    );
+    let mut state = crate::defender::DefenderEnforcementState::default();
+    let outcome = enforce_defender_cycle_with_deadline(
+        &mut slow_backend,
+        settings,
+        compiled.sha256,
+        *schema_version,
+        &profile,
+        &ctx,
+        &mut state,
+        crate::defender::DefenderEnforcementScope::All,
+        Some((slow_clock.as_ref(), 10_000 + 450_000)),
+    )
+    .expect("enforce with deadline");
+    assert!(outcome.stopped_on_cycle_deadline, "cycle must stop when monotonic clock passes half-interval deadline");
+    assert!(
+        outcome.evaluation.report.settings.values().any(|s| s.reason.as_deref() == Some("cycle_timeout")),
+        "skipped drifted settings must report reason = cycle_timeout"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 5: Resume from sleep immediate trigger + `DF-49` non-blocking startup grace
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4b_df_49_df_50_resume_from_sleep_and_startup_grace() {
+    let device_id = test_id(0x05);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+        st.am_running_mode = Some("Not running".to_owned()); // Defender still starting on boot!
+        st.am_service_enabled = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.cloud_extended_timeout_s = Some(11);
+    }
+    let mut driver = SimulatedDriver::new(505).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    let ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument {
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(44)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(60)),
+            ..Default::default()
+        },
+    );
+    {
+        let (mut store, _) =
+            AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+                .expect("open store");
+        let verified = validate_policy_set(&ps, Some(&device_id), &driver.policy_schemas, 262_144).expect("valid");
+        store.save_policy(&driver.storage, verified, &*driver.rng).expect("save");
+    }
+
+    // Open with real 5-minute `DF-49` startup grace (`300_000 ms`).
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+
+    // 1. Tick during startup grace while Defender is `Off`: MUST defer (zero writes, zero reports queued yet)!
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(total_recorded_writes(&driver), 0);
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 0);
+
+    // 2. Defender finishes starting (`Normal`) 20 s into startup grace: MUST exit grace early and repair immediately!
+    driver.clock.advance_both_ms(20_000);
+    if let Some(st) = driver.defender_backend.as_mut().expect("backend").status_mut() {
+        st.am_running_mode = Some("Normal".to_owned());
+        st.am_service_enabled = Some(true);
+    }
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(
+        current_prefs(&driver).cloud_extended_timeout_s,
+        Some(44),
+        "DF-49 grace must exit early as soon as Defender reports Active"
+    );
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+
+    // 3. Introduce drift while 60-minute monotonic deadline is far in the future, then trigger resume from sleep!
+    driver.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").cloud_extended_timeout_s = Some(13);
+    driver.clock.advance_both_ms(60_000); // Only 1 minute elapsed (< 54 min min jitter).
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(
+        current_prefs(&driver).cloud_extended_timeout_s,
+        Some(13),
+        "must not fire before 60-min monotonic deadline without resume"
+    );
+
+    // Trigger resume from sleep -> immediate check + repair during offline retry wait!
+    driver.resume_pending.store(true, Ordering::SeqCst);
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    transport.push_channel_error(TransportError::DnsFailed);
+    let _ = agent.step(&mut driver, &mut transport);
+    assert_eq!(
+        current_prefs(&driver).cloud_extended_timeout_s,
+        Some(44),
+        "resume from sleep must immediately trigger offline drift check and repair"
+    );
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 6: All `DF-55` state (`DF-63`, `DF-41`, `DF-53`, last report, bounded spool) survives simulated crash
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4b_df_55_df_63_df_41_df_53_state_survives_crash_and_bounded_spool_evicts_oldest() {
+    let device_id = test_id(0x06);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        // Pre-existing non-OwnRMM exclusion + drifted scalar + silent-ignore setting (`DF-41`).
+        prefs.exclusion_paths = Some(vec![r"C:\PreExistingAdminExclusion".to_owned()]);
+        prefs.cloud_extended_timeout_s = Some(10);
+        prefs.disable_realtime_monitoring = Some(true);
+    }
+    // Cause `realtime_protection` write to silently not stick so `DF-41` suppression is recorded & persisted!
+    backend.silent_ignore_settings.insert("realtime_protection".to_owned());
+    let mut driver = SimulatedDriver::new(606).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    // Policy 1: adds OwnRMM exclusion `C:\OwnRMMManaged`, repairs `cloud_extended_timeout_s = 33`,
+    // and suppresses `realtime_protection` (`DF-41`).
+    let ps1 = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument {
+            exclusion_paths: Some(SetOverride::unlocked([r"C:\OwnRMMManaged".to_owned()])),
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(33)),
+            realtime_protection: Some(ScalarOverride::unlocked(Toggle::On)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(15)),
+            ..Default::default()
+        },
+    );
+    {
+        let (mut store, _) =
+            AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+                .expect("open store");
+        let verified = validate_policy_set(&ps1, Some(&device_id), &driver.policy_schemas, 262_144).expect("valid");
+        store.save_policy(&driver.storage, verified, &*driver.rng).expect("save");
+    }
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent1 = AgentLoop::open(cfg.clone(), &driver).expect("open before crash");
+    agent1.tick_policy_offline(&mut driver);
+
+    // Confirm `defender_state.cache` and `policy_reports.spool` were persisted atomically.
+    assert!(driver.storage.read_file(DEFENDER_STATE_PATH, 1024 * 1024).is_ok());
+    assert!(driver.storage.read_file(POLICY_REPORTS_SPOOL_PATH, 4 * 1024 * 1024).is_ok());
+    assert!(
+        agent1
+            .store()
+            .policy_store()
+            .defender_state()
+            .agent_added_exclusions
+            .paths
+            .iter()
+            .any(|e| e.policy_text.eq_ignore_ascii_case(r"C:\OwnRMMManaged")),
+        "DF-63 OwnRMM-added exclusion must be recorded"
+    );
+    assert!(
+        agent1.store().policy_store().defender_state().suppressed.contains_key("realtime_protection"),
+        "DF-41 suppression must be recorded"
+    );
+    assert!(
+        agent1.store().policy_store().defender_state().last_write_utc_ms.contains_key("cloud_extended_timeout_s"),
+        "DF-53 repair/last-write timestamp must be recorded"
+    );
+
+    // Simulate sudden process crash by dropping `agent1` immediately and opening fresh `agent2`!
+    drop(agent1);
+    let mut agent2 = AgentLoop::open(cfg, &driver).expect("reopen after crash");
+    let ds = agent2.store().policy_store().defender_state();
+    assert!(
+        ds.agent_added_exclusions.paths.iter().any(|e| e.policy_text.eq_ignore_ascii_case(r"C:\OwnRMMManaged")),
+        "DF-63 OwnRMM-added exclusions must survive crash"
+    );
+    assert!(ds.suppressed.contains_key("realtime_protection"), "DF-41 suppression must survive crash");
+    assert!(ds.last_write_utc_ms.contains_key("cloud_extended_timeout_s"), "DF-53 timestamps must survive crash");
+    assert!(agent2.store().policy_store().last_report().is_some(), "last_report must survive crash");
+    assert_eq!(agent2.store().policy_store().queued_reports().len(), 1, "queued report must survive crash");
+
+    // Now replace policy with empty `exclusion_paths` (and `remove_unlisted_exclusions = off`):
+    // because `DF-63` state survived the crash, OwnRMM MUST remove `C:\OwnRMMManaged` while preserving
+    // `C:\PreExistingAdminExclusion`!
+    let ps2 = compile_policy_set(
+        &device_id,
+        2,
+        DefenderPolicyDocument {
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(33)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(15)),
+            ..Default::default()
+        },
+    );
+    let verified2 = validate_policy_set(&ps2, Some(&device_id), &driver.policy_schemas, 262_144).expect("valid ps2");
+    agent2.store_mut().save_policy(&driver.storage, verified2, &*driver.rng).expect("save ps2");
+    let now = driver.clock.now_ms();
+    agent2.policy_engine_mut().on_policy_accepted(now);
+    agent2.tick_policy_offline(&mut driver);
+
+    let paths = current_prefs(&driver).exclusion_paths.as_deref().unwrap_or(&[]);
+    assert!(
+        !paths.iter().any(|p| p.eq_ignore_ascii_case(r"C:\OwnRMMManaged")),
+        "OwnRMM-added exclusion must be removed"
+    );
+    assert!(
+        paths.iter().any(|p| p.eq_ignore_ascii_case(r"C:\PreExistingAdminExclusion")),
+        "Pre-existing non-OwnRMM exclusion must be preserved"
+    );
+
+    // Bounded spool overflow test: push > MAX_POLICY_REPORT_SPOOL_ENTRIES offline reports -> oldest evicted,
+    // newest retained in strict ascending sequence order!
+    let total_cycles = MAX_POLICY_REPORT_SPOOL_ENTRIES + 5;
+    for _ in 0..total_cycles {
+        driver.clock.advance_both_ms(1_000_000);
+        agent2.tick_policy_offline(&mut driver);
+    }
+    let queued = agent2.store().policy_store().queued_reports();
+    assert_eq!(queued.len(), MAX_POLICY_REPORT_SPOOL_ENTRIES);
+    for pair in queued.windows(2) {
+        assert!(pair[0].sequence < pair[1].sequence, "spooled reports must remain in ascending sequence order");
+    }
+    let expected_last_seq = (2 + total_cycles) as u64;
+    assert_eq!(queued.last().expect("last").sequence, expected_last_seq);
+    assert_eq!(queued.first().expect("first").sequence, expected_last_seq + 1 - MAX_POLICY_REPORT_SPOOL_ENTRIES as u64);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Test 7: `PR-149` / `PR-177` old server without `policy.report.v1` feature
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn p2_4b_pr_149_pr_177_old_server_without_policy_report_feature() {
+    let device_id = test_id(0x07);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.cloud_extended_timeout_s = Some(14);
+    }
+    let mut driver = SimulatedDriver::new(707).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    let ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument { cloud_extended_timeout_s: Some(ScalarOverride::unlocked(39)), ..Default::default() },
+    );
+    {
+        let (mut store, _) =
+            AgentStore::open(&driver.storage, &driver.policy_schemas, SpoolLimits::DEFAULT, &*driver.rng)
+                .expect("open store");
+        let verified = validate_policy_set(&ps, Some(&device_id), &driver.policy_schemas, 262_144).expect("valid");
+        store.save_policy(&driver.storage, verified, &*driver.rng).expect("save");
+    }
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+
+    // Enforce locally first -> repairs Defender and spools report 1.
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(current_prefs(&driver).cloud_extended_timeout_s, Some(39));
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    let rep1_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+
+    // Connect to an older server whose `welcome.features` does NOT include `policy.report.v1`, and also inject an
+    // unexpected `policy.report_ack` to prove the agent replies with `error(not_allowed)` (`PR-149`, `PR-177`).
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let transcript = transport.push_session(
+        make_welcome(1_760_000_100_000, Vec::new()), // No `policy.report.v1` feature!
+        vec![
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(1),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: rep1_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 1,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(1),
+                    accepted_report_id: Some(rep1_id),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+
+    let frames = decode_sent_frames(&transcript.sent_frames());
+    assert!(
+        frames.iter().any(|f| matches!(
+            &f.frame,
+            AgentFrame::Hello(h) if h.features.iter().any(|feat| feat == POLICY_REPORT_FEATURE)
+        )),
+        "agent hello must advertise policy.report.v1"
+    );
+    assert!(
+        !frames.iter().any(|f| matches!(&f.frame, AgentFrame::PolicyReport(_))),
+        "agent must send ZERO policy.report frames when server omitted policy.report.v1"
+    );
+    assert!(
+        frames.iter().any(|f| matches!(
+            &f.frame,
+            AgentFrame::Error(ErrorFrame { code, .. }) if code == ErrorFrame::NOT_ALLOWED
+        )),
+        "agent must answer unexpected policy.report_ack with error(not_allowed) when feature not negotiated"
+    );
+    assert_eq!(
+        agent.store().policy_store().queued_reports().len(),
+        1,
+        "queued report must stay spooled until connected to a server supporting policy.report.v1"
+    );
+}

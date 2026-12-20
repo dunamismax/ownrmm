@@ -26,6 +26,7 @@ use ownrmm_proto::job::{
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::manifest::{trusted_release_keys, verify_manifest};
+use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiated};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 
 use crate::clock::{
@@ -37,10 +38,13 @@ use crate::inventory::{
 };
 use crate::jobs::JobEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
+use crate::policy_engine::{
+    DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS, PolicyEnforcementEngine, PolicySessionCtx,
+};
 use crate::retry::{ConnectionEnding, EnrollRetryDecision, ReconnectBackoff};
 use crate::store::{
-    AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoreError,
-    validate_policy_set,
+    AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoragePolicyCache,
+    StoreError, validate_policy_set,
 };
 use crate::transport::{EnrollResult, TlsStream, TransportConfig, TransportError, enroll, open_channel};
 use crate::ws::{WsError, WsMessage, WsStream};
@@ -578,9 +582,13 @@ pub struct AgentLoopConfig {
     pub inventory_full_refresh_interval_ms: u64,
     /// Lost `inventory.ack` retry timeout in milliseconds (`IN-9`, default 15 seconds).
     pub inventory_ack_timeout_ms: u64,
+    /// Non-blocking `DF-49` startup grace waiting for Defender's service before the first cycle (default 5 min).
+    pub policy_startup_grace_ms: u64,
+    /// Timeout waiting for `policy.report_ack` before retransmitting the head report (default 30 s).
+    pub policy_report_ack_timeout_ms: u64,
     /// Maximum receive poll slice in milliseconds before checking timers and shutdown.
     pub poll_slice_ms: u64,
-    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`).
+    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`).
     pub features: Vec<String>,
     /// Whether the agent is in post-update probation (`PR-59`, `PR-151`: immediate first heartbeat).
     pub probation_mode: bool,
@@ -598,8 +606,14 @@ impl AgentLoopConfig {
             inventory_collect_interval_ms: DEFAULT_INVENTORY_COLLECT_INTERVAL_MS,
             inventory_full_refresh_interval_ms: DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS,
             inventory_ack_timeout_ms: DEFAULT_INVENTORY_ACK_TIMEOUT_MS,
+            policy_startup_grace_ms: DEFAULT_STARTUP_GRACE_MS,
+            policy_report_ack_timeout_ms: DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS,
             poll_slice_ms: DEFAULT_POLL_SLICE_MS,
-            features: vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()],
+            features: vec![
+                START_GRANT_FEATURE.to_owned(),
+                INVENTORY_FEATURE.to_owned(),
+                POLICY_REPORT_FEATURE.to_owned(),
+            ],
             probation_mode: false,
         }
     }
@@ -639,9 +653,8 @@ pub struct AgentLoop<H = JobEngine> {
     backoff: ReconnectBackoff,
     job_handler: H,
     inventory_engine: InventoryDeliveryEngine,
+    policy_engine: PolicyEnforcementEngine,
     next_connection_id: u64,
-    next_enforce_mono_ms: u64,
-    enforced_count: u64,
 }
 
 impl AgentLoop<JobEngine> {
@@ -669,7 +682,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         mut job_handler: H,
     ) -> Result<Self, StoreError> {
         let schemas = driver.policy_schemas();
-        let (mut store, report) = AgentStore::open(driver.storage(), &schemas, config.spool_limits, driver.rng())?;
+        let (mut store, report) = if let Some(policy_cache) = driver.policy_cache() {
+            AgentStore::open_with_policy_cache(
+                driver.storage(),
+                policy_cache,
+                &schemas,
+                config.spool_limits,
+                driver.rng(),
+            )?
+        } else {
+            AgentStore::open(driver.storage(), &schemas, config.spool_limits, driver.rng())?
+        };
         driver.log().record(LogEvent::StoreLoaded {
             has_policy: store.policy().is_some(),
             spooled_results: store.spool_len(),
@@ -680,12 +703,21 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             journal_corrupt: report.journal_corrupt,
             inventory_corrupt: report.inventory_corrupt,
         });
+        if report.policy_corrupt {
+            driver.log().record(LogEvent::PolicyCacheCorrupt);
+        }
         job_handler.on_startup(driver, &mut store);
         let mono_now = driver.mono_clock().now_ms();
         let inventory_engine = InventoryDeliveryEngine::new(
             mono_now,
             config.inventory_collect_interval_ms,
             config.inventory_full_refresh_interval_ms,
+        );
+        let policy_engine = PolicyEnforcementEngine::new(
+            mono_now,
+            config.policy_startup_grace_ms,
+            config.enforce_interval_ms,
+            report.policy_corrupt,
         );
         Ok(Self {
             config,
@@ -694,9 +726,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             backoff: ReconnectBackoff::new(),
             job_handler,
             inventory_engine,
+            policy_engine,
             next_connection_id: 1,
-            next_enforce_mono_ms: 0,
-            enforced_count: 0,
         })
     }
 
@@ -732,7 +763,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Total number of local policy enforcement passes executed so far.
     #[must_use]
     pub const fn enforced_count(&self) -> u64 {
-        self.enforced_count
+        self.policy_engine.enforced_count()
+    }
+
+    /// Borrow the offline/online policy enforcement engine (`P2.4b`).
+    #[must_use]
+    pub const fn policy_engine(&self) -> &PolicyEnforcementEngine {
+        &self.policy_engine
+    }
+
+    /// Mutably borrow the offline/online policy enforcement engine (`P2.4b`).
+    pub const fn policy_engine_mut(&mut self) -> &mut PolicyEnforcementEngine {
+        &mut self.policy_engine
+    }
+
+    /// Executes one local policy enforcement tick (offline) without opening a network channel (`P2.4b`).
+    pub fn tick_policy_offline(&mut self, driver: &mut dyn AgentDriver) {
+        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, false);
     }
 
     /// Triggers an immediate inventory collection pass across all seven sections, updating `inventory.cache`
@@ -776,16 +823,26 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Returns [`StoreError`] if persisting the unenrolled state or erasing stored keys fails.
     pub fn local_reset_identity(&mut self, driver: &mut dyn AgentDriver) -> Result<(), StoreError> {
         driver.processes().kill_all();
-        self.store.local_reset_identity(driver.storage(), driver.keys(), driver.rng())?;
+        if let Some(policy_cache) = driver.policy_cache() {
+            self.store.local_reset_identity_with_custody(
+                driver.storage(),
+                driver.keys(),
+                policy_cache,
+                driver.rng(),
+            )?;
+        } else {
+            self.store.local_reset_identity(driver.storage(), driver.keys(), driver.rng())?;
+        }
         self.job_handler.on_new_device_reset();
+        let mono_now = driver.mono_clock().now_ms();
         self.inventory_engine.reset(
-            driver.mono_clock().now_ms(),
+            mono_now,
             self.config.inventory_collect_interval_ms,
             self.config.inventory_full_refresh_interval_ms,
         );
+        self.policy_engine.reset(mono_now);
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
-        self.next_enforce_mono_ms = 0;
         driver.log().record(LogEvent::IdentityReset);
         Ok(())
     }
@@ -807,7 +864,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return LoopStep::Shutdown;
         }
 
-        // Handle any pending resume event before starting work (`PR-53`, `PR-146`).
+        // Handle any pending resume event before starting work (`PR-53`, `PR-146`, `DF-50`).
         if driver.take_resume_event() {
             let mono = driver.mono_clock().now_ms();
             if matches!(
@@ -816,6 +873,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             ) {
                 driver.log().record(LogEvent::UncertainResume);
             }
+            self.policy_engine.on_immediate_event(mono);
         }
 
         // Poll any already-running jobs offline (never starts waiting jobs, `PR-108`), collect scheduled
@@ -840,19 +898,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     }
 
     fn maybe_enforce_policy(&mut self, driver: &mut dyn AgentDriver, online: bool) {
-        let Some(policy) = self.store.policy().cloned() else {
-            // PR-93: An agent that holds no policy enforces none.
-            return;
-        };
-        let mono_now = driver.mono_clock().now_ms();
-        if mono_now < self.next_enforce_mono_ms {
-            return;
-        }
-        let _report = driver.enforce_policy(&policy);
-        self.enforced_count = self.enforced_count.saturating_add(1);
-        driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
-        let interval = self.config.enforce_interval_ms.max(1);
-        self.next_enforce_mono_ms = mono_now.saturating_add(interval);
+        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, online);
     }
 
     fn poll_inventory_offline(&mut self, driver: &mut dyn AgentDriver) {
@@ -880,6 +926,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             if driver.is_shutdown_requested() {
                 return;
             }
+            // Check machine resume while waiting offline so `DF-50`'s immediate post-sleep cycle runs right away.
+            if driver.take_resume_event() {
+                let resume_mono = driver.mono_clock().now_ms();
+                if matches!(
+                    self.time_estimator.on_resume(resume_mono),
+                    ResumeOutcome::UncertainMustResync(ClockInvalidReason::UncertainResume)
+                ) {
+                    driver.log().record(LogEvent::UncertainResume);
+                }
+                self.policy_engine.on_immediate_event(resume_mono);
+            }
             self.job_handler.on_offline_tick(driver, &mut self.store);
             self.poll_inventory_offline(driver);
             self.maybe_enforce_policy(driver, false);
@@ -888,12 +945,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 return;
             }
             let remaining = target.saturating_sub(now);
-            let mut slice = if self.store.policy().is_some() {
-                let until_enforce = self.next_enforce_mono_ms.saturating_sub(now).max(1);
-                remaining.min(until_enforce)
-            } else {
-                remaining
-            };
+            let mut slice = remaining;
+            if let Some(pol_wake) =
+                self.policy_engine.next_wake_mono_ms(now, &self.store, false, self.config.policy_report_ack_timeout_ms)
+            {
+                let until_pol = pol_wake.saturating_sub(now).max(1);
+                slice = slice.min(until_pol);
+            }
             if let Some(job_wake) = self.job_handler.next_wake_mono_ms(now, None, &self.store) {
                 let until_job = job_wake.saturating_sub(now).max(1);
                 slice = slice.min(until_job);
@@ -983,13 +1041,24 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
                 let _ = driver.keys().erase_seed(KeySlot::Pending);
                 if prior_device_id.as_ref().is_some_and(|old| old != &resp.device_id) {
-                    self.store.clear_for_new_device(driver.storage(), &resp.device_id, driver.rng());
+                    if let Some(policy_cache) = driver.policy_cache() {
+                        self.store.clear_for_new_device_with_custody(
+                            driver.storage(),
+                            policy_cache,
+                            &resp.device_id,
+                            driver.rng(),
+                        );
+                    } else {
+                        self.store.clear_for_new_device(driver.storage(), &resp.device_id, driver.rng());
+                    }
                     self.job_handler.on_new_device_reset();
+                    let mono_now = driver.mono_clock().now_ms();
                     self.inventory_engine.reset(
-                        driver.mono_clock().now_ms(),
+                        mono_now,
                         self.config.inventory_collect_interval_ms,
                         self.config.inventory_full_refresh_interval_ms,
                     );
+                    self.policy_engine.reset(mono_now);
                 }
                 driver.erase_enrollment_token();
                 self.backoff.reset();
@@ -1219,6 +1288,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             .collect();
         let has_start_grant = start_grant_negotiated(&self.config.features, &opened.welcome.features);
         let has_inventory = inventory_negotiated(&self.config.features, &opened.welcome.features);
+        let has_policy_report = policy_report_negotiated(&self.config.features, &opened.welcome.features);
+        self.policy_engine.on_session_start();
 
         // PR-58: first frame after `welcome` MUST be `hello`.
         let mut last_hello = self.build_hello(driver);
@@ -1323,8 +1394,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             let mono_now = driver.mono_clock().now_ms();
 
-            // Check machine resume (`PR-53`, `PR-64`, `PR-146`, `TM-52`).
+            // Check machine resume (`PR-53`, `PR-64`, `PR-146`, `TM-52`, `DF-50`).
             if driver.take_resume_event() {
+                self.policy_engine.on_immediate_event(mono_now);
                 match self.time_estimator.on_resume(mono_now) {
                     ResumeOutcome::UncertainMustResync(reason) => {
                         if reason == ClockInvalidReason::UncertainResume {
@@ -1380,8 +1452,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 return err.to_connection_ending();
             }
 
-            // Local policy enforcement continues on schedule while connected (`PR-94`, `PR-108`).
+            // Local policy enforcement continues on schedule while connected (`PR-94`, `PR-108`, `DF-50`),
+            // and queued offline/online `policy.report` frames flush in sequence order when `policy.report.v1`
+            // is negotiated (`PR-149`, `PR-173`, `PR-174`, `PR-177`).
             self.maybe_enforce_policy(driver, true);
+            {
+                let mut pol_ctx = PolicySessionCtx {
+                    driver,
+                    store: &mut self.store,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                    has_policy_report,
+                    ack_timeout_ms: self.config.policy_report_ack_timeout_ms,
+                };
+                if let Err(err) = self.policy_engine.flush_reports(&mut pol_ctx, mono_now) {
+                    return err.to_connection_ending();
+                }
+            }
 
             // Drive scheduled/daily inventory collection, chunked upload, and lost-ack retries (`IN-9`, `P1.6f`).
             {
@@ -1442,8 +1531,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             // Compute next wake bound so timers, heartbeats, jobs, enforcement, and silence checks stay accurate.
             let silence_due = last_server_frame_mono_ms.saturating_add(silence_limit_ms);
             let mut next_wake = next_heartbeat_mono_ms.min(silence_due);
-            if self.store.policy().is_some() {
-                next_wake = next_wake.min(self.next_enforce_mono_ms);
+            if let Some(pol_wake) = self.policy_engine.next_wake_mono_ms(
+                mono_now,
+                &self.store,
+                has_policy_report,
+                self.config.policy_report_ack_timeout_ms,
+            ) {
+                next_wake = next_wake.min(pol_wake);
             }
             let est_now = self.time_estimator.estimate_ms(mono_now);
             if let Some(job_wake) = self.job_handler.next_wake_mono_ms(mono_now, est_now, &self.store) {
@@ -1485,8 +1579,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 Ok(ChannelEvent::Text(bytes)) => {
                     let frame_mono = driver.mono_clock().now_ms();
                     // Check for machine resume while blocked in `recv_timeout` BEFORE acting on any buffered
-                    // frame (`PR-53`, `PR-64`, `PR-146`, `TM-52`).
+                    // frame (`PR-53`, `PR-64`, `PR-146`, `TM-52`, `DF-50`).
                     if driver.take_resume_event() {
+                        self.policy_engine.on_immediate_event(frame_mono);
                         match self.time_estimator.on_resume(frame_mono) {
                             ResumeOutcome::UncertainMustResync(reason) => {
                                 if reason == ClockInvalidReason::UncertainResume {
@@ -1657,6 +1752,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 connection_id,
                                 has_start_grant,
                                 has_inventory,
+                                has_policy_report,
                                 last_server_frame_mono_ms,
                                 silence_limit_ms,
                                 frame_mono,
@@ -1684,6 +1780,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         connection_id: u64,
         has_start_grant: bool,
         has_inventory: bool,
+        has_policy_report: bool,
         last_server_frame_mono_ms: u64,
         silence_limit_ms: u64,
         frame_mono_ms: u64,
@@ -1718,11 +1815,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     Ok(verified) => {
                         let sha256 = verified.sha256;
                         let version = verified.version;
-                        match self.store.save_policy(driver.storage(), verified, driver.rng()) {
+                        let save_res = if let Some(policy_cache) = driver.policy_cache() {
+                            self.store.save_policy_with_custody(policy_cache, verified, driver.rng())
+                        } else {
+                            let fallback = StoragePolicyCache(driver.storage());
+                            self.store.save_policy_with_custody(&fallback, verified, driver.rng())
+                        };
+                        match save_res {
                             Ok(()) => {
                                 driver.log().record(LogEvent::PolicyAccepted { sha256, version });
-                                // Schedule immediate enforcement of the newly verified policy.
-                                self.next_enforce_mono_ms = 0;
+                                // Schedule immediate enforcement of the newly verified policy (`PR-94`, `DF-50`).
+                                self.policy_engine.on_policy_accepted(frame_mono_ms);
                                 let ack = PolicyAck { sha256, accepted: true, reason: None };
                                 send_agent_frame(
                                     session,
@@ -1958,6 +2061,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 let code = err.code.clone();
                 driver.log().record(LogEvent::ServerError { code: err.code, re: framed.re });
                 self.inventory_engine.on_server_error(framed.re, frame_mono_ms);
+                self.policy_engine.on_server_error(driver, &mut self.store, &code, framed.re);
                 {
                     let mut ctx = JobSessionCtx {
                         driver,
@@ -1998,9 +2102,22 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     .err()
                     .map(|e| e.to_connection_ending())
             }
-            // PR-177: `policy.report.v1` is not announced until `P2.4b`; the feature gate above already answers
-            // unnegotiated `policy.report_ack` frames with `error` `not_allowed`.
-            ServerFrame::PolicyReportAck(_) => None,
+            ServerFrame::PolicyReportAck(ack) => {
+                let mut pol_ctx = PolicySessionCtx {
+                    driver,
+                    store: &mut self.store,
+                    session,
+                    limits,
+                    send_seq,
+                    time_estimator: &self.time_estimator,
+                    has_policy_report,
+                    ack_timeout_ms: self.config.policy_report_ack_timeout_ms,
+                };
+                self.policy_engine
+                    .on_policy_report_ack(&mut pol_ctx, ack, framed.re, frame_mono_ms)
+                    .err()
+                    .map(|e| e.to_connection_ending())
+            }
         }
     }
 

@@ -26,9 +26,9 @@ use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, FRAME_BYTES_TO_SERVER};
 use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CLOUD_EXTENDED_TIMEOUT_MAX_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily,
-    DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicyDocument, ExclusionKind, MergedSet,
-    PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, SchemaVersion, ServerPrimaryAntivirus, Toggle,
-    UnknownPolicyValue, asr_rule_by_guid,
+    DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicyDocument, EnforcementMode,
+    ExclusionKind, MergedSet, PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, SchemaVersion,
+    ServerPrimaryAntivirus, Toggle, UnknownPolicyValue, asr_rule_by_guid,
 };
 use ownrmm_proto::policy_report::{
     AntivirusRegistrationState, DefenderReportObservation, MAX_REPORT_AV_NAME_BYTES, MAX_REPORT_META_TEXT_BYTES,
@@ -39,6 +39,7 @@ use ownrmm_proto::policy_report::{
 
 pub use ownrmm_policy::DeviceProfile;
 
+pub use crate::clock::MonotonicClock;
 pub use crate::os::{
     DefenderAsrRuleWrite, DefenderBackend, DefenderExclusionWrite, DefenderScalarWrite, DefenderWriteError,
     WritableAsrRuleMode,
@@ -802,6 +803,8 @@ pub struct DefenderObservationContext {
     /// Optional post-write `DF-59` owner attributions for unlisted exclusion entries whose `Remove` did not hold,
     /// keyed by `(setting_key, normalized_entry)`. Always empty during read-only `P2.2b` observation.
     pub suppressed_unlisted_owners: BTreeMap<(String, String), PolicyOwner>,
+    /// Setting keys skipped because `DF-50`'s half-drift-interval cycle deadline expired before writing them.
+    pub cycle_timeout_keys: BTreeSet<String>,
 }
 
 impl DefenderObservationContext {
@@ -828,6 +831,7 @@ impl DefenderObservationContext {
             repaired_overrides: BTreeMap::new(),
             managed_elsewhere_overrides: BTreeMap::new(),
             suppressed_unlisted_owners: BTreeMap::new(),
+            cycle_timeout_keys: BTreeSet::new(),
         }
     }
 }
@@ -1280,6 +1284,10 @@ fn server_av_val(s: &ServerPrimaryAntivirus) -> Value {
     Value::Str(s.as_str().to_owned())
 }
 
+fn enforcement_mode_val(m: &EnforcementMode) -> Value {
+    Value::Str(m.as_str().to_owned())
+}
+
 fn merged_set_to_json(set: &MergedSet) -> Value {
     Value::Array(set.members.iter().map(|m| sanitize_json_no_nul(Value::Str(m.value.clone()))).collect())
 }
@@ -1680,6 +1688,7 @@ fn build_defender_policy_report(
             "server_primary_antivirus".to_owned(),
             policy_only_report(&d.server_primary_antivirus, server_av_val),
         );
+        insert_setting("enforcement_mode".to_owned(), policy_only_report(&d.enforcement_mode, enforcement_mode_val));
         insert_setting(
             "expect_tamper_protection".to_owned(),
             policy_only_report(&d.expect_tamper_protection, toggle_val),
@@ -1700,6 +1709,14 @@ fn build_defender_policy_report(
                     unmet_dependencies: Vec::new(),
                 },
             );
+        }
+        for key in &ctx.cycle_timeout_keys {
+            if let Some(entry) = settings.get_mut(key)
+                && entry.state == ComplianceState::Drift
+                && entry.reason.is_none()
+            {
+                entry.reason = Some("cycle_timeout".to_owned());
+            }
         }
     }
 
@@ -1997,12 +2014,28 @@ pub struct DefenderEnforcementState {
     pub suppressed_removals: BTreeMap<String, BTreeMap<String, SuppressedRemoval>>,
 }
 
+/// Maximum small backward NTP wall-clock skew tolerated before treating stored timestamps as out-of-window
+/// (`DF-41`, `DF-53`, `DF-55`).
+const CLOCK_SKEW_TOLERANCE_MS: i64 = 5 * 60 * 1_000;
+
+fn within_unknown_retry_window(now_utc_ms: i64, last_write_utc_ms: i64) -> bool {
+    match now_utc_ms.checked_sub(last_write_utc_ms) {
+        Some(elapsed) if elapsed < -CLOCK_SKEW_TOLERANCE_MS => false,
+        Some(elapsed) => elapsed < UNKNOWN_RETRY_INTERVAL_MS,
+        None => false,
+    }
+}
+
 impl DefenderEnforcementState {
     /// Prunes repair timestamps older than [`FLAPPING_WINDOW_MS`] (7 days) relative to `now_utc_ms` (`DF-53`).
+    ///
+    /// Tolerates minor backward NTP clock corrections up to 5 minutes so routine clock adjustments do not wipe
+    /// recent flapping repair history.
     pub fn prune_repair_history(&mut self, now_utc_ms: i64) {
         let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
+        let future_cap = now_utc_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS);
         self.repair_history_utc_ms.retain(|_, timestamps| {
-            timestamps.retain(|&ts| ts >= cutoff && ts <= now_utc_ms);
+            timestamps.retain(|&ts| ts >= cutoff && ts <= future_cap);
             if timestamps.len() > MAX_REPAIR_HISTORY_PER_SETTING {
                 let excess = timestamps.len() - MAX_REPAIR_HISTORY_PER_SETTING;
                 timestamps.drain(0..excess);
@@ -2018,7 +2051,8 @@ impl DefenderEnforcementState {
         let entry = self.repair_history_utc_ms.entry(setting_key.to_owned()).or_default();
         entry.push(now_utc_ms);
         let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
-        entry.retain(|&ts| ts >= cutoff && ts <= now_utc_ms);
+        let future_cap = now_utc_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS);
+        entry.retain(|&ts| ts >= cutoff && ts <= future_cap);
         if entry.len() > MAX_REPAIR_HISTORY_PER_SETTING {
             let excess = entry.len() - MAX_REPAIR_HISTORY_PER_SETTING;
             entry.drain(0..excess);
@@ -2030,28 +2064,30 @@ impl DefenderEnforcementState {
     #[must_use]
     pub fn recent_repair_count(&self, setting_key: &str, now_utc_ms: i64) -> usize {
         let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
+        let future_cap = now_utc_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS);
         self.repair_history_utc_ms
             .get(setting_key)
-            .map_or(0, |ts| ts.iter().filter(|&&t| t >= cutoff && t <= now_utc_ms).count())
+            .map_or(0, |ts| ts.iter().filter(|&&t| t >= cutoff && t <= future_cap).count())
     }
 
     /// Returns the set of settings currently suppressed by `DF-53` flapping (`>= 3` repairs in 7 days AND
     /// last write `< 24 h` ago).
     ///
-    /// Once 24 hours have elapsed since the setting's last write, it is omitted from the returned set so the
-    /// enforcement cycle performs at most one daily retry (`DF-41`, `DF-53`).
+    /// Once 24 hours have elapsed since the setting's last write (or if the wall clock jumped backward by more
+    /// than 5 minutes), it is omitted from the returned set so the enforcement cycle performs at most one daily
+    /// retry (`DF-41`, `DF-53`).
     #[must_use]
     pub fn active_flapping_suppressed(&self, now_utc_ms: i64) -> BTreeSet<String> {
         let cutoff = now_utc_ms.saturating_sub(FLAPPING_WINDOW_MS);
+        let future_cap = now_utc_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS);
         let mut out = BTreeSet::new();
         for (key, timestamps) in &self.repair_history_utc_ms {
-            let count = timestamps.iter().filter(|&&t| t >= cutoff && t <= now_utc_ms).count();
+            let count = timestamps.iter().filter(|&&t| t >= cutoff && t <= future_cap).count();
             if count < FLAPPING_REPAIR_THRESHOLD {
                 continue;
             }
             let last_write = self.last_write_utc_ms.get(key).copied().or_else(|| timestamps.last().copied());
-            let still_within_24h = last_write
-                .is_some_and(|lw| now_utc_ms.checked_sub(lw).is_none_or(|elapsed| elapsed < UNKNOWN_RETRY_INTERVAL_MS));
+            let still_within_24h = last_write.is_some_and(|lw| within_unknown_retry_window(now_utc_ms, lw));
             if still_within_24h {
                 out.insert(key.clone());
             }
@@ -2356,6 +2392,9 @@ pub struct DefenderEnforcementOutcome {
     /// `true` if the cycle aborted early under section 8 after 2 consecutive failures revealed Defender is no
     /// longer active (`DF-51`).
     pub aborted_defender_inactive: bool,
+    /// `true` if the cycle stopped issuing further writes because `DF-50`'s half-drift-interval deadline was
+    /// reached.
+    pub stopped_on_cycle_deadline: bool,
 }
 
 /// Planned Family 1 scalar write item extracted from [`DefenderDiff`].
@@ -2524,8 +2563,9 @@ fn suppression_still_active(
             product_type_still_mdm || policy_manager_still_present
         }
         PolicyOwner::Unknown => {
-            // `DF-41`: an unknown owner is written again at most once per 24 hours.
-            now_utc_ms.checked_sub(sup.last_write_utc_ms).is_none_or(|elapsed| elapsed < UNKNOWN_RETRY_INTERVAL_MS)
+            // `DF-41`: an unknown owner is written again at most once per 24 hours (a large backward wall-clock
+            // jump > 5 min does not suppress retries indefinitely).
+            within_unknown_retry_window(now_utc_ms, sup.last_write_utc_ms)
         }
         PolicyOwner::OtherAntivirus | PolicyOwner::ControlledConfiguration | PolicyOwner::GroupPolicy => false,
     }
@@ -2836,6 +2876,45 @@ pub fn enforce_defender_cycle(
     state: &mut DefenderEnforcementState,
     scope: DefenderEnforcementScope,
 ) -> Result<DefenderEnforcementOutcome, String> {
+    enforce_defender_cycle_with_deadline(
+        backend,
+        desired,
+        policy_sha256,
+        schema_version,
+        profile,
+        base_ctx,
+        state,
+        scope,
+        None,
+    )
+}
+
+/// Variant of [`enforce_defender_cycle`] enforcing `DF-50`'s monotonic half-drift-interval cycle cutoff.
+///
+/// When `cycle_deadline` is `Some((mono_clock, deadline_mono_ms))`, the cycle checks `mono_clock.now_ms() >=
+/// deadline_mono_ms` before issuing each write batch; once reached, it stops issuing further writes, tags
+/// remaining unwritten drifted settings with reason `cycle_timeout`, and returns the completed report with
+/// everything repaired so far (`DF-50`).
+///
+/// # Errors
+///
+/// Returns an error string only if the final `PR-173` `policy.report` fails validation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit deterministic DF-50/DF-51 cycle inputs without hidden clock or state"
+)]
+pub fn enforce_defender_cycle_with_deadline(
+    backend: &mut dyn DefenderBackend,
+    desired: &CompiledDefenderSettings,
+    policy_sha256: Sha256Hex,
+    schema_version: SchemaVersion,
+    profile: &DeviceProfile,
+    base_ctx: &DefenderObservationContext,
+    state: &mut DefenderEnforcementState,
+    scope: DefenderEnforcementScope,
+    cycle_deadline: Option<(&dyn MonotonicClock, u64)>,
+) -> Result<DefenderEnforcementOutcome, String> {
+    let deadline_expired = || -> bool { cycle_deadline.is_some_and(|(clock, limit)| clock.now_ms() >= limit) };
     // 1. Read Defender's state, preferences, WSC, and registry (`DF-51`).
     let mut snapshot = backend.observe_defender();
     let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
@@ -2882,12 +2961,15 @@ pub fn enforce_defender_cycle(
     );
     let initial_diff = diff_defender(desired, &initial_actual, &effective_profile);
 
-    // 2. Section 8 / `DF-46` / `DF-51` / `DF-60` gate: zero writes if Defender is unavailable/inactive or
-    //    Windows Server primary AV is not declared as `defender`.
+    // 2. Section 8 / `DF-46` / `DF-51` / `DF-60` / `DF-64` gate: zero writes if Defender is
+    //    unavailable/inactive, policy selects observation-only (`enforcement_mode != enforce`), or Windows Server
+    //    primary AV is not declared as `defender`.
+    let observation_only = !matches!(desired.enforcement_mode.value, PolicyValue::Known(EnforcementMode::Enforce));
     let server_blocks_writes = effective_profile.requires_server_primary_av_declaration()
         && !matches!(desired.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::Defender));
     if !snapshot.defender_modern_available
         || initial_actual.running_mode != DefenderRunningMode::Active
+        || observation_only
         || server_blocks_writes
     {
         state.last_running_mode = Some(initial_actual.running_mode);
@@ -2898,6 +2980,7 @@ pub fn enforce_defender_cycle(
         final_ctx.repaired_overrides.clear();
         final_ctx.managed_elsewhere_overrides.clear();
         final_ctx.suppressed_unlisted_owners.clear();
+        final_ctx.cycle_timeout_keys.clear();
         let evaluation = evaluate_defender_observation(
             &snapshot,
             Some(desired),
@@ -2914,6 +2997,7 @@ pub fn enforce_defender_cycle(
             settings_failed_readback: Vec::new(),
             write_errors: Vec::new(),
             aborted_defender_inactive: false,
+            stopped_on_cycle_deadline: false,
         });
     }
 
@@ -2925,8 +3009,10 @@ pub fn enforce_defender_cycle(
     let mut repaired_overrides: BTreeMap<String, Value> = BTreeMap::new();
     let mut managed_elsewhere_overrides: BTreeMap<String, PolicyOwner> = BTreeMap::new();
     let mut suppressed_unlisted_owners: BTreeMap<(String, String), PolicyOwner> = BTreeMap::new();
+    let mut cycle_timeout_keys: BTreeSet<String> = BTreeSet::new();
     let mut consecutive_failures: u32 = 0;
     let mut aborted_defender_inactive = false;
+    let mut stopped_on_cycle_deadline = false;
 
     // 3a. Enforce Family 1 scalar settings in deterministic order (`DF-38` to `DF-41`, `DF-51` to `DF-54`).
     if scope.includes_family1() {
@@ -2973,6 +3059,13 @@ pub fn enforce_defender_cycle(
                     continue;
                 }
                 state.suppressed.remove(item.key);
+            }
+
+            // Check `DF-50` half-drift-interval cycle cutoff before issuing another write.
+            if stopped_on_cycle_deadline || deadline_expired() {
+                stopped_on_cycle_deadline = true;
+                cycle_timeout_keys.insert(item.key.to_owned());
+                continue;
             }
 
             // Write the setting once (`DF-5`, `DF-38`).
@@ -3114,129 +3207,141 @@ pub fn enforce_defender_cycle(
         }
 
         if !asr_batch.is_empty() {
-            let writes: Vec<DefenderAsrRuleWrite> = asr_batch.iter().filter_map(|i| i.write.clone()).collect();
-            writes_attempted = writes_attempted.saturating_add(1);
-            for item in &asr_batch {
-                state.last_write_utc_ms.insert(item.key.clone(), base_ctx.now_utc_ms);
-            }
+            if stopped_on_cycle_deadline || deadline_expired() {
+                stopped_on_cycle_deadline = true;
+                for item in &asr_batch {
+                    cycle_timeout_keys.insert(item.key.clone());
+                }
+            } else {
+                let writes: Vec<DefenderAsrRuleWrite> = asr_batch.iter().filter_map(|i| i.write.clone()).collect();
+                writes_attempted = writes_attempted.saturating_add(1);
+                for item in &asr_batch {
+                    state.last_write_utc_ms.insert(item.key.clone(), base_ctx.now_utc_ms);
+                }
 
-            match backend.write_defender_asr_rules(&writes) {
-                Ok(()) => {
-                    consecutive_failures = 0;
-                    match backend.read_defender_preferences() {
-                        Ok(fresh_prefs) => {
-                            snapshot.preferences = Ok(fresh_prefs.clone());
-                            verify_asr_readback_batch(
-                                &asr_batch,
-                                &fresh_prefs,
-                                current_tp,
-                                current_platform.as_deref(),
-                                &parsed_reg,
-                                base_ctx.now_utc_ms,
-                                state,
-                                &mut repaired_overrides,
-                                &mut managed_elsewhere_overrides,
-                                &mut settings_repaired,
-                                &mut settings_failed_readback,
-                                &mut write_errors,
-                            );
+                match backend.write_defender_asr_rules(&writes) {
+                    Ok(()) => {
+                        consecutive_failures = 0;
+                        match backend.read_defender_preferences() {
+                            Ok(fresh_prefs) => {
+                                snapshot.preferences = Ok(fresh_prefs.clone());
+                                verify_asr_readback_batch(
+                                    &asr_batch,
+                                    &fresh_prefs,
+                                    current_tp,
+                                    current_platform.as_deref(),
+                                    &parsed_reg,
+                                    base_ctx.now_utc_ms,
+                                    state,
+                                    &mut repaired_overrides,
+                                    &mut managed_elsewhere_overrides,
+                                    &mut settings_repaired,
+                                    &mut settings_failed_readback,
+                                    &mut write_errors,
+                                );
+                            }
+                            Err(err) => {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                for item in &asr_batch {
+                                    write_errors.push((item.key.clone(), format!("read-back failed: {err}")));
+                                }
+                                if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT
+                                    && check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg)
+                                {
+                                    aborted_defender_inactive = true;
+                                }
+                            }
                         }
-                        Err(err) => {
-                            consecutive_failures = consecutive_failures.saturating_add(1);
-                            for item in &asr_batch {
-                                write_errors.push((item.key.clone(), format!("read-back failed: {err}")));
+                    }
+                    Err(batch_err) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if asr_batch.len() == 1 {
+                            if let Some(only) = asr_batch.first() {
+                                write_errors.push((only.key.clone(), batch_err.to_string()));
                             }
                             if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT
                                 && check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg)
                             {
                                 aborted_defender_inactive = true;
                             }
-                        }
-                    }
-                }
-                Err(batch_err) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    if asr_batch.len() == 1 {
-                        if let Some(only) = asr_batch.first() {
-                            write_errors.push((only.key.clone(), batch_err.to_string()));
-                        }
-                        if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT
-                            && check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg)
-                        {
-                            aborted_defender_inactive = true;
-                        }
-                    } else {
-                        // A multi-rule batch failed: if we already hit the 2-failure abort limit and Defender
-                        // stopped, abort immediately (`DF-51`); otherwise isolate rules one by one so one
-                        // failing rule never blocks the rest of the cycle (`DF-10`).
-                        if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
-                            if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
-                                for item in &asr_batch {
-                                    write_errors.push((item.key.clone(), batch_err.to_string()));
-                                }
-                                aborted_defender_inactive = true;
-                            } else {
-                                consecutive_failures = 0;
-                            }
-                        }
-                        if !aborted_defender_inactive {
-                            for item in asr_batch {
-                                let Some(ref write_cmd) = item.write else {
-                                    continue;
-                                };
-                                writes_attempted = writes_attempted.saturating_add(1);
-                                state.last_write_utc_ms.insert(item.key.clone(), base_ctx.now_utc_ms);
-                                match backend.write_defender_asr_rules(std::slice::from_ref(write_cmd)) {
-                                    Err(err) => {
-                                        consecutive_failures = consecutive_failures.saturating_add(1);
-                                        write_errors.push((item.key.clone(), err.to_string()));
-                                        if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
-                                            if check_defender_inactive_after_failures(
-                                                backend,
-                                                &mut snapshot,
-                                                &parsed_reg,
-                                            ) {
-                                                aborted_defender_inactive = true;
-                                                break;
-                                            }
-                                            consecutive_failures = 0;
-                                        }
+                        } else {
+                            // A multi-rule batch failed: if we already hit the 2-failure abort limit and Defender
+                            // stopped, abort immediately (`DF-51`); otherwise isolate rules one by one so one
+                            // failing rule never blocks the rest of the cycle (`DF-10`).
+                            if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                                if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
+                                    for item in &asr_batch {
+                                        write_errors.push((item.key.clone(), batch_err.to_string()));
                                     }
-                                    Ok(()) => {
-                                        consecutive_failures = 0;
-                                        match backend.read_defender_preferences() {
-                                            Ok(fresh_prefs) => {
-                                                consecutive_failures = 0;
-                                                snapshot.preferences = Ok(fresh_prefs.clone());
-                                                verify_asr_readback_batch(
-                                                    std::slice::from_ref(&item),
-                                                    &fresh_prefs,
-                                                    current_tp,
-                                                    current_platform.as_deref(),
+                                    aborted_defender_inactive = true;
+                                } else {
+                                    consecutive_failures = 0;
+                                }
+                            }
+                            if !aborted_defender_inactive {
+                                for item in asr_batch {
+                                    let Some(ref write_cmd) = item.write else {
+                                        continue;
+                                    };
+                                    if stopped_on_cycle_deadline || deadline_expired() {
+                                        stopped_on_cycle_deadline = true;
+                                        cycle_timeout_keys.insert(item.key.clone());
+                                        continue;
+                                    }
+                                    writes_attempted = writes_attempted.saturating_add(1);
+                                    state.last_write_utc_ms.insert(item.key.clone(), base_ctx.now_utc_ms);
+                                    match backend.write_defender_asr_rules(std::slice::from_ref(write_cmd)) {
+                                        Err(err) => {
+                                            consecutive_failures = consecutive_failures.saturating_add(1);
+                                            write_errors.push((item.key.clone(), err.to_string()));
+                                            if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                                                if check_defender_inactive_after_failures(
+                                                    backend,
+                                                    &mut snapshot,
                                                     &parsed_reg,
-                                                    base_ctx.now_utc_ms,
-                                                    state,
-                                                    &mut repaired_overrides,
-                                                    &mut managed_elsewhere_overrides,
-                                                    &mut settings_repaired,
-                                                    &mut settings_failed_readback,
-                                                    &mut write_errors,
-                                                );
+                                                ) {
+                                                    aborted_defender_inactive = true;
+                                                    break;
+                                                }
+                                                consecutive_failures = 0;
                                             }
-                                            Err(err) => {
-                                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                                write_errors
-                                                    .push((item.key.clone(), format!("read-back failed: {err}")));
-                                                if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
-                                                    if check_defender_inactive_after_failures(
-                                                        backend,
-                                                        &mut snapshot,
-                                                        &parsed_reg,
-                                                    ) {
-                                                        aborted_defender_inactive = true;
-                                                        break;
-                                                    }
+                                        }
+                                        Ok(()) => {
+                                            consecutive_failures = 0;
+                                            match backend.read_defender_preferences() {
+                                                Ok(fresh_prefs) => {
                                                     consecutive_failures = 0;
+                                                    snapshot.preferences = Ok(fresh_prefs.clone());
+                                                    verify_asr_readback_batch(
+                                                        std::slice::from_ref(&item),
+                                                        &fresh_prefs,
+                                                        current_tp,
+                                                        current_platform.as_deref(),
+                                                        &parsed_reg,
+                                                        base_ctx.now_utc_ms,
+                                                        state,
+                                                        &mut repaired_overrides,
+                                                        &mut managed_elsewhere_overrides,
+                                                        &mut settings_repaired,
+                                                        &mut settings_failed_readback,
+                                                        &mut write_errors,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    consecutive_failures = consecutive_failures.saturating_add(1);
+                                                    write_errors
+                                                        .push((item.key.clone(), format!("read-back failed: {err}")));
+                                                    if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
+                                                        if check_defender_inactive_after_failures(
+                                                            backend,
+                                                            &mut snapshot,
+                                                            &parsed_reg,
+                                                        ) {
+                                                            aborted_defender_inactive = true;
+                                                            break;
+                                                        }
+                                                        consecutive_failures = 0;
+                                                    }
                                                 }
                                             }
                                         }
@@ -3309,6 +3414,11 @@ pub fn enforce_defender_cycle(
             if *accum.aborted_defender_inactive {
                 break;
             }
+            if set_diff.needs_write() && (stopped_on_cycle_deadline || deadline_expired()) {
+                stopped_on_cycle_deadline = true;
+                cycle_timeout_keys.insert(setting_key.to_owned());
+                continue;
+            }
             enforce_global_exclusion_set(
                 backend,
                 setting_key,
@@ -3333,6 +3443,11 @@ pub fn enforce_defender_cycle(
             for (guid, rule_set_diff) in &initial_diff.asr_rule_exclusions {
                 if *accum.aborted_defender_inactive {
                     break;
+                }
+                if rule_set_diff.needs_write() && (stopped_on_cycle_deadline || deadline_expired()) {
+                    stopped_on_cycle_deadline = true;
+                    cycle_timeout_keys.insert(format!("asr_rule_exclusions.{guid}"));
+                    continue;
                 }
                 let desired_set = desired.asr_rule_exclusions.get(guid).unwrap_or(&empty_desired);
                 let initial_obs = initial_actual.asr_rule_exclusions.get(guid).unwrap_or(&empty_obs);
@@ -3373,10 +3488,12 @@ pub fn enforce_defender_cycle(
         final_ctx.repaired_overrides.clear();
         final_ctx.managed_elsewhere_overrides.clear();
         final_ctx.suppressed_unlisted_owners.clear();
+        final_ctx.cycle_timeout_keys.clear();
     } else {
         final_ctx.repaired_overrides = repaired_overrides;
         final_ctx.managed_elsewhere_overrides = managed_elsewhere_overrides;
         final_ctx.suppressed_unlisted_owners = suppressed_unlisted_owners;
+        final_ctx.cycle_timeout_keys = cycle_timeout_keys;
     }
 
     let evaluation = evaluate_defender_observation(
@@ -3396,6 +3513,7 @@ pub fn enforce_defender_cycle(
         settings_failed_readback,
         write_errors,
         aborted_defender_inactive,
+        stopped_on_cycle_deadline,
     })
 }
 
@@ -3457,9 +3575,7 @@ fn suppressed_removal_still_active(
                 sup.observed_policy_manager_present && parsed_reg.mdm_policy_manager_settings.contains(setting_key);
             product_type_still_mdm || policy_manager_still_present
         }
-        PolicyOwner::Unknown => {
-            now_utc_ms.checked_sub(sup.last_write_utc_ms).is_none_or(|elapsed| elapsed < UNKNOWN_RETRY_INTERVAL_MS)
-        }
+        PolicyOwner::Unknown => within_unknown_retry_window(now_utc_ms, sup.last_write_utc_ms),
         PolicyOwner::OtherAntivirus
         | PolicyOwner::ControlledConfiguration
         | PolicyOwner::GroupPolicy

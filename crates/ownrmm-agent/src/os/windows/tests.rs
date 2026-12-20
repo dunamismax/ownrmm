@@ -2552,3 +2552,97 @@ fn p2_2_df_41_df_60_df_63_windows_defender_integration_all_scope_and_lab_guard()
         );
     }
 }
+
+#[test]
+fn p2_4b_df_55_pr_108_windows_dpapi_policy_cache_roundtrip_tamper_cross_slot_and_acl() {
+    use ownrmm_agent_core::os::PolicyCacheCustody;
+    use ownrmm_agent_core::store::{AgentStore, SpoolLimits};
+
+    let _shared = handle_activity_shared();
+
+    // 1. Offline lab verification helper MUST refuse without `OWNRMM_LAB_DEFENDER_WRITE=1`.
+    if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+        let err = super::defender::verify_offline_policy_lab(
+            Path::new(r"C:\ProgramData\OwnRMM-unused"),
+            super::defender::OfflinePolicyVerifyMode::CycleOnly,
+            None,
+        )
+        .expect_err("verify_offline_policy_lab must refuse without OWNRMM_LAB_DEFENDER_WRITE=1");
+        assert!(err.contains("OWNRMM_LAB_DEFENDER_WRITE=1"), "unexpected error: {err}");
+    }
+
+    let root = TempTestDir::new("p24b-dpapi-policy");
+    let state_dir = root.path().join("state");
+    let keys_dir = state_dir.join("keys");
+    let storage = WindowsStorage::for_test_dir(state_dir).expect("open WindowsStorage");
+    let custody = WindowsDpapiKeyCustody::for_current_user_test(keys_dir.clone()).expect("open dpapi custody");
+
+    // 2. Round-trip a > 24 KiB policy cache record (proving > 16 KiB key limit works) and verify ciphertext on disk.
+    let marker = b"OWNRMM_P24B_POLICY_PLAINTEXT_SENTINEL_1234567890";
+    let mut payload = Vec::with_capacity(28 * 1024);
+    while payload.len() < 28 * 1024 {
+        payload.extend_from_slice(marker);
+    }
+    assert_eq!(custody.load_policy_record(1024 * 1024).expect("empty policy cache"), None);
+    custody.store_policy_record(&payload, &OsRandom).expect("store DPAPI policy record");
+
+    let dpapi_path = custody.policy_cache_path();
+    let raw_blob = fs::read(&dpapi_path).expect("read policy.cache.dpapi");
+    assert!(raw_blob.len() > payload.len());
+    assert!(
+        !raw_blob.windows(marker.len()).any(|w| w == marker),
+        "DPAPI policy.cache.dpapi must never contain plaintext marker on disk"
+    );
+
+    // Reopen fresh custody instance and confirm exact round-trip recovery.
+    let reopened = WindowsDpapiKeyCustody::for_current_user_test(keys_dir.clone()).expect("reopen dpapi custody");
+    assert_eq!(reopened.load_policy_record(1024 * 1024).expect("reload policy record"), Some(payload.clone()));
+
+    // 3. Cross-slot entropy separation: device key blob cannot decrypt as policy cache and vice versa!
+    let key_seed = [0x99u8; 32];
+    reopened.store_seed(KeySlot::Active, &key_seed).expect("store active key");
+    let key_blob = fs::read(keys_dir.join("device.active.dpapi")).expect("read active key blob");
+    fs::write(&dpapi_path, &key_blob).expect("swap key blob into policy slot");
+    assert_eq!(reopened.load_policy_record(1024 * 1024), Err(StorageError::PermissionDenied));
+
+    // Restore valid policy blob, then flip one ciphertext byte -> DPAPI tamper detection + `AgentStore` refuses!
+    reopened.store_policy_record(&payload, &OsRandom).expect("restore valid policy record");
+    let mut tampered = fs::read(&dpapi_path).expect("read restored policy blob");
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0xff;
+    fs::write(&dpapi_path, &tampered).expect("write tampered policy blob");
+    assert_eq!(reopened.load_policy_record(1024 * 1024), Err(StorageError::PermissionDenied));
+
+    let schemas = BTreeMap::from([("defender".to_owned(), 1u16)]);
+    let (store, load_report) =
+        AgentStore::open_with_policy_cache(&storage, &reopened, &schemas, SpoolLimits::DEFAULT, &OsRandom)
+            .expect("open store with tampered DPAPI policy cache");
+    assert!(load_report.policy_corrupt, "tampered DPAPI policy cache must set policy_corrupt = true");
+    assert!(store.policy().is_none(), "tampered DPAPI policy cache must never be loaded");
+
+    // 4. Erase removes `policy.cache.dpapi` cleanly.
+    reopened.erase_policy_record().expect("erase policy record");
+    assert_eq!(reopened.load_policy_record(1024 * 1024).expect("erased policy cache"), None);
+    assert!(!dpapi_path.exists());
+}
+
+#[test]
+fn p2_4b_df_50_service_signal_notify_resume_wakes_wait_immediately() {
+    let _shared = handle_activity_shared();
+    let signal = Arc::new(ServiceSignal::new().expect("ServiceSignal::new"));
+    let signal_bg = Arc::clone(&signal);
+    let started = Instant::now();
+    let waiter = thread::spawn(move || {
+        signal_bg.wait_ms(60_000);
+    });
+    thread::sleep(Duration::from_millis(50));
+    signal.notify_resume();
+    waiter.join().expect("waiter thread joined");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "notify_resume must wake wait_ms immediately instead of sleeping 60s (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(signal.take_resume_event(), "resume event must be pending once");
+    assert!(!signal.take_resume_event(), "resume event must clear after take_resume_event");
+}

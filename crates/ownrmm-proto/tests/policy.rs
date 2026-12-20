@@ -68,6 +68,7 @@ fn minimal_compiled_v1_json(device: &Id) -> Value {
     settings.insert("cloud_block_level".to_owned(), scalar(Value::Str("high".to_owned())));
     settings.insert("cloud_extended_timeout_s".to_owned(), scalar(Value::Int(50)));
     settings.insert("server_primary_antivirus".to_owned(), scalar(Value::Str("undeclared".to_owned())));
+    settings.insert("enforcement_mode".to_owned(), scalar(Value::Str("enforce".to_owned())));
     settings.insert("signature_max_age_hours".to_owned(), scalar(Value::Int(48)));
     settings.insert("drift_interval_minutes".to_owned(), scalar(Value::Int(30)));
     settings.insert("asr_rules".to_owned(), Value::Object(asr_rules));

@@ -28,7 +28,8 @@ use std::time::Duration;
 use ownrmm_agent_core::agent::{AgentLoop, AgentLoopConfig, LiveTransport};
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, StdMonotonicClock, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{
-    AgentDriver, EnforcementReport, EventLog, FsStorage, HostTelemetry, KeyCustody, LogEvent, ProcessRunner, Storage,
+    AgentDriver, EnforcementReport, EventLog, FsStorage, HostTelemetry, KeyCustody, LogEvent, PolicyCacheCustody,
+    ProcessRunner, Storage,
 };
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::sim::{SimulatedDriver, SimulatedFsKeyCustody};
@@ -95,6 +96,7 @@ enum Command {
     VerifyDefenderFamily2 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
     VerifyDefenderFamily3 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
     VerifyDefenderIntegration { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
+    VerifyOfflinePolicy { state_dir: PathBuf, mode: os::OfflinePolicyVerifyMode, policy_json: Option<PathBuf> },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -260,6 +262,7 @@ where
             .map(|(policy_json, state_file)| Command::VerifyDefenderFamily3 { policy_json, state_file }),
         "verify-defender-integration" => parse_verify_defender_family_args("verify-defender-integration", iter)
             .map(|(policy_json, state_file)| Command::VerifyDefenderIntegration { policy_json, state_file }),
+        "verify-offline-policy" => parse_verify_offline_policy_args(iter),
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -693,6 +696,55 @@ where
     Ok((policy_json, state_file))
 }
 
+fn parse_verify_offline_policy_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut confirmed_lab = false;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut mode: Option<os::OfflinePolicyVerifyMode> = None;
+    let mut policy_json: Option<PathBuf> = None;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--i-am-a-disposable-lab-vm" => confirmed_lab = true,
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = Some(PathBuf::from(val));
+            }
+            "--mode" => {
+                let val =
+                    iter.next().ok_or_else(|| "--mode requires store-and-cycle|cycle-only|tamper-cache".to_owned())?;
+                mode = Some(match val.as_str() {
+                    "store-and-cycle" => os::OfflinePolicyVerifyMode::StoreAndCycle,
+                    "cycle-only" => os::OfflinePolicyVerifyMode::CycleOnly,
+                    "tamper-cache" => os::OfflinePolicyVerifyMode::TamperCache,
+                    other => return Err(format!("unknown --mode value: {other}")),
+                });
+            }
+            "--policy-json" => {
+                let val = iter.next().ok_or_else(|| "--policy-json requires a file path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--policy-json path cannot be empty".to_owned());
+                }
+                policy_json = Some(PathBuf::from(val));
+            }
+            other => return Err(format!("unknown `verify-offline-policy` option: {other}")),
+        }
+    }
+    if !confirmed_lab {
+        return Err("`verify-offline-policy` requires `--i-am-a-disposable-lab-vm` and `OWNRMM_LAB_DEFENDER_WRITE=1`"
+            .to_owned());
+    }
+    let state_dir = state_dir.ok_or_else(|| "`verify-offline-policy` requires `--state-dir <dir>`".to_owned())?;
+    let mode = mode.ok_or_else(|| {
+        "`verify-offline-policy` requires `--mode <store-and-cycle|cycle-only|tamper-cache>`".to_owned()
+    })?;
+    Ok(Command::VerifyOfflinePolicy { state_dir, mode, policy_json })
+}
+
 fn run_probe() -> ExitCode {
     match tls::client_hello() {
         Ok(hello) => {
@@ -810,6 +862,25 @@ impl EventLog for StderrEventLog {
             LogEvent::PolicyEnforced { sha256, online } => {
                 eprintln!("{{\"event\":\"policy_enforced\",\"sha256\":\"{sha256}\",\"online\":{online}}}");
             }
+            LogEvent::PolicyCacheCorrupt => {
+                eprintln!("{{\"event\":\"policy_cache_corrupt\"}}");
+            }
+            LogEvent::PolicyReportDelivered { family, sequence, duplicate } => {
+                eprintln!(
+                    "{{\"event\":\"policy_report_delivered\",\"family\":\"{family}\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}"
+                );
+            }
+            LogEvent::PolicyReportStale { family, accepted_sequence } => {
+                eprintln!(
+                    "{{\"event\":\"policy_report_stale\",\"family\":\"{family}\",\"accepted_sequence\":{accepted_sequence}}}"
+                );
+            }
+            LogEvent::PolicyReportRejected { family, sequence, reason } => {
+                eprintln!(
+                    "{{\"event\":\"policy_report_rejected\",\"family\":\"{family}\",\"sequence\":{sequence},\"reason\":\"{}\"}}",
+                    reason.as_str()
+                );
+            }
             LogEvent::JournalRecovered { interrupted_jobs, cleaned_orphans } => {
                 eprintln!(
                     "{{\"event\":\"journal_recovered\",\"interrupted_jobs\":{interrupted_jobs},\"cleaned_orphans\":{cleaned_orphans}}}"
@@ -915,6 +986,7 @@ struct DevSimulatedDriver {
     inner: SimulatedDriver,
     fs_storage: Option<Arc<FsStorage>>,
     fs_keys: Option<SimulatedFsKeyCustody>,
+    fs_policy_cache: Option<Box<dyn PolicyCacheCustody>>,
     mono: StdMonotonicClock,
     wall: SystemWallClock,
     rng: OsRandom,
@@ -926,18 +998,20 @@ impl DevSimulatedDriver {
     fn new(state_dir: Option<PathBuf>, duration_s: Option<u64>) -> Self {
         let mono = StdMonotonicClock::new();
         let stop_at_mono_ms = duration_s.map(|secs| mono.now_ms().saturating_add(secs.saturating_mul(1_000)));
-        let (fs_storage, fs_keys) = match state_dir {
+        let (fs_storage, fs_keys, fs_policy_cache) = match state_dir {
             Some(dir) => {
+                let policy_cache = os::create_private_policy_cache(dir.clone());
                 let storage = Arc::new(FsStorage::new(dir));
                 let keys = SimulatedFsKeyCustody::new(Arc::clone(&storage) as Arc<dyn Storage>, Arc::new(OsRandom));
-                (Some(storage), Some(keys))
+                (Some(storage), Some(keys), policy_cache)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         Self {
             inner: SimulatedDriver::new(1),
             fs_storage,
             fs_keys,
+            fs_policy_cache,
             mono,
             wall: SystemWallClock,
             rng: OsRandom,
@@ -960,6 +1034,10 @@ impl AgentDriver for DevSimulatedDriver {
             Some(keys) => keys,
             None => self.inner.keys(),
         }
+    }
+
+    fn policy_cache(&self) -> Option<&dyn PolicyCacheCustody> {
+        self.fs_policy_cache.as_deref()
     }
 
     fn mono_clock(&self) -> &dyn MonotonicClock {
@@ -1475,6 +1553,53 @@ fn main() -> ExitCode {
         Ok(Command::VerifyDefenderIntegration { policy_json, state_file }) => run_verify_defender_family(|| {
             os::verify_defender_integration(policy_json.as_deref(), state_file.as_deref())
         }),
+        Ok(Command::VerifyOfflinePolicy { state_dir, mode, policy_json }) => {
+            if env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+                eprintln!(
+                    "error: refusing to run verify-offline-policy without OWNRMM_LAB_DEFENDER_WRITE=1 on a disposable lab VM"
+                );
+                return ExitCode::FAILURE;
+            }
+            match os::verify_offline_policy(&state_dir, mode, policy_json.as_deref()) {
+                Ok(out) => {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("running_as_system".to_owned(), ownrmm_proto::json::Value::Bool(out.running_as_system));
+                    obj.insert("session_id".to_owned(), ownrmm_proto::json::Value::Int(i64::from(out.session_id)));
+                    obj.insert("policy_loaded".to_owned(), ownrmm_proto::json::Value::Bool(out.policy_loaded));
+                    obj.insert("policy_corrupt".to_owned(), ownrmm_proto::json::Value::Bool(out.policy_corrupt));
+                    if let Some(sha) = out.policy_sha256 {
+                        obj.insert("policy_sha256".to_owned(), ownrmm_proto::json::Value::Str(sha));
+                    }
+                    obj.insert("dpapi_file_exists".to_owned(), ownrmm_proto::json::Value::Bool(out.dpapi_file_exists));
+                    obj.insert("non_admin_denied".to_owned(), ownrmm_proto::json::Value::Bool(out.non_admin_denied));
+                    obj.insert(
+                        "corrupt_incoming_refused".to_owned(),
+                        ownrmm_proto::json::Value::Bool(out.corrupt_incoming_refused),
+                    );
+                    obj.insert(
+                        "enforced_count".to_owned(),
+                        ownrmm_proto::json::Value::Int(i64::try_from(out.enforced_count).unwrap_or(-1)),
+                    );
+                    obj.insert(
+                        "queued_reports".to_owned(),
+                        ownrmm_proto::json::Value::Int(i64::try_from(out.queued_reports).unwrap_or(-1)),
+                    );
+                    if let Some(rep_json) = out.last_report_json
+                        && let Ok(val) =
+                            ownrmm_proto::json::parse(rep_json.as_bytes(), ownrmm_proto::limits::FRAME_BYTES_TO_SERVER)
+                    {
+                        obj.insert("last_report".to_owned(), val);
+                    }
+                    let canonical = ownrmm_proto::json::to_canonical(&ownrmm_proto::json::Value::Object(obj));
+                    println!("{}", String::from_utf8_lossy(&canonical));
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Err(message) => {
             eprintln!("error: {message}");
             print_usage();

@@ -11,8 +11,9 @@ use std::str::FromStr;
 
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::policy::{
-    AsrRuleMode, CloudBlockLevel, CompiledDefenderSettings, ExclusionKind, MergedScalar, MergedSet, PolicyLevel,
-    PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, ServerPrimaryAntivirus, Toggle, asr_rule_by_guid,
+    AsrRuleMode, CloudBlockLevel, CompiledDefenderSettings, EnforcementMode, ExclusionKind, MergedScalar, MergedSet,
+    PolicyLevel, PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, ServerPrimaryAntivirus, Toggle,
+    asr_rule_by_guid,
 };
 pub use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, PolicyOwner};
 
@@ -34,9 +35,11 @@ pub const MANAGED_DEFENDER_CONFIGMGR: u32 = 7;
 /// when `HideExclusionsFromLocalAdmins = 1` (`DF-36`, §11 item 7).
 pub const HIDDEN_EXCLUSIONS_SENTINEL: &str = "N/A: Administrators are not allowed to view exclusions";
 
-/// Why the agent deliberately held back from enforcing a setting (`DF-56`, `DF-19`, `DF-22`, `DF-60`).
+/// Why the agent deliberately held back from enforcing a setting (`DF-56`, `DF-19`, `DF-22`, `DF-60`, `DF-64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotEnforcedReason {
+    /// Policy explicitly selects observation-only mode (`enforcement_mode = observe`, `DF-64`, `P6.4`).
+    ObservationOnly,
     /// Windows Server (or client without Security Center) has `server_primary_antivirus = undeclared` (`DF-60`).
     ServerAntivirusUndeclared,
     /// `network_protection` came from `builtin` on Windows Server where it is opt-in (`DF-19`).
@@ -50,6 +53,7 @@ impl NotEnforcedReason {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ObservationOnly => "observation_only",
             Self::ServerAntivirusUndeclared => "server_antivirus_undeclared",
             Self::ServerOptIn => "server_opt_in",
             Self::ConfigurationManager => "configuration_manager",
@@ -673,6 +677,8 @@ pub struct DefenderDiff {
     pub remove_unlisted_exclusions: PolicySettingStatus<Toggle>,
     /// `server_primary_antivirus` (governs `DF-60`).
     pub server_primary_antivirus: PolicySettingStatus<ServerPrimaryAntivirus>,
+    /// `enforcement_mode` (governs `DF-64`).
+    pub enforcement_mode: PolicySettingStatus<EnforcementMode>,
     /// `expect_tamper_protection` (governs `DF-43`).
     pub expect_tamper_protection: PolicySettingStatus<Toggle>,
     /// `signature_max_age_hours` (governs `DF-14`).
@@ -714,12 +720,16 @@ impl DefenderDiff {
     }
 }
 
-/// Machine-wide enforcement gate derived from Defender running mode and antivirus ownership (`DF-46`, `DF-48`,
-/// `DF-51`, `DF-60`).
+/// Machine-wide enforcement gate derived from Defender running mode, antivirus ownership, and observation-only
+/// mode (`DF-46`, `DF-48`, `DF-51`, `DF-60`, `DF-64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MachineGate {
     /// Normal enforcement: Defender is active (and declared primary if on Windows Server / no WSC).
     Enforce,
+    /// Explicit observation-only mode (`enforcement_mode = observe` or unknown minor-schema value, `DF-64`).
+    /// Never issues writes; preserves `error` (`DF-10`/`DF-16`), `not_auditable` (`DF-36`), `unlisted`
+    /// exclusions, and `unmet_dependencies`.
+    NotEnforcedObservationOnly,
     /// Windows Server (or client without WSC) with `server_primary_antivirus = undeclared` (`DF-60`).
     NotEnforcedServerUndeclared,
     /// Another active or declared third-party antivirus owns protection (`DF-46`, `DF-60`).
@@ -733,20 +743,24 @@ fn determine_machine_gate(
     actual: &DefenderActualState,
     profile: &DeviceProfile,
 ) -> MachineGate {
+    let observation_only = !matches!(desired.enforcement_mode.value, PolicyValue::Known(EnforcementMode::Enforce));
+
     if profile.requires_server_primary_av_declaration() {
-        match desired.server_primary_antivirus.value {
-            PolicyValue::Known(ServerPrimaryAntivirus::Undeclared) | PolicyValue::Unknown(_) => {
-                return MachineGate::NotEnforcedServerUndeclared;
-            }
-            PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty) => {
-                return MachineGate::ManagedElsewhereOtherAv;
-            }
-            PolicyValue::Known(ServerPrimaryAntivirus::Defender) => {}
+        if matches!(desired.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty)) {
+            return MachineGate::ManagedElsewhereOtherAv;
         }
-        return if actual.running_mode == DefenderRunningMode::Active {
-            MachineGate::Enforce
-        } else {
-            MachineGate::DefenderOff
+        if actual.running_mode != DefenderRunningMode::Active {
+            return MachineGate::DefenderOff;
+        }
+        if observation_only {
+            return MachineGate::NotEnforcedObservationOnly;
+        }
+        return match desired.server_primary_antivirus.value {
+            PolicyValue::Known(ServerPrimaryAntivirus::Defender) => MachineGate::Enforce,
+            PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty) => MachineGate::ManagedElsewhereOtherAv,
+            PolicyValue::Known(ServerPrimaryAntivirus::Undeclared) | PolicyValue::Unknown(_) => {
+                MachineGate::NotEnforcedServerUndeclared
+            }
         };
     }
 
@@ -755,6 +769,10 @@ fn determine_machine_gate(
             return MachineGate::ManagedElsewhereOtherAv;
         }
         return MachineGate::DefenderOff;
+    }
+
+    if observation_only {
+        return MachineGate::NotEnforcedObservationOnly;
     }
 
     MachineGate::Enforce
@@ -1063,6 +1081,7 @@ pub fn diff_defender(
             &app.remove_unlisted_exclusions,
         ),
         server_primary_antivirus: policy_only_status(&desired.server_primary_antivirus, &app.server_primary_antivirus),
+        enforcement_mode: policy_only_status(&desired.enforcement_mode, &app.enforcement_mode),
         expect_tamper_protection: policy_only_status(&desired.expect_tamper_protection, &app.expect_tamper_protection),
         signature_max_age_hours: policy_only_status(&desired.signature_max_age_hours, &app.signature_max_age_hours),
         drift_interval_minutes: policy_only_status(&desired.drift_interval_minutes, &app.drift_interval_minutes),
@@ -1168,6 +1187,19 @@ fn diff_graded_scalar<D: Copy + Eq, A: Clone>(
         }
     };
 
+    if gate == MachineGate::NotEnforcedObservationOnly {
+        return ScalarDiff {
+            state: ComplianceState::NotEnforced,
+            detail: ComplianceDetail::NotEnforced(NotEnforcedReason::ObservationOnly),
+            desired: desired.value.clone(),
+            desired_source: desired.source.clone(),
+            actual: Some(actual_obs.clone()),
+            write_value: None,
+            set_allow_network_protection_on_win_server: false,
+            unmet_dependencies,
+        };
+    }
+
     let cmp = cmp_actual_to_desired(actual_val, &desired_val);
     let is_compliant = if desired.source.level == PolicyLevel::Builtin {
         // `DF-61`: built-in value is a floor; equal or strictly stronger is compliant and left alone.
@@ -1252,6 +1284,21 @@ fn diff_network_protection(
         };
     }
 
+    // `DF-64`: observation-only takes precedence over `server_opt_in` (`DF-19`), while preserving `DF-10`/`DF-16`
+    // read/decode errors via `diff_graded_scalar` and making zero writes.
+    if gate == MachineGate::NotEnforcedObservationOnly {
+        return diff_graded_scalar(
+            "network_protection",
+            desired,
+            actual_obs,
+            app,
+            gate,
+            actual_state,
+            |a, b| a.cmp(b),
+            deps,
+        );
+    }
+
     // `DF-19`: on Windows Server, a `network_protection` value from `builtin` is not enforced (`server_opt_in`).
     if matches!(profile.windows_role, Some(WindowsRole::Server)) && desired.source.level == PolicyLevel::Builtin {
         return ScalarDiff {
@@ -1328,8 +1375,10 @@ fn diff_asr_rule(
     }
 
     // `DF-22`: on Configuration Manager (`ManagedDefenderProductType == 7`), built-in `block` for rule 3 (WMI
-    // event subscription) is not enforced (`configuration_manager`).
-    if guid.as_str() == ASR_RULE_WMI_PERSISTENCE
+    // event subscription) is not enforced (`configuration_manager`); `DF-64` `observation_only` takes precedence
+    // over `configuration_manager`.
+    if gate != MachineGate::NotEnforcedObservationOnly
+        && guid.as_str() == ASR_RULE_WMI_PERSISTENCE
         && actual_state.managed_defender_product_type == Some(MANAGED_DEFENDER_CONFIGMGR)
         && desired.source.level == PolicyLevel::Builtin
         && matches!(desired.value, PolicyValue::Known(AsrRuleMode::Block))
@@ -1502,6 +1551,19 @@ fn diff_exclusion_set(
         unlisted.push(UnlistedExclusion { value: entry.clone(), owner });
     }
 
+    // `DF-64`: under observation-only mode, report unlisted exclusions (read-only) with zero local writes while
+    // preserving `DF-36` (`not_auditable`) and `DF-10` (`error`) above.
+    if gate == MachineGate::NotEnforcedObservationOnly {
+        return SetDiff {
+            state: ComplianceState::NotEnforced,
+            detail: ComplianceDetail::NotEnforced(NotEnforcedReason::ObservationOnly),
+            to_add: Vec::new(),
+            to_remove_own: Vec::new(),
+            to_remove_unlisted: Vec::new(),
+            unlisted,
+        };
+    }
+
     // Policy entries missing on the machine (`DF-33`, `DF-63`).
     let mut to_add = Vec::new();
     for member in &desired.members {
@@ -1573,7 +1635,7 @@ fn diff_exclusion_set(
 
 fn gate_override(gate: MachineGate) -> Option<(ComplianceState, ComplianceDetail)> {
     match gate {
-        MachineGate::Enforce => None,
+        MachineGate::Enforce | MachineGate::NotEnforcedObservationOnly => None,
         MachineGate::NotEnforcedServerUndeclared => Some((
             ComplianceState::NotEnforced,
             ComplianceDetail::NotEnforced(NotEnforcedReason::ServerAntivirusUndeclared),

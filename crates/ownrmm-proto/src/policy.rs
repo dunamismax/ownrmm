@@ -722,6 +722,44 @@ impl ServerPrimaryAntivirus {
     }
 }
 
+/// Choice setting governing whether the agent enforces Defender or runs observation-only (`DF-64`, `P6.4`,
+/// `MT-53`, `MT-96`).
+///
+/// This is a *choice* setting with no strength order (`Ord` is intentionally not implemented): changing it in
+/// either direction requires step-up (`MT-96`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnforcementMode {
+    /// Normal enforcement: agent repairs drifted Defender settings (`DF-1` to `DF-63`).
+    Enforce,
+    /// Explicit observation-only mode (`P6.4`, `DF-64`): agent makes zero local Defender writes, including
+    /// across crashes, restarts, and reboots, while still observing and emitting full `policy.report` frames.
+    Observe,
+}
+
+impl EnforcementMode {
+    /// Canonical wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforce => "enforce",
+            Self::Observe => "observe",
+        }
+    }
+
+    /// Parses `"enforce"` or `"observe"`.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] for any other text.
+    pub fn parse(text: &str) -> Result<Self, DecodeError> {
+        match text {
+            "enforce" => Ok(Self::Enforce),
+            "observe" => Ok(Self::Observe),
+            _ => Err(DecodeError::Invalid),
+        }
+    }
+}
+
 /// Static metadata for one Attack Surface Reduction rule (`defender-baseline.md` section 5, fetched 2026-12-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsrRuleSpec {
@@ -1170,6 +1208,8 @@ pub struct DefenderPolicyDocument {
     pub remove_unlisted_exclusions: Option<ScalarOverride<Toggle>>,
     /// `server_primary_antivirus`: choice `undeclared | defender | third_party`, built-in `undeclared` (`DF-60`).
     pub server_primary_antivirus: Option<ScalarOverride<ServerPrimaryAntivirus>>,
+    /// `enforcement_mode`: choice `enforce | observe`, built-in `enforce` (`DF-64`, `P6.4`, `MT-96`).
+    pub enforcement_mode: Option<ScalarOverride<EnforcementMode>>,
     /// `expect_tamper_protection`: graded `off < on`, built-in `on` (`DF-43`).
     pub expect_tamper_protection: Option<ScalarOverride<Toggle>>,
     /// `signature_max_age_hours`: graded `168` down to `12` (lower is stronger), built-in `48` (`DF-14`).
@@ -1273,6 +1313,9 @@ impl DefenderPolicyDocument {
                 }
                 "server_primary_antivirus" => {
                     doc.server_primary_antivirus = Some(parse_scalar_override(member, parse_server_av_val)?);
+                }
+                "enforcement_mode" => {
+                    doc.enforcement_mode = Some(parse_scalar_override(member, parse_enforcement_mode_val)?);
                 }
                 "expect_tamper_protection" => {
                     doc.expect_tamper_protection = Some(parse_scalar_override(member, parse_toggle_val)?);
@@ -1390,6 +1433,9 @@ impl DefenderPolicyDocument {
             Value::Str(v.as_str().to_owned())
         });
         insert_scalar_override(&mut map, "server_primary_antivirus", self.server_primary_antivirus.as_ref(), |v| {
+            Value::Str(v.as_str().to_owned())
+        });
+        insert_scalar_override(&mut map, "enforcement_mode", self.enforcement_mode.as_ref(), |v| {
             Value::Str(v.as_str().to_owned())
         });
         insert_scalar_override(&mut map, "expect_tamper_protection", self.expect_tamper_protection.as_ref(), |v| {
@@ -1570,6 +1616,8 @@ pub struct CompiledDefenderSettings {
     pub remove_unlisted_exclusions: MergedScalar<PolicyValue<Toggle>>,
     /// `server_primary_antivirus`.
     pub server_primary_antivirus: MergedScalar<PolicyValue<ServerPrimaryAntivirus>>,
+    /// `enforcement_mode` (`DF-64`, `P6.4`).
+    pub enforcement_mode: MergedScalar<PolicyValue<EnforcementMode>>,
     /// `expect_tamper_protection`.
     pub expect_tamper_protection: MergedScalar<PolicyValue<Toggle>>,
     /// `signature_max_age_hours`.
@@ -1907,6 +1955,10 @@ fn parse_server_av_val(value: &Value) -> Result<ServerPrimaryAntivirus, DecodeEr
     ServerPrimaryAntivirus::parse(expect_str(value)?)
 }
 
+fn parse_enforcement_mode_val(value: &Value) -> Result<EnforcementMode, DecodeError> {
+    EnforcementMode::parse(expect_str(value)?)
+}
+
 fn parse_ranged_u64(value: &Value, min: u64, max: u64) -> Result<u64, DecodeError> {
     let raw = expect_int(value)?;
     let num = u64::try_from(raw).map_err(|_| DecodeError::Invalid)?;
@@ -2133,6 +2185,10 @@ impl CompiledDefenderSettings {
         map.insert(
             "server_primary_antivirus".to_owned(),
             encode_merged_scalar(&self.server_primary_antivirus, |v| str_val(v.as_str())),
+        );
+        map.insert(
+            "enforcement_mode".to_owned(),
+            encode_merged_scalar(&self.enforcement_mode, |v| str_val(v.as_str())),
         );
         map.insert(
             "expect_tamper_protection".to_owned(),
@@ -2401,6 +2457,7 @@ fn decode_compiled_defender_settings(
     let mut exclusion_ip_addresses = None;
     let mut remove_unlisted_exclusions = None;
     let mut server_primary_antivirus = None;
+    let mut enforcement_mode = None;
     let mut expect_tamper_protection = None;
     let mut signature_max_age_hours = None;
     let mut drift_interval_minutes = None;
@@ -2594,6 +2651,16 @@ fn decode_compiled_defender_settings(
                     |v, f| v != f,
                 )?);
             }
+            "enforcement_mode" => {
+                enforcement_mode = Some(decode_merged_scalar(
+                    member,
+                    minor,
+                    valid_sources,
+                    |v| decode_enum_policy_value(v, minor, EnforcementMode::parse),
+                    |v, f| v == f,
+                    |v, f| v != f,
+                )?);
+            }
             "expect_tamper_protection" => {
                 expect_tamper_protection = Some(decode_merged_scalar(
                     member,
@@ -2656,6 +2723,7 @@ fn decode_compiled_defender_settings(
         exclusion_ip_addresses: exclusion_ip_addresses.ok_or(DecodeError::Invalid)?,
         remove_unlisted_exclusions: remove_unlisted_exclusions.ok_or(DecodeError::Invalid)?,
         server_primary_antivirus: server_primary_antivirus.ok_or(DecodeError::Invalid)?,
+        enforcement_mode: enforcement_mode.ok_or(DecodeError::Invalid)?,
         expect_tamper_protection: expect_tamper_protection.ok_or(DecodeError::Invalid)?,
         signature_max_age_hours: signature_max_age_hours.ok_or(DecodeError::Invalid)?,
         drift_interval_minutes: drift_interval_minutes.ok_or(DecodeError::Invalid)?,

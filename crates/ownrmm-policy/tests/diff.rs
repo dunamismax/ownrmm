@@ -741,6 +741,96 @@ fn df_12_df_14_df_15_df_23_df_32_df_43_pure_helper_edge_cases() {
     );
 }
 
+#[test]
+fn df_64_pr_174_observation_only_makes_zero_writes_and_preserves_visibility_and_key_parity() {
+    use ownrmm_proto::json::Value;
+    use ownrmm_proto::policy::EnforcementMode;
+    use ownrmm_proto::policy_report::DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS;
+    use std::collections::BTreeSet;
+
+    // 1. Key-set parity (`PR-174`): DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS + map keys == compiled Defender 1.0 keys.
+    let compiled_default = compile_defender(&DefenderCompileInput::new(id(0x64))).expect("compiles");
+    let Value::Object(root) = compiled_default.document.to_json_value() else {
+        panic!("compiled root must be object");
+    };
+    let Value::Object(families) = &root["families"] else { panic!("families") };
+    let Value::Object(defender) = &families["defender"] else { panic!("defender") };
+    let Value::Object(settings_map) = &defender["settings"] else { panic!("settings") };
+    let compiled_keys: BTreeSet<&str> = settings_map.keys().map(String::as_str).collect();
+    let mut expected_keys: BTreeSet<&str> = DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS.into_iter().collect();
+    expected_keys.insert("asr_rules");
+    expected_keys.insert("asr_rule_exclusions");
+    assert_eq!(compiled_keys, expected_keys, "PR-174 report setting allowlist must match compiled Defender 1.0");
+
+    // 2. Explicit `enforcement_mode = observe` makes ZERO writes even when everything is drifted,
+    //    `remove_unlisted_exclusions = on`, and exclusions are missing/unlisted (`DF-64`, `P6.4`).
+    let mut observe_in = DefenderCompileInput::new(id(0x64));
+    observe_in.layers.push(DefenderLayer::tenant(
+        &id(0x10),
+        id(0x11),
+        1,
+        DefenderPolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+            remove_unlisted_exclusions: Some(ScalarOverride::unlocked(Toggle::On)),
+            exclusion_paths: Some(SetOverride::unlocked([r"C:\Required\ByPolicy"])),
+            asr_rules: BTreeMap::from([(rule_id(4), ScalarOverride::unlocked(AsrRuleMode::Block))]),
+            ..Default::default()
+        },
+    ));
+    let compiled_obs = compile_defender(&observe_in).expect("compiles");
+    let settings = defender_settings(&compiled_obs.document);
+
+    let mut actual = DefenderActualState::compliant_builtin_defaults();
+    actual.realtime_protection = ObservedSetting::Value(Toggle::Off);
+    actual.behavior_monitoring = ObservedSetting::ReadError("wmi timeout".to_owned());
+    actual.cloud_block_level = ObservedSetting::UnknownValue("99".to_owned());
+    actual.asr_rules.insert(rule_id(4), ObservedSetting::Value(ObservedAsrRuleMode::Off));
+    actual.exclusion_paths = ObservedSet::Values(vec![r"C:\Rogue\Unlisted".to_owned()]);
+    actual.exclusion_extensions = ObservedSet::Hidden;
+
+    let diff = diff_defender(settings, &actual, &win11_profile());
+    assert!(!diff.needs_any_write(), "DF-64 observation-only must NEVER request any write");
+    assert_eq!(diff.enforcement_mode.state, ComplianceState::Compliant);
+    assert_eq!(diff.realtime_protection.state, ComplianceState::NotEnforced);
+    assert_eq!(diff.realtime_protection.detail, ComplianceDetail::NotEnforced(NotEnforcedReason::ObservationOnly));
+    assert_eq!(diff.realtime_protection.actual, Some(ObservedSetting::Value(Toggle::Off)));
+    // `DF-10`/`DF-16` read and unknown-value errors are NOT masked by `observation_only`.
+    assert_eq!(diff.behavior_monitoring.state, ComplianceState::Error);
+    assert_eq!(diff.cloud_block_level.state, ComplianceState::Error);
+    // `DF-21` unmanaged rule stays compliant; managed drifted rule is `not_enforced(observation_only)` with deps.
+    assert_eq!(diff.asr_rules[&rule_id(17)].state, ComplianceState::NotApplicable);
+    assert_eq!(diff.asr_rules[&rule_id(4)].state, ComplianceState::NotEnforced);
+    assert!(diff.asr_rules[&rule_id(4)].unmet_dependencies.contains(&UnmetDependency::RealtimeProtectionOff));
+    // `DF-36` hidden exclusions are NOT masked; readable exclusions report `unlisted` read-only with zero writes.
+    assert_eq!(diff.exclusion_extensions.state, ComplianceState::NotAuditable);
+    assert_eq!(diff.exclusion_paths.state, ComplianceState::NotEnforced);
+    assert_eq!(diff.exclusion_paths.detail, ComplianceDetail::NotEnforced(NotEnforcedReason::ObservationOnly));
+    assert_eq!(diff.exclusion_paths.unlisted.len(), 1);
+    assert_eq!(diff.exclusion_paths.unlisted[0].value, r"C:\Rogue\Unlisted");
+    assert!(diff.exclusion_paths.to_add.is_empty());
+    assert!(diff.exclusion_paths.to_remove_unlisted.is_empty());
+
+    // 3. `DF-64` does NOT mask `defender_off` or `managed_elsewhere(other_antivirus)` (`DF-46`).
+    let mut off_actual = DefenderActualState::compliant_builtin_defaults();
+    off_actual.running_mode = DefenderRunningMode::Off;
+    let diff_off = diff_defender(settings, &off_actual, &win11_profile());
+    assert!(!diff_off.needs_any_write());
+    assert_eq!(diff_off.realtime_protection.state, ComplianceState::DefenderOff);
+
+    off_actual.other_antivirus_active = true;
+    let diff_other = diff_defender(settings, &off_actual, &win11_profile());
+    assert!(!diff_other.needs_any_write());
+    assert_eq!(diff_other.realtime_protection.state, ComplianceState::ManagedElsewhere);
+    assert_eq!(diff_other.realtime_protection.detail, ComplianceDetail::ManagedElsewhere(PolicyOwner::OtherAntivirus));
+
+    // 4. On Windows Server with `server_primary_antivirus = undeclared` + `enforcement_mode = observe`,
+    //    `observation_only` takes precedence over `server_antivirus_undeclared` and `server_opt_in`.
+    let srv_diff = diff_defender(settings, &DefenderActualState::compliant_builtin_defaults(), &server_2019_profile());
+    assert!(!srv_diff.needs_any_write());
+    assert_eq!(srv_diff.realtime_protection.detail, ComplianceDetail::NotEnforced(NotEnforcedReason::ObservationOnly));
+    assert_eq!(srv_diff.network_protection.detail, ComplianceDetail::NotEnforced(NotEnforcedReason::ObservationOnly));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
 

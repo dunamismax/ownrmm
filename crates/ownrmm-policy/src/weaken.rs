@@ -514,6 +514,13 @@ pub fn compare_defender_global_policy_with_builtins(
         a.server_primary_antivirus.as_ref(),
         &mut report,
     );
+    compare_global_choice(
+        "enforcement_mode",
+        builtins.enforcement_mode,
+        b.enforcement_mode.as_ref(),
+        a.enforcement_mode.as_ref(),
+        &mut report,
+    );
     compare_global_graded(
         "expect_tamper_protection",
         builtins.expect_tamper_protection,
@@ -686,6 +693,7 @@ fn compare_settings_into(
         pass,
         report,
     );
+    compare_choice("enforcement_mode", &before.enforcement_mode, &after.enforcement_mode, pass, report);
     compare_graded(
         "expect_tamper_protection",
         &before.expect_tamper_protection,
@@ -886,11 +894,13 @@ fn compare_global_choice<T: Copy + Eq>(
     let pass = WeakeningPass::GlobalDocument;
     let b_val = before.map_or(builtin, |entry| entry.value);
     let a_val = after.map_or(builtin, |entry| entry.value);
-    if b_val != a_val {
-        report.push(setting, pass, WeakeningKind::ChoiceChanged);
-    }
     let b_locked = before.is_some_and(|entry| entry.locked);
     let a_locked = after.is_some_and(|entry| entry.locked);
+    // `MT-96`: changing a choice in either direction OR adding a global lock on a choice (which can flip
+    // narrower tenants' effective choice without compiling tenants) requires step-up.
+    if b_val != a_val || (!b_locked && a_locked) {
+        report.push(setting, pass, WeakeningKind::ChoiceChanged);
+    }
     if b_locked && !a_locked {
         report.push(setting, pass, WeakeningKind::LockRemoved);
     }

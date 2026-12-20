@@ -2147,7 +2147,8 @@ pub enum PolicyWeakeningKind {
     BuiltinFloorToExplicit,
     /// An explicit opt-in setting reverted to `builtin` at an equal value (`DF-19`, `DF-22`, `DF-43`).
     EnforcementScopeRelaxed,
-    /// `server_primary_antivirus` changed in either direction (`DF-60`).
+    /// `server_primary_antivirus` (`DF-60`) or `enforcement_mode` (`DF-64`) changed in either direction, or
+    /// gained a global lock (`MT-96`).
     ChoiceChanged,
     /// An exclusion set gained one or more members (`DF-31`).
     SetGainedMembers,

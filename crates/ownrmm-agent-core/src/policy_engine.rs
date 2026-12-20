@@ -1,0 +1,1136 @@
+//! Offline policy state persistence (`DF-55`), monotonic-clock enforcement scheduling (`DF-47`, `DF-49`,
+//! `DF-50`), observation-only execution (`DF-64`), and bounded `policy.report.v1` spooling/upload (`PR-149`,
+//! `PR-173` to `PR-177`).
+
+use std::collections::BTreeMap;
+
+use ownrmm_policy::{DefenderRunningMode, DeviceProfile};
+use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed};
+use ownrmm_proto::encoding::Id;
+use ownrmm_proto::inventory::InventoryTimeSource;
+use ownrmm_proto::json::{self, MAX_INT, Value};
+use ownrmm_proto::limits::{EffectiveLimits, FRAME_BYTES_TO_SERVER};
+use ownrmm_proto::policy::{DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, PolicyValue, ServerPrimaryAntivirus};
+use ownrmm_proto::policy_report::{PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason};
+
+use crate::agent::ChannelSession;
+use crate::clock::{RandomSource, ServerTimeEstimator};
+use crate::defender::{
+    DefenderEnforcementScope, DefenderEnforcementState, DefenderObservationContext, MAX_ENFORCEMENT_STATE_BYTES,
+    enforce_defender_cycle_with_deadline, evaluate_defender_observation, parse_gpo_registry_snapshot,
+};
+use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
+use crate::store::{AgentStore, StoragePolicyCache, StoreError, open_record, seal_record, write_atomic};
+use crate::transport::TransportError;
+
+/// Relative storage path for persisted `DF-55` Defender enforcement state (`DF-41`, `DF-53`, `DF-63`).
+pub const DEFENDER_STATE_PATH: &str = "defender_state.cache";
+
+/// Relative storage path for the bounded `policy.report` offline spool + `DF-55` last report + sequences.
+pub const POLICY_REPORTS_SPOOL_PATH: &str = "policy_reports.spool";
+
+const KIND_DEFENDER_STATE: &str = "defender_state.v1";
+const KIND_POLICY_REPORTS: &str = "policy_reports.v1";
+
+/// Maximum record envelope size for `defender_state.cache` (`128 KiB`).
+const MAX_DEFENDER_STATE_RECORD_BYTES: usize = 128 * 1024;
+
+/// Maximum unacknowledged `policy.report` entries retained in the offline spool (`DF-50`, `DF-55`).
+pub const MAX_POLICY_REPORT_SPOOL_ENTRIES: usize = 64;
+
+/// Maximum combined canonical JSON bytes of queued `policy.report` entries (`4 MiB`, `DF-50`, `DF-55`).
+pub const MAX_POLICY_REPORT_SPOOL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum on-disk sealed envelope size for `policy_reports.spool` (`5 MiB` headroom over 4 MiB + last_report).
+const MAX_POLICY_REPORTS_RECORD_BYTES: usize = 5 * 1024 * 1024;
+
+/// Default Defender drift interval in milliseconds (`30 min`, `DF-50`).
+pub const DEFAULT_DRIFT_INTERVAL_MS: u64 = 30 * 60 * 1_000;
+
+/// Default `DF-49` startup grace period waiting for Defender's service on first cycle (`5 min`).
+pub const DEFAULT_STARTUP_GRACE_MS: u64 = 5 * 60 * 1_000;
+
+/// Non-blocking poll interval while waiting out `DF-49`'s startup grace (`10 s`).
+const STARTUP_GRACE_POLL_INTERVAL_MS: u64 = 10_000;
+
+/// Default timeout waiting for `policy.report_ack` before retransmitting (`30 s`).
+pub const DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS: u64 = 30_000;
+
+// ---------------------------------------------------------------------------------------------------------
+// Durable `DF-55` Defender State & Bounded Offline `PolicyReport` Spool
+// ---------------------------------------------------------------------------------------------------------
+
+/// Diagnostics returned when loading [`PolicyStore`] from disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PolicyStoreLoadReport {
+    /// `true` if `defender_state.cache` existed but failed integrity/parse checks and was reset (`DF-55`).
+    pub defender_state_corrupt: bool,
+    /// `true` if `policy_reports.spool` existed but failed integrity/parse checks and was reset (`DF-55`).
+    pub policy_reports_corrupt: bool,
+}
+
+/// Durable `DF-55` state (Defender repair/suppression/exclusion history, per-family monotonic report sequence,
+/// last emitted report, and bounded queue of unacknowledged offline `policy.report` frames).
+#[derive(Debug, Clone, Default)]
+pub struct PolicyStore {
+    defender_state: DefenderEnforcementState,
+    next_sequence: BTreeMap<String, u64>,
+    last_report: Option<PolicyReport>,
+    queued_reports: Vec<PolicyReport>,
+    queued_bytes: usize,
+    max_spool_entries: usize,
+    max_spool_bytes: usize,
+}
+
+impl PolicyStore {
+    /// Opens persisted `DF-55` Defender enforcement state and queued `policy.report` spool from `storage`.
+    ///
+    /// Corruption of either file resets only that file's in-memory state and never blocks loading a valid
+    /// `policy.cache` (`DF-55`, `DF-63`).
+    #[must_use]
+    pub fn open(storage: &dyn Storage) -> (Self, PolicyStoreLoadReport) {
+        let mut report = PolicyStoreLoadReport::default();
+
+        let defender_state = match storage.read_file(DEFENDER_STATE_PATH, MAX_DEFENDER_STATE_RECORD_BYTES) {
+            Ok(raw) => match decode_defender_state_record(&raw) {
+                Ok(state) => state,
+                Err(_) => {
+                    report.defender_state_corrupt = true;
+                    DefenderEnforcementState::default()
+                }
+            },
+            Err(StorageError::NotFound) => DefenderEnforcementState::default(),
+            Err(_) => {
+                report.defender_state_corrupt = true;
+                DefenderEnforcementState::default()
+            }
+        };
+
+        let decoded_reports = match storage.read_file(POLICY_REPORTS_SPOOL_PATH, MAX_POLICY_REPORTS_RECORD_BYTES) {
+            Ok(raw) => match decode_policy_reports_record(&raw) {
+                Ok(decoded) => decoded,
+                Err(_) => {
+                    report.policy_reports_corrupt = true;
+                    DecodedPolicyReports::default()
+                }
+            },
+            Err(StorageError::NotFound) => DecodedPolicyReports::default(),
+            Err(_) => {
+                report.policy_reports_corrupt = true;
+                DecodedPolicyReports::default()
+            }
+        };
+
+        (
+            Self {
+                defender_state,
+                next_sequence: decoded_reports.next_sequence,
+                last_report: decoded_reports.last_report,
+                queued_reports: decoded_reports.queued_reports,
+                queued_bytes: decoded_reports.queued_bytes,
+                max_spool_entries: MAX_POLICY_REPORT_SPOOL_ENTRIES,
+                max_spool_bytes: MAX_POLICY_REPORT_SPOOL_BYTES,
+            },
+            report,
+        )
+    }
+
+    /// Overrides bounded spool limits for deterministic overflow tests.
+    pub fn set_spool_limits_for_test(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_spool_entries = max_entries.max(1);
+        self.max_spool_bytes = max_bytes.max(1);
+    }
+
+    /// Persisted `DF-55` Defender enforcement state.
+    #[must_use]
+    pub const fn defender_state(&self) -> &DefenderEnforcementState {
+        &self.defender_state
+    }
+
+    /// Mutably borrows persisted `DF-55` Defender enforcement state.
+    pub fn defender_state_mut(&mut self) -> &mut DefenderEnforcementState {
+        &mut self.defender_state
+    }
+
+    /// Last completed `policy.report` emitted on this device (`DF-55`).
+    #[must_use]
+    pub const fn last_report(&self) -> Option<&PolicyReport> {
+        self.last_report.as_ref()
+    }
+
+    /// All currently queued unacknowledged `policy.report` frames in ascending `(family, sequence)` order.
+    #[must_use]
+    pub fn queued_reports(&self) -> &[PolicyReport] {
+        &self.queued_reports
+    }
+
+    /// Number of queued unacknowledged `policy.report` frames.
+    #[must_use]
+    pub fn queued_len(&self) -> usize {
+        self.queued_reports.len()
+    }
+
+    /// Total canonical bytes of queued `policy.report` frames.
+    #[must_use]
+    pub const fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// Earliest queued report to transmit next (strictly ascending `sequence` per family, `PR-174`).
+    #[must_use]
+    pub fn next_queued_report(&self) -> Option<&PolicyReport> {
+        self.queued_reports.first()
+    }
+
+    /// Next monotonic sequence number that will be assigned for `family` (`>= 1`, `PR-173`).
+    #[must_use]
+    pub fn peek_next_sequence(&self, family: &str) -> u64 {
+        self.next_sequence.get(family).copied().unwrap_or(1).clamp(1, MAX_INT as u64)
+    }
+
+    /// Atomically persists the current `DefenderEnforcementState` to `defender_state.cache` (`DF-55`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if encoding or atomic storage write fails.
+    pub fn save_defender_state(&self, storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), StoreError> {
+        let encoded = encode_defender_state_record(&self.defender_state)?;
+        write_atomic(storage, DEFENDER_STATE_PATH, &encoded, rng)
+    }
+
+    /// Records `report` as the latest report (`DF-55`), advances `next_sequence`, appends it to the bounded
+    /// offline queue (evicting oldest entries on overflow), and atomically persists `policy_reports.spool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `report` fails `PR-173` validation or atomic storage write fails.
+    pub fn enqueue_report(
+        &mut self,
+        storage: &dyn Storage,
+        report: PolicyReport,
+        rng: &dyn RandomSource,
+    ) -> Result<(), StoreError> {
+        let report_bytes = measure_report_bytes(&report)?;
+        let mut next_seq_map = self.next_sequence.clone();
+        let seq_next = report.sequence.saturating_add(1).min(MAX_INT as u64);
+        let cur_next = next_seq_map.get(&report.family).copied().unwrap_or(1);
+        next_seq_map.insert(report.family.clone(), cur_next.max(seq_next));
+
+        let mut next_queued = self.queued_reports.clone();
+        // Avoid duplicates for the same (family, sequence).
+        next_queued.retain(|r| !(r.family == report.family && r.sequence == report.sequence));
+        next_queued.push(report.clone());
+        next_queued.sort_by(|a, b| a.family.cmp(&b.family).then_with(|| a.sequence.cmp(&b.sequence)));
+
+        let mut total_bytes = next_queued
+            .iter()
+            .try_fold(0usize, |acc, r| Ok::<usize, StoreError>(acc.saturating_add(measure_report_bytes(r)?)))?;
+
+        // Evict oldest unacknowledged reports while keeping the newly produced report whenever it fits on its own.
+        while next_queued.len() > 1
+            && (next_queued.len() > self.max_spool_entries || total_bytes > self.max_spool_bytes)
+        {
+            // Evict the entry with the lowest `sequence` (oldest) that is not the report we just added.
+            let evict_idx = next_queued
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !(r.family == report.family && r.sequence == report.sequence))
+                .min_by_key(|(_, r)| (r.sequence, r.collected_at_ms))
+                .map(|(idx, _)| idx);
+            let Some(idx) = evict_idx else {
+                break;
+            };
+            let removed = next_queued.remove(idx);
+            let removed_len = measure_report_bytes(&removed).unwrap_or(0);
+            total_bytes = total_bytes.saturating_sub(removed_len);
+        }
+        let _ = report_bytes;
+
+        let next_last = Some(report);
+        let encoded = encode_policy_reports_record(&next_seq_map, next_last.as_ref(), &next_queued)?;
+        write_atomic(storage, POLICY_REPORTS_SPOOL_PATH, &encoded, rng)?;
+
+        self.next_sequence = next_seq_map;
+        self.last_report = next_last;
+        self.queued_reports = next_queued;
+        self.queued_bytes = total_bytes;
+        Ok(())
+    }
+
+    /// Removes one acknowledged or permanently rejected report `(family, sequence)` from the spool atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if persisting the updated spool fails.
+    pub fn remove_queued_report(
+        &mut self,
+        storage: &dyn Storage,
+        family: &str,
+        sequence: u64,
+        rng: &dyn RandomSource,
+    ) -> Result<bool, StoreError> {
+        let mut next_queued = self.queued_reports.clone();
+        let before_len = next_queued.len();
+        next_queued.retain(|r| !(r.family == family && r.sequence == sequence));
+        if next_queued.len() == before_len {
+            return Ok(false);
+        }
+        let total_bytes = next_queued
+            .iter()
+            .try_fold(0usize, |acc, r| Ok::<usize, StoreError>(acc.saturating_add(measure_report_bytes(r)?)))?;
+        let encoded = encode_policy_reports_record(&self.next_sequence, self.last_report.as_ref(), &next_queued)?;
+        write_atomic(storage, POLICY_REPORTS_SPOOL_PATH, &encoded, rng)?;
+
+        self.queued_reports = next_queued;
+        self.queued_bytes = total_bytes;
+        Ok(true)
+    }
+
+    /// Applies `PR-174` item 5 on `stale`: drops every queued report for `family` with `sequence <=
+    /// accepted_sequence`, advances `next_sequence[family]` to at least `accepted_sequence + 1` (bounded by
+    /// `MAX_INT`), persists atomically, and returns `true` if `family` now has zero queued reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if persisting the updated spool fails.
+    pub fn apply_stale_ack(
+        &mut self,
+        storage: &dyn Storage,
+        family: &str,
+        accepted_sequence: u64,
+        rng: &dyn RandomSource,
+    ) -> Result<bool, StoreError> {
+        let mut next_seq_map = self.next_sequence.clone();
+        let bumped = accepted_sequence.saturating_add(1).min(MAX_INT as u64);
+        let cur = next_seq_map.get(family).copied().unwrap_or(1);
+        next_seq_map.insert(family.to_owned(), cur.max(bumped));
+
+        let mut next_queued = self.queued_reports.clone();
+        next_queued.retain(|r| !(r.family == family && r.sequence <= accepted_sequence));
+        let total_bytes = next_queued
+            .iter()
+            .try_fold(0usize, |acc, r| Ok::<usize, StoreError>(acc.saturating_add(measure_report_bytes(r)?)))?;
+
+        let encoded = encode_policy_reports_record(&next_seq_map, self.last_report.as_ref(), &next_queued)?;
+        write_atomic(storage, POLICY_REPORTS_SPOOL_PATH, &encoded, rng)?;
+
+        self.next_sequence = next_seq_map;
+        self.queued_reports = next_queued;
+        self.queued_bytes = total_bytes;
+        Ok(!self.queued_reports.iter().any(|r| r.family == family))
+    }
+
+    /// Clears all Defender enforcement state, report sequences, last report, and queued reports on device
+    /// re-enrollment or local identity reset (`PR-41`, `MT-6`, `DF-55`).
+    pub fn reset(&mut self, storage: &dyn Storage) {
+        self.defender_state = DefenderEnforcementState::default();
+        self.next_sequence.clear();
+        self.last_report = None;
+        self.queued_reports.clear();
+        self.queued_bytes = 0;
+        let _ = storage.remove_file(DEFENDER_STATE_PATH);
+        let _ = storage.remove_file(POLICY_REPORTS_SPOOL_PATH);
+    }
+}
+
+fn measure_report_bytes(report: &PolicyReport) -> Result<usize, StoreError> {
+    let val = report.to_value().map_err(|_| StoreError::EncodeFailed)?;
+    Ok(json::to_canonical(&val).len())
+}
+
+fn encode_defender_state_record(state: &DefenderEnforcementState) -> Result<Vec<u8>, StoreError> {
+    let inner = state.to_canonical_bytes().map_err(|_| StoreError::EncodeFailed)?;
+    seal_record(KIND_DEFENDER_STATE, &inner, MAX_DEFENDER_STATE_RECORD_BYTES)
+}
+
+fn decode_defender_state_record(raw: &[u8]) -> Result<DefenderEnforcementState, StoreError> {
+    let inner = open_record(KIND_DEFENDER_STATE, raw, MAX_DEFENDER_STATE_RECORD_BYTES, MAX_ENFORCEMENT_STATE_BYTES)?;
+    DefenderEnforcementState::from_bytes(&inner).map_err(|_| StoreError::Corrupt)
+}
+
+fn encode_policy_reports_record(
+    next_sequence: &BTreeMap<String, u64>,
+    last_report: Option<&PolicyReport>,
+    queued_reports: &[PolicyReport],
+) -> Result<Vec<u8>, StoreError> {
+    let mut seq_map = BTreeMap::new();
+    for (fam, &seq) in next_sequence {
+        let clamped = seq.clamp(1, MAX_INT as u64);
+        seq_map.insert(fam.clone(), Value::Int(clamped as i64));
+    }
+    let mut queued_arr = Vec::with_capacity(queued_reports.len());
+    for rep in queued_reports {
+        queued_arr.push(rep.to_value().map_err(|_| StoreError::EncodeFailed)?);
+    }
+    let mut root = BTreeMap::new();
+    root.insert("schema_version".to_owned(), Value::Int(1));
+    root.insert("next_sequence".to_owned(), Value::Object(seq_map));
+    if let Some(last) = last_report {
+        root.insert("last_report".to_owned(), last.to_value().map_err(|_| StoreError::EncodeFailed)?);
+    }
+    root.insert("queued_reports".to_owned(), Value::Array(queued_arr));
+    let inner = json::to_canonical(&Value::Object(root));
+    seal_record(KIND_POLICY_REPORTS, &inner, MAX_POLICY_REPORTS_RECORD_BYTES)
+}
+
+#[derive(Default)]
+struct DecodedPolicyReports {
+    next_sequence: BTreeMap<String, u64>,
+    last_report: Option<PolicyReport>,
+    queued_reports: Vec<PolicyReport>,
+    queued_bytes: usize,
+}
+
+fn decode_policy_reports_record(raw: &[u8]) -> Result<DecodedPolicyReports, StoreError> {
+    let inner =
+        open_record(KIND_POLICY_REPORTS, raw, MAX_POLICY_REPORTS_RECORD_BYTES, MAX_POLICY_REPORTS_RECORD_BYTES)?;
+    let Value::Object(map) = json::parse(&inner, MAX_POLICY_REPORTS_RECORD_BYTES).map_err(|_| StoreError::Corrupt)?
+    else {
+        return Err(StoreError::Corrupt);
+    };
+    if map.get("schema_version") != Some(&Value::Int(1)) {
+        return Err(StoreError::Corrupt);
+    }
+    let Some(Value::Object(seq_obj)) = map.get("next_sequence") else {
+        return Err(StoreError::Corrupt);
+    };
+    let mut next_sequence = BTreeMap::new();
+    for (fam, val) in seq_obj {
+        let Value::Int(n) = val else {
+            return Err(StoreError::Corrupt);
+        };
+        if *n < 1 || *n > MAX_INT {
+            return Err(StoreError::Corrupt);
+        }
+        next_sequence.insert(fam.clone(), *n as u64);
+    }
+    let last_report = match map.get("last_report") {
+        None => None,
+        Some(val) => Some(PolicyReport::from_value(val.clone()).map_err(|_| StoreError::Corrupt)?),
+    };
+    let Some(Value::Array(items)) = map.get("queued_reports") else {
+        return Err(StoreError::Corrupt);
+    };
+    if items.len() > MAX_POLICY_REPORT_SPOOL_ENTRIES {
+        return Err(StoreError::Corrupt);
+    }
+    let mut queued = Vec::with_capacity(items.len());
+    let mut total_bytes = 0usize;
+    for item in items {
+        let rep = PolicyReport::from_value(item.clone()).map_err(|_| StoreError::Corrupt)?;
+        total_bytes = total_bytes.saturating_add(measure_report_bytes(&rep)?);
+        queued.push(rep);
+    }
+    queued.sort_by(|a, b| a.family.cmp(&b.family).then_with(|| a.sequence.cmp(&b.sequence)));
+    Ok(DecodedPolicyReports { next_sequence, last_report, queued_reports: queued, queued_bytes: total_bytes })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Pure Monotonic-Clock Scheduling with `DF-50` ±10% Jitter & `DF-47` Handover Deadline Clamp
+// ---------------------------------------------------------------------------------------------------------
+
+/// Computes the next Defender enforcement cycle deadline strictly on the monotonic clock (`DF-47`, `DF-50`).
+///
+/// - When `defender_was_active` is `true`, applies uniform `DF-50` ±10% jitter around `drift_interval_ms` from
+///   `cycle_end_mono_ms`: `[cycle_end + 0.9 * interval, cycle_end + 1.1 * interval]`.
+/// - When `defender_was_active` is `false` (Defender was `Passive` or `Off`, so a handover may occur at any
+///   moment without a WSC event, including on Windows Server), `DF-47`'s deadline of one drift interval after the
+///   transition wins: jitter is restricted to `[-10%, 0%]` anchored at `status_read_mono_ms`, guaranteeing
+///   `next_deadline <= status_read_mono_ms + drift_interval_ms` (clamped at least to `cycle_end_mono_ms`).
+#[must_use]
+pub fn compute_next_cycle_deadline_mono_ms(
+    status_read_mono_ms: u64,
+    cycle_end_mono_ms: u64,
+    drift_interval_ms: u64,
+    defender_was_active: bool,
+    rng: &dyn RandomSource,
+) -> u64 {
+    let interval = drift_interval_ms.max(1);
+    let jitter = interval / 10;
+    let mut raw = [0u8; 8];
+    let rand_u64 = if rng.fill_bytes(&mut raw).is_ok() { u64::from_le_bytes(raw) } else { 0 };
+
+    if defender_was_active {
+        let span = jitter.saturating_mul(2).saturating_add(1);
+        let offset = rand_u64 % span;
+        let delay = interval.saturating_sub(jitter).saturating_add(offset);
+        cycle_end_mono_ms.saturating_add(delay)
+    } else {
+        // `DF-47` deadline wins over `DF-50` jitter: never exceed `status_read_mono_ms + drift_interval_ms`.
+        let span = jitter.saturating_add(1);
+        let offset = rand_u64 % span;
+        let delay = interval.saturating_sub(offset);
+        let deadline_cap = status_read_mono_ms.saturating_add(interval);
+        status_read_mono_ms.saturating_add(delay).min(deadline_cap).max(cycle_end_mono_ms)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Online/Offline Policy Enforcement & Report Delivery Engine
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InFlightPolicyReport {
+    frame_seq: u64,
+    family: String,
+    sequence: u64,
+    report_id: Id,
+    sent_mono_ms: u64,
+}
+
+/// Active authenticated session context passed into [`PolicyEnforcementEngine`] during online uploads.
+#[derive(Debug)]
+pub struct PolicySessionCtx<'a> {
+    /// OS driver for storage, clocks, RNG, logging, and Defender backend.
+    pub driver: &'a mut dyn AgentDriver,
+    /// Durable offline store holding policy cache, `DF-55` state, and report spool.
+    pub store: &'a mut AgentStore,
+    /// Live authenticated channel session.
+    pub session: &'a mut dyn ChannelSession,
+    /// Negotiated session limits (`PR-140`).
+    pub limits: &'a EffectiveLimits,
+    /// Outbound sequence counter.
+    pub send_seq: &'a mut u64,
+    /// Server-time estimator (`PR-53`, `PR-146`).
+    pub time_estimator: &'a ServerTimeEstimator,
+    /// `true` iff both peers negotiated `policy.report.v1` (`PR-149`, `PR-177`).
+    pub has_policy_report: bool,
+    /// Timeout waiting for `policy.report_ack` before retransmitting.
+    pub ack_timeout_ms: u64,
+}
+
+/// Manages monotonic-clock policy enforcement scheduling, `DF-49` startup grace, corrupt-cache reporting,
+/// offline `DF-55` persistence, and `policy.report.v1` upload/acknowledgement (`P2.4b`).
+#[derive(Debug)]
+pub struct PolicyEnforcementEngine {
+    agent_start_mono_ms: u64,
+    startup_grace_ms: u64,
+    startup_grace_done: bool,
+    startup_grace_next_poll_mono_ms: u64,
+    fallback_enforce_interval_ms: u64,
+    corrupt_cache_report_pending: bool,
+    next_cycle_mono_ms: Option<u64>,
+    pending_immediate_rerun: bool,
+    cycle_in_progress: bool,
+    last_observed_active: Option<bool>,
+    active_or_passive_since_mono_ms: Option<u64>,
+    in_flight_report: Option<InFlightPolicyReport>,
+    session_upload_paused: bool,
+    enforced_count: u64,
+}
+
+impl PolicyEnforcementEngine {
+    /// Creates a new engine anchored at `agent_start_mono_ms`.
+    #[must_use]
+    pub const fn new(
+        agent_start_mono_ms: u64,
+        startup_grace_ms: u64,
+        fallback_enforce_interval_ms: u64,
+        policy_corrupt_on_open: bool,
+    ) -> Self {
+        Self {
+            agent_start_mono_ms,
+            startup_grace_ms,
+            startup_grace_done: startup_grace_ms == 0,
+            startup_grace_next_poll_mono_ms: agent_start_mono_ms,
+            fallback_enforce_interval_ms,
+            corrupt_cache_report_pending: policy_corrupt_on_open,
+            next_cycle_mono_ms: Some(agent_start_mono_ms),
+            pending_immediate_rerun: false,
+            cycle_in_progress: false,
+            last_observed_active: None,
+            active_or_passive_since_mono_ms: None,
+            in_flight_report: None,
+            session_upload_paused: false,
+            enforced_count: 0,
+        }
+    }
+
+    /// Total number of enforcement cycles executed since startup.
+    #[must_use]
+    pub const fn enforced_count(&self) -> u64 {
+        self.enforced_count
+    }
+
+    /// Next scheduled monotonic deadline for a drift cycle, if any.
+    #[must_use]
+    pub const fn next_cycle_mono_ms(&self) -> Option<u64> {
+        self.next_cycle_mono_ms
+    }
+
+    /// Whether a corrupt-cache report is still pending durable spooling and file erasure.
+    #[must_use]
+    pub const fn is_corrupt_cache_report_pending(&self) -> bool {
+        self.corrupt_cache_report_pending
+    }
+
+    /// Called when a new authenticated channel session begins (`PR-174`).
+    pub fn on_session_start(&mut self) {
+        self.in_flight_report = None;
+        self.session_upload_paused = false;
+    }
+
+    /// Called after a valid `policy.set` is atomically stored (`PR-94`, `DF-50`).
+    ///
+    /// Clears any pending corrupt-cache erasure so the newly stored valid policy is never deleted, and triggers
+    /// an immediate enforcement cycle (non-overlapping).
+    pub fn on_policy_accepted(&mut self, mono_now: u64) {
+        self.corrupt_cache_report_pending = false;
+        self.trigger_immediate(mono_now);
+    }
+
+    /// Called on OS resume from sleep/hibernate (`DF-50`, `PR-53`) or Windows Security Center provider change
+    /// (`DF-47`).
+    pub fn on_immediate_event(&mut self, mono_now: u64) {
+        self.trigger_immediate(mono_now);
+    }
+
+    fn trigger_immediate(&mut self, mono_now: u64) {
+        if self.cycle_in_progress {
+            self.pending_immediate_rerun = true;
+        } else {
+            self.next_cycle_mono_ms = Some(mono_now);
+        }
+    }
+
+    /// Resets transient scheduling state after a device re-enrollment or local identity reset (`PR-41`).
+    pub fn reset(&mut self, mono_now: u64) {
+        self.agent_start_mono_ms = mono_now;
+        self.startup_grace_done = self.startup_grace_ms == 0;
+        self.startup_grace_next_poll_mono_ms = mono_now;
+        self.corrupt_cache_report_pending = false;
+        self.next_cycle_mono_ms = Some(mono_now);
+        self.pending_immediate_rerun = false;
+        self.cycle_in_progress = false;
+        self.last_observed_active = None;
+        self.active_or_passive_since_mono_ms = None;
+        self.in_flight_report = None;
+        self.session_upload_paused = false;
+    }
+
+    /// Computes the next monotonic wake timestamp needed by this engine (for offline waits and session polls).
+    #[must_use]
+    pub fn next_wake_mono_ms(
+        &self,
+        mono_now: u64,
+        store: &AgentStore,
+        has_policy_report: bool,
+        ack_timeout_ms: u64,
+    ) -> Option<u64> {
+        let mut wake: Option<u64> = None;
+        let mut consider = |ts: u64| {
+            wake = Some(match wake {
+                Some(prev) => prev.min(ts),
+                None => ts,
+            });
+        };
+
+        if self.corrupt_cache_report_pending {
+            consider(mono_now);
+        }
+
+        if store.policy().is_some() {
+            if self.pending_immediate_rerun {
+                consider(mono_now);
+            } else if !self.startup_grace_done {
+                let grace_end = self.agent_start_mono_ms.saturating_add(self.startup_grace_ms);
+                consider(self.startup_grace_next_poll_mono_ms.min(grace_end));
+            } else if let Some(next) = self.next_cycle_mono_ms {
+                consider(next);
+            }
+        }
+
+        if has_policy_report && !self.session_upload_paused && store.policy_store().queued_len() > 0 {
+            if let Some(inflight) = &self.in_flight_report {
+                consider(inflight.sent_mono_ms.saturating_add(ack_timeout_ms.max(1)));
+            } else {
+                consider(mono_now);
+            }
+        }
+
+        wake
+    }
+
+    /// Runs one tick of local policy enforcement (offline or online): handles corrupt-cache reporting,
+    /// WSC provider-change events, `DF-49` non-blocking startup grace, and due enforcement cycles.
+    pub fn tick_local(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+        time_estimator: &ServerTimeEstimator,
+        online: bool,
+    ) {
+        let mono_now = driver.mono_clock().now_ms();
+
+        // 1. Corrupt cached policy found on open (`DF-55`, `PR-108`, `PR-173`, `TM-52`):
+        //    durably spool `policy_sha256: None, settings: {}` with live Defender observation BEFORE erasing the
+        //    corrupt cache file so a crash cannot lose the report and leave stale green compliance on the server.
+        if self.corrupt_cache_report_pending {
+            self.emit_corrupt_cache_report_and_discard(driver, store, time_estimator, mono_now);
+        }
+
+        // 2. Check Windows Security Center provider-change notification (`DF-47`, `DF-50`).
+        if driver.take_wsc_change_event() {
+            self.on_immediate_event(mono_now);
+        }
+
+        // 3. Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing).
+        let Some(policy) = store.policy().cloned() else {
+            return;
+        };
+
+        if self.cycle_in_progress {
+            return;
+        }
+
+        let due = self.pending_immediate_rerun || self.next_cycle_mono_ms.is_none_or(|deadline| mono_now >= deadline);
+        if !due {
+            return;
+        }
+
+        // 4. `DF-49` non-blocking startup grace (up to 5 minutes from agent start when Defender is not yet active).
+        //    Applies only when a real DefenderBackend is attached and policy is not observation-only.
+        if !self.startup_grace_done && policy.defender_policy().is_some() {
+            let grace_end = self.agent_start_mono_ms.saturating_add(self.startup_grace_ms);
+            if mono_now >= grace_end || policy.is_defender_observation_only() {
+                self.startup_grace_done = true;
+            } else {
+                if mono_now < self.startup_grace_next_poll_mono_ms {
+                    return;
+                }
+                let ready = self.probe_startup_grace_ready(driver, &policy);
+                if ready {
+                    self.startup_grace_done = true;
+                } else {
+                    self.startup_grace_next_poll_mono_ms =
+                        mono_now.saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS).min(grace_end);
+                    return;
+                }
+            }
+        }
+
+        self.pending_immediate_rerun = false;
+        self.cycle_in_progress = true;
+        self.run_one_cycle(driver, store, time_estimator, &policy, online);
+        self.cycle_in_progress = false;
+
+        if self.pending_immediate_rerun {
+            let now_after = driver.mono_clock().now_ms();
+            self.next_cycle_mono_ms = Some(now_after);
+        }
+    }
+
+    fn emit_corrupt_cache_report_and_discard(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+        time_estimator: &ServerTimeEstimator,
+        mono_now: u64,
+    ) {
+        driver.log().record(LogEvent::PolicyCacheCorrupt);
+
+        // Build a live `policy.report` with `policy_sha256: None, settings: {}` (`PR-173`, `DF-55`, `TM-52`).
+        let snapshot = if let Some(backend) = driver.defender_backend() {
+            backend.observe_defender()
+        } else {
+            driver.observe_defender()
+        };
+        let os_info = driver.os_info();
+        let capabilities = driver.capabilities();
+        let profile = DeviceProfile::from_hello(&os_info, &capabilities);
+        let (now_utc_ms, time_source) = current_utc_and_source(driver, time_estimator, mono_now);
+        let report_id = random_id(driver.rng());
+        let sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
+        let ctx = DefenderObservationContext::read_only(report_id, sequence, now_utc_ms, time_source, 0);
+
+        if let Ok(eval) = evaluate_defender_observation(&snapshot, None, None, DEFENDER_SCHEMA_V1_0, &profile, &ctx) {
+            match store.policy_store_mut().enqueue_report(driver.storage(), eval.report, driver.rng()) {
+                Ok(()) => {
+                    // Only erase the corrupt cache file AFTER the report is durably spooled!
+                    if let Some(custody) = driver.policy_cache() {
+                        let _ = store.erase_policy_cache_with_custody(custody);
+                    } else {
+                        let fallback = StoragePolicyCache(driver.storage());
+                        let _ = store.erase_policy_cache_with_custody(&fallback);
+                    }
+                    self.corrupt_cache_report_pending = false;
+                }
+                Err(StoreError::Storage(se)) => {
+                    driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                }
+                Err(_) => {
+                    self.corrupt_cache_report_pending = false;
+                }
+            }
+        } else {
+            // Even if observation cannot assemble, never leave a corrupt cache file behind.
+            if let Some(custody) = driver.policy_cache() {
+                let _ = store.erase_policy_cache_with_custody(custody);
+            } else {
+                let fallback = StoragePolicyCache(driver.storage());
+                let _ = store.erase_policy_cache_with_custody(&fallback);
+            }
+            self.corrupt_cache_report_pending = false;
+        }
+    }
+
+    fn probe_startup_grace_ready(&self, driver: &mut dyn AgentDriver, policy: &crate::store::VerifiedPolicy) -> bool {
+        let Some(backend) = driver.defender_backend() else {
+            return true;
+        };
+        let snapshot = backend.observe_defender();
+        if !snapshot.defender_modern_available {
+            return true;
+        }
+        let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
+        if parsed_reg.disable_antispyware_gpo == Some(true) {
+            return true;
+        }
+        let mode = snapshot.status.as_ref().map_or(DefenderRunningMode::Off, |st| {
+            ownrmm_policy::classify_running_mode(
+                st.am_service_enabled.unwrap_or(false),
+                st.am_running_mode.as_deref(),
+                parsed_reg.force_defender_passive_mode,
+            )
+        });
+        if mode == DefenderRunningMode::Active {
+            return true;
+        }
+        // Exit early if another AV is visibly active or Windows Server declared third_party (`DF-49`, `DF-60`).
+        let other_av_on = snapshot.registered_antivirus.iter().any(|av| {
+            av.state == ownrmm_proto::policy_report::AntivirusRegistrationState::On
+                && !av.name.eq_ignore_ascii_case("Windows Defender")
+                && !av.name.eq_ignore_ascii_case("Microsoft Defender Antivirus")
+        });
+        if other_av_on {
+            return true;
+        }
+        if let Some((_, settings)) = policy.defender_policy()
+            && matches!(settings.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn run_one_cycle(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+        time_estimator: &ServerTimeEstimator,
+        policy: &crate::store::VerifiedPolicy,
+        online: bool,
+    ) {
+        let status_read_mono_ms = driver.mono_clock().now_ms();
+        let os_info = driver.os_info();
+        let capabilities = driver.capabilities();
+        let profile = DeviceProfile::from_hello(&os_info, &capabilities);
+        let (now_utc_ms, time_source) = current_utc_and_source(driver, time_estimator, status_read_mono_ms);
+        let report_id = random_id(driver.rng());
+        let sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
+
+        let Some((schema_version, defender_settings)) = policy.defender_policy() else {
+            // Policy has no Defender family (e.g. non-Defender family in future schema).
+            let _report = driver.enforce_policy(policy);
+            self.enforced_count = self.enforced_count.saturating_add(1);
+            driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
+            let interval = self.fallback_enforce_interval_ms.max(1);
+            self.next_cycle_mono_ms = Some(driver.mono_clock().now_ms().saturating_add(interval));
+            return;
+        };
+
+        let drift_interval_ms = policy.defender_drift_interval_ms().unwrap_or(DEFAULT_DRIFT_INTERVAL_MS);
+        let write_deadline_mono_ms = status_read_mono_ms.saturating_add(drift_interval_ms / 2);
+
+        let active_or_passive_duration_ms =
+            self.active_or_passive_since_mono_ms.map_or(0, |since| status_read_mono_ms.saturating_sub(since));
+
+        let ctx = DefenderObservationContext {
+            max_frame_bytes: FRAME_BYTES_TO_SERVER,
+            ..DefenderObservationContext::read_only(
+                report_id,
+                sequence,
+                now_utc_ms,
+                time_source,
+                active_or_passive_duration_ms,
+            )
+        };
+
+        // Run Defender enforcement if a backend is attached; otherwise fall back to `driver.enforce_policy` so
+        // non-Defender platforms and pre-P2.4b simulated drivers retain their exact behavior.
+        let defender_outcome = if driver.defender_backend().is_some() {
+            // Take the clock deadline check via a thin wrapper because we cannot borrow `driver.mono_clock()`
+            let clock = driver.clone_mono_clock();
+            driver.defender_backend().map(|backend| {
+                enforce_defender_cycle_with_deadline(
+                    backend,
+                    defender_settings,
+                    policy.sha256,
+                    schema_version,
+                    &profile,
+                    &ctx,
+                    store.policy_store_mut().defender_state_mut(),
+                    DefenderEnforcementScope::All,
+                    clock.as_deref().map(|c| (c, write_deadline_mono_ms)),
+                )
+            })
+        } else {
+            None
+        };
+
+        match defender_outcome {
+            Some(Ok(outcome)) => {
+                let running_mode = outcome.evaluation.actual.running_mode;
+                let defender_was_active = running_mode == DefenderRunningMode::Active;
+                self.last_observed_active = Some(defender_was_active);
+                match running_mode {
+                    DefenderRunningMode::Active | DefenderRunningMode::Passive => {
+                        if self.active_or_passive_since_mono_ms.is_none() {
+                            self.active_or_passive_since_mono_ms = Some(status_read_mono_ms);
+                        }
+                    }
+                    DefenderRunningMode::Off => {
+                        self.active_or_passive_since_mono_ms = None;
+                    }
+                }
+
+                // Persist `DF-55` state (`defender_state.cache`) and queue `policy.report` atomically.
+                if let Err(StoreError::Storage(se)) =
+                    store.policy_store().save_defender_state(driver.storage(), driver.rng())
+                {
+                    driver.log().record(LogEvent::StoreFailure { area: "defender_state", error: se });
+                }
+                if let Err(StoreError::Storage(se)) =
+                    store.policy_store_mut().enqueue_report(driver.storage(), outcome.evaluation.report, driver.rng())
+                {
+                    driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                }
+
+                self.enforced_count = self.enforced_count.saturating_add(1);
+                driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
+
+                let cycle_end_mono_ms = driver.mono_clock().now_ms();
+                let next_mono = compute_next_cycle_deadline_mono_ms(
+                    status_read_mono_ms,
+                    cycle_end_mono_ms,
+                    drift_interval_ms,
+                    defender_was_active,
+                    driver.rng(),
+                );
+                self.next_cycle_mono_ms = Some(next_mono);
+            }
+            Some(Err(_)) => {
+                // Report validation failed unexpectedly; retry on the normal schedule without crashing.
+                let cycle_end_mono_ms = driver.mono_clock().now_ms();
+                let next_mono = compute_next_cycle_deadline_mono_ms(
+                    status_read_mono_ms,
+                    cycle_end_mono_ms,
+                    drift_interval_ms,
+                    self.last_observed_active.unwrap_or(true),
+                    driver.rng(),
+                );
+                self.next_cycle_mono_ms = Some(next_mono);
+            }
+            None => {
+                // No `DefenderBackend` attached: use legacy `enforce_policy` hook and configured fallback interval.
+                let _report = driver.enforce_policy(policy);
+                self.enforced_count = self.enforced_count.saturating_add(1);
+                driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
+                let interval = self.fallback_enforce_interval_ms.max(1);
+                self.next_cycle_mono_ms = Some(driver.mono_clock().now_ms().saturating_add(interval));
+            }
+        }
+    }
+
+    /// Uploads queued `policy.report` frames in strict ascending `sequence` order when `policy.report.v1` is
+    /// negotiated (`PR-149`, `PR-173`, `PR-174`, `PR-177`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if sending a frame over the channel fails.
+    pub fn flush_reports(&mut self, ctx: &mut PolicySessionCtx<'_>, mono_now: u64) -> Result<(), TransportError> {
+        if !ctx.has_policy_report || self.session_upload_paused {
+            return Ok(());
+        }
+
+        if let Some(inflight) = &self.in_flight_report {
+            let elapsed = mono_now.saturating_sub(inflight.sent_mono_ms);
+            if elapsed < ctx.ack_timeout_ms.max(1) {
+                return Ok(());
+            }
+            // Timed out waiting for `policy.report_ack`: clear and retransmit the head report.
+            self.in_flight_report = None;
+        }
+
+        let Some(report) = ctx.store.policy_store().next_queued_report().cloned() else {
+            return Ok(());
+        };
+
+        let seq = *ctx.send_seq;
+        let framed = Framed { seq, re: None, frame: AgentFrame::PolicyReport(Box::new(report.clone())) };
+        let Ok(bytes) = framed.encode(ctx.limits) else {
+            // A report that cannot encode inside negotiated limits cannot be sent; drop it to prevent
+            // head-of-line blocking (`PR-140`, `PR-174`).
+            let _ = ctx.store.policy_store_mut().remove_queued_report(
+                ctx.driver.storage(),
+                &report.family,
+                report.sequence,
+                ctx.driver.rng(),
+            );
+            return Ok(());
+        };
+        *ctx.send_seq = seq.saturating_add(1);
+        ctx.session.send_text(&bytes, ctx.driver.rng())?;
+        self.in_flight_report = Some(InFlightPolicyReport {
+            frame_seq: seq,
+            family: report.family,
+            sequence: report.sequence,
+            report_id: report.report_id,
+            sent_mono_ms: mono_now,
+        });
+        Ok(())
+    }
+
+    /// Processes a `policy.report_ack` frame from the server (`PR-174`) and flushes the next queued report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if flushing the next queued report fails on the socket.
+    pub fn on_policy_report_ack(
+        &mut self,
+        ctx: &mut PolicySessionCtx<'_>,
+        ack: PolicyReportAck,
+        re: Option<u64>,
+        mono_now: u64,
+    ) -> Result<(), TransportError> {
+        // Clear matching in-flight tracker if this ack matches our current in-flight report.
+        if let Some(inflight) = &self.in_flight_report
+            && (re == Some(inflight.frame_seq) || (inflight.family == ack.family && inflight.sequence == ack.sequence))
+        {
+            self.in_flight_report = None;
+        }
+
+        match ack.status {
+            PolicyReportAckStatus::Accepted | PolicyReportAckStatus::Duplicate => {
+                if let Err(StoreError::Storage(se)) = ctx.store.policy_store_mut().remove_queued_report(
+                    ctx.driver.storage(),
+                    &ack.family,
+                    ack.sequence,
+                    ctx.driver.rng(),
+                ) {
+                    ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                }
+                ctx.driver.log().record(LogEvent::PolicyReportDelivered {
+                    family: ack.family,
+                    sequence: ack.sequence,
+                    duplicate: ack.status == PolicyReportAckStatus::Duplicate,
+                });
+            }
+            PolicyReportAckStatus::Stale => {
+                if let Some(accepted_seq) = ack.accepted_sequence {
+                    match ctx.store.policy_store_mut().apply_stale_ack(
+                        ctx.driver.storage(),
+                        &ack.family,
+                        accepted_seq,
+                        ctx.driver.rng(),
+                    ) {
+                        Ok(queue_now_empty) => {
+                            ctx.driver.log().record(LogEvent::PolicyReportStale {
+                                family: ack.family,
+                                accepted_sequence: accepted_seq,
+                            });
+                            if queue_now_empty && ctx.store.policy().is_some() {
+                                // `PR-174` item 5: trigger an immediate fresh cycle so the server gets current
+                                // post-reset state without waiting a full drift interval.
+                                self.trigger_immediate(mono_now);
+                            }
+                        }
+                        Err(StoreError::Storage(se)) => {
+                            ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            PolicyReportAckStatus::Rejected => {
+                let reason = ack.reason.unwrap_or(PolicyReportRejectReason::InvalidReport);
+                ctx.driver.log().record(LogEvent::PolicyReportRejected {
+                    family: ack.family.clone(),
+                    sequence: ack.sequence,
+                    reason,
+                });
+                match reason {
+                    PolicyReportRejectReason::ArchivedTenant => {
+                        // Retain report and back off uploads for this session (`PR-174` item 6).
+                        self.session_upload_paused = true;
+                    }
+                    PolicyReportRejectReason::UnsupportedFamily
+                    | PolicyReportRejectReason::UnsupportedSchema
+                    | PolicyReportRejectReason::InvalidReport => {
+                        // Drop permanently rejected report so it cannot head-of-line block newer reports
+                        // or trigger `PR-118` disconnect (`PR-174` item 6).
+                        if let Err(StoreError::Storage(se)) = ctx.store.policy_store_mut().remove_queued_report(
+                            ctx.driver.storage(),
+                            &ack.family,
+                            ack.sequence,
+                            ctx.driver.rng(),
+                        ) {
+                            ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.flush_reports(ctx, mono_now)
+    }
+
+    /// Handles a server `error` frame referencing an in-flight `policy.report` (`PR-118`, `PR-174` item 6).
+    pub fn on_server_error(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore, code: &str, re: Option<u64>) {
+        let Some(re_seq) = re else {
+            return;
+        };
+        let Some(inflight) = self.in_flight_report.as_ref() else {
+            return;
+        };
+        if inflight.frame_seq != re_seq {
+            return;
+        }
+        let inflight = self.in_flight_report.take();
+        if let Some(item) = inflight {
+            if code == ErrorFrame::INVALID {
+                let _ = store.policy_store_mut().remove_queued_report(
+                    driver.storage(),
+                    &item.family,
+                    item.sequence,
+                    driver.rng(),
+                );
+            } else {
+                // Transient `internal` or `not_allowed`: keep queued and pause uploads for this session.
+                self.session_upload_paused = true;
+            }
+        }
+    }
+}
+
+fn current_utc_and_source(
+    driver: &dyn AgentDriver,
+    time_estimator: &ServerTimeEstimator,
+    mono_now: u64,
+) -> (i64, InventoryTimeSource) {
+    if let Some(server_ms) = time_estimator.estimate_ms(mono_now) {
+        (i64::try_from(server_ms).unwrap_or(MAX_INT).min(MAX_INT), InventoryTimeSource::ServerEstimate)
+    } else {
+        let wall_ms = driver.wall_clock().unix_ms();
+        (i64::try_from(wall_ms).unwrap_or(MAX_INT).min(MAX_INT), InventoryTimeSource::DeviceWallClock)
+    }
+}
+
+fn random_id(rng: &dyn RandomSource) -> Id {
+    let mut bytes = [0u8; 16];
+    let _ = rng.fill_bytes(&mut bytes);
+    // Set UUIDv4 variant/version bits cleanly.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Id::from_bytes(bytes)
+}

@@ -10,6 +10,7 @@ mod defender_integration;
 mod defender_observe;
 mod inventory_delivery;
 mod journal_and_grant;
+mod offline_policy;
 mod pki;
 mod real_server;
 mod transport;

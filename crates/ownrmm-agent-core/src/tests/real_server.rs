@@ -1182,12 +1182,20 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn make_verified_policy_for(device_id: &Id, version: u64, marker: &str) -> VerifiedPolicy {
-    let doc = format!(
-        "{{\"device_id\":\"{device_id}\",\"format\":1,\"marker\":\"{marker}\",\"schemas\":{{\"defender\":\"1.0\"}}}}"
-    )
-    .into_bytes();
-    let sha256 = Sha256Hex::of(&doc);
-    let ps = PolicySet { version, sha256, document: Bytes(doc) };
+    use ownrmm_policy::{DefenderCompileInput, DefenderLayer, compile_defender};
+    use ownrmm_proto::policy::{DefenderPolicyDocument, SetOverride};
+
+    let mut input = DefenderCompileInput::new(device_id.clone());
+    input.layers.push(DefenderLayer::global(
+        Id::from_bytes([0x55; 16]),
+        1,
+        DefenderPolicyDocument {
+            exclusion_paths: Some(SetOverride::unlocked([format!(r"C:\Marker\{marker}")])),
+            ..Default::default()
+        },
+    ));
+    let compiled = compile_defender(&input).expect("compile defender policy");
+    let ps = compiled.to_policy_set(version);
     let schemas = BTreeMap::from([("defender".to_owned(), 1u16)]);
     validate_policy_set(&ps, Some(device_id), &schemas, ownrmm_proto::limits::POLICY_BYTES).expect("valid policy")
 }
@@ -1352,10 +1360,13 @@ fn p1_5_tm_1_real_server_identity_enrollment_handshake_jobs_revocation_and_reenr
         matches!(agent1.store().identity(), IdentityState::Enrolled { device_id, revoked: true, .. } if device_id == &did1),
         "agent1 must persist revoked=true identity"
     );
+    let server_builtin_sha = ownrmm_policy::compile_defender(&ownrmm_policy::DefenderCompileInput::new(did1.clone()))
+        .expect("compile server builtin policy for did1")
+        .sha256;
     assert_eq!(
         agent1.store().policy().map(|p| p.sha256),
-        Some(policy1.sha256),
-        "PR-112: last verified policy kept intact on revocation"
+        Some(server_builtin_sha),
+        "PR-112: last verified policy (delivered by real ownrmm-server) kept intact on revocation"
     );
     assert!(driver1.inner.log.events().iter().any(|e| matches!(e, LogEvent::DeviceRevoked)));
 
@@ -1640,8 +1651,10 @@ fn p1_5_q_55_local_reset_and_tm_52_six_month_resume_with_changed_zone_stale_sche
         // Offer a stale/unsupported schema (`defender: 99.0`), followed by a backward server time `heartbeat.ack`,
         // followed by a job offer that MUST NOT start while the clock is unanchored!
         let base_ms: u64 = 1_780_000_000_000;
-        let bad_schema_doc =
-            format!("{{\"device_id\":\"{dev}\",\"format\":1,\"schemas\":{{\"defender\":\"99.0\"}}}}").into_bytes();
+        let bad_schema_doc = format!(
+            "{{\"device_id\":\"{dev}\",\"families\":{{\"defender\":{{\"schema_version\":\"99.0\",\"settings\":{{}}}}}},\"format_version\":1,\"sources\":[{{\"family\":\"defender\",\"level\":\"builtin\",\"policy_version\":1}}]}}"
+        )
+        .into_bytes();
         let bad_policy =
             PolicySet { version: 2, sha256: Sha256Hex::of(&bad_schema_doc), document: Bytes(bad_schema_doc) };
         let offer = FullOffer {

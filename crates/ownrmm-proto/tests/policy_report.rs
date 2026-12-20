@@ -321,7 +321,10 @@ fn pr_173_pr_174_state_invariants_and_defender_v1_0_keys() {
     assert!(!is_valid_defender_v1_0_setting_key("asr_rules"));
     assert!(!is_valid_defender_v1_0_setting_key("asr_rule_exclusions"));
     assert!(!is_valid_defender_v1_0_setting_key("asr_rules.00000000-0000-0000-0000-000000000000"));
-    assert_eq!(DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS.len(), 21);
+    assert_eq!(DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS.len(), 22);
+    assert!(is_valid_defender_v1_0_setting_key("remove_unlisted_exclusions"));
+    assert!(is_valid_defender_v1_0_setting_key("enforcement_mode"));
+    assert!(!is_valid_defender_v1_0_setting_key("maps_reporting"));
     for key in DEFENDER_V1_0_SCALAR_AND_SET_SETTINGS {
         assert!(is_valid_defender_v1_0_setting_key(key));
     }

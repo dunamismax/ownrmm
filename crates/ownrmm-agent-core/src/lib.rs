@@ -10,6 +10,7 @@ pub mod inventory;
 pub mod jobs;
 pub mod journal;
 pub mod os;
+pub mod policy_engine;
 pub mod retry;
 pub mod sim;
 pub mod store;

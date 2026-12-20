@@ -253,6 +253,8 @@ pub struct DefenderApplicability {
     pub remove_unlisted_exclusions: Applicability,
     /// `server_primary_antivirus`.
     pub server_primary_antivirus: Applicability,
+    /// `enforcement_mode` (`DF-64`).
+    pub enforcement_mode: Applicability,
     /// `expect_tamper_protection`.
     pub expect_tamper_protection: Applicability,
     /// `signature_max_age_hours`.
@@ -368,6 +370,7 @@ pub fn evaluate_defender_applicability(
         exclusion_ip_addresses: set_param("ExclusionIpAddress"),
         remove_unlisted_exclusions: scalar(settings.remove_unlisted_exclusions.value.as_known().is_some(), None),
         server_primary_antivirus,
+        enforcement_mode: scalar(settings.enforcement_mode.value.as_known().is_some(), None),
         expect_tamper_protection: scalar(settings.expect_tamper_protection.value.as_known().is_some(), None),
         signature_max_age_hours: scalar(settings.signature_max_age_hours.value.as_known().is_some(), None),
         drift_interval_minutes: scalar(settings.drift_interval_minutes.value.as_known().is_some(), None),
@@ -417,6 +420,7 @@ fn all_not_applicable(settings: &CompiledDefenderSettings, reason: &NotApplicabl
         exclusion_ip_addresses: na(),
         remove_unlisted_exclusions: na(),
         server_primary_antivirus: na(),
+        enforcement_mode: na(),
         expect_tamper_protection: na(),
         signature_max_age_hours: na(),
         drift_interval_minutes: na(),

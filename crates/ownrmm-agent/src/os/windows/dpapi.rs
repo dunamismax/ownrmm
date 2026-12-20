@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use ownrmm_agent_core::clock::{OsRandom, RandomSource};
-use ownrmm_agent_core::os::{KeyCustody, KeySlot, StorageError};
+use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, StorageError};
 use ownrmm_proto::encoding::hex_encode;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -38,10 +38,15 @@ use super::handle::{OwnedHandle, OwnedLocalAlloc, OwnedSecretLocalAlloc, path_to
 
 /// Maximum DPAPI ciphertext blob size accepted for a 32-byte Ed25519 seed (`16 KiB`).
 const MAX_DPAPI_BLOB_BYTES: usize = 16 * 1024;
+/// Maximum DPAPI ciphertext blob size accepted for a sealed policy cache record (`1.5 MiB` headroom over 1 MiB
+/// `MAX_POLICY_RECORD_BYTES`, `DF-55`, `PR-92`).
+const MAX_POLICY_DPAPI_BLOB_BYTES: usize = 1536 * 1024;
 
-/// Slot-specific domain-separation entropy so Pending and Active DPAPI blobs cannot be substituted.
+/// Slot-specific domain-separation entropy so Pending, Active, and Policy Cache DPAPI blobs cannot be substituted.
 const ENTROPY_ACTIVE: &[u8] = b"ownrmm.v1.device-key.active\0";
 const ENTROPY_PENDING: &[u8] = b"ownrmm.v1.device-key.pending\0";
+const ENTROPY_POLICY_CACHE: &[u8] = b"ownrmm.v1.policy-cache\0";
+const POLICY_CACHE_FILENAME: &str = "policy.cache.dpapi";
 
 fn slot_filename(slot: KeySlot) -> &'static str {
     match slot {
@@ -116,10 +121,16 @@ impl WindowsDpapiKeyCustody {
         Ok(Self { keys_dir, sddl, policy: AclPolicy::CurrentUserOnlyForTest, check_ancestors_admin_only: false })
     }
 
-    /// Directory holding the protected DPAPI key files.
+    /// Directory holding the protected DPAPI key and policy cache files.
     #[must_use]
     pub fn keys_dir(&self) -> &Path {
         &self.keys_dir
+    }
+
+    /// Full path to the DPAPI-protected compiled policy cache file (`DF-55`).
+    #[must_use]
+    pub fn policy_cache_path(&self) -> PathBuf {
+        self.keys_dir.join(POLICY_CACHE_FILENAME)
     }
 
     fn slot_path(&self, slot: KeySlot) -> PathBuf {
@@ -131,87 +142,10 @@ impl WindowsDpapiKeyCustody {
         super::acl::verify_path_custody(&self.keys_dir, self.policy, self.check_ancestors_admin_only)
             .map_err(map_custody_to_storage)
     }
-}
 
-/// Encrypts `plaintext` using current-account DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`, never `LOCAL_MACHINE`)
-/// with domain-separated `entropy`.
-pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, StorageError> {
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(plaintext.len()).map_err(|_| StorageError::TooLarge)?,
-        pbData: plaintext.as_ptr().cast_mut(),
-    };
-    let entropy_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(entropy.len()).map_err(|_| StorageError::InvalidPath)?,
-        pbData: entropy.as_ptr().cast_mut(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
-
-    // SAFETY: `in_blob` and `entropy_blob` reference valid slices for the duration of the call; `out_blob`
-    // receives a `LocalAlloc` buffer wrapped immediately in `OwnedLocalAlloc`.
-    let ok = unsafe {
-        CryptProtectData(
-            &in_blob,
-            ptr::null(),
-            &entropy_blob,
-            ptr::null(),
-            ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    };
-    if ok == 0 {
-        return Err(StorageError::PermissionDenied);
-    }
-    let guard = OwnedLocalAlloc::new(out_blob.pbData.cast::<c_void>()).ok_or(StorageError::PermissionDenied)?;
-    let len = out_blob.cbData as usize;
-    if len == 0 || len > MAX_DPAPI_BLOB_BYTES {
-        return Err(StorageError::TooLarge);
-    }
-    // SAFETY: `guard.as_ptr()` is valid for `len` bytes.
-    let protected = unsafe { std::slice::from_raw_parts(guard.as_ptr().cast::<u8>(), len) }.to_vec();
-    Ok(protected)
-}
-
-/// Decrypts `ciphertext` using current-account DPAPI with domain-separated `entropy`, returning an
-/// [`OwnedSecretLocalAlloc`] that zeroes plaintext memory before calling `LocalFree`.
-pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<OwnedSecretLocalAlloc, StorageError> {
-    if ciphertext.is_empty() || ciphertext.len() > MAX_DPAPI_BLOB_BYTES {
-        return Err(StorageError::TooLarge);
-    }
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ciphertext.len()).map_err(|_| StorageError::TooLarge)?,
-        pbData: ciphertext.as_ptr().cast_mut(),
-    };
-    let entropy_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(entropy.len()).map_err(|_| StorageError::InvalidPath)?,
-        pbData: entropy.as_ptr().cast_mut(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
-
-    // SAFETY: `in_blob` and `entropy_blob` are valid for the call; `out_blob.pbData` is freed and zeroized
-    // by `OwnedSecretLocalAlloc`.
-    let ok = unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            ptr::null_mut(),
-            &entropy_blob,
-            ptr::null(),
-            ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    };
-    if ok == 0 {
-        return Err(StorageError::PermissionDenied);
-    }
-    OwnedSecretLocalAlloc::new(out_blob.pbData, out_blob.cbData as usize).ok_or(StorageError::PermissionDenied)
-}
-
-impl KeyCustody for WindowsDpapiKeyCustody {
-    fn load_seed(&self, slot: KeySlot) -> Result<Option<[u8; 32]>, StorageError> {
+    fn read_protected_file(&self, path: &Path, max_blob_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
         self.verify_dir()?;
-        let path = self.slot_path(slot);
-        let wide = path_to_wide_null(&path).map_err(|_| StorageError::InvalidPath)?;
+        let wide = path_to_wide_null(path).map_err(|_| StorageError::InvalidPath)?;
 
         // SAFETY: `FILE_FLAG_OPEN_REPARSE_POINT` prevents traversing any symlink/reparse point; `READ_CONTROL`
         // allows immediate handle-based ACL verification before reading a single byte.
@@ -259,35 +193,30 @@ impl KeyCustody for WindowsDpapiKeyCustody {
             if read_n == 0 {
                 break;
             }
-            if blob.len().saturating_add(read_n as usize) > MAX_DPAPI_BLOB_BYTES {
+            if blob.len().saturating_add(read_n as usize) > max_blob_bytes {
                 return Err(StorageError::TooLarge);
             }
             blob.extend_from_slice(&chunk[..read_n as usize]);
         }
-        drop(handle);
-
-        let secret = dpapi_unprotect(&blob, slot_entropy(slot))?;
-        let plain = secret.as_slice();
-        if plain.len() != 32 {
-            return Err(StorageError::PermissionDenied);
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(plain);
-        Ok(Some(seed))
+        Ok(Some(blob))
     }
 
-    fn store_seed(&self, slot: KeySlot, seed: &[u8; 32]) -> Result<(), StorageError> {
+    fn write_protected_file(
+        &self,
+        filename: &str,
+        dst_path: &Path,
+        protected: &[u8],
+        rng: &dyn RandomSource,
+    ) -> Result<(), StorageError> {
         self.verify_dir()?;
-        let protected = dpapi_protect(seed, slot_entropy(slot))?;
         let sd = OwnedSecurityDescriptor::from_sddl(&self.sddl).map_err(map_custody_to_storage)?;
         let sa = sd.security_attributes();
 
         let mut suffix = [0u8; 8];
-        OsRandom.fill_bytes(&mut suffix).map_err(|_| StorageError::Io(std::io::ErrorKind::Other))?;
-        let tmp_path = self.keys_dir.join(format!("{}.tmp.{}", slot_filename(slot), hex_encode(&suffix)));
-        let dst_path = self.slot_path(slot);
+        rng.fill_bytes(&mut suffix).map_err(|_| StorageError::Io(std::io::ErrorKind::Other))?;
+        let tmp_path = self.keys_dir.join(format!("{filename}.tmp.{}", hex_encode(&suffix)));
         let tmp_wide = path_to_wide_null(&tmp_path).map_err(|_| StorageError::InvalidPath)?;
-        let dst_wide = path_to_wide_null(&dst_path).map_err(|_| StorageError::InvalidPath)?;
+        let dst_wide = path_to_wide_null(dst_path).map_err(|_| StorageError::InvalidPath)?;
 
         // Create temporary file directly with SYSTEM-only (or test user-only) protected DACL at creation time!
         // SAFETY: `tmp_wide` is NUL-terminated and `sa` references `sd`.
@@ -347,7 +276,7 @@ impl KeyCustody for WindowsDpapiKeyCustody {
         }
 
         // Verify target (if present) is not a reparse point before atomic replace.
-        if let Ok(existing) = super::acl::open_no_follow(&dst_path, 0) {
+        if let Ok(existing) = super::acl::open_no_follow(dst_path, 0) {
             let is_rp = handle_is_reparse_point(existing.raw()).map_err(map_custody_to_storage)?;
             drop(existing);
             if is_rp {
@@ -374,13 +303,11 @@ impl KeyCustody for WindowsDpapiKeyCustody {
         Ok(())
     }
 
-    fn erase_seed(&self, slot: KeySlot) -> Result<(), StorageError> {
+    fn erase_protected_file(&self, path: &Path) -> Result<(), StorageError> {
         self.verify_dir()?;
-        let path = self.slot_path(slot);
-        verify_ancestors(&path, self.check_ancestors_admin_only).map_err(map_custody_to_storage)?;
+        verify_ancestors(path, self.check_ancestors_admin_only).map_err(map_custody_to_storage)?;
 
-        // Overwrite with zeroes before deletion (best effort) after confirming it is not a reparse point.
-        let wide = path_to_wide_null(&path).map_err(|_| StorageError::InvalidPath)?;
+        let wide = path_to_wide_null(path).map_err(|_| StorageError::InvalidPath)?;
         // SAFETY: `FILE_FLAG_OPEN_REPARSE_POINT` prevents following a symlink on erase.
         let raw = unsafe {
             CreateFileW(
@@ -422,5 +349,146 @@ impl KeyCustody for WindowsDpapiKeyCustody {
             }
         }
         Ok(())
+    }
+}
+
+/// Encrypts `plaintext` using current-account DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`, never `LOCAL_MACHINE`)
+/// with domain-separated `entropy`, capped to `MAX_DPAPI_BLOB_BYTES` (for device key seeds).
+pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, StorageError> {
+    dpapi_protect_bounded(plaintext, entropy, MAX_DPAPI_BLOB_BYTES)
+}
+
+/// Encrypts `plaintext` using current-account DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`, never `LOCAL_MACHINE`)
+/// with domain-separated `entropy`, rejecting ciphertext exceeding `max_blob_bytes`.
+pub fn dpapi_protect_bounded(plaintext: &[u8], entropy: &[u8], max_blob_bytes: usize) -> Result<Vec<u8>, StorageError> {
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(plaintext.len()).map_err(|_| StorageError::TooLarge)?,
+        pbData: plaintext.as_ptr().cast_mut(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(entropy.len()).map_err(|_| StorageError::InvalidPath)?,
+        pbData: entropy.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
+
+    // SAFETY: `in_blob` and `entropy_blob` reference valid slices for the duration of the call; `out_blob`
+    // receives a `LocalAlloc` buffer wrapped immediately in `OwnedLocalAlloc`.
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            ptr::null(),
+            &entropy_blob,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 {
+        return Err(StorageError::PermissionDenied);
+    }
+    let guard = OwnedLocalAlloc::new(out_blob.pbData.cast::<c_void>()).ok_or(StorageError::PermissionDenied)?;
+    let len = out_blob.cbData as usize;
+    if len == 0 || len > max_blob_bytes {
+        return Err(StorageError::TooLarge);
+    }
+    // SAFETY: `guard.as_ptr()` is valid for `len` bytes.
+    let protected = unsafe { std::slice::from_raw_parts(guard.as_ptr().cast::<u8>(), len) }.to_vec();
+    Ok(protected)
+}
+
+/// Decrypts `ciphertext` using current-account DPAPI with domain-separated `entropy`, returning an
+/// [`OwnedSecretLocalAlloc`] that zeroes plaintext memory before calling `LocalFree` (16 KiB cap for keys).
+pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<OwnedSecretLocalAlloc, StorageError> {
+    dpapi_unprotect_bounded(ciphertext, entropy, MAX_DPAPI_BLOB_BYTES)
+}
+
+/// Decrypts `ciphertext` using current-account DPAPI with domain-separated `entropy`, rejecting blobs larger
+/// than `max_blob_bytes`.
+pub fn dpapi_unprotect_bounded(
+    ciphertext: &[u8],
+    entropy: &[u8],
+    max_blob_bytes: usize,
+) -> Result<OwnedSecretLocalAlloc, StorageError> {
+    if ciphertext.is_empty() || ciphertext.len() > max_blob_bytes {
+        return Err(StorageError::TooLarge);
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(ciphertext.len()).map_err(|_| StorageError::TooLarge)?,
+        pbData: ciphertext.as_ptr().cast_mut(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(entropy.len()).map_err(|_| StorageError::InvalidPath)?,
+        pbData: entropy.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
+
+    // SAFETY: `in_blob` and `entropy_blob` are valid for the call; `out_blob.pbData` is freed and zeroized
+    // by `OwnedSecretLocalAlloc`.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            ptr::null_mut(),
+            &entropy_blob,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 {
+        return Err(StorageError::PermissionDenied);
+    }
+    OwnedSecretLocalAlloc::new(out_blob.pbData, out_blob.cbData as usize).ok_or(StorageError::PermissionDenied)
+}
+
+impl KeyCustody for WindowsDpapiKeyCustody {
+    fn load_seed(&self, slot: KeySlot) -> Result<Option<[u8; 32]>, StorageError> {
+        let Some(blob) = self.read_protected_file(&self.slot_path(slot), MAX_DPAPI_BLOB_BYTES)? else {
+            return Ok(None);
+        };
+        let secret = dpapi_unprotect(&blob, slot_entropy(slot))?;
+        let plain = secret.as_slice();
+        if plain.len() != 32 {
+            return Err(StorageError::PermissionDenied);
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(plain);
+        Ok(Some(seed))
+    }
+
+    fn store_seed(&self, slot: KeySlot, seed: &[u8; 32]) -> Result<(), StorageError> {
+        let protected = dpapi_protect(seed, slot_entropy(slot))?;
+        self.write_protected_file(slot_filename(slot), &self.slot_path(slot), &protected, &OsRandom)
+    }
+
+    fn erase_seed(&self, slot: KeySlot) -> Result<(), StorageError> {
+        self.erase_protected_file(&self.slot_path(slot))
+    }
+}
+
+impl PolicyCacheCustody for WindowsDpapiKeyCustody {
+    fn load_policy_record(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
+        let Some(blob) = self.read_protected_file(&self.policy_cache_path(), MAX_POLICY_DPAPI_BLOB_BYTES)? else {
+            return Ok(None);
+        };
+        let plain = dpapi_unprotect_bounded(&blob, ENTROPY_POLICY_CACHE, MAX_POLICY_DPAPI_BLOB_BYTES)?;
+        let bytes = plain.as_slice();
+        if bytes.len() > max_bytes {
+            return Err(StorageError::TooLarge);
+        }
+        Ok(Some(bytes.to_vec()))
+    }
+
+    fn store_policy_record(&self, record: &[u8], rng: &dyn RandomSource) -> Result<(), StorageError> {
+        if record.is_empty() || record.len() > MAX_POLICY_DPAPI_BLOB_BYTES {
+            return Err(StorageError::TooLarge);
+        }
+        let protected = dpapi_protect_bounded(record, ENTROPY_POLICY_CACHE, MAX_POLICY_DPAPI_BLOB_BYTES)?;
+        self.write_protected_file(POLICY_CACHE_FILENAME, &self.policy_cache_path(), &protected, rng)
+    }
+
+    fn erase_policy_record(&self) -> Result<(), StorageError> {
+        self.erase_protected_file(&self.policy_cache_path())
     }
 }

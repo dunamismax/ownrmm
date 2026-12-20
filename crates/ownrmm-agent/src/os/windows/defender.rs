@@ -561,3 +561,354 @@ fn verify_defender_family_lab(
         report_json,
     })
 }
+
+/// Phase executed by [`verify_offline_policy_lab`] (`P2.4b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflinePolicyVerifyMode {
+    /// Store compiled policy into DPAPI + `SYSTEM`-only DACL cache, verify non-admin denial, verify corrupt
+    /// incoming `policy.set` leaves good cache intact, and run one real offline `AgentLoop` enforcement cycle.
+    StoreAndCycle,
+    /// Reopen existing protected state directory (e.g. after agent restart or real OS reboot), verify cache
+    /// load and `DF-55` state recovery, and run one real offline `AgentLoop` enforcement cycle.
+    CycleOnly,
+    /// Flip one byte inside `keys\policy.cache.dpapi`, reopen `AgentLoop`, run one offline tick, and verify
+    /// the tampered cache was rejected (`policy_corrupt = true`), discarded (erased), reported with
+    /// `policy_sha256: null, settings: {}`, and NEVER applied.
+    TamperCache,
+}
+
+/// Structured output of [`verify_offline_policy_lab`] (`P2.4b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflinePolicyVerifyOutput {
+    /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Whether a verified compiled policy was loaded in `AgentStore` after opening/storing.
+    pub policy_loaded: bool,
+    /// Whether the protected DPAPI policy cache was detected as corrupt on open.
+    pub policy_corrupt: bool,
+    /// Verified cached policy SHA-256 hex (empty when no verified policy is held).
+    pub policy_sha256: Option<String>,
+    /// Whether `keys\policy.cache.dpapi` exists on disk at the end of this phase.
+    pub dpapi_file_exists: bool,
+    /// Whether a restricted non-administrator token is denied read/write access to `keys\policy.cache.dpapi`.
+    pub non_admin_denied: bool,
+    /// Whether a corrupt incoming `policy.set` was refused while leaving the good cached policy intact.
+    pub corrupt_incoming_refused: bool,
+    /// Total enforcement cycles run in this process.
+    pub enforced_count: u64,
+    /// Total queued unacknowledged `policy.report` entries persisted in `policy_reports.spool`.
+    pub queued_reports: usize,
+    /// Canonical JSON of the latest `policy.report` persisted in `DF-55` state, if any.
+    pub last_report_json: Option<String>,
+}
+
+/// Runs one `P2.4b` offline policy enforcement verification phase as `NT AUTHORITY\SYSTEM` in Session 0 on a
+/// disposable Windows lab VM using real `WindowsStorage`, real `WindowsDpapiKeyCustody` (`SDDL_SYSTEM_ONLY_KEY`
+/// + `CryptProtectData`), real `WindowsAgentDriver`, and real `AgentLoop`.
+///
+/// Requires `OWNRMM_LAB_DEFENDER_WRITE=1` and `--i-am-a-disposable-lab-vm`.
+pub fn verify_offline_policy_lab(
+    state_dir: &Path,
+    mode: OfflinePolicyVerifyMode,
+    policy_json_path: Option<&Path>,
+) -> Result<OfflinePolicyVerifyOutput, String> {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use ownrmm_agent_core::agent::{AgentLoop, AgentLoopConfig};
+    use ownrmm_agent_core::clock::OsRandom;
+    use ownrmm_agent_core::os::AgentDriver;
+    use ownrmm_agent_core::store::{IdentityState, validate_policy_set};
+    use ownrmm_proto::channel::{PolicyRefusal, PolicySet};
+    use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, Version};
+    use ownrmm_proto::limits::POLICY_BYTES;
+    use ownrmm_proto::policy::{
+        ASR_RULES, CLOUD_EXTENDED_TIMEOUT_BUILTIN_S, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily,
+        CompiledPolicyDocument, DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0,
+        DRIFT_INTERVAL_BUILTIN_MINUTES, DefenderPolicyDocument, EnforcementMode, MergedScalar, MergedSet,
+        POLICY_DOCUMENT_FORMAT_V1, PolicySource, PolicyValue, ProtectionMode, ProvenanceSource,
+        SIGNATURE_MAX_AGE_BUILTIN_HOURS, SampleSubmission, ServerPrimaryAntivirus, Toggle,
+    };
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+
+    use super::acl::{AclPolicy, SDDL_STATE_DIR, ensure_protected_dir};
+    use super::dpapi::WindowsDpapiKeyCustody;
+    use super::driver::{ServiceSignal, WindowsAgentDriver};
+    use super::inspect::verify_non_admin_denied;
+    use super::storage::WindowsStorage;
+
+    if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+        return Err("refusing to run verify-offline-policy without OWNRMM_LAB_DEFENDER_WRITE=1 on a disposable lab VM"
+            .to_owned());
+    }
+
+    let running_as_system = is_current_process_local_system().unwrap_or(false);
+    let session_id = process_session_id(current_pid()).unwrap_or(u32::MAX);
+    if !running_as_system || session_id != 0 {
+        return Err(format!(
+            "verify-offline-policy requires NT AUTHORITY\\SYSTEM in Session 0 (got system={running_as_system}, session={session_id})"
+        ));
+    }
+
+    let storage = WindowsStorage::for_service(state_dir.to_path_buf())
+        .map_err(|e| format!("WindowsStorage::for_service failed: {e}"))?;
+    ensure_protected_dir(&state_dir.join("logs"), SDDL_STATE_DIR, AclPolicy::ProtectedState, true)
+        .map_err(|e| format!("logs dir custody failed: {e}"))?;
+    let keys = WindowsDpapiKeyCustody::for_service(state_dir.join("keys"))
+        .map_err(|e| format!("WindowsDpapiKeyCustody::for_service failed: {e}"))?;
+    let dpapi_path = keys.policy_cache_path();
+
+    // Tamper phase flips one ciphertext byte in `keys\policy.cache.dpapi` BEFORE opening `AgentLoop`.
+    if mode == OfflinePolicyVerifyMode::TamperCache {
+        let mut raw = fs::read(&dpapi_path)
+            .map_err(|e| format!("cannot read {} before tamper test: {e}", dpapi_path.display()))?;
+        if raw.len() < 16 {
+            return Err("DPAPI policy cache unexpectedly tiny before tamper test".to_owned());
+        }
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xff;
+        fs::write(&dpapi_path, &raw).map_err(|e| format!("cannot write tampered DPAPI policy cache: {e}"))?;
+    }
+
+    let signal = Arc::new(ServiceSignal::new().map_err(|e| format!("ServiceSignal::new failed: {e}"))?);
+    let mut driver = WindowsAgentDriver::new(
+        storage,
+        keys,
+        state_dir.join("logs").join("agent.log"),
+        state_dir.join("enroll.token"),
+        signal,
+    );
+
+    let mut cfg = AgentLoopConfig::new("offline-lab.invalid", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0; // Immediate offline cycle in lab verification.
+    let mut agent = AgentLoop::open(cfg, &driver).map_err(|e| format!("AgentLoop::open failed: {e}"))?;
+    let policy_corrupt_on_open = agent.policy_engine().is_corrupt_cache_report_pending();
+
+    let lab_device_id = Id::parse("00000000-0000-0000-0000-0000000024bb").map_err(|e| format!("lab device id: {e}"))?;
+    let mut non_admin_denied = false;
+    let mut corrupt_incoming_refused = false;
+
+    if mode == OfflinePolicyVerifyMode::StoreAndCycle {
+        // Ensure synthetic enrolled identity matches the compiled policy's target device_id.
+        if agent.store().identity().device_id() != Some(&lab_device_id) {
+            agent
+                .store_mut()
+                .save_identity(
+                    driver.storage(),
+                    IdentityState::Enrolled {
+                        device_id: lab_device_id.clone(),
+                        public_key: [0x24; 32],
+                        revoked: false,
+                        pending_reenroll: None,
+                    },
+                    &OsRandom,
+                )
+                .map_err(|e| format!("save_identity failed: {e}"))?;
+        }
+
+        let doc = match policy_json_path {
+            Some(p) => {
+                let bytes = fs::read(p).map_err(|e| format!("read --policy-json: {e}"))?;
+                DefenderPolicyDocument::decode(&bytes).map_err(|e| format!("decode --policy-json: {e}"))?
+            }
+            None => DefenderPolicyDocument::default(),
+        };
+        let builtin = ProvenanceSource::builtin(DEFENDER_BUILTIN_VERSION);
+        let tenant = ProvenanceSource::tenant(&Id::from_bytes([0x24; 16]), Id::from_bytes([0x4b; 16]), 1);
+        fn lab_scalar<T>(
+            builtin_src: &ProvenanceSource,
+            tenant_src: &ProvenanceSource,
+            builtin_val: T,
+            override_val: Option<T>,
+        ) -> MergedScalar<PolicyValue<T>> {
+            match override_val {
+                Some(v) => MergedScalar {
+                    value: PolicyValue::Known(v),
+                    source: tenant_src.clone(),
+                    lock: None,
+                    refused: Vec::new(),
+                },
+                None => MergedScalar {
+                    value: PolicyValue::Known(builtin_val),
+                    source: builtin_src.clone(),
+                    lock: None,
+                    refused: Vec::new(),
+                },
+            }
+        }
+        let mut asr_rules = BTreeMap::new();
+        for rule in ASR_RULES {
+            let guid = Id::parse(rule.guid).map_err(|e| format!("builtin ASR GUID: {e}"))?;
+            let override_mode = doc.asr_rules.get(&guid).map(|entry| entry.value);
+            asr_rules.insert(guid, lab_scalar(&builtin, &tenant, rule.builtin_mode, override_mode));
+        }
+        let settings = CompiledDefenderSettings {
+            realtime_protection: lab_scalar(
+                &builtin,
+                &tenant,
+                Toggle::On,
+                doc.realtime_protection.as_ref().map(|e| e.value),
+            ),
+            behavior_monitoring: lab_scalar(
+                &builtin,
+                &tenant,
+                Toggle::On,
+                doc.behavior_monitoring.as_ref().map(|e| e.value),
+            ),
+            ioav_protection: lab_scalar(&builtin, &tenant, Toggle::On, doc.ioav_protection.as_ref().map(|e| e.value)),
+            script_scanning: lab_scalar(&builtin, &tenant, Toggle::On, doc.script_scanning.as_ref().map(|e| e.value)),
+            network_protection: lab_scalar(
+                &builtin,
+                &tenant,
+                ProtectionMode::Block,
+                doc.network_protection.as_ref().map(|e| e.value),
+            ),
+            pua_protection: lab_scalar(
+                &builtin,
+                &tenant,
+                ProtectionMode::Block,
+                doc.pua_protection.as_ref().map(|e| e.value),
+            ),
+            cloud_protection: lab_scalar(&builtin, &tenant, Toggle::On, doc.cloud_protection.as_ref().map(|e| e.value)),
+            block_at_first_sight: lab_scalar(
+                &builtin,
+                &tenant,
+                Toggle::On,
+                doc.block_at_first_sight.as_ref().map(|e| e.value),
+            ),
+            sample_submission: lab_scalar(
+                &builtin,
+                &tenant,
+                SampleSubmission::Safe,
+                doc.sample_submission.as_ref().map(|e| e.value),
+            ),
+            cloud_block_level: lab_scalar(
+                &builtin,
+                &tenant,
+                CloudBlockLevel::High,
+                doc.cloud_block_level.as_ref().map(|e| e.value),
+            ),
+            cloud_extended_timeout_s: lab_scalar(
+                &builtin,
+                &tenant,
+                CLOUD_EXTENDED_TIMEOUT_BUILTIN_S,
+                doc.cloud_extended_timeout_s.as_ref().map(|e| e.value),
+            ),
+            asr_rules,
+            asr_exclusions: MergedSet::default(),
+            asr_rule_exclusions: BTreeMap::new(),
+            exclusion_paths: MergedSet::default(),
+            exclusion_extensions: MergedSet::default(),
+            exclusion_processes: MergedSet::default(),
+            exclusion_ip_addresses: MergedSet::default(),
+            remove_unlisted_exclusions: lab_scalar(
+                &builtin,
+                &tenant,
+                Toggle::Off,
+                doc.remove_unlisted_exclusions.as_ref().map(|e| e.value),
+            ),
+            server_primary_antivirus: lab_scalar(
+                &builtin,
+                &tenant,
+                ServerPrimaryAntivirus::Undeclared,
+                doc.server_primary_antivirus.as_ref().map(|e| e.value),
+            ),
+            enforcement_mode: lab_scalar(
+                &builtin,
+                &tenant,
+                EnforcementMode::Enforce,
+                doc.enforcement_mode.as_ref().map(|e| e.value),
+            ),
+            expect_tamper_protection: lab_scalar(
+                &builtin,
+                &tenant,
+                Toggle::On,
+                doc.expect_tamper_protection.as_ref().map(|e| e.value),
+            ),
+            signature_max_age_hours: lab_scalar(
+                &builtin,
+                &tenant,
+                SIGNATURE_MAX_AGE_BUILTIN_HOURS,
+                doc.signature_max_age_hours.as_ref().map(|e| e.value),
+            ),
+            drift_interval_minutes: lab_scalar(
+                &builtin,
+                &tenant,
+                DRIFT_INTERVAL_BUILTIN_MINUTES,
+                doc.drift_interval_minutes.as_ref().map(|e| e.value),
+            ),
+            unknown_settings: BTreeMap::new(),
+        };
+        let mut families = BTreeMap::new();
+        families.insert(
+            DEFENDER_FAMILY.to_owned(),
+            CompiledFamily::Defender { schema_version: DEFENDER_SCHEMA_V1_0, settings: Box::new(settings) },
+        );
+        let compiled_doc = CompiledPolicyDocument {
+            format_version: POLICY_DOCUMENT_FORMAT_V1,
+            device_id: lab_device_id.clone(),
+            sources: vec![
+                PolicySource { family: DEFENDER_FAMILY.to_owned(), provenance: builtin },
+                PolicySource { family: DEFENDER_FAMILY.to_owned(), provenance: tenant },
+            ],
+            families,
+        };
+        let policy_set = compiled_doc.to_policy_set(1).map_err(|e| format!("to_policy_set failed: {e}"))?;
+        let canonical_bytes = policy_set.document.0.clone();
+        let schemas = driver.policy_schemas();
+        let verified = validate_policy_set(&policy_set, Some(&lab_device_id), &schemas, POLICY_BYTES)
+            .map_err(|e| format!("validate_policy_set failed: {e:?}"))?;
+        let good_sha = verified.sha256;
+
+        let custody = driver.policy_cache().ok_or_else(|| "missing Windows policy_cache custody".to_owned())?;
+        agent
+            .store_mut()
+            .save_policy_with_custody(custody, verified, &OsRandom)
+            .map_err(|e| format!("save_policy_with_custody failed: {e}"))?;
+
+        // Verify restricted non-admin token is denied BOTH read and write access to `keys\policy.cache.dpapi`!
+        let read_denied = verify_non_admin_denied(&dpapi_path, GENERIC_READ)
+            .map_err(|e| format!("verify_non_admin_denied(READ) failed: {e}"))?;
+        let write_denied = verify_non_admin_denied(&dpapi_path, GENERIC_WRITE)
+            .map_err(|e| format!("verify_non_admin_denied(WRITE) failed: {e}"))?;
+        non_admin_denied = read_denied && write_denied;
+
+        // Verify a corrupt incoming `policy.set` (hash mismatch AND invalid JSON) is refused and leaves the good
+        // DPAPI-cached policy intact on disk and in memory (`PR-93`, `DF-55`)!
+        let mut bad_bytes = canonical_bytes;
+        bad_bytes[0] = b'X';
+        let bad_hash_set = PolicySet { version: 2, sha256: good_sha, document: Bytes(bad_bytes.clone()) };
+        let bad_json_set = PolicySet { version: 3, sha256: Sha256Hex::of(&bad_bytes), document: Bytes(bad_bytes) };
+        let r1 = validate_policy_set(&bad_hash_set, Some(&lab_device_id), &schemas, POLICY_BYTES);
+        let r2 = validate_policy_set(&bad_json_set, Some(&lab_device_id), &schemas, POLICY_BYTES);
+        let still_good = agent.store().policy_sha256() == Some(good_sha)
+            && custody.load_policy_record(1024 * 1024).ok().flatten().is_some();
+        corrupt_incoming_refused =
+            r1 == Err(PolicyRefusal::HashMismatch) && r2 == Err(PolicyRefusal::Invalid) && still_good;
+    } else if dpapi_path.exists() {
+        let read_denied = verify_non_admin_denied(&dpapi_path, GENERIC_READ).unwrap_or(false);
+        let write_denied = verify_non_admin_denied(&dpapi_path, GENERIC_WRITE).unwrap_or(false);
+        non_admin_denied = read_denied && write_denied;
+    }
+
+    // Run one real offline enforcement tick (zero network connection)!
+    agent.tick_policy_offline(&mut driver);
+
+    let last_report_json = agent.store().policy_store().last_report().map(encode_report_canonical_json).transpose()?;
+
+    Ok(OfflinePolicyVerifyOutput {
+        running_as_system,
+        session_id,
+        policy_loaded: agent.store().policy().is_some(),
+        policy_corrupt: policy_corrupt_on_open,
+        policy_sha256: agent.store().policy_sha256().map(|s| s.to_string()),
+        dpapi_file_exists: dpapi_path.exists(),
+        non_admin_denied,
+        corrupt_incoming_refused,
+        enforced_count: agent.enforced_count(),
+        queued_reports: agent.store().policy_store().queued_len(),
+        last_report_json,
+    })
+}

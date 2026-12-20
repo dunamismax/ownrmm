@@ -15,12 +15,17 @@ use ownrmm_proto::encoding::{Id, Sha256Hex, b64_decode, b64_encode, hex_encode};
 use ownrmm_proto::job::{JobResult, Stream};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, POLICY_BYTES};
+use ownrmm_proto::policy::{
+    CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY, EnforcementMode, PolicyValue,
+    SchemaVersion,
+};
 use sha2::{Digest, Sha256};
 
 use crate::clock::RandomSource;
 use crate::inventory::InventoryStore;
 use crate::journal::JobJournal;
-use crate::os::{KeyCustody, KeySlot, Storage, StorageError};
+use crate::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage, StorageError};
+use crate::policy_engine::{DEFAULT_DRIFT_INTERVAL_MS, PolicyStore};
 
 /// Logical path for the atomic verified policy cache file.
 pub const POLICY_CACHE_PATH: &str = "policy.cache";
@@ -345,8 +350,40 @@ pub fn open_record(
 // Verified Policy (`PR-92` to `PR-96`, `MT-60`, `MT-61`, `TM-19`)
 // ---------------------------------------------------------------------------------------------------------
 
-/// A compiled policy document that has passed SHA-256, strict JSON, device binding, and schema major
-/// verification (`PR-92`, `PR-93`, `MT-60`, `MT-61`, `TM-19`).
+/// Adapter implementing [`PolicyCacheCustody`] over any [`Storage`] backend at [`POLICY_CACHE_PATH`].
+///
+/// Used on platforms/tests where policy cache protection relies on private storage permissions (`0600` on
+/// Unix or [`crate::sim::SimulatedStorage`] in fault-injection tests). Windows production services use
+/// `WindowsDpapiKeyCustody` (`CryptProtectData` + `SYSTEM`-only DACL).
+#[derive(Debug, Clone, Copy)]
+pub struct StoragePolicyCache<'a>(pub &'a dyn Storage);
+
+impl PolicyCacheCustody for StoragePolicyCache<'_> {
+    fn load_policy_record(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
+        match self.0.read_file(POLICY_CACHE_PATH, max_bytes) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn store_policy_record(&self, record: &[u8], rng: &dyn RandomSource) -> Result<(), StorageError> {
+        write_atomic(self.0, POLICY_CACHE_PATH, record, rng).map_err(|err| match err {
+            StoreError::Storage(se) => se,
+            _ => StorageError::Io(std::io::ErrorKind::Other),
+        })
+    }
+
+    fn erase_policy_record(&self) -> Result<(), StorageError> {
+        match self.0.remove_file(POLICY_CACHE_PATH) {
+            Ok(()) | Err(StorageError::NotFound) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// A compiled policy document that has passed SHA-256, strict canonical JSON, device binding, provenance, and
+/// schema major verification (`PR-92`, `PR-93`, `PR-168`, `PR-171`, `MT-60`, `MT-61`, `TM-19`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedPolicy {
     /// Server-assigned per-device policy version counter (outside the hashed bytes, `MT-62`).
@@ -355,45 +392,53 @@ pub struct VerifiedPolicy {
     pub sha256: Sha256Hex,
     /// Target device identifier named inside the compiled document (`MT-61`, `PR-93`).
     pub device_id: Id,
-    /// Family schema versions `(major, minor)` parsed from `schemas` (`MT-61`).
+    /// Family schema versions `(major, minor)` parsed from `families` (`PR-168`, `MT-61`).
     pub schemas: BTreeMap<String, (u16, u16)>,
-    /// Exact verified document bytes (`<= POLICY_BYTES`).
+    /// Exact verified canonical document bytes (`<= POLICY_BYTES`).
     pub document: Vec<u8>,
+    /// Decoded compiled policy document (`PR-168`, `PR-171`).
+    pub compiled: CompiledPolicyDocument,
 }
 
-fn is_valid_family_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 48
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+impl VerifiedPolicy {
+    /// Returns the compiled Defender policy `(schema_version, settings)` if present in this document.
+    #[must_use]
+    pub fn defender_policy(&self) -> Option<(SchemaVersion, &CompiledDefenderSettings)> {
+        self.compiled
+            .families
+            .get(DEFENDER_FAMILY)
+            .map(|CompiledFamily::Defender { schema_version, settings }| (*schema_version, settings.as_ref()))
+    }
+
+    /// Returns the Defender drift interval in milliseconds from `drift_interval_minutes` (`15..=60` min,
+    /// `DF-50`), falling back to 30 minutes if an unknown minor-schema value is present.
+    #[must_use]
+    pub fn defender_drift_interval_ms(&self) -> Option<u64> {
+        let (_, settings) = self.defender_policy()?;
+        let minutes = settings.drift_interval_minutes.value.as_known().copied();
+        Some(minutes.map_or(DEFAULT_DRIFT_INTERVAL_MS, |m| m.saturating_mul(60_000)))
+    }
+
+    /// Returns `true` when this compiled policy contains a Defender family in explicit observation-only mode
+    /// (`enforcement_mode != enforce`, `DF-64`, `P6.4`).
+    #[must_use]
+    pub fn is_defender_observation_only(&self) -> bool {
+        self.defender_policy().is_some_and(|(_, settings)| {
+            !matches!(settings.enforcement_mode.value, PolicyValue::Known(EnforcementMode::Enforce))
+        })
+    }
 }
 
-fn parse_schema_version(text: &str) -> Option<(u16, u16)> {
-    let (maj_s, min_s) = text.split_once('.')?;
-    if maj_s.is_empty() || min_s.is_empty() || min_s.contains('.') {
-        return None;
-    }
-    if (maj_s.len() > 1 && maj_s.starts_with('0')) || (min_s.len() > 1 && min_s.starts_with('0')) {
-        return None;
-    }
-    if !maj_s.bytes().all(|b| b.is_ascii_digit()) || !min_s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let major: u16 = maj_s.parse().ok()?;
-    let minor: u16 = min_s.parse().ok()?;
-    if major < 1 {
-        return None;
-    }
-    Some((major, minor))
-}
-
-/// Validates a `policy.set` frame against `PR-92`, `PR-93`, `MT-60`, and `MT-61`.
+/// Validates a `policy.set` frame against `PR-92`, `PR-93`, `PR-168`, `PR-171`, `MT-60`, and `MT-61`.
 ///
-/// Checks in strict order:
-/// 1. `sha256` equals `Sha256Hex::of(&document)` (`HashMismatch`),
-/// 2. `document` is within `max_policy_bytes` and parses as a strict JSON object with `format == 1`,
-///    valid `device_id` matching `expected_device_id` (if enrolled), and valid `schemas` map (`Invalid`),
-/// 3. every family in `schemas` is supported by `supported_schemas` at a major version `>= family_major`
-///    (`UnsupportedSchema`; minor versions are accepted per `MT-61` / `PR-93`).
+/// Checks in exact `PR-171` order:
+/// 1. `document.len() <= min(max_policy_bytes, POLICY_BYTES)` (`Invalid`), then `sha256` equals
+///    `Sha256Hex::of(&document)` (`HashMismatch`),
+/// 2. strict canonical JSON + `format_version == 1` envelope across all families (`Invalid` or
+///    `UnsupportedSchema` if `format_version > 1`),
+/// 3. every family is supported by `supported_schemas` at a major version `>= family_major`
+///    (`UnsupportedSchema`; newer minor versions are accepted per `MT-61` / `PR-93`),
+/// 4. family-specific settings and inner provenance validation (`Invalid`).
 ///
 /// # Errors
 ///
@@ -404,71 +449,46 @@ pub fn validate_policy_set(
     supported_schemas: &BTreeMap<String, u16>,
     max_policy_bytes: usize,
 ) -> Result<VerifiedPolicy, PolicyRefusal> {
-    if !policy_set.hash_matches() {
-        return Err(PolicyRefusal::HashMismatch);
-    }
     let cap = max_policy_bytes.min(POLICY_BYTES);
     if policy_set.document.0.len() > cap {
         return Err(PolicyRefusal::Invalid);
     }
-    let Ok(Value::Object(members)) = json::parse(&policy_set.document.0, cap) else {
-        return Err(PolicyRefusal::Invalid);
-    };
 
-    // MT-61: format version must be 1.
-    if members.get("format") != Some(&Value::Int(1)) {
-        return Err(PolicyRefusal::Invalid);
-    }
-
-    // MT-61, PR-93: document must name a valid device_id, and if this agent has a device_id it must match.
-    let Some(Value::Str(doc_device_str)) = members.get("device_id") else {
-        return Err(PolicyRefusal::Invalid);
-    };
-    let Ok(doc_device_id) = Id::parse(doc_device_str) else {
-        return Err(PolicyRefusal::Invalid);
-    };
-    if let Some(expected) = expected_device_id
-        && &doc_device_id != expected
-    {
-        return Err(PolicyRefusal::Invalid);
-    }
-
-    // MT-61: schemas map of family -> "major.minor" (at most 16 families).
-    let Some(Value::Object(schema_map)) = members.get("schemas") else {
-        return Err(PolicyRefusal::Invalid);
-    };
-    if schema_map.len() > 16 {
-        return Err(PolicyRefusal::Invalid);
-    }
-
-    let mut parsed_schemas = BTreeMap::new();
-    for (family, ver_val) in schema_map {
-        if !is_valid_family_name(family) {
-            return Err(PolicyRefusal::Invalid);
+    let resolved_device_id = if let Some(dev_id) = expected_device_id {
+        dev_id.clone()
+    } else {
+        if !policy_set.hash_matches() {
+            return Err(PolicyRefusal::HashMismatch);
         }
-        let Value::Str(ver_str) = ver_val else {
+        let Ok(Value::Object(root)) = json::parse(&policy_set.document.0, cap) else {
             return Err(PolicyRefusal::Invalid);
         };
-        let Some(ver) = parse_schema_version(ver_str) else {
+        let Some(Value::Str(dev_str)) = root.get("device_id") else {
             return Err(PolicyRefusal::Invalid);
         };
-        parsed_schemas.insert(family.clone(), ver);
-    }
+        Id::parse(dev_str).map_err(|_| PolicyRefusal::Invalid)?
+    };
 
-    // PR-93, MT-61: refuse only a family or major schema version this agent does not read.
-    for (family, &(major, _minor)) in &parsed_schemas {
-        let supported = supported_schemas.get(family).copied().is_some_and(|max_major| major <= max_major);
-        if !supported {
-            return Err(PolicyRefusal::UnsupportedSchema);
-        }
+    let compiled = CompiledPolicyDocument::decode_canonical_bytes(
+        &policy_set.document.0,
+        &policy_set.sha256,
+        &resolved_device_id,
+        supported_schemas,
+    )?;
+
+    let mut schemas = BTreeMap::new();
+    for (family_name, family) in &compiled.families {
+        let ver = family.schema_version();
+        schemas.insert(family_name.clone(), (ver.major, ver.minor));
     }
 
     Ok(VerifiedPolicy {
         version: policy_set.version,
         sha256: policy_set.sha256,
-        device_id: doc_device_id,
-        schemas: parsed_schemas,
+        device_id: compiled.device_id.clone(),
+        schemas,
         document: policy_set.document.0.clone(),
+        compiled,
     })
 }
 
@@ -940,15 +960,20 @@ pub struct StoreLoadReport {
     pub journal_corrupt: bool,
     /// Whether `inventory.cache` existed on disk but failed integrity or structural validation (`P1.6f`).
     pub inventory_corrupt: bool,
+    /// Whether `defender_state.cache` existed on disk but failed integrity or structural validation (`DF-55`).
+    pub defender_state_corrupt: bool,
+    /// Whether `policy_reports.spool` existed on disk but failed integrity or structural validation (`DF-55`).
+    pub policy_reports_corrupt: bool,
 }
 
-/// Durable offline cache for verified policy, unacknowledged job results, identity state, job journal,
-/// and inventory sync state.
+/// Durable offline cache for verified policy, `DF-55` Defender enforcement state and report spool,
+/// unacknowledged job results, identity state, job journal, and inventory sync state.
 #[derive(Debug)]
 pub struct AgentStore {
     identity: IdentityState,
     journal: JobJournal,
     policy: Option<VerifiedPolicy>,
+    policy_store: PolicyStore,
     inventory: InventoryStore,
     spool_limits: SpoolLimits,
     spool_next_seq: u64,
@@ -968,6 +993,26 @@ impl AgentStore {
     /// Returns [`StoreError::Random`] if generating a fresh `journal_id` fails.
     pub fn open(
         storage: &dyn Storage,
+        supported_schemas: &BTreeMap<String, u16>,
+        spool_limits: SpoolLimits,
+        rng: &dyn RandomSource,
+    ) -> Result<(Self, StoreLoadReport), StoreError> {
+        let fallback = StoragePolicyCache(storage);
+        Self::open_with_policy_cache(storage, &fallback, supported_schemas, spool_limits, rng)
+    }
+
+    /// Opens the durable cache from `storage` and protected `policy_cache`, cleaning up stale temporary files
+    /// and verifying every record's integrity tag (`DF-55`, `PR-108`, `TM-19`, `TM-52`).
+    ///
+    /// A corrupt `results.spool`, `defender_state.cache`, or `policy_reports.spool` never prevents loading a
+    /// valid cached policy, and a corrupt cached policy is discarded and never enforced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Random`] if generating a fresh `journal_id` fails.
+    pub fn open_with_policy_cache(
+        storage: &dyn Storage,
+        policy_cache: &dyn PolicyCacheCustody,
         supported_schemas: &BTreeMap<String, u16>,
         spool_limits: SpoolLimits,
         rng: &dyn RandomSource,
@@ -1003,16 +1048,16 @@ impl AgentStore {
         report.journal_id_regenerated = journal_report.regenerated;
         report.journal_corrupt = journal_report.corrupt;
 
-        // 3. Verified policy cache (`PR-93`, `TM-19`, `TM-52`).
-        let policy = match storage.read_file(POLICY_CACHE_PATH, MAX_POLICY_RECORD_BYTES) {
-            Ok(raw) => match decode_cached_policy(&raw, identity.device_id(), supported_schemas) {
+        // 3. Verified protected policy cache (`PR-93`, `PR-108`, `DF-55`, `TM-19`, `TM-52`).
+        let policy = match policy_cache.load_policy_record(MAX_POLICY_RECORD_BYTES) {
+            Ok(Some(raw)) => match decode_cached_policy(&raw, identity.device_id(), supported_schemas) {
                 Ok(verified) => Some(verified),
                 Err(_) => {
                     report.policy_corrupt = true;
                     None
                 }
             },
-            Err(StorageError::NotFound) => None,
+            Ok(None) => None,
             Err(_) => {
                 report.policy_corrupt = true;
                 None
@@ -1044,11 +1089,17 @@ impl AgentStore {
         report.inventory_corrupt = inventory_corrupt;
         report.stale_temps_removed = report.stale_temps_removed.saturating_add(inv_stale_temps);
 
+        // 6. Persisted `DF-55` Defender enforcement state and bounded `policy.report` spool (`P2.4b`).
+        let (policy_store, ps_report) = PolicyStore::open(storage);
+        report.defender_state_corrupt = ps_report.defender_state_corrupt;
+        report.policy_reports_corrupt = ps_report.policy_reports_corrupt;
+
         Ok((
             Self {
                 identity,
                 journal,
                 policy,
+                policy_store,
                 inventory,
                 spool_limits,
                 spool_next_seq,
@@ -1080,6 +1131,17 @@ impl AgentStore {
     /// Mutably borrows the durable job journal.
     pub fn journal_mut(&mut self) -> &mut JobJournal {
         &mut self.journal
+    }
+
+    /// Durable `DF-55` Defender enforcement state and bounded offline `policy.report` spool (`P2.4b`).
+    #[must_use]
+    pub const fn policy_store(&self) -> &PolicyStore {
+        &self.policy_store
+    }
+
+    /// Mutably borrows the durable `DF-55` Defender enforcement state and report spool (`P2.4b`).
+    pub fn policy_store_mut(&mut self) -> &mut PolicyStore {
+        &mut self.policy_store
     }
 
     /// Durable inventory sync state (`IN-9`, `P1.6f`).
@@ -1204,9 +1266,37 @@ impl AgentStore {
         policy: VerifiedPolicy,
         rng: &dyn RandomSource,
     ) -> Result<(), StoreError> {
+        let fallback = StoragePolicyCache(storage);
+        self.save_policy_with_custody(&fallback, policy, rng)
+    }
+
+    /// Atomically persists a verified policy via protected `policy_cache` (`DF-55`, `PR-94`, `TM-19`, `TM-40`).
+    ///
+    /// On any storage or protection failure, the previous verified policy stays intact in memory and on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if encoding or atomic persistence fails.
+    pub fn save_policy_with_custody(
+        &mut self,
+        policy_cache: &dyn PolicyCacheCustody,
+        policy: VerifiedPolicy,
+        rng: &dyn RandomSource,
+    ) -> Result<(), StoreError> {
         let record = encode_cached_policy(&policy)?;
-        write_atomic(storage, POLICY_CACHE_PATH, &record, rng)?;
+        policy_cache.store_policy_record(&record, rng)?;
         self.policy = Some(policy);
+        Ok(())
+    }
+
+    /// Erases any corrupt or discarded cached policy from protected `policy_cache` (`DF-55`, `PR-108`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if removal fails.
+    pub fn erase_policy_cache_with_custody(&mut self, policy_cache: &dyn PolicyCacheCustody) -> Result<(), StoreError> {
+        self.policy = None;
+        policy_cache.erase_policy_record()?;
         Ok(())
     }
 
@@ -1224,13 +1314,28 @@ impl AgentStore {
         storage: &dyn Storage,
         supported_schemas: &BTreeMap<String, u16>,
     ) -> Result<Option<&VerifiedPolicy>, StoreError> {
-        match storage.read_file(POLICY_CACHE_PATH, MAX_POLICY_RECORD_BYTES) {
-            Ok(raw) => {
+        let fallback = StoragePolicyCache(storage);
+        self.reload_policy_with_custody(&fallback, supported_schemas)
+    }
+
+    /// Reloads the cached policy via protected `policy_cache` and validates its integrity tag, hash, device
+    /// binding, and schema versions (`TM-19`, `DF-55`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if reading, unprotecting, or verifying the cached policy fails.
+    pub fn reload_policy_with_custody(
+        &mut self,
+        policy_cache: &dyn PolicyCacheCustody,
+        supported_schemas: &BTreeMap<String, u16>,
+    ) -> Result<Option<&VerifiedPolicy>, StoreError> {
+        match policy_cache.load_policy_record(MAX_POLICY_RECORD_BYTES) {
+            Ok(Some(raw)) => {
                 let verified = decode_cached_policy(&raw, self.identity.device_id(), supported_schemas)?;
                 self.policy = Some(verified);
                 Ok(self.policy.as_ref())
             }
-            Err(StorageError::NotFound) => Ok(self.policy.as_ref()),
+            Ok(None) => Ok(self.policy.as_ref()),
             Err(err) => Err(StoreError::Storage(err)),
         }
     }
@@ -1367,14 +1472,26 @@ impl AgentStore {
         Ok(true)
     }
 
-    /// Clears prior-device spooled results and device-bound policy cache when re-enrollment assigns a brand
-    /// new `device_id` (`PR-41`, `MT-6`), preventing cross-device/cross-tenant data carryover.
+    /// Clears prior-device spooled results, device-bound policy cache, and `DF-55` state when re-enrollment
+    /// assigns a brand new `device_id` (`PR-41`, `MT-6`), preventing cross-device/cross-tenant data carryover.
     pub fn clear_for_new_device(&mut self, storage: &dyn Storage, new_device_id: &Id, rng: &dyn RandomSource) {
+        let fallback = StoragePolicyCache(storage);
+        self.clear_for_new_device_with_custody(storage, &fallback, new_device_id, rng);
+    }
+
+    /// Variant of [`Self::clear_for_new_device`] using explicit protected `policy_cache` custody (`PR-41`, `DF-55`).
+    pub fn clear_for_new_device_with_custody(
+        &mut self,
+        storage: &dyn Storage,
+        policy_cache: &dyn PolicyCacheCustody,
+        new_device_id: &Id,
+        rng: &dyn RandomSource,
+    ) {
         if let Some(pol) = &self.policy
             && &pol.device_id != new_device_id
         {
             self.policy = None;
-            let _ = storage.remove_file(POLICY_CACHE_PATH);
+            let _ = policy_cache.erase_policy_record();
         }
         if !self.spool_entries.is_empty() {
             let old_ids: Vec<(Id, bool)> =
@@ -1393,11 +1510,12 @@ impl AgentStore {
         }
         self.journal.reset_for_new_device(storage, rng);
         self.inventory.reset(storage);
+        self.policy_store.reset(storage);
     }
 
     /// Deliberate local administrator reset (`Q-55`, `PR-133`): discards `device_id`, erases active and
-    /// pending private keys, and clears prior-device policy, unsent results, and job journal state so the
-    /// agent can enroll fresh with a new token and key pair.
+    /// pending private keys, and clears prior-device policy, `DF-55` state, unsent results, and job journal
+    /// state so the agent can enroll fresh with a new token and key pair.
     ///
     /// # Errors
     ///
@@ -1408,11 +1526,27 @@ impl AgentStore {
         keys: &dyn KeyCustody,
         rng: &dyn RandomSource,
     ) -> Result<(), StoreError> {
+        let fallback = StoragePolicyCache(storage);
+        self.local_reset_identity_with_custody(storage, keys, &fallback, rng)
+    }
+
+    /// Variant of [`Self::local_reset_identity`] using explicit protected `policy_cache` custody (`Q-55`, `DF-55`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if erasing keys or atomically writing `IdentityState::Unenrolled` fails.
+    pub fn local_reset_identity_with_custody(
+        &mut self,
+        storage: &dyn Storage,
+        keys: &dyn KeyCustody,
+        policy_cache: &dyn PolicyCacheCustody,
+        rng: &dyn RandomSource,
+    ) -> Result<(), StoreError> {
         self.save_identity(storage, IdentityState::Unenrolled, rng)?;
         keys.erase_seed(KeySlot::Active)?;
         keys.erase_seed(KeySlot::Pending)?;
         self.policy = None;
-        let _ = storage.remove_file(POLICY_CACHE_PATH);
+        let _ = policy_cache.erase_policy_record();
         if !self.spool_entries.is_empty() {
             let old_ids: Vec<(Id, bool)> =
                 self.spool_entries.iter().map(|(id, e)| (id.clone(), e.has_output_file)).collect();
@@ -1430,6 +1564,7 @@ impl AgentStore {
         }
         self.journal.reset_for_new_device(storage, rng);
         self.inventory.reset(storage);
+        self.policy_store.reset(storage);
         Ok(())
     }
 

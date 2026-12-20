@@ -751,6 +751,13 @@ fn any_server_av() -> impl Strategy<Value = ServerPrimaryAntivirus> {
     ]
 }
 
+fn any_enforcement_mode() -> impl Strategy<Value = ownrmm_proto::policy::EnforcementMode> {
+    prop_oneof![
+        Just(ownrmm_proto::policy::EnforcementMode::Enforce),
+        Just(ownrmm_proto::policy::EnforcementMode::Observe),
+    ]
+}
+
 fn any_asr_mode() -> impl Strategy<Value = AsrRuleMode> {
     prop_oneof![
         Just(AsrRuleMode::Off),
@@ -787,9 +794,16 @@ fn any_doc() -> BoxedStrategy<DefenderPolicyDocument> {
         opt_scalar(any_server_av()),
         opt_scalar(any_toggle()),
     );
-    let part2 = (opt_scalar(any_asr_mode()), opt_scalar(any_asr_mode()), opt_paths(), opt_paths(), opt_paths());
+    let part2 = (
+        opt_scalar(any_asr_mode()),
+        opt_scalar(any_asr_mode()),
+        opt_paths(),
+        opt_paths(),
+        opt_paths(),
+        opt_scalar(any_enforcement_mode()),
+    );
     (part1, part2)
-        .prop_map(|((rt, np, pua, cb, to, sig, drift, sav, tp), (r3, r4, ep, asr_e, r4_e))| {
+        .prop_map(|((rt, np, pua, cb, to, sig, drift, sav, tp), (r3, r4, ep, asr_e, r4_e, enf))| {
             let mut asr_rules = BTreeMap::new();
             if let Some(m) = r3 {
                 asr_rules.insert(rule_id(3), m);
@@ -810,6 +824,7 @@ fn any_doc() -> BoxedStrategy<DefenderPolicyDocument> {
                 signature_max_age_hours: sig,
                 drift_interval_minutes: drift,
                 server_primary_antivirus: sav,
+                enforcement_mode: enf,
                 expect_tamper_protection: tp,
                 asr_rules,
                 asr_exclusions: asr_e,
@@ -963,4 +978,66 @@ fn mt_121_df_61_defender_builtins_validation_provenance_and_global_weakening() {
             .iter()
             .any(|f| f.setting == "signature_max_age_hours" && f.kind == WeakeningKind::ValueWeakened)
     );
+}
+
+#[test]
+fn mt_96_df_64_enforcement_mode_ownership_transitions_and_global_locks_require_step_up() {
+    use ownrmm_proto::policy::EnforcementMode;
+
+    let dev = id(0x64);
+    let tenant = id(0x10);
+    let observe_layer = DefenderLayer::tenant(
+        &tenant,
+        id(0x21),
+        1,
+        DefenderPolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+            ..Default::default()
+        },
+    );
+    let enforce_layer = DefenderLayer::tenant(
+        &tenant,
+        id(0x21),
+        2,
+        DefenderPolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+            ..Default::default()
+        },
+    );
+
+    // 1. `enforce (builtin) -> observe` weakens and requires step-up (`MT-96`).
+    let mut before = DefenderCompileInput::new(dev.clone());
+    let mut after = DefenderCompileInput::new(dev.clone());
+    after.layers = vec![observe_layer.clone()];
+    let r_to_obs = compare_defender_device(&before, &after).expect("compares");
+    assert!(r_to_obs.is_weakening());
+    assert!(
+        r_to_obs.findings.iter().any(|f| f.setting == "enforcement_mode" && f.kind == WeakeningKind::ChoiceChanged)
+    );
+
+    // 2. `observe -> enforce` (transferring ownership to OwnRMM for `P6.4`) ALSO requires step-up (`MT-96`).
+    before.layers = vec![observe_layer.clone()];
+    after.layers = vec![enforce_layer];
+    let r_to_enf = compare_defender_device(&before, &after).expect("compares");
+    assert!(r_to_enf.is_weakening());
+    assert!(
+        r_to_enf.findings.iter().any(|f| f.setting == "enforcement_mode" && f.kind == WeakeningKind::ChoiceChanged)
+    );
+
+    // 3. Global policy adding a lock on `enforcement_mode = enforce` (or `server_primary_antivirus = undeclared`)
+    //    MUST require step-up because it can flip narrower tenants' effective choice (`MT-96`).
+    let lock_enforce_global = DefenderPolicyDocument {
+        enforcement_mode: Some(ScalarOverride::locked(EnforcementMode::Enforce)),
+        ..Default::default()
+    };
+    let g_lock = compare_defender_global_policy(None, Some(&lock_enforce_global)).expect("compares");
+    assert!(g_lock.is_weakening(), "adding a global lock on enforcement_mode must require step-up");
+    assert!(g_lock.findings.iter().any(|f| f.setting == "enforcement_mode" && f.kind == WeakeningKind::ChoiceChanged));
+
+    let lock_sav_global = DefenderPolicyDocument {
+        server_primary_antivirus: Some(ScalarOverride::locked(ServerPrimaryAntivirus::Undeclared)),
+        ..Default::default()
+    };
+    let g_sav_lock = compare_defender_global_policy(None, Some(&lock_sav_global)).expect("compares");
+    assert!(g_sav_lock.is_weakening(), "adding a global lock on server_primary_antivirus must require step-up");
 }

@@ -13,8 +13,13 @@ pub mod process_env;
 pub mod service_path;
 pub mod throttle;
 
+#[cfg(unix)]
+pub mod unix_policy_cache;
+
 #[cfg(windows)]
 pub mod windows;
+
+use ownrmm_agent_core::os::PolicyCacheCustody;
 
 use std::path::{Path, PathBuf};
 
@@ -707,6 +712,96 @@ pub fn verify_defender_integration(
         raw_asr_pairs: out.raw_asr_pairs,
         report_json: out.report_json,
     })
+}
+
+/// Builds an OS-appropriate private [`PolicyCacheCustody`] for local filesystem runs (`0600` on Unix).
+#[cfg(unix)]
+#[must_use]
+pub fn create_private_policy_cache(state_dir: PathBuf) -> Option<Box<dyn PolicyCacheCustody>> {
+    Some(Box::new(unix_policy_cache::UnixPrivatePolicyCache::new(state_dir)))
+}
+
+/// Builds an OS-appropriate private [`PolicyCacheCustody`] for local filesystem runs.
+#[cfg(not(unix))]
+#[must_use]
+pub fn create_private_policy_cache(_state_dir: PathBuf) -> Option<Box<dyn PolicyCacheCustody>> {
+    None
+}
+
+/// Phase executed by [`verify_offline_policy`] (`P2.4b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflinePolicyVerifyMode {
+    /// Store compiled policy into DPAPI + `SYSTEM`-only cache, verify ACL & corrupt-incoming refusal, run cycle.
+    StoreAndCycle,
+    /// Reopen existing state dir (across restart or reboot) and run one offline enforcement cycle.
+    CycleOnly,
+    /// Flip a byte in `keys\policy.cache.dpapi`, reopen `AgentLoop`, and prove tampered cache is discarded & reported.
+    TamperCache,
+}
+
+/// Structured output of [`verify_offline_policy`] (`P2.4b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflinePolicyVerifyOutput {
+    /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Whether a verified policy is loaded in `AgentStore`.
+    pub policy_loaded: bool,
+    /// Whether the cached policy was detected as corrupt on open.
+    pub policy_corrupt: bool,
+    /// Verified policy SHA-256 hex, if held.
+    pub policy_sha256: Option<String>,
+    /// Whether `keys\policy.cache.dpapi` exists on disk at the end of this phase.
+    pub dpapi_file_exists: bool,
+    /// Whether a restricted non-admin token is denied read & write access to `keys\policy.cache.dpapi`.
+    pub non_admin_denied: bool,
+    /// Whether corrupt incoming `policy.set` frames were refused while preserving good cached state.
+    pub corrupt_incoming_refused: bool,
+    /// Number of enforcement cycles executed in this process.
+    pub enforced_count: u64,
+    /// Number of queued unacknowledged `policy.report` entries persisted in `policy_reports.spool`.
+    pub queued_reports: usize,
+    /// Canonical JSON of the latest `policy.report`, if any.
+    pub last_report_json: Option<String>,
+}
+
+/// Runs one `P2.4b` offline policy enforcement verification phase on a disposable Windows lab VM.
+#[cfg(windows)]
+pub fn verify_offline_policy(
+    state_dir: &Path,
+    mode: OfflinePolicyVerifyMode,
+    policy_json_path: Option<&Path>,
+) -> Result<OfflinePolicyVerifyOutput, String> {
+    let win_mode = match mode {
+        OfflinePolicyVerifyMode::StoreAndCycle => windows::defender::OfflinePolicyVerifyMode::StoreAndCycle,
+        OfflinePolicyVerifyMode::CycleOnly => windows::defender::OfflinePolicyVerifyMode::CycleOnly,
+        OfflinePolicyVerifyMode::TamperCache => windows::defender::OfflinePolicyVerifyMode::TamperCache,
+    };
+    let out = windows::defender::verify_offline_policy_lab(state_dir, win_mode, policy_json_path)?;
+    Ok(OfflinePolicyVerifyOutput {
+        running_as_system: out.running_as_system,
+        session_id: out.session_id,
+        policy_loaded: out.policy_loaded,
+        policy_corrupt: out.policy_corrupt,
+        policy_sha256: out.policy_sha256,
+        dpapi_file_exists: out.dpapi_file_exists,
+        non_admin_denied: out.non_admin_denied,
+        corrupt_incoming_refused: out.corrupt_incoming_refused,
+        enforced_count: out.enforced_count,
+        queued_reports: out.queued_reports,
+        last_report_json: out.last_report_json,
+    })
+}
+
+/// Runs one `P2.4b` offline policy enforcement verification phase (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn verify_offline_policy(
+    _state_dir: &Path,
+    _mode: OfflinePolicyVerifyMode,
+    _policy_json_path: Option<&Path>,
+) -> Result<OfflinePolicyVerifyOutput, String> {
+    Err("`verify-offline-policy` is supported only on Windows lab VMs".to_owned())
 }
 
 /// Runs one unified Defender integration enforcement cycle (unsupported on non-Windows platforms).

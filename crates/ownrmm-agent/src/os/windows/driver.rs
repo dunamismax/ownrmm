@@ -19,7 +19,8 @@ use std::thread;
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, SystemWallClock, WallClock};
 use ownrmm_agent_core::defender::DefenderObservationSnapshot;
 use ownrmm_agent_core::os::{
-    AgentDriver, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, ProcessRunner, Storage,
+    AgentDriver, DefenderBackend, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, PolicyCacheCustody,
+    ProcessRunner, Storage,
 };
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::VerifiedPolicy;
@@ -27,6 +28,7 @@ use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::policy::DEFENDER_FAMILY;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
 };
@@ -36,7 +38,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{CreateEventW, GetSystemTimes, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateEventW, GetSystemTimes, SetEvent, WaitForMultipleObjects};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use super::acl::{
@@ -99,18 +101,31 @@ pub struct ServiceSignal {
     shutdown_requested: AtomicBool,
     resume_pending: AtomicBool,
     stop_event: OwnedHandle,
+    wake_event: OwnedHandle,
 }
 
 impl ServiceSignal {
-    /// Creates an unsignaled [`ServiceSignal`] with a non-inheritable Win32 manual-reset event.
+    /// Creates an unsignaled [`ServiceSignal`] with non-inheritable Win32 stop (manual-reset) and wake
+    /// (auto-reset, for immediate post-resume wakeup per `DF-50`) events.
     pub fn new() -> Result<Self, CustodyError> {
         // SAFETY: manual-reset (`1`), initially non-signaled (`0`), unnamed, default non-inheritable handle.
-        let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-        let stop_event = OwnedHandle::new(raw).ok_or_else(|| {
+        let raw_stop = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        let stop_event = OwnedHandle::new(raw_stop).ok_or_else(|| {
             // SAFETY: thread-local error code.
             map_win32_error(unsafe { GetLastError() })
         })?;
-        Ok(Self { shutdown_requested: AtomicBool::new(false), resume_pending: AtomicBool::new(false), stop_event })
+        // SAFETY: auto-reset (`0`), initially non-signaled (`0`), unnamed, default non-inheritable handle.
+        let raw_wake = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        let wake_event = OwnedHandle::new(raw_wake).ok_or_else(|| {
+            // SAFETY: thread-local error code.
+            map_win32_error(unsafe { GetLastError() })
+        })?;
+        Ok(Self {
+            shutdown_requested: AtomicBool::new(false),
+            resume_pending: AtomicBool::new(false),
+            stop_event,
+            wake_event,
+        })
     }
 
     /// Requests immediate clean shutdown and wakes any thread blocked in [`Self::wait_ms`].
@@ -128,9 +143,14 @@ impl ServiceSignal {
         self.shutdown_requested.load(Ordering::SeqCst)
     }
 
-    /// Notes a Windows `PBT_APMRESUME*` power event from the SCM control handler (`PR-53`, `PR-146`).
+    /// Notes a Windows `PBT_APMRESUME*` power event from the SCM control handler (`PR-53`, `PR-146`, `DF-50`)
+    /// and immediately wakes any thread waiting in [`Self::wait_ms`].
     pub fn notify_resume(&self) {
         self.resume_pending.store(true, Ordering::SeqCst);
+        // SAFETY: `self.wake_event` is a valid event handle owned by `self`.
+        unsafe {
+            let _ = SetEvent(self.wake_event.raw());
+        }
     }
 
     /// Consumes a pending resume event.
@@ -139,15 +159,16 @@ impl ServiceSignal {
         self.resume_pending.swap(false, Ordering::SeqCst)
     }
 
-    /// Waits up to `duration_ms` milliseconds, returning immediately if shutdown is requested.
+    /// Waits up to `duration_ms` milliseconds, returning immediately if shutdown or a power-resume wake occurs.
     pub fn wait_ms(&self, duration_ms: u64) {
-        if self.is_shutdown_requested() || duration_ms == 0 {
+        if self.is_shutdown_requested() || self.resume_pending.load(Ordering::SeqCst) || duration_ms == 0 {
             return;
         }
         let clamped = u32::try_from(duration_ms.min(60_000)).unwrap_or(60_000);
-        // SAFETY: `self.stop_event` is a valid Win32 event handle.
+        let handles = [self.stop_event.raw(), self.wake_event.raw()];
+        // SAFETY: both handles in `handles` are valid Win32 event handles owned by `self`.
         unsafe {
-            let _ = WaitForSingleObject(self.stop_event.raw(), clamped);
+            let _ = WaitForMultipleObjects(2, handles.as_ptr(), 0, clamped);
         }
     }
 }
@@ -278,6 +299,17 @@ impl EventLog for ServiceFileEventLog {
                     "{{\"ts_ms\":{ts},\"event\":\"policy_enforced\",\"sha256\":\"{sha256}\",\"online\":{online}}}\n"
                 )
             }
+            LogEvent::PolicyCacheCorrupt => format!("{{\"ts_ms\":{ts},\"event\":\"policy_cache_corrupt\"}}\n"),
+            LogEvent::PolicyReportDelivered { family, sequence, duplicate } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"policy_report_delivered\",\"family\":\"{family}\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}\n"
+            ),
+            LogEvent::PolicyReportStale { family, accepted_sequence } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"policy_report_stale\",\"family\":\"{family}\",\"accepted_sequence\":{accepted_sequence}}}\n"
+            ),
+            LogEvent::PolicyReportRejected { family, sequence, reason } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"policy_report_rejected\",\"family\":\"{family}\",\"sequence\":{sequence},\"reason\":\"{}\"}}\n",
+                reason.as_str()
+            ),
             LogEvent::JournalRecovered { interrupted_jobs, cleaned_orphans } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"journal_recovered\",\"interrupted_jobs\":{interrupted_jobs},\"cleaned_orphans\":{cleaned_orphans}}}\n"
             ),
@@ -386,6 +418,7 @@ pub struct WindowsAgentDriver {
     boot_time_ms: u64,
     cpu_sampler: Mutex<CpuUsageSampler>,
     inventory_worker: Option<InventoryWorker>,
+    defender: super::defender::WindowsDefenderBackend,
 }
 
 impl fmt::Debug for WindowsAgentDriver {
@@ -431,6 +464,7 @@ impl WindowsAgentDriver {
             boot_time_ms,
             cpu_sampler: Mutex::new(cpu_sampler),
             inventory_worker: None,
+            defender: super::defender::WindowsDefenderBackend,
         }
     }
 
@@ -666,8 +700,16 @@ impl AgentDriver for WindowsAgentDriver {
         &self.keys
     }
 
+    fn policy_cache(&self) -> Option<&dyn PolicyCacheCustody> {
+        Some(&self.keys)
+    }
+
     fn mono_clock(&self) -> &dyn MonotonicClock {
         &self.mono
+    }
+
+    fn clone_mono_clock(&self) -> Option<Box<dyn MonotonicClock>> {
+        Some(Box::new(WindowsMonotonicClock))
     }
 
     fn wall_clock(&self) -> &dyn WallClock {
@@ -711,7 +753,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn policy_schemas(&self) -> BTreeMap<String, u16> {
-        BTreeMap::new()
+        BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1)])
     }
 
     fn telemetry(&self) -> HostTelemetry {
@@ -813,5 +855,9 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn observe_defender(&self) -> DefenderObservationSnapshot {
         super::defender::observe_windows_defender()
+    }
+
+    fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
+        Some(&mut self.defender)
     }
 }

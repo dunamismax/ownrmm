@@ -17,6 +17,7 @@ use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::policy_report::PolicyReportRejectReason;
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
 use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
@@ -393,6 +394,36 @@ pub trait KeyCustody: fmt::Debug + Send + Sync {
     fn erase_seed(&self, slot: KeySlot) -> Result<(), StorageError>;
 }
 
+/// Protected custody for the agent's cached compiled policy (`DF-55`, `PR-94`, `PR-108`, `TM-19`, `TM-39`).
+///
+/// On Windows, implemented alongside [`KeyCustody`] using Win32 DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`, distinct
+/// domain-separation entropy, never `LOCAL_MACHINE`) inside a `SYSTEM`-only protected DACL directory. On Unix
+/// and in simulated tests, persists atomically with private permissions (`0600` on Unix).
+pub trait PolicyCacheCustody: fmt::Debug + Send + Sync {
+    /// Loads and unprotects the sealed policy cache record bytes, or `Ok(None)` if no cache exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if decryption, custody/ACL checks, size bounds, or I/O fail.
+    fn load_policy_record(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Atomically protects and persists the sealed policy cache record bytes.
+    ///
+    /// On any error, any previously stored valid policy record MUST remain intact (`PR-94`, `TM-19`, `TM-40`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if protection or atomic persistence fails.
+    fn store_policy_record(&self, record: &[u8], rng: &dyn RandomSource) -> Result<(), StorageError>;
+
+    /// Permanently removes the stored policy cache record (no-op if absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if erasure fails.
+    fn erase_policy_record(&self) -> Result<(), StorageError>;
+}
+
 /// Live machine telemetry reported in `heartbeat` frames (`PR-60`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostTelemetry {
@@ -670,6 +701,34 @@ pub enum LogEvent {
         /// `true` when the server answered `unchanged`; `false` when it answered `accepted`.
         unchanged: bool,
     },
+    /// Cached policy failed integrity or verification on load and was discarded without applying (`DF-55`,
+    /// `PR-108`, `TM-52`).
+    PolicyCacheCorrupt,
+    /// A `policy.report` frame was acknowledged by the server (`PR-174`).
+    PolicyReportDelivered {
+        /// Policy family name.
+        family: String,
+        /// Acknowledged report sequence number.
+        sequence: u64,
+        /// `true` when the server answered `duplicate`; `false` when `accepted`.
+        duplicate: bool,
+    },
+    /// The server reported a queued `policy.report` as `stale` (`PR-174` item 5); sequence advanced.
+    PolicyReportStale {
+        /// Policy family name.
+        family: String,
+        /// Server's latest accepted sequence.
+        accepted_sequence: u64,
+    },
+    /// The server rejected a `policy.report` (`PR-174` item 6).
+    PolicyReportRejected {
+        /// Policy family name.
+        family: String,
+        /// Rejected report sequence number.
+        sequence: u64,
+        /// Structured rejection reason.
+        reason: PolicyReportRejectReason,
+    },
 }
 
 /// Sink for secret-free structured agent diagnostics.
@@ -690,8 +749,22 @@ pub trait AgentDriver: fmt::Debug {
     /// Protected custody for the device's Ed25519 private key seeds.
     fn keys(&self) -> &dyn KeyCustody;
 
+    /// Optional OS-protected custody for the cached compiled policy (`DF-55`, `PR-108`, `TM-19`).
+    ///
+    /// When `None`, [`crate::agent::AgentLoop`] falls back to atomic `Storage` writes at `policy.cache`.
+    /// On Windows, `WindowsAgentDriver` returns its `SYSTEM`-only DPAPI custody (`keys\policy.cache.dpapi`).
+    fn policy_cache(&self) -> Option<&dyn PolicyCacheCustody> {
+        None
+    }
+
     /// Monotonic clock for server-time estimation and timers (`PR-53`).
     fn mono_clock(&self) -> &dyn MonotonicClock;
+
+    /// Returns a cloned handle to the monotonic clock so `DF-50`'s half-drift-interval cycle cutoff can read
+    /// monotonic time while [`Self::defender_backend`] is mutably borrowed.
+    fn clone_mono_clock(&self) -> Option<Box<dyn MonotonicClock>> {
+        None
+    }
 
     /// Wall clock for TLS certificate validity and diagnostic timestamps only.
     fn wall_clock(&self) -> &dyn WallClock;
@@ -752,6 +825,12 @@ pub trait AgentDriver: fmt::Debug {
     /// Returns `true` once when the machine has resumed from sleep or hibernate (`PR-53`, `PR-146`).
     fn take_resume_event(&mut self) -> bool;
 
+    /// Returns `true` once when Windows Security Center notified a registered antivirus provider change
+    /// (`DF-47`, `DF-50`). Defaults to `false` on platforms without WSC notifications.
+    fn take_wsc_change_event(&mut self) -> bool {
+        false
+    }
+
     /// Returns `true` when the service manager or test harness has requested a clean shutdown.
     fn is_shutdown_requested(&self) -> bool;
 
@@ -776,6 +855,14 @@ pub trait AgentDriver: fmt::Debug {
     /// Implementations must never modify Tamper Protection or any Defender setting in this method (`DF-4`, `DF-13`).
     fn observe_defender(&self) -> DefenderObservationSnapshot {
         DefenderObservationSnapshot::unavailable("defender observation not supported on this platform")
+    }
+
+    /// Optional read-write Microsoft Defender backend used by offline/online policy enforcement cycles
+    /// (`P2.4b`, `DF-50` to `DF-55`, `DF-64`).
+    ///
+    /// Returns `None` on non-Windows platforms or drivers that do not enforce Defender locally.
+    fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
+        None
     }
 }
 
