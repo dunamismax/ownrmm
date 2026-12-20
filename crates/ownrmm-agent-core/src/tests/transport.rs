@@ -937,11 +937,9 @@ fn pr_5_stale_dns_and_server_address_change_reconnects_after_re_resolution() {
     let mono = FakeMonoClock::new(10_000, true);
     let mut est = ServerTimeEstimator::new();
 
-    // Obtain a guaranteed-closed loopback port for the stale DNS answer.
-    let dead_addr = {
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr")
-    };
+    // Use a privileged loopback port outside every OS ephemeral range (`32768..65535`) so parallel tests
+    // binding `127.0.0.1:0` can never race and reclaim this address while Attempt 1 dials it.
+    let dead_addr = SocketAddr::from(([127, 0, 0, 1], 1));
 
     let (addr_a, h_a) = spawn_channel_server(cert.server_config(), device_pub, BASE_UNIX_MS);
     let (addr_b, h_b) = spawn_channel_server(cert.server_config(), device_pub, BASE_UNIX_MS + 5_000);
@@ -953,7 +951,10 @@ fn pr_5_stale_dns_and_server_address_change_reconnects_after_re_resolution() {
     // Attempt 1: stale DNS pointing at dead_addr fails.
     let err = open_channel(&cfg, &device_key, &device_id, Version::new(0, 1, 0), &mono, &mut est)
         .expect_err("stale DNS must fail");
-    assert!(matches!(err, TransportError::TcpFailed(_) | TransportError::Timeout(_)));
+    assert!(
+        matches!(err, TransportError::TcpFailed(_) | TransportError::Timeout(_)),
+        "expected TcpFailed/Timeout for closed stale address, got {err:?}"
+    );
     assert_eq!(resolver.call_count(), 1);
 
     // Attempt 2: DNS updates to [dead_addr, addr_a] -> falls through stale first IP and connects to server A.
