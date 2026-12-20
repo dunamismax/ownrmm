@@ -495,6 +495,12 @@ impl OwnedBstr {
         self.0
     }
 
+    fn into_raw(mut self) -> BSTR {
+        let raw = self.0;
+        self.0 = ptr::null_mut();
+        raw
+    }
+
     fn to_rust_string(&self) -> String {
         // SAFETY: `self.0` is a valid non-null `BSTR` owned by `self`.
         unsafe {
@@ -593,6 +599,14 @@ impl OwnedVariant {
         owned.0.Anonymous.Anonymous.vt = VT_I4;
         owned.0.Anonymous.Anonymous.Anonymous.lVal = val;
         owned
+    }
+
+    fn from_string(val: &str) -> Result<Self, WmiError> {
+        let bstr = OwnedBstr::from_str(val)?;
+        let mut owned = Self::new();
+        owned.0.Anonymous.Anonymous.vt = VT_BSTR;
+        owned.0.Anonymous.Anonymous.Anonymous.bstrVal = bstr.into_raw();
+        Ok(owned)
     }
 
     fn from_string_array(items: &[String]) -> Result<Self, WmiError> {
@@ -1436,6 +1450,8 @@ const DEFENDER_PREFERENCE_PROPS: &[&str] = &[
     "ExclusionExtension",
     "ExclusionProcess",
     "ExclusionIpAddress",
+    "AttackSurfaceReductionRules_RuleSpecificExclusions_Id",
+    "AttackSurfaceReductionRules_RuleSpecificExclusions",
 ];
 
 fn read_class_non_system_names(obj: &ComPtr) -> Result<Vec<String>, WmiError> {
@@ -1474,15 +1490,36 @@ fn read_class_method_in_param_names(class_obj: &ComPtr, method_name: &str) -> Re
 }
 
 fn introspect_mp_preference_parameters(pref_class: &ComPtr) -> BTreeSet<String> {
+    const PER_RULE_ID: &str = "AttackSurfaceReductionRules_RuleSpecificExclusions_Id";
+    const PER_RULE_EXCL: &str = "AttackSurfaceReductionRules_RuleSpecificExclusions";
+
+    let props: BTreeSet<String> = read_class_non_system_names(pref_class).unwrap_or_default().into_iter().collect();
+    let set_in: BTreeSet<String> =
+        read_class_method_in_param_names(pref_class, "Set").unwrap_or_default().into_iter().collect();
+    let add_in: BTreeSet<String> =
+        read_class_method_in_param_names(pref_class, "Add").unwrap_or_default().into_iter().collect();
+    let remove_in: BTreeSet<String> =
+        read_class_method_in_param_names(pref_class, "Remove").unwrap_or_default().into_iter().collect();
+
     let mut params = BTreeSet::new();
-    if let Ok(prop_names) = read_class_non_system_names(pref_class) {
-        params.extend(prop_names);
+    params.extend(props.iter().cloned());
+    params.extend(set_in);
+    params.extend(add_in.iter().cloned());
+    params.extend(remove_in.iter().cloned());
+
+    // `DF-7`, `Q-105`, §11 item 8: advertise per-rule ASR exclusions ONLY when class properties AND BOTH
+    // `MSFT_MpPreference.Add` and `MSFT_MpPreference.Remove` expose both parameters.
+    let per_rule_fully_supported = props.contains(PER_RULE_ID)
+        && props.contains(PER_RULE_EXCL)
+        && add_in.contains(PER_RULE_ID)
+        && add_in.contains(PER_RULE_EXCL)
+        && remove_in.contains(PER_RULE_ID)
+        && remove_in.contains(PER_RULE_EXCL);
+    if !per_rule_fully_supported {
+        params.remove(PER_RULE_ID);
+        params.remove(PER_RULE_EXCL);
     }
-    for method in ["Set", "Add", "Remove"] {
-        if let Ok(in_names) = read_class_method_in_param_names(pref_class, method) {
-            params.extend(in_names);
-        }
-    }
+
     params
 }
 
@@ -1636,6 +1673,12 @@ fn query_defender_preferences_on_svc(svc: &WmiServices) -> Result<RawDefenderPre
                 exclusion_extensions: row.get_str_slice("ExclusionExtension").map(<[String]>::to_vec),
                 exclusion_processes: row.get_str_slice("ExclusionProcess").map(<[String]>::to_vec),
                 exclusion_ip_addresses: row.get_str_slice("ExclusionIpAddress").map(<[String]>::to_vec),
+                asr_rule_exclusion_ids: row
+                    .get_str_slice("AttackSurfaceReductionRules_RuleSpecificExclusions_Id")
+                    .map(<[String]>::to_vec),
+                asr_rule_exclusions: row
+                    .get_str_slice("AttackSurfaceReductionRules_RuleSpecificExclusions")
+                    .map(<[String]>::to_vec),
             }),
             None => Err("MSFT_MpPreference: no instance returned".to_owned()),
         },
@@ -1818,6 +1861,50 @@ fn encode_string_array_for_cim_type(items: &[String], cim_type: i32) -> Result<O
     }
 }
 
+fn encode_string_or_array_for_cim_type(value: &str, cim_type: i32) -> Result<OwnedVariant, WmiError> {
+    if cim_type == CIM_STRING {
+        OwnedVariant::from_string(value)
+    } else if cim_type == (CIM_STRING | CIM_FLAG_ARRAY) {
+        OwnedVariant::from_string_array(&[value.to_owned()])
+    } else {
+        Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH))
+    }
+}
+
+fn exec_mp_preference_method(svc: &WmiServices, method_name: &str, in_params: &ComPtr) -> Result<(), WmiError> {
+    let path_bstr = OwnedBstr::from_str("MSFT_MpPreference")?;
+    let method_bstr = OwnedBstr::from_str(method_name)?;
+    let mut raw_out: *mut c_void = ptr::null_mut();
+
+    // SAFETY: `svc.ptr` is a valid `IWbemServices` proxy with `RPC_C_AUTHN_LEVEL_PKT_PRIVACY`,
+    // `in_params` is a valid spawned input parameter instance for `method_name`, and `exec_method` is at its SDK slot.
+    let hr = unsafe {
+        let vtbl = *(svc.ptr.as_ptr() as *const *const IWbemServicesVtbl);
+        ((*vtbl).exec_method)(
+            svc.ptr.as_ptr(),
+            path_bstr.raw(),
+            method_bstr.raw(),
+            0,
+            ptr::null_mut(),
+            in_params.as_ptr(),
+            &mut raw_out,
+            ptr::null_mut(),
+        )
+    };
+    if hr < 0 {
+        return Err(WmiError::from_hresult(hr));
+    }
+    if let Some(out_obj) = ComPtr::new(raw_out) {
+        let row = read_object_props(&out_obj, &["ReturnValue"]);
+        if let Some(code) = row.get_u32("ReturnValue")
+            && code != 0
+        {
+            return Err(WmiError::Unavailable(code as i32));
+        }
+    }
+    Ok(())
+}
+
 fn encode_u8_array_for_cim_type(items: &[u8], cim_type: i32) -> Result<OwnedVariant, WmiError> {
     if cim_type == (CIM_UINT8 | CIM_FLAG_ARRAY) {
         OwnedVariant::from_u8_array(items)
@@ -1936,6 +2023,208 @@ pub fn verify_defender_add_asr_param_encoding_readonly(
         let rb_ids = row.get_str_slice("AttackSurfaceReductionRules_Ids").map(<[String]>::to_vec).unwrap_or_default();
         let rb_actions = row.get_u64_vec("AttackSurfaceReductionRules_Actions").unwrap_or_default();
         Ok((ids_cim, actions_cim, rb_ids, rb_actions))
+    })
+}
+
+/// Invokes static `MSFT_MpPreference.Add` or `MSFT_MpPreference.Remove` for one of the 5 global exclusion
+/// `StringArray` parameters (`P2.2c`, `DF-9`, `DF-28`, `DF-33`, `DF-34`, `DF-63`, §11 item 7).
+///
+/// Callers MUST perform `DF-38` read-back verification after `Ok(())`.
+pub fn exec_defender_preference_global_exclusion(
+    method_name: &str,
+    param_name: &str,
+    entries: &[String],
+    timeout: Duration,
+) -> Result<(), WmiError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if !matches!(method_name, "Add" | "Remove") {
+        return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+    }
+    let method_owned = method_name.to_owned();
+    let param_owned = param_name.to_owned();
+    let entries_owned = entries.to_vec();
+
+    run_on_com_thread(timeout, move || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let pref_class = svc.get_object("MSFT_MpPreference")?;
+        let in_sig = get_method_in_signature(&pref_class, &method_owned)?;
+        let in_params = spawn_wmi_instance(&in_sig)?;
+
+        let cim_type = query_property_cim_type(&in_sig, &param_owned)?;
+        let var = encode_string_array_for_cim_type(&entries_owned, cim_type)?;
+        put_wmi_property(&in_params, &param_owned, &var)?;
+
+        exec_mp_preference_method(&svc, &method_owned, &in_params)
+    })
+}
+
+/// Invokes static `MSFT_MpPreference.Add` for one per-rule ASR exclusion (`AttackSurfaceReductionRules_RuleSpecificExclusions_Id`
+/// and `AttackSurfaceReductionRules_RuleSpecificExclusions`, `VT_ARRAY | VT_BSTR`, `Q-28`, `Q-105`, §11 item 8).
+///
+/// Writes strictly to Defender's local store without touching GPO or global `AttackSurfaceReductionOnlyExclusions`.
+/// Callers MUST perform `DF-38` read-back verification after `Ok(())`.
+pub fn exec_defender_preference_add_asr_rule_exclusion(
+    rule_guid: &str,
+    entry: &str,
+    timeout: Duration,
+) -> Result<(), WmiError> {
+    if rule_guid.is_empty() || entry.is_empty() {
+        return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+    }
+    let guid_owned = rule_guid.to_ascii_lowercase();
+    let entry_owned = entry.to_owned();
+
+    run_on_com_thread(timeout, move || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let pref_class = svc.get_object("MSFT_MpPreference")?;
+        let in_sig = get_method_in_signature(&pref_class, "Add")?;
+        let in_params = spawn_wmi_instance(&in_sig)?;
+
+        let id_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_RuleSpecificExclusions_Id")?;
+        let id_var = encode_string_or_array_for_cim_type(&guid_owned, id_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_RuleSpecificExclusions_Id", &id_var)?;
+
+        let excl_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_RuleSpecificExclusions")?;
+        let excl_var = encode_string_or_array_for_cim_type(&entry_owned, excl_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_RuleSpecificExclusions", &excl_var)?;
+
+        exec_mp_preference_method(&svc, "Add", &in_params)
+    })
+}
+
+/// Invokes static `MSFT_MpPreference.Remove` for one per-rule ASR exclusion using scalar `VT_BSTR` parameters
+/// (`AttackSurfaceReductionRules_RuleSpecificExclusions_Id` AND `AttackSurfaceReductionRules_RuleSpecificExclusions`,
+/// §11 item 8, `Q-105`).
+///
+/// Always supplies BOTH `rule_guid` and `entry` so only that single path is removed and sibling paths on the
+/// rule remain untouched. Callers MUST perform `DF-38` read-back verification after `Ok(())`.
+pub fn exec_defender_preference_remove_asr_rule_exclusion(
+    rule_guid: &str,
+    entry: &str,
+    timeout: Duration,
+) -> Result<(), WmiError> {
+    if rule_guid.is_empty() || entry.is_empty() {
+        return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+    }
+    let guid_owned = rule_guid.to_ascii_lowercase();
+    let entry_owned = entry.to_owned();
+
+    run_on_com_thread(timeout, move || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let pref_class = svc.get_object("MSFT_MpPreference")?;
+        let in_sig = get_method_in_signature(&pref_class, "Remove")?;
+        let in_params = spawn_wmi_instance(&in_sig)?;
+
+        let id_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_RuleSpecificExclusions_Id")?;
+        let id_var = encode_string_or_array_for_cim_type(&guid_owned, id_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_RuleSpecificExclusions_Id", &id_var)?;
+
+        let excl_cim = query_property_cim_type(&in_sig, "AttackSurfaceReductionRules_RuleSpecificExclusions")?;
+        let excl_var = encode_string_or_array_for_cim_type(&entry_owned, excl_cim)?;
+        put_wmi_property(&in_params, "AttackSurfaceReductionRules_RuleSpecificExclusions", &excl_var)?;
+
+        exec_mp_preference_method(&svc, "Remove", &in_params)
+    })
+}
+
+/// Strictly read-only schema check result returned by
+/// [`verify_defender_family3_exclusion_param_encoding_readonly`] (`P2.2c`, `DF-7`, `Q-105`, §11 items 7–8).
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Family3ParamSchemaCheck {
+    /// `(param_name, add_cim_type, remove_cim_type)` for all 5 global exclusion sets.
+    pub global_params: Vec<(&'static str, i32, i32)>,
+    /// Per-rule ASR exclusion `CIMTYPE`s when the machine exposes them:
+    /// `(add_id_cim, add_excl_cim, remove_id_cim, remove_excl_cim)`.
+    pub per_rule_cims: Option<(i32, i32, i32, i32)>,
+}
+
+/// Strictly read-only test helper verifying `MSFT_MpPreference.Add` and `Remove` exclusion parameter `CIMTYPE`
+/// discovery, `VT_ARRAY | VT_BSTR` / scalar `VT_BSTR` `Put`, and round-trip extraction WITHOUT calling
+/// `ExecMethod` (`P2.2c`, `DF-7`, `Q-105`, §11 items 7–8).
+#[cfg(test)]
+pub fn verify_defender_family3_exclusion_param_encoding_readonly(
+    timeout: Duration,
+) -> Result<Family3ParamSchemaCheck, WmiError> {
+    run_on_com_thread(timeout, || {
+        let svc = WmiServices::connect_private(DEFENDER_WMI_NAMESPACE)?;
+        let pref_class = svc.get_object("MSFT_MpPreference")?;
+        let add_sig = get_method_in_signature(&pref_class, "Add")?;
+        let remove_sig = get_method_in_signature(&pref_class, "Remove")?;
+
+        let global_names = [
+            "ExclusionPath",
+            "ExclusionExtension",
+            "ExclusionProcess",
+            "ExclusionIpAddress",
+            "AttackSurfaceReductionOnlyExclusions",
+        ];
+        let sample = vec![r"C:\OwnRMMReadOnlySchemaTest\".to_owned()];
+        let mut global_params = Vec::with_capacity(global_names.len());
+        for &name in &global_names {
+            let add_cim = query_property_cim_type(&add_sig, name)?;
+            let add_inst = spawn_wmi_instance(&add_sig)?;
+            let add_var = encode_string_array_for_cim_type(&sample, add_cim)?;
+            put_wmi_property(&add_inst, name, &add_var)?;
+            let add_row = read_object_props(&add_inst, &[name]);
+            if add_row.get_str_slice(name) != Some(sample.as_slice()) {
+                return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+            }
+
+            let rem_cim = query_property_cim_type(&remove_sig, name)?;
+            let rem_inst = spawn_wmi_instance(&remove_sig)?;
+            let rem_var = encode_string_array_for_cim_type(&sample, rem_cim)?;
+            put_wmi_property(&rem_inst, name, &rem_var)?;
+            let rem_row = read_object_props(&rem_inst, &[name]);
+            if rem_row.get_str_slice(name) != Some(sample.as_slice()) {
+                return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+            }
+            global_params.push((name, add_cim, rem_cim));
+        }
+
+        let id_param = "AttackSurfaceReductionRules_RuleSpecificExclusions_Id";
+        let excl_param = "AttackSurfaceReductionRules_RuleSpecificExclusions";
+        let per_rule_cims = match (
+            query_property_cim_type(&add_sig, id_param),
+            query_property_cim_type(&add_sig, excl_param),
+            query_property_cim_type(&remove_sig, id_param),
+            query_property_cim_type(&remove_sig, excl_param),
+        ) {
+            (Ok(add_id_cim), Ok(add_excl_cim), Ok(rem_id_cim), Ok(rem_excl_cim)) => {
+                let sample_guid = "d1e49aac-8f56-4280-b9ba-993a6d77406c";
+                let sample_path = r"C:\OwnRMMReadOnlySchemaTest\tool.exe";
+
+                let add_inst = spawn_wmi_instance(&add_sig)?;
+                put_wmi_property(&add_inst, id_param, &encode_string_or_array_for_cim_type(sample_guid, add_id_cim)?)?;
+                put_wmi_property(
+                    &add_inst,
+                    excl_param,
+                    &encode_string_or_array_for_cim_type(sample_path, add_excl_cim)?,
+                )?;
+
+                let rem_inst = spawn_wmi_instance(&remove_sig)?;
+                put_wmi_property(&rem_inst, id_param, &encode_string_or_array_for_cim_type(sample_guid, rem_id_cim)?)?;
+                put_wmi_property(
+                    &rem_inst,
+                    excl_param,
+                    &encode_string_or_array_for_cim_type(sample_path, rem_excl_cim)?,
+                )?;
+                let rem_row = read_object_props(&rem_inst, &[id_param, excl_param]);
+                if rem_id_cim == CIM_STRING && rem_row.get_str(id_param) != Some(sample_guid) {
+                    return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+                }
+                if rem_excl_cim == CIM_STRING && rem_row.get_str(excl_param) != Some(sample_path) {
+                    return Err(WmiError::Unavailable(WBEM_E_TYPE_MISMATCH));
+                }
+
+                Some((add_id_cim, add_excl_cim, rem_id_cim, rem_excl_cim))
+            }
+            _ => None,
+        };
+
+        Ok(Family3ParamSchemaCheck { global_params, per_rule_cims })
     })
 }
 

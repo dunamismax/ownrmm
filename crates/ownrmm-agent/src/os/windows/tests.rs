@@ -2374,3 +2374,82 @@ fn p2_2c_df_25_df_60_windows_defender_family2_add_schema_and_lab_guard() {
         );
     }
 }
+
+#[test]
+fn p2_2c_df_32_df_60_q_105_windows_defender_family3_exclusion_schema_and_lab_guard() {
+    use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
+    use ownrmm_agent_core::defender::{
+        DefenderEnforcementState, DefenderObservationContext, DeviceProfile, compile_local_defender_policy,
+        enforce_defender_family3,
+    };
+    use ownrmm_proto::inventory::InventoryTimeSource;
+
+    let _guard = handle_activity_shared();
+
+    // 1. Lab verification helper MUST refuse when `OWNRMM_LAB_DEFENDER_WRITE` is unset (never alter CI/dev Defender).
+    if std::env::var("OWNRMM_LAB_DEFENDER_WRITE").as_deref() != Ok("1") {
+        let err = super::defender::verify_defender_family3_lab(None, None)
+            .expect_err("verify_defender_family3_lab must refuse without OWNRMM_LAB_DEFENDER_WRITE=1");
+        assert!(err.contains("OWNRMM_LAB_DEFENDER_WRITE=1"), "unexpected error: {err}");
+    }
+
+    // 2. Strictly read-only `MSFT_MpPreference.Add` and `Remove` exclusion parameter CIMTYPE discovery +
+    //    `SAFEARRAY` / scalar `BSTR` `Put` round-trip (NEVER calls `ExecMethod`, zero Defender mutation).
+    let schema =
+        super::wmi::verify_defender_family3_exclusion_param_encoding_readonly(super::wmi::DEFENDER_WMI_TIMEOUT)
+            .expect("MSFT_MpPreference Add/Remove exclusion schema Put round-trip must succeed");
+    assert_eq!(schema.global_params.len(), 5, "all 5 global exclusion sets must be verified");
+    for (name, add_cim, rem_cim) in &schema.global_params {
+        assert_ne!(*add_cim, 0, "{name} Add CIMTYPE must be non-zero");
+        assert_ne!(*rem_cim, 0, "{name} Remove CIMTYPE must be non-zero");
+    }
+    if let Some((add_id_cim, add_excl_cim, rem_id_cim, rem_excl_cim)) = schema.per_rule_cims {
+        // `P2.2a` Item 8: `Add` takes `StringArray` (`8 | 0x2000`), `Remove` takes scalar `String` (`8`).
+        assert_ne!(add_id_cim, 0);
+        assert_ne!(add_excl_cim, 0);
+        assert_ne!(rem_id_cim, 0);
+        assert_ne!(rem_excl_cim, 0);
+    }
+
+    // 3. On Windows Server (such as CI's `windows-latest` runner), built-in Family 3 enforcement MUST execute
+    //    zero writes (`DF-60`) and report `not_enforced(server_antivirus_undeclared)`.
+    let os_info = super::inventory::read_windows_hello_os_info();
+    let is_server =
+        os_info.name.to_ascii_lowercase().contains("server") || os_info.edition.to_ascii_lowercase().contains("server");
+    if is_server {
+        let caps = super::inventory::probe_windows_capabilities(None, None);
+        let profile = DeviceProfile::from_hello(&os_info, &caps);
+        let compiled = compile_local_defender_policy(None).expect("compile built-in policy");
+        let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+        let uptime_ms = WindowsMonotonicClock.now_ms();
+        let report_id = Id::parse("00000000-0000-0000-0000-000000000025").expect("report id");
+        let ctx = DefenderObservationContext::read_only(
+            report_id,
+            1,
+            now_utc_ms,
+            InventoryTimeSource::DeviceWallClock,
+            uptime_ms,
+        );
+        let mut backend = super::defender::WindowsDefenderBackend;
+        let mut state = DefenderEnforcementState::default();
+        let outcome = enforce_defender_family3(
+            &mut backend,
+            &compiled.settings,
+            compiled.sha256,
+            compiled.schema_version,
+            &profile,
+            &ctx,
+            &mut state,
+        )
+        .expect("enforce_defender_family3 on Server undeclared");
+        assert_eq!(outcome.writes_attempted, 0, "DF-60: zero exclusion writes on Windows Server undeclared");
+        assert_eq!(
+            outcome.evaluation.report.settings["exclusion_paths"].state,
+            ownrmm_proto::policy_report::ComplianceState::NotEnforced
+        );
+        assert_eq!(
+            outcome.evaluation.report.settings["exclusion_paths"].reason.as_deref(),
+            Some("server_antivirus_undeclared")
+        );
+    }
+}

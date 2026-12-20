@@ -17,7 +17,7 @@ use std::path::Path;
 
 use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
 use ownrmm_agent_core::defender::{
-    DefenderAsrRuleWrite, DefenderBackend, DefenderEnforcementScope, DefenderEnforcementState,
+    DefenderAsrRuleWrite, DefenderBackend, DefenderEnforcementScope, DefenderEnforcementState, DefenderExclusionWrite,
     DefenderObservationContext, DefenderObservationSnapshot, DefenderScalarWrite, DefenderWriteError,
     GpoRegistrySnapshot, MAX_ENFORCEMENT_STATE_BYTES, RawDefenderPreferences, RawDefenderStatus,
     compile_local_defender_policy, encode_report_canonical_json, enforce_defender_cycle, parse_policy_manager_asr_keys,
@@ -25,16 +25,18 @@ use ownrmm_agent_core::defender::{
 use ownrmm_proto::channel::Capability;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
-use ownrmm_proto::policy::{CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
+use ownrmm_proto::policy::{CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle};
 
 use super::acl::is_current_process_local_system;
 use super::inspect::{current_pid, process_session_id};
 use super::registry::{
-    enum_hklm_value_names, hklm_value_exists, key_value_exists, open_hklm_readonly, read_hklm_u32, read_key_string,
-    read_key_u32,
+    enum_hklm_string_values, enum_hklm_value_names, hklm_value_exists, key_value_exists, open_hklm_readonly,
+    read_hklm_u32, read_key_string, read_key_u32,
 };
 use super::wmi::{
-    DEFAULT_WMI_TIMEOUT, DEFENDER_WMI_TIMEOUT, WmiError, WmiScalarInput, exec_defender_preference_add_asr_rules,
+    DEFAULT_WMI_TIMEOUT, DEFENDER_WMI_TIMEOUT, WmiError, WmiScalarInput,
+    exec_defender_preference_add_asr_rule_exclusion, exec_defender_preference_add_asr_rules,
+    exec_defender_preference_global_exclusion, exec_defender_preference_remove_asr_rule_exclusion,
     exec_defender_preference_set, probe_defender_modern_schema, query_defender_preferences_only,
     query_defender_status_only, query_defender_wmi_readonly, query_wsc_antivirus_products,
 };
@@ -57,6 +59,8 @@ const DEFENDER_POLICY_ASR_RULES_KEY: &str =
     r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\Rules";
 const DEFENDER_POLICY_ASR_EXCL_KEY: &str =
     r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\ASROnlyExclusions";
+const DEFENDER_POLICY_ASR_PER_RULE_EXCL_KEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\ASROnlyPerRuleExclusions";
 const DEFENDER_POLICY_EXCL_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions";
 const DEFENDER_POLICY_EXCL_PATHS_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths";
 const DEFENDER_POLICY_EXCL_EXT_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Extensions";
@@ -125,7 +129,7 @@ pub fn collect_defender_registry() -> GpoRegistrySnapshot {
         snap.hide_exclusions_from_local_admins_mdm = read_key_u32(&pm, "HideExclusionsFromLocalAdmins").ok().flatten();
         // `DF-39` check 5 / `DF-40`: inspect explicit named values under `Policy Manager` (never bare key
         // existence, since clean Windows 10/11 ship an empty `Policy Manager` key).
-        let mdm_checks: [(&str, &[&str]); 11] = [
+        let mdm_checks: [(&str, &[&str]); 16] = [
             ("realtime_protection", &["AllowRealtimeMonitoring", "DisableRealtimeMonitoring"]),
             ("behavior_monitoring", &["AllowBehaviorMonitoring", "DisableBehaviorMonitoring"]),
             ("ioav_protection", &["AllowIOAVProtection", "DisableIOAVProtection"]),
@@ -137,6 +141,11 @@ pub fn collect_defender_registry() -> GpoRegistrySnapshot {
             ("sample_submission", &["SubmitSamplesConsent"]),
             ("cloud_block_level", &["CloudBlockLevel", "MpCloudBlockLevel"]),
             ("cloud_extended_timeout_s", &["CloudExtendedTimeout", "MpBafsExtendedTimeout"]),
+            ("exclusion_paths", &["ExcludedPaths", "ExclusionPath"]),
+            ("exclusion_extensions", &["ExcludedExtensions", "ExclusionExtension"]),
+            ("exclusion_processes", &["ExcludedProcesses", "ExclusionProcess"]),
+            ("exclusion_ip_addresses", &["ExclusionIpAddress"]),
+            ("asr_exclusions", &["AttackSurfaceReductionOnlyExclusions", "ASROnlyExclusions"]),
         ];
         for (setting_key, value_names) in mdm_checks {
             if value_names.iter().any(|&v| key_value_exists(&pm, v).unwrap_or(false)) {
@@ -182,11 +191,20 @@ pub fn collect_defender_registry() -> GpoRegistrySnapshot {
     if let Ok(Some(asr)) = open_hklm_readonly(DEFENDER_POLICY_ASR_KEY) {
         snap.gpo_asr_rules_toggle = read_key_u32(&asr, "ExploitGuard_ASR_Rules").ok().flatten();
         snap.gpo_asr_exclusions_toggle = read_key_u32(&asr, "ExploitGuard_ASR_ASROnlyExclusions").ok().flatten();
+        snap.gpo_asr_rule_exclusions_toggle =
+            read_key_u32(&asr, "ExploitGuard_ASR_ASROnlyPerRuleExclusions").ok().flatten();
     }
     snap.gpo_asr_rule_guids =
         enum_hklm_value_names(DEFENDER_POLICY_ASR_RULES_KEY, MAX_GPO_LIST_ENTRIES).ok().flatten().unwrap_or_default();
     snap.gpo_asr_exclusions =
         enum_hklm_value_names(DEFENDER_POLICY_ASR_EXCL_KEY, MAX_GPO_LIST_ENTRIES).ok().flatten().unwrap_or_default();
+    if let Ok(Some(per_rule_pairs)) =
+        enum_hklm_string_values(DEFENDER_POLICY_ASR_PER_RULE_EXCL_KEY, MAX_GPO_LIST_ENTRIES)
+    {
+        for (guid, paths) in per_rule_pairs {
+            snap.gpo_asr_rule_exclusions.insert(guid, paths);
+        }
+    }
 
     if let Ok(Some(excl)) = open_hklm_readonly(DEFENDER_POLICY_EXCL_KEY) {
         snap.gpo_exclusion_paths_toggle = read_key_u32(&excl, "Exclusions_Paths").ok().flatten();
@@ -336,6 +354,46 @@ impl DefenderBackend for WindowsDefenderBackend {
             other => DefenderWriteError::Failed(other.detail("MSFT_MpPreference.Add")),
         })
     }
+
+    fn write_defender_exclusion(&mut self, write: &DefenderExclusionWrite) -> Result<(), DefenderWriteError> {
+        let param_for_kind = |kind: ExclusionKind| -> &'static str {
+            match kind {
+                ExclusionKind::Path => "ExclusionPath",
+                ExclusionKind::Extension => "ExclusionExtension",
+                ExclusionKind::Process => "ExclusionProcess",
+                ExclusionKind::IpAddress => "ExclusionIpAddress",
+                ExclusionKind::AsrPath => "AttackSurfaceReductionOnlyExclusions",
+            }
+        };
+        let map_err = |op: &'static str| {
+            move |err: WmiError| match err {
+                WmiError::TimedOut => DefenderWriteError::TimedOut,
+                WmiError::AccessDenied => DefenderWriteError::AccessDenied,
+                other => DefenderWriteError::Failed(other.detail(op)),
+            }
+        };
+        match write {
+            DefenderExclusionWrite::AddGlobal { kind, entries } => {
+                exec_defender_preference_global_exclusion("Add", param_for_kind(*kind), entries, DEFENDER_WMI_TIMEOUT)
+                    .map_err(map_err("MSFT_MpPreference.Add"))
+            }
+            DefenderExclusionWrite::RemoveGlobal { kind, entries } => exec_defender_preference_global_exclusion(
+                "Remove",
+                param_for_kind(*kind),
+                entries,
+                DEFENDER_WMI_TIMEOUT,
+            )
+            .map_err(map_err("MSFT_MpPreference.Remove")),
+            DefenderExclusionWrite::AddAsrRule { rule_id, entry } => {
+                exec_defender_preference_add_asr_rule_exclusion(rule_id.as_str(), entry, DEFENDER_WMI_TIMEOUT)
+                    .map_err(map_err("MSFT_MpPreference.Add"))
+            }
+            DefenderExclusionWrite::RemoveAsrRule { rule_id, entry } => {
+                exec_defender_preference_remove_asr_rule_exclusion(rule_id.as_str(), entry, DEFENDER_WMI_TIMEOUT)
+                    .map_err(map_err("MSFT_MpPreference.Remove"))
+            }
+        }
+    }
 }
 
 /// Output of one lab-only Defender enforcement verification run (`verify-defender-family1` / `family2`).
@@ -386,6 +444,19 @@ pub fn verify_defender_family2_lab(
     state_file_path: Option<&Path>,
 ) -> Result<DefenderFamily1VerifyOutput, String> {
     verify_defender_family_lab(policy_json_path, state_file_path, DefenderEnforcementScope::Family2AsrRules)
+}
+
+/// Runs one Family 3 Defender exclusions (global + per-rule ASR exclusions) enforcement cycle on a disposable
+/// lab VM (`P2.2c`, `DF-28` to `DF-37`, `DF-59`, `DF-63`, `Q-28`, `Q-105`).
+///
+/// Requires `OWNRMM_LAB_DEFENDER_WRITE=1` in the environment (in addition to the CLI's
+/// `--i-am-a-disposable-lab-vm` flag) so no developer machine or CI runner can ever mutate Defender state
+/// accidentally.
+pub fn verify_defender_family3_lab(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    verify_defender_family_lab(policy_json_path, state_file_path, DefenderEnforcementScope::Family3Exclusions)
 }
 
 fn verify_defender_family_lab(

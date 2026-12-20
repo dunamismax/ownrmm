@@ -93,6 +93,7 @@ enum Command {
     ObserveDefender,
     VerifyDefenderFamily1 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
     VerifyDefenderFamily2 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
+    VerifyDefenderFamily3 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -254,6 +255,8 @@ where
             .map(|(policy_json, state_file)| Command::VerifyDefenderFamily1 { policy_json, state_file }),
         "verify-defender-family2" => parse_verify_defender_family_args("verify-defender-family2", iter)
             .map(|(policy_json, state_file)| Command::VerifyDefenderFamily2 { policy_json, state_file }),
+        "verify-defender-family3" => parse_verify_defender_family_args("verify-defender-family3", iter)
+            .map(|(policy_json, state_file)| Command::VerifyDefenderFamily3 { policy_json, state_file }),
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -1463,6 +1466,9 @@ fn main() -> ExitCode {
         Ok(Command::VerifyDefenderFamily2 { policy_json, state_file }) => {
             run_verify_defender_family(|| os::verify_defender_family2(policy_json.as_deref(), state_file.as_deref()))
         }
+        Ok(Command::VerifyDefenderFamily3 { policy_json, state_file }) => {
+            run_verify_defender_family(|| os::verify_defender_family3(policy_json.as_deref(), state_file.as_deref()))
+        }
         Err(message) => {
             eprintln!("error: {message}");
             print_usage();
@@ -1762,6 +1768,39 @@ mod tests {
         assert!(
             parse_args(vec![
                 "verify-defender-family2".to_owned(),
+                "--i-am-a-disposable-lab-vm".to_owned(),
+                "--unknown".to_owned(),
+            ])
+            .is_err()
+        );
+
+        // P2.2c: lab-only Defender Family 3 (exclusions) verification subcommand MUST refuse without explicit lab flag.
+        assert!(parse_args(vec!["verify-defender-family3".to_owned()]).is_err());
+        assert!(
+            parse_args(vec![
+                "verify-defender-family3".to_owned(),
+                "--policy-json".to_owned(),
+                "policy.json".to_owned(),
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            parse_args(vec![
+                "verify-defender-family3".to_owned(),
+                "--i-am-a-disposable-lab-vm".to_owned(),
+                "--policy-json".to_owned(),
+                r"C:\Windows\Temp\excl-policy.json".to_owned(),
+                "--state-file".to_owned(),
+                r"C:\Windows\Temp\excl-state.json".to_owned(),
+            ]),
+            Ok(Command::VerifyDefenderFamily3 {
+                policy_json: Some(PathBuf::from(r"C:\Windows\Temp\excl-policy.json")),
+                state_file: Some(PathBuf::from(r"C:\Windows\Temp\excl-state.json")),
+            })
+        );
+        assert!(
+            parse_args(vec![
+                "verify-defender-family3".to_owned(),
                 "--i-am-a-disposable-lab-vm".to_owned(),
                 "--unknown".to_owned(),
             ])

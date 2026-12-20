@@ -29,6 +29,10 @@ pub const ASR_RULE_OFFICE_MACRO_WIN32: &str = "92e97fa1-2edf-4476-bdd6-9dd0b4ddd
 pub const WINDOWS_10_1903_BUILD: u32 = 18362;
 /// Windows 10 version 1809 / Windows Server 2019 build number (`DF-24`, `DF-43`).
 pub const WINDOWS_1809_BUILD: u32 = 17763;
+/// WMI `MSFT_MpPreference` parameter name for per-rule ASR exclusion rule GUIDs (`DF-29`, `Q-105`, §11 item 8).
+pub const WMI_PARAM_ASR_RULE_EXCLUSIONS_ID: &str = "AttackSurfaceReductionRules_RuleSpecificExclusions_Id";
+/// WMI `MSFT_MpPreference` parameter name for per-rule ASR exclusion path lists (`DF-29`, `Q-105`, §11 item 8).
+pub const WMI_PARAM_ASR_RULE_EXCLUSIONS: &str = "AttackSurfaceReductionRules_RuleSpecificExclusions";
 
 /// Whether a Windows machine is a client (Windows 10/11) or Windows Server (`DF-24`, `DF-48`, `DF-60`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,9 +66,11 @@ pub struct DeviceProfile {
     /// `None` on the server (which has only `hello` capabilities); `Some(set)` on the agent once WMI class
     /// introspection has run.
     pub available_wmi_parameters: Option<BTreeSet<String>>,
-    /// Whether a verified local interface for per-rule ASR exclusions is available (`DF-29`, `Q-28`).
+    /// Whether a verified local interface for per-rule ASR exclusions is available (`DF-29`, `Q-28`, `Q-105`).
     ///
-    /// Always `false` in OwnRMM 1.0 unless `P2.2` proves a supported local interface.
+    /// Defaults to `false` (reporting `not_applicable(no_local_interface)` when WMI parameters are unavailable
+    /// or omit `AttackSurfaceReductionRules_RuleSpecificExclusions*`); enabled automatically by
+    /// [`Self::with_wmi_parameters`] when runtime `DF-7` introspection confirms both parameters exist.
     pub local_asr_rule_exclusions_supported: bool,
 }
 
@@ -99,14 +105,20 @@ impl DeviceProfile {
         }
     }
 
-    /// Attaches agent-side WMI `MSFT_MpPreference` parameter discovery (`DF-7`).
+    /// Attaches agent-side WMI `MSFT_MpPreference` parameter discovery (`DF-7`, `Q-105`).
+    ///
+    /// Automatically enables [`Self::local_asr_rule_exclusions_supported`] iff both
+    /// [`WMI_PARAM_ASR_RULE_EXCLUSIONS_ID`] and [`WMI_PARAM_ASR_RULE_EXCLUSIONS`] are present.
     #[must_use]
     pub fn with_wmi_parameters<I, S>(mut self, parameters: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.available_wmi_parameters = Some(parameters.into_iter().map(Into::into).collect());
+        let set: BTreeSet<String> = parameters.into_iter().map(Into::into).collect();
+        self.local_asr_rule_exclusions_supported =
+            set.contains(WMI_PARAM_ASR_RULE_EXCLUSIONS_ID) && set.contains(WMI_PARAM_ASR_RULE_EXCLUSIONS);
+        self.available_wmi_parameters = Some(set);
         self
     }
 
@@ -429,7 +441,7 @@ fn evaluate_asr_rule_applicability(guid: &Id, value_is_known: bool, profile: &De
     evaluate_asr_rule_os_applicability(guid, profile)
 }
 
-fn evaluate_asr_rule_os_applicability(guid: &Id, profile: &DeviceProfile) -> Applicability {
+pub(crate) fn evaluate_asr_rule_os_applicability(guid: &Id, profile: &DeviceProfile) -> Applicability {
     match guid.as_str() {
         ASR_RULE_WEBSHELL_SERVER if matches!(profile.windows_role, Some(WindowsRole::Client)) => {
             Applicability::NotApplicable(NotApplicableReason::ServerOnly)

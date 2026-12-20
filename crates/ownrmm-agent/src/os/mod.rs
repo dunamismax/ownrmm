@@ -656,3 +656,33 @@ pub fn verify_defender_family2(
 ) -> Result<DefenderFamily1VerifyOutput, String> {
     Err("`verify-defender-family2` is supported only on Windows lab VMs".to_owned())
 }
+
+/// Runs one Family 3 Defender exclusions enforcement cycle on a disposable Windows lab VM (`P2.2c`).
+#[cfg(windows)]
+pub fn verify_defender_family3(
+    policy_json_path: Option<&Path>,
+    state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    let out = windows::defender::verify_defender_family3_lab(policy_json_path, state_file_path)?;
+    Ok(DefenderFamily1VerifyOutput {
+        running_as_system: out.running_as_system,
+        session_id: out.session_id,
+        writes_attempted: out.writes_attempted,
+        settings_repaired: out.settings_repaired,
+        settings_suppressed_no_write: out.settings_suppressed_no_write,
+        settings_failed_readback: out.settings_failed_readback,
+        write_errors: out.write_errors,
+        aborted_defender_inactive: out.aborted_defender_inactive,
+        raw_asr_pairs: out.raw_asr_pairs,
+        report_json: out.report_json,
+    })
+}
+
+/// Runs one Family 3 Defender exclusions enforcement cycle (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn verify_defender_family3(
+    _policy_json_path: Option<&Path>,
+    _state_file_path: Option<&Path>,
+) -> Result<DefenderFamily1VerifyOutput, String> {
+    Err("`verify-defender-family3` is supported only on Windows lab VMs".to_owned())
+}

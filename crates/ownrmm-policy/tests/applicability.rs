@@ -377,3 +377,82 @@ fn mt_61_pr_93_pr_171_unknown_minor_schema_settings_values_and_rules_are_not_app
     assert_eq!(diff.pua_protection.state, ComplianceState::Compliant);
     assert!(!diff.needs_any_write());
 }
+
+#[test]
+fn q_105_df_29_asr_rule_exclusions_enable_only_when_both_wmi_params_present() {
+    let mut input = DefenderCompileInput::new(id(0x05));
+    input.layers.push(DefenderLayer::global(
+        id(0x25),
+        1,
+        DefenderPolicyDocument {
+            asr_rule_exclusions: BTreeMap::from([
+                (rule_id(ASR_RULE_WMI_PERSISTENCE), SetOverride::unlocked([r"C:\Tools\wmi.exe"])),
+                (rule_id(ASR_RULE_WEBSHELL_SERVER), SetOverride::unlocked([r"C:\Inetpub\ws.aspx"])),
+                (rule_id(ASR_RULE_OFFICE_MACRO_WIN32), SetOverride::unlocked([r"C:\Office\macro.xlsm"])),
+                (rule_id(ASR_RULES[12].guid), SetOverride::unlocked([r"C:\Tools\psexec.exe"])),
+            ]),
+            ..Default::default()
+        },
+    ));
+    let compiled = compile_defender(&input).expect("compiles");
+    let settings = defender_settings(&compiled.document);
+
+    // 1. Server-side / no WMI params -> stays `NotApplicable(NoLocalInterface)`.
+    let no_wmi = DeviceProfile::from_hello(&win11_os(), &caps(Some(cap_ok()), Some(cap_ok())));
+    assert!(!no_wmi.local_asr_rule_exclusions_supported);
+    let app_no_wmi = evaluate_defender_applicability(settings, &no_wmi);
+    assert_eq!(
+        app_no_wmi.asr_rule_exclusions_setting,
+        Applicability::NotApplicable(NotApplicableReason::NoLocalInterface)
+    );
+    assert_eq!(
+        app_no_wmi.asr_rule_exclusions[&rule_id(ASR_RULES[12].guid)],
+        Applicability::NotApplicable(NotApplicableReason::NoLocalInterface)
+    );
+
+    // 2. Older Defender WMI schema missing either parameter -> stays `NotApplicable(NoLocalInterface)`.
+    let partial_wmi = DeviceProfile::from_hello(&win11_os(), &caps(Some(cap_ok()), Some(cap_ok())))
+        .with_wmi_parameters([ownrmm_policy::WMI_PARAM_ASR_RULE_EXCLUSIONS_ID]);
+    assert!(!partial_wmi.local_asr_rule_exclusions_supported);
+    let app_partial = evaluate_defender_applicability(settings, &partial_wmi);
+    assert_eq!(
+        app_partial.asr_rule_exclusions_setting,
+        Applicability::NotApplicable(NotApplicableReason::NoLocalInterface)
+    );
+
+    // 3. Modern Defender WMI schema exposing both parameters -> enabled per OS role & build (`DF-24`, `Q-105`).
+    let win11_modern = DeviceProfile::from_hello(&win11_os(), &caps(Some(cap_ok()), Some(cap_ok())))
+        .with_wmi_parameters([
+            ownrmm_policy::WMI_PARAM_ASR_RULE_EXCLUSIONS_ID,
+            ownrmm_policy::WMI_PARAM_ASR_RULE_EXCLUSIONS,
+        ]);
+    assert!(win11_modern.local_asr_rule_exclusions_supported);
+    let app_modern = evaluate_defender_applicability(settings, &win11_modern);
+    assert_eq!(app_modern.asr_rule_exclusions_setting, Applicability::Applicable);
+    assert_eq!(app_modern.asr_rule_exclusions[&rule_id(ASR_RULES[12].guid)], Applicability::Applicable);
+    assert_eq!(app_modern.asr_rule_exclusions[&rule_id(ASR_RULE_WMI_PERSISTENCE)], Applicability::Applicable);
+    assert_eq!(app_modern.asr_rule_exclusions[&rule_id(ASR_RULE_OFFICE_MACRO_WIN32)], Applicability::Applicable);
+    assert_eq!(
+        app_modern.asr_rule_exclusions[&rule_id(ASR_RULE_WEBSHELL_SERVER)],
+        Applicability::NotApplicable(NotApplicableReason::ServerOnly)
+    );
+
+    // 4. Windows Server 2019 (`17763`) with both parameters -> Rule 3 unsupported_os_version, Rule 17 applicable,
+    //    Rule 18 client_only, Rule 13 applicable.
+    let srv_modern = DeviceProfile::from_hello(&server_2019_os(), &caps(Some(cap_ok()), None)).with_wmi_parameters([
+        ownrmm_policy::WMI_PARAM_ASR_RULE_EXCLUSIONS_ID,
+        ownrmm_policy::WMI_PARAM_ASR_RULE_EXCLUSIONS,
+    ]);
+    let app_srv = evaluate_defender_applicability(settings, &srv_modern);
+    assert_eq!(app_srv.asr_rule_exclusions_setting, Applicability::Applicable);
+    assert_eq!(
+        app_srv.asr_rule_exclusions[&rule_id(ASR_RULE_WMI_PERSISTENCE)],
+        Applicability::NotApplicable(NotApplicableReason::UnsupportedOsVersion)
+    );
+    assert_eq!(app_srv.asr_rule_exclusions[&rule_id(ASR_RULE_WEBSHELL_SERVER)], Applicability::Applicable);
+    assert_eq!(
+        app_srv.asr_rule_exclusions[&rule_id(ASR_RULE_OFFICE_MACRO_WIN32)],
+        Applicability::NotApplicable(NotApplicableReason::ClientOnly)
+    );
+    assert_eq!(app_srv.asr_rule_exclusions[&rule_id(ASR_RULES[12].guid)], Applicability::Applicable);
+}

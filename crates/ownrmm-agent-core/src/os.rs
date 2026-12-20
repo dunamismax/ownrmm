@@ -24,7 +24,7 @@ use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
 use ownrmm_policy::ObservedAsrRuleMode;
-use ownrmm_proto::policy::{AsrRuleMode, CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
+use ownrmm_proto::policy::{AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle};
 
 /// Typed error returned by [`Storage`] and [`KeyCustody`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -914,6 +914,64 @@ impl DefenderAsrRuleWrite {
     }
 }
 
+/// One typed Family 3 Microsoft Defender exclusion mutation via `MSFT_MpPreference.Add` or `Remove`
+/// (`P2.2c`, `DF-9`, `DF-28`, `DF-29`, `DF-33`, `DF-34`, `DF-63`, `Q-28`, `Q-105`, §11 items 7–8).
+///
+/// By construction, this enum cannot represent any Group Policy registry write (`Q-28`), cannot broaden a
+/// per-rule ASR exclusion to global `AttackSurfaceReductionOnlyExclusions` (`DF-29`), and always requires
+/// both `rule_id` and `entry` for per-rule `Remove` so sibling paths on a rule are never wiped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefenderExclusionWrite {
+    /// `MSFT_MpPreference.Add` for one of the 5 global exclusion sets (`VT_ARRAY | VT_BSTR`).
+    AddGlobal {
+        /// Which global exclusion set (`ExclusionPath`, `ExclusionExtension`, `ExclusionProcess`,
+        /// `ExclusionIpAddress`, or `AttackSurfaceReductionOnlyExclusions`).
+        kind: ExclusionKind,
+        /// Verbatim exclusion entries to add.
+        entries: Vec<String>,
+    },
+    /// `MSFT_MpPreference.Remove` for one of the 5 global exclusion sets (`VT_ARRAY | VT_BSTR`).
+    RemoveGlobal {
+        /// Which global exclusion set.
+        kind: ExclusionKind,
+        /// Exact verbatim `readback_text` / machine entries to remove (`DF-32`, `DF-63`).
+        entries: Vec<String>,
+    },
+    /// `MSFT_MpPreference.Add` for one per-rule ASR exclusion (`VT_ARRAY | VT_BSTR`, `Q-28`, `Q-105`).
+    AddAsrRule {
+        /// Canonical lowercase ASR rule GUID.
+        rule_id: Id,
+        /// Verbatim exclusion path to add to `rule_id`.
+        entry: String,
+    },
+    /// `MSFT_MpPreference.Remove` for one per-rule ASR exclusion (scalar `VT_BSTR`, §11 item 8, `Q-105`).
+    RemoveAsrRule {
+        /// Canonical lowercase ASR rule GUID.
+        rule_id: Id,
+        /// Exact verbatim `readback_text` / machine path to remove from `rule_id`.
+        entry: String,
+    },
+}
+
+impl DefenderExclusionWrite {
+    /// Canonical Defender policy setting key targeted by this write.
+    #[must_use]
+    pub fn setting_key(&self) -> String {
+        match self {
+            Self::AddGlobal { kind, .. } | Self::RemoveGlobal { kind, .. } => match kind {
+                ExclusionKind::Path => "exclusion_paths".to_owned(),
+                ExclusionKind::Extension => "exclusion_extensions".to_owned(),
+                ExclusionKind::Process => "exclusion_processes".to_owned(),
+                ExclusionKind::IpAddress => "exclusion_ip_addresses".to_owned(),
+                ExclusionKind::AsrPath => "asr_exclusions".to_owned(),
+            },
+            Self::AddAsrRule { rule_id, .. } | Self::RemoveAsrRule { rule_id, .. } => {
+                format!("asr_rule_exclusions.{rule_id}")
+            }
+        }
+    }
+}
+
 /// Typed failure returned by [`DefenderBackend`] write operations (`DF-10`, `DF-51`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefenderWriteError {
@@ -985,4 +1043,15 @@ pub trait DefenderBackend: fmt::Debug {
     ///
     /// Returns [`DefenderWriteError`] if the WMI call failed or timed out (`DF-10`, `DF-51`).
     fn write_defender_asr_rules(&mut self, rules: &[DefenderAsrRuleWrite]) -> Result<(), DefenderWriteError>;
+
+    /// Executes one Family 3 exclusion `Add` or `Remove` mutation through `MSFT_MpPreference.Add` /
+    /// `MSFT_MpPreference.Remove` (`DF-9`, `DF-28`, `DF-29`, `DF-33`, `DF-34`, `DF-63`, `Q-28`, `Q-105`).
+    ///
+    /// Returning `Ok(())` indicates only that the WMI method returned `S_OK` / `0`; callers MUST read back
+    /// through [`Self::read_defender_preferences`] to verify the change held (`DF-38`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DefenderWriteError`] if the WMI call failed or timed out (`DF-10`, `DF-51`).
+    fn write_defender_exclusion(&mut self, write: &DefenderExclusionWrite) -> Result<(), DefenderWriteError>;
 }

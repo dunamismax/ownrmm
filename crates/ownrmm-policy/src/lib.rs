@@ -17,7 +17,8 @@ pub mod weaken;
 pub use applicability::{
     ASR_RULE_OFFICE_MACRO_WIN32, ASR_RULE_WEBSHELL_SERVER, ASR_RULE_WMI_PERSISTENCE, Applicability,
     CAP_DEFENDER_MODERN, CAP_SECURITY_CENTER2, DefenderApplicability, DeviceProfile, NotApplicableReason,
-    WINDOWS_10_1903_BUILD, WINDOWS_1809_BUILD, WindowsRole, evaluate_defender_applicability,
+    WINDOWS_10_1903_BUILD, WINDOWS_1809_BUILD, WMI_PARAM_ASR_RULE_EXCLUSIONS, WMI_PARAM_ASR_RULE_EXCLUSIONS_ID,
+    WindowsRole, evaluate_defender_applicability,
 };
 pub use defender::{
     CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, compile_defender,

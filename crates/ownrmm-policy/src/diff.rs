@@ -18,7 +18,7 @@ pub use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, Poli
 
 use crate::applicability::{
     ASR_RULE_WMI_PERSISTENCE, Applicability, DeviceProfile, NotApplicableReason, WINDOWS_10_1903_BUILD,
-    WINDOWS_1809_BUILD, WindowsRole, evaluate_defender_applicability,
+    WINDOWS_1809_BUILD, WindowsRole, evaluate_asr_rule_os_applicability, evaluate_defender_applicability,
 };
 
 /// Minimum Defender platform version required for ASR `warn` mode (`DF-23`).
@@ -485,6 +485,13 @@ pub struct DefenderActualState {
     pub agent_added_exclusions: ExclusionsByKind<AgentAddedExclusion>,
     /// Exclusions present under Group Policy's exclusions registry key (`DF-59`).
     pub group_policy_exclusions: ExclusionsByKind<String>,
+    /// Observed per-rule ASR exclusions keyed by canonical lowercase rule GUID (`DF-29`, `Q-105`, §11 item 8).
+    /// Absent GUIDs mean Defender currently reports no per-rule exclusions for that rule.
+    pub asr_rule_exclusions: BTreeMap<Id, ObservedSet>,
+    /// Per-rule ASR exclusions OwnRMM itself previously added (`DF-63`, `Q-105`).
+    pub agent_added_asr_rule_exclusions: BTreeMap<Id, Vec<AgentAddedExclusion>>,
+    /// Per-rule ASR exclusions present under Group Policy's `ASR\ASROnlyPerRuleExclusions` key (`DF-59`, `Q-105`).
+    pub group_policy_asr_rule_exclusions: BTreeMap<Id, Vec<String>>,
 }
 
 impl DefenderActualState {
@@ -537,6 +544,9 @@ impl DefenderActualState {
             exclusion_ip_addresses: ObservedSet::Values(Vec::new()),
             agent_added_exclusions: ExclusionsByKind::default(),
             group_policy_exclusions: ExclusionsByKind::default(),
+            asr_rule_exclusions: BTreeMap::new(),
+            agent_added_asr_rule_exclusions: BTreeMap::new(),
+            group_policy_asr_rule_exclusions: BTreeMap::new(),
         }
     }
 }
@@ -900,37 +910,57 @@ pub fn diff_defender(
         &app.asr_exclusions,
         gate,
         actual,
+        actual.group_policy_exclusions.for_kind(ExclusionKind::AsrPath),
+        actual.agent_added_exclusions.for_kind(ExclusionKind::AsrPath),
         remove_unlisted,
     );
 
+    let mut rule_excl_guids: BTreeSet<Id> = desired.asr_rule_exclusions.keys().cloned().collect();
+    if app.asr_rule_exclusions_setting.is_applicable() {
+        for (guid, tracked) in &actual.agent_added_asr_rule_exclusions {
+            if !tracked.is_empty() && asr_rule_by_guid(guid.as_str()).is_some() {
+                rule_excl_guids.insert(guid.clone());
+            }
+        }
+        for (guid, obs) in &actual.asr_rule_exclusions {
+            if matches!(obs, ObservedSet::Values(entries) if !entries.is_empty())
+                && asr_rule_by_guid(guid.as_str()).is_some()
+            {
+                rule_excl_guids.insert(guid.clone());
+            }
+        }
+    }
+
+    let empty_desired_set = MergedSet { members: Vec::new(), lock: None, refused: Vec::new() };
+    let empty_observed_set = ObservedSet::Values(Vec::new());
     let mut asr_rule_exclusions = BTreeMap::new();
-    for (guid, set) in &desired.asr_rule_exclusions {
-        let rule_app = app
-            .asr_rule_exclusions
-            .get(guid)
-            .cloned()
-            .unwrap_or(Applicability::NotApplicable(NotApplicableReason::NoLocalInterface));
-        let diff = match rule_app {
-            Applicability::NotApplicable(reason) => SetDiff {
-                state: ComplianceState::NotApplicable,
-                detail: ComplianceDetail::NotApplicable(reason),
-                to_add: Vec::new(),
-                to_remove_own: Vec::new(),
-                to_remove_unlisted: Vec::new(),
-                unlisted: Vec::new(),
-            },
-            Applicability::Applicable => diff_exclusion_set(
-                &format!("asr_rule_exclusions.{guid}"),
-                ExclusionKind::AsrPath,
-                set,
-                &ObservedSet::Values(Vec::new()),
-                &Applicability::Applicable,
-                gate,
-                actual,
-                remove_unlisted,
-            ),
-        };
-        asr_rule_exclusions.insert(guid.clone(), diff);
+    for guid in rule_excl_guids {
+        let rule_app = app.asr_rule_exclusions.get(&guid).cloned().unwrap_or_else(|| {
+            if !app.asr_rule_exclusions_setting.is_applicable() {
+                app.asr_rule_exclusions_setting.clone()
+            } else if asr_rule_by_guid(guid.as_str()).is_none() {
+                Applicability::NotApplicable(NotApplicableReason::UnknownSetting)
+            } else {
+                evaluate_asr_rule_os_applicability(&guid, profile)
+            }
+        });
+        let desired_set = desired.asr_rule_exclusions.get(&guid).unwrap_or(&empty_desired_set);
+        let actual_obs = actual.asr_rule_exclusions.get(&guid).unwrap_or(&empty_observed_set);
+        let gp_entries = actual.group_policy_asr_rule_exclusions.get(&guid).map_or(&[][..], Vec::as_slice);
+        let agent_added = actual.agent_added_asr_rule_exclusions.get(&guid).map_or(&[][..], Vec::as_slice);
+        let diff = diff_exclusion_set(
+            &format!("asr_rule_exclusions.{guid}"),
+            ExclusionKind::AsrPath,
+            desired_set,
+            actual_obs,
+            &rule_app,
+            gate,
+            actual,
+            gp_entries,
+            agent_added,
+            remove_unlisted,
+        );
+        asr_rule_exclusions.insert(guid, diff);
     }
 
     let exclusion_paths = diff_exclusion_set(
@@ -941,6 +971,8 @@ pub fn diff_defender(
         &app.exclusion_paths,
         gate,
         actual,
+        actual.group_policy_exclusions.for_kind(ExclusionKind::Path),
+        actual.agent_added_exclusions.for_kind(ExclusionKind::Path),
         remove_unlisted,
     );
     let exclusion_extensions = diff_exclusion_set(
@@ -951,6 +983,8 @@ pub fn diff_defender(
         &app.exclusion_extensions,
         gate,
         actual,
+        actual.group_policy_exclusions.for_kind(ExclusionKind::Extension),
+        actual.agent_added_exclusions.for_kind(ExclusionKind::Extension),
         remove_unlisted,
     );
     let exclusion_processes = diff_exclusion_set(
@@ -961,6 +995,8 @@ pub fn diff_defender(
         &app.exclusion_processes,
         gate,
         actual,
+        actual.group_policy_exclusions.for_kind(ExclusionKind::Process),
+        actual.agent_added_exclusions.for_kind(ExclusionKind::Process),
         remove_unlisted,
     );
     let exclusion_ip_addresses = diff_exclusion_set(
@@ -971,6 +1007,8 @@ pub fn diff_defender(
         &app.exclusion_ip_addresses,
         gate,
         actual,
+        actual.group_policy_exclusions.for_kind(ExclusionKind::IpAddress),
+        actual.agent_added_exclusions.for_kind(ExclusionKind::IpAddress),
         remove_unlisted,
     );
 
@@ -1379,6 +1417,8 @@ fn diff_exclusion_set(
     app: &Applicability,
     gate: MachineGate,
     actual_state: &DefenderActualState,
+    gp_entries: &[String],
+    agent_added: &[AgentAddedExclusion],
     remove_unlisted: bool,
 ) -> SetDiff {
     if let Applicability::NotApplicable(reason) = app {
@@ -1431,14 +1471,8 @@ fn diff_exclusion_set(
         desired.members.iter().map(|m| normalize_exclusion_for_compare(kind, &m.value)).collect();
     let actual_norm: BTreeSet<String> =
         actual_entries.iter().map(|e| normalize_exclusion_for_compare(kind, e)).collect();
-    let gp_norm: BTreeSet<String> = actual_state
-        .group_policy_exclusions
-        .for_kind(kind)
-        .iter()
-        .map(|e| normalize_exclusion_for_compare(kind, e))
-        .collect();
+    let gp_norm: BTreeSet<String> = gp_entries.iter().map(|e| normalize_exclusion_for_compare(kind, e)).collect();
 
-    let agent_added = actual_state.agent_added_exclusions.for_kind(kind);
     let agent_added_readback_norm: BTreeSet<String> =
         agent_added.iter().map(|e| normalize_exclusion_for_compare(kind, &e.readback_text)).collect();
     let agent_added_active_policy_norm: BTreeSet<String> = agent_added

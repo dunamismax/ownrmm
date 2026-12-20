@@ -383,6 +383,24 @@ pub fn enum_hklm_value_names(subkey: &str, max_values: usize) -> Result<Option<V
     enum_key_value_names(&hkey, max_values).map(Some)
 }
 
+/// Enumerates all `(name, string_value)` `REG_SZ` / `REG_EXPAND_SZ` pairs under an `HKLM` subkey
+/// (`KEY_READ | KEY_WOW64_64KEY`), bounded to at most `max_values` entries (`DF-40`, `Q-105`).
+///
+/// Returns `Ok(None)` when the key does not exist; non-string values under the key are skipped.
+pub fn enum_hklm_string_values(subkey: &str, max_values: usize) -> Result<Option<Vec<(String, String)>>, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(None);
+    };
+    let names = enum_key_value_names(&hkey, max_values)?;
+    let mut pairs = Vec::with_capacity(names.len());
+    for name in names {
+        if let Ok(Some(val)) = read_key_string(&hkey, &name) {
+            pairs.push((name, val));
+        }
+    }
+    Ok(Some(pairs))
+}
+
 /// Enumerates direct subkey names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at
 /// most `max_keys` entries.
 ///

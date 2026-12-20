@@ -485,6 +485,102 @@ fn df_32_df_33_df_34_df_36_df_37_df_59_df_63_exclusion_diff_cases() {
 }
 
 #[test]
+fn q_105_df_29_df_34_df_36_df_59_df_63_per_rule_asr_exclusions_diff() {
+    let r13 = rule_id(13);
+    let r16 = rule_id(16);
+    let r4 = rule_id(4);
+    let mut profile = win11_profile().with_wmi_parameters([
+        "DisableRealtimeMonitoring",
+        "DisableBehaviorMonitoring",
+        "DisableIOAVProtection",
+        "DisableScriptScanning",
+        "EnableNetworkProtection",
+        "PUAProtection",
+        "MAPSReporting",
+        "DisableBlockAtFirstSeen",
+        "SubmitSamplesConsent",
+        "CloudBlockLevel",
+        "CloudExtendedTimeout",
+        "AttackSurfaceReductionRules_Ids",
+        "AttackSurfaceReductionRules_Actions",
+        "AttackSurfaceReductionOnlyExclusions",
+        "ExclusionPath",
+        "ExclusionExtension",
+        "ExclusionProcess",
+        "ExclusionIpAddress",
+        ownrmm_policy::WMI_PARAM_ASR_RULE_EXCLUSIONS_ID,
+        ownrmm_policy::WMI_PARAM_ASR_RULE_EXCLUSIONS,
+    ]);
+    assert!(profile.local_asr_rule_exclusions_supported);
+
+    let mut input = DefenderCompileInput::new(id(0x09));
+    input.layers.push(DefenderLayer::tenant(
+        &id(0x19),
+        id(0x39),
+        1,
+        DefenderPolicyDocument {
+            asr_rule_exclusions: BTreeMap::from([
+                (r13.clone(), SetOverride::unlocked([r"C:\Tools\a.exe"])),
+                (r4.clone(), SetOverride::unlocked([r"C:\Tools\gpo_want.exe"])),
+            ]),
+            ..Default::default()
+        },
+    ));
+    let compiled = compile_defender(&input).expect("compiles");
+
+    let mut actual = DefenderActualState::compliant_builtin_defaults();
+    // Rule 13 is missing `C:\Tools\a.exe` and has an independent entry `C:\Indep\keep.exe`.
+    actual.asr_rule_exclusions.insert(r13.clone(), ObservedSet::Values(vec![r"C:\Indep\keep.exe".to_owned()]));
+    // Rule 16 was previously in policy and tracked by OwnRMM (`DF-63`), now omitted from compiled `desired`!
+    actual.asr_rule_exclusions.insert(r16.clone(), ObservedSet::Values(vec![r"C:\Old\own.exe".to_owned()]));
+    actual.agent_added_asr_rule_exclusions.insert(
+        r16.clone(),
+        vec![AgentAddedExclusion {
+            policy_text: r"C:\Old\own.exe".to_owned(),
+            readback_text: r"C:\Old\own.exe".to_owned(),
+        }],
+    );
+    // Rule 4 is overridden by GPO `ASROnlyPerRuleExclusions` (`DF-40`, `DF-59`).
+    actual.asr_rule_exclusions.insert(r4.clone(), ObservedSet::Values(vec![r"C:\Gpo\only.exe".to_owned()]));
+    actual.group_policy_owned.insert(format!("asr_rule_exclusions.{r4}"));
+    actual.group_policy_asr_rule_exclusions.insert(r4.clone(), vec![r"C:\Gpo\only.exe".to_owned()]);
+
+    let diff = diff_defender(defender_settings(&compiled.document), &actual, &profile);
+    // Rule 13: adds `C:\Tools\a.exe`, leaves independent `C:\Indep\keep.exe` unlisted.
+    assert_eq!(diff.asr_rule_exclusions[&r13].state, ComplianceState::Drift);
+    assert_eq!(diff.asr_rule_exclusions[&r13].to_add, vec![r"C:\Tools\a.exe".to_owned()]);
+    assert_eq!(
+        diff.asr_rule_exclusions[&r13].unlisted,
+        vec![UnlistedExclusion { value: r"C:\Indep\keep.exe".to_owned(), owner: None }]
+    );
+    // Rule 16: even though omitted from compiled `desired.asr_rule_exclusions`, OwnRMM's tracked entry is scheduled for `DF-63` removal!
+    assert_eq!(diff.asr_rule_exclusions[&r16].state, ComplianceState::Drift);
+    assert_eq!(diff.asr_rule_exclusions[&r16].to_remove_own.len(), 1);
+    assert_eq!(diff.asr_rule_exclusions[&r16].to_remove_own[0].readback_text, r"C:\Old\own.exe");
+    assert!(diff.asr_rule_exclusions[&r16].unlisted.is_empty());
+    // Rule 4: GPO-owned -> `ManagedElsewhere(GroupPolicy)` with zero writes.
+    assert_eq!(diff.asr_rule_exclusions[&r4].state, ComplianceState::ManagedElsewhere);
+    assert_eq!(diff.asr_rule_exclusions[&r4].detail, ComplianceDetail::ManagedElsewhere(PolicyOwner::GroupPolicy));
+    assert!(!diff.asr_rule_exclusions[&r4].needs_write());
+
+    // Hidden per-rule exclusions -> `NotAuditable(Hidden)` with zero writes (`DF-36`).
+    actual.asr_rule_exclusions.insert(r13.clone(), ObservedSet::Hidden);
+    let diff_hidden = diff_defender(defender_settings(&compiled.document), &actual, &profile);
+    assert_eq!(diff_hidden.asr_rule_exclusions[&r13].state, ComplianceState::NotAuditable);
+    assert!(!diff_hidden.asr_rule_exclusions[&r13].needs_write());
+
+    // Without WMI support -> falls back to `NotApplicable(NoLocalInterface)` and omits R16 (`Q-105`).
+    profile.local_asr_rule_exclusions_supported = false;
+    let diff_fallback = diff_defender(defender_settings(&compiled.document), &actual, &profile);
+    assert_eq!(diff_fallback.asr_rule_exclusions[&r13].state, ComplianceState::NotApplicable);
+    assert_eq!(
+        diff_fallback.asr_rule_exclusions[&r13].detail,
+        ComplianceDetail::NotApplicable(ownrmm_policy::NotApplicableReason::NoLocalInterface)
+    );
+    assert!(!diff_fallback.asr_rule_exclusions.contains_key(&r16));
+}
+
+#[test]
 fn df_18_df_23_df_26_df_27_unmet_dependencies_and_extra_machine_asr_rules() {
     let device_id = id(0x07);
     let mut input = DefenderCompileInput::new(device_id);

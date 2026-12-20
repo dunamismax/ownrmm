@@ -25,7 +25,9 @@ use ownrmm_proto::inventory::{
     UnloadedProfilesSummary, VolumeInfo, Windows11Checks, Windows11Readiness,
 };
 use ownrmm_proto::job::Interpreter;
-use ownrmm_proto::policy::{ASR_RULES, AsrRuleMode, CloudBlockLevel, ProtectionMode, SampleSubmission, Toggle};
+use ownrmm_proto::policy::{
+    ASR_RULES, AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle,
+};
 use ownrmm_proto::policy_report::{AntivirusRegistrationState, RegisteredAntivirus};
 use ownrmm_proto::sign::SigningKey;
 
@@ -36,9 +38,10 @@ use crate::defender::{
     is_tamper_protected_setting,
 };
 use crate::os::{
-    AgentDriver, DefenderAsrRuleWrite, DefenderBackend, DefenderScalarWrite, DefenderWriteError, EnforcementReport,
-    EventLog, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessRunner,
-    ProcessSpec, Storage, StorageError, TempWriteHandle, validate_relative_dir, validate_relative_path,
+    AgentDriver, DefenderAsrRuleWrite, DefenderBackend, DefenderExclusionWrite, DefenderScalarWrite,
+    DefenderWriteError, EnforcementReport, EventLog, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessError,
+    ProcessExit, ProcessHandle, ProcessRunner, ProcessSpec, Storage, StorageError, TempWriteHandle,
+    validate_relative_dir, validate_relative_path,
 };
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
@@ -1325,6 +1328,8 @@ pub fn default_simulated_defender_snapshot() -> DefenderObservationSnapshot {
             exclusion_extensions: Some(Vec::new()),
             exclusion_processes: Some(Vec::new()),
             exclusion_ip_addresses: Some(Vec::new()),
+            asr_rule_exclusion_ids: Some(Vec::new()),
+            asr_rule_exclusions: Some(Vec::new()),
         }),
         registry: GpoRegistrySnapshot {
             managed_defender_product_type: Some(0),
@@ -1367,12 +1372,16 @@ pub struct SimulatedDefenderBackend {
     pub write_actions: VecDeque<SimulatedWriteAction>,
     /// FIFO queue of scripted ASR batch write outcomes; when empty, falls back to `silent_ignore_settings`.
     pub asr_write_actions: VecDeque<SimulatedWriteAction>,
+    /// FIFO queue of scripted Family 3 exclusion write outcomes; when empty, falls back to `silent_ignore_settings`.
+    pub exclusion_write_actions: VecDeque<SimulatedWriteAction>,
     /// FIFO queue of scripted `read_defender_preferences` outcomes; when empty, returns live `snapshot.preferences`.
     pub pref_read_overrides: Arc<Mutex<VecDeque<Result<RawDefenderPreferences, String>>>>,
     /// Every Family 1 scalar write call received in order.
     pub recorded_writes: Vec<DefenderScalarWrite>,
     /// Every Family 2 ASR `Add` batch received in order (each inner `Vec` preserves exact parallel-list order).
     pub recorded_asr_writes: Vec<Vec<DefenderAsrRuleWrite>>,
+    /// Every Family 3 exclusion `Add` / `Remove` call received in order.
+    pub recorded_exclusion_writes: Vec<DefenderExclusionWrite>,
     /// Count of `read_defender_status` calls.
     pub status_read_count: Arc<AtomicU64>,
     /// Count of `read_defender_preferences` calls.
@@ -1390,9 +1399,11 @@ impl SimulatedDefenderBackend {
             clamp_pua_off_to_audit: false,
             write_actions: VecDeque::new(),
             asr_write_actions: VecDeque::new(),
+            exclusion_write_actions: VecDeque::new(),
             pref_read_overrides: Arc::new(Mutex::new(VecDeque::new())),
             recorded_writes: Vec::new(),
             recorded_asr_writes: Vec::new(),
+            recorded_exclusion_writes: Vec::new(),
             status_read_count: Arc::new(AtomicU64::new(0)),
             preference_read_count: Arc::new(AtomicU64::new(0)),
         }
@@ -1513,6 +1524,90 @@ impl SimulatedDefenderBackend {
             }
         }
     }
+
+    fn apply_exclusion_to_prefs(&mut self, write: &DefenderExclusionWrite) {
+        let Ok(prefs) = self.snapshot.preferences.as_mut() else {
+            return;
+        };
+        if self.silent_ignore_settings.contains(&write.setting_key()) {
+            return;
+        }
+        match write {
+            DefenderExclusionWrite::AddGlobal { kind, entries } => {
+                let target = match kind {
+                    ExclusionKind::Path => prefs.exclusion_paths.get_or_insert_with(Vec::new),
+                    ExclusionKind::Extension => prefs.exclusion_extensions.get_or_insert_with(Vec::new),
+                    ExclusionKind::Process => prefs.exclusion_processes.get_or_insert_with(Vec::new),
+                    ExclusionKind::IpAddress => prefs.exclusion_ip_addresses.get_or_insert_with(Vec::new),
+                    ExclusionKind::AsrPath => prefs.asr_exclusions.get_or_insert_with(Vec::new),
+                };
+                // `P2.2a` Item 7: Defender stores entries verbatim and deduplicates `Add` only on
+                // case-insensitive exact string match.
+                for item in entries {
+                    if !target.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
+                        target.push(item.clone());
+                    }
+                }
+            }
+            DefenderExclusionWrite::RemoveGlobal { kind, entries } => {
+                let target = match kind {
+                    ExclusionKind::Path => prefs.exclusion_paths.get_or_insert_with(Vec::new),
+                    ExclusionKind::Extension => prefs.exclusion_extensions.get_or_insert_with(Vec::new),
+                    ExclusionKind::Process => prefs.exclusion_processes.get_or_insert_with(Vec::new),
+                    ExclusionKind::IpAddress => prefs.exclusion_ip_addresses.get_or_insert_with(Vec::new),
+                    ExclusionKind::AsrPath => prefs.asr_exclusions.get_or_insert_with(Vec::new),
+                };
+                // `P2.2a` Item 7: `ExclusionExtension` `Remove` ignores a leading `.` (removing `.dupext`
+                // deletes both `.DupExt` and `dupext`), while all other kinds require case-insensitive exact match.
+                if *kind == ExclusionKind::Extension {
+                    fn strip_dot(s: &str) -> &str {
+                        s.strip_prefix('.').unwrap_or(s)
+                    }
+                    target.retain(|existing| {
+                        !entries.iter().any(|rem| strip_dot(existing).eq_ignore_ascii_case(strip_dot(rem)))
+                    });
+                } else {
+                    target.retain(|existing| !entries.iter().any(|rem| existing.eq_ignore_ascii_case(rem)));
+                }
+            }
+            DefenderExclusionWrite::AddAsrRule { rule_id, entry } => {
+                let ids = prefs.asr_rule_exclusion_ids.get_or_insert_with(Vec::new);
+                let excls = prefs.asr_rule_exclusions.get_or_insert_with(Vec::new);
+                let guid = rule_id.as_str();
+                if let Some(idx) = ids.iter().position(|existing| existing.eq_ignore_ascii_case(guid)) {
+                    if let Some(slot) = excls.get_mut(idx) {
+                        let mut parts: Vec<String> =
+                            slot.split('|').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+                        if !parts.iter().any(|p| p.eq_ignore_ascii_case(entry)) {
+                            parts.push(entry.clone());
+                        }
+                        *slot = parts.join("|");
+                    }
+                } else {
+                    ids.push(guid.to_owned());
+                    excls.push(entry.clone());
+                }
+            }
+            DefenderExclusionWrite::RemoveAsrRule { rule_id, entry } => {
+                let ids = prefs.asr_rule_exclusion_ids.get_or_insert_with(Vec::new);
+                let excls = prefs.asr_rule_exclusions.get_or_insert_with(Vec::new);
+                let guid = rule_id.as_str();
+                if let Some(idx) = ids.iter().position(|existing| existing.eq_ignore_ascii_case(guid))
+                    && idx < excls.len()
+                {
+                    let mut parts: Vec<String> =
+                        excls[idx].split('|').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+                    parts.retain(|p| !p.eq_ignore_ascii_case(entry));
+                    if parts.is_empty() {
+                        ids.remove(idx);
+                        excls.remove(idx);
+                    } else {
+                        excls[idx] = parts.join("|");
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl DefenderBackend for SimulatedDefenderBackend {
@@ -1596,6 +1691,33 @@ impl DefenderBackend for SimulatedDefenderBackend {
         }
 
         self.apply_asr_rules_to_prefs(rules);
+        Ok(())
+    }
+
+    fn write_defender_exclusion(&mut self, write: &DefenderExclusionWrite) -> Result<(), DefenderWriteError> {
+        self.recorded_exclusion_writes.push(write.clone());
+        if let Some(action) = self.exclusion_write_actions.pop_front() {
+            return match action {
+                SimulatedWriteAction::Apply => {
+                    self.apply_exclusion_to_prefs(write);
+                    Ok(())
+                }
+                SimulatedWriteAction::SilentIgnore => Ok(()),
+                SimulatedWriteAction::Fail(err) => Err(err),
+                SimulatedWriteAction::FailAndStopDefender(err) => {
+                    if let Ok(ref mut st) = self.snapshot.status {
+                        st.am_service_enabled = Some(false);
+                        st.antivirus_enabled = Some(false);
+                        st.am_running_mode = Some("Not running".to_owned());
+                        st.realtime_protection_enabled = Some(false);
+                    }
+                    self.snapshot.preferences = Err("MSFT_MpPreference: WMI error 0x800106ba".to_owned());
+                    Err(err)
+                }
+            };
+        }
+
+        self.apply_exclusion_to_prefs(write);
         Ok(())
     }
 }
