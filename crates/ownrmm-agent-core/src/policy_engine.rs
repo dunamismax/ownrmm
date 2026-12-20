@@ -609,6 +609,9 @@ impl PolicyEnforcementEngine {
     }
 
     fn trigger_immediate(&mut self, mono_now: u64) {
+        if !self.startup_grace_done {
+            self.startup_grace_next_poll_mono_ms = self.startup_grace_next_poll_mono_ms.min(mono_now);
+        }
         if self.cycle_in_progress {
             self.pending_immediate_rerun = true;
         } else {

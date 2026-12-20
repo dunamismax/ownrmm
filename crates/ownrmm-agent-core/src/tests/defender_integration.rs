@@ -1043,5 +1043,10 @@ fn p2_2_df_41_df_47_df_53_mdm_unknown_flapping_and_handover_across_all_families(
     assert_wire_valid(&out_handover.evaluation.report);
     assert_eq!(out_handover.evaluation.report.settings["network_protection"].state, ComplianceState::Repaired);
     assert_eq!(out_handover.evaluation.report.settings["pua_protection"].state, ComplianceState::Repaired);
+    assert_eq!(
+        out_handover.evaluation.report.settings["cloud_extended_timeout_s"].state,
+        ComplianceState::Repaired,
+        "DF-47/P2.3: handover must clear DF-53 flapping suppressions so every setting is rechecked and repaired"
+    );
     assert!(state.suppressed.is_empty());
 }

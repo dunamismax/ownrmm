@@ -2798,3 +2798,81 @@ fn p2_3a_df_45_df_48_df_60_windows_antivirus_ownership_wsc_and_server_declaratio
     let ports = process_listening_ports(current_pid()).expect("inspect ports");
     assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: observation must open zero sockets");
 }
+
+#[test]
+fn p2_3_df_47_df_48_windows_wsc_change_registration_dynamic_load_and_service_signal_wakeup() {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use ownrmm_agent_core::os::AgentDriver;
+
+    use super::driver::{ServiceSignal, WindowsAgentDriver, WscChangeRegistration};
+    use super::inventory::read_windows_hello_os_info;
+
+    let _shared = handle_activity_shared();
+
+    // 1. `ServiceSignal::notify_wsc_change` must wake `wait_ms` immediately and consume cleanly once (`DF-47`).
+    let signal = Arc::new(ServiceSignal::new().expect("ServiceSignal::new"));
+    assert!(!signal.take_wsc_change_event());
+
+    let signal_bg = Arc::clone(&signal);
+    let started = Instant::now();
+    let waker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        signal_bg.notify_wsc_change();
+    });
+    signal.wait_ms(30_000);
+    let elapsed = started.elapsed();
+    waker.join().expect("waker thread");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "DF-47: notify_wsc_change must wake wait_ms immediately, got {elapsed:?}"
+    );
+    assert!(signal.take_wsc_change_event(), "pending WSC change event must be reported once");
+    assert!(!signal.take_wsc_change_event(), "consumed WSC change event must clear");
+
+    // 2. Dynamic `wscapi.dll` `WscRegisterForChanges` / `WscUnRegisterChanges` (`DF-47`, `DF-48`, §11 item 12):
+    //    - On Windows Server: `wscapi.dll` is absent -> returns `None` cleanly with zero static import / crash.
+    //    - On Windows 10/11 client (with `wscsvc` running): registers cleanly and unregisters on `Drop`.
+    let os_info = read_windows_hello_os_info();
+    let is_server =
+        os_info.name.to_ascii_lowercase().contains("server") || os_info.edition.to_ascii_lowercase().contains("server");
+    let reg = WscChangeRegistration::try_register(Arc::clone(&signal));
+    if is_server {
+        assert!(reg.is_none(), "DF-48: Windows Server lacks wscapi.dll and must return None cleanly");
+    } else {
+        // On a client OS where `wscsvc` is running, registration succeeds and drops cleanly.
+        if super::defender::probe_security_center2_capability().available {
+            assert!(
+                reg.is_some(),
+                "DF-47: Windows 10/11 client with Security Center running must register WscRegisterForChanges"
+            );
+        }
+    }
+    drop(reg);
+
+    // 3. `WindowsAgentDriver` exposes `is_wsc_change_watcher_active` + `AgentDriver::take_wsc_change_event` and
+    //    opens zero listening sockets (`TM-9`).
+    let root = TempTestDir::new("p23-wsc-driver");
+    let state_dir = root.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(state_dir.join("keys")).expect("open dpapi");
+    let driver_signal = Arc::new(ServiceSignal::new().expect("driver ServiceSignal"));
+    let mut driver = WindowsAgentDriver::new(
+        storage,
+        keys,
+        state_dir.join("agent.log"),
+        state_dir.join("enroll.token"),
+        Arc::clone(&driver_signal),
+    );
+    if is_server {
+        assert!(!driver.is_wsc_change_watcher_active());
+    }
+    driver_signal.notify_wsc_change();
+    assert!(driver.take_wsc_change_event(), "WindowsAgentDriver must forward WSC change signal");
+    assert!(!driver.take_wsc_change_event());
+
+    let ports = process_listening_ports(current_pid()).expect("inspect ports");
+    assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: WSC watcher opens zero sockets");
+}

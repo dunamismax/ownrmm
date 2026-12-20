@@ -8,6 +8,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::fmt;
 use std::mem::{self, size_of};
 use std::path::{Path, PathBuf};
@@ -30,16 +31,19 @@ use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy::DEFENDER_FAMILY;
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HMODULE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteFileW, FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
     FindFirstVolumeW, FindNextVolumeW, FlushFileBuffers, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
     OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetSystemTimes, SetEvent, WaitForMultipleObjects};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows_sys::core::HRESULT;
 
 use super::acl::{
     AclPolicy, CustodyError, OwnedSecurityDescriptor, SDDL_STATE_DIR, handle_is_reparse_point, map_win32_error,
@@ -92,21 +96,23 @@ impl MonotonicClock for WindowsMonotonicClock {
     }
 }
 
-/// Shared shutdown and power-resume signal between the Windows SCM control handler and [`WindowsAgentDriver`].
+/// Shared shutdown, power-resume, and WSC provider-change signal between the Windows SCM control handler,
+/// Windows Security Center callback (`DF-47`), and [`WindowsAgentDriver`].
 ///
-/// Backed by a Win32 manual-reset Event (`CreateEventW`) so [`WindowsAgentDriver::wait_ms`] wakes in
-/// sub-millisecond time the instant SCM sends `SERVICE_CONTROL_STOP`, `SHUTDOWN`, or `PRESHUTDOWN`.
+/// Backed by Win32 Event handles (`CreateEventW`) so [`WindowsAgentDriver::wait_ms`] wakes in sub-millisecond
+/// time on SCM `SERVICE_CONTROL_STOP`/`SHUTDOWN`/`PRESHUTDOWN`, `PBT_APMRESUME*`, or `WscRegisterForChanges`.
 #[derive(Debug)]
 pub struct ServiceSignal {
     shutdown_requested: AtomicBool,
     resume_pending: AtomicBool,
+    wsc_change_pending: AtomicBool,
     stop_event: OwnedHandle,
     wake_event: OwnedHandle,
 }
 
 impl ServiceSignal {
     /// Creates an unsignaled [`ServiceSignal`] with non-inheritable Win32 stop (manual-reset) and wake
-    /// (auto-reset, for immediate post-resume wakeup per `DF-50`) events.
+    /// (auto-reset, for immediate post-resume and WSC provider-change wakeup per `DF-47`/`DF-50`) events.
     pub fn new() -> Result<Self, CustodyError> {
         // SAFETY: manual-reset (`1`), initially non-signaled (`0`), unnamed, default non-inheritable handle.
         let raw_stop = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
@@ -123,6 +129,7 @@ impl ServiceSignal {
         Ok(Self {
             shutdown_requested: AtomicBool::new(false),
             resume_pending: AtomicBool::new(false),
+            wsc_change_pending: AtomicBool::new(false),
             stop_event,
             wake_event,
         })
@@ -159,9 +166,30 @@ impl ServiceSignal {
         self.resume_pending.swap(false, Ordering::SeqCst)
     }
 
-    /// Waits up to `duration_ms` milliseconds, returning immediately if shutdown or a power-resume wake occurs.
+    /// Notes a Windows Security Center provider-change notification (`WscRegisterForChanges`, `DF-47`, `DF-50`)
+    /// and immediately wakes any thread waiting in [`Self::wait_ms`].
+    pub fn notify_wsc_change(&self) {
+        self.wsc_change_pending.store(true, Ordering::SeqCst);
+        // SAFETY: `self.wake_event` is a valid event handle owned by `self`.
+        unsafe {
+            let _ = SetEvent(self.wake_event.raw());
+        }
+    }
+
+    /// Consumes a pending Windows Security Center provider-change event (`DF-47`, `DF-50`).
+    #[must_use]
+    pub fn take_wsc_change_event(&self) -> bool {
+        self.wsc_change_pending.swap(false, Ordering::SeqCst)
+    }
+
+    /// Waits up to `duration_ms` milliseconds, returning immediately if shutdown, power-resume, or a WSC
+    /// provider-change wake occurs.
     pub fn wait_ms(&self, duration_ms: u64) {
-        if self.is_shutdown_requested() || self.resume_pending.load(Ordering::SeqCst) || duration_ms == 0 {
+        if self.is_shutdown_requested()
+            || self.resume_pending.load(Ordering::SeqCst)
+            || self.wsc_change_pending.load(Ordering::SeqCst)
+            || duration_ms == 0
+        {
             return;
         }
         let clamped = u32::try_from(duration_ms.min(60_000)).unwrap_or(60_000);
@@ -169,6 +197,106 @@ impl ServiceSignal {
         // SAFETY: both handles in `handles` are valid Win32 event handles owned by `self`.
         unsafe {
             let _ = WaitForMultipleObjects(2, handles.as_ptr(), 0, clamped);
+        }
+    }
+}
+
+type WscCallbackFn = unsafe extern "system" fn(*mut c_void) -> u32;
+type WscRegisterForChangesFn =
+    unsafe extern "system" fn(*mut c_void, *mut HANDLE, WscCallbackFn, *mut c_void) -> HRESULT;
+type WscUnRegisterChangesFn = unsafe extern "system" fn(HANDLE) -> HRESULT;
+
+unsafe extern "system" fn wsc_change_callback(context: *mut c_void) -> u32 {
+    if !context.is_null() {
+        // SAFETY: `context` was created with `Arc::into_raw` by `WscChangeRegistration::try_register` and is
+        // reclaimed only after `WscUnRegisterChanges` succeeds in `Drop`.
+        let signal = unsafe { &*context.cast::<ServiceSignal>() };
+        signal.notify_wsc_change();
+    }
+    0
+}
+
+/// Dynamic RAII registration for Windows Security Center provider-change notifications (`WscRegisterForChanges`
+/// / `WscUnRegisterChanges`, `DF-47`, `DF-48`, §11 item 12).
+///
+/// Loads `wscapi.dll` dynamically from `%SystemRoot%\System32` via `LoadLibraryExW(...,
+/// LOAD_LIBRARY_SEARCH_SYSTEM32)` — NEVER statically importing `wscapi.dll` so Windows Server (where
+/// `wscapi.dll` is absent) starts cleanly and falls back to `DF-50` monotonic-clock scheduling.
+pub(crate) struct WscChangeRegistration {
+    module: HMODULE,
+    unregister_fn: WscUnRegisterChangesFn,
+    reg_handle: HANDLE,
+    ctx_ptr: *const ServiceSignal,
+}
+
+// SAFETY: `WscChangeRegistration` holds a Win32 `HMODULE`, a WSC registration `HANDLE`, a function pointer
+// into `wscapi.dll`, and an `Arc<ServiceSignal>` raw pointer; `WscUnRegisterChanges` and `FreeLibrary` are
+// thread-safe and may be called from any thread on drop.
+unsafe impl Send for WscChangeRegistration {}
+
+impl WscChangeRegistration {
+    /// Attempts to register for Windows Security Center change notifications on `signal`.
+    ///
+    /// Returns `None` cleanly on Windows Server (where `wscapi.dll` does not exist) or when the Windows
+    /// Security Center service (`wscsvc`) is stopped/disabled (`DF-48`).
+    #[must_use]
+    pub fn try_register(signal: Arc<ServiceSignal>) -> Option<Self> {
+        let dll_wide = to_wide_null("wscapi.dll").ok()?;
+        // SAFETY: `LOAD_LIBRARY_SEARCH_SYSTEM32` prevents DLL search-order hijacking (`TM-39`, `DF-48`).
+        let module = unsafe { LoadLibraryExW(dll_wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return None;
+        }
+
+        // SAFETY: `module` is a valid `HMODULE` for `wscapi.dll`; both symbol names are NUL-terminated ASCII.
+        let reg_proc = unsafe { GetProcAddress(module, c"WscRegisterForChanges".as_ptr().cast::<u8>()) };
+        let unreg_proc = unsafe { GetProcAddress(module, c"WscUnRegisterChanges".as_ptr().cast::<u8>()) };
+        let (Some(reg_proc), Some(unreg_proc)) = (reg_proc, unreg_proc) else {
+            // SAFETY: `module` was returned by `LoadLibraryExW`.
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
+            return None;
+        };
+
+        // SAFETY: `WscRegisterForChanges` and `WscUnRegisterChanges` signatures match `wscapi.h` (`DF-48`).
+        let register_fn: WscRegisterForChangesFn = unsafe { mem::transmute(reg_proc) };
+        let unregister_fn: WscUnRegisterChangesFn = unsafe { mem::transmute(unreg_proc) };
+
+        let ctx_ptr = Arc::into_raw(signal);
+        let mut reg_handle: HANDLE = ptr::null_mut();
+        // SAFETY: `Reserved` is NULL, `reg_handle` is a valid out-pointer, `wsc_change_callback` matches
+        // `LPTHREAD_START_ROUTINE`, and `ctx_ptr` remains valid until `WscUnRegisterChanges` completes.
+        let hr = unsafe {
+            register_fn(ptr::null_mut(), &mut reg_handle, wsc_change_callback, ctx_ptr.cast_mut().cast::<c_void>())
+        };
+        if hr < 0 || reg_handle.is_null() {
+            // Registration failed (e.g. `wscsvc` stopped/disabled): reclaim the `Arc` and unload `wscapi.dll`.
+            // SAFETY: callback was never registered, so `ctx_ptr` is exclusively owned here.
+            unsafe {
+                drop(Arc::from_raw(ctx_ptr));
+                let _ = FreeLibrary(module);
+            }
+            return None;
+        }
+
+        Some(Self { module, unregister_fn, reg_handle, ctx_ptr })
+    }
+}
+
+impl Drop for WscChangeRegistration {
+    fn drop(&mut self) {
+        // SAFETY: `reg_handle` came from a successful `WscRegisterForChanges` call on `self.module`.
+        let hr = unsafe { (self.unregister_fn)(self.reg_handle) };
+        if hr >= 0 {
+            // `WscUnRegisterChanges` succeeded and no further callbacks will invoke `ctx_ptr`: safe to reclaim
+            // the `Arc<ServiceSignal>` and release `wscapi.dll`. (If unregistration unexpectedly failed, keep
+            // the module and `Arc` alive rather than risking a callback use-after-free.)
+            // SAFETY: `ctx_ptr` came from `Arc::into_raw` and `module` came from `LoadLibraryExW`.
+            unsafe {
+                drop(Arc::from_raw(self.ctx_ptr));
+                let _ = FreeLibrary(self.module);
+            }
         }
     }
 }
@@ -414,6 +542,7 @@ pub struct WindowsAgentDriver {
     log: ServiceFileEventLog,
     processes: Box<dyn ProcessRunner>,
     signal: Arc<ServiceSignal>,
+    wsc_watcher: Option<WscChangeRegistration>,
     enroll_token_path: PathBuf,
     boot_time_ms: u64,
     cpu_sampler: Mutex<CpuUsageSampler>,
@@ -451,6 +580,7 @@ impl WindowsAgentDriver {
             cpu_sampler.seed(now_mono, raw_cpu);
         }
         let processes = Box::new(WindowsProcessRunner::for_service(storage.clone()));
+        let wsc_watcher = WscChangeRegistration::try_register(Arc::clone(&signal));
         Self {
             storage,
             keys,
@@ -460,12 +590,19 @@ impl WindowsAgentDriver {
             log: ServiceFileEventLog::new(log_path),
             processes,
             signal,
+            wsc_watcher,
             enroll_token_path,
             boot_time_ms,
             cpu_sampler: Mutex::new(cpu_sampler),
             inventory_worker: None,
             defender: super::defender::WindowsDefenderBackend,
         }
+    }
+
+    /// Returns `true` iff dynamic `wscapi.dll` `WscRegisterForChanges` registration succeeded (`DF-47`, `DF-48`).
+    #[must_use]
+    pub const fn is_wsc_change_watcher_active(&self) -> bool {
+        self.wsc_watcher.is_some()
     }
 
     /// Replaces the process runner (used by tests and `P1.6g`).
@@ -477,6 +614,8 @@ impl WindowsAgentDriver {
 
     /// Swaps the shutdown signal handle between synthetic loopback verification sessions (`P1.6f`).
     pub(super) fn replace_signal(&mut self, signal: Arc<ServiceSignal>) {
+        self.wsc_watcher = None;
+        self.wsc_watcher = WscChangeRegistration::try_register(Arc::clone(&signal));
         self.signal = signal;
     }
 }
@@ -804,6 +943,10 @@ impl AgentDriver for WindowsAgentDriver {
             }
         }
         resumed
+    }
+
+    fn take_wsc_change_event(&mut self) -> bool {
+        self.signal.take_wsc_change_event()
     }
 
     fn is_shutdown_requested(&self) -> bool {

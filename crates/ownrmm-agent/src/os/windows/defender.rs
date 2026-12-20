@@ -600,6 +600,10 @@ pub struct OfflinePolicyVerifyOutput {
     pub enforced_count: u64,
     /// Total queued unacknowledged `policy.report` entries persisted in `policy_reports.spool`.
     pub queued_reports: usize,
+    /// Whether dynamic `wscapi.dll` `WscRegisterForChanges` registration succeeded (`DF-47`, `DF-48`).
+    pub wsc_watcher_active: bool,
+    /// Stable antivirus ownership classification label observed on the cycle (`P2.3a`, `P2.3`).
+    pub antivirus_ownership: Option<String>,
     /// Canonical JSON of the latest `policy.report` persisted in `DF-55` state, if any.
     pub last_report_json: Option<String>,
 }
@@ -897,6 +901,8 @@ pub fn verify_offline_policy_lab(
     agent.tick_policy_offline(&mut driver);
 
     let last_report_json = agent.store().policy_store().last_report().map(encode_report_canonical_json).transpose()?;
+    let wsc_watcher_active = driver.is_wsc_change_watcher_active();
+    let antivirus_ownership = agent.policy_engine().last_antivirus_ownership().map(|o| o.label().to_owned());
 
     Ok(OfflinePolicyVerifyOutput {
         running_as_system,
@@ -909,6 +915,8 @@ pub fn verify_offline_policy_lab(
         corrupt_incoming_refused,
         enforced_count: agent.enforced_count(),
         queued_reports: agent.store().policy_store().queued_len(),
+        wsc_watcher_active,
+        antivirus_ownership,
         last_report_json,
     })
 }

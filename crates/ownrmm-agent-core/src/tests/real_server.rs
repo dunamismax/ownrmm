@@ -3151,3 +3151,314 @@ fn p2_4_offline_cut_network_restore_disconnect_replay_restart_and_duplicate_poli
         "reconnecting with matching cached policy_sha256 must receive ZERO redundant policy.set"
     );
 }
+
+/// `P2.3`, `DF-45`–`DF-50`, `DF-55`, `TM-19`–`TM-21`, `PR-92`–`PR-96`, `MT-96`: end-to-end real-server
+/// disconnected third-party AV removal + reboot handover and rollout-stop proof on PostgreSQL 18.
+///
+/// Proves across two real TLS 1.3 + WebSocket + `FsStorage` agents:
+/// 1. Both devices receive and cache the compiled Defender policy (`drift_interval_minutes = 15`, hardened
+///    scalars + ASR) while a third-party AV is `on` (`managed_elsewhere(other_antivirus)`, `0` writes, `seq 1`
+///    uploaded to `ownrmm-server`).
+/// 2. With the network cut (`set_network_cut(true)`), third-party AV is removed and both machines reboot
+///    (fresh `AgentLoop::open` from disk):
+///    - Device 1 transitions to Defender `Active`, rechecks and applies every setting offline within `<= 1`
+///      drift interval, and spools handover (`seq 2`) + post-handover steady-state (`seq 3`).
+///    - Device 2 fails to activate Defender (`DisableAntiSpyware = 1`, `Not running`), issues `0` writes,
+///      spools two consecutive `defender_off` cycles (`seq 2`, `seq 3`) triggering `DF-49`.
+/// 3. On reconnect, both agents upload all spooled evidence in ascending sequence order to `ownrmm-server`;
+///    PostgreSQL 18 commits Device 1 compliant and Device 2 `defender_off`; `evaluate_handover_cohort` STOPS
+///    rollout naming Device 2, and only PROCEEDS after Device 2 activates Defender and uploads `seq 4`.
+#[test]
+fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_rollout_stop() {
+    use ownrmm_proto::policy_report::{AntivirusRegistrationState, RegisteredAntivirus};
+
+    use crate::defender::{HandoverCohortGate, evaluate_handover_cohort};
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    let tenant = harness.create_tenant("P23 Handover Rollout Clinic");
+    let site = harness.create_site(&tenant.id, "Main Branch");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 2);
+
+    let policy_id = harness.create_defender_policy(
+        &tenant.id,
+        "P23 Handover Hardened",
+        r#"{"cloud_extended_timeout_s":{"value":43,"locked":false},"pua_protection":{"value":"block","locked":false},"network_protection":{"value":"block","locked":false},"drift_interval_minutes":{"value":15,"locked":false}}"#,
+    );
+    harness.assign_tenant_policy(&tenant.id, &policy_id, 1);
+
+    let make_passive_av_backend = || {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.registered_antivirus = vec![
+            RegisteredAntivirus {
+                name: "Datto Endpoint Security".to_owned(),
+                state: AntivirusRegistrationState::On,
+                signatures_up_to_date: Some(true),
+            },
+            RegisteredAntivirus {
+                name: "Microsoft Defender Antivirus".to_owned(),
+                state: AntivirusRegistrationState::Off,
+                signatures_up_to_date: Some(true),
+            },
+        ];
+        if let Some(st) = backend.status_mut() {
+            st.is_tamper_protected = Some(false);
+            st.am_running_mode = Some("Passive Mode".to_owned());
+            st.am_service_enabled = Some(true);
+            st.realtime_protection_enabled = Some(false);
+        }
+        if let Some(prefs) = backend.prefs_mut() {
+            prefs.disable_realtime_monitoring = Some(true);
+            prefs.enable_network_protection = Some(0);
+            prefs.pua_protection = Some(0);
+            prefs.cloud_extended_timeout_s = Some(9);
+        }
+        backend
+    };
+
+    let dir1 = TempDir::new("ownrmm-p23-dev1");
+    let dir2 = TempDir::new("ownrmm-p23-dev2");
+    let mut driver1 =
+        RealFsSimDriver::new(dir1.path.clone(), "P23-WIN11-OK").with_defender_backend(make_passive_av_backend());
+    let mut driver2 =
+        RealFsSimDriver::new(dir2.path.clone(), "P23-WIN11-FAIL").with_defender_backend(make_passive_av_backend());
+    driver1.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("tok 1"));
+    driver2.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("tok 2"));
+
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    cfg.poll_slice_ms = 25;
+    let mut agent1 = AgentLoop::open(cfg.clone(), &driver1).expect("open agent1");
+    let mut agent2 = AgentLoop::open(cfg.clone(), &driver2).expect("open agent2");
+
+    let mut t1 = harness.agent_transport();
+    let did1 = match agent1.step(&mut driver1, &mut t1) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("agent1 expected Enrolled, got {other:?}"),
+    };
+    let mut t2 = harness.agent_transport();
+    let did2 = match agent2.step(&mut driver2, &mut t2) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("agent2 expected Enrolled, got {other:?}"),
+    };
+
+    let query_report = |h: &RealServerHarness, did: &Id| -> Option<(u64, String, String)> {
+        let sql = format!(
+            "SELECT sequence, encode(policy_sha256, 'hex'), \
+             COALESCE(summary->>'running_mode', '') \
+             FROM app.device_policy_reports \
+             WHERE tenant_id = '{}' AND device_id = '{}' AND family = 'defender'",
+            tenant.id, did
+        );
+        h.query_db_lines(&sql).into_iter().next().map(|line| {
+            let parts: Vec<&str> = line.split('|').collect();
+            assert_eq!(parts.len(), 3, "unexpected report row: {line}");
+            (parts[0].parse::<u64>().expect("seq"), parts[1].to_owned(), parts[2].to_owned())
+        })
+    };
+
+    let query_setting_state = |h: &RealServerHarness, did: &Id, setting: &str| -> Option<(String, String)> {
+        let sql = format!(
+            "SELECT state, COALESCE(owner, '') \
+             FROM app.compliance \
+             WHERE tenant_id = '{}' AND device_id = '{}' AND family = 'defender' AND setting = '{setting}'",
+            tenant.id, did
+        );
+        h.query_db_lines(&sql).into_iter().next().map(|line| {
+            let parts: Vec<&str> = line.split('|').collect();
+            assert_eq!(parts.len(), 2, "unexpected compliance row: {line}");
+            (parts[0].to_owned(), parts[1].to_owned())
+        })
+    };
+
+    let run_until = |mut a: AgentLoop,
+                     mut d: RealFsSimDriver,
+                     mut t: LiveTransport,
+                     label: &str,
+                     pred: &dyn Fn() -> bool|
+     -> (AgentLoop, RealFsSimDriver) {
+        let stop = Arc::clone(&d.inner.shutdown_requested);
+        stop.store(false, Ordering::SeqCst);
+        let bg = thread::spawn(move || {
+            a.run(&mut d, &mut t);
+            (a, d)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for: {label}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let (a_out, d_out) = bg.join().expect("join agent thread");
+        d_out.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (a_out, d_out)
+    };
+
+    // 1. Initial online sessions: both receive `policy.set`, observe third-party AV `on` -> 0 writes, seq 1 uploaded!
+    let (agent1, mut driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 seq 1", &|| {
+        query_report(&harness, &did1).is_some_and(|(seq, _, _)| seq >= 1)
+    });
+    let (agent2, mut driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 seq 1", &|| {
+        query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq >= 1)
+    });
+    let sha1 = agent1.store().policy_sha256().expect("dev1 policy cached");
+    let sha2 = agent2.store().policy_sha256().expect("dev2 policy cached");
+    assert_eq!(
+        query_setting_state(&harness, &did1, "realtime_protection"),
+        Some(("managed_elsewhere".to_owned(), "other_antivirus".to_owned()))
+    );
+    assert_eq!(
+        query_setting_state(&harness, &did2, "realtime_protection"),
+        Some(("managed_elsewhere".to_owned(), "other_antivirus".to_owned()))
+    );
+    assert!(driver1.inner.defender_backend.as_ref().expect("b1").recorded_writes.is_empty());
+    assert!(driver2.inner.defender_backend.as_ref().expect("b2").recorded_writes.is_empty());
+
+    // 2. CUT THE NETWORK -> uninstall third-party AV and REBOOT both machines (drop AgentLoop + fresh open from disk)!
+    harness.proxy.set_network_cut(true);
+    drop(agent1);
+    drop(agent2);
+
+    // Device 1: third-party AV removed, Defender becomes Active after reboot.
+    {
+        let b1 = driver1.inner.defender_backend.as_mut().expect("b1");
+        b1.snapshot.registered_antivirus = vec![RegisteredAntivirus {
+            name: "Microsoft Defender Antivirus".to_owned(),
+            state: AntivirusRegistrationState::On,
+            signatures_up_to_date: Some(true),
+        }];
+        let st = b1.status_mut().expect("st1");
+        st.am_running_mode = Some("Normal".to_owned());
+        st.am_service_enabled = Some(true);
+        st.realtime_protection_enabled = Some(true);
+    }
+
+    // Device 2: third-party AV removed, but `DisableAntiSpyware = 1` keeps Defender OFF after reboot!
+    {
+        let b2 = driver2.inner.defender_backend.as_mut().expect("b2");
+        b2.snapshot.registered_antivirus.clear();
+        b2.snapshot.registry.disable_antispyware_gpo = Some(Some(1));
+        let st = b2.status_mut().expect("st2");
+        st.am_running_mode = Some("Not running".to_owned());
+        st.am_service_enabled = Some(false);
+        st.realtime_protection_enabled = Some(false);
+    }
+
+    let mut agent1 = AgentLoop::open(cfg.clone(), &driver1).expect("reopen agent1 after reboot");
+    let mut agent2 = AgentLoop::open(cfg.clone(), &driver2).expect("reopen agent2 after reboot");
+
+    // Device 1 offline handover cycle (`seq 2`: repairs all drifted settings) + steady-state cycle (`seq 3`: compliant).
+    agent1.tick_policy_offline(&mut driver1);
+    assert_eq!(agent1.store().policy_store().queued_len(), 1);
+    assert_eq!(agent1.store().policy_store().queued_reports()[0].sequence, 2);
+    assert_eq!(
+        driver1
+            .inner
+            .defender_backend
+            .as_ref()
+            .expect("b1")
+            .snapshot
+            .preferences
+            .as_ref()
+            .expect("p1")
+            .cloud_extended_timeout_s,
+        Some(43),
+        "dev1 must apply cached policy offline on handover"
+    );
+    let next1 = agent1.policy_engine().next_cycle_mono_ms().expect("next1");
+    let now1 = driver1.mono_clock().now_ms();
+    driver1.mono.fast_forward_ms(next1.saturating_sub(now1));
+    agent1.tick_policy_offline(&mut driver1);
+    assert_eq!(agent1.store().policy_store().queued_len(), 2);
+
+    // Device 2 offline post-removal cycles (`seq 2` and `seq 3` within <= 15m): 0 writes, `defender_off`, DF-49 alert!
+    agent2.tick_policy_offline(&mut driver2);
+    assert!(driver2.inner.defender_backend.as_ref().expect("b2").recorded_writes.is_empty());
+    let next2 = agent2.policy_engine().next_cycle_mono_ms().expect("next2");
+    let now2 = driver2.mono_clock().now_ms();
+    assert!(next2.saturating_sub(now2) <= 15 * 60 * 1_000, "DF-47: inactive next cycle clamped <= 1 drift interval");
+    driver2.mono.fast_forward_ms(next2.saturating_sub(now2));
+    agent2.tick_policy_offline(&mut driver2);
+    assert!(driver2.inner.defender_backend.as_ref().expect("b2").recorded_writes.is_empty());
+    assert!(agent2.policy_engine().df49_no_antivirus_alert(), "DF-49 must trigger after 2 consecutive off cycles");
+    assert_eq!(agent2.store().policy_store().queued_len(), 2);
+
+    // Capture exact last reports for cohort gate verification alongside real PostgreSQL state.
+    let dev1_report_seq3 = agent1.store().policy_store().last_report().expect("dev1 seq3").clone();
+    let dev2_report_seq3 = agent2.store().policy_store().last_report().expect("dev2 seq3").clone();
+
+    // 3. RESTORE NETWORK -> both upload spooled evidence in ascending sequence order to real `ownrmm-server`!
+    harness.proxy.set_network_cut(false);
+    let (agent1, driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 uploads seq 3", &|| {
+        query_report(&harness, &did1).is_some_and(|(seq, _, _)| seq == 3)
+    });
+    let (mut agent2, mut driver2) =
+        run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 3", &|| {
+            query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 3)
+        });
+
+    assert_eq!(agent1.store().policy_store().queued_len(), 0);
+    assert_eq!(agent2.store().policy_store().queued_len(), 0);
+    assert_eq!(query_report(&harness, &did1), Some((3, sha1.to_string(), "active".to_owned())));
+    assert_eq!(query_report(&harness, &did2), Some((3, sha2.to_string(), "off".to_owned())));
+    assert_eq!(
+        query_setting_state(&harness, &did1, "cloud_extended_timeout_s"),
+        Some(("compliant".to_owned(), String::new()))
+    );
+    assert_eq!(
+        query_setting_state(&harness, &did2, "realtime_protection"),
+        Some(("defender_off".to_owned(), String::new()))
+    );
+
+    // Cohort rollout gate STOPS because Device 2 failed to activate Defender!
+    let profile1 = ownrmm_policy::DeviceProfile::from_hello(&driver1.os_info(), &driver1.capabilities());
+    let profile2 = ownrmm_policy::DeviceProfile::from_hello(&driver2.os_info(), &driver2.capabilities());
+    let settings1 = agent1.store().policy().expect("p1").defender_policy().expect("d1").1.clone();
+    let settings2 = agent2.store().policy().expect("p2").defender_policy().expect("d2").1.clone();
+    assert_eq!(
+        crate::defender::evaluate_handover_device(Some(&dev1_report_seq3), sha1, &profile1, &settings1),
+        crate::defender::HandoverDeviceVerdict::ActiveAndCompliant
+    );
+    let halted = evaluate_handover_cohort(&[(did2.clone(), Some(&dev2_report_seq3), &profile2, &settings2)], sha2);
+    assert!(
+        matches!(halted, HandoverCohortGate::Stop { ref halted_devices } if halted_devices.contains_key(&did2)),
+        "rollout MUST stop when Device 2 fails to activate protection: {halted:?}"
+    );
+
+    // 4. Operator remediates Device 2 (`DisableAntiSpyware` cleared, Defender becomes Active) -> WSC wakeup ->
+    //    applies cached policy, uploads seq 4, and rollout gate now PROCEEDS!
+    {
+        let b2 = driver2.inner.defender_backend.as_mut().expect("b2");
+        b2.snapshot.registry.disable_antispyware_gpo = Some(None);
+        b2.snapshot.registered_antivirus = vec![RegisteredAntivirus {
+            name: "Microsoft Defender Antivirus".to_owned(),
+            state: AntivirusRegistrationState::On,
+            signatures_up_to_date: Some(true),
+        }];
+        let st = b2.status_mut().expect("st2");
+        st.am_running_mode = Some("Normal".to_owned());
+        st.am_service_enabled = Some(true);
+        st.realtime_protection_enabled = Some(true);
+    }
+    driver2.inner.trigger_wsc_change();
+    agent2.tick_policy_offline(&mut driver2);
+    let dev2_report_seq4 = agent2.store().policy_store().last_report().expect("dev2 seq4").clone();
+    assert_eq!(dev2_report_seq4.sequence, 4);
+
+    let (agent2, _driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 4", &|| {
+        query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 4)
+    });
+    assert_eq!(agent2.store().policy_store().queued_len(), 0);
+    assert_eq!(query_report(&harness, &did2), Some((4, sha2.to_string(), "active".to_owned())));
+    assert_eq!(
+        query_setting_state(&harness, &did2, "cloud_extended_timeout_s"),
+        Some(("repaired".to_owned(), String::new()))
+    );
+    assert_eq!(
+        evaluate_handover_cohort(&[(did2, Some(&dev2_report_seq4), &profile2, &settings2)], sha2),
+        HandoverCohortGate::Proceed
+    );
+}

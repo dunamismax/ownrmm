@@ -805,6 +805,10 @@ pub struct OfflinePolicyVerifyOutput {
     pub enforced_count: u64,
     /// Number of queued unacknowledged `policy.report` entries persisted in `policy_reports.spool`.
     pub queued_reports: usize,
+    /// Whether dynamic `wscapi.dll` `WscRegisterForChanges` registration succeeded (`DF-47`, `DF-48`).
+    pub wsc_watcher_active: bool,
+    /// Stable antivirus ownership classification label observed on the cycle (`P2.3a`, `P2.3`).
+    pub antivirus_ownership: Option<String>,
     /// Canonical JSON of the latest `policy.report`, if any.
     pub last_report_json: Option<String>,
 }
@@ -833,6 +837,8 @@ pub fn verify_offline_policy(
         corrupt_incoming_refused: out.corrupt_incoming_refused,
         enforced_count: out.enforced_count,
         queued_reports: out.queued_reports,
+        wsc_watcher_active: out.wsc_watcher_active,
+        antivirus_ownership: out.antivirus_ownership,
         last_report_json: out.last_report_json,
     })
 }

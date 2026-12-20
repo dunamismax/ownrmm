@@ -1693,6 +1693,13 @@ fn main() -> ExitCode {
                         "queued_reports".to_owned(),
                         ownrmm_proto::json::Value::Int(i64::try_from(out.queued_reports).unwrap_or(-1)),
                     );
+                    obj.insert(
+                        "wsc_watcher_active".to_owned(),
+                        ownrmm_proto::json::Value::Bool(out.wsc_watcher_active),
+                    );
+                    if let Some(ownership) = out.antivirus_ownership {
+                        obj.insert("antivirus_ownership".to_owned(), ownrmm_proto::json::Value::Str(ownership));
+                    }
                     if let Some(rep_json) = out.last_report_json
                         && let Ok(val) =
                             ownrmm_proto::json::parse(rep_json.as_bytes(), ownrmm_proto::limits::FRAME_BYTES_TO_SERVER)

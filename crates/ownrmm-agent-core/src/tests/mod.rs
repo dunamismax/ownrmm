@@ -2,6 +2,7 @@
 //! `P1.5c` agent loop, OS traits, simulated driver, atomic offline cache, and bounded result spool, and
 //! `P1.5d` durable job journal, parameter custody, and `PR-153`/`PR-154` start-grant engine).
 
+mod antivirus_handover;
 mod antivirus_ownership;
 mod cache_and_loop;
 mod defender_enforce;

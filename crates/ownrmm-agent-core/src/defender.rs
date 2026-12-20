@@ -698,6 +698,165 @@ pub fn report_counts_as_df49_unprotected(
     !is_other_antivirus_active(&obs.registered_antivirus)
 }
 
+/// Specific reason why an endpoint failed post-removal Defender handover verification and must halt rollout
+/// (`P2.3`, `DF-45`–`DF-49`, `DF-60`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoverBlockReason {
+    /// No post-removal `policy.report` has been uploaded/collected for this device yet.
+    MissingReport,
+    /// Uploaded report's `policy_sha256` does not match the expected Defender policy hash.
+    PolicySha256Mismatch {
+        /// Expected compiled policy SHA-256.
+        expected: Sha256Hex,
+        /// Observed `policy_sha256` in the report (`None` if cache was empty/corrupt).
+        observed: Option<Sha256Hex>,
+    },
+    /// Report omitted the `defender` observation section entirely.
+    MissingDefenderObservation,
+    /// Defender did not become active (`running_mode != Active`) after third-party AV removal.
+    DefenderNotActive {
+        /// Observed Defender running mode (`Off` or `Passive`).
+        running_mode: DefenderRunningMode,
+        /// Whether Group Policy `DisableAntiSpyware = 1` was reported.
+        disable_antispyware_gpo: Option<bool>,
+        /// Whether this report counts as confirmed unprotected under `DF-49`.
+        df49_unprotected: bool,
+    },
+    /// Another non-Defender antivirus product is still registered as `on` in Windows Security Center.
+    OtherAntivirusStillActive {
+        /// Names of non-Defender registered antivirus products still reporting `on`.
+        active_products: Vec<String>,
+    },
+    /// One or more managed settings failed to reach an active/enforced state (`defender_off`, `drift`, `error`,
+    /// `not_auditable`, `managed_elsewhere(other_antivirus)`, or `not_enforced` due to undeclared server AV /
+    /// observation-only mode).
+    SettingsNotActive {
+        /// Failing `(setting_key, state)` pairs in deterministic sorted order.
+        failing_settings: Vec<(String, ComplianceState)>,
+    },
+}
+
+/// Per-device Defender handover verification outcome (`P2.3`, `DF-45`–`DF-49`, `DF-60`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoverDeviceVerdict {
+    /// Defender is confirmed `Active`, matches the expected policy hash, and all applicable managed settings
+    /// reached active/enforced compliance (`Compliant` / `Repaired` / `NotApplicable`, or an explicit non-AV
+    /// authority such as GPO/Tamper Protection/MDM).
+    ActiveAndCompliant,
+    /// Protection failed to become active or failed verification; rollout MUST stop.
+    Halted(Vec<HandoverBlockReason>),
+}
+
+impl HandoverDeviceVerdict {
+    /// Returns `true` iff this device passed handover verification cleanly.
+    #[must_use]
+    pub const fn is_active_and_compliant(&self) -> bool {
+        matches!(self, Self::ActiveAndCompliant)
+    }
+}
+
+/// Cohort-level handover rollout decision (`P2.3`, `P6.5a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoverCohortGate {
+    /// Every device in the cohort proved Defender active and compliant; safe to proceed to the next cohort.
+    Proceed,
+    /// At least one device failed to activate Defender protection; rollout MUST stop immediately.
+    Stop {
+        /// Every device in the cohort that failed verification, with its block reasons.
+        halted_devices: BTreeMap<Id, Vec<HandoverBlockReason>>,
+    },
+}
+
+/// Evaluates whether one device's post-removal `policy.report` proves Defender became active and applied the
+/// expected policy (`P2.3`, `DF-45`–`DF-49`, `DF-60`).
+#[must_use]
+pub fn evaluate_handover_device(
+    report: Option<&PolicyReport>,
+    expected_policy_sha256: Sha256Hex,
+    profile: &DeviceProfile,
+    desired: &CompiledDefenderSettings,
+) -> HandoverDeviceVerdict {
+    let Some(rep) = report else {
+        return HandoverDeviceVerdict::Halted(vec![HandoverBlockReason::MissingReport]);
+    };
+
+    let mut reasons = Vec::new();
+    if rep.policy_sha256 != Some(expected_policy_sha256) {
+        reasons.push(HandoverBlockReason::PolicySha256Mismatch {
+            expected: expected_policy_sha256,
+            observed: rep.policy_sha256,
+        });
+    }
+
+    let Some(obs) = rep.defender.as_ref() else {
+        reasons.push(HandoverBlockReason::MissingDefenderObservation);
+        return HandoverDeviceVerdict::Halted(reasons);
+    };
+
+    if obs.running_mode != DefenderRunningMode::Active {
+        reasons.push(HandoverBlockReason::DefenderNotActive {
+            running_mode: obs.running_mode,
+            disable_antispyware_gpo: obs.disable_antispyware_gpo,
+            df49_unprotected: report_counts_as_df49_unprotected(rep, profile, desired),
+        });
+    }
+
+    let active_other: Vec<String> = obs
+        .registered_antivirus
+        .iter()
+        .filter(|p| p.state == AntivirusRegistrationState::On && !is_defender_product_name(&p.name))
+        .map(|p| p.name.clone())
+        .collect();
+    if !active_other.is_empty() {
+        reasons.push(HandoverBlockReason::OtherAntivirusStillActive { active_products: active_other });
+    }
+
+    let mut failing_settings: Vec<(String, ComplianceState)> = Vec::new();
+    if rep.settings.is_empty() {
+        failing_settings.push(("*".to_owned(), ComplianceState::Error));
+    } else {
+        for (key, entry) in &rep.settings {
+            let blocks_handover = match entry.state {
+                ComplianceState::DefenderOff
+                | ComplianceState::Drift
+                | ComplianceState::Error
+                | ComplianceState::NotAuditable => true,
+                ComplianceState::ManagedElsewhere => entry.owner == Some(PolicyOwner::OtherAntivirus),
+                ComplianceState::NotEnforced => {
+                    matches!(entry.reason.as_deref(), Some("server_antivirus_undeclared" | "observation_only"))
+                }
+                ComplianceState::Compliant | ComplianceState::Repaired | ComplianceState::NotApplicable => false,
+            };
+            if blocks_handover {
+                failing_settings.push((key.clone(), entry.state));
+            }
+        }
+    }
+    if !failing_settings.is_empty() {
+        reasons.push(HandoverBlockReason::SettingsNotActive { failing_settings });
+    }
+
+    if reasons.is_empty() { HandoverDeviceVerdict::ActiveAndCompliant } else { HandoverDeviceVerdict::Halted(reasons) }
+}
+
+/// Evaluates an antivirus-removal handover cohort and halts rollout if any device failed to activate Defender
+/// protection (`P2.3`, `P6.5a`).
+#[must_use]
+pub fn evaluate_handover_cohort(
+    devices: &[(Id, Option<&PolicyReport>, &DeviceProfile, &CompiledDefenderSettings)],
+    expected_policy_sha256: Sha256Hex,
+) -> HandoverCohortGate {
+    let mut halted_devices = BTreeMap::new();
+    for (device_id, report, profile, desired) in devices {
+        if let HandoverDeviceVerdict::Halted(reasons) =
+            evaluate_handover_device(*report, expected_policy_sha256, profile, desired)
+        {
+            halted_devices.insert(device_id.clone(), reasons);
+        }
+    }
+    if halted_devices.is_empty() { HandoverCohortGate::Proceed } else { HandoverCohortGate::Stop { halted_devices } }
+}
+
 /// Interprets `MSFT_MpComputerStatus.ControlledConfigurationState` (`DF-39` check 2, §3).
 ///
 /// Only explicit enforcement values return `true`; absent, off, disabled, or audit states return `false`.
@@ -3268,13 +3427,16 @@ pub fn enforce_defender_cycle_with_deadline(
         )
     });
 
-    // `DF-47`: when Defender transitions back to `Active` from `Passive`/`Off`, clear prior post-write
-    // suppressions so every setting is checked and applied cleanly on handover.
+    // `DF-47`: when Defender transitions back to `Active` from `Passive`/`Off`, clear prior post-write and
+    // `DF-53` flapping suppressions so every setting is rechecked and applied cleanly on handover (preserving
+    // `DF-63` agent-added exclusion records).
     if state.last_running_mode.is_some_and(|prev| prev != DefenderRunningMode::Active)
         && initial_running_mode == DefenderRunningMode::Active
     {
         state.suppressed.clear();
         state.suppressed_removals.clear();
+        state.repair_history_utc_ms.clear();
+        state.last_write_utc_ms.clear();
     }
 
     let flapping_set = state.active_flapping_suppressed(base_ctx.now_utc_ms);
@@ -3302,6 +3464,16 @@ pub fn enforce_defender_cycle_with_deadline(
         || observation_only
         || server_blocks_writes
     {
+        // `DF-47` / `DF-60`: on Windows Server (or client without WSC) where `server_primary_antivirus` is not
+        // `defender`, another AV or undeclared state owns the machine even if Defender reports `Normal`; clear
+        // stale post-write/flapping suppressions so every setting is rechecked when ownership transfers to
+        // `defender`.
+        if server_blocks_writes {
+            state.suppressed.clear();
+            state.suppressed_removals.clear();
+            state.repair_history_utc_ms.clear();
+            state.last_write_utc_ms.clear();
+        }
         state.last_running_mode = Some(initial_actual.running_mode);
         let mut final_ctx = base_ctx.clone();
         final_ctx.agent_added_exclusions = state.agent_added_exclusions.clone();
