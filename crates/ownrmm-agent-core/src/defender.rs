@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ownrmm_policy::{
     AgentAddedExclusion, ComplianceDetail, ComplianceState, DefenderActualState, DefenderCompileInput, DefenderDiff,
     DefenderLayer, DefenderRunningMode, ExclusionsByKind, ObservedAsrRuleMode, ObservedCloudBlockLevel, ObservedSet,
-    ObservedSetting, PolicyOwner, PolicySettingStatus, ScalarDiff, SetDiff, SignatureAge, UnmetDependency,
+    ObservedSetting, PolicyOwner, PolicySettingStatus, ScalarDiff, SetDiff, SignatureAge, UnmetDependency, WindowsRole,
     classify_running_mode, compile_defender, compute_signature_age, diff_defender, is_hidden_exclusion_sentinel,
     normalize_exclusion_for_compare,
 };
@@ -391,6 +391,311 @@ pub fn is_defender_product_name(name: &str) -> bool {
 #[must_use]
 pub fn is_other_antivirus_active(registered: &[RegisteredAntivirus]) -> bool {
     registered.iter().any(|av| av.state == AntivirusRegistrationState::On && !is_defender_product_name(&av.name))
+}
+
+/// Pure decoder for raw Windows Security Center `IWscProduct` fields (`DF-48`, §11 item 12).
+///
+/// Maps `WSC_SECURITY_PRODUCT_STATE` (`0=on`, `1=off`, `2=snoozed`, `3=expired`; failing safe to `off` on
+/// read errors or unknown enum values so an unreadable product is never assumed to be actively protecting)
+/// and `WSC_SECURITY_SIGNATURE_STATUS` (`0=out_of_date`, `1=up_to_date`, other/error=`None`). Returns `None`
+/// if `raw_name` is empty after control-character sanitization.
+#[must_use]
+pub fn decode_wsc_product_fields(
+    raw_name: &str,
+    raw_state: Option<i32>,
+    raw_signature_status: Option<i32>,
+) -> Option<RegisteredAntivirus> {
+    let name = sanitize_meta_text(Some(raw_name), MAX_REPORT_AV_NAME_BYTES)?;
+    let state = match raw_state {
+        Some(0) => AntivirusRegistrationState::On,
+        Some(1) => AntivirusRegistrationState::Off,
+        Some(2) => AntivirusRegistrationState::Snoozed,
+        Some(3) => AntivirusRegistrationState::Expired,
+        _ => AntivirusRegistrationState::Off,
+    };
+    let signatures_up_to_date = match raw_signature_status {
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        _ => None,
+    };
+    Some(RegisteredAntivirus { name, state, signatures_up_to_date })
+}
+
+/// Consecutive unprotected cycles required before `DF-49` raises a high-severity no-antivirus alert.
+pub const DF49_CONSECUTIVE_UNPROTECTED_CYCLES: u32 = 2;
+
+/// Why antivirus protection ownership is **unknown** rather than confirmed unprotected (`DF-48`, `DF-60`,
+/// `P2.3a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AntivirusUnknownReason {
+    /// `defender_modern` is available, no other AV is visibly `on` or declared `third_party`, and reading
+    /// `MSFT_MpComputerStatus` failed (e.g., WMI timeout/access error). Reported as `error(status_read_error)`
+    /// rather than `defender_off`.
+    DefenderStatusUnreadable,
+    /// Windows Server has `server_primary_antivirus = undeclared` while Defender is active, so OwnRMM cannot
+    /// know whether a third-party AV is installed (`DF-60`). Reported as `not_enforced(server_antivirus_undeclared)`.
+    ServerAntivirusUndeclared,
+    /// Windows 10/11 client has Windows Security Center unavailable (`security_center_available == Some(false)`)
+    /// and `server_primary_antivirus = undeclared` while Defender is active (`DF-48`, `DF-60`).
+    SecurityCenterUnavailable,
+}
+
+impl AntivirusUnknownReason {
+    /// Stable machine-readable code for diagnostics and CLI output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefenderStatusUnreadable => "defender_status_unreadable",
+            Self::ServerAntivirusUndeclared => "server_antivirus_undeclared",
+            Self::SecurityCenterUnavailable => "security_center_unavailable",
+        }
+    }
+}
+
+/// Why an endpoint is confirmed **unprotected** (Defender inactive with no active or declared replacement,
+/// `DF-45`, `DF-46`, `DF-49`, `P2.3a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AntivirusUnprotectedReason {
+    /// Defender was cleanly read as `Off` and no other AV accounts for protection.
+    DefenderOffNoOtherAv,
+    /// Defender was cleanly read as `Passive` (which provides no antivirus enforcement, `DF-45`) and no other
+    /// AV accounts for protection.
+    DefenderPassiveNoOtherAv,
+}
+
+impl AntivirusUnprotectedReason {
+    /// Stable machine-readable code for diagnostics and CLI output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefenderOffNoOtherAv => "defender_off_no_other_av",
+            Self::DefenderPassiveNoOtherAv => "defender_passive_no_other_av",
+        }
+    }
+}
+
+/// Explicit antivirus ownership and protection classification for one Defender cycle (`DF-11`, `DF-12`,
+/// `DF-45`–`DF-49`, `DF-60`, `P2.3a`).
+///
+/// Keeps **unknown** ([`Self::Unknown`]) strictly separate from confirmed **unprotected**
+/// ([`Self::Unprotected`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AntivirusOwnership {
+    /// Microsoft Defender is active and authorized on this device.
+    DefenderActive,
+    /// Another non-Defender antivirus registered in Windows Security Center is `on` while Defender is not active
+    /// (`DF-46`, `DF-48`).
+    OtherAntivirusActive,
+    /// Windows Server (or a client whose Security Center is unavailable) explicitly declares
+    /// `server_primary_antivirus = third_party` (`DF-60`).
+    OtherAntivirusDeclared,
+    /// Protection ownership cannot be determined (never misclassified as unprotected).
+    Unknown(AntivirusUnknownReason),
+    /// Confirmed no active antivirus protection (counts toward `DF-49`).
+    Unprotected(AntivirusUnprotectedReason),
+    /// `defender_modern` capability is unavailable (`DF-11`).
+    DefenderUnavailable,
+}
+
+impl AntivirusOwnership {
+    /// Returns `true` iff the endpoint is confirmed unprotected (`DF-46`, `DF-49`).
+    #[must_use]
+    pub const fn is_unprotected(self) -> bool {
+        matches!(self, Self::Unprotected(_))
+    }
+
+    /// Returns `true` iff antivirus ownership/status is unknown (never conflated with unprotected).
+    #[must_use]
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown(_))
+    }
+
+    /// Returns `true` iff this cycle counts as one consecutive unprotected cycle under `DF-49`.
+    #[must_use]
+    pub const fn counts_as_df49_unprotected_cycle(self) -> bool {
+        self.is_unprotected()
+    }
+
+    /// Stable machine-readable label for CLI diagnostics and logs.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DefenderActive => "defender_active",
+            Self::OtherAntivirusActive => "other_antivirus_active",
+            Self::OtherAntivirusDeclared => "other_antivirus_declared",
+            Self::Unknown(AntivirusUnknownReason::DefenderStatusUnreadable) => "unknown:defender_status_unreadable",
+            Self::Unknown(AntivirusUnknownReason::ServerAntivirusUndeclared) => "unknown:server_antivirus_undeclared",
+            Self::Unknown(AntivirusUnknownReason::SecurityCenterUnavailable) => "unknown:security_center_unavailable",
+            Self::Unprotected(AntivirusUnprotectedReason::DefenderOffNoOtherAv) => {
+                "unprotected:defender_off_no_other_av"
+            }
+            Self::Unprotected(AntivirusUnprotectedReason::DefenderPassiveNoOtherAv) => {
+                "unprotected:defender_passive_no_other_av"
+            }
+            Self::DefenderUnavailable => "defender_unavailable",
+        }
+    }
+}
+
+/// Classifies antivirus ownership and separates **unknown** from **unprotected** (`DF-11`, `DF-12`,
+/// `DF-45`–`DF-49`, `DF-60`, `P2.3a`).
+#[must_use]
+pub fn classify_antivirus_ownership(
+    snapshot: &DefenderObservationSnapshot,
+    actual: &DefenderActualState,
+    desired: Option<&CompiledDefenderSettings>,
+    effective_profile: &DeviceProfile,
+) -> AntivirusOwnership {
+    if !snapshot.defender_modern_available {
+        return AntivirusOwnership::DefenderUnavailable;
+    }
+
+    let server_av = desired.map(|d| &d.server_primary_antivirus.value);
+
+    if effective_profile.requires_server_primary_av_declaration() {
+        if matches!(server_av, Some(PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty))) {
+            return AntivirusOwnership::OtherAntivirusDeclared;
+        }
+        if snapshot.status.is_err() {
+            return AntivirusOwnership::Unknown(AntivirusUnknownReason::DefenderStatusUnreadable);
+        }
+        return match actual.running_mode {
+            DefenderRunningMode::Active => match server_av {
+                Some(PolicyValue::Known(ServerPrimaryAntivirus::Defender)) => AntivirusOwnership::DefenderActive,
+                Some(PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty)) => {
+                    AntivirusOwnership::OtherAntivirusDeclared
+                }
+                None | Some(PolicyValue::Known(ServerPrimaryAntivirus::Undeclared)) | Some(PolicyValue::Unknown(_)) => {
+                    if effective_profile.windows_role == Some(WindowsRole::Server) {
+                        AntivirusOwnership::Unknown(AntivirusUnknownReason::ServerAntivirusUndeclared)
+                    } else {
+                        AntivirusOwnership::Unknown(AntivirusUnknownReason::SecurityCenterUnavailable)
+                    }
+                }
+            },
+            DefenderRunningMode::Passive => {
+                AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderPassiveNoOtherAv)
+            }
+            DefenderRunningMode::Off => {
+                AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderOffNoOtherAv)
+            }
+        };
+    }
+
+    if actual.running_mode != DefenderRunningMode::Active && actual.other_antivirus_active {
+        return AntivirusOwnership::OtherAntivirusActive;
+    }
+
+    if snapshot.status.is_err() {
+        return AntivirusOwnership::Unknown(AntivirusUnknownReason::DefenderStatusUnreadable);
+    }
+
+    match actual.running_mode {
+        DefenderRunningMode::Active => AntivirusOwnership::DefenderActive,
+        DefenderRunningMode::Passive => {
+            AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderPassiveNoOtherAv)
+        }
+        DefenderRunningMode::Off => AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderOffNoOtherAv),
+    }
+}
+
+/// Pure `DF-49` consecutive-cycle evaluator tracking whether two cycles running found Defender not active and
+/// no other antivirus accounting for protection (`DF-49`, `DF-60`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Df49NoAntivirusTracker {
+    consecutive_unprotected_cycles: u32,
+}
+
+impl Df49NoAntivirusTracker {
+    /// Creates a new tracker starting at zero consecutive unprotected cycles.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { consecutive_unprotected_cycles: 0 }
+    }
+
+    /// Records one completed post-grace cycle's [`AntivirusOwnership`] and returns `true` iff `DF-49`'s
+    /// high-severity no-antivirus alert condition is now satisfied (`>= 2` consecutive unprotected cycles).
+    ///
+    /// Any protected cycle (`DefenderActive`, `OtherAntivirusActive`, `OtherAntivirusDeclared`) or non-confirmed
+    /// cycle (`Unknown`, `DefenderUnavailable`) resets the consecutive counter to `0`.
+    pub const fn record_cycle(&mut self, ownership: AntivirusOwnership) -> bool {
+        if ownership.counts_as_df49_unprotected_cycle() {
+            self.consecutive_unprotected_cycles = self.consecutive_unprotected_cycles.saturating_add(1);
+        } else {
+            self.consecutive_unprotected_cycles = 0;
+        }
+        self.alert_due()
+    }
+
+    /// Number of consecutive completed cycles currently classified as confirmed unprotected.
+    #[must_use]
+    pub const fn consecutive_unprotected_cycles(&self) -> u32 {
+        self.consecutive_unprotected_cycles
+    }
+
+    /// Whether `DF-49`'s two-consecutive-cycles-without-protection alert condition holds.
+    #[must_use]
+    pub const fn alert_due(&self) -> bool {
+        self.consecutive_unprotected_cycles >= DF49_CONSECUTIVE_UNPROTECTED_CYCLES
+    }
+
+    /// Resets the consecutive unprotected counter (e.g. on device identity reset).
+    pub const fn reset(&mut self) {
+        self.consecutive_unprotected_cycles = 0;
+    }
+}
+
+/// Evaluates from one wire `PR-173` [`PolicyReport`] whether the server counts that cycle as confirmed
+/// unprotected under `DF-49` (`DF-49`, `DF-60`, `DF-62`).
+///
+/// Mirrors the exact facts the server inspects on each received `policy.report`:
+/// - `false` if Defender observation is missing, if Defender is `Active`, if settings report `status_read_error`
+///   (`Unknown` status rather than confirmed unprotected), or if `defender_modern` is unavailable.
+/// - On a Windows Server or a client reporting `security_center_available == Some(false)` (`DF-48`, `DF-60`):
+///   `false` if policy declares `server_primary_antivirus = third_party`, otherwise `true` when Defender is not
+///   `Active` and status was read cleanly.
+/// - On a Windows client with Security Center available: `false` if any non-Defender registered antivirus is `on`,
+///   otherwise `true` when Defender is not `Active` and status was read cleanly.
+#[must_use]
+pub fn report_counts_as_df49_unprotected(
+    report: &PolicyReport,
+    profile: &DeviceProfile,
+    desired: &CompiledDefenderSettings,
+) -> bool {
+    let Some(obs) = report.defender.as_ref() else {
+        return false;
+    };
+    if obs.running_mode == DefenderRunningMode::Active {
+        return false;
+    }
+    // `DF-11` (`not_applicable(defender_unavailable)`) and unreadable status (`error(status_read_error)`)
+    // are NOT confirmed unprotected (`P2.3a`: unknown and unprotected reported separately).
+    if report
+        .settings
+        .values()
+        .any(|s| s.state == ComplianceState::Error && s.reason.as_deref() == Some("status_read_error"))
+    {
+        return false;
+    }
+    if !report.settings.is_empty()
+        && report
+            .settings
+            .values()
+            .all(|s| s.state == ComplianceState::NotApplicable && s.reason.as_deref() == Some("defender_unavailable"))
+    {
+        return false;
+    }
+
+    let requires_server_decl =
+        profile.requires_server_primary_av_declaration() || obs.security_center_available == Some(false);
+    if requires_server_decl {
+        return !matches!(
+            desired.server_primary_antivirus.value,
+            PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty)
+        );
+    }
+
+    !is_other_antivirus_active(&obs.registered_antivirus)
 }
 
 /// Interprets `MSFT_MpComputerStatus.ControlledConfigurationState` (`DF-39` check 2, §3).
@@ -848,7 +1153,8 @@ pub fn build_defender_actual_state(
     flapping_managed_elsewhere: BTreeSet<String>,
 ) -> DefenderActualState {
     let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
-    let other_antivirus_active = is_other_antivirus_active(&snapshot.registered_antivirus);
+    let other_antivirus_active =
+        snapshot.security_center_available != Some(false) && is_other_antivirus_active(&snapshot.registered_antivirus);
 
     let (
         running_mode,
@@ -994,6 +1300,8 @@ pub struct DefenderObservationEvaluation {
     pub diff: Option<DefenderDiff>,
     /// Strictly validated `PR-173` `policy.report` payload ready for queuing/delivery (`P2.4b` / `P2.6`).
     pub report: PolicyReport,
+    /// Explicit antivirus ownership and protection classification separating unknown from unprotected (`P2.3a`).
+    pub antivirus_ownership: AntivirusOwnership,
     /// Convenience mirror of `DF-43` Tamper Protection alert flag (`false` if no policy was supplied).
     pub tamper_protection_alert: bool,
     /// Convenience mirror of `DF-14`/`DF-15` signature-age alert flag (`false` if no policy was supplied).
@@ -1045,6 +1353,7 @@ pub fn evaluate_defender_observation(
 
     let tamper_protection_alert = diff.as_ref().is_some_and(|d| d.tamper_protection_alert);
     let signature_age_alert = diff.as_ref().is_some_and(|d| d.signature_age_alert);
+    let antivirus_ownership = classify_antivirus_ownership(snapshot, &actual, desired, &effective_profile);
 
     let report = build_defender_policy_report(
         snapshot,
@@ -1056,7 +1365,14 @@ pub fn evaluate_defender_observation(
         ctx,
     )?;
 
-    Ok(DefenderObservationEvaluation { actual, diff, report, tamper_protection_alert, signature_age_alert })
+    Ok(DefenderObservationEvaluation {
+        actual,
+        diff,
+        report,
+        antivirus_ownership,
+        tamper_protection_alert,
+        signature_age_alert,
+    })
 }
 
 /// Convenience helper for local CLI diagnostics and verification (`ownrmm-agent observe-defender`): compiles
@@ -1716,6 +2032,19 @@ fn build_defender_policy_report(
                 && entry.reason.is_none()
             {
                 entry.reason = Some("cycle_timeout".to_owned());
+            }
+        }
+        // `P2.3a` / `DF-10` / `DF-56`: keep **unknown** (unreadable Defender status) distinct from confirmed
+        // **unprotected** (`defender_off`). When `defender_modern` is available and `MSFT_MpComputerStatus` failed
+        // to read (and no other AV is visibly `on` or declared `third_party`), report `error(status_read_error)`.
+        if snapshot.defender_modern_available && snapshot.status.is_err() {
+            for entry in settings.values_mut() {
+                if entry.state == ComplianceState::DefenderOff {
+                    entry.state = ComplianceState::Error;
+                    entry.reason = Some("status_read_error".to_owned());
+                    entry.owner = None;
+                    entry.actual = None;
+                }
             }
         }
     }
@@ -2968,6 +3297,7 @@ pub fn enforce_defender_cycle_with_deadline(
     let server_blocks_writes = effective_profile.requires_server_primary_av_declaration()
         && !matches!(desired.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::Defender));
     if !snapshot.defender_modern_available
+        || snapshot.status.is_err()
         || initial_actual.running_mode != DefenderRunningMode::Active
         || observation_only
         || server_blocks_writes

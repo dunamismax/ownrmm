@@ -535,35 +535,78 @@ pub fn verify_inventory_delivery(
     Err("`verify-inventory-delivery` is supported only on Windows in 1.0 (macOS/Linux arrive in Phase 8)".to_owned())
 }
 
-/// Output of a read-only local Defender observation pass (`P2.2b`, `observe-defender`).
+/// Output of a read-only local Defender observation pass (`P2.2b`, `P2.3a`, `observe-defender`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefenderObserveOutput {
     /// Canonical JSON encoding of the validated `PR-173` `policy.report` frame.
     pub report_json: String,
-    /// Whether `DF-43` Tamper Protection alert is due against built-in policy.
+    /// Stable antivirus ownership classification label separating unknown from unprotected (`P2.3a`).
+    pub antivirus_ownership: String,
+    /// Whether the process ran as `NT AUTHORITY\SYSTEM`.
+    pub running_as_system: bool,
+    /// Windows session ID (`0` for Session 0 services/tasks).
+    pub session_id: u32,
+    /// Whether `DF-43` Tamper Protection alert is due against evaluated policy.
     pub tamper_protection_alert: bool,
-    /// Whether `DF-14`/`DF-15` signature-age alert is due against built-in policy.
+    /// Whether `DF-14`/`DF-15` signature-age alert is due against evaluated policy.
     pub signature_age_alert: bool,
     /// Number of `MSFT_MpPreference` schema parameters discovered via `DF-7`.
     pub wmi_parameter_count: usize,
 }
 
 /// Performs a strictly read-only Windows Defender observation against OwnRMM's built-in baseline (`P2.2b`).
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
+    observe_defender_with_policy(None)
+}
+
+/// Performs a strictly read-only Windows Defender observation against OwnRMM's built-in baseline plus an
+/// optional `PR-170` tenant-level policy JSON override (`P2.2b`, `P2.3a`). Never writes Defender state (`DF-4`).
+#[cfg(windows)]
+pub fn observe_defender_with_policy(policy_json_path: Option<&Path>) -> Result<DefenderObserveOutput, String> {
     use ownrmm_agent_core::clock::{MonotonicClock, SystemWallClock, WallClock};
-    use ownrmm_agent_core::defender::{encode_report_canonical_json, observe_with_builtin_policy};
+    use ownrmm_agent_core::defender::{
+        DefenderObservationContext, DeviceProfile, compile_local_defender_policy, encode_report_canonical_json,
+        evaluate_defender_observation,
+    };
+    use ownrmm_proto::encoding::Id;
+    use ownrmm_proto::inventory::InventoryTimeSource;
+
+    let policy_bytes = match policy_json_path {
+        Some(p) => Some(std::fs::read(p).map_err(|e| format!("failed to read --policy-json file: {e}"))?),
+        None => None,
+    };
+    let compiled = compile_local_defender_policy(policy_bytes.as_deref())?;
 
     let os_info = windows::inventory::read_windows_hello_os_info();
     let capabilities = windows::inventory::probe_windows_capabilities(None, None);
     let snapshot = windows::defender::observe_windows_defender();
     let wmi_parameter_count = snapshot.available_wmi_parameters.as_ref().map_or(0, std::collections::BTreeSet::len);
+    let profile = DeviceProfile::from_hello(&os_info, &capabilities);
     let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
     let uptime_ms = windows::driver::WindowsMonotonicClock.now_ms();
-    let eval = observe_with_builtin_policy(&snapshot, &os_info, &capabilities, now_utc_ms, uptime_ms)?;
+    let report_id = Id::parse("00000000-0000-0000-0000-000000000002").map_err(|e| format!("local report id: {e}"))?;
+    let ctx = DefenderObservationContext::read_only(
+        report_id,
+        1,
+        now_utc_ms,
+        InventoryTimeSource::DeviceWallClock,
+        uptime_ms,
+    );
+    let eval = evaluate_defender_observation(
+        &snapshot,
+        Some(&compiled.settings),
+        Some(compiled.sha256),
+        compiled.schema_version,
+        &profile,
+        &ctx,
+    )?;
     let report_json = encode_report_canonical_json(&eval.report)?;
     Ok(DefenderObserveOutput {
         report_json,
+        antivirus_ownership: eval.antivirus_ownership.label().to_owned(),
+        running_as_system: windows::acl::is_current_process_local_system().unwrap_or(false),
+        session_id: windows::inspect::process_session_id(windows::inspect::current_pid()).unwrap_or(u32::MAX),
         tamper_protection_alert: eval.tamper_protection_alert,
         signature_age_alert: eval.signature_age_alert,
         wmi_parameter_count,
@@ -572,7 +615,7 @@ pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
 
 /// Performs a strictly read-only Defender observation (unsupported on non-Windows platforms).
 #[cfg(not(windows))]
-pub fn observe_defender() -> Result<DefenderObserveOutput, String> {
+pub fn observe_defender_with_policy(_policy_json_path: Option<&Path>) -> Result<DefenderObserveOutput, String> {
     Err("`observe-defender` is supported only on Windows".to_owned())
 }
 

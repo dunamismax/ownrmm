@@ -16,8 +16,9 @@ use ownrmm_proto::policy_report::{PolicyReport, PolicyReportAck, PolicyReportAck
 use crate::agent::ChannelSession;
 use crate::clock::{RandomSource, ServerTimeEstimator};
 use crate::defender::{
-    DefenderEnforcementScope, DefenderEnforcementState, DefenderObservationContext, MAX_ENFORCEMENT_STATE_BYTES,
-    enforce_defender_cycle_with_deadline, evaluate_defender_observation, parse_gpo_registry_snapshot,
+    AntivirusOwnership, DefenderEnforcementScope, DefenderEnforcementState, DefenderObservationContext,
+    Df49NoAntivirusTracker, MAX_ENFORCEMENT_STATE_BYTES, enforce_defender_cycle_with_deadline,
+    evaluate_defender_observation, is_other_antivirus_active, parse_gpo_registry_snapshot,
 };
 use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
 use crate::store::{AgentStore, StoragePolicyCache, StoreError, open_record, seal_record, write_atomic};
@@ -513,6 +514,8 @@ pub struct PolicyEnforcementEngine {
     pending_immediate_rerun: bool,
     cycle_in_progress: bool,
     last_observed_active: Option<bool>,
+    last_antivirus_ownership: Option<AntivirusOwnership>,
+    df49_tracker: Df49NoAntivirusTracker,
     active_or_passive_since_mono_ms: Option<u64>,
     in_flight_report: Option<InFlightPolicyReport>,
     session_upload_paused: bool,
@@ -539,6 +542,8 @@ impl PolicyEnforcementEngine {
             pending_immediate_rerun: false,
             cycle_in_progress: false,
             last_observed_active: None,
+            last_antivirus_ownership: None,
+            df49_tracker: Df49NoAntivirusTracker::new(),
             active_or_passive_since_mono_ms: None,
             in_flight_report: None,
             session_upload_paused: false,
@@ -562,6 +567,24 @@ impl PolicyEnforcementEngine {
     #[must_use]
     pub const fn is_corrupt_cache_report_pending(&self) -> bool {
         self.corrupt_cache_report_pending
+    }
+
+    /// Last classified [`AntivirusOwnership`] observed on a completed Defender cycle (`P2.3a`).
+    #[must_use]
+    pub const fn last_antivirus_ownership(&self) -> Option<AntivirusOwnership> {
+        self.last_antivirus_ownership
+    }
+
+    /// Number of consecutive post-grace cycles currently confirmed unprotected under `DF-49`.
+    #[must_use]
+    pub const fn df49_consecutive_unprotected_cycles(&self) -> u32 {
+        self.df49_tracker.consecutive_unprotected_cycles()
+    }
+
+    /// Whether `DF-49`'s two-consecutive-cycles-without-protection alert condition holds.
+    #[must_use]
+    pub const fn df49_no_antivirus_alert(&self) -> bool {
+        self.df49_tracker.alert_due()
     }
 
     /// Called when a new authenticated channel session begins (`PR-174`).
@@ -603,6 +626,8 @@ impl PolicyEnforcementEngine {
         self.pending_immediate_rerun = false;
         self.cycle_in_progress = false;
         self.last_observed_active = None;
+        self.last_antivirus_ownership = None;
+        self.df49_tracker.reset();
         self.active_or_passive_since_mono_ms = None;
         self.in_flight_report = None;
         self.session_upload_paused = false;
@@ -775,12 +800,18 @@ impl PolicyEnforcementEngine {
     }
 
     fn probe_startup_grace_ready(&self, driver: &mut dyn AgentDriver, policy: &crate::store::VerifiedPolicy) -> bool {
+        let os_info = driver.os_info();
+        let capabilities = driver.capabilities();
         let Some(backend) = driver.defender_backend() else {
             return true;
         };
         let snapshot = backend.observe_defender();
         if !snapshot.defender_modern_available {
             return true;
+        }
+        let mut effective_profile = DeviceProfile::from_hello(&os_info, &capabilities);
+        if let Some(sc_avail) = snapshot.security_center_available {
+            effective_profile.security_center2_available = sc_avail;
         }
         let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
         if parsed_reg.disable_antispyware_gpo == Some(true) {
@@ -796,16 +827,17 @@ impl PolicyEnforcementEngine {
         if mode == DefenderRunningMode::Active {
             return true;
         }
-        // Exit early if another AV is visibly active or Windows Server declared third_party (`DF-49`, `DF-60`).
-        let other_av_on = snapshot.registered_antivirus.iter().any(|av| {
-            av.state == ownrmm_proto::policy_report::AntivirusRegistrationState::On
-                && !av.name.eq_ignore_ascii_case("Windows Defender")
-                && !av.name.eq_ignore_ascii_case("Microsoft Defender Antivirus")
-        });
-        if other_av_on {
+        // Exit early if another AV is visibly active in WSC (`DF-48`, `DF-49`).
+        if snapshot.security_center_available != Some(false)
+            && is_other_antivirus_active(&snapshot.registered_antivirus)
+        {
             return true;
         }
-        if let Some((_, settings)) = policy.defender_policy()
+        // Exit early on Windows Server (or client without WSC) when policy declares `third_party` (`DF-48`,
+        // `DF-49`, `DF-60`). Never exit early on a WSC-capable client merely because an inherited tenant policy
+        // sets `server_primary_antivirus = third_party` (which is `not_applicable(server_only)` there).
+        if effective_profile.requires_server_primary_av_declaration()
+            && let Some((_, settings)) = policy.defender_policy()
             && matches!(settings.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty))
         {
             return true;
@@ -883,6 +915,9 @@ impl PolicyEnforcementEngine {
                 let running_mode = outcome.evaluation.actual.running_mode;
                 let defender_was_active = running_mode == DefenderRunningMode::Active;
                 self.last_observed_active = Some(defender_was_active);
+                let ownership = outcome.evaluation.antivirus_ownership;
+                self.last_antivirus_ownership = Some(ownership);
+                self.df49_tracker.record_cycle(ownership);
                 match running_mode {
                     DefenderRunningMode::Active | DefenderRunningMode::Passive => {
                         if self.active_or_passive_since_mono_ms.is_none() {

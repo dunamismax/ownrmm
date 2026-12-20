@@ -91,7 +91,7 @@ enum Command {
     VerifyScripts { state_dir: PathBuf, require_session_0: bool, allow_temp_ancestors: bool },
     VerifyInventoryDelivery { state_dir: PathBuf, allow_temp_ancestors: bool },
     CollectInventory { sections: Vec<InventorySection> },
-    ObserveDefender,
+    ObserveDefender { policy_json: Option<PathBuf> },
     VerifyDefenderFamily1 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
     VerifyDefenderFamily2 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
     VerifyDefenderFamily3 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
@@ -248,12 +248,7 @@ where
         "verify-scripts" => parse_verify_scripts_args(iter),
         "verify-inventory-delivery" => parse_verify_inventory_delivery_args(iter),
         "collect-inventory" => parse_collect_inventory_args(iter),
-        "observe-defender" => {
-            if iter.next().is_some() {
-                return Err("`observe-defender` takes no additional arguments".to_owned());
-            }
-            Ok(Command::ObserveDefender)
-        }
+        "observe-defender" => parse_observe_defender_args(iter),
         "verify-defender-family1" => parse_verify_defender_family_args("verify-defender-family1", iter)
             .map(|(policy_json, state_file)| Command::VerifyDefenderFamily1 { policy_json, state_file }),
         "verify-defender-family2" => parse_verify_defender_family_args("verify-defender-family2", iter)
@@ -657,6 +652,26 @@ where
         sections.extend_from_slice(&IMPLEMENTED_SECTIONS);
     }
     Ok(Command::CollectInventory { sections })
+}
+
+fn parse_observe_defender_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut policy_json: Option<PathBuf> = None;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--policy-json" => {
+                let val = iter.next().ok_or_else(|| "--policy-json requires a file path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--policy-json cannot be empty".to_owned());
+                }
+                policy_json = Some(PathBuf::from(val));
+            }
+            other => return Err(format!("unknown `observe-defender` option: {other}")),
+        }
+    }
+    Ok(Command::ObserveDefender { policy_json })
 }
 
 fn parse_verify_defender_family_args<I>(cmd: &str, mut iter: I) -> Result<(Option<PathBuf>, Option<PathBuf>), String>
@@ -1528,19 +1543,27 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(Command::ObserveDefender) => match os::observe_defender() {
-            Ok(out) => {
-                println!(
-                    "{{\"wmi_parameter_count\":{},\"tamper_protection_alert\":{},\"signature_age_alert\":{},\"report_frame\":{}}}",
-                    out.wmi_parameter_count, out.tamper_protection_alert, out.signature_age_alert, out.report_json,
-                );
-                ExitCode::SUCCESS
+        Ok(Command::ObserveDefender { policy_json }) => {
+            match os::observe_defender_with_policy(policy_json.as_deref()) {
+                Ok(out) => {
+                    println!(
+                        "{{\"antivirus_ownership\":\"{}\",\"running_as_system\":{},\"session_id\":{},\"wmi_parameter_count\":{},\"tamper_protection_alert\":{},\"signature_age_alert\":{},\"report_frame\":{}}}",
+                        out.antivirus_ownership,
+                        out.running_as_system,
+                        out.session_id,
+                        out.wmi_parameter_count,
+                        out.tamper_protection_alert,
+                        out.signature_age_alert,
+                        out.report_json,
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(message) => {
-                eprintln!("error: {message}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         Ok(Command::VerifyDefenderFamily1 { policy_json, state_file }) => {
             run_verify_defender_family(|| os::verify_defender_family1(policy_json.as_deref(), state_file.as_deref()))
         }
@@ -1835,8 +1858,17 @@ mod tests {
         ));
         assert!(parse_args(vec!["reset-identity".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
 
-        // P2.2b: read-only Defender observation subcommand.
-        assert_eq!(parse_args(vec!["observe-defender".to_owned()]), Ok(Command::ObserveDefender));
+        // P2.2b / P2.3a: read-only Defender observation subcommand (with optional read-only `--policy-json`).
+        assert_eq!(parse_args(vec!["observe-defender".to_owned()]), Ok(Command::ObserveDefender { policy_json: None }));
+        assert_eq!(
+            parse_args(vec![
+                "observe-defender".to_owned(),
+                "--policy-json".to_owned(),
+                r"C:\Windows\Temp\server-av.json".to_owned(),
+            ]),
+            Ok(Command::ObserveDefender { policy_json: Some(PathBuf::from(r"C:\Windows\Temp\server-av.json")) })
+        );
+        assert!(parse_args(vec!["observe-defender".to_owned(), "--policy-json".to_owned()]).is_err());
         assert!(parse_args(vec!["observe-defender".to_owned(), "--extra".to_owned()]).is_err());
 
         // P2.2c: lab-only Defender Family 1 verification subcommand MUST refuse without explicit lab flag.

@@ -17,8 +17,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use ownrmm_agent_core::defender::{RawDefenderPreferences, RawDefenderStatus};
-use ownrmm_proto::policy_report::{AntivirusRegistrationState, MAX_REPORT_REGISTERED_AV, RegisteredAntivirus};
+use ownrmm_agent_core::defender::{RawDefenderPreferences, RawDefenderStatus, decode_wsc_product_fields};
+use ownrmm_proto::policy_report::{MAX_REPORT_REGISTERED_AV, RegisteredAntivirus};
 use windows_sys::Win32::Foundation::{
     E_ACCESSDENIED, REGDB_E_CLASSNOTREG, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString, SysStringLen,
     VARIANT_FALSE, VARIANT_TRUE,
@@ -1600,9 +1600,18 @@ pub fn query_defender_wmi_readonly(timeout: Duration) -> RawDefenderWmiBundle {
 
         let available_wmi_parameters = Some(introspect_mp_preference_parameters(&pref_class));
         let status = query_defender_status_on_svc(&svc);
-        // Note (§11 item 5): when `WinDefend` is stopped/disabled, `MSFT_MpPreference` instance enumeration
-        // fails with `0x800106ba` (`WBEM_E_FAILED`); `defender_modern_available` stays `true` regardless.
-        let preferences = query_defender_preferences_on_svc(&svc);
+        // `DF-11`, `DF-64`, §11 item 5: when `WinDefend` is stopped/disabled (`AMServiceEnabled == false`
+        // or `AMRunningMode == "Not running"`), `MSFT_MpPreference` instance enumeration fails with
+        // `0x800106ba` (`WBEM_E_FAILED`). Skip enumerating instances while keeping `defender_modern_available = true`.
+        let defender_stopped = status.as_ref().is_ok_and(|st| {
+            st.am_service_enabled == Some(false)
+                || st.am_running_mode.as_deref().is_some_and(|m| m.trim() == "Not running")
+        });
+        let preferences = if defender_stopped {
+            Err("MSFT_MpPreference skipped: Defender service not running".to_owned())
+        } else {
+            query_defender_preferences_on_svc(&svc)
+        };
 
         Ok(RawDefenderWmiBundle {
             defender_modern_available: true,
@@ -2330,17 +2339,7 @@ pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredA
                 let vtbl = *(item.as_ptr().cast::<*const IWscProductVtbl>());
                 ((*vtbl).get_product_state)(item.as_ptr(), &mut raw_state)
             };
-            let state = if state_hr >= 0 {
-                match raw_state {
-                    0 => AntivirusRegistrationState::On,
-                    1 => AntivirusRegistrationState::Off,
-                    2 => AntivirusRegistrationState::Snoozed,
-                    3 => AntivirusRegistrationState::Expired,
-                    _ => AntivirusRegistrationState::Off,
-                }
-            } else {
-                AntivirusRegistrationState::Off
-            };
+            let state_code = (state_hr >= 0).then_some(raw_state);
 
             let mut raw_sig: i32 = -1;
             // SAFETY: `item` is a valid `IWscProduct`; `get_signature_status` is slot 9.
@@ -2348,17 +2347,11 @@ pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredA
                 let vtbl = *(item.as_ptr().cast::<*const IWscProductVtbl>());
                 ((*vtbl).get_signature_status)(item.as_ptr(), &mut raw_sig)
             };
-            let signatures_up_to_date = if sig_hr >= 0 {
-                match raw_sig {
-                    0 => Some(false), // WSC_SECURITY_PRODUCT_OUT_OF_DATE
-                    1 => Some(true),  // WSC_SECURITY_PRODUCT_UP_TO_DATE
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let sig_code = (sig_hr >= 0).then_some(raw_sig);
 
-            out.push(RegisteredAntivirus { name, state, signatures_up_to_date });
+            if let Some(product) = decode_wsc_product_fields(&name, state_code, sig_code) {
+                out.push(product);
+            }
         }
 
         Ok(out)

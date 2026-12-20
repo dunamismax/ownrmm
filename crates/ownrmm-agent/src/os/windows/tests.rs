@@ -2646,3 +2646,130 @@ fn p2_4b_df_50_service_signal_notify_resume_wakes_wait_immediately() {
     assert!(signal.take_resume_event(), "resume event must be pending once");
     assert!(!signal.take_resume_event(), "resume event must clear after take_resume_event");
 }
+
+#[test]
+fn p2_3a_df_45_df_48_df_60_windows_antivirus_ownership_wsc_and_server_declaration() {
+    use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
+    use ownrmm_agent_core::defender::{
+        AntivirusOwnership, AntivirusUnknownReason, DefenderEnforcementState, DefenderObservationContext,
+        DeviceProfile, compile_local_defender_policy, enforce_defender_all, evaluate_defender_observation,
+        report_counts_as_df49_unprotected,
+    };
+    use ownrmm_proto::channel::{AgentFrame, Framed, decode_agent_frame};
+    use ownrmm_proto::inventory::InventoryTimeSource;
+    use ownrmm_proto::limits::EffectiveLimits;
+    use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, PolicyOwner};
+
+    let _guard = handle_activity_shared();
+
+    let os_info = super::inventory::read_windows_hello_os_info();
+    let is_server =
+        os_info.name.to_ascii_lowercase().contains("server") || os_info.edition.to_ascii_lowercase().contains("server");
+    let caps = super::inventory::probe_windows_capabilities(None, None);
+    let profile = DeviceProfile::from_hello(&os_info, &caps);
+    let snapshot = super::defender::observe_windows_defender();
+    assert!(snapshot.defender_modern_available, "DF-11: Windows host must expose Defender WMI classes");
+
+    let now_utc_ms = i64::try_from(SystemWallClock.unix_ms()).unwrap_or(i64::MAX);
+    let uptime_ms = WindowsMonotonicClock.now_ms();
+    let report_id = Id::parse("00000000-0000-0000-0000-00000000023a").expect("report id");
+    let ctx = DefenderObservationContext::read_only(
+        report_id,
+        1,
+        now_utc_ms,
+        InventoryTimeSource::DeviceWallClock,
+        uptime_ms,
+    );
+
+    if is_server {
+        // 1. Windows Server (`DF-48`, §11 item 12): WSC unavailable without crashing or statically importing wscapi.dll.
+        assert_eq!(snapshot.security_center_available, Some(false));
+        assert!(snapshot.registered_antivirus.is_empty());
+
+        // 2. Built-in policy (`server_primary_antivirus = undeclared`) -> ZERO writes, Unknown(ServerAntivirusUndeclared)
+        //    if Defender is Active, `not_enforced(server_antivirus_undeclared)`.
+        let mut backend = super::defender::WindowsDefenderBackend;
+        let mut state = DefenderEnforcementState::default();
+        let builtin = compile_local_defender_policy(None).expect("compile builtin");
+        let out_undec = enforce_defender_all(
+            &mut backend,
+            &builtin.settings,
+            builtin.sha256,
+            builtin.schema_version,
+            &profile,
+            &ctx,
+            &mut state,
+        )
+        .expect("server undeclared enforce");
+        assert_eq!(out_undec.writes_attempted, 0, "DF-60: zero writes on Server undeclared");
+        if out_undec.evaluation.actual.running_mode == DefenderRunningMode::Active {
+            assert_eq!(
+                out_undec.evaluation.antivirus_ownership,
+                AntivirusOwnership::Unknown(AntivirusUnknownReason::ServerAntivirusUndeclared)
+            );
+            assert_eq!(out_undec.evaluation.report.settings["realtime_protection"].state, ComplianceState::NotEnforced);
+            assert_eq!(
+                out_undec.evaluation.report.settings["realtime_protection"].reason.as_deref(),
+                Some("server_antivirus_undeclared")
+            );
+        }
+
+        // 3. Explicit `server_primary_antivirus = third_party` -> ZERO writes, OtherAntivirusDeclared,
+        //    `managed_elsewhere(other_antivirus)` (never drift), and DF-49 does NOT count it as unprotected!
+        let tp_json = br#"{"server_primary_antivirus":{"value":"third_party"}}"#;
+        let tp_policy = compile_local_defender_policy(Some(tp_json)).expect("compile third_party");
+        let out_tp = enforce_defender_all(
+            &mut backend,
+            &tp_policy.settings,
+            tp_policy.sha256,
+            tp_policy.schema_version,
+            &profile,
+            &ctx,
+            &mut state,
+        )
+        .expect("server third_party enforce");
+        assert_eq!(out_tp.writes_attempted, 0, "DF-60: zero writes on Server third_party");
+        assert_eq!(out_tp.evaluation.antivirus_ownership, AntivirusOwnership::OtherAntivirusDeclared);
+        assert_eq!(out_tp.evaluation.report.settings["realtime_protection"].state, ComplianceState::ManagedElsewhere);
+        assert_eq!(out_tp.evaluation.report.settings["realtime_protection"].owner, Some(PolicyOwner::OtherAntivirus));
+        assert!(!report_counts_as_df49_unprotected(&out_tp.evaluation.report, &profile, &tp_policy.settings));
+
+        // 4. Explicit `server_primary_antivirus = defender` evaluated strictly READ-ONLY (zero mutations on CI!).
+        let def_json = br#"{"server_primary_antivirus":{"value":"defender"}}"#;
+        let def_policy = compile_local_defender_policy(Some(def_json)).expect("compile defender");
+        let eval_def = evaluate_defender_observation(
+            &snapshot,
+            Some(&def_policy.settings),
+            Some(def_policy.sha256),
+            def_policy.schema_version,
+            &profile,
+            &ctx,
+        )
+        .expect("server defender readonly eval");
+        if eval_def.actual.running_mode == DefenderRunningMode::Active {
+            assert_eq!(eval_def.antivirus_ownership, AntivirusOwnership::DefenderActive);
+        }
+        eval_def.report.validate().expect("PR-173 report validates");
+    } else {
+        // Windows 10/11 client: WSC COM (`IWSCProductList`) should be available when `wscsvc` is running and
+        // report every registered AV product cleanly.
+        assert_eq!(snapshot.security_center_available, Some(true));
+        assert!(
+            !snapshot.registered_antivirus.is_empty(),
+            "DF-48: Windows 10/11 client with WSC running must list at least one registered antivirus product"
+        );
+        for av in &snapshot.registered_antivirus {
+            av.validate().expect("registered AV validates under PR-173");
+        }
+    }
+
+    // Read-only `os::observe_defender_with_policy(None)` reports `antivirus_ownership`, passes strict PR-173
+    // wire round-trip, and opens zero listening sockets (`TM-9`).
+    let cli_out = crate::os::observe_defender_with_policy(None).expect("observe_defender_with_policy succeeds");
+    assert!(!cli_out.antivirus_ownership.is_empty());
+    let decoded = decode_agent_frame(cli_out.report_json.as_bytes(), &EffectiveLimits::BUILT_IN)
+        .expect("CLI observe-defender report_json decodes as PR-173 frame");
+    assert!(matches!(decoded, Framed { frame: AgentFrame::PolicyReport(_), .. }));
+    let ports = process_listening_ports(current_pid()).expect("inspect ports");
+    assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: observation must open zero sockets");
+}
