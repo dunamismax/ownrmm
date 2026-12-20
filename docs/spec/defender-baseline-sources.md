@@ -1,6 +1,6 @@
 # The Defender baseline: what Microsoft's documentation says
 
-The record behind [defender-baseline.md](defender-baseline.md): what each page of Microsoft's documentation said on **2026-12-10**, with the page's address and the date it carried. The baseline cites this file by section. It is a record of sources, not a set of rules: where it and the baseline differ, the baseline is the specification and this file shows what it was built from.
+The record behind [defender-baseline.md](defender-baseline.md): what each page of Microsoft's documentation said on **2026-12-10**, with the page's address and the date it carried, plus the **2026-12-20** `P2.2a` Group 1 verification record appended at the end (ASR re-check, OS release builds, `WindowsDefender.admx` extraction, Windows SDK COM identifiers and live lab measurements). The baseline cites this file by section. It is a record of sources, not a set of rules: where it and the baseline differ, the baseline is the specification and this file shows what it was built from.
 
 How it was made:
 
@@ -855,3 +855,70 @@ Performed 2026-12-10 after the table in section 1.1 was written.
 2. A script extracted each rule heading and its `**GUID**:` line from the first fetch and from the re-fetch, each row of the GUID table on the overview page, and each row of the table in section 1.1 of this file, and compared them by rule name.
 3. Result: 19 rules in the first fetch, 19 in the re-fetch, 19 in the overview table, 19 in this file; all 19 GUIDs identical across all four; 19 distinct values; each is 36 characters in 8-4-4-4-12 lowercase hexadecimal form; no rule name present in one source and absent from another.
 4. A further scan of this whole file found 20 full GUID occurrences (the 19 table rows plus the corrected WMI-persistence GUID quoted in the defect note), 19 distinct, none outside the reference set. The one deliberately quoted non-GUID is the 35-character truncated value from Microsoft's PowerShell example, which is flagged as a defect in section 1.1.
+
+---
+
+## P2.2a Group 1 verification record (2026-12-20)
+
+Resolves items **1, 4, 11, 12 and 13** of [defender-baseline.md, section 11](defender-baseline.md#11-what-microsofts-documentation-does-not-settle) using primary Microsoft documentation, Microsoft's shipped `WindowsDefender.admx` / `WindowsDefender.adml` templates, Windows SDK Win32 metadata, and live `NT AUTHORITY\SYSTEM` (Session 0) probes across four clean lab VMs (all reset to their clean checkpoints and verified afterwards):
+
+- **Windows 10 Pro `22H2`** (`10.0.19045.6456`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `ManagedDefenderProductType=0`, no GPO)
+- **Windows 10 IoT Enterprise LTSC `21H2`** (`10.0.19044.7943`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `ManagedDefenderProductType=0`, no GPO)
+- **Windows 11 Pro `26H2`** (`10.0.26300.10253`, `ProductType=1`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=True`, `TamperProtectionSource=Signatures`, `ManagedDefenderProductType=0`, no GPO)
+- **Windows Server 2019 Standard `1809`** (`10.0.17763.9625`, `ProductType=3`, Defender platform `4.18.26110.10`, engine `1.1.26110.10`, `AMRunningMode=Normal`, `IsTamperProtected=False`, `TamperProtectionSource=N/A`, `ManagedDefenderProductType=0`, no GPO)
+
+### G1.1 ASR rule reference re-check (2026-12-20)
+
+- Re-fetched `https://learn.microsoft.com/en-us/defender-endpoint/attack-surface-reduction-rules-reference` (`updated_at: 2026-12-14T08:35:00Z`).
+- Programmatic extraction confirmed **19** rules with the exact same 19 GUIDs and the exact same OS support table as on 2026-12-10.
+
+### G1.2 Windows release build numbers (Item 13, DF-24)
+
+Extracted programmatically on 2026-12-20 from Microsoft Learn:
+
+- `https://learn.microsoft.com/en-us/windows/release-health/release-information` (`updated_at: 2026-12-12T17:38:00Z`)
+- `https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information` (`updated_at: 2026-12-12T17:38:00Z`)
+- `https://learn.microsoft.com/en-us/windows-server/get-started/windows-server-release-info` and `https://learn.microsoft.com/en-us/windows/release-health/windows-server-release-info` (`updated_at: 2026-12-12T17:38:00Z`)
+- `https://learn.microsoft.com/en-us/windows/win32/sysinfo/operating-system-version` (`updated_at: 2025-03-11T20:16:00Z`)
+
+| OS family | Version named in docs / ASR table | OS build number | Notes for DF-2 / DF-24 / DF-43 |
+| --- | --- | --- | --- |
+| Windows 10 | 1709 / 1803 | `16299` / `17134` | Below D-26 floor |
+| Windows 10 | 1809 / LTSC 2019 | `17763` | D-26 client floor; excludes ASR Rule 3 and built-in DF-43 alert |
+| Windows 10 | 1903 | `18362` | Minimum build for ASR Rule 3 and built-in DF-43 client alert |
+| Windows 10 | 1909 / 2004 / 20H2 / 21H1 / 21H2 (LTSC 2021) / 22H2 | `18363` / `19041` / `19042` / `19043` / `19044` / `19045` | All `>= 18362` |
+| Windows 11 | 21H2 / 22H2 / 23H2 / 24H2 / 25H2 / 26H2 / 26H1 | `22000` / `22621` / `22631` / `26100` / `26200` / `26300` / `28000` | All `>= 22000` |
+| Windows Server | 2012 R2 / 2016 (`1607`) / 1803 (SAC, retired) | version `6.3` / `14393` / `17134` | Below D-26 floor (SAC 1803 shares build `17134` with Win10 1803) |
+| Windows Server | 2019 (`1809`, LTSC) | `17763` | D-26 server floor; ASR Rule 3 does **not** apply (G1.5) |
+| Windows Server | 1903 (SAC, retired) | `18362` | Minimum server build for ASR Rule 3 (shares build `18362` with Win10 1903) |
+| Windows Server | 2022 (LTSC) / 2025 (LTSC) | `20348` / `26100` | Both `>= 18362` |
+
+### G1.3 Group Policy registry locations from `WindowsDefender.admx` (Item 4, DF-40)
+
+Extracted via XML parser from Microsoft's `C:\Windows\PolicyDefinitions\WindowsDefender.admx` (124 KB, 153 policies) and `en-US\WindowsDefender.adml` (134 KB) on Windows 11 Pro `26H2` (`10.0.26300.10253`), cross-checked against inbox `WindowsDefender.admx` on Windows 10 Pro `22H2` (86 KB), Windows 10 IoT Enterprise LTSC `21H2` (86 KB), and Windows Server 2019 Standard `1809` (87 KB) — zero key/value-name differences wherever a policy existed across OSes — and cross-checked with `policy-csp-admx-microsoftdefenderantivirus`.
+
+- Five policies present in Windows 11 `26H2` ADMX were absent from the older Win10/Server 2019 inbox ADMX files (yet honoured by modern Defender when deployed via AD Central Store): `RealtimeProtection_DisableSriptScanning` (`DisableScriptScanning`), `AllowNetworkProtectionOnWinServer`, `ExploitGuard_ASR_ASROnlyPerRuleExclusions`, `Exclusions_IpAddresses`, and `HideExclusionsFromLocalUsers`.
+- The full key/value-name/type mapping is recorded in [defender-baseline.md, DF-40](defender-baseline.md#7-who-else-owns-a-setting).
+- On clean Windows 10/11 machines, `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender` and `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Policy Manager` exist as empty keys (zero values), so policy-ownership checks must inspect named values or list entries, not key presence.
+
+### G1.4 `IWSCProductList` / `IWscProduct` identifiers and `SYSTEM` Session 0 probe (Item 12, DF-48)
+
+Verified against `windows-sys 0.61.2` (`Win32::System::SecurityCenter::WSCProductList`), Microsoft's `microsoft/windows-rs` (`crates/libs/windows/src/Windows/Win32/System/SecurityCenter/mod.rs`, generated from Windows SDK Win32 metadata / `iwscapi.h`), and live `HKCR\CLSID` + `HKCR\Interface` registry keys on Windows 10 and Windows 11 (`InprocServer32 = C:\Windows\System32\wscapi.dll`):
+
+| Identifier | GUID | Base / vtable order |
+| --- | --- | --- |
+| `CLSID_WSCProductList` | `{17072f7b-9abe-4a74-a261-1eb76b55107a}` | In-proc COM server (`wscapi.dll`) |
+| `IID_IWSCProductList` | `{722a338c-6e8e-4e72-ac27-1417fb0c81c2}` | `IDispatch`: `Initialize`, `get_Count`, `get_Item` |
+| `IID_IWscProduct` | `{8c38232e-3a45-4a27-92b0-1a16a975f669}` | `IDispatch`: `get_ProductName`, `get_ProductState`, `get_SignatureStatus`, `get_RemediationPath`, `get_ProductStateTimestamp`, `get_ProductGuid`, `get_ProductIsDefault` |
+| `IID_IWscProduct2` / `IID_IWscProduct3` | `{f896ca54-fe09-4403-86d4-23cb488d81d8}` / `{55536524-d1d1-4726-8c7c-04996a1904e7}` | Registered on Windows 10/11 |
+
+Live execution as `NT AUTHORITY\SYSTEM` in Session 0:
+
+- **Windows 10 Pro `22H2`, Windows 10 IoT Enterprise LTSC `21H2`, Windows 11 Pro `26H2`:** `wscsvc` Running/Automatic; `CoCreateInstance(..., CLSCTX_INPROC_SERVER, ...)` -> `0x00000000` (`S_OK`), `Initialize(4)` -> `0x00000000`, `count = 1` (`Microsoft Defender Antivirus`, `ProductState = 0` [ON], `SignatureStatus = 1` [UP_TO_DATE], RFC-1123 `ProductStateTimestamp`, `RemediationPath = windowsdefender://`); `WscGetSecurityProviderHealth(4)` -> `0x00000000`, `health = 0` (GOOD).
+- **Windows Server 2019 Standard `1809`:** `wscsvc` and CLSID/IIDs absent; `CoCreateInstance` -> `0x80040154` (`REGDB_E_CLASSNOTREG`); loading `wscapi.dll` fails with `0x8007007E` (`ERROR_MOD_NOT_FOUND`). `ownrmm-agent` must never statically import `wscapi.dll`.
+
+### G1.5 WMI `MSFT_MpPreference` methods, `Force`, and ASR Rule 3 on Server 2019 (Items 1 and 11)
+
+- **WMI schema & write/read-back (Item 1):** Identical across all four clean VMs (`141` properties, `141` `Set` params, `17` `Add` params, `140` `Remove` params; `0` parameters in `Set-MpPreference` missing from WMI `Set`). All 27 live `SYSTEM` WMI calls covering omitted settings (`EnableNetworkProtection`, `AllowNetworkProtectionOnWinServer`, `PUAProtection`, `DisableBlockAtFirstSeen`, `SubmitSamplesConsent`, `CloudBlockLevel`, `CloudExtendedTimeout`, `AttackSurfaceReductionRules_Ids`/`_Actions`, `AttackSurfaceReductionOnlyExclusions`, `ExclusionPath`/`Extension`/`Process`/`IpAddress`), `Force` omitted/`false`/`true` (via both `Invoke-CimMethod` and classic `[wmiclass]` `ExecMethod`), and `Remove` on missing exclusions produced identical successful results and exact read-back across all four OSes. No `DF-8` PowerShell fallback is needed.
+- **Note for Item 8 (`Q-28`):** `MSFT_MpPreference.Add` on platform `4.18.26110.10` also lists `AttackSurfaceReductionRules_RuleSpecificExclusions` (`StringArray`) and `AttackSurfaceReductionRules_RuleSpecificExclusions_Id` (`StringArray`); left unverified for Item 8.
+- **ASR Rule 3 (`e6db77e5-3df2-4cf1-b95a-636979351e5b`) on Windows Server 2019 (Item 11):** On Windows 10 Pro `22H2`, Windows 10 IoT Enterprise LTSC `21H2`, and Windows 11 Pro `26H2`, creating a harmless `root\subscription` `__EventFilter` + `CommandLineEventConsumer` + `__FilterToConsumerBinding` triggered Event ID `1122` in Audit (`2`) and was blocked (`Generic failure`) with Event ID `1121` in Block (`1`). On Windows Server 2019 Standard `1809` (`17763.9625`), ASR positive control rule 13 (`d1e49aac-8f56-4280-b9ba-993a6d77406c`) logged `1122` in Audit and blocked `Win32_Process.Create` (`ReturnValue=2`) with `1121` in Block, proving ASR works there — yet rule 3 was silently accepted and read back via WMI (`5007` logged) while allowing permanent WMI event subscription creation unimpeded in both Audit and Block modes with zero `1121`/`1122` events. Rule 3 does not apply below OS build `18362`.
