@@ -988,22 +988,17 @@ fn p2_6e_s2_al_37_discord_test_send_204_200_redirect_ssrf_corrupt_secret_and_oth
         }
         assert_eq!(dialer.dials(), dials_before_blocks, "corrupt/tampered secrets must dial ZERO sockets");
 
-        // 7. Verify remaining 2 channels (`pushover`, `smtp`) remain `unsupported_channel` with zero dials!
-        let unsupported_creates = [
-            r#"{"name":"Pushover Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"pushover"},"secret":{"channel":"pushover","api_token":"PushoverTok123","user_key":"PushoverUser456"}}"#.to_owned(),
-            r#"{"name":"SMTP Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"a@example.com","to_addresses":["b@example.com"]}}"#.to_owned(),
-        ];
-        for body in &unsupported_creates {
-            let c = world.call("POST", &base, Some(&cookie), Some(body)).await;
-            assert_eq!(c.status, 201, "{}", c.text());
-            let info: AlertRouteInfo = serde_json::from_slice(&c.body).expect("info");
-            assert!(!info.channel_supported, "{:?} must remain unsupported", info.channel);
-            let t = world.call("POST", &format!("{base}/{}/test", info.id), Some(&cookie), Some("{}")).await;
-            assert_eq!(t.status, 200);
-            let tr: TestAlertRouteResponse = serde_json::from_slice(&t.body).expect("tr");
-            assert!(!tr.delivered);
-            assert_eq!(tr.error_code.as_deref(), Some("unsupported_channel"));
-        }
+        // 7. Verify remaining 1 channel (`smtp`) remains `unsupported_channel` with zero dials!
+        let smtp_unimpl = r#"{"name":"SMTP Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"a@example.com","to_addresses":["b@example.com"]}}"#;
+        let c = world.call("POST", &base, Some(&cookie), Some(smtp_unimpl)).await;
+        assert_eq!(c.status, 201, "{}", c.text());
+        let info: AlertRouteInfo = serde_json::from_slice(&c.body).expect("info");
+        assert!(!info.channel_supported, "{:?} must remain unsupported", info.channel);
+        let t = world.call("POST", &format!("{base}/{}/test", info.id), Some(&cookie), Some("{}")).await;
+        assert_eq!(t.status, 200);
+        let tr: TestAlertRouteResponse = serde_json::from_slice(&t.body).expect("tr");
+        assert!(!tr.delivered);
+        assert_eq!(tr.error_code.as_deref(), Some("unsupported_channel"));
         assert_eq!(dialer.dials(), dials_before_blocks, "unsupported channels must dial ZERO sockets");
 
         // 8. Verify zero Discord webhook URL/ID/token/response-body leaks across audit & logs, and 0 delivery rows.

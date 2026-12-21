@@ -529,7 +529,7 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
                     r#"{{"name":"05 Pushover","min_severity":"high","enabled":true,"config":{{"channel":"pushover","device":"oncall-phone","sound":"siren"}},"secret":{{"channel":"pushover","api_token":"{pushover_token}","user_key":"{pushover_user}"}}}}"#
                 ),
                 AlertChannel::Pushover,
-                false,
+                true,
                 true,
             ),
             (

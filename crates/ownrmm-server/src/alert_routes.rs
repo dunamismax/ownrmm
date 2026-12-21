@@ -44,6 +44,7 @@ use crate::discord::{validate_discord_username, validate_discord_webhook_url};
 use crate::entropy::{new_id, random_bytes};
 use crate::ntfy::{validate_and_normalize_ntfy_destination, validate_ntfy_access_token};
 use crate::outbound::{parse_https_url, validate_target_host};
+use crate::pushover::{validate_pushover_device, validate_pushover_sound, validate_pushover_token};
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::slack::validate_slack_webhook_url;
@@ -55,15 +56,6 @@ pub const ROUTE_PARAMETER: &str = "route_id";
 
 /// Maximum UTF-8 bytes allowed for a route secret string (`AL-31`).
 const ROUTE_SECRET_MAX_BYTES: usize = 512;
-
-/// Maximum ASCII bytes allowed for a Pushover device identifier (`AL-31.5`).
-const PUSHOVER_DEVICE_MAX_BYTES: usize = 25;
-
-/// Maximum ASCII bytes allowed for a Pushover sound identifier (`AL-31.5`).
-const PUSHOVER_SOUND_MAX_BYTES: usize = 32;
-
-/// Maximum ASCII bytes allowed for a Pushover API token or user key (`AL-31.5`).
-const PUSHOVER_TOKEN_MAX_BYTES: usize = 64;
 
 /// Maximum recipient mailboxes on an SMTP route (`AL-31.6`).
 const SMTP_MAX_RECIPIENTS: usize = 20;
@@ -158,18 +150,6 @@ fn has_control_char(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
-fn is_valid_ascii_ident(s: &str, max_len: usize, allow_upper: bool, allow_dash_underscore: bool) -> bool {
-    if s.is_empty() || s.len() > max_len {
-        return false;
-    }
-    s.bytes().all(|b| {
-        b.is_ascii_lowercase()
-            || b.is_ascii_digit()
-            || (allow_upper && b.is_ascii_uppercase())
-            || (allow_dash_underscore && (b == b'-' || b == b'_'))
-    })
-}
-
 /// Validates a strict ASCII RFC 5321 mailbox (`local@domain`, `3..=254` B, zero CR/LF/whitespace/control chars,
 /// `AL-31.6`).
 fn is_valid_smtp_mailbox(raw: &str) -> bool {
@@ -262,12 +242,12 @@ pub(crate) fn validate_and_normalize_config(
         }
         AlertRouteConfig::Pushover { device, sound } => {
             if let Some(ref d) = device
-                && !is_valid_ascii_ident(d, PUSHOVER_DEVICE_MAX_BYTES, true, true)
+                && !validate_pushover_device(d)
             {
                 return Err(Refusal::BadRequest);
             }
             if let Some(ref s) = sound
-                && !is_valid_ascii_ident(s, PUSHOVER_SOUND_MAX_BYTES, false, true)
+                && !validate_pushover_sound(s)
             {
                 return Err(Refusal::BadRequest);
             }
@@ -331,9 +311,7 @@ pub(crate) fn validate_secret(secret: &AlertRouteSecretInput) -> Result<(), Refu
             Ok(())
         }
         AlertRouteSecretInput::Pushover { api_token, user_key } => {
-            if !is_valid_ascii_ident(api_token, PUSHOVER_TOKEN_MAX_BYTES, true, false)
-                || !is_valid_ascii_ident(user_key, PUSHOVER_TOKEN_MAX_BYTES, true, false)
-            {
+            if !validate_pushover_token(api_token) || !validate_pushover_token(user_key) {
                 return Err(Refusal::BadRequest);
             }
             Ok(())

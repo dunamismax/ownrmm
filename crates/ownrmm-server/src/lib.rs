@@ -77,6 +77,7 @@ pub mod password;
 pub mod policy;
 pub mod policy_api;
 pub mod presence;
+pub mod pushover;
 pub mod ratelimit;
 pub mod recompiler;
 pub mod registry;

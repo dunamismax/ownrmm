@@ -138,12 +138,12 @@ impl AlertChannel {
         }
     }
 
-    /// Whether outbound delivery and synchronous test-send are enabled for this channel (`AL-31.7`, `AL-37.1`, `AL-38.1`, `AL-39.1`, `P2.6e`).
+    /// Whether outbound delivery and synchronous test-send are enabled for this channel (`AL-31.7`, `AL-37.1`, `AL-38.1`, `AL-39.1`, `AL-40.1`, `P2.6e`).
     ///
-    /// Session 1 enabled `webhook`; Session 2 enabled `discord`; Session 3 enabled `slack`; Session 4 enables `ntfy`; Sessions 5–6 enable one remaining channel per session.
+    /// Session 1 enabled `webhook`; Session 2 enabled `discord`; Session 3 enabled `slack`; Session 4 enabled `ntfy`; Session 5 enables `pushover`; Session 6 enables `smtp`.
     #[must_use]
     pub const fn is_delivery_supported(self) -> bool {
-        matches!(self, Self::Webhook | Self::Discord | Self::Slack | Self::Ntfy)
+        matches!(self, Self::Webhook | Self::Discord | Self::Slack | Self::Ntfy | Self::Pushover)
     }
 
     /// Whether this channel mandates a sealed secret (cannot be created without one or cleared, `AL-31`).

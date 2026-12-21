@@ -96,7 +96,16 @@ pub fn encode<T: Serialize>(value: &T, max_len: usize) -> Result<Vec<u8>, Encode
 /// whitespace, and each string written one way. Two equal values always give the same bytes.
 #[must_use]
 pub fn to_canonical(value: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
+    to_canonical_with_capacity(value, 0)
+}
+
+/// Writes a value in its canonical form (MT-60) into a buffer pre-allocated with `capacity` bytes.
+///
+/// Pre-allocating avoids intermediate heap reallocations when the encoded JSON carries secret credentials
+/// (such as Pushover `token`/`user` fields that sort last in canonical key order, `AL-40.2`, `TM-34`).
+#[must_use]
+pub fn to_canonical_with_capacity(value: &Value, capacity: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(capacity);
     write_canonical(value, &mut out);
     out
 }

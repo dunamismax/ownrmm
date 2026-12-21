@@ -7,6 +7,7 @@
 
 mod alert_discord;
 mod alert_ntfy;
+mod alert_pushover;
 mod alert_slack;
 mod alert_webhooks;
 mod alerts;

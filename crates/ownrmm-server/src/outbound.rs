@@ -388,9 +388,12 @@ pub struct OutboundHttpRequest {
 
 impl Drop for OutboundHttpRequest {
     fn drop(&mut self) {
-        // Zeroize destination URL (may hold bearer webhook tokens, `AL-37.2`, `TM-34`).
+        // Zeroize destination URL (may hold bearer webhook tokens, `AL-37.2`, `TM-34`) and request body
+        // (may hold channel credentials such as Pushover `token`/`user`, `AL-40.2`, `TM-34`).
         let mut bytes = std::mem::take(&mut self.url).into_bytes();
         bytes.fill(0);
+        self.body.fill(0);
+        self.body.clear();
     }
 }
 

@@ -39,6 +39,9 @@ use crate::ntfy::{NtfyPrepareError, prepare_real_ntfy_request, prepare_test_ntfy
 #[cfg(test)]
 use crate::outbound::OutboundErrorKind;
 use crate::outbound::{OutboundClient, OutboundError, OutboundHeader, OutboundHttpRequest, OutboundMethod};
+use crate::pushover::{
+    PushoverPrepareError, prepare_real_pushover_request, prepare_test_pushover_request, verify_pushover_response,
+};
 use crate::ratelimit::Rule;
 use crate::slack::{SlackPrepareError, prepare_real_slack_request, prepare_test_slack_request};
 use crate::state::{AppState, Shared};
@@ -191,6 +194,61 @@ pub(crate) fn open_sealed_json_string(
             Err(())
         }
     }
+}
+
+/// Decrypts `alert_routes.secret_sealed` expecting a strict two-key JSON object
+/// `{ "<key1>": "<non-empty>", "<key2>": "<non-empty>" }` into two [`ZeroizingSecret`]s (`AL-31.5`, `AL-40.2`,
+/// `TM-34`).
+///
+/// Fails closed (`Err(())` -> `route_secret_unreadable`) when decryption fails, JSON is invalid, object length
+/// is not `2`, or either key is missing/empty/non-string. Wraps the first extracted secret in
+/// [`ZeroizingSecret`] immediately before reading the second and unconditionally wipes any rejected value and
+/// remaining `parsed` tree on every error path.
+pub(crate) fn open_sealed_json_pair(
+    sealing_keys: &SealingKeys,
+    route_id: &Id,
+    sealed: &Sealed,
+    key1: &str,
+    key2: &str,
+) -> Result<(ZeroizingSecret, ZeroizingSecret), ()> {
+    let mut plaintext = sealing_keys.open(SealedPlace::AlertRouteSecret, route_id, sealed).map_err(|_| ())?;
+    let parsed = json::parse(&plaintext, 8 * 1024);
+    plaintext.fill(0);
+    plaintext.clear();
+    let mut parsed = parsed.map_err(|_| ())?;
+    let JsonValue::Object(ref mut map) = parsed else {
+        wipe_json_strings(&mut parsed);
+        return Err(());
+    };
+    if map.len() != 2 {
+        wipe_json_strings(&mut parsed);
+        return Err(());
+    }
+    let first = match map.remove(key1) {
+        Some(JsonValue::Str(val)) if !val.is_empty() => ZeroizingSecret::from_bytes(val.into_bytes()),
+        Some(mut other) => {
+            wipe_json_strings(&mut other);
+            wipe_json_strings(&mut parsed);
+            return Err(());
+        }
+        None => {
+            wipe_json_strings(&mut parsed);
+            return Err(());
+        }
+    };
+    let second = match map.remove(key2) {
+        Some(JsonValue::Str(val)) if !val.is_empty() => ZeroizingSecret::from_bytes(val.into_bytes()),
+        Some(mut other) => {
+            wipe_json_strings(&mut other);
+            wipe_json_strings(&mut parsed);
+            return Err(());
+        }
+        None => {
+            wipe_json_strings(&mut parsed);
+            return Err(());
+        }
+    };
+    Ok((first, second))
 }
 
 /// Decrypts mandatory `alert_routes.secret_sealed` (`{"webhook_url":"..."}`) into a [`ZeroizingSecret`]
@@ -1078,7 +1136,42 @@ impl AlertDeliveryCoordinator {
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
-            AlertChannel::Smtp | AlertChannel::Pushover => TestSendOutcome::Failed {
+            AlertChannel::Pushover => {
+                let client = self.outbound();
+                let req = match prepare_test_pushover_request(
+                    tenant_id,
+                    target,
+                    sealing_keys,
+                    now_ms,
+                    client.bounds().https_ports,
+                ) {
+                    Ok(req) => req,
+                    Err(PushoverPrepareError::InvalidConfig) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            http_status: None,
+                        });
+                    }
+                    Err(PushoverPrepareError::SecretUnreadable) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            http_status: None,
+                        });
+                    }
+                    Err(PushoverPrepareError::Outbound(err)) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::from_outbound_error(err));
+                    }
+                };
+                let send_res = client.send_http(&req).await;
+                drop(req);
+                match send_res.and_then(verify_pushover_response) {
+                    Ok(http_status) => TestSendOutcome::Delivered { http_status },
+                    Err(err) => TestSendOutcome::from_outbound_error(err),
+                }
+            }
+            AlertChannel::Smtp => TestSendOutcome::Failed {
                 error_code: CODE_UNSUPPORTED_CHANNEL,
                 error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
                 http_status: None,
@@ -1627,7 +1720,55 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
                 }
             }
         }
-        AlertChannel::Smtp | AlertChannel::Pushover => {
+        AlertChannel::Pushover => {
+            let client = state.0.delivery.outbound();
+            match prepare_real_pushover_request(&snapshot, &state.0.sealing_keys, client.bounds().https_ports) {
+                Ok(req) => req,
+                Err(PushoverPrepareError::InvalidConfig) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: None,
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+                Err(PushoverPrepareError::SecretUnreadable) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: None,
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+                Err(PushoverPrepareError::Outbound(err)) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: err.http_status,
+                            error_code: err.code(),
+                            error_summary: err.summary(),
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        AlertChannel::Smtp => {
             return commit_transition(
                 &state.0,
                 &snapshot,
@@ -1664,21 +1805,32 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
     }
 
     // Execute constrained outbound HTTP/TLS request with ZERO DB connections held (`MT-23`),
-    // cancelled promptly on shutdown (`AL-29.1`).
+    // cancelled promptly on shutdown (`AL-29.1`). Drop `request` immediately after I/O so any
+    // body/header/URL credentials are zeroized before Stage 3 DB commits (`AL-40.2`, `TM-34`).
     let client = state.0.delivery.outbound();
     let send_result = tokio::select! {
         biased;
         _ = stop.changed() => {
             if *stop.borrow() {
+                drop(request);
                 return WorkerOutcome::Skipped;
             }
             client.send_http(&request).await
         }
         res = client.send_http(&request) => res,
     };
+    drop(request);
 
-    let transition = match send_result {
-        Ok(resp) => AlertDeliveryTransition::Delivered { http_status: Some(resp.status) },
+    let verified_result = match send_result {
+        Ok(resp) => match snapshot.route_channel {
+            AlertChannel::Pushover => verify_pushover_response(resp),
+            _ => Ok(resp.status),
+        },
+        Err(err) => Err(err),
+    };
+
+    let transition = match verified_result {
+        Ok(status) => AlertDeliveryTransition::Delivered { http_status: Some(status) },
         Err(err) => classify_delivery_failure(&state.0, &snapshot, err),
     };
 
