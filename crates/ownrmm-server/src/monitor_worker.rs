@@ -1,5 +1,5 @@
 //! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-10`, `AL-14`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
+//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-14`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
 //! `MT-41`, `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
@@ -8,6 +8,9 @@
 //!   (`defender_signature_age`, `defender_unauthorized_exclusion`, `defender_managed_elsewhere` `DF-41`,
 //!   `defender_off` `DF-49`, and `defender_tamper_protection` `DF-43`) into `policy.report` ingestion using
 //!   short per-monitor `MT-131.3` transactions and idempotent `policy_report:<report_id>` replay keys (`AL-4`).
+//! - [`evaluate_services_inventory`] wires the `AL-11` `service_state` monitor into `inventory.chunk`
+//!   (`services` section) ingestion using short per-service `MT-131.3` transactions and idempotent
+//!   `inventory:services:<generation>:<section_sha256>` replay keys (`AL-4.3`, `IN-10`, `Q-109`).
 //! - [`HeartbeatMonitorIngester`] buffers accepted heartbeat monitor evaluations (`AL-10` `disk_space`)
 //!   in O(1) without touching PostgreSQL on the WebSocket path (`PR-61`, `PR-63`, `MT-124`), draining them
 //!   sequentially on one pool connection in `ServerMode::Active` only (`TM-56`, `Q-108`).
@@ -39,17 +42,17 @@ use ownrmm_db::{
 use ownrmm_policy::compliance::DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES;
 use ownrmm_policy::monitor::{
     AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, MonitorConfigError, MonitorEval, MonitorObservation,
-    MonitorPolicyConfig, MonitorSnapshot, PlannedAlertEvent, SiteOfflineConfig, SiteOfflineDeviceInput,
-    evaluate_defender_managed_elsewhere, evaluate_defender_off, evaluate_defender_signature_age,
-    evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions, evaluate_disk_space,
-    evaluate_monitor, evaluate_site_offline, expire_stale_monitor,
+    MonitorPolicyConfig, MonitorSnapshot, PlannedAlertEvent, ServiceWatchRule, SiteOfflineConfig,
+    SiteOfflineDeviceInput, evaluate_defender_managed_elsewhere, evaluate_defender_off,
+    evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
+    evaluate_disk_space, evaluate_monitor, evaluate_service_state, evaluate_site_offline, expire_stale_monitor,
 };
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
 use ownrmm_proto::channel::{Disk, OsInfo};
 use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
 use ownrmm_proto::inventory::{
-    InventorySection, InventorySectionData, InventoryTimeSource, ObservationStatus, OsInventory,
+    CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, ObservationStatus, OsInventory,
 };
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::policy::{
@@ -63,6 +66,39 @@ use tokio::time::Instant;
 use crate::entropy::new_id;
 use crate::log::{Log, Value as Logged};
 use crate::state::{AppState, Shared};
+
+/// Static watched-service rule entry for `AL-11` (`service_state`, `Q-109`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticServiceWatchRule {
+    /// Service name to watch (matched ASCII case-insensitively).
+    pub service_name: &'static str,
+    /// When `true`, absence from `inventory.services` is failing; when `false`, absence yields `NoOpinion`.
+    pub require_present: bool,
+}
+
+impl StaticServiceWatchRule {
+    /// Converts this static rule into the owned [`ServiceWatchRule`] consumed by `ownrmm_policy::monitor`.
+    #[must_use]
+    pub fn to_watch_rule(self) -> ServiceWatchRule {
+        ServiceWatchRule { service_name: self.service_name.to_owned(), require_present: self.require_present }
+    }
+}
+
+/// Default built-in Windows services watched by `service_state` (`AL-11`, `Q-109`).
+///
+/// Every built-in rule uses `require_present: false` so non-Windows endpoints, minimal inventories, and
+/// environments lacking a service never false-alert or allocate idle `monitor_states` rows, while any
+/// monitored core Windows service present in a non-`Running` state (`Stopped`, `Paused`, `StartPending`,
+/// `StopPending`, `Unknown`) trips `AL-11`'s 2-sample debounce.
+pub const DEFAULT_SERVICE_WATCH_RULES: &[StaticServiceWatchRule] = &[
+    StaticServiceWatchRule { service_name: "EventLog", require_present: false },
+    StaticServiceWatchRule { service_name: "BFE", require_present: false },
+    StaticServiceWatchRule { service_name: "CryptSvc", require_present: false },
+    StaticServiceWatchRule { service_name: "Schedule", require_present: false },
+];
+
+/// Maximum UTF-8 byte length of a watched service name (matching `IN-1` `ServiceInfo.name`).
+const SERVICE_NAME_MAX_BYTES: usize = 256;
 
 /// Clock-skew lease backoff (5 seconds) when PostgreSQL `now()` considers a monitor due while the server
 /// wall clock is slightly behind (`MT-131.3`, `MT-132.3`).
@@ -1274,6 +1310,214 @@ pub async fn evaluate_defender_policy_report(
         };
         let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
         let _ = summary.record(res);
+    }
+
+    Ok(summary)
+}
+
+// =========================================================================================================
+// Service state monitor ingestion (`AL-11`, `IN-1`, `IN-10`, `MT-131.3`, `Q-109`)
+// =========================================================================================================
+
+/// Summary of evaluating `AL-11` `service_state` watch rules for one `inventory.services` section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ServicesInventoryEvalSummary {
+    /// Per-service evaluations applied (`EvalOutcome::Applied`).
+    pub applied: u64,
+    /// Per-service evaluations ignored (`IgnoredStale`, `DuplicateOrOutOfOrder`, `NoOpinion`).
+    pub ignored: u64,
+    /// `true` if the target tenant was archived or the device was revoked/missing.
+    pub skipped_inactive: bool,
+    /// `true` if the section generation is stale relative to the already-committed `device_inventory_current` row.
+    pub skipped_stale: bool,
+    /// `true` if `completed.time_source != InventoryTimeSource::ServerEstimate` (`IN-10`, `Q-50`).
+    pub ignored_ambiguous_time: bool,
+}
+
+impl ServicesInventoryEvalSummary {
+    fn record(&mut self, res: MonitorCommitResult) -> bool {
+        match res {
+            MonitorCommitResult::SkippedInactive => {
+                self.skipped_inactive = true;
+                false
+            }
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. } => {
+                self.applied = self.applied.saturating_add(1);
+                true
+            }
+            MonitorCommitResult::Evaluated { .. } => {
+                self.ignored = self.ignored.saturating_add(1);
+                true
+            }
+        }
+    }
+}
+
+enum LoadedServicesEvalPrecheck {
+    Ready,
+    Inactive,
+    Stale,
+}
+
+/// Validates and deterministically deduplicates `AL-11` watched-service rules (`AL-2`, `AL-11`).
+///
+/// Drops empty, overlong (`> 256` bytes), or NUL-bearing names, and folds ASCII case-insensitive duplicates
+/// fail-closed (`require_present |= rule.require_present`) in ascending lowercase key order.
+#[must_use]
+pub(crate) fn sanitize_service_watch_rules(rules: &[ServiceWatchRule]) -> Vec<ServiceWatchRule> {
+    let mut deduped: BTreeMap<String, ServiceWatchRule> = BTreeMap::new();
+    for rule in rules {
+        if rule.service_name.is_empty()
+            || rule.service_name.len() > SERVICE_NAME_MAX_BYTES
+            || rule.service_name.contains('\0')
+        {
+            continue;
+        }
+        let key = rule.service_name.to_ascii_lowercase();
+        deduped
+            .entry(key)
+            .and_modify(|existing| {
+                existing.require_present |= rule.require_present;
+            })
+            .or_insert_with(|| rule.clone());
+    }
+    deduped.into_values().collect()
+}
+
+async fn load_services_eval_precheck(
+    shared: &Shared,
+    tenant_id: &Id,
+    device_id: &Id,
+    completed: &CompletedSection,
+) -> Result<LoadedServicesEvalPrecheck, MonitorWorkerError> {
+    let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: device_id.clone() })?;
+    let mut tx = scope.begin_read(&shared.db).await?;
+
+    let check = match tx.inventory_section_state(device_id, InventorySection::Services).await {
+        Ok(check) => check,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+    let _ = tx.rollback().await;
+
+    let Some(check) = check else {
+        return Ok(LoadedServicesEvalPrecheck::Inactive);
+    };
+    if check.tenant_archived || check.device_revoked {
+        return Ok(LoadedServicesEvalPrecheck::Inactive);
+    }
+    if let Some(stored) = check.stored {
+        let is_stale = completed.generation < stored.generation
+            || (completed.generation == stored.generation && completed.section_sha256 != stored.section_sha256);
+        if is_stale {
+            return Ok(LoadedServicesEvalPrecheck::Stale);
+        }
+    }
+
+    Ok(LoadedServicesEvalPrecheck::Ready)
+}
+
+/// Evaluates all configured `AL-11` `service_state` watch rules (`Bounds::service_watch_rules`) for one
+/// completed `inventory.services` section.
+///
+/// Each watched service runs in its own short `MT-131.3` transaction (`Tenant (8, S) -> Device (11, E) ->
+/// MonitorState (13, E) -> Alert (13, E)`) keyed by `inventory:services:<generation>:<section_sha256>`
+/// (`AL-4.3`), so duplicate `inventory.chunk` replays never duplicate alert events or bump occurrences while
+/// mid-commit crashes catch up idempotently on reconnect.
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_services_inventory(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    completed: &CompletedSection,
+    now_ms: u64,
+) -> Result<ServicesInventoryEvalSummary, MonitorWorkerError> {
+    let rules: Vec<ServiceWatchRule> =
+        state.0.bounds.service_watch_rules.iter().copied().map(StaticServiceWatchRule::to_watch_rule).collect();
+    evaluate_services_inventory_with_rules(state, tenant_id, device_id, completed, &rules, now_ms).await
+}
+
+/// Evaluates explicit `AL-11` `service_state` watch rules for one completed `inventory.services` section.
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_services_inventory_with_rules(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    completed: &CompletedSection,
+    rules: &[ServiceWatchRule],
+    now_ms: u64,
+) -> Result<ServicesInventoryEvalSummary, MonitorWorkerError> {
+    let mut summary = ServicesInventoryEvalSummary::default();
+    if completed.section != InventorySection::Services {
+        return Ok(summary);
+    }
+    let InventorySectionData::Services(services_inv) = &completed.data else {
+        return Ok(summary);
+    };
+
+    // IN-10 / Q-50: unsynchronized `device_wall_clock` collection timestamps are ambiguous and treated as
+    // stale — never falsely opening alerts, advancing debounce, or resolving active incidents.
+    if completed.time_source != InventoryTimeSource::ServerEstimate {
+        summary.ignored_ambiguous_time = true;
+        return Ok(summary);
+    }
+
+    let sanitized_rules = sanitize_service_watch_rules(rules);
+    if sanitized_rules.is_empty() {
+        return Ok(summary);
+    }
+
+    match load_services_eval_precheck(&state.0, tenant_id, device_id, completed).await? {
+        LoadedServicesEvalPrecheck::Ready => {}
+        LoadedServicesEvalPrecheck::Inactive => {
+            summary.skipped_inactive = true;
+            return Ok(summary);
+        }
+        LoadedServicesEvalPrecheck::Stale => {
+            summary.skipped_stale = true;
+            return Ok(summary);
+        }
+    }
+
+    // AL-11: only `ObservationStatus::Ok` evaluates; `Partial`, `NotApplicable`, `Unavailable`, and
+    // `AccessDenied` yield `MonitorEval::NoOpinion` (zero DB writes and zero false alerts/recoveries).
+    if services_inv.services.status != ObservationStatus::Ok || services_inv.services.value.is_none() {
+        summary.ignored = u64::try_from(sanitized_rules.len()).unwrap_or(u64::MAX);
+        return Ok(summary);
+    }
+
+    let obs_key = format!("inventory:services:{}:{}", completed.generation, completed.section_sha256);
+    let obs_ms = completed.collected_at_ms;
+    let config = MonitorPolicyConfig::for_kind(MonitorKind::ServiceState);
+
+    for rule in &sanitized_rules {
+        let (dedup_key, verdict) = evaluate_service_state(device_id, &services_inv.services, rule);
+        if matches!(verdict, MonitorEval::NoOpinion) {
+            summary.ignored = summary.ignored.saturating_add(1);
+            continue;
+        }
+        let req = MonitorEvalRequest {
+            device_id: Some(device_id.clone()),
+            site_id: None,
+            kind: MonitorKind::ServiceState.as_str().to_owned(),
+            dedup_key,
+            config,
+            observation: MonitorObservation { observed_at_ms: obs_ms, observation_key: Some(obs_key.clone()), verdict },
+            actor: MonitorEventActor::Device(device_id.clone()),
+            last_detail_override: None,
+        };
+        let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+        if !summary.record(res) {
+            return Ok(summary);
+        }
     }
 
     Ok(summary)
@@ -2782,5 +3026,31 @@ mod tests {
             resolve_signature_age_inputs(Some(5_000), false, true, Some(25_000), 20_000),
             (Some(5_000), Some(25_000))
         );
+    }
+
+    #[test]
+    fn al_2_al_11_sanitize_service_watch_rules_filters_invalid_and_folds_case_duplicates_fail_closed() {
+        let overlong = "a".repeat(SERVICE_NAME_MAX_BYTES + 1);
+        let rules = vec![
+            ServiceWatchRule { service_name: String::new(), require_present: true },
+            ServiceWatchRule { service_name: "bad\0svc".to_owned(), require_present: true },
+            ServiceWatchRule { service_name: overlong, require_present: true },
+            ServiceWatchRule { service_name: "EventLog".to_owned(), require_present: false },
+            ServiceWatchRule { service_name: "eventlog".to_owned(), require_present: true },
+            ServiceWatchRule { service_name: "BFE".to_owned(), require_present: false },
+            ServiceWatchRule { service_name: "bfe".to_owned(), require_present: false },
+        ];
+        let sanitized = sanitize_service_watch_rules(&rules);
+        assert_eq!(
+            sanitized,
+            vec![
+                ServiceWatchRule { service_name: "BFE".to_owned(), require_present: false },
+                ServiceWatchRule { service_name: "EventLog".to_owned(), require_present: true },
+            ]
+        );
+
+        let default_owned: Vec<ServiceWatchRule> =
+            DEFAULT_SERVICE_WATCH_RULES.iter().copied().map(StaticServiceWatchRule::to_watch_rule).collect();
+        assert_eq!(sanitize_service_watch_rules(&default_owned).len(), DEFAULT_SERVICE_WATCH_RULES.len());
     }
 }

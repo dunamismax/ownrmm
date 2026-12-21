@@ -36,10 +36,11 @@ use crate::log::Log;
 use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGEST_QUEUE_MAX, MetricIngester};
 use crate::metrics_maintenance::MetricsMaintenance;
 use crate::monitor_worker::{
-    DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX, DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX, DEFAULT_SITE_OFFLINE_BATCH_LIMIT,
-    DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS, DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL, DEFAULT_STALE_MONITOR_BATCH_LIMIT,
-    DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS, DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, HeartbeatMonitorIngester,
-    SiteOfflineSweeper, StaleMonitorSweeper,
+    DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX, DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX, DEFAULT_SERVICE_WATCH_RULES,
+    DEFAULT_SITE_OFFLINE_BATCH_LIMIT, DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS, DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL,
+    DEFAULT_STALE_MONITOR_BATCH_LIMIT, DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
+    DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, HeartbeatMonitorIngester, SiteOfflineSweeper, StaleMonitorSweeper,
+    StaticServiceWatchRule,
 };
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
@@ -429,6 +430,8 @@ pub struct Bounds {
     pub heartbeat_monitor_queue_max: usize,
     /// Maximum queued heartbeat monitor payloads evaluated per pass before yielding (`AL-10`, `Q-108`: 256).
     pub heartbeat_monitor_batch_max: usize,
+    /// Built-in watched OS services evaluated on `inventory.services` commits (`AL-11`, `Q-109`).
+    pub service_watch_rules: &'static [StaticServiceWatchRule],
 }
 
 impl Bounds {
@@ -608,6 +611,7 @@ impl Default for Bounds {
             site_offline_max_batches_per_pass: DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS,
             heartbeat_monitor_queue_max: DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX,
             heartbeat_monitor_batch_max: DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX,
+            service_watch_rules: DEFAULT_SERVICE_WATCH_RULES,
         }
     }
 }
@@ -1188,6 +1192,11 @@ mod tests {
         assert_eq!(bounds.heartbeat_monitor_batch_max, 256);
         assert!(bounds.heartbeat_monitor_batch_max >= 1);
         assert!(bounds.heartbeat_monitor_queue_max >= bounds.heartbeat_monitor_batch_max);
+        assert_eq!(bounds.service_watch_rules, DEFAULT_SERVICE_WATCH_RULES);
+        assert!(!bounds.service_watch_rules.is_empty());
+        assert!(bounds.service_watch_rules.iter().all(|rule| {
+            !rule.service_name.is_empty() && rule.service_name.len() <= 256 && !rule.service_name.contains('\0')
+        }));
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod policy;
 mod policy_authoring;
 mod policy_recompile;
 mod revoke_archive;
+mod service_alerts;
 mod signin;
 mod sites_tokens;
 mod turns;
