@@ -13,7 +13,7 @@
 //!   `app.alerts.delivery_permanent_failures` with zero double-counting on expired-lease duplicates.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -25,7 +25,7 @@ use ownrmm_db::{
     AlertDeliverySnapshot, AlertDeliveryTransition, AlertRouteTestTarget, CommitAlertDeliveryInput,
     CommitAlertDeliveryOutcome, Hold, TenantScope,
 };
-use ownrmm_proto::alert::{AlertChannel, AlertEventKind, AlertSeverity, delivery_backoff_ms};
+use ownrmm_proto::alert::{AlertChannel, AlertEventKind, AlertSeverity, AlertState, delivery_backoff_ms};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::{self, Value as JsonValue};
 use sha2::Sha256;
@@ -39,6 +39,7 @@ use crate::log::Value as Logged;
 use crate::outbound::OutboundErrorKind;
 use crate::outbound::{OutboundClient, OutboundError, OutboundHeader, OutboundHttpRequest, OutboundMethod};
 use crate::ratelimit::Rule;
+use crate::slack::{SlackPrepareError, prepare_real_slack_request, prepare_test_slack_request};
 use crate::state::{AppState, Shared};
 
 /// Default periodic sweep cadence for Stage 1 and Stage 2 delivery passes (`AL-29.2`).
@@ -103,7 +104,7 @@ const SUMMARY_TEST_SEND_RATE_LIMITED: &str = "outbound test-send rate limit exce
 const CODE_TEST_SEND_BUSY: &str = "test_send_busy";
 const SUMMARY_TEST_SEND_BUSY: &str = "outbound test-send concurrency limit reached";
 
-/// Zeroizing buffer holding a decrypted route secret in memory (`TM-34`, `AL-30.1`, `AL-37.2`).
+/// Zeroizing buffer holding a decrypted route secret in memory (`TM-34`, `AL-30.1`, `AL-37.2`, `AL-38.2`).
 pub(crate) struct ZeroizingSecret(Vec<u8>);
 
 impl ZeroizingSecret {
@@ -114,6 +115,340 @@ impl ZeroizingSecret {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Moves the secret buffer directly into a UTF-8 `String` without cloning (zeroizing on UTF-8 error).
+    pub(crate) fn into_string(mut self) -> Result<String, ()> {
+        let bytes = std::mem::take(&mut self.0);
+        match String::from_utf8(bytes) {
+            Ok(s) => Ok(s),
+            Err(err) => {
+                let mut bad = err.into_bytes();
+                bad.fill(0);
+                Err(())
+            }
+        }
+    }
+}
+
+/// Recursively wipes both keys and string values inside a rejected [`JsonValue`] tree (`TM-34`, `AL-37.2`, `AL-38.2`).
+pub(crate) fn wipe_json_strings(val: &mut JsonValue) {
+    match val {
+        JsonValue::Str(s) => {
+            let mut bytes = std::mem::take(s).into_bytes();
+            bytes.fill(0);
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                wipe_json_strings(item);
+            }
+        }
+        JsonValue::Object(map) => {
+            let entries = std::mem::take(map);
+            for (k, mut v) in entries {
+                let mut kb = k.into_bytes();
+                kb.fill(0);
+                wipe_json_strings(&mut v);
+            }
+        }
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) => {}
+    }
+}
+
+/// Decrypts mandatory `alert_routes.secret_sealed` (`{"webhook_url":"..."}`) into a [`ZeroizingSecret`]
+/// (`AL-31.2`, `AL-31.3`, `AL-37.2`, `AL-38.2`, `TM-34`).
+///
+/// Fails closed (`Err(())` -> `route_secret_unreadable`) when decryption fails, JSON is invalid, object length
+/// is not `1`, or `"webhook_url"` is missing/empty/non-string. Moves the extracted string directly into
+/// [`ZeroizingSecret`] and wipes all intermediate plaintext buffers and rejected keys/values unconditionally.
+pub(crate) fn open_sealed_webhook_url(
+    sealing_keys: &SealingKeys,
+    route_id: &Id,
+    sealed: &Sealed,
+) -> Result<ZeroizingSecret, ()> {
+    let mut plaintext = sealing_keys.open(SealedPlace::AlertRouteSecret, route_id, sealed).map_err(|_| ())?;
+    let parsed = json::parse(&plaintext, 8 * 1024);
+    plaintext.fill(0);
+    plaintext.clear();
+    let mut parsed = parsed.map_err(|_| ())?;
+    let JsonValue::Object(ref mut map) = parsed else {
+        wipe_json_strings(&mut parsed);
+        return Err(());
+    };
+    if map.len() != 1 {
+        wipe_json_strings(&mut parsed);
+        return Err(());
+    }
+    match map.remove("webhook_url") {
+        Some(JsonValue::Str(url)) if !url.is_empty() => Ok(ZeroizingSecret::from_bytes(url.into_bytes())),
+        Some(mut other) => {
+            wipe_json_strings(&mut other);
+            Err(())
+        }
+        None => {
+            wipe_json_strings(&mut parsed);
+            Err(())
+        }
+    }
+}
+
+/// Maximum millisecond timestamp encodable as 4-digit-year RFC 3339 (`9999-12-31T23:59:59.999Z`, `AL-37.4`, `AL-38.4`).
+pub(crate) const MAX_RFC3339_MS: u64 = 253_402_300_799_999;
+
+/// Shared bounded detail summary rendering constants (`AL-37.4`, `AL-38.4`).
+pub(crate) const DETAIL_DESC_MAX_UNITS: usize = 1_500;
+pub(crate) const DETAIL_DESC_MAX_BYTES: usize = 4_500;
+const DETAIL_MAX_ENTRIES: usize = 24;
+const DETAIL_KEY_MAX_UNITS: usize = 64;
+const DETAIL_KEY_MAX_BYTES: usize = 192;
+const DETAIL_VAL_MAX_UNITS: usize = 256;
+const DETAIL_VAL_MAX_BYTES: usize = 768;
+const DETAIL_MAX_DEPTH: usize = 4;
+const DETAIL_MAX_NESTED_ITEMS: usize = 8;
+const DETAIL_RAW_CAP_BYTES: usize = 1_024;
+
+/// Returns `true` if `ch` is a Unicode bidirectional/directionality formatting control character (`AL-37.3`, `AL-38.3`).
+#[must_use]
+pub(crate) const fn is_unicode_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Stage 1 untrusted single-line sanitizer shared across chat channel adapters (`AL-2`, `AL-37.3`, `AL-38.3`).
+///
+/// Normalizes `\r\n`, `\r`, `\n`, `\t`, `U+0085`, `U+2028`, and `U+2029` to single ASCII spaces `' '`,
+/// strips all remaining `char::is_control()` and Unicode bidi characters, and leaves callers to trim/escape.
+#[must_use]
+pub(crate) fn normalize_untrusted_single_line(input: &str, reserve_cap: usize) -> String {
+    let mut stage1 = String::with_capacity(input.len().min(reserve_cap));
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            stage1.push(' ');
+        } else if matches!(ch, '\n' | '\t' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
+            stage1.push(' ');
+        } else if ch.is_control() || is_unicode_bidi_char(ch) {
+            continue;
+        } else {
+            stage1.push(ch);
+        }
+    }
+    stage1
+}
+
+/// Returns `true` if `kind` is a safe ASCII monitor kind (`1..=64` bytes in `[a-z0-9_.-]`, `AL-37.4`, `AL-38.4`).
+#[must_use]
+pub(crate) fn is_safe_alert_kind(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Uppercase severity badge shared by notification headlines (`AL-37.4`, `AL-38.4`).
+#[must_use]
+pub(crate) const fn severity_upper(severity: AlertSeverity) -> &'static str {
+    match severity {
+        AlertSeverity::Info => "INFO",
+        AlertSeverity::Warning => "WARNING",
+        AlertSeverity::High => "HIGH",
+        AlertSeverity::Critical => "CRITICAL",
+    }
+}
+
+/// Uppercase state badge shared by notification headlines (`AL-37.4`, `AL-38.4`).
+#[must_use]
+pub(crate) const fn state_headline_label(state: AlertState, flapping: bool) -> &'static str {
+    match (state, flapping) {
+        (AlertState::Resolved, _) => "RESOLVED",
+        (AlertState::Open, true) => "OPEN (FLAPPING)",
+        (AlertState::Open, false) => "OPEN",
+        (AlertState::Acknowledged, true) => "ACKNOWLEDGED (FLAPPING)",
+        (AlertState::Acknowledged, false) => "ACKNOWLEDGED",
+    }
+}
+
+/// Lowercase state field value suppressing `(flapping)` on resolved states (`AL-5`, `AL-37.4`, `AL-38.4`).
+#[must_use]
+pub(crate) fn state_field_value(state: AlertState, flapping: bool) -> String {
+    if flapping && state != AlertState::Resolved {
+        format!("{} (flapping)", state.as_str())
+    } else {
+        state.as_str().to_owned()
+    }
+}
+
+/// Formats a Unix millisecond timestamp as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`) using pure integer
+/// civil-calendar arithmetic (`AL-37.4`, `AL-38.4`, zero clock, clamped to `1970-01-01T00:00:00.000Z..=9999-12-31T23:59:59.999Z`).
+#[must_use]
+pub fn format_rfc3339_utc_ms(occurred_ms: u64) -> String {
+    let clamped = occurred_ms.min(MAX_RFC3339_MS);
+    let total_secs = clamped / 1_000;
+    let millis = clamped % 1_000;
+    let days = total_secs / 86_400;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (exact integer arithmetic for days >= 0 since 1970-01-01).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + u64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Compactly formats a nested `detail` [`JsonValue`] into a bounded raw string before single-pass escaping.
+fn append_compact_detail_raw(val: &JsonValue, depth: usize, buf: &mut String) {
+    if buf.len() >= DETAIL_RAW_CAP_BYTES {
+        return;
+    }
+    match val {
+        JsonValue::Null => buf.push_str("null"),
+        JsonValue::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Int(n) => {
+            let _ = write!(buf, "{n}");
+        }
+        JsonValue::Str(s) => {
+            for ch in s.chars() {
+                if buf.len().saturating_add(ch.len_utf8()) > DETAIL_RAW_CAP_BYTES {
+                    break;
+                }
+                buf.push(ch);
+            }
+        }
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                buf.push_str("none");
+                return;
+            }
+            if depth >= DETAIL_MAX_DEPTH {
+                buf.push_str("...");
+                return;
+            }
+            for (idx, item) in items.iter().take(DETAIL_MAX_NESTED_ITEMS).enumerate() {
+                if idx > 0 {
+                    buf.push_str(", ");
+                }
+                append_compact_detail_raw(item, depth + 1, buf);
+                if buf.len() >= DETAIL_RAW_CAP_BYTES {
+                    return;
+                }
+            }
+            if items.len() > DETAIL_MAX_NESTED_ITEMS {
+                let extra = items.len() - DETAIL_MAX_NESTED_ITEMS;
+                let _ = write!(buf, ", +{extra} more");
+            }
+        }
+        JsonValue::Object(map) => {
+            if map.is_empty() {
+                buf.push_str("none");
+                return;
+            }
+            if depth >= DETAIL_MAX_DEPTH {
+                buf.push_str("...");
+                return;
+            }
+            for (idx, (k, v)) in map.iter().take(DETAIL_MAX_NESTED_ITEMS).enumerate() {
+                if idx > 0 {
+                    buf.push_str("; ");
+                }
+                append_compact_detail_raw(&JsonValue::Str(k.clone()), depth + 1, buf);
+                buf.push('=');
+                append_compact_detail_raw(v, depth + 1, buf);
+                if buf.len() >= DETAIL_RAW_CAP_BYTES {
+                    return;
+                }
+            }
+            if map.len() > DETAIL_MAX_NESTED_ITEMS {
+                let extra = map.len() - DETAIL_MAX_NESTED_ITEMS;
+                let _ = write!(buf, "; +{extra} more");
+            }
+        }
+    }
+}
+
+/// Renders sorted `detail` JSON into a bounded, channel-sanitized plain-text summary (`AL-37.4`, `AL-38.4`).
+pub(crate) fn render_detail_summary_with<F>(detail: &BTreeMap<String, JsonValue>, escape_fn: F) -> String
+where
+    F: Fn(&str, usize, usize) -> String,
+{
+    if detail.is_empty() {
+        return "No additional details.".to_owned();
+    }
+
+    let mut lines: Vec<String> = Vec::with_capacity(detail.len().min(DETAIL_MAX_ENTRIES) + 1);
+    for (k, v) in detail.iter().take(DETAIL_MAX_ENTRIES) {
+        let ek = escape_fn(k, DETAIL_KEY_MAX_UNITS, DETAIL_KEY_MAX_BYTES);
+        let key_display = if ek.is_empty() { "(key)" } else { ek.as_str() };
+        let val_escaped = match v {
+            JsonValue::Str(s) => escape_fn(s, DETAIL_VAL_MAX_UNITS, DETAIL_VAL_MAX_BYTES),
+            JsonValue::Null => "null".to_owned(),
+            JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+            JsonValue::Int(n) => n.to_string(),
+            JsonValue::Array(_) | JsonValue::Object(_) => {
+                let mut raw = String::new();
+                append_compact_detail_raw(v, 0, &mut raw);
+                escape_fn(&raw, DETAIL_VAL_MAX_UNITS, DETAIL_VAL_MAX_BYTES)
+            }
+        };
+        let val_display = if val_escaped.is_empty() { "(empty)" } else { val_escaped.as_str() };
+        lines.push(format!("{key_display}: {val_display}"));
+    }
+    let truncated_keys = detail.len() > DETAIL_MAX_ENTRIES;
+
+    let mut out = String::new();
+    let mut units: usize = 0;
+    let mut bytes: usize = 0;
+    let overflow_suffix = "\n...";
+    let reserve_units = 4usize;
+    let reserve_bytes = 4usize;
+    let mut truncated = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let sep_len = usize::from(idx > 0);
+        let line_units = line.encode_utf16().count();
+        let line_bytes = line.len();
+        let more_after = truncated_keys || idx + 1 < lines.len();
+        let limit_units = if more_after { DETAIL_DESC_MAX_UNITS - reserve_units } else { DETAIL_DESC_MAX_UNITS };
+        let limit_bytes = if more_after { DETAIL_DESC_MAX_BYTES - reserve_bytes } else { DETAIL_DESC_MAX_BYTES };
+
+        if units.saturating_add(sep_len).saturating_add(line_units) > limit_units
+            || bytes.saturating_add(sep_len).saturating_add(line_bytes) > limit_bytes
+        {
+            truncated = true;
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+            units += 1;
+            bytes += 1;
+        }
+        out.push_str(line);
+        units += line_units;
+        bytes += line_bytes;
+    }
+
+    if truncated || truncated_keys {
+        if out.is_empty() {
+            out.push_str("...");
+        } else if units + reserve_units <= DETAIL_DESC_MAX_UNITS && bytes + reserve_bytes <= DETAIL_DESC_MAX_BYTES {
+            out.push_str(overflow_suffix);
+        }
+    }
+
+    if out.is_empty() { "No additional details.".to_owned() } else { out }
 }
 
 impl Drop for ZeroizingSecret {
@@ -578,13 +913,37 @@ impl AlertDeliveryCoordinator {
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
-            AlertChannel::Smtp | AlertChannel::Slack | AlertChannel::Ntfy | AlertChannel::Pushover => {
-                TestSendOutcome::Failed {
-                    error_code: CODE_UNSUPPORTED_CHANNEL,
-                    error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
-                    http_status: None,
+            AlertChannel::Slack => {
+                let req = match prepare_test_slack_request(tenant_id, target, sealing_keys, now_ms) {
+                    Ok(req) => req,
+                    Err(SlackPrepareError::InvalidConfig) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            http_status: None,
+                        });
+                    }
+                    Err(SlackPrepareError::SecretUnreadable) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            http_status: None,
+                        });
+                    }
+                    Err(SlackPrepareError::Outbound(err)) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::from_outbound_error(err));
+                    }
+                };
+                match self.outbound().send_http(&req).await {
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
+            AlertChannel::Smtp | AlertChannel::Ntfy | AlertChannel::Pushover => TestSendOutcome::Failed {
+                error_code: CODE_UNSUPPORTED_CHANNEL,
+                error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
+                http_status: None,
+            },
         };
         TestSendAdmission::Allowed(outcome)
     }
@@ -645,11 +1004,20 @@ fn open_webhook_signing_secret(
     plaintext.fill(0);
     let mut parsed = parsed.map_err(|_| ())?;
     let JsonValue::Object(ref mut map) = parsed else {
+        wipe_json_strings(&mut parsed);
         return Err(());
     };
     match map.remove("signing_secret") {
         Some(JsonValue::Str(secret)) if !secret.is_empty() => Ok(ZeroizingSecret::from_bytes(secret.into_bytes())),
-        _ => Err(()),
+        Some(mut other) => {
+            wipe_json_strings(&mut other);
+            wipe_json_strings(&mut parsed);
+            Err(())
+        }
+        None => {
+            wipe_json_strings(&mut parsed);
+            Err(())
+        }
     }
 }
 
@@ -1027,7 +1395,52 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
                 .await;
             }
         },
-        AlertChannel::Smtp | AlertChannel::Slack | AlertChannel::Ntfy | AlertChannel::Pushover => {
+        AlertChannel::Slack => match prepare_real_slack_request(&snapshot, &state.0.sealing_keys) {
+            Ok(req) => req,
+            Err(SlackPrepareError::InvalidConfig) => {
+                return commit_transition(
+                    &state.0,
+                    &snapshot,
+                    AlertDeliveryTransition::PermanentFailure {
+                        http_status: None,
+                        error_code: CODE_INVALID_ROUTE_CONFIG,
+                        error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                        consume_attempt: true,
+                        increment_rate_deferral: false,
+                    },
+                )
+                .await;
+            }
+            Err(SlackPrepareError::SecretUnreadable) => {
+                return commit_transition(
+                    &state.0,
+                    &snapshot,
+                    AlertDeliveryTransition::PermanentFailure {
+                        http_status: None,
+                        error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                        error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                        consume_attempt: true,
+                        increment_rate_deferral: false,
+                    },
+                )
+                .await;
+            }
+            Err(SlackPrepareError::Outbound(err)) => {
+                return commit_transition(
+                    &state.0,
+                    &snapshot,
+                    AlertDeliveryTransition::PermanentFailure {
+                        http_status: err.http_status,
+                        error_code: err.code(),
+                        error_summary: err.summary(),
+                        consume_attempt: true,
+                        increment_rate_deferral: false,
+                    },
+                )
+                .await;
+            }
+        },
+        AlertChannel::Smtp | AlertChannel::Ntfy | AlertChannel::Pushover => {
             return commit_transition(
                 &state.0,
                 &snapshot,

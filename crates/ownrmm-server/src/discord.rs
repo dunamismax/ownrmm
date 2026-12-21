@@ -18,16 +18,22 @@
 //!   smuggling, and Discord payload cap violations (`400 Bad Request`).
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
-use ownrmm_db::credentials::{Sealed, SealedPlace, SealingKeys};
+use ownrmm_db::credentials::{Sealed, SealingKeys};
 use ownrmm_db::{AlertDeliverySnapshot, AlertRouteTestTarget};
 use ownrmm_proto::alert::{AlertChannel, AlertSeverity, AlertState};
 use ownrmm_proto::api::AlertRouteConfig;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::{self, Value as JsonValue};
 
-use crate::delivery::{ZeroizingSecret, resolve_snapshot_view};
+pub use crate::delivery::format_rfc3339_utc_ms;
+#[cfg(test)]
+use crate::delivery::{DETAIL_DESC_MAX_BYTES, DETAIL_DESC_MAX_UNITS, MAX_RFC3339_MS};
+use crate::delivery::{
+    ZeroizingSecret, is_safe_alert_kind, is_unicode_bidi_char, normalize_untrusted_single_line,
+    open_sealed_webhook_url, render_detail_summary_with, resolve_snapshot_view, severity_upper, state_field_value,
+    state_headline_label,
+};
 use crate::outbound::{
     OutboundError, OutboundErrorKind, OutboundHeader, OutboundHttpRequest, OutboundMethod, ValidatedHost,
     ValidatedHttpsUrl, parse_https_url,
@@ -46,28 +52,6 @@ const DISCORD_EMBED_TITLE_MAX_UNITS: usize = 256;
 /// Maximum UTF-8 bytes for `embed.title` (`AL-37.4`).
 const DISCORD_EMBED_TITLE_MAX_BYTES: usize = 768;
 
-/// Maximum UTF-16 code units for `embed.description` (`AL-37.4`; Discord cap is `4,096`).
-const DISCORD_EMBED_DESC_MAX_UNITS: usize = 1_500;
-/// Maximum UTF-8 bytes for `embed.description` (`AL-37.4`).
-const DISCORD_EMBED_DESC_MAX_BYTES: usize = 4_500;
-
-/// Maximum top-level keys rendered from `detail` JSON into `embed.description` (`AL-37.4`).
-const DISCORD_DETAIL_MAX_ENTRIES: usize = 24;
-/// Per-key caps for `detail` rendering (`AL-37.4`).
-const DISCORD_DETAIL_KEY_MAX_UNITS: usize = 64;
-const DISCORD_DETAIL_KEY_MAX_BYTES: usize = 192;
-/// Per-value caps for `detail` rendering (`AL-37.4`).
-const DISCORD_DETAIL_VAL_MAX_UNITS: usize = 256;
-const DISCORD_DETAIL_VAL_MAX_BYTES: usize = 768;
-/// Maximum nested container depth and items per array/object when rendering `detail` (`AL-37.4`).
-const DISCORD_DETAIL_MAX_DEPTH: usize = 4;
-const DISCORD_DETAIL_MAX_NESTED_ITEMS: usize = 8;
-/// Raw pre-escape buffer cap for nested `detail` values so huge JSON trees never over-allocate.
-const DISCORD_DETAIL_RAW_CAP_BYTES: usize = 1_024;
-
-/// Maximum millisecond timestamp encodable as 4-digit-year RFC 3339 (`9999-12-31T23:59:59.999Z`, `AL-37.4`).
-const MAX_RFC3339_MS: u64 = 253_402_300_799_999;
-
 /// Deterministic Discord embed RGB colors (`AL-37.4`).
 const COLOR_RESOLVED_GREEN: i64 = 0x16_A3_4A;
 const COLOR_CRITICAL_RED: i64 = 0xDC_26_26;
@@ -84,15 +68,6 @@ pub(crate) enum DiscordPrepareError {
     SecretUnreadable,
     /// Unsealed Discord webhook URL failed `AL-31.2` / `AL-23` / `AL-24` destination validation.
     Outbound(OutboundError),
-}
-
-/// Returns `true` if `ch` is a Unicode bidirectional/directionality formatting control character (`AL-37.3`).
-#[must_use]
-pub(crate) const fn is_unicode_bidi_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
 }
 
 /// Validates an optional Discord display `username` against `AL-31.2` and Discord Execute Webhook constraints
@@ -175,60 +150,6 @@ fn parse_discord_config(config_json: &str) -> Result<Option<String>, ()> {
     Ok(username)
 }
 
-/// Recursively wipes any heap string buffers inside a rejected [`JsonValue`] tree (`TM-34`).
-fn wipe_json_strings(val: &mut JsonValue) {
-    match val {
-        JsonValue::Str(s) => {
-            let mut bytes = std::mem::take(s).into_bytes();
-            bytes.fill(0);
-        }
-        JsonValue::Array(items) => {
-            for item in items {
-                wipe_json_strings(item);
-            }
-        }
-        JsonValue::Object(map) => {
-            for v in map.values_mut() {
-                wipe_json_strings(v);
-            }
-        }
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) => {}
-    }
-}
-
-/// Decrypts mandatory `alert_routes.secret_sealed` (`{"webhook_url":"..."}`) into a [`ZeroizingSecret`]
-/// (`AL-31.2`, `AL-37.2`, `TM-34`).
-///
-/// Fails closed (`Err(())` -> `route_secret_unreadable`) when decryption fails, JSON is invalid, object length
-/// is not `1`, or `"webhook_url"` is missing/empty/non-string. Moves the extracted string directly into
-/// [`ZeroizingSecret`] and wipes all intermediate plaintext buffers unconditionally.
-fn open_discord_webhook_url(sealing_keys: &SealingKeys, route_id: &Id, sealed: &Sealed) -> Result<ZeroizingSecret, ()> {
-    let mut plaintext = sealing_keys.open(SealedPlace::AlertRouteSecret, route_id, sealed).map_err(|_| ())?;
-    let parsed = json::parse(&plaintext, 8 * 1024);
-    plaintext.fill(0);
-    plaintext.clear();
-    let mut parsed = parsed.map_err(|_| ())?;
-    let JsonValue::Object(ref mut map) = parsed else {
-        wipe_json_strings(&mut parsed);
-        return Err(());
-    };
-    if map.len() != 1 {
-        wipe_json_strings(&mut parsed);
-        return Err(());
-    }
-    match map.remove("webhook_url") {
-        Some(JsonValue::Str(url)) if !url.is_empty() => Ok(ZeroizingSecret::from_bytes(url.into_bytes())),
-        Some(mut other) => {
-            wipe_json_strings(&mut other);
-            Err(())
-        }
-        None => {
-            wipe_json_strings(&mut parsed);
-            Err(())
-        }
-    }
-}
-
 /// Two-stage defense-in-depth plain-text sanitizer and Discord markdown/mention/URL neutralizer (`AL-37.3`,
 /// `AL-2`, `TM-37`).
 ///
@@ -246,23 +167,7 @@ pub fn escape_discord_text(input: &str, max_units: usize, max_bytes: usize) -> S
         return String::new();
     }
 
-    // Stage 1: normalize line/tab separators, strip remaining controls + bidi chars, trim Unicode whitespace.
-    let mut stage1 = String::with_capacity(input.len().min(max_bytes));
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                let _ = chars.next();
-            }
-            stage1.push(' ');
-        } else if matches!(ch, '\n' | '\t' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
-            stage1.push(' ');
-        } else if ch.is_control() || is_unicode_bidi_char(ch) {
-            continue;
-        } else {
-            stage1.push(ch);
-        }
-    }
+    let stage1 = normalize_untrusted_single_line(input, max_bytes);
     let cleaned = stage1.trim();
     if cleaned.is_empty() {
         return String::new();
@@ -335,10 +240,7 @@ pub fn escape_discord_text(input: &str, max_units: usize, max_bytes: usize) -> S
 /// [`escape_discord_text`] with `"unknown"` fallback otherwise.
 #[must_use]
 pub fn format_discord_kind(kind: &str) -> String {
-    if !kind.is_empty()
-        && kind.len() <= 64
-        && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
-    {
+    if is_safe_alert_kind(kind) {
         format!("`{kind}`")
     } else {
         let escaped = escape_discord_text(kind, 64, 192);
@@ -346,181 +248,10 @@ pub fn format_discord_kind(kind: &str) -> String {
     }
 }
 
-/// Formats a Unix millisecond timestamp as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`) using pure integer
-/// civil-calendar arithmetic (`AL-37.4`, zero clock, clamped to `1970-01-01T00:00:00.000Z..=9999-12-31T23:59:59.999Z`).
-#[must_use]
-pub fn format_rfc3339_utc_ms(occurred_ms: u64) -> String {
-    let clamped = occurred_ms.min(MAX_RFC3339_MS);
-    let total_secs = clamped / 1_000;
-    let millis = clamped % 1_000;
-    let days = total_secs / 86_400;
-    let secs_of_day = total_secs % 86_400;
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-
-    // Howard Hinnant's civil-from-days algorithm (exact integer arithmetic for days >= 0 since 1970-01-01).
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + u64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
-
-/// Compactly formats a nested `detail` [`JsonValue`] into a bounded raw string before single-pass escaping.
-fn append_compact_detail_raw(val: &JsonValue, depth: usize, buf: &mut String) {
-    if buf.len() >= DISCORD_DETAIL_RAW_CAP_BYTES {
-        return;
-    }
-    match val {
-        JsonValue::Null => buf.push_str("null"),
-        JsonValue::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
-        JsonValue::Int(n) => {
-            let _ = write!(buf, "{n}");
-        }
-        JsonValue::Str(s) => {
-            for ch in s.chars() {
-                if buf.len().saturating_add(ch.len_utf8()) > DISCORD_DETAIL_RAW_CAP_BYTES {
-                    break;
-                }
-                buf.push(ch);
-            }
-        }
-        JsonValue::Array(items) => {
-            if items.is_empty() {
-                buf.push_str("none");
-                return;
-            }
-            if depth >= DISCORD_DETAIL_MAX_DEPTH {
-                buf.push_str("...");
-                return;
-            }
-            for (idx, item) in items.iter().take(DISCORD_DETAIL_MAX_NESTED_ITEMS).enumerate() {
-                if idx > 0 {
-                    buf.push_str(", ");
-                }
-                append_compact_detail_raw(item, depth + 1, buf);
-                if buf.len() >= DISCORD_DETAIL_RAW_CAP_BYTES {
-                    return;
-                }
-            }
-            if items.len() > DISCORD_DETAIL_MAX_NESTED_ITEMS {
-                let extra = items.len() - DISCORD_DETAIL_MAX_NESTED_ITEMS;
-                let _ = write!(buf, ", +{extra} more");
-            }
-        }
-        JsonValue::Object(map) => {
-            if map.is_empty() {
-                buf.push_str("none");
-                return;
-            }
-            if depth >= DISCORD_DETAIL_MAX_DEPTH {
-                buf.push_str("...");
-                return;
-            }
-            for (idx, (k, v)) in map.iter().take(DISCORD_DETAIL_MAX_NESTED_ITEMS).enumerate() {
-                if idx > 0 {
-                    buf.push_str("; ");
-                }
-                append_compact_detail_raw(&JsonValue::Str(k.clone()), depth + 1, buf);
-                buf.push('=');
-                append_compact_detail_raw(v, depth + 1, buf);
-                if buf.len() >= DISCORD_DETAIL_RAW_CAP_BYTES {
-                    return;
-                }
-            }
-            if map.len() > DISCORD_DETAIL_MAX_NESTED_ITEMS {
-                let extra = map.len() - DISCORD_DETAIL_MAX_NESTED_ITEMS;
-                let _ = write!(buf, "; +{extra} more");
-            }
-        }
-    }
-}
-
-fn format_detail_value_escaped(val: &JsonValue) -> String {
-    let escaped = match val {
-        JsonValue::Str(s) => escape_discord_text(s, DISCORD_DETAIL_VAL_MAX_UNITS, DISCORD_DETAIL_VAL_MAX_BYTES),
-        JsonValue::Null => "null".to_owned(),
-        JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        JsonValue::Int(n) => n.to_string(),
-        JsonValue::Array(_) | JsonValue::Object(_) => {
-            let mut raw = String::new();
-            append_compact_detail_raw(val, 0, &mut raw);
-            escape_discord_text(&raw, DISCORD_DETAIL_VAL_MAX_UNITS, DISCORD_DETAIL_VAL_MAX_BYTES)
-        }
-    };
-    if escaped.is_empty() { "(empty)".to_owned() } else { escaped }
-}
-
 /// Renders sorted `detail` JSON into a bounded, escaped plain-text summary for `embed.description` (`AL-37.4`).
 #[must_use]
 pub fn render_discord_detail_summary(detail: &BTreeMap<String, JsonValue>) -> String {
-    if detail.is_empty() {
-        return "No additional details.".to_owned();
-    }
-
-    let mut lines: Vec<String> = Vec::with_capacity(detail.len().min(DISCORD_DETAIL_MAX_ENTRIES) + 1);
-    for (k, v) in detail.iter().take(DISCORD_DETAIL_MAX_ENTRIES) {
-        let ek = escape_discord_text(k, DISCORD_DETAIL_KEY_MAX_UNITS, DISCORD_DETAIL_KEY_MAX_BYTES);
-        let key_display = if ek.is_empty() { "(key)" } else { ek.as_str() };
-        let val_display = format_detail_value_escaped(v);
-        lines.push(format!("{key_display}: {val_display}"));
-    }
-    let truncated_keys = detail.len() > DISCORD_DETAIL_MAX_ENTRIES;
-
-    let mut out = String::new();
-    let mut units: usize = 0;
-    let mut bytes: usize = 0;
-    // Reserve room for "\n..." (4 units / 4 bytes) when appending lines so overflow indicator never exceeds caps.
-    let overflow_suffix = "\n...";
-    let reserve_units = 4usize;
-    let reserve_bytes = 4usize;
-    let mut truncated = false;
-
-    for (idx, line) in lines.iter().enumerate() {
-        let sep_len = usize::from(idx > 0);
-        let line_units = line.encode_utf16().count();
-        let line_bytes = line.len();
-        let more_after = truncated_keys || idx + 1 < lines.len();
-        let limit_units =
-            if more_after { DISCORD_EMBED_DESC_MAX_UNITS - reserve_units } else { DISCORD_EMBED_DESC_MAX_UNITS };
-        let limit_bytes =
-            if more_after { DISCORD_EMBED_DESC_MAX_BYTES - reserve_bytes } else { DISCORD_EMBED_DESC_MAX_BYTES };
-
-        if units.saturating_add(sep_len).saturating_add(line_units) > limit_units
-            || bytes.saturating_add(sep_len).saturating_add(line_bytes) > limit_bytes
-        {
-            truncated = true;
-            break;
-        }
-        if idx > 0 {
-            out.push('\n');
-            units += 1;
-            bytes += 1;
-        }
-        out.push_str(line);
-        units += line_units;
-        bytes += line_bytes;
-    }
-
-    if truncated || truncated_keys {
-        if out.is_empty() {
-            out.push_str("...");
-        } else if units + reserve_units <= DISCORD_EMBED_DESC_MAX_UNITS
-            && bytes + reserve_bytes <= DISCORD_EMBED_DESC_MAX_BYTES
-        {
-            out.push_str(overflow_suffix);
-        }
-    }
-
-    if out.is_empty() { "No additional details.".to_owned() } else { out }
+    render_detail_summary_with(detail, escape_discord_text)
 }
 
 fn embed_field(name: &str, value: String) -> JsonValue {
@@ -540,33 +271,6 @@ fn embed_color(state: AlertState, severity: AlertSeverity) -> i64 {
         AlertSeverity::High => COLOR_HIGH_ORANGE,
         AlertSeverity::Warning => COLOR_WARNING_AMBER,
         AlertSeverity::Info => COLOR_INFO_BLUE,
-    }
-}
-
-fn severity_upper(severity: AlertSeverity) -> &'static str {
-    match severity {
-        AlertSeverity::Info => "INFO",
-        AlertSeverity::Warning => "WARNING",
-        AlertSeverity::High => "HIGH",
-        AlertSeverity::Critical => "CRITICAL",
-    }
-}
-
-fn state_headline_label(state: AlertState, flapping: bool) -> &'static str {
-    match (state, flapping) {
-        (AlertState::Resolved, _) => "RESOLVED",
-        (AlertState::Open, true) => "OPEN (FLAPPING)",
-        (AlertState::Open, false) => "OPEN",
-        (AlertState::Acknowledged, true) => "ACKNOWLEDGED (FLAPPING)",
-        (AlertState::Acknowledged, false) => "ACKNOWLEDGED",
-    }
-}
-
-fn state_field_value(state: AlertState, flapping: bool) -> String {
-    if flapping && state != AlertState::Resolved {
-        format!("{} (flapping)", state.as_str())
-    } else {
-        state.as_str().to_owned()
     }
 }
 
@@ -680,7 +384,7 @@ fn prepare_discord_target(
     let username = parse_discord_config(config_json).map_err(|()| DiscordPrepareError::InvalidConfig)?;
     let sealed = secret_sealed.ok_or(DiscordPrepareError::SecretUnreadable)?;
     let url_secret =
-        open_discord_webhook_url(sealing_keys, route_id, sealed).map_err(|()| DiscordPrepareError::SecretUnreadable)?;
+        open_sealed_webhook_url(sealing_keys, route_id, sealed).map_err(|()| DiscordPrepareError::SecretUnreadable)?;
     let url_str = std::str::from_utf8(url_secret.as_bytes()).map_err(|_| DiscordPrepareError::SecretUnreadable)?;
     let _validated = validate_discord_webhook_url(url_str).map_err(DiscordPrepareError::Outbound)?;
     Ok((username, url_secret))
@@ -702,8 +406,7 @@ pub(crate) fn prepare_real_discord_request(
         sealing_keys,
     )?;
     let body = build_real_discord_body(snap, username.as_deref());
-    let url = String::from_utf8(url_secret.as_bytes().to_vec()).map_err(|_| DiscordPrepareError::SecretUnreadable)?;
-    drop(url_secret);
+    let url = url_secret.into_string().map_err(|()| DiscordPrepareError::SecretUnreadable)?;
     Ok(OutboundHttpRequest {
         method: OutboundMethod::Post,
         url,
@@ -727,8 +430,7 @@ pub(crate) fn prepare_test_discord_request(
     let (username, url_secret) =
         prepare_discord_target(&target.id, &target.config_json, target.secret_sealed.as_ref(), sealing_keys)?;
     let body = build_test_discord_body(tenant_id, now_ms, username.as_deref());
-    let url = String::from_utf8(url_secret.as_bytes().to_vec()).map_err(|_| DiscordPrepareError::SecretUnreadable)?;
-    drop(url_secret);
+    let url = url_secret.into_string().map_err(|()| DiscordPrepareError::SecretUnreadable)?;
     Ok(OutboundHttpRequest {
         method: OutboundMethod::Post,
         url,
@@ -938,8 +640,8 @@ mod tests {
         let Some(JsonValue::Str(title)) = embed.get("title") else { panic!("title") };
         assert_eq!(title, "(untitled alert)");
         let Some(JsonValue::Str(desc)) = embed.get("description") else { panic!("desc") };
-        assert!(desc.encode_utf16().count() <= DISCORD_EMBED_DESC_MAX_UNITS);
-        assert!(desc.len() <= DISCORD_EMBED_DESC_MAX_BYTES);
+        assert!(desc.encode_utf16().count() <= DETAIL_DESC_MAX_UNITS);
+        assert!(desc.len() <= DETAIL_DESC_MAX_BYTES);
         assert!(!desc.contains("@everyone"));
         let Some(JsonValue::Array(fields)) = embed.get("fields") else { panic!("fields") };
         assert_eq!(fields.len(), 6);

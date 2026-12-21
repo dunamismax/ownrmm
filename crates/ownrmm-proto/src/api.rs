@@ -4896,10 +4896,11 @@ mod tests {
 
     #[test]
     fn al_31_al_32_alert_route_wire_types_enforce_deny_unknown_fields_non_null_patch_and_redacted_debug() {
-        // Channel support flags: webhook (Session 1) and discord (Session 2) are enabled (`AL-31.7`, `AL-37.1`).
+        // Channel support flags: webhook (Session 1), discord (Session 2), and slack (Session 3) are enabled (`AL-31.7`, `AL-37.1`, `AL-38.1`).
         assert!(AlertChannel::Webhook.is_delivery_supported());
         assert!(AlertChannel::Discord.is_delivery_supported());
-        for ch in [AlertChannel::Smtp, AlertChannel::Slack, AlertChannel::Ntfy, AlertChannel::Pushover] {
+        assert!(AlertChannel::Slack.is_delivery_supported());
+        for ch in [AlertChannel::Smtp, AlertChannel::Ntfy, AlertChannel::Pushover] {
             assert!(!ch.is_delivery_supported(), "{ch:?} must stay disabled until its dedicated session");
         }
         assert!(!AlertChannel::Webhook.requires_secret());

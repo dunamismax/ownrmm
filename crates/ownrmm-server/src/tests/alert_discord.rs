@@ -988,12 +988,8 @@ fn p2_6e_s2_al_37_discord_test_send_204_200_redirect_ssrf_corrupt_secret_and_oth
         }
         assert_eq!(dialer.dials(), dials_before_blocks, "corrupt/tampered secrets must dial ZERO sockets");
 
-        // 7. Verify remaining 4 channels (`slack`, `ntfy`, `pushover`, `smtp`) remain `unsupported_channel` with zero dials!
-        let slack_url = format!("https://{}/{}/T11111111/B22222222/SLACK_SYNTH_TOKEN", "hooks.slack.com", "services");
+        // 7. Verify remaining 3 channels (`ntfy`, `pushover`, `smtp`) remain `unsupported_channel` with zero dials!
         let unsupported_creates = [
-            format!(
-                r#"{{"name":"Slack Unimpl","min_severity":"warning","enabled":true,"config":{{"channel":"slack"}},"secret":{{"channel":"slack","webhook_url":"{slack_url}"}}}}"#
-            ),
             r#"{"name":"Ntfy Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"ntfy","server_url":"https://ntfy.example.com","topic":"ops"}}"#.to_owned(),
             r#"{"name":"Pushover Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"pushover"},"secret":{"channel":"pushover","api_token":"PushoverTok123","user_key":"PushoverUser456"}}"#.to_owned(),
             r#"{"name":"SMTP Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"a@example.com","to_addresses":["b@example.com"]}}"#.to_owned(),

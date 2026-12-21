@@ -42,9 +42,10 @@ use crate::authz::{Condition, Facts};
 use crate::delivery::{TestSendAdmission, TestSendOutcome};
 use crate::discord::{validate_discord_username, validate_discord_webhook_url};
 use crate::entropy::{new_id, random_bytes};
-use crate::outbound::{OUTBOUND_URL_MAX_BYTES, ValidatedHost, parse_https_url, validate_target_host};
+use crate::outbound::{OUTBOUND_URL_MAX_BYTES, parse_https_url, validate_target_host};
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
+use crate::slack::validate_slack_webhook_url;
 use crate::state::{AppState, Listener, Shared};
 use crate::tenants::is_entity_name;
 
@@ -346,23 +347,7 @@ pub(crate) fn validate_secret(secret: &AlertRouteSecretInput) -> Result<(), Refu
             Ok(())
         }
         AlertRouteSecretInput::Slack { webhook_url } => {
-            let parsed = parse_https_url(webhook_url, &[443]).map_err(|_| Refusal::BadRequest)?;
-            let ValidatedHost::Dns(ref host) = parsed.host else {
-                return Err(Refusal::BadRequest);
-            };
-            if host != "hooks.slack.com" && host != "hooks.slack-gov.com" {
-                return Err(Refusal::BadRequest);
-            }
-            if parsed.path_and_query.contains('?') {
-                return Err(Refusal::BadRequest);
-            }
-            let Some(rest) = parsed.path_and_query.strip_prefix("/services/") else {
-                return Err(Refusal::BadRequest);
-            };
-            let segs: Vec<&str> = rest.split('/').collect();
-            if segs.len() != 3 || !segs.iter().all(|s| is_valid_ascii_ident(s, 64, true, true)) {
-                return Err(Refusal::BadRequest);
-            }
+            validate_slack_webhook_url(webhook_url).map_err(|_| Refusal::BadRequest)?;
             Ok(())
         }
         AlertRouteSecretInput::Ntfy { access_token } => {

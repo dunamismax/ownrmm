@@ -511,7 +511,7 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
                     r#"{{"name":"03 Slack","min_severity":"critical","enabled":false,"config":{{"channel":"slack"}},"secret":{{"channel":"slack","webhook_url":"{slack_secret_url}"}}}}"#
                 ),
                 AlertChannel::Slack,
-                false,
+                true,
                 true,
             ),
             (

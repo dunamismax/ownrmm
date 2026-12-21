@@ -6,6 +6,7 @@
 //! tests in `health` that need a real one get a throwaway database from `ownrmm-db`'s harness.
 
 mod alert_discord;
+mod alert_slack;
 mod alert_webhooks;
 mod alerts;
 pub(crate) mod authenticator;
