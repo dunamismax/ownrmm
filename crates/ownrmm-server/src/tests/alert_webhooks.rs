@@ -538,7 +538,7 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
                     r#"{{"name":"06 SMTP","min_severity":"warning","enabled":true,"config":{{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"alerts@example.com","to_addresses":["ops@example.com"],"username":"mailer"}},"secret":{{"channel":"smtp","password":"{smtp_password}"}}}}"#
                 ),
                 AlertChannel::Smtp,
-                false,
+                true,
                 true,
             ),
         ];

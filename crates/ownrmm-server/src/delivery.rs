@@ -44,6 +44,9 @@ use crate::pushover::{
 };
 use crate::ratelimit::Rule;
 use crate::slack::{SlackPrepareError, prepare_real_slack_request, prepare_test_slack_request};
+use crate::smtp::{
+    PreparedSmtpMessage, SmtpPrepareError, prepare_real_smtp_message, prepare_test_smtp_message, send_smtp_message,
+};
 use crate::state::{AppState, Shared};
 
 /// Default periodic sweep cadence for Stage 1 and Stage 2 delivery passes (`AL-29.2`).
@@ -99,8 +102,6 @@ const CODE_INVALID_ROUTE_CONFIG: &str = "invalid_route_config";
 const SUMMARY_INVALID_ROUTE_CONFIG: &str = "alert route configuration is invalid";
 const CODE_ROUTE_SECRET_UNREADABLE: &str = "route_secret_unreadable";
 const SUMMARY_ROUTE_SECRET_UNREADABLE: &str = "alert route secret could not be decrypted";
-const CODE_UNSUPPORTED_CHANNEL: &str = "unsupported_channel";
-const SUMMARY_UNSUPPORTED_CHANNEL: &str = "alert channel adapter is not enabled";
 const CODE_RATE_LIMIT_EXHAUSTED: &str = "rate_limit_exhausted";
 const SUMMARY_RATE_LIMIT_EXHAUSTED: &str = "outbound delivery rate limit deferral budget exhausted";
 const CODE_TEST_SEND_RATE_LIMITED: &str = "rate_limited";
@@ -799,13 +800,13 @@ impl TestSendRateLimiter {
     }
 }
 
-/// Redacted result of a synchronous test-send (`AL-28`, `AL-29.6`).
+/// Redacted result of a synchronous test-send (`AL-28`, `AL-29.6`, `AL-41.1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestSendOutcome {
-    /// Receiver accepted the test notification (`200..=299`).
+    /// Receiver accepted the test notification (`200..=299` for HTTP channels, `DATA` `250` with `None` for SMTP).
     Delivered {
-        /// HTTP status code returned by the receiver.
-        http_status: u16,
+        /// HTTP status code returned by HTTP receivers (`None` for non-HTTP channels such as SMTP).
+        http_status: Option<u16>,
     },
     /// Test-send failed or was refused by outbound security policy, rate limits, or receiver.
     Failed {
@@ -1047,7 +1048,7 @@ impl AlertDeliveryCoordinator {
                     max_response_body_bytes: None,
                 };
                 match self.outbound().send_http(&req).await {
-                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: Some(resp.status) },
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
@@ -1073,7 +1074,7 @@ impl AlertDeliveryCoordinator {
                     }
                 };
                 match self.outbound().send_http(&req).await {
-                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: Some(resp.status) },
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
@@ -1099,7 +1100,7 @@ impl AlertDeliveryCoordinator {
                     }
                 };
                 match self.outbound().send_http(&req).await {
-                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: Some(resp.status) },
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
@@ -1132,7 +1133,7 @@ impl AlertDeliveryCoordinator {
                     }
                 };
                 match client.send_http(&req).await {
-                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: Some(resp.status) },
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
@@ -1167,15 +1168,43 @@ impl AlertDeliveryCoordinator {
                 let send_res = client.send_http(&req).await;
                 drop(req);
                 match send_res.and_then(verify_pushover_response) {
-                    Ok(http_status) => TestSendOutcome::Delivered { http_status },
+                    Ok(http_status) => TestSendOutcome::Delivered { http_status: Some(http_status) },
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
-            AlertChannel::Smtp => TestSendOutcome::Failed {
-                error_code: CODE_UNSUPPORTED_CHANNEL,
-                error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
-                http_status: None,
-            },
+            AlertChannel::Smtp => {
+                let client = self.outbound();
+                let msg = match prepare_test_smtp_message(
+                    tenant_id,
+                    target,
+                    sealing_keys,
+                    now_ms,
+                    client.bounds().request_body_max,
+                ) {
+                    Ok(msg) => msg,
+                    Err(SmtpPrepareError::InvalidConfig) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            http_status: None,
+                        });
+                    }
+                    Err(SmtpPrepareError::SecretUnreadable) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            http_status: None,
+                        });
+                    }
+                    Err(SmtpPrepareError::Outbound(err)) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::from_outbound_error(err));
+                    }
+                };
+                match send_smtp_message(&client, msg).await {
+                    Ok(()) => TestSendOutcome::Delivered { http_status: None },
+                    Err(err) => TestSendOutcome::from_outbound_error(err),
+                }
+            }
         };
         TestSendAdmission::Allowed(outcome)
     }
@@ -1199,7 +1228,7 @@ impl AlertDeliveryCoordinator {
         }
         let client = self.outbound();
         match client.send_http(req).await {
-            Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+            Ok(resp) => TestSendOutcome::Delivered { http_status: Some(resp.status) },
             Err(err) => TestSendOutcome::from_outbound_error(err),
         }
     }
@@ -1533,8 +1562,14 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
         return commit_transition(&state.0, &snapshot, AlertDeliveryTransition::Cancelled).await;
     }
 
-    // Channel dispatch preparation (`AL-30`).
-    let request = match snapshot.route_channel {
+    // Channel dispatch preparation (`AL-30`, `AL-41`).
+    enum PreparedDelivery {
+        Http(OutboundHttpRequest),
+        Smtp(PreparedSmtpMessage),
+    }
+
+    let client = state.0.delivery.outbound();
+    let prepared = match snapshot.route_channel {
         AlertChannel::Webhook => {
             let Ok(url) = parse_webhook_url_from_config(&snapshot.route_config_json) else {
                 return commit_transition(
@@ -1580,10 +1615,16 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
                     sign_webhook_payload(secret.as_bytes(), &body),
                 ));
             }
-            OutboundHttpRequest { method: OutboundMethod::Post, url, headers, body, max_response_body_bytes: None }
+            PreparedDelivery::Http(OutboundHttpRequest {
+                method: OutboundMethod::Post,
+                url,
+                headers,
+                body,
+                max_response_body_bytes: None,
+            })
         }
         AlertChannel::Discord => match prepare_real_discord_request(&snapshot, &state.0.sealing_keys) {
-            Ok(req) => req,
+            Ok(req) => PreparedDelivery::Http(req),
             Err(DiscordPrepareError::InvalidConfig) => {
                 return commit_transition(
                     &state.0,
@@ -1628,7 +1669,7 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
             }
         },
         AlertChannel::Slack => match prepare_real_slack_request(&snapshot, &state.0.sealing_keys) {
-            Ok(req) => req,
+            Ok(req) => PreparedDelivery::Http(req),
             Err(SlackPrepareError::InvalidConfig) => {
                 return commit_transition(
                     &state.0,
@@ -1673,9 +1714,8 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
             }
         },
         AlertChannel::Ntfy => {
-            let client = state.0.delivery.outbound();
             match prepare_real_ntfy_request(&snapshot, &state.0.sealing_keys, client.bounds().https_ports) {
-                Ok(req) => req,
+                Ok(req) => PreparedDelivery::Http(req),
                 Err(NtfyPrepareError::InvalidConfig) => {
                     return commit_transition(
                         &state.0,
@@ -1721,9 +1761,8 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
             }
         }
         AlertChannel::Pushover => {
-            let client = state.0.delivery.outbound();
             match prepare_real_pushover_request(&snapshot, &state.0.sealing_keys, client.bounds().https_ports) {
-                Ok(req) => req,
+                Ok(req) => PreparedDelivery::Http(req),
                 Err(PushoverPrepareError::InvalidConfig) => {
                     return commit_transition(
                         &state.0,
@@ -1769,18 +1808,51 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
             }
         }
         AlertChannel::Smtp => {
-            return commit_transition(
-                &state.0,
-                &snapshot,
-                AlertDeliveryTransition::PermanentFailure {
-                    http_status: None,
-                    error_code: CODE_UNSUPPORTED_CHANNEL,
-                    error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
-                    consume_attempt: true,
-                    increment_rate_deferral: false,
-                },
-            )
-            .await;
+            match prepare_real_smtp_message(&snapshot, &state.0.sealing_keys, client.bounds().request_body_max) {
+                Ok(msg) => PreparedDelivery::Smtp(msg),
+                Err(SmtpPrepareError::InvalidConfig) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: None,
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+                Err(SmtpPrepareError::SecretUnreadable) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: None,
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+                Err(SmtpPrepareError::Outbound(err)) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: err.http_status,
+                            error_code: err.code(),
+                            error_summary: err.summary(),
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+            }
         }
     };
 
@@ -1788,6 +1860,7 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
     if let Err(retry_after) =
         state.0.delivery.rate_limiter.check_and_admit(&snapshot.tenant_id, state.0.clock.monotonic_ms())
     {
+        drop(prepared);
         let next_deferrals = snapshot.rate_limit_deferrals.saturating_add(1);
         let transition = if next_deferrals >= state.0.bounds.delivery_max_rate_deferrals.max(1) {
             AlertDeliveryTransition::PermanentFailure {
@@ -1804,33 +1877,51 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
         return commit_transition(&state.0, &snapshot, transition).await;
     }
 
-    // Execute constrained outbound HTTP/TLS request with ZERO DB connections held (`MT-23`),
-    // cancelled promptly on shutdown (`AL-29.1`). Drop `request` immediately after I/O so any
-    // body/header/URL credentials are zeroized before Stage 3 DB commits (`AL-40.2`, `TM-34`).
-    let client = state.0.delivery.outbound();
-    let send_result = tokio::select! {
-        biased;
-        _ = stop.changed() => {
-            if *stop.borrow() {
-                drop(request);
-                return WorkerOutcome::Skipped;
+    // Execute constrained outbound HTTP/TLS or SMTP/TLS request with ZERO DB connections held (`MT-23`),
+    // cancelled promptly on shutdown (`AL-29.1`). Drop credentials/requests immediately after I/O before
+    // Stage 3 DB commits (`AL-40.2`, `AL-41.3`, `TM-34`).
+    let verified_result: Result<Option<u16>, OutboundError> = match prepared {
+        PreparedDelivery::Http(request) => {
+            let send_result = tokio::select! {
+                biased;
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        drop(request);
+                        return WorkerOutcome::Skipped;
+                    }
+                    client.send_http(&request).await
+                }
+                res = client.send_http(&request) => res,
+            };
+            drop(request);
+            match send_result {
+                Ok(resp) => match snapshot.route_channel {
+                    AlertChannel::Pushover => verify_pushover_response(resp).map(Some),
+                    _ => Ok(Some(resp.status)),
+                },
+                Err(err) => Err(err),
             }
-            client.send_http(&request).await
         }
-        res = client.send_http(&request) => res,
-    };
-    drop(request);
-
-    let verified_result = match send_result {
-        Ok(resp) => match snapshot.route_channel {
-            AlertChannel::Pushover => verify_pushover_response(resp),
-            _ => Ok(resp.status),
-        },
-        Err(err) => Err(err),
+        PreparedDelivery::Smtp(msg) => {
+            let send_fut = send_smtp_message(&client, msg);
+            tokio::pin!(send_fut);
+            let send_result = loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            return WorkerOutcome::Skipped;
+                        }
+                    }
+                    res = &mut send_fut => break res,
+                }
+            };
+            send_result.map(|()| None)
+        }
     };
 
     let transition = match verified_result {
-        Ok(status) => AlertDeliveryTransition::Delivered { http_status: Some(status) },
+        Ok(http_status) => AlertDeliveryTransition::Delivered { http_status },
         Err(err) => classify_delivery_failure(&state.0, &snapshot, err),
     };
 
@@ -2157,7 +2248,7 @@ pub(crate) fn is_valid_error_code_syntax(code: &str) -> bool {
 
 /// Helper for tests asserting every [`OutboundErrorKind`] code satisfies the DB regex (`MT-135`).
 #[cfg(test)]
-pub(crate) const ALL_OUTBOUND_ERROR_KINDS: [OutboundErrorKind; 20] = [
+pub(crate) const ALL_OUTBOUND_ERROR_KINDS: [OutboundErrorKind; 25] = [
     OutboundErrorKind::InvalidDestination,
     OutboundErrorKind::CredentialsInUrl,
     OutboundErrorKind::DestinationBlocked,
@@ -2178,4 +2269,9 @@ pub(crate) const ALL_OUTBOUND_ERROR_KINDS: [OutboundErrorKind; 20] = [
     OutboundErrorKind::HttpRateLimited,
     OutboundErrorKind::HttpClientError,
     OutboundErrorKind::HttpServerError,
+    OutboundErrorKind::SmtpStarttlsUnavailable,
+    OutboundErrorKind::SmtpAuthFailed,
+    OutboundErrorKind::SmtpTransientError,
+    OutboundErrorKind::SmtpPermanentError,
+    OutboundErrorKind::SmtpProtocolError,
 ];

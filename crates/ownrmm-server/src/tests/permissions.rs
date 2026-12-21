@@ -7751,9 +7751,9 @@ mod integration {
             );
         };
 
-        // Seed one alert and one unsupported-channel route (smtp with sealed password, zero network I/O on
-        // test-send) so GET .../deliveries, GET .../alert-routes, GET/PATCH/POST .../test walk against real
-        // resources without contacting any external endpoint.
+        // Seed one alert and one statically blocked SMTP route (`mail.internal` with sealed password,
+        // rejected before DNS/socket dials as `destination_blocked`) so GET .../deliveries, GET .../alert-routes,
+        // GET/PATCH/POST .../test walk against real resources without contacting any external endpoint.
         let seeded_alert = new_id().expect("alert id");
         let seeded_route = new_id().expect("route id");
         {
@@ -7814,7 +7814,7 @@ mod integration {
                 channel: ownrmm_proto::alert::AlertChannel::Smtp,
                 min_severity: ownrmm_proto::alert::AlertSeverity::Warning,
                 enabled: false,
-                config_json: r#"{"from_address":"alerts@example.com","host":"mail.example.com","port":587,"tls_mode":"starttls","to_addresses":["ops@example.com"],"username":"mailer"}"#.to_owned(),
+                config_json: r#"{"from_address":"alerts@example.com","host":"mail.internal","port":587,"tls_mode":"starttls","to_addresses":["ops@example.com"],"username":"mailer"}"#.to_owned(),
                 secret_sealed: Some(sealed),
                 updated_ms: now_ms,
             })
@@ -7997,7 +7997,7 @@ mod integration {
                             let resp: ownrmm_proto::api::TestAlertRouteResponse =
                                 serde_json::from_slice(&r.body).expect("TestAlertRouteResponse");
                             assert!(!resp.delivered);
-                            assert_eq!(resp.error_code.as_deref(), Some("unsupported_channel"));
+                            assert_eq!(resp.error_code.as_deref(), Some("destination_blocked"));
                             assert_eq!(actions(&t), ["alert_route.test"]);
                             assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
                         }

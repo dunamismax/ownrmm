@@ -91,6 +91,7 @@ pub mod setup;
 pub mod signin;
 pub mod sites;
 pub mod slack;
+pub mod smtp;
 pub mod state;
 pub mod stream;
 pub mod tenants;

@@ -16,7 +16,7 @@
 //! - `POST /api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test`: two-phase synchronous test-send through
 //!   the shared `OutboundClient` holding zero DB connections or operator turns during outbound I/O (`AL-34`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use axum::Extension;
 use axum::body::Body;
@@ -30,8 +30,7 @@ use ownrmm_db::{
 };
 use ownrmm_proto::api::{
     ALERT_ROUTE_REQUEST_BYTES, AlertRouteConfig, AlertRouteInfo, AlertRouteSecretInput, AlertRouteSecretUpdate,
-    CreateAlertRouteRequest, EmptyRequest, Page, SMALL_REQUEST_BYTES, SmtpTlsMode, TestAlertRouteResponse,
-    UpdateAlertRouteRequest,
+    CreateAlertRouteRequest, EmptyRequest, Page, SMALL_REQUEST_BYTES, TestAlertRouteResponse, UpdateAlertRouteRequest,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode};
@@ -48,6 +47,7 @@ use crate::pushover::{validate_pushover_device, validate_pushover_sound, validat
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::slack::validate_slack_webhook_url;
+use crate::smtp::{validate_smtp_config_fields, validate_smtp_password};
 use crate::state::{AppState, Listener, Shared};
 use crate::tenants::is_entity_name;
 
@@ -56,12 +56,6 @@ pub const ROUTE_PARAMETER: &str = "route_id";
 
 /// Maximum UTF-8 bytes allowed for a route secret string (`AL-31`).
 const ROUTE_SECRET_MAX_BYTES: usize = 512;
-
-/// Maximum recipient mailboxes on an SMTP route (`AL-31.6`).
-const SMTP_MAX_RECIPIENTS: usize = 20;
-
-/// Maximum UTF-8 bytes allowed for an SMTP AUTH username (`AL-31.6`).
-const SMTP_USERNAME_MAX_BYTES: usize = 256;
 
 fn answer(result: Result<Response, Refusal>) -> Response {
     result.unwrap_or_else(|refusal| refusal.response(Listener::Operator))
@@ -146,76 +140,6 @@ fn parse_list_query(query: Option<&str>, default_limit: u32, max_limit: u32) -> 
     Ok(parsed)
 }
 
-fn has_control_char(s: &str) -> bool {
-    s.chars().any(char::is_control)
-}
-
-/// Validates a strict ASCII RFC 5321 mailbox (`local@domain`, `3..=254` B, zero CR/LF/whitespace/control chars,
-/// `AL-31.6`).
-fn is_valid_smtp_mailbox(raw: &str) -> bool {
-    if raw.len() < 3 || raw.len() > 254 || !raw.is_ascii() {
-        return false;
-    }
-    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return false;
-    }
-    let Some((local, domain)) = raw.split_once('@') else {
-        return false;
-    };
-    if domain.contains('@') {
-        return false;
-    }
-    if local.is_empty() || local.len() > 64 || local.starts_with('.') || local.ends_with('.') || local.contains("..") {
-        return false;
-    }
-    let local_ok = local.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'.' | b'!'
-                    | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'/'
-                    | b'='
-                    | b'?'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'{'
-                    | b'|'
-                    | b'}'
-                    | b'~'
-            )
-    });
-    if !local_ok {
-        return false;
-    }
-    // Domain must be a valid multi-label RFC 1123 ASCII hostname (`<= 253` B, non-digit TLD).
-    if domain.is_empty() || domain.len() > 253 || domain.starts_with('.') || domain.ends_with('.') {
-        return false;
-    }
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    for label in &labels {
-        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
-            return false;
-        }
-        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            return false;
-        }
-    }
-    let tld = labels.last().copied().unwrap_or("");
-    !tld.as_bytes().first().is_some_and(u8::is_ascii_digit)
-}
-
 /// Validates and normalizes `AlertRouteConfig` per `AL-31`, `AL-23`, and `AL-24`.
 pub(crate) fn validate_and_normalize_config(
     config: AlertRouteConfig,
@@ -255,30 +179,8 @@ pub(crate) fn validate_and_normalize_config(
         }
         AlertRouteConfig::Smtp { host, port, tls_mode, from_address, to_addresses, username } => {
             validate_target_host(&host).map_err(|_| Refusal::BadRequest)?;
-            let port_ok = matches!((port, tls_mode), (465, SmtpTlsMode::ImplicitTls) | (587, SmtpTlsMode::Starttls));
-            if !port_ok {
-                return Err(Refusal::BadRequest);
-            }
-            if !is_valid_smtp_mailbox(&from_address) {
-                return Err(Refusal::BadRequest);
-            }
-            if to_addresses.is_empty() || to_addresses.len() > SMTP_MAX_RECIPIENTS {
-                return Err(Refusal::BadRequest);
-            }
-            let mut seen = BTreeSet::new();
-            for addr in &to_addresses {
-                if !is_valid_smtp_mailbox(addr) {
-                    return Err(Refusal::BadRequest);
-                }
-                if !seen.insert(addr.to_ascii_lowercase()) {
-                    return Err(Refusal::BadRequest);
-                }
-            }
-            if let Some(ref u) = username
-                && (u.is_empty() || u.len() > SMTP_USERNAME_MAX_BYTES || has_control_char(u))
-            {
-                return Err(Refusal::BadRequest);
-            }
+            validate_smtp_config_fields(port, tls_mode, &from_address, &to_addresses, username.as_deref())
+                .map_err(|()| Refusal::BadRequest)?;
             Ok(AlertRouteConfig::Smtp { host, port, tls_mode, from_address, to_addresses, username })
         }
     }
@@ -317,7 +219,7 @@ pub(crate) fn validate_secret(secret: &AlertRouteSecretInput) -> Result<(), Refu
             Ok(())
         }
         AlertRouteSecretInput::Smtp { password } => {
-            if password.is_empty() || password.len() > ROUTE_SECRET_MAX_BYTES || has_control_char(password) {
+            if !validate_smtp_password(password) {
                 return Err(Refusal::BadRequest);
             }
             Ok(())
@@ -752,12 +654,9 @@ async fn try_test_send(
     let response_body = match admission {
         TestSendAdmission::Busy => return Err(Refusal::Unavailable),
         TestSendAdmission::RateLimited { retry_after_s } => return Err(Refusal::RateLimited { retry_after_s }),
-        TestSendAdmission::Allowed(TestSendOutcome::Delivered { http_status }) => TestAlertRouteResponse {
-            delivered: true,
-            http_status: Some(http_status),
-            error_code: None,
-            error_summary: None,
-        },
+        TestSendAdmission::Allowed(TestSendOutcome::Delivered { http_status }) => {
+            TestAlertRouteResponse { delivered: true, http_status, error_code: None, error_summary: None }
+        }
         TestSendAdmission::Allowed(TestSendOutcome::Failed { error_code, error_summary, http_status }) => {
             TestAlertRouteResponse {
                 delivered: false,
@@ -796,6 +695,7 @@ async fn try_test_send(
 mod tests {
     use super::*;
     use crate::outbound::DEFAULT_OUTBOUND_HTTPS_PORTS;
+    use ownrmm_proto::api::SmtpTlsMode;
 
     #[test]
     fn al_31_channel_validators_accept_valid_inputs_and_refuse_ssrf_and_malformed_configs() {

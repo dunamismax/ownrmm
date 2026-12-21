@@ -165,6 +165,16 @@ pub enum OutboundErrorKind {
     HttpClientError,
     /// Receiver returned HTTP `5xx` (`500..=599`).
     HttpServerError,
+    /// SMTP server did not advertise `STARTTLS` or permanently rejected `STARTTLS` (`AL-41.3`, `AL-41.5`).
+    SmtpStarttlsUnavailable,
+    /// SMTP authentication failed or no supported mechanism (`PLAIN`/`LOGIN`) was advertised (`AL-41.3`, `AL-41.5`).
+    SmtpAuthFailed,
+    /// SMTP server returned a transient `4xx` negative completion reply (`AL-41.5`, retryable).
+    SmtpTransientError,
+    /// SMTP server returned a permanent `5xx` negative completion reply (`AL-41.5`).
+    SmtpPermanentError,
+    /// SMTP server returned a malformed, oversized, or unexpected protocol response (`AL-41.3`, `AL-41.5`).
+    SmtpProtocolError,
 }
 
 impl OutboundErrorKind {
@@ -192,6 +202,11 @@ impl OutboundErrorKind {
             Self::HttpRateLimited => "http_rate_limited",
             Self::HttpClientError => "http_client_error",
             Self::HttpServerError => "http_server_error",
+            Self::SmtpStarttlsUnavailable => "smtp_starttls_unavailable",
+            Self::SmtpAuthFailed => "smtp_auth_failed",
+            Self::SmtpTransientError => "smtp_transient_error",
+            Self::SmtpPermanentError => "smtp_permanent_error",
+            Self::SmtpProtocolError => "smtp_protocol_error",
         }
     }
 
@@ -219,6 +234,11 @@ impl OutboundErrorKind {
             Self::HttpRateLimited => "outbound endpoint returned HTTP 429 rate limit",
             Self::HttpClientError => "outbound endpoint rejected the request",
             Self::HttpServerError => "outbound endpoint returned a server error",
+            Self::SmtpStarttlsUnavailable => "SMTP server does not support STARTTLS",
+            Self::SmtpAuthFailed => "SMTP authentication failed",
+            Self::SmtpTransientError => "SMTP server returned a temporary error",
+            Self::SmtpPermanentError => "SMTP server rejected the message",
+            Self::SmtpProtocolError => "SMTP server returned an invalid protocol response",
         }
     }
 
@@ -237,6 +257,7 @@ impl OutboundErrorKind {
                 | Self::HttpTimeout
                 | Self::HttpRateLimited
                 | Self::HttpServerError
+                | Self::SmtpTransientError
         )
     }
 }
@@ -1005,7 +1026,7 @@ fn classify_tls_error(err: &rustls::Error) -> OutboundError {
     }
 }
 
-fn remaining_budget(
+pub(crate) fn remaining_budget(
     deadline: Instant,
     step_timeout: Duration,
     step_err: OutboundErrorKind,
@@ -1174,12 +1195,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsChannel<S> {
         Ok(())
     }
 
-    /// Reads decrypted plaintext bytes into `dest` (`Ok(0)` on clean EOF).
+    /// Reads decrypted plaintext bytes into `dest` (`Ok(0)` on clean EOF), classifying TLS/socket read
+    /// failures as [`OutboundErrorKind::HttpProtocolError`].
     pub async fn read_plaintext(
         &mut self,
         dest: &mut [u8],
         read_timeout: Duration,
         total_deadline: Instant,
+    ) -> Result<usize, OutboundError> {
+        self.read_plaintext_with_error(dest, read_timeout, total_deadline, OutboundErrorKind::HttpProtocolError).await
+    }
+
+    /// Reads decrypted plaintext bytes into `dest` (`Ok(0)` on clean EOF), classifying TLS/socket read
+    /// failures with caller-specified `protocol_err` (`AL-41.5`).
+    pub async fn read_plaintext_with_error(
+        &mut self,
+        dest: &mut [u8],
+        read_timeout: Duration,
+        total_deadline: Instant,
+        protocol_err: OutboundErrorKind,
     ) -> Result<usize, OutboundError> {
         use std::io::Read as _;
         let mut raw_buf = [0u8; 8 * KIB];
@@ -1196,7 +1230,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsChannel<S> {
                     self.eof = true;
                     return Ok(0);
                 }
-                Err(_) => return Err(OutboundError::of(OutboundErrorKind::HttpProtocolError)),
+                Err(_) => return Err(OutboundError::of(protocol_err)),
             }
 
             if self.eof {
@@ -1214,17 +1248,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsChannel<S> {
                     }
                 }
                 Ok(Ok(n)) => n,
-                Ok(Err(_)) => return Err(OutboundError::of(OutboundErrorKind::HttpProtocolError)),
+                Ok(Err(_)) => return Err(OutboundError::of(protocol_err)),
                 Err(_) => return Err(OutboundError::of(timeout_kind)),
             };
 
             let mut slice = &raw_buf[..n];
             while !slice.is_empty() {
-                self.conn.read_tls(&mut slice).map_err(|_| OutboundError::of(OutboundErrorKind::HttpProtocolError))?;
-                let state = self
-                    .conn
-                    .process_new_packets()
-                    .map_err(|_| OutboundError::of(OutboundErrorKind::HttpProtocolError))?;
+                self.conn.read_tls(&mut slice).map_err(|_| OutboundError::of(protocol_err))?;
+                let state = self.conn.process_new_packets().map_err(|_| OutboundError::of(protocol_err))?;
                 if state.peer_has_closed() {
                     self.eof = true;
                 }
@@ -1347,6 +1378,29 @@ impl OutboundClient {
         Err(last_err)
     }
 
+    /// Upgrades an already-connected checked [`TcpStream`] to strict TLS 1.2/1.3 using `host`'s validated
+    /// SNI/IP SAN identity and this client's pinned CA store (`AL-27.1`, `AL-41.3` STARTTLS).
+    ///
+    /// # Errors
+    ///
+    /// [`OutboundError`] on TLS certificate verification failure, handshake failure, or timeout.
+    pub async fn upgrade_checked_tls(
+        &self,
+        stream: TcpStream,
+        host: &ValidatedHost,
+        total_deadline: Instant,
+    ) -> Result<TlsChannel<TcpStream>, OutboundError> {
+        let server_name = host.tls_server_name()?;
+        TlsChannel::handshake(
+            stream,
+            Arc::clone(&self.tls_config),
+            server_name,
+            self.bounds.tls_handshake_timeout,
+            total_deadline,
+        )
+        .await
+    }
+
     /// Opens a checked TCP connection and completes strict TLS 1.2/1.3 handshake (`AL-22`, `AL-25`, `AL-27.1`).
     ///
     /// Never falls back to another IP after TLS handshake begins (`AL-25.3`).
@@ -1361,16 +1415,8 @@ impl OutboundClient {
         allowed_ports: &[u16],
         total_deadline: Instant,
     ) -> Result<(TlsChannel<TcpStream>, SocketAddr), OutboundError> {
-        let server_name = host.tls_server_name()?;
         let (stream, addr) = self.dial_checked_tcp(host, port, allowed_ports, total_deadline).await?;
-        let tls = TlsChannel::handshake(
-            stream,
-            Arc::clone(&self.tls_config),
-            server_name,
-            self.bounds.tls_handshake_timeout,
-            total_deadline,
-        )
-        .await?;
+        let tls = self.upgrade_checked_tls(stream, host, total_deadline).await?;
         Ok((tls, addr))
     }
 

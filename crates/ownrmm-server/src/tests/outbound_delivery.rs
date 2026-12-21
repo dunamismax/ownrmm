@@ -797,7 +797,7 @@ fn tm_38_test_send_and_real_delivery_enforce_dns_ipv6_rebinding_redirects_timeou
                 VALID_WALL_MS,
             )
             .await;
-        assert_eq!(ts1, TestSendOutcome::Delivered { http_status: 200 });
+        assert_eq!(ts1, TestSendOutcome::Delivered { http_status: Some(200) });
         assert_eq!(rebind_resolver.call_count(), 1, "must resolve exactly once per attempt");
         assert_eq!(
             rebind_dialer.recorded(),
@@ -881,7 +881,7 @@ fn tm_38_test_send_and_real_delivery_enforce_dns_ipv6_rebinding_redirects_timeou
         // Also test public IP literal destination (no SNI extension per RFC 6066, IP SAN verified!).
         let ts_ip =
             coord.test_send_webhook(&tenant, "https://93.184.216.34/ip-hook", None, &clock, VALID_WALL_MS).await;
-        assert_eq!(ts_ip, TestSendOutcome::Delivered { http_status: 200 });
+        assert_eq!(ts_ip, TestSendOutcome::Delivered { http_status: Some(200) });
         let caps12 = receiver12.captured();
         assert_eq!(caps12.len(), 2);
         let parsed_body = json::parse(&caps12[0].body, 16 * 1024).expect("canonical webhook JSON");

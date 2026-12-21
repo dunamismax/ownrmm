@@ -1107,28 +1107,9 @@ fn p2_6e_s5_al_40_pushover_test_send_secret_rotation_302_4xx_status0_ssrf_corrup
         }
         assert_eq!(dialer.dials(), dials_before_blocks, "corrupt/tampered secrets/config must dial ZERO sockets");
 
-        // 6. Verify remaining unsupported channel (`smtp`) stays `unsupported_channel` with zero dials!
-        let smtp_create = world
-            .call(
-                "POST",
-                &base,
-                Some(&cookie),
-                Some(r#"{"name":"SMTP Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"a@example.com","to_addresses":["b@example.com"]}}"#),
-            )
-            .await;
-        assert_eq!(smtp_create.status, 201, "{}", smtp_create.text());
-        let smtp_info: AlertRouteInfo = serde_json::from_slice(&smtp_create.body).expect("smtp_info");
-        assert!(!smtp_info.channel_supported, "smtp must remain unsupported in Session 5");
-        let smtp_test = world.call("POST", &format!("{base}/{}/test", smtp_info.id), Some(&cookie), Some("{}")).await;
-        assert_eq!(smtp_test.status, 200);
-        let smtp_tr: TestAlertRouteResponse = serde_json::from_slice(&smtp_test.body).expect("smtp_tr");
-        assert!(!smtp_tr.delivered);
-        assert_eq!(smtp_tr.error_code.as_deref(), Some("unsupported_channel"));
-        assert_eq!(dialer.dials(), dials_before_blocks, "unsupported smtp channel must dial ZERO sockets");
-
-        // 7. Verify zero Pushover credential/host/response-body leaks across audit & server logs, and 0 delivery rows.
+        // 6. Verify zero Pushover credential/host/response-body leaks across audit & server logs, and 0 delivery rows.
         let audit_entries = world.tenant_audit(&tenant, &admin).await;
-        assert!(actions(&audit_entries).iter().filter(|a| **a == "alert_route.test").count() >= 21);
+        assert!(actions(&audit_entries).iter().filter(|a| **a == "alert_route.test").count() >= 20);
         let audit_dump = format!("{audit_entries:?}");
         let post_logs = world.server.log.lines().into_iter().skip(logs_before).collect::<Vec<_>>().join("\n");
         for forbidden in [

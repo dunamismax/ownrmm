@@ -4902,7 +4902,7 @@ mod tests {
         assert!(AlertChannel::Slack.is_delivery_supported());
         assert!(AlertChannel::Ntfy.is_delivery_supported());
         assert!(AlertChannel::Pushover.is_delivery_supported());
-        assert!(!AlertChannel::Smtp.is_delivery_supported(), "Smtp must stay disabled until its dedicated session");
+        assert!(AlertChannel::Smtp.is_delivery_supported());
         assert!(!AlertChannel::Webhook.requires_secret());
         assert!(!AlertChannel::Ntfy.requires_secret());
         assert!(!AlertChannel::Smtp.requires_secret());

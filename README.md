@@ -88,7 +88,7 @@ machines.
   local administrators, Defender, pending reboots and lost contact. A Defender
   exclusion that policy does not allow raises a high-severity alert. Alerts are
   deduplicated, held back while a check is flapping, and acknowledged by a
-  person. Each tenant routes them to a webhook, Discord, Slack, ntfy or
+  person. Each tenant routes them to SMTP, a webhook, Discord, Slack, ntfy or
   Pushover.
 - **Keep a record nobody can quietly edit.** Sign-ins, enrollments, policy
   changes and script runs go into an append-only, hash-chained audit log.
@@ -104,9 +104,8 @@ machines.
   tenant sets, the evidence insurers now ask for.
 - **Schedule scripts and open a shell.** Scripts that run on a schedule, when a
   machine enrolls or when a check fails, and an interactive terminal.
-- **Finish alerting.** Email delivery, an alert when the agent is uninstalled
-  rather than merely offline, and one when an unapproved remote-access tool
-  appears.
+- **Finish alerting.** An alert when the agent is uninstalled rather than
+  merely offline, and one when an unapproved remote-access tool appears.
 - **Work with RustDesk instead of replacing it.** OwnRMM will find each
   machine's RustDesk ID, check that it points at your own relay, and put a
   one-click connect on every device. It will install or repair RustDesk only
