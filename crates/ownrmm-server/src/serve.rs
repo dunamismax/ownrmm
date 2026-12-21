@@ -125,6 +125,7 @@ pub struct Running {
     presence_stop: watch::Sender<bool>,
     presence_flusher: Option<JoinHandle<()>>,
     metrics_ingest_flusher: Option<JoinHandle<()>>,
+    heartbeat_monitors_flusher: Option<JoinHandle<()>>,
     watermark_stop: watch::Sender<bool>,
     watermark_task: Option<JoinHandle<()>>,
     state_dir: Option<StateDir>,
@@ -670,6 +671,7 @@ pub(crate) async fn start_candidate_with_builtins(
         presence_stop,
         presence_flusher: None,
         metrics_ingest_flusher: None,
+        heartbeat_monitors_flusher: None,
         watermark_stop,
         watermark_task: None,
         state_dir: None,
@@ -915,7 +917,10 @@ async fn start_with_routes_and_builtins(
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
     let presence_flusher = Some(tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen.clone())));
-    let metrics_ingest_flusher = Some(tokio::spawn(metrics_ingest::run_flusher(state.clone(), presence_stop_seen)));
+    let metrics_ingest_flusher =
+        Some(tokio::spawn(metrics_ingest::run_flusher(state.clone(), presence_stop_seen.clone())));
+    let heartbeat_monitors_flusher =
+        Some(tokio::spawn(monitor_worker::run_heartbeat_monitors(state.clone(), presence_stop_seen)));
 
     let (watermark_stop, watermark_stop_seen) = watch::channel(false);
     let watermark_task = match (&state_dir, &state.0.watermark_notify) {
@@ -946,6 +951,7 @@ async fn start_with_routes_and_builtins(
         presence_stop,
         presence_flusher,
         metrics_ingest_flusher,
+        heartbeat_monitors_flusher,
         watermark_stop,
         watermark_task,
         state_dir,
@@ -975,6 +981,7 @@ impl Running {
             presence_stop,
             presence_flusher,
             metrics_ingest_flusher,
+            heartbeat_monitors_flusher,
             watermark_stop,
             watermark_task,
             state_dir,
@@ -1027,12 +1034,13 @@ impl Running {
         } else {
             None
         };
-        // Stop the presence and metric-ingest flushers after listeners drain so clean disconnects and
-        // recently received heartbeat metrics flush before the pool closes. Both share one 5-second budget
-        // so a stalled database never stalls or doubles shutdown time.
+        // Stop the presence, metric-ingest, and heartbeat-monitor flushers after listeners drain so clean
+        // disconnects and recently received heartbeats persist before the pool closes. All three share one
+        // 5-second budget so a stalled database never stalls or multiplies shutdown time.
         let _ = presence_stop.send(true);
         let presence_abort = presence_flusher.as_ref().map(JoinHandle::abort_handle);
         let metrics_abort = metrics_ingest_flusher.as_ref().map(JoinHandle::abort_handle);
+        let monitors_abort = heartbeat_monitors_flusher.as_ref().map(JoinHandle::abort_handle);
         let flushers = async {
             let p = async {
                 if let Some(handle) = presence_flusher {
@@ -1044,13 +1052,21 @@ impl Running {
                     let _ = handle.await;
                 }
             };
-            tokio::join!(p, m);
+            let h = async {
+                if let Some(handle) = heartbeat_monitors_flusher {
+                    let _ = handle.await;
+                }
+            };
+            tokio::join!(p, m, h);
         };
         if tokio::time::timeout(Duration::from_secs(5), flushers).await.is_err() {
             if let Some(abort) = presence_abort {
                 abort.abort();
             }
             if let Some(abort) = metrics_abort {
+                abort.abort();
+            }
+            if let Some(abort) = monitors_abort {
                 abort.abort();
             }
         }

@@ -15,13 +15,15 @@ use ownrmm_policy::DefenderBuiltins;
 use ownrmm_policy::monitor::{EvalOutcome, MonitorEval, MonitorObservation, MonitorPolicyConfig};
 use ownrmm_proto::alert::{
     AlertActorKind, AlertEffectiveStatus, AlertEventKind, AlertResolvedReason, AlertSeverity, AlertState, MonitorPhase,
-    alert_event_id, alert_incident_id,
+    alert_dedup_hash, alert_event_id, alert_incident_id,
 };
 use ownrmm_proto::api::{
-    AcknowledgeAlertResponse, AlertDetailResponse, AlertListResponse, CreatedEnrollmentToken, SiteInfo,
+    AcknowledgeAlertResponse, AlertDetailResponse, AlertListResponse, CreatedEnrollmentToken, DeviceSummary, SiteInfo,
     SiteOfflineMembersPage,
 };
-use ownrmm_proto::channel::{AgentFrame, Bye, ByeReason, SUBPROTOCOL_V1, ServerFrame, close};
+use ownrmm_proto::channel::{
+    AgentFrame, Bye, ByeReason, Disk, ErrorFrame, Heartbeat, SUBPROTOCOL_V1, ServerFrame, close,
+};
 use ownrmm_proto::encoding::{Arch, Id, OsFamily, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollResponse, EnrollmentToken, build_enroll_request};
 use ownrmm_proto::job::START_GRANT_FEATURE;
@@ -2094,6 +2096,886 @@ fn al_17_mt_132_site_offline_exact_threshold_boundaries_coalesced_away_multi_ten
         let cand = start_candidate(&cand_cfg, cand_bounds, cand_log).await.expect("candidate starts");
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(cand.state.0.site_offline.sweeps_completed(), 0, "candidate mode must not run site offline sweep");
+        assert!(cand.stop().await);
+
+        owned.stop().await;
+    });
+}
+
+fn disk_heartbeat(time_ms: u64, disks: Vec<Disk>) -> Heartbeat {
+    Heartbeat {
+        time_ms,
+        uptime_s: 3_600,
+        cpu_permille: 150,
+        mem_total_kib: 16 * 1024 * 1024,
+        mem_used_kib: 4 * 1024 * 1024,
+        disks,
+        policy_sha256: None,
+        pending_reboot: false,
+        jobs_running: 0,
+    }
+}
+
+async fn send_disk_heartbeat_and_wait(
+    world: &World,
+    device_id: &Id,
+    key: &SigningKey,
+    features: &[&str],
+    at_ms: u64,
+    disks: Vec<Disk>,
+    expect_processed: bool,
+) {
+    world.wall().set_ms(at_ms);
+    let processed_before = world.state().0.heartbeat_monitors.stats().processed;
+    let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), "198.51.100.70", SUBPROTOCOL_V1).await;
+    let _welcome = ws.authenticate(device_id, key, at_ms).await;
+    ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(features)))).await;
+    until("disk heartbeat hello registered", || {
+        world.state().0.channels.connection_info(device_id).is_some_and(|info| info.hello_received)
+    })
+    .await;
+    ws.send_agent_frame(2, None, AgentFrame::Heartbeat(disk_heartbeat(at_ms, disks))).await;
+    let ack = ws.recv_server_frame().await;
+    assert!(matches!(ack.frame, ServerFrame::HeartbeatAck(a) if a.server_time_ms == at_ms));
+    drop(ws);
+    until("disk heartbeat client disconnected cleanly", || {
+        world.state().0.channels.connection_info(device_id).is_none()
+    })
+    .await;
+    if expect_processed {
+        until("disk_space heartbeat processed", || {
+            world.state().0.heartbeat_monitors.stats().processed > processed_before
+        })
+        .await;
+    }
+}
+
+/// P2.6c Session 5 (`AL-3`, `AL-4`, `AL-5`, `AL-6`, `AL-7`, `AL-9`, `AL-10`, `PR-60`, `PR-149`):
+/// Real agent WebSocket + operator HTTP API proof of the `disk_space` monitor at pinned production `AL-10`
+/// defaults (`warning <= 100‰`, `critical <= 50‰`, debounce 3 samples / 120 s, recovery 2 samples / 60 s,
+/// reopen 30 m, flap 4 transitions in 30 m / clear 15 m):
+/// - Exact threshold ±1 permille (`10_001` healthy, `10_000` warning, `9_999` warning, `5_001` warning,
+///   `5_000` critical, `4_999` critical) with severity escalation/de-escalation without duplicate `opened` events.
+/// - Exact debounce (`119_999` ms stays debouncing, `120_000` ms opens) and recovery (`59_999` ms stays open,
+///   `60_000` ms resolves) boundaries.
+/// - Reopen in place inside `reopen_window_ms`, flap suppression on 4th transition, operator acknowledgement
+///   preserving flap suppression (`AL-5`), flap clearing at exact `900_000` ms (preserving ack), new epoch
+///   at `reopen_window_ms + 1`, and server restart + exact heartbeat replay with stable `alert_id` / `event_id`.
+#[test]
+fn al_10_p2_6c_disk_space_exact_thresholds_debounce_escalation_recovery_reopen_flap_and_restart_replay() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        world.wall().stop();
+
+        let admin = world.operator("disk-sa", true).await;
+        let tech = world.operator("disk-tech", false).await;
+        let sa_s = world.session(&admin).await;
+        let tenant = world.tenant(&sa_s, "Disk Space Clinic").await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let tech_s = world.session(&tech).await;
+
+        let (device, key) = enroll_device(world, &sa_s, &tenant, "Main Office", 0x51).await;
+        let mount = "C:\\";
+        let dedup_key = format!("disk_space:{device}:{}", alert_dedup_hash(mount));
+        let expected_e1 = alert_incident_id(&tenant, &dedup_key, 1);
+        let expected_e2 = alert_incident_id(&tenant, &dedup_key, 2);
+        let one_disk = |free_kib: u64| vec![Disk { mount: mount.to_owned(), total_kib: 100_000, free_kib }];
+        // Test with an old-peer feature list (`features: []`, `PR-149`) to prove core heartbeat compatibility.
+        let features: &[&str] = &[];
+
+        let mut ts = world.now_ms();
+
+        // 1. Healthy exact boundary + 1 (`10_001 / 100_000` = 10.001% free) across 3 heartbeats:
+        //    ZERO alerts and ZERO idle `monitor_states` rows created.
+        for _ in 0..3 {
+            send_disk_heartbeat_and_wait(world, &device, &key, features, ts, one_disk(10_001), true).await;
+            ts += 60_000;
+        }
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts?kind=disk_space"), Some(&sa_s), None).await;
+            assert_eq!(r.status, 200);
+            let list: AlertListResponse = serde_json::from_slice(&r.body).expect("alert list");
+            assert!(list.alerts.is_empty(), "10_001/100_000 must stay healthy with 0 alerts");
+
+            let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock");
+            assert!(
+                tx.lock_monitor_state_by_key(&dedup_key).await.expect("lock ms").is_none(),
+                "untouched healthy volume must not allocate an idle monitor_states row"
+            );
+            let _ = tx.rollback().await;
+        }
+
+        // 2. Exact warning boundary (`10_000 / 100_000` = 10.000% free) + exact debounce boundary
+        //    (`debounce_samples = 3`, `debounce_ms = 120_000`):
+        let t_fail_start = ts;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_fail_start, one_disk(10_000), true).await;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_fail_start + 60_000, one_disk(10_000), true)
+            .await;
+        // Sample 3 at `debounce_ms - 1` (`119_999` ms): still debouncing!
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_fail_start + 119_999, one_disk(10_000), true)
+            .await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts?kind=disk_space"), Some(&sa_s), None).await;
+            let list: AlertListResponse = serde_json::from_slice(&r.body).expect("debouncing list");
+            assert!(list.alerts.is_empty(), "119_999 ms (< 120_000 ms) must stay debouncing");
+        }
+        // Sample 4 at exact `debounce_ms` (`120_000` ms): OPENS `Warning` incident epoch 1!
+        let t_open = t_fail_start + 120_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_open, one_disk(10_000), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            assert_eq!(r.status, 200, "exact 120_000 ms warning must open incident: {}", r.text());
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("opened detail");
+            assert_eq!(det.alert.id, expected_e1);
+            assert_eq!(det.alert.kind, "disk_space");
+            assert_eq!(det.alert.severity, AlertSeverity::Warning);
+            assert_eq!(det.alert.state, AlertState::Open);
+            assert_eq!(det.alert.effective_status, AlertEffectiveStatus::Open);
+            assert_eq!(det.alert.title, "Low disk space");
+            assert_eq!(det.alert.occurrences, 1);
+            assert_eq!(det.alert.last_event_seq, 1);
+            assert_eq!(det.alert.last_event_id, Some(alert_event_id(&tenant, &expected_e1, 1)));
+            assert_eq!(det.events.len(), 1);
+            assert_eq!(det.events[0].event_kind, AlertEventKind::Opened);
+            assert_eq!(det.events[0].actor_kind, AlertActorKind::Device);
+            assert_eq!(det.events[0].actor_id, Some(device.clone()));
+            assert!(det.events[0].notify_eligible);
+            assert_eq!(det.detail.get("mount").and_then(serde_json::Value::as_str), Some("C:\\"));
+            assert_eq!(det.detail.get("free_kib").and_then(serde_json::Value::as_u64), Some(10_000));
+            assert_eq!(det.detail.get("total_kib").and_then(serde_json::Value::as_u64), Some(100_000));
+            assert_eq!(det.detail.get("free_permille").and_then(serde_json::Value::as_u64), Some(100));
+            assert_eq!(det.detail.get("threshold_permille").and_then(serde_json::Value::as_u64), Some(100));
+        }
+
+        // 3. Threshold ±1 permille progression while open: `9_999` (warning), `5_001` (warning),
+        //    `5_000` (exact critical -> escalates!), `4_999` (critical), `9_999` (de-escalates to warning),
+        //    all deduplicated onto the SAME incident with ZERO duplicate `opened` events (`AL-10`).
+        ts = t_open + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, ts, one_disk(9_999), true).await;
+        ts += 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, ts, one_disk(5_001), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("5_001 detail");
+            assert_eq!(det.alert.severity, AlertSeverity::Warning, "5_001/100_000 must stay Warning");
+            assert_eq!(det.alert.occurrences, 3);
+            assert_eq!(det.events.len(), 1);
+        }
+        ts += 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, ts, one_disk(5_000), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("5_000 detail");
+            assert_eq!(det.alert.severity, AlertSeverity::Critical, "exact 5_000/100_000 must escalate to Critical");
+            assert_eq!(det.alert.title, "Critically low disk space");
+            assert_eq!(det.alert.occurrences, 4);
+            assert_eq!(det.events.len(), 1, "severity escalation must not emit duplicate opened event");
+            assert_eq!(det.detail.get("free_permille").and_then(serde_json::Value::as_u64), Some(50));
+            assert_eq!(det.detail.get("threshold_permille").and_then(serde_json::Value::as_u64), Some(50));
+        }
+        ts += 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, ts, one_disk(4_999), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("4_999 detail");
+            assert_eq!(det.alert.severity, AlertSeverity::Critical);
+            assert_eq!(det.alert.occurrences, 5);
+        }
+        ts += 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, ts, one_disk(9_999), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("de-escalated detail");
+            assert_eq!(det.alert.severity, AlertSeverity::Warning);
+            assert_eq!(det.alert.title, "Low disk space");
+            assert_eq!(det.alert.occurrences, 6);
+        }
+
+        // 4. Exact recovery debounce (`recovery_samples = 2`, `recovery_ms = 60_000`):
+        let t_rec_start = ts + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_rec_start, one_disk(10_001), true).await;
+        // Sample 2 at `recovery_ms - 1` (`59_999` ms): still recovering (`open`)!
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_rec_start + 59_999, one_disk(10_001), true)
+            .await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("59_999 recovery");
+            assert_eq!(det.alert.state, AlertState::Open, "59_999 ms (< 60_000 ms) must not resolve yet");
+        }
+        // Sample 3 at exact `recovery_ms` (`60_000` ms): resolves! (Transition #2)
+        let t_resolved_1 = t_rec_start + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_resolved_1, one_disk(10_001), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("resolved 1");
+            assert_eq!(det.alert.state, AlertState::Resolved);
+            assert_eq!(det.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+            assert_eq!(det.alert.last_event_seq, 2);
+            assert_eq!(det.events[0].seq, 2);
+            assert_eq!(det.events[0].event_kind, AlertEventKind::Recovered);
+            assert_eq!(det.events[0].id, alert_event_id(&tenant, &expected_e1, 2));
+            assert!(det.events[0].notify_eligible);
+        }
+
+        // 5. Reopen in place inside `reopen_window_ms` (`1_800_000` ms) -> Transition #3 (`seq = 3`, `reopened`).
+        let t_reopen_start = t_resolved_1 + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_reopen_start, one_disk(8_000), true).await;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_reopen_start + 60_000, one_disk(8_000), true)
+            .await;
+        let t_reopened = t_reopen_start + 120_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_reopened, one_disk(8_000), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("reopened detail");
+            assert_eq!(det.alert.id, expected_e1, "reopen inside window must keep the same incident ID");
+            assert_eq!(det.alert.state, AlertState::Open);
+            assert_eq!(det.alert.reopen_count, 1);
+            assert!(!det.alert.flapping);
+            assert_eq!(det.events[0].seq, 3);
+            assert_eq!(det.events[0].event_kind, AlertEventKind::Reopened);
+            assert_eq!(det.events[0].id, alert_event_id(&tenant, &expected_e1, 3));
+        }
+
+        // 6. Attempt recovery inside `flap_window_ms` (`1_800_000` ms) -> 4th transition triggers FLAP SUPPRESSION (`AL-7.2`)!
+        let t_flap_rec = t_reopened + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_flap_rec, one_disk(20_000), true).await;
+        let t_flapping = t_flap_rec + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_flapping, one_disk(20_000), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("flapping detail");
+            assert_eq!(det.alert.state, AlertState::Open, "4th transition must suppress resolution");
+            assert!(det.alert.flapping);
+            assert_eq!(det.alert.effective_status, AlertEffectiveStatus::Suppressed);
+            assert_eq!(det.events[0].seq, 4);
+            assert_eq!(det.events[0].event_kind, AlertEventKind::FlappingSuppressed);
+            assert!(det.events[0].flapping);
+            assert!(det.events[0].suppressed);
+            assert!(det.events[0].notify_eligible);
+        }
+
+        // 7. Operator acknowledges the flapping incident through HTTP API (`AL-5`, `AL-9`):
+        //    `state -> acknowledged`, `flapping = true` preserved, `alert.acknowledge` audited!
+        let ack_r = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}/acknowledge"),
+                Some(&tech_s),
+                Some(r#"{"note":"Investigating disk churn"}"#),
+            )
+            .await;
+        assert_eq!(ack_r.status, 200, "ack while flapping: {}", ack_r.text());
+        let ack_body: AcknowledgeAlertResponse = serde_json::from_slice(&ack_r.body).expect("ack body");
+        assert_eq!(ack_body.alert.state, AlertState::Acknowledged);
+        assert!(ack_body.alert.flapping, "acknowledging must preserve flap suppression");
+        assert_eq!(ack_body.alert.effective_status, AlertEffectiveStatus::Suppressed);
+        assert_eq!(ack_body.event.seq, 5);
+        assert_eq!(ack_body.event.event_kind, AlertEventKind::Acknowledged);
+
+        // 8. Polarity flip while flapping resets `flap_stable_since`, then steady healthy heartbeats every
+        //    60 s for exact `flap_clear_ms` (`900_000` ms) clear flapping and resolve cleanly, preserving ack!
+        let t_flip_fail = t_flapping + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_flip_fail, one_disk(4_000), true).await;
+        let t_stable_start = t_flip_fail + 60_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_stable_start, one_disk(30_000), true).await;
+        // Keep feeding fresh healthy samples every 60 s up to `t_stable_start + 840_000` (14 min), then test
+        // `flap_clear_ms - 1` (`899_999` ms) stays flapping before exact `900_000` ms clears!
+        for step in 1..=14u64 {
+            send_disk_heartbeat_and_wait(
+                world,
+                &device,
+                &key,
+                features,
+                t_stable_start + step * 60_000,
+                one_disk(30_000),
+                true,
+            )
+            .await;
+        }
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_stable_start + 899_999, one_disk(30_000), true)
+            .await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("899_999 flap");
+            assert!(det.alert.flapping, "899_999 ms (< 900_000 ms) must stay flapping");
+            assert_eq!(det.alert.state, AlertState::Acknowledged);
+        }
+        let t_flap_cleared = t_stable_start + 900_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_flap_cleared, one_disk(30_000), true).await;
+        {
+            let r =
+                world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e1}"), Some(&sa_s), None).await;
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("flap cleared");
+            assert_eq!(det.alert.state, AlertState::Resolved);
+            assert!(!det.alert.flapping);
+            assert_eq!(det.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+            assert_eq!(det.alert.acknowledged_by, Some(tech.id.clone()));
+            assert_eq!(det.acknowledged_note.as_deref(), Some("Investigating disk churn"));
+            assert_eq!(det.events[0].seq, 7);
+            assert_eq!(det.events[0].event_kind, AlertEventKind::Recovered);
+            assert!(det.events[0].notify_eligible);
+            assert_eq!(det.events[1].seq, 6);
+            assert_eq!(det.events[1].event_kind, AlertEventKind::FlapCleared);
+            assert!(!det.events[1].notify_eligible);
+        }
+
+        // 9. Fail past `reopen_window_ms + 1` (`1_800_001` ms) -> opens NEW incident epoch 2 (`expected_e2`),
+        //    then RESTART SERVER and replay the exact same heartbeat timestamp + an older timestamp ->
+        //    idempotent no-op with bit-for-bit identical `alert_id` and `last_event_id` (`AL-4`)!
+        let t_e2_start = t_flap_cleared + 1_800_001;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_e2_start, one_disk(3_000), true).await;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_e2_start + 60_000, one_disk(3_000), true).await;
+        let t_e2_open = t_e2_start + 120_000;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_e2_open, one_disk(3_000), true).await;
+        let e2_ev1 = alert_event_id(&tenant, &expected_e2, 1);
+
+        let owned = owned.restart_with_builtins(roomy_bounds(), DefenderBuiltins::v1()).await;
+        let world = &owned;
+        world.wall().stop();
+        // Refresh session after > 30 min of simulated wall clock advance.
+        world.wall().set_ms(t_e2_open);
+        let sa_after = world.session(&admin).await;
+
+        // Replay exact `t_e2_open` heartbeat (`hb:<t_e2_open>`) and an older heartbeat (`t_e2_open - 1_000`).
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_e2_open, one_disk(3_000), true).await;
+        send_disk_heartbeat_and_wait(world, &device, &key, features, t_e2_open - 1_000, one_disk(3_000), true).await;
+        assert!(
+            world.state().0.heartbeat_monitors.stats().ignored >= 2,
+            "replayed and out-of-order disk heartbeats must be ignored idempotently"
+        );
+
+        // Advance wall back to `sa_after` time for HTTP inspection.
+        world.wall().set_ms(t_e2_open + 30_000);
+        let det_e2_r =
+            world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_e2}"), Some(&sa_after), None).await;
+        assert_eq!(det_e2_r.status, 200, "epoch 2 alert after restart: {}", det_e2_r.text());
+        let det_e2: AlertDetailResponse = serde_json::from_slice(&det_e2_r.body).expect("det_e2");
+        assert_eq!(det_e2.alert.id, expected_e2);
+        assert_eq!(det_e2.alert.severity, AlertSeverity::Critical);
+        assert_eq!(det_e2.alert.occurrences, 1, "replayed heartbeats must not bump occurrences");
+        assert_eq!(det_e2.alert.last_event_seq, 1);
+        assert_eq!(det_e2.alert.last_event_id, Some(e2_ev1.clone()));
+        assert_eq!(det_e2.events.len(), 1);
+        assert_eq!(det_e2.events[0].id, e2_ev1);
+
+        // Only the 1 explicit operator acknowledgement wrote an alert audit entry (zero for monitor evaluations).
+        let t_aud = world.tenant_audit(&tenant, &admin).await;
+        assert_eq!(t_aud.iter().filter(|e| e.entry.action == "alert.acknowledge").count(), 1);
+
+        owned.stop().await;
+    });
+}
+
+/// P2.6c Session 5 (`AL-2`, `AL-3`, `AL-8`, `AL-9`, `AL-10`, `PR-59`, `PR-61`, `PR-63`, `MT-7`, `MT-124`,
+/// `MT-131`, `TM-56`, `Q-50`, `Q-108`):
+/// - Multi-volume independence on one device, duplicate-mount worst-ratio collapse, `free_kib > total_kib`
+///   clamping, empty/zero-byte/NUL-mount ignoring, untrusted mount string hygiene (`AL-2`/`AL-3`).
+/// - Missing/disappearing volumes: an open volume (`E:\`) omitted from later heartbeats is marked
+///   `observation_stale = true` by `StaleMonitorSweeper` (NEVER falsely resolved per `Q-50`), a debouncing
+///   disappearing volume (`H:\`) resets to healthy with 0 alerts, and `E:\` clears stale + recovers when it returns.
+/// - Operator acknowledgement through HTTP API (role gating, foreign tenant 404, independent sibling volumes),
+///   live device site move updating `site_id`, `PR-59` too-frequent heartbeat rejection, archived-tenant and
+///   revoked-device exclusion, device liveness independence + bounded queue overflow under a stalled monitor
+///   worker, and candidate-mode isolation.
+#[test]
+fn al_2_al_3_al_8_al_10_p2_6c_disk_space_multi_volume_disappearing_normalization_ack_archived_revoked_and_liveness() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds {
+            channel_heartbeat_interval_s: 60,
+            presence_batch_interval: Duration::from_millis(40),
+            presence_flush_interval: Duration::from_millis(40),
+            heartbeat_monitor_queue_max: 3,
+            heartbeat_monitor_batch_max: 2,
+            ..roomy_bounds()
+        };
+        let Some(owned) = World::start(bounds).await else { return };
+        let world = &owned;
+        world.wall().stop();
+
+        // Anchor initial timestamps 10 minutes before real PG `now()` so disappearing volumes' `stale_due_at`
+        // falls strictly <= PG `now()` once we step forward to `real_now` without sleeping (`AL-8`).
+        let real_now = world.now_ms();
+        let t_init = real_now.saturating_sub(600_000);
+        world.wall().set_ms(t_init);
+
+        let admin = world.operator("disk2-sa", true).await;
+        let tech_a = world.operator("disk2-tech", false).await;
+        let auditor_a = world.operator("disk2-aud", false).await;
+        let outsider_b = world.operator("disk2-out", false).await;
+
+        let sa_s = world.session(&admin).await;
+        let tenant_a = world.tenant(&sa_s, "Disk Multi Tenant A").await;
+        let tenant_b = world.tenant(&sa_s, "Disk Multi Tenant B").await;
+        let tenant_arch = world.tenant(&sa_s, "Disk Archived Tenant").await;
+
+        world.give(&tenant_a, &admin, &tech_a, Role::Technician).await;
+        world.give(&tenant_a, &admin, &auditor_a, Role::Auditor).await;
+        world.give(&tenant_b, &admin, &outsider_b, Role::TenantAdmin).await;
+
+        let tech_s = world.session(&tech_a).await;
+        let aud_s = world.session(&auditor_a).await;
+        let out_s = world.session(&outsider_b).await;
+
+        let (dev_a, key_a) = enroll_device(world, &sa_s, &tenant_a, "Site Alpha", 0x61).await;
+        let (dev_rev, key_rev) = enroll_device(world, &sa_s, &tenant_a, "Site Gamma", 0x62).await;
+        let (dev_arch, key_arch) = enroll_device(world, &sa_s, &tenant_arch, "Arch Site", 0x63).await;
+        let site_beta = create_site(world, &sa_s, &tenant_a, "Site Beta").await;
+
+        let untrusted_mount = "M:\\<script>alert(1)</script>\"'&";
+        let id_for = |mount: &str| {
+            let dk = format!("disk_space:{dev_a}:{}", alert_dedup_hash(mount));
+            alert_incident_id(&tenant_a, &dk, 1)
+        };
+        let alert_c = id_for("C:\\");
+        let alert_e = id_for("E:\\");
+        let alert_f = id_for("F:\\");
+        let alert_m = id_for(untrusted_mount);
+        let dedup_h = format!("disk_space:{dev_a}:{}", alert_dedup_hash("H:\\"));
+
+        // 1. Send 3 multi-volume heartbeats at `t0`, `t0 + 60_000`, `t0 + 120_000` (all >= 200 s before PG `now()`).
+        let t0 = world.now_ms();
+        let make_multi_disks = |include_e: bool, include_h: bool| {
+            let mut disks = vec![
+                Disk { mount: "C:\\".to_owned(), total_kib: 100_000, free_kib: 4_000 }, // critical
+                Disk { mount: "D:\\".to_owned(), total_kib: 100_000, free_kib: 50_000 }, // healthy
+                // Duplicate mount F:\: healthy 80% + critical 3% -> worst ratio (3%) must win!
+                Disk { mount: "F:\\".to_owned(), total_kib: 100_000, free_kib: 80_000 },
+                Disk { mount: "F:\\".to_owned(), total_kib: 100_000, free_kib: 3_000 },
+                // Clamped free_kib > total_kib -> healthy!
+                Disk { mount: "G:\\".to_owned(), total_kib: 100_000, free_kib: 250_000 },
+                // Ignored invalid/hostile entries (`AL-2`, `AL-10`): empty, zero-byte, and NUL-bearing mount.
+                Disk { mount: String::new(), total_kib: 100_000, free_kib: 0 },
+                Disk { mount: "Z:\\".to_owned(), total_kib: 0, free_kib: 0 },
+                Disk { mount: "X:\\\0nul-mount".to_owned(), total_kib: 100_000, free_kib: 0 },
+                // Untrusted HTML/script mount string -> safe ASCII dedup_key, plain detail.mount, fixed title.
+                Disk { mount: untrusted_mount.to_owned(), total_kib: 100_000, free_kib: 4_000 },
+            ];
+            if include_e {
+                disks.push(Disk { mount: "E:\\".to_owned(), total_kib: 100_000, free_kib: 8_000 }); // warning
+            }
+            if include_h {
+                disks.push(Disk { mount: "H:\\".to_owned(), total_kib: 100_000, free_kib: 5_000 }); // debouncing only
+            }
+            disks
+        };
+
+        send_disk_heartbeat_and_wait(
+            world,
+            &dev_a,
+            &key_a,
+            &[START_GRANT_FEATURE],
+            t0,
+            make_multi_disks(true, false),
+            true,
+        )
+        .await;
+        send_disk_heartbeat_and_wait(
+            world,
+            &dev_a,
+            &key_a,
+            &[START_GRANT_FEATURE],
+            t0 + 60_000,
+            make_multi_disks(true, false),
+            true,
+        )
+        .await;
+        send_disk_heartbeat_and_wait(
+            world,
+            &dev_a,
+            &key_a,
+            &[START_GRANT_FEATURE],
+            t0 + 120_000,
+            make_multi_disks(true, true),
+            true,
+        )
+        .await;
+
+        // Exactly 4 independent alerts opened (`C:\`, `E:\`, `F:\`, `M:\<script>...`); 0 for D, G, "", Z, X\0, H.
+        let list_r =
+            world.call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts?kind=disk_space"), Some(&tech_s), None).await;
+        assert_eq!(list_r.status, 200);
+        let list: AlertListResponse = serde_json::from_slice(&list_r.body).expect("multi-volume list");
+        assert_eq!(list.alerts.len(), 4, "expected exactly 4 independent volume alerts");
+        let ids: BTreeSet<Id> = list.alerts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids, BTreeSet::from([alert_c.clone(), alert_e.clone(), alert_f.clone(), alert_m.clone()]));
+
+        // Verify duplicate-mount collapse (`F:\` = 30‰ Critical) and untrusted mount hygiene (`M:\...`).
+        let det_f: AlertDetailResponse = serde_json::from_slice(
+            &world.call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_f}"), Some(&tech_s), None).await.body,
+        )
+        .expect("det_f");
+        assert_eq!(det_f.alert.severity, AlertSeverity::Critical);
+        assert_eq!(det_f.detail.get("free_permille").and_then(serde_json::Value::as_u64), Some(30));
+
+        let det_m: AlertDetailResponse = serde_json::from_slice(
+            &world.call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_m}"), Some(&tech_s), None).await.body,
+        )
+        .expect("det_m");
+        assert_eq!(det_m.alert.title, "Critically low disk space", "title must never embed untrusted endpoint text");
+        assert_eq!(det_m.detail.get("mount").and_then(serde_json::Value::as_str), Some(untrusted_mount));
+
+        // 2. Role-gated operator acknowledgement on `C:\` only (sibling volumes stay `open`):
+        let aud_ack = world
+            .call("POST", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_c}/acknowledge"), Some(&aud_s), Some("{}"))
+            .await;
+        assert_eq!(aud_ack.status, 403, "auditor cannot acknowledge alert");
+        let out_ack = world
+            .call("POST", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_c}/acknowledge"), Some(&out_s), Some("{}"))
+            .await;
+        assert_eq!(out_ack.status, 404, "foreign tenant gets 404");
+        let tech_ack = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_c}/acknowledge"),
+                Some(&tech_s),
+                Some(r#"{"note":"Cleaning C drive"}"#),
+            )
+            .await;
+        assert_eq!(tech_ack.status, 200, "technician acknowledges C drive: {}", tech_ack.text());
+
+        // 3. Disappearing volumes (`E:\` open, `H:\` debouncing):
+        //    Step wall clock to `real_now` and send a fresh heartbeat omitting `E:\` and `H:\`!
+        send_disk_heartbeat_and_wait(
+            world,
+            &dev_a,
+            &key_a,
+            &[START_GRANT_FEATURE],
+            real_now,
+            make_multi_disks(false, false),
+            true,
+        )
+        .await;
+
+        // Trigger live `StaleMonitorSweeper` (`x_due_stale_monitors`):
+        let sweeps_before = world.state().0.stale_monitors.sweeps_completed();
+        world.state().0.stale_monitors.request_sweep();
+        until("stale sweep processed disappearing volumes", || {
+            world.state().0.stale_monitors.sweeps_completed() > sweeps_before
+        })
+        .await;
+
+        // `E:\` is marked `observation_stale = true` with `stale_marked`, NEVER falsely resolved (`Q-50`).
+        let det_e_stale: AlertDetailResponse = serde_json::from_slice(
+            &world.call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_e}"), Some(&tech_s), None).await.body,
+        )
+        .expect("det_e_stale");
+        assert_eq!(det_e_stale.alert.state, AlertState::Open);
+        assert!(det_e_stale.alert.observation_stale, "disappearing open volume must be marked stale");
+        assert_eq!(det_e_stale.events[0].event_kind, AlertEventKind::StaleMarked);
+
+        // `H:\` (debouncing) reset cleanly to healthy with 0 alerts opened.
+        {
+            let scope =
+                TenantScope::for_operator(&world.db, &admin.id, &tenant_a).await.expect("lookup").expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock");
+            let h_rec = tx.lock_monitor_state_by_key(&dedup_h).await.expect("lock h").expect("h existed");
+            assert_eq!(h_rec.phase, MonitorPhase::Healthy);
+            assert_eq!(h_rec.consecutive_fail, 0);
+            assert_eq!(h_rec.alert_id, None);
+            assert_eq!(h_rec.stale_due_at_ms, None);
+            let _ = tx.rollback().await;
+        }
+
+        // `C:\` (acknowledged) and `F:\` (open) stayed fresh (`observation_stale = false`).
+        let det_c_fresh: AlertDetailResponse = serde_json::from_slice(
+            &world.call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_c}"), Some(&tech_s), None).await.body,
+        )
+        .expect("det_c_fresh");
+        assert_eq!(det_c_fresh.alert.state, AlertState::Acknowledged);
+        assert!(!det_c_fresh.alert.observation_stale);
+
+        // When `E:\` reappears healthy (2 samples, 60 s), it clears `observation_stale` and resolves cleanly!
+        let e_healthy = vec![Disk { mount: "E:\\".to_owned(), total_kib: 100_000, free_kib: 40_000 }];
+        send_disk_heartbeat_and_wait(
+            world,
+            &dev_a,
+            &key_a,
+            &[START_GRANT_FEATURE],
+            real_now + 1_000,
+            e_healthy.clone(),
+            true,
+        )
+        .await;
+        let det_e_cleared: AlertDetailResponse = serde_json::from_slice(
+            &world.call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_e}"), Some(&tech_s), None).await.body,
+        )
+        .expect("det_e_cleared");
+        assert!(!det_e_cleared.alert.observation_stale);
+        assert_eq!(det_e_cleared.events[0].event_kind, AlertEventKind::StaleCleared);
+
+        send_disk_heartbeat_and_wait(world, &dev_a, &key_a, &[START_GRANT_FEATURE], real_now + 61_000, e_healthy, true)
+            .await;
+        let det_e_rec: AlertDetailResponse = serde_json::from_slice(
+            &world.call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_e}"), Some(&tech_s), None).await.body,
+        )
+        .expect("det_e_rec");
+        assert_eq!(det_e_rec.alert.state, AlertState::Resolved);
+        assert_eq!(det_e_rec.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+
+        // 4. Device site move updates `site_id` on newly opened `disk_space` alerts (`MT-131.3`):
+        let sa_fresh = world.session(&admin).await;
+        let move_r = world
+            .call(
+                "PUT",
+                &format!("/api/v1/tenants/{tenant_a}/devices/{dev_a}/placement"),
+                Some(&sa_fresh),
+                Some(
+                    &sjson!({
+                        "site_id": site_beta.id.as_str(),
+                        "ring": "standard",
+                        "tag_ids": [],
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(move_r.status, 200, "move dev_a to Site Beta: {}", move_r.text());
+        let t_moved = world.now_ms() + 1_000;
+        let n_disk = vec![Disk { mount: "N:\\".to_owned(), total_kib: 100_000, free_kib: 2_000 }];
+        send_disk_heartbeat_and_wait(world, &dev_a, &key_a, &[START_GRANT_FEATURE], t_moved, n_disk.clone(), true)
+            .await;
+        send_disk_heartbeat_and_wait(
+            world,
+            &dev_a,
+            &key_a,
+            &[START_GRANT_FEATURE],
+            t_moved + 60_000,
+            n_disk.clone(),
+            true,
+        )
+        .await;
+        send_disk_heartbeat_and_wait(world, &dev_a, &key_a, &[START_GRANT_FEATURE], t_moved + 120_000, n_disk, true)
+            .await;
+        let alert_n = id_for("N:\\");
+        let det_n: AlertDetailResponse = serde_json::from_slice(
+            &world
+                .call("GET", &format!("/api/v1/tenants/{tenant_a}/alerts/{alert_n}"), Some(&sa_fresh), None)
+                .await
+                .body,
+        )
+        .expect("det_n");
+        assert_eq!(det_n.alert.site_id, Some(site_beta.id.clone()), "new alert must carry live site_id after move");
+
+        // 5. `PR-59` too-frequent heartbeat rejected on same connection -> 0 monitor items enqueued!
+        {
+            let now_pr59 = world.now_ms() + 1_000;
+            world.wall().set_ms(now_pr59);
+            let enq_before = world.state().0.heartbeat_monitors.stats().enqueued;
+            let mut ws =
+                TestWsClient::connect(world.server.address(Listener::Agent), "198.51.100.71", SUBPROTOCOL_V1).await;
+            let _w = ws.authenticate(&dev_a, &key_a, now_pr59).await;
+            ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
+            until("pr59 hello", || world.state().0.channels.connection_info(&dev_a).is_some_and(|i| i.hello_received))
+                .await;
+            let hb =
+                disk_heartbeat(now_pr59, vec![Disk { mount: "D:\\".to_owned(), total_kib: 100_000, free_kib: 50_000 }]);
+            ws.send_agent_frame(2, None, AgentFrame::Heartbeat(hb.clone())).await;
+            assert!(matches!(ws.recv_server_frame().await.frame, ServerFrame::HeartbeatAck(_)));
+            assert_eq!(world.state().0.heartbeat_monitors.stats().enqueued, enq_before + 1);
+
+            // Second heartbeat immediately (< 30 s PR-59 half-interval) -> error `invalid`, 0 enqueued!
+            ws.send_agent_frame(3, None, AgentFrame::Heartbeat(hb)).await;
+            let err = ws.recv_server_frame().await;
+            assert!(matches!(err.frame, ServerFrame::Error(e) if e.code == ErrorFrame::INVALID));
+            assert_eq!(world.state().0.heartbeat_monitors.stats().enqueued, enq_before + 1);
+            drop(ws);
+            until("pr59 disconnected", || world.state().0.channels.connection_info(&dev_a).is_none()).await;
+            until("pr59 drained", || world.state().0.heartbeat_monitors.pending_len() == 0).await;
+        }
+
+        // 6. Archived-tenant and revoked-device exclusion (`MT-7`, `PR-110`, `MT-131`):
+        //    Hold the monitor flush gate, enqueue failing heartbeats for `dev_arch` and `dev_rev`,
+        //    archive `tenant_arch` and revoke `dev_rev`, then release the gate -> SkippedInactive, 0 alerts!
+        {
+            let t_inact = world.now_ms() + 1_000;
+            world.wall().set_ms(t_inact);
+            let held = world.state().0.heartbeat_monitors.hold_flush_gate_for_test().await;
+            let skipped_before = world.state().0.heartbeat_monitors.stats().skipped_inactive;
+            let fail_disk = vec![Disk { mount: "C:\\".to_owned(), total_kib: 100_000, free_kib: 1_000 }];
+
+            // Send live WebSocket heartbeats from both devices while flush gate is held.
+            for (d, k, ip) in [(&dev_arch, &key_arch, "198.51.100.72"), (&dev_rev, &key_rev, "198.51.100.73")] {
+                let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), ip, SUBPROTOCOL_V1).await;
+                let _w = ws.authenticate(d, k, t_inact).await;
+                ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
+                until("inactive device hello", || {
+                    world.state().0.channels.connection_info(d).is_some_and(|i| i.hello_received)
+                })
+                .await;
+                ws.send_agent_frame(2, None, AgentFrame::Heartbeat(disk_heartbeat(t_inact, fail_disk.clone()))).await;
+                assert!(matches!(ws.recv_server_frame().await.frame, ServerFrame::HeartbeatAck(_)));
+                drop(ws);
+                until("inactive device disconnected", || world.state().0.channels.connection_info(d).is_none()).await;
+            }
+            assert_eq!(world.state().0.heartbeat_monitors.pending_len(), 2);
+
+            let sa_step = world.session(&admin).await;
+            let arch_r =
+                world.call("POST", &format!("/api/v1/tenants/{tenant_arch}/archive"), Some(&sa_step), Some("{}")).await;
+            assert_eq!(arch_r.status, 200, "archive tenant_arch: {}", arch_r.text());
+            let rev_r = world
+                .call(
+                    "POST",
+                    &format!("/api/v1/tenants/{tenant_a}/devices/{dev_rev}/revoke"),
+                    Some(&sa_step),
+                    Some("{}"),
+                )
+                .await;
+            assert_eq!(rev_r.status, 200, "revoke dev_rev: {}", rev_r.text());
+
+            drop(held);
+            until("inactive queued heartbeats drained", || {
+                world.state().0.heartbeat_monitors.pending_len() == 0
+                    && world.state().0.heartbeat_monitors.stats().skipped_inactive >= skipped_before + 2
+            })
+            .await;
+
+            // Confirm zero `disk_space` alerts created in `tenant_arch` or for `dev_rev`.
+            let arch_alerts: AlertListResponse = serde_json::from_slice(
+                &world
+                    .call("GET", &format!("/api/v1/tenants/{tenant_arch}/alerts?kind=disk_space"), Some(&sa_step), None)
+                    .await
+                    .body,
+            )
+            .expect("arch alerts");
+            assert!(arch_alerts.alerts.is_empty(), "archived tenant must get 0 disk_space alerts");
+
+            let rev_alerts: AlertListResponse = serde_json::from_slice(
+                &world
+                    .call(
+                        "GET",
+                        &format!("/api/v1/tenants/{tenant_a}/alerts?kind=disk_space&device_id={dev_rev}"),
+                        Some(&sa_step),
+                        None,
+                    )
+                    .await
+                    .body,
+            )
+            .expect("rev alerts");
+            assert!(rev_alerts.alerts.is_empty(), "revoked device must get 0 zombie disk_space alerts");
+        }
+
+        // 7. Device liveness independence & bounded queue overflow under a stalled monitor worker
+        //    (`PR-61`, `PR-63`, `MT-124`, `Q-108`):
+        {
+            let t_stall = world.now_ms() + 1_000;
+            world.wall().set_ms(t_stall);
+            let held = world.state().0.heartbeat_monitors.hold_flush_gate_for_test().await;
+
+            let mut ws =
+                TestWsClient::connect(world.server.address(Listener::Agent), "198.51.100.74", SUBPROTOCOL_V1).await;
+            let _w = ws.authenticate(&dev_a, &key_a, t_stall).await;
+            ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
+            until("liveness hello", || {
+                world.state().0.channels.connection_info(&dev_a).is_some_and(|i| i.hello_received)
+            })
+            .await;
+
+            let ack_start = Instant::now();
+            ws.send_agent_frame(
+                2,
+                None,
+                AgentFrame::Heartbeat(disk_heartbeat(
+                    t_stall,
+                    vec![Disk { mount: "Q:\\secret-stall-vol".to_owned(), total_kib: 100_000, free_kib: 50_000 }],
+                )),
+            )
+            .await;
+            let ack = ws.recv_server_frame().await;
+            assert!(matches!(ack.frame, ServerFrame::HeartbeatAck(a) if a.server_time_ms == t_stall));
+            assert!(
+                ack_start.elapsed() < Duration::from_secs(2),
+                "heartbeat.ack must never block on stalled monitor worker (took {:?})",
+                ack_start.elapsed()
+            );
+
+            // Overflow `heartbeat_monitor_queue_max = 3` while stalled.
+            for idx in 1..=4u64 {
+                world.state().0.heartbeat_monitors.enqueue_disk_heartbeat(
+                    tenant_a.clone(),
+                    dev_a.clone(),
+                    t_stall + idx,
+                    &[Disk { mount: "Q:\\secret-stall-vol".to_owned(), total_kib: 100_000, free_kib: 50_000 }],
+                    world.state().0.clock.monotonic_ms(),
+                    &world.state().0.log,
+                );
+            }
+            assert_eq!(world.state().0.heartbeat_monitors.pending_len(), 3);
+            assert!(world.state().0.heartbeat_monitors.stats().dropped_overflow >= 2);
+
+            // `PresenceTracker` flushes independently -> HTTP API reports `dev_a` ALIVE while monitor queue stalls!
+            let alive_deadline = Instant::now() + Duration::from_secs(3);
+            let mut seen_alive = false;
+            while Instant::now() < alive_deadline {
+                let r = world.call("GET", &format!("/api/v1/tenants/{tenant_a}/devices"), Some(&sa_fresh), None).await;
+                if r.status == 200 {
+                    let page: ownrmm_proto::api::Page<DeviceSummary> =
+                        serde_json::from_slice(&r.body).expect("devices page");
+                    if page
+                        .items
+                        .iter()
+                        .any(|d| d.id == dev_a && d.connected && d.last_seen_ms.is_some_and(|m| m >= t_stall))
+                    {
+                        seen_alive = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(seen_alive, "device must stay alive in API while monitor worker is stalled and overflowing");
+
+            // Release stalled monitor gate -> queued items drain cleanly!
+            drop(held);
+            until("stalled monitor queue drained", || world.state().0.heartbeat_monitors.pending_len() == 0).await;
+            drop(ws);
+        }
+
+        // Verify zero untrusted endpoint mount text ever leaked into server logs (`AL-2`).
+        let server_logs = world.server.log.lines();
+        assert!(
+            !server_logs
+                .iter()
+                .any(|l| l.contains("<script>") || l.contains("secret-stall-vol") || l.contains("nul-mount")),
+            "server logs must never contain endpoint mount strings"
+        );
+        assert!(
+            server_logs.iter().any(|l| l.contains("\"event\":\"heartbeat_monitor_observations_dropped\"")),
+            "queue overflow must log heartbeat_monitor_observations_dropped"
+        );
+
+        // 8. Candidate mode (`ServerMode::Candidate`, `TM-56`) NEVER runs `run_heartbeat_monitors`.
+        let cand_cfg = config(&world.database.web_url(), 1);
+        let (cand_log, _) = Log::captured();
+        let cand = start_candidate(&cand_cfg, quick_bounds(), cand_log).await.expect("candidate starts");
+        cand.state.0.heartbeat_monitors.enqueue_disk_heartbeat(
+            tenant_a.clone(),
+            dev_a.clone(),
+            world.now_ms(),
+            &[Disk { mount: "C:\\".to_owned(), total_kib: 100_000, free_kib: 1_000 }],
+            1,
+            &cand.state.0.log,
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(cand.state.0.heartbeat_monitors.stats().processed, 0, "candidate must not process monitor queue");
+        assert_eq!(cand.state.0.heartbeat_monitors.pending_len(), 1);
         assert!(cand.stop().await);
 
         owned.stop().await;

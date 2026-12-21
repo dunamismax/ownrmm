@@ -36,9 +36,10 @@ use crate::log::Log;
 use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGEST_QUEUE_MAX, MetricIngester};
 use crate::metrics_maintenance::MetricsMaintenance;
 use crate::monitor_worker::{
-    DEFAULT_SITE_OFFLINE_BATCH_LIMIT, DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS, DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL,
-    DEFAULT_STALE_MONITOR_BATCH_LIMIT, DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
-    DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, SiteOfflineSweeper, StaleMonitorSweeper,
+    DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX, DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX, DEFAULT_SITE_OFFLINE_BATCH_LIMIT,
+    DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS, DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL, DEFAULT_STALE_MONITOR_BATCH_LIMIT,
+    DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS, DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, HeartbeatMonitorIngester,
+    SiteOfflineSweeper, StaleMonitorSweeper,
 };
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
@@ -424,6 +425,10 @@ pub struct Bounds {
     pub site_offline_batch_limit: u32,
     /// Maximum `app.x_due_offline_sites` batches drained per pass before yielding (`Q-107`: 25).
     pub site_offline_max_batches_per_pass: usize,
+    /// Maximum heartbeat monitor payloads buffered in memory before evicting the oldest (`AL-10`, `Q-108`: 10,000).
+    pub heartbeat_monitor_queue_max: usize,
+    /// Maximum queued heartbeat monitor payloads evaluated per pass before yielding (`AL-10`, `Q-108`: 256).
+    pub heartbeat_monitor_batch_max: usize,
 }
 
 impl Bounds {
@@ -601,6 +606,8 @@ impl Default for Bounds {
             site_offline_sweep_interval: DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL,
             site_offline_batch_limit: DEFAULT_SITE_OFFLINE_BATCH_LIMIT,
             site_offline_max_batches_per_pass: DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS,
+            heartbeat_monitor_queue_max: DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX,
+            heartbeat_monitor_batch_max: DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX,
         }
     }
 }
@@ -683,6 +690,8 @@ pub(crate) struct Shared {
     pub(crate) stale_monitors: Arc<StaleMonitorSweeper>,
     /// Cross-tenant site-grouped `device_offline` sweep coordinator (`P2.6c`, `AL-17`, `MT-132.2`).
     pub(crate) site_offline: Arc<SiteOfflineSweeper>,
+    /// Bounded asynchronous heartbeat monitor evaluator (`P2.6c`, `AL-10` `disk_space`, `Q-108`).
+    pub(crate) heartbeat_monitors: Arc<HeartbeatMonitorIngester>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -909,6 +918,10 @@ impl AppState {
             metrics_ingest: MetricIngester::new(bounds.metric_ingest_queue_max, bounds.metric_sample_batch_max),
             stale_monitors: StaleMonitorSweeper::new(),
             site_offline: SiteOfflineSweeper::new(),
+            heartbeat_monitors: HeartbeatMonitorIngester::new(
+                bounds.heartbeat_monitor_queue_max,
+                bounds.heartbeat_monitor_batch_max,
+            ),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -1171,6 +1184,10 @@ mod tests {
         assert_eq!(bounds.site_offline_max_batches_per_pass, 25);
         assert!((1..=500).contains(&bounds.site_offline_batch_limit));
         assert!(bounds.site_offline_max_batches_per_pass >= 1);
+        assert_eq!(bounds.heartbeat_monitor_queue_max, 10_000);
+        assert_eq!(bounds.heartbeat_monitor_batch_max, 256);
+        assert!(bounds.heartbeat_monitor_batch_max >= 1);
+        assert!(bounds.heartbeat_monitor_queue_max >= bounds.heartbeat_monitor_batch_max);
     }
 
     #[test]

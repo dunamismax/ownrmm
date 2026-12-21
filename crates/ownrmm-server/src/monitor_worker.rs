@@ -1,9 +1,12 @@
 //! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-9`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`, `MT-41`,
+//! `docs/spec/alerting.md`, `AL-1` to `AL-10`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`, `MT-41`,
 //! `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
-//!   and `ownrmm_db` inside strict `MT-131` lock order (`Tenant (8, S) -> [Device (11)] -> MonitorState (13, E) -> Alert (13, E)`).
+//!   and `ownrmm_db` inside strict `MT-131` lock order (`Tenant (8, S) -> [Device (11, E)] -> MonitorState (13, E) -> Alert (13, E)`).
+//! - [`HeartbeatMonitorIngester`] buffers accepted heartbeat monitor evaluations (`AL-10` `disk_space`)
+//!   in O(1) without touching PostgreSQL on the WebSocket path (`PR-61`, `PR-63`, `MT-124`), draining them
+//!   sequentially on one pool connection in `ServerMode::Active` only (`TM-56`, `Q-108`).
 //! - [`StaleMonitorSweeper`] runs sequentially in `ServerMode::Active` only (never in `ServerMode::Candidate`,
 //!   `TM-56`), draining `app.x_due_stale_monitors(limit)` on one pool connection at a time (`MT-23`, `Q-15`)
 //!   so stale partial debounces reset to `healthy` and silent active incidents are marked `observation_stale = true`
@@ -14,39 +17,49 @@
 //!   to group simultaneous device-offline drops per `(tenant_id, site_id)` with a 60-second coalescing hold
 //!   window and strictly observation-only wording (`AL-17`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 #[cfg(test)]
 use std::future::Future;
 #[cfg(test)]
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ownrmm_db::cross_tenant::{self, Claimed};
 use ownrmm_db::{
-    AlertEventWrite, AlertTransitionWrite, Hold, MonitorStateRecord, MonitorStateWrite, SiteOfflineMemberUpsert,
-    TenantScope, TenantTx,
+    AlertEventWrite, AlertTransitionWrite, ErrorKind, Hold, MonitorStateRecord, MonitorStateWrite,
+    SiteOfflineMemberUpsert, TenantScope, TenantTx,
 };
 use ownrmm_policy::monitor::{
-    AlertMutation, EvalOutcome, MonitorConfigError, MonitorEval, MonitorObservation, MonitorPolicyConfig,
-    MonitorSnapshot, PlannedAlertEvent, SiteOfflineConfig, SiteOfflineDeviceInput, evaluate_monitor,
-    evaluate_site_offline, expire_stale_monitor,
+    AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, MonitorConfigError, MonitorEval, MonitorObservation,
+    MonitorPolicyConfig, MonitorSnapshot, PlannedAlertEvent, SiteOfflineConfig, SiteOfflineDeviceInput,
+    evaluate_disk_space, evaluate_monitor, evaluate_site_offline, expire_stale_monitor,
 };
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
+use ownrmm_proto::channel::Disk;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::{self, Value};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::Instant;
 
 use crate::entropy::new_id;
-use crate::log::Value as Logged;
+use crate::log::{Log, Value as Logged};
 use crate::state::{AppState, Shared};
 
 /// Clock-skew lease backoff (5 seconds) when PostgreSQL `now()` considers a monitor due while the server
 /// wall clock is slightly behind (`MT-131.3`, `MT-132.3`).
 const CLOCK_SKEW_LEASE_BACKOFF_MS: u64 = 5_000;
+
+/// Minimum spacing between rate-limited heartbeat monitor warning log lines.
+const HEARTBEAT_MONITOR_LOG_MIN_INTERVAL_MS: u64 = 10_000;
+
+/// Default bounded in-memory heartbeat monitor queue capacity (4 minutes at 2,500 devices; `Q-108`).
+pub const DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX: usize = 10_000;
+
+/// Default maximum queued heartbeat monitor items drained per pass before yielding (`Q-108`).
+pub const DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX: usize = 256;
 
 /// Default periodic sweep cadence for `app.x_due_stale_monitors` (`MT-132.3`, `Q-106`: 30 seconds).
 pub const DEFAULT_STALE_MONITOR_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -379,13 +392,24 @@ pub async fn evaluate_monitor_in_tx(
     input: &MonitorEvalRequest,
     now_ms: u64,
 ) -> Result<MonitorCommitResult, MonitorWorkerError> {
+    let (result, _wrote) = evaluate_monitor_in_tx_inner(tx, tenant_id, input, now_ms).await?;
+    Ok(result)
+}
+
+async fn evaluate_monitor_in_tx_inner(
+    tx: &mut TenantTx,
+    tenant_id: &Id,
+    input: &MonitorEvalRequest,
+    now_ms: u64,
+) -> Result<(MonitorCommitResult, bool), MonitorWorkerError> {
     input.config.validate()?;
 
     let record = match tx.lock_monitor_state_by_key(&input.dedup_key).await? {
         Some(existing) => existing,
         None => {
-            // Avoid inserting an empty monitor_states row when the very first observation is NoOpinion or
-            // stale/rejected (`AL-6.1`).
+            // Avoid inserting an empty monitor_states row when the very first observation is NoOpinion,
+            // stale/rejected (`AL-6.1`), or an uneventful Healthy/SubThreshold observation with no custom
+            // `last_detail_override` (keeping `app.monitor_states` free of idle healthy-only rows).
             let probe = evaluate_monitor(
                 tenant_id,
                 &input.dedup_key,
@@ -394,13 +418,21 @@ pub async fn evaluate_monitor_in_tx(
                 &input.observation,
                 now_ms,
             )?;
-            if probe.outcome != EvalOutcome::Applied {
-                return Ok(MonitorCommitResult::Evaluated {
-                    outcome: probe.outcome,
-                    alert_id: None,
-                    event_ids: Vec::new(),
-                    next: Box::new(probe.next),
-                });
+            let needs_row = probe.outcome == EvalOutcome::Applied
+                && (probe.next.phase != MonitorPhase::Healthy
+                    || probe.alert_mutation != AlertMutation::None
+                    || !probe.events.is_empty()
+                    || input.last_detail_override.is_some());
+            if !needs_row {
+                return Ok((
+                    MonitorCommitResult::Evaluated {
+                        outcome: probe.outcome,
+                        alert_id: None,
+                        event_ids: Vec::new(),
+                        next: Box::new(probe.next),
+                    },
+                    false,
+                ));
             }
             let seed_id = new_id().map_err(|_| MonitorWorkerError::Entropy)?;
             tx.ensure_and_lock_monitor_state(
@@ -418,12 +450,15 @@ pub async fn evaluate_monitor_in_tx(
     let snapshot = snapshot_from_record(&record);
     let output = evaluate_monitor(tenant_id, &input.dedup_key, &input.config, &snapshot, &input.observation, now_ms)?;
     if output.outcome != EvalOutcome::Applied {
-        return Ok(MonitorCommitResult::Evaluated {
-            outcome: output.outcome,
-            alert_id: record.alert_id,
-            event_ids: Vec::new(),
-            next: Box::new(output.next),
-        });
+        return Ok((
+            MonitorCommitResult::Evaluated {
+                outcome: output.outcome,
+                alert_id: record.alert_id,
+                event_ids: Vec::new(),
+                next: Box::new(output.next),
+            },
+            false,
+        ));
     }
 
     let device_id = input.device_id.clone().or_else(|| record.device_id.clone());
@@ -456,18 +491,23 @@ pub async fn evaluate_monitor_in_tx(
     tx.save_monitor_state(&state_write, true).await?;
 
     let alert_id = output.next.alert_id.clone().or(record.alert_id);
-    Ok(MonitorCommitResult::Evaluated {
-        outcome: EvalOutcome::Applied,
-        alert_id,
-        event_ids,
-        next: Box::new(output.next),
-    })
+    Ok((
+        MonitorCommitResult::Evaluated {
+            outcome: EvalOutcome::Applied,
+            alert_id,
+            event_ids,
+            next: Box::new(output.next),
+        },
+        true,
+    ))
 }
 
 /// Evaluates and commits one monitor observation in its own short tenant-scoped transaction
-/// (`Tenant (8, S) -> MonitorState (13, E) -> Alert (13, E)`, `MT-131.3`).
+/// (`Tenant (8, S) -> [Device (11, E)] -> MonitorState (13, E) -> Alert (13, E)`, `MT-131.3`).
 ///
-/// Archived or missing tenants return [`MonitorCommitResult::SkippedInactive`] with zero writes.
+/// Archived or missing tenants and revoked or missing target devices return
+/// [`MonitorCommitResult::SkippedInactive`] with zero writes. For device-scoped monitors, `site_id` is
+/// refreshed from the locked device row so site moves never leave stale placement references.
 ///
 /// # Errors
 ///
@@ -492,7 +532,40 @@ pub async fn evaluate_and_commit_monitor(
         }
     }
 
-    let result = match evaluate_monitor_in_tx(&mut tx, tenant_id, input, now_ms).await {
+    // MT-131.3: lock `Place::Device` (11, E) before `Place::MonitorState` (13, E) for device-scoped monitors
+    // so revoked devices never open zombie alerts racing against `revoke_device` and `site_id` stays live.
+    let mut resolved_input;
+    let eval_input = if let Some(device_id) = &input.device_id {
+        let locked = match tx.lock_devices_for_run(std::slice::from_ref(device_id)).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err.into());
+            }
+        };
+        if !locked.first().is_some_and(|dev| !dev.revoked) {
+            let _ = tx.rollback().await;
+            return Ok(MonitorCommitResult::SkippedInactive);
+        }
+        let live_site_id = match tx.device(device_id).await {
+            Ok(Some(dev)) => Some(dev.site),
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return Ok(MonitorCommitResult::SkippedInactive);
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err.into());
+            }
+        };
+        resolved_input = input.clone();
+        resolved_input.site_id = live_site_id;
+        &resolved_input
+    } else {
+        input
+    };
+
+    let (result, wrote) = match evaluate_monitor_in_tx_inner(&mut tx, tenant_id, eval_input, now_ms).await {
         Ok(res) => res,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -500,8 +573,7 @@ pub async fn evaluate_and_commit_monitor(
         }
     };
 
-    let did_apply = matches!(result, MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. });
-    if !did_apply {
+    if !wrote {
         let _ = tx.rollback().await;
         return Ok(result);
     }
@@ -510,12 +582,434 @@ pub async fn evaluate_and_commit_monitor(
     {
         let hook = shared.monitor_commit_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(hook) = hook {
-            hook(&input.dedup_key).await;
+            hook(&eval_input.dedup_key).await;
         }
     }
 
     tx.commit().await?;
     Ok(result)
+}
+
+// =========================================================================================================
+// Bounded asynchronous heartbeat monitor ingester (`AL-10` `disk_space`, `PR-60`, `PR-61`, `PR-63`, `Q-108`)
+// =========================================================================================================
+
+/// Filters raw endpoint `heartbeat.disks` entries before pure `AL-10` evaluation: ignores empty mounts,
+/// zero-capacity volumes (`total_kib == 0`), and NUL-bearing mounts (`AL-2`, preventing PostgreSQL `jsonb`
+/// `22P05` rejections without poisoning valid volumes in the same heartbeat).
+#[must_use]
+pub(crate) fn sanitize_heartbeat_disks(disks: &[Disk]) -> Vec<Disk> {
+    disks
+        .iter()
+        .filter(|disk| !disk.mount.is_empty() && disk.total_kib > 0 && !disk.mount.contains('\0'))
+        .cloned()
+        .collect()
+}
+
+/// Summary of one [`HeartbeatMonitorIngester::flush_once`] pass (`AL-10`, `Q-108`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeartbeatMonitorFlushReport {
+    /// Queued heartbeat items processed (acknowledged and removed from the queue).
+    pub heartbeats_processed: u64,
+    /// Per-volume monitor evaluations applied (`EvalOutcome::Applied`).
+    pub evaluations_applied: u64,
+    /// Per-volume evaluations skipped because the device was revoked or its tenant was archived.
+    pub evaluations_skipped_inactive: u64,
+    /// Per-volume evaluations ignored as stale, duplicate/out-of-order, or `NoOpinion`.
+    pub evaluations_ignored: u64,
+    /// Non-transient errors dropped so malformed/failing items cannot head-of-line block the queue.
+    pub dropped_errors: u64,
+    /// `true` if the pass reached `batch_max` with additional items still queued.
+    pub truncated: bool,
+}
+
+/// Cumulative process-wide counters for asynchronous heartbeat monitor evaluation (zero endpoint text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeartbeatMonitorStats {
+    /// Heartbeat payloads accepted into the bounded in-memory queue since process start.
+    pub enqueued: u64,
+    /// Oldest queued payloads evicted when `queue_max` was reached.
+    pub dropped_overflow: u64,
+    /// Heartbeat payloads completely processed by the sequential worker.
+    pub processed: u64,
+    /// Per-volume evaluations applied.
+    pub applied: u64,
+    /// Per-volume evaluations skipped due to revoked device or archived tenant.
+    pub skipped_inactive: u64,
+    /// Per-volume evaluations ignored (`IgnoredStale`, `DuplicateOrOutOfOrder`, `NoOpinion`).
+    pub ignored: u64,
+    /// Transient database errors triggering exponential backoff and idempotent retry.
+    pub transient_errors: u64,
+    /// Non-transient errors logged and dropped.
+    pub dropped_errors: u64,
+}
+
+#[derive(Clone)]
+struct QueuedDiskHeartbeat {
+    tenant_id: Id,
+    device_id: Id,
+    observed_at_ms: u64,
+    observation_key: String,
+    findings: Vec<DiskSpaceFinding>,
+}
+
+struct QueuedHeartbeatMonitorItem {
+    seq: u64,
+    payload: QueuedDiskHeartbeat,
+}
+
+struct HeartbeatMonitorQueueState {
+    next_seq: u64,
+    items: VecDeque<QueuedHeartbeatMonitorItem>,
+}
+
+/// Process-wide bounded asynchronous queue evaluating heartbeat-driven monitors (`AL-10` `disk_space`)
+/// off the WebSocket path (`PR-61`, `PR-63`, `MT-124`, `Q-108`).
+pub struct HeartbeatMonitorIngester {
+    queue_max: usize,
+    batch_max: usize,
+    disk_config: DiskSpaceConfig,
+    queue: Mutex<HeartbeatMonitorQueueState>,
+    wake: Notify,
+    flush_gate: AsyncMutex<()>,
+    enqueued_total: AtomicU64,
+    dropped_overflow_total: AtomicU64,
+    processed_total: AtomicU64,
+    applied_total: AtomicU64,
+    skipped_inactive_total: AtomicU64,
+    ignored_total: AtomicU64,
+    transient_errors_total: AtomicU64,
+    dropped_errors_total: AtomicU64,
+    last_drop_log_ms: AtomicU64,
+    last_error_log_ms: AtomicU64,
+}
+
+impl fmt::Debug for HeartbeatMonitorIngester {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pending = self.queue.lock().unwrap_or_else(PoisonError::into_inner).items.len();
+        f.debug_struct("HeartbeatMonitorIngester")
+            .field("queue_max", &self.queue_max)
+            .field("batch_max", &self.batch_max)
+            .field("pending", &pending)
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeartbeatMonitorIngester {
+    /// Creates an empty bounded heartbeat monitor ingester (`queue_max >= 1`, `batch_max >= 1`).
+    #[must_use]
+    pub fn new(queue_max: usize, batch_max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            queue_max: queue_max.max(1),
+            batch_max: batch_max.max(1),
+            disk_config: DiskSpaceConfig::default(),
+            queue: Mutex::new(HeartbeatMonitorQueueState { next_seq: 1, items: VecDeque::new() }),
+            wake: Notify::new(),
+            flush_gate: AsyncMutex::new(()),
+            enqueued_total: AtomicU64::new(0),
+            dropped_overflow_total: AtomicU64::new(0),
+            processed_total: AtomicU64::new(0),
+            applied_total: AtomicU64::new(0),
+            skipped_inactive_total: AtomicU64::new(0),
+            ignored_total: AtomicU64::new(0),
+            transient_errors_total: AtomicU64::new(0),
+            dropped_errors_total: AtomicU64::new(0),
+            last_drop_log_ms: AtomicU64::new(0),
+            last_error_log_ms: AtomicU64::new(0),
+        })
+    }
+
+    /// Number of heartbeat monitor items currently buffered in memory awaiting evaluation.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner).items.len()
+    }
+
+    /// Snapshot of process-wide heartbeat monitor evaluation counters.
+    #[must_use]
+    pub fn stats(&self) -> HeartbeatMonitorStats {
+        HeartbeatMonitorStats {
+            enqueued: self.enqueued_total.load(Ordering::Acquire),
+            dropped_overflow: self.dropped_overflow_total.load(Ordering::Acquire),
+            processed: self.processed_total.load(Ordering::Acquire),
+            applied: self.applied_total.load(Ordering::Acquire),
+            skipped_inactive: self.skipped_inactive_total.load(Ordering::Acquire),
+            ignored: self.ignored_total.load(Ordering::Acquire),
+            transient_errors: self.transient_errors_total.load(Ordering::Acquire),
+            dropped_errors: self.dropped_errors_total.load(Ordering::Acquire),
+        }
+    }
+
+    /// Evaluates pure `AL-10` disk thresholds on sanitized `heartbeat.disks` and enqueues the per-volume
+    /// findings in O(1) without touching PostgreSQL or blocking the WebSocket channel (`PR-61`, `PR-63`).
+    ///
+    /// Returns `false` when `disks` yields zero valid volumes (e.g. empty list, zero-capacity, or NUL mounts).
+    pub fn enqueue_disk_heartbeat(
+        &self,
+        tenant_id: Id,
+        device_id: Id,
+        observed_at_ms: u64,
+        disks: &[Disk],
+        now_mono_ms: u64,
+        log: &Log,
+    ) -> bool {
+        let sanitized = sanitize_heartbeat_disks(disks);
+        if sanitized.is_empty() {
+            return false;
+        }
+        let Ok(findings) = evaluate_disk_space(&device_id, &sanitized, &self.disk_config) else {
+            return false;
+        };
+        if findings.is_empty() {
+            return false;
+        }
+
+        let payload = QueuedDiskHeartbeat {
+            tenant_id,
+            device_id,
+            observed_at_ms,
+            observation_key: format!("hb:{observed_at_ms}"),
+            findings,
+        };
+        let dropped_total = {
+            let mut state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let dropped = if state.items.len() >= self.queue_max {
+                let _ = state.items.pop_front();
+                Some(self.dropped_overflow_total.fetch_add(1, Ordering::AcqRel) + 1)
+            } else {
+                None
+            };
+            let seq = state.next_seq;
+            state.next_seq = seq.saturating_add(1);
+            state.items.push_back(QueuedHeartbeatMonitorItem { seq, payload });
+            self.enqueued_total.fetch_add(1, Ordering::Release);
+            dropped
+        };
+
+        if let Some(total) = dropped_total
+            && Self::should_log_rate_limited(&self.last_drop_log_ms, now_mono_ms)
+        {
+            log.warn(
+                "heartbeat_monitor_observations_dropped",
+                &[
+                    ("dropped_total", Logged::Number(total)),
+                    ("queue_max", Logged::Number(u64::try_from(self.queue_max).unwrap_or(u64::MAX))),
+                ],
+            );
+        }
+
+        self.wake.notify_one();
+        true
+    }
+
+    fn should_log_rate_limited(slot: &AtomicU64, now_mono_ms: u64) -> bool {
+        let stamp = now_mono_ms.max(1);
+        let prev = slot.load(Ordering::Acquire);
+        if prev != 0 && stamp.saturating_sub(prev) < HEARTBEAT_MONITOR_LOG_MIN_INTERVAL_MS {
+            return false;
+        }
+        slot.compare_exchange(prev, stamp, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn peek_front(&self) -> Option<(u64, QueuedDiskHeartbeat)> {
+        let state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        state.items.front().map(|item| (item.seq, item.payload.clone()))
+    }
+
+    fn ack_up_to(&self, last_seq: u64) {
+        let mut state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.items.front().is_some_and(|item| item.seq <= last_seq) {
+            let _ = state.items.pop_front();
+        }
+    }
+
+    /// Test-only helper that acquires the serialized flush gate to simulate an in-flight stalled monitor
+    /// worker deterministically while proving WebSocket `heartbeat.ack` and device liveness stay unaffected.
+    #[cfg(test)]
+    pub(crate) async fn hold_flush_gate_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.flush_gate.lock().await
+    }
+
+    /// Drains up to `batch_max` queued heartbeat monitor items sequentially on one pool connection
+    /// (`MT-23`, `MT-131.3`, `AL-10`, `Q-108`).
+    ///
+    /// Transient database errors (`ErrorKind::Unavailable`) leave the current item at the head of the queue
+    /// for idempotent retry (`AL-4.3`) and return `Err`. Non-transient errors log a rate-limited warning
+    /// (zero endpoint text) and advance past the item so it never head-of-line blocks the queue.
+    ///
+    /// # Errors
+    ///
+    /// Transient [`MonitorWorkerError::Database`] (`ErrorKind::Unavailable`) so the periodic worker backs off.
+    pub async fn flush_once(&self, state: &AppState) -> Result<HeartbeatMonitorFlushReport, MonitorWorkerError> {
+        let _guard = self.flush_gate.lock().await;
+        let mut report = HeartbeatMonitorFlushReport::default();
+        let disk_policy = MonitorPolicyConfig::for_kind(MonitorKind::DiskSpace);
+
+        for _ in 0..self.batch_max {
+            let Some((seq, item)) = self.peek_front() else {
+                break;
+            };
+
+            let mut item_dropped_error = false;
+            for finding in &item.findings {
+                let req = MonitorEvalRequest {
+                    device_id: Some(item.device_id.clone()),
+                    site_id: None,
+                    kind: MonitorKind::DiskSpace.as_str().to_owned(),
+                    dedup_key: finding.dedup_key.clone(),
+                    config: disk_policy,
+                    observation: MonitorObservation {
+                        observed_at_ms: item.observed_at_ms,
+                        observation_key: Some(item.observation_key.clone()),
+                        verdict: finding.verdict.clone(),
+                    },
+                    actor: MonitorEventActor::Device(item.device_id.clone()),
+                    last_detail_override: None,
+                };
+                let now_ms = state.0.wall.now_ms();
+                match evaluate_and_commit_monitor(state, &item.tenant_id, &req, now_ms).await {
+                    Ok(MonitorCommitResult::SkippedInactive) => {
+                        report.evaluations_skipped_inactive = report.evaluations_skipped_inactive.saturating_add(1);
+                        self.skipped_inactive_total.fetch_add(1, Ordering::Release);
+                        break;
+                    }
+                    Ok(MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. }) => {
+                        report.evaluations_applied = report.evaluations_applied.saturating_add(1);
+                        self.applied_total.fetch_add(1, Ordering::Release);
+                    }
+                    Ok(MonitorCommitResult::Evaluated { .. }) => {
+                        report.evaluations_ignored = report.evaluations_ignored.saturating_add(1);
+                        self.ignored_total.fetch_add(1, Ordering::Release);
+                    }
+                    Err(MonitorWorkerError::Database(err)) if err.kind() == ErrorKind::Unavailable => {
+                        self.transient_errors_total.fetch_add(1, Ordering::Release);
+                        return Err(MonitorWorkerError::Database(err));
+                    }
+                    Err(err) => {
+                        let kind_label = match &err {
+                            MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
+                            MonitorWorkerError::Config(_) => "Config".to_owned(),
+                            MonitorWorkerError::Entropy => "Entropy".to_owned(),
+                            MonitorWorkerError::Encoding => "Encoding".to_owned(),
+                        };
+                        let now_mono = state.0.clock.monotonic_ms();
+                        if Self::should_log_rate_limited(&self.last_error_log_ms, now_mono) {
+                            state.0.log.warn(
+                                "heartbeat_monitor_eval_failed",
+                                &[("kind", Logged::Text(&kind_label)), ("transient", Logged::Flag(false))],
+                            );
+                        }
+                        report.dropped_errors = report.dropped_errors.saturating_add(1);
+                        self.dropped_errors_total.fetch_add(1, Ordering::Release);
+                        item_dropped_error = true;
+                        break;
+                    }
+                }
+            }
+
+            self.ack_up_to(seq);
+            if !item_dropped_error {
+                report.heartbeats_processed = report.heartbeats_processed.saturating_add(1);
+                self.processed_total.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        report.truncated = self.pending_len() > 0;
+        Ok(report)
+    }
+}
+
+/// Runs the active server's sequential asynchronous heartbeat monitor worker (`AL-10` `disk_space`, `TM-56`,
+/// `Q-108`) until `stop` becomes `true`, then performs one bounded final drain after listeners stop.
+pub(crate) async fn run_heartbeat_monitors(state: AppState, mut stop: watch::Receiver<bool>) {
+    let shared = &state.0;
+    let initial_backoff = shared.bounds.job_listen_reconnect_initial;
+    let max_backoff = shared.bounds.job_listen_reconnect_max.max(initial_backoff);
+    let mut backoff = initial_backoff;
+    let mut in_backoff = false;
+    let mut retry_at = Instant::now();
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+
+        if in_backoff {
+            let sleep = tokio::time::sleep_until(retry_at);
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                () = &mut sleep => {}
+            }
+        } else if shared.heartbeat_monitors.pending_len() == 0 {
+            tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                () = shared.heartbeat_monitors.wake.notified() => {}
+            }
+        }
+
+        if *stop.borrow() {
+            break;
+        }
+
+        match shared.heartbeat_monitors.flush_once(&state).await {
+            Ok(report) => {
+                backoff = initial_backoff;
+                in_backoff = false;
+                if report.truncated {
+                    tokio::task::yield_now().await;
+                }
+            }
+            Err(error) => {
+                let now_mono = shared.clock.monotonic_ms();
+                if HeartbeatMonitorIngester::should_log_rate_limited(
+                    &shared.heartbeat_monitors.last_error_log_ms,
+                    now_mono,
+                ) {
+                    let kind_label = match &error {
+                        MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
+                        MonitorWorkerError::Config(_) => "Config".to_owned(),
+                        MonitorWorkerError::Entropy => "Entropy".to_owned(),
+                        MonitorWorkerError::Encoding => "Encoding".to_owned(),
+                    };
+                    shared.log.warn(
+                        "heartbeat_monitor_eval_failed",
+                        &[
+                            ("kind", Logged::Text(&kind_label)),
+                            ("transient", Logged::Flag(true)),
+                            (
+                                "pending",
+                                Logged::Number(
+                                    u64::try_from(shared.heartbeat_monitors.pending_len()).unwrap_or(u64::MAX),
+                                ),
+                            ),
+                        ],
+                    );
+                }
+                in_backoff = true;
+                retry_at = Instant::now() + backoff;
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+        }
+    }
+
+    // Final drain after listeners stop so recently received heartbeats evaluate cleanly before pool close.
+    if shared.heartbeat_monitors.pending_len() > 0 {
+        let _ = shared.heartbeat_monitors.flush_once(&state).await;
+    }
 }
 
 /// Summary of one [`run_stale_monitor_sweep_once`] pass (`AL-8`, `MT-132.3`).
@@ -1438,5 +1932,102 @@ mod tests {
         assert_eq!(extract_first_offline_at_ms(r#"{}"#), None);
         assert_eq!(extract_first_offline_at_ms("not json"), None);
         assert_eq!(extract_first_offline_at_ms("[]"), None);
+    }
+
+    #[test]
+    fn al_2_al_10_sanitize_heartbeat_disks_filters_empty_zero_and_nul_mounts() {
+        let disks = vec![
+            Disk { mount: String::new(), total_kib: 100_000, free_kib: 1_000 },
+            Disk { mount: "Z:\\".to_owned(), total_kib: 0, free_kib: 0 },
+            Disk { mount: "X:\\\0evil".to_owned(), total_kib: 100_000, free_kib: 1_000 },
+            Disk { mount: "C:\\".to_owned(), total_kib: 100_000, free_kib: 10_000 },
+            Disk { mount: "D:\\data".to_owned(), total_kib: 200_000, free_kib: 100_000 },
+        ];
+        let sanitized = sanitize_heartbeat_disks(&disks);
+        let mounts: Vec<&str> = sanitized.iter().map(|d| d.mount.as_str()).collect();
+        assert_eq!(mounts, vec!["C:\\", "D:\\data"]);
+    }
+
+    #[test]
+    fn al_2_al_10_q_108_heartbeat_monitor_queue_bounds_evict_oldest_rate_limit_logs_and_preserve_newer_items() {
+        let ingester = HeartbeatMonitorIngester::new(3, 2);
+        let (log, captured) = Log::captured();
+        let tenant = Id::from_bytes([1; 16]);
+        let device = Id::from_bytes([2; 16]);
+
+        // Empty / invalid-only disks never enqueue.
+        assert!(!ingester.enqueue_disk_heartbeat(tenant.clone(), device.clone(), 1_000, &[], 10, &log));
+        assert!(!ingester.enqueue_disk_heartbeat(
+            tenant.clone(),
+            device.clone(),
+            1_000,
+            &[
+                Disk { mount: String::new(), total_kib: 100_000, free_kib: 0 },
+                Disk { mount: "Z:\\".to_owned(), total_kib: 0, free_kib: 0 },
+                Disk { mount: "X:\\\0bad".to_owned(), total_kib: 100_000, free_kib: 0 },
+            ],
+            10,
+            &log,
+        ));
+        assert_eq!(ingester.pending_len(), 0);
+        assert_eq!(ingester.stats().enqueued, 0);
+
+        let disk = |mount: &str, free_kib: u64| vec![Disk { mount: mount.to_owned(), total_kib: 100_000, free_kib }];
+        assert!(ingester.enqueue_disk_heartbeat(
+            tenant.clone(),
+            device.clone(),
+            1_000,
+            &disk("C:\\secret-mount", 5_000),
+            10,
+            &log
+        ));
+        assert!(ingester.enqueue_disk_heartbeat(
+            tenant.clone(),
+            device.clone(),
+            2_000,
+            &disk("C:\\secret-mount", 5_000),
+            20,
+            &log
+        ));
+        assert!(ingester.enqueue_disk_heartbeat(
+            tenant.clone(),
+            device.clone(),
+            3_000,
+            &disk("C:\\secret-mount", 5_000),
+            30,
+            &log
+        ));
+        assert_eq!(ingester.pending_len(), 3);
+
+        // Simulate in-flight peek of seq 1 while two more arrivals overflow queue_max=3.
+        let (seq1, item1) = ingester.peek_front().expect("front");
+        assert_eq!(item1.observed_at_ms, 1_000);
+        assert_eq!(item1.observation_key, "hb:1000");
+
+        assert!(ingester.enqueue_disk_heartbeat(
+            tenant.clone(),
+            device.clone(),
+            4_000,
+            &disk("C:\\secret-mount", 5_000),
+            40,
+            &log
+        ));
+        assert!(ingester.enqueue_disk_heartbeat(tenant, device, 5_000, &disk("C:\\secret-mount", 5_000), 50, &log));
+        assert_eq!(ingester.pending_len(), 3);
+        assert_eq!(ingester.stats().dropped_overflow, 2);
+
+        // Rate-limited drop log emitted once with zero endpoint mount text (`AL-2`).
+        let lines = captured.lines();
+        let drop_logs: Vec<_> =
+            lines.iter().filter(|l| l.contains("\"event\":\"heartbeat_monitor_observations_dropped\"")).collect();
+        assert_eq!(drop_logs.len(), 1);
+        assert!(drop_logs[0].contains("\"queue_max\":3"));
+        assert!(!lines.iter().any(|l| l.contains("secret-mount")), "logs must never contain endpoint mount text");
+
+        // Completing in-flight seq1 must NOT remove newer items (3_000, 4_000, 5_000).
+        ingester.ack_up_to(seq1);
+        assert_eq!(ingester.pending_len(), 3);
+        let (_, remaining) = ingester.peek_front().expect("remaining");
+        assert_eq!(remaining.observed_at_ms, 3_000);
     }
 }
