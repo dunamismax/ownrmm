@@ -37,10 +37,10 @@ use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGES
 use crate::metrics_maintenance::MetricsMaintenance;
 use crate::monitor_worker::{
     DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX, DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX, DEFAULT_LOCAL_ADMIN_ALLOWLIST,
-    DEFAULT_SERVICE_WATCH_RULES, DEFAULT_SITE_OFFLINE_BATCH_LIMIT, DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS,
-    DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL, DEFAULT_STALE_MONITOR_BATCH_LIMIT, DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
-    DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, HeartbeatMonitorIngester, SiteOfflineSweeper, StaleMonitorSweeper,
-    StaticLocalAdminAllowlist, StaticServiceWatchRule,
+    DEFAULT_PENDING_REBOOT_THRESHOLD_MS, DEFAULT_SERVICE_WATCH_RULES, DEFAULT_SITE_OFFLINE_BATCH_LIMIT,
+    DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS, DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL, DEFAULT_STALE_MONITOR_BATCH_LIMIT,
+    DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS, DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, HeartbeatMonitorIngester,
+    SiteOfflineSweeper, StaleMonitorSweeper, StaticLocalAdminAllowlist, StaticServiceWatchRule,
 };
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
@@ -426,10 +426,13 @@ pub struct Bounds {
     pub site_offline_batch_limit: u32,
     /// Maximum `app.x_due_offline_sites` batches drained per pass before yielding (`Q-107`: 25).
     pub site_offline_max_batches_per_pass: usize,
-    /// Maximum heartbeat monitor payloads buffered in memory before evicting the oldest (`AL-10`, `Q-108`: 10,000).
+    /// Maximum heartbeat monitor payloads buffered in memory before evicting the oldest (`AL-10`, `AL-15`, `Q-108`: 10,000).
     pub heartbeat_monitor_queue_max: usize,
-    /// Maximum queued heartbeat monitor payloads evaluated per pass before yielding (`AL-10`, `Q-108`: 256).
+    /// Maximum queued heartbeat monitor payloads evaluated per pass before yielding (`AL-10`, `AL-15`, `Q-108`: 256).
     pub heartbeat_monitor_batch_max: usize,
+    /// Continuous `heartbeat.pending_reboot = true` duration required to open a `pending_reboot` warning incident
+    /// (`AL-15`: default `259_200_000` ms = 72 hours, clamped `<= 7 days`).
+    pub pending_reboot_threshold_ms: u64,
     /// Built-in watched OS services evaluated on `inventory.services` commits (`AL-11`, `Q-109`).
     pub service_watch_rules: &'static [StaticServiceWatchRule],
     /// Built-in local administrator allowlist evaluated on `inventory.accounts` commits (`AL-13`, `D-20`).
@@ -613,6 +616,7 @@ impl Default for Bounds {
             site_offline_max_batches_per_pass: DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS,
             heartbeat_monitor_queue_max: DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX,
             heartbeat_monitor_batch_max: DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX,
+            pending_reboot_threshold_ms: DEFAULT_PENDING_REBOOT_THRESHOLD_MS,
             service_watch_rules: DEFAULT_SERVICE_WATCH_RULES,
             local_admin_allowlist: DEFAULT_LOCAL_ADMIN_ALLOWLIST,
         }
@@ -1195,6 +1199,8 @@ mod tests {
         assert_eq!(bounds.heartbeat_monitor_batch_max, 256);
         assert!(bounds.heartbeat_monitor_batch_max >= 1);
         assert!(bounds.heartbeat_monitor_queue_max >= bounds.heartbeat_monitor_batch_max);
+        assert_eq!(bounds.pending_reboot_threshold_ms, 259_200_000);
+        assert!(bounds.pending_reboot_threshold_ms <= ownrmm_policy::monitor::MAX_MONITOR_WINDOW_MS);
         assert_eq!(bounds.service_watch_rules, DEFAULT_SERVICE_WATCH_RULES);
         assert!(!bounds.service_watch_rules.is_empty());
         assert!(bounds.service_watch_rules.iter().all(|rule| {

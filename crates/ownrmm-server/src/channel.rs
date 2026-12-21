@@ -1491,14 +1491,16 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                     now_mono,
                                     &state.log,
                                 );
-                                // P2.6c, AL-10, PR-60, PR-61, PR-63: enqueue bounded `disk_space` monitor
-                                // evaluation asynchronously in O(1) off the WebSocket path so monitor
-                                // persistence never stalls `heartbeat.ack` or couples to device liveness.
-                                let _ = state.heartbeat_monitors.enqueue_disk_heartbeat(
+                                // P2.6c, AL-10, AL-15, PR-60, PR-61, PR-63: enqueue bounded heartbeat monitor
+                                // evaluations (`disk_space` + canonical `pending_reboot`) asynchronously in O(1)
+                                // off the WebSocket path so monitor persistence never stalls `heartbeat.ack` or
+                                // couples to device liveness.
+                                let _ = state.heartbeat_monitors.enqueue_heartbeat(
                                     ctx.scope.tenant().clone(),
                                     ctx.device_id.clone(),
                                     sampled_ms,
                                     &hb.disks,
+                                    hb.pending_reboot,
                                     now_mono,
                                     &state.log,
                                 );

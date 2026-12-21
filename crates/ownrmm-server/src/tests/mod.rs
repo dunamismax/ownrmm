@@ -29,6 +29,7 @@ mod metrics_maintenance;
 mod operators;
 mod output_stream;
 mod passkeys;
+mod pending_reboot_alerts;
 mod permissions;
 mod policy;
 mod policy_authoring;

@@ -1,5 +1,5 @@
 //! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-13`, `AL-14`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
+//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-13` to `AL-15`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
 //! `MT-41`, `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
@@ -14,7 +14,8 @@
 //! - [`evaluate_accounts_inventory`] wires the `AL-13` `unexpected_local_admin` monitor into `inventory.chunk`
 //!   (`accounts` section) ingestion using a short `MT-131.3` transaction and idempotent
 //!   `inventory:accounts:<generation>:<section_sha256>` replay keys (`AL-4.3`, `IN-10`).
-//! - [`HeartbeatMonitorIngester`] buffers accepted heartbeat monitor evaluations (`AL-10` `disk_space`)
+//! - [`HeartbeatMonitorIngester`] buffers accepted heartbeat monitor evaluations (`AL-10` `disk_space` and
+//!   `AL-15` `pending_reboot`, with optional `inventory.os.pending_reboot.reasons` display metadata)
 //!   in O(1) without touching PostgreSQL on the WebSocket path (`PR-61`, `PR-63`, `MT-124`), draining them
 //!   sequentially on one pool connection in `ServerMode::Active` only (`TM-56`, `Q-108`).
 //! - [`StaleMonitorSweeper`] runs sequentially in `ServerMode::Active` only (never in `ServerMode::Candidate`,
@@ -44,12 +45,13 @@ use ownrmm_db::{
 };
 use ownrmm_policy::compliance::DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES;
 use ownrmm_policy::monitor::{
-    AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, LocalAdminAllowlist, MonitorConfigError,
-    MonitorEval, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot, PlannedAlertEvent, ServiceWatchRule,
-    SiteOfflineConfig, SiteOfflineDeviceInput, UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere,
-    evaluate_defender_off, evaluate_defender_signature_age, evaluate_defender_tamper_protection,
-    evaluate_defender_unauthorized_exclusions, evaluate_disk_space, evaluate_monitor, evaluate_service_state,
-    evaluate_site_offline, evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
+    AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, LocalAdminAllowlist, MAX_MONITOR_WINDOW_MS,
+    MonitorConfigError, MonitorEval, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot,
+    PENDING_REBOOT_THRESHOLD_MS_DEFAULT, PlannedAlertEvent, ServiceWatchRule, SiteOfflineConfig,
+    SiteOfflineDeviceInput, UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere, evaluate_defender_off,
+    evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
+    evaluate_disk_space, evaluate_monitor, evaluate_pending_reboot, evaluate_service_state, evaluate_site_offline,
+    evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
 };
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
@@ -57,7 +59,7 @@ use ownrmm_proto::channel::{Disk, OsInfo};
 use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
 use ownrmm_proto::inventory::{
     AccountSource, CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, LocalAdmin,
-    ObservationStatus, OsInventory, PrincipalType,
+    ObservationStatus, OsInventory, PendingRebootReason, PrincipalType,
 };
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::policy::{
@@ -167,6 +169,9 @@ pub const DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX: usize = 10_000;
 
 /// Default maximum queued heartbeat monitor items drained per pass before yielding (`Q-108`).
 pub const DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX: usize = 256;
+
+/// Default sustained `pending_reboot` threshold (`AL-15`: 72 hours = `259_200_000 ms`).
+pub const DEFAULT_PENDING_REBOOT_THRESHOLD_MS: u64 = PENDING_REBOOT_THRESHOLD_MS_DEFAULT;
 
 /// Default periodic sweep cadence for `app.x_due_stale_monitors` (`MT-132.3`, `Q-106`: 30 seconds).
 pub const DEFAULT_STALE_MONITOR_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -1822,7 +1827,8 @@ pub async fn evaluate_accounts_inventory_with_allowlist(
 }
 
 // =========================================================================================================
-// Bounded asynchronous heartbeat monitor ingester (`AL-10` `disk_space`, `PR-60`, `PR-61`, `PR-63`, `Q-108`)
+// Bounded asynchronous heartbeat monitor ingester (`AL-10` `disk_space`, `AL-15` `pending_reboot`, `PR-60`,
+// `PR-61`, `PR-63`, `Q-108`)
 // =========================================================================================================
 
 /// Filters raw endpoint `heartbeat.disks` entries before pure `AL-10` evaluation: ignores empty mounts,
@@ -1837,16 +1843,164 @@ pub(crate) fn sanitize_heartbeat_disks(disks: &[Disk]) -> Vec<Disk> {
         .collect()
 }
 
-/// Summary of one [`HeartbeatMonitorIngester::flush_once`] pass (`AL-10`, `Q-108`).
+/// Builds the `AL-15` [`MonitorPolicyConfig`] for `pending_reboot`, applying the bounded
+/// `pending_reboot_threshold_ms` (`<= 7 days`, default `259_200_000 ms` = 72 hours) while preserving all other
+/// pinned `AL-15` defaults (`debounce_samples = 1`, `recovery_samples = 2`, `recovery_ms = 60_000`,
+/// `reopen_window_ms = 3_600_000`, `flap_window_ms = 7_200_000`, `flap_enter_transitions = 4`,
+/// `flap_clear_ms = 3_600_000`, `stale_after_ms = 86_400_000`).
+#[must_use]
+pub(crate) fn pending_reboot_policy_config(threshold_ms: u64) -> MonitorPolicyConfig {
+    let mut cfg = MonitorPolicyConfig::for_kind(MonitorKind::PendingReboot);
+    cfg.debounce_ms = threshold_ms.min(MAX_MONITOR_WINDOW_MS);
+    cfg
+}
+
+/// Extracts sorted, deduplicated `inventory.os.pending_reboot.reasons` strictly as optional display metadata
+/// for an already-failing `heartbeat.pending_reboot = true` observation (`AL-15`).
+///
+/// Never acts as a verdict source or timestamp stream: returns an empty vector whenever `os.pending_reboot`
+/// is non-`Ok`/`Partial`, has no value, or reports `required == false`.
+#[must_use]
+pub(crate) fn extract_pending_reboot_reasons(os_inv: &OsInventory) -> Vec<PendingRebootReason> {
+    if !matches!(os_inv.pending_reboot.status, ObservationStatus::Ok | ObservationStatus::Partial) {
+        return Vec::new();
+    }
+    let Some(pending) = &os_inv.pending_reboot.value else {
+        return Vec::new();
+    };
+    if !pending.required {
+        return Vec::new();
+    }
+    let mut reasons = pending.reasons.clone();
+    reasons.sort();
+    reasons.dedup();
+    reasons
+}
+
+/// Evaluates and commits `AL-15` `pending_reboot` from the canonical `heartbeat.pending_reboot` flag in one
+/// short `MT-131.3` transaction (`Tenant (8, S) -> Device (11, E) -> MonitorState (13, E) -> Alert (13, E)`).
+///
+/// Only reads stored `inventory.os.pending_reboot.reasons` (plain `SELECT`, zero extra locks) when
+/// `pending_reboot == true` so healthy `pending_reboot == false` heartbeats incur zero inventory reads and
+/// allocate zero idle `monitor_states` rows.
+#[expect(clippy::too_many_arguments, reason = "explicit AL-15 monitor inputs without hidden state")]
+async fn evaluate_and_commit_pending_reboot(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    pending_reboot: bool,
+    observed_at_ms: u64,
+    observation_key: &str,
+    config: MonitorPolicyConfig,
+    now_ms: u64,
+) -> Result<MonitorCommitResult, MonitorWorkerError> {
+    let shared = &state.0;
+    config.validate()?;
+
+    let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: device_id.clone() })?;
+    let mut tx = scope.begin(&shared.db).await?;
+
+    match tx.lock_tenant(Hold::Shared).await? {
+        Some(false) => {}
+        Some(true) | None => {
+            let _ = tx.rollback().await;
+            return Ok(MonitorCommitResult::SkippedInactive);
+        }
+    }
+
+    // MT-131.3: Place::Device (11, E) before Place::MonitorState (13, E) so revoked devices never open zombie
+    // alerts and live `site_id` is refreshed after site moves.
+    let locked = match tx.lock_devices_for_run(std::slice::from_ref(device_id)).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+    if !locked.first().is_some_and(|dev| !dev.revoked) {
+        let _ = tx.rollback().await;
+        return Ok(MonitorCommitResult::SkippedInactive);
+    }
+    let live_site_id = match tx.device(device_id).await {
+        Ok(Some(dev)) => Some(dev.site),
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return Ok(MonitorCommitResult::SkippedInactive);
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+
+    // AL-15: read `inventory.os.pending_reboot.reasons` strictly as optional display metadata when failing.
+    let reasons = if pending_reboot {
+        match tx.device_inventory_section(device_id, InventorySection::Os).await {
+            Ok(Some(Some(snapshot))) => match snapshot.payload {
+                InventorySectionData::Os(os_inv) => extract_pending_reboot_reasons(&os_inv),
+                _ => Vec::new(),
+            },
+            Ok(Some(None)) => Vec::new(),
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return Ok(MonitorCommitResult::SkippedInactive);
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err.into());
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let (dedup_key, verdict) = evaluate_pending_reboot(device_id, pending_reboot, &reasons);
+    let req = MonitorEvalRequest {
+        device_id: Some(device_id.clone()),
+        site_id: live_site_id,
+        kind: MonitorKind::PendingReboot.as_str().to_owned(),
+        dedup_key: dedup_key.clone(),
+        config,
+        observation: MonitorObservation { observed_at_ms, observation_key: Some(observation_key.to_owned()), verdict },
+        actor: MonitorEventActor::Device(device_id.clone()),
+        last_detail_override: None,
+    };
+
+    let (result, wrote) = match evaluate_monitor_in_tx_inner(&mut tx, tenant_id, &req, now_ms).await {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
+
+    if !wrote {
+        let _ = tx.rollback().await;
+        return Ok(result);
+    }
+
+    #[cfg(test)]
+    {
+        let hook = shared.monitor_commit_hook.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(&dedup_key).await;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Summary of one [`HeartbeatMonitorIngester::flush_once`] pass (`AL-10`, `AL-15`, `Q-108`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HeartbeatMonitorFlushReport {
     /// Queued heartbeat items processed (acknowledged and removed from the queue).
     pub heartbeats_processed: u64,
-    /// Per-volume monitor evaluations applied (`EvalOutcome::Applied`).
+    /// Per-monitor evaluations applied (`EvalOutcome::Applied`).
     pub evaluations_applied: u64,
-    /// Per-volume evaluations skipped because the device was revoked or its tenant was archived.
+    /// Per-monitor evaluations skipped because the device was revoked or its tenant was archived.
     pub evaluations_skipped_inactive: u64,
-    /// Per-volume evaluations ignored as stale, duplicate/out-of-order, or `NoOpinion`.
+    /// Per-monitor evaluations ignored as stale, duplicate/out-of-order, or `NoOpinion`.
     pub evaluations_ignored: u64,
     /// Non-transient errors dropped so malformed/failing items cannot head-of-line block the queue.
     pub dropped_errors: u64,
@@ -1863,11 +2017,11 @@ pub struct HeartbeatMonitorStats {
     pub dropped_overflow: u64,
     /// Heartbeat payloads completely processed by the sequential worker.
     pub processed: u64,
-    /// Per-volume evaluations applied.
+    /// Per-monitor evaluations applied.
     pub applied: u64,
-    /// Per-volume evaluations skipped due to revoked device or archived tenant.
+    /// Per-monitor evaluations skipped due to revoked device or archived tenant.
     pub skipped_inactive: u64,
-    /// Per-volume evaluations ignored (`IgnoredStale`, `DuplicateOrOutOfOrder`, `NoOpinion`).
+    /// Per-monitor evaluations ignored (`IgnoredStale`, `DuplicateOrOutOfOrder`, `NoOpinion`).
     pub ignored: u64,
     /// Transient database errors triggering exponential backoff and idempotent retry.
     pub transient_errors: u64,
@@ -1876,17 +2030,18 @@ pub struct HeartbeatMonitorStats {
 }
 
 #[derive(Clone)]
-struct QueuedDiskHeartbeat {
+struct QueuedHeartbeat {
     tenant_id: Id,
     device_id: Id,
     observed_at_ms: u64,
     observation_key: String,
-    findings: Vec<DiskSpaceFinding>,
+    disk_findings: Vec<DiskSpaceFinding>,
+    pending_reboot: Option<bool>,
 }
 
 struct QueuedHeartbeatMonitorItem {
     seq: u64,
-    payload: QueuedDiskHeartbeat,
+    payload: QueuedHeartbeat,
 }
 
 struct HeartbeatMonitorQueueState {
@@ -1894,8 +2049,8 @@ struct HeartbeatMonitorQueueState {
     items: VecDeque<QueuedHeartbeatMonitorItem>,
 }
 
-/// Process-wide bounded asynchronous queue evaluating heartbeat-driven monitors (`AL-10` `disk_space`)
-/// off the WebSocket path (`PR-61`, `PR-63`, `MT-124`, `Q-108`).
+/// Process-wide bounded asynchronous queue evaluating heartbeat-driven monitors (`AL-10` `disk_space` and
+/// `AL-15` `pending_reboot`) off the WebSocket path (`PR-61`, `PR-63`, `MT-124`, `Q-108`).
 pub struct HeartbeatMonitorIngester {
     queue_max: usize,
     batch_max: usize,
@@ -1972,37 +2127,7 @@ impl HeartbeatMonitorIngester {
         }
     }
 
-    /// Evaluates pure `AL-10` disk thresholds on sanitized `heartbeat.disks` and enqueues the per-volume
-    /// findings in O(1) without touching PostgreSQL or blocking the WebSocket channel (`PR-61`, `PR-63`).
-    ///
-    /// Returns `false` when `disks` yields zero valid volumes (e.g. empty list, zero-capacity, or NUL mounts).
-    pub fn enqueue_disk_heartbeat(
-        &self,
-        tenant_id: Id,
-        device_id: Id,
-        observed_at_ms: u64,
-        disks: &[Disk],
-        now_mono_ms: u64,
-        log: &Log,
-    ) -> bool {
-        let sanitized = sanitize_heartbeat_disks(disks);
-        if sanitized.is_empty() {
-            return false;
-        }
-        let Ok(findings) = evaluate_disk_space(&device_id, &sanitized, &self.disk_config) else {
-            return false;
-        };
-        if findings.is_empty() {
-            return false;
-        }
-
-        let payload = QueuedDiskHeartbeat {
-            tenant_id,
-            device_id,
-            observed_at_ms,
-            observation_key: format!("hb:{observed_at_ms}"),
-            findings,
-        };
+    fn push_payload(&self, payload: QueuedHeartbeat, now_mono_ms: u64, log: &Log) {
         let dropped_total = {
             let mut state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             let dropped = if state.items.len() >= self.queue_max {
@@ -2031,6 +2156,74 @@ impl HeartbeatMonitorIngester {
         }
 
         self.wake.notify_one();
+    }
+
+    /// Evaluates pure `AL-10` disk thresholds on sanitized `heartbeat.disks` and enqueues both `disk_space`
+    /// findings and the canonical `AL-15` `heartbeat.pending_reboot` flag in O(1) without touching PostgreSQL
+    /// or blocking the WebSocket channel (`PR-60`, `PR-61`, `PR-63`).
+    #[expect(clippy::too_many_arguments, reason = "O(1) heartbeat monitor enqueue takes explicit fields")]
+    pub fn enqueue_heartbeat(
+        &self,
+        tenant_id: Id,
+        device_id: Id,
+        observed_at_ms: u64,
+        disks: &[Disk],
+        pending_reboot: bool,
+        now_mono_ms: u64,
+        log: &Log,
+    ) -> bool {
+        let sanitized = sanitize_heartbeat_disks(disks);
+        let disk_findings = if sanitized.is_empty() {
+            Vec::new()
+        } else {
+            evaluate_disk_space(&device_id, &sanitized, &self.disk_config).unwrap_or_default()
+        };
+
+        let payload = QueuedHeartbeat {
+            tenant_id,
+            device_id,
+            observed_at_ms,
+            observation_key: format!("hb:{observed_at_ms}"),
+            disk_findings,
+            pending_reboot: Some(pending_reboot),
+        };
+        self.push_payload(payload, now_mono_ms, log);
+        true
+    }
+
+    /// Evaluates pure `AL-10` disk thresholds on sanitized `heartbeat.disks` and enqueues the per-volume
+    /// findings in O(1) without touching PostgreSQL or blocking the WebSocket channel (`PR-61`, `PR-63`).
+    ///
+    /// Returns `false` when `disks` yields zero valid volumes (e.g. empty list, zero-capacity, or NUL mounts).
+    pub fn enqueue_disk_heartbeat(
+        &self,
+        tenant_id: Id,
+        device_id: Id,
+        observed_at_ms: u64,
+        disks: &[Disk],
+        now_mono_ms: u64,
+        log: &Log,
+    ) -> bool {
+        let sanitized = sanitize_heartbeat_disks(disks);
+        if sanitized.is_empty() {
+            return false;
+        }
+        let Ok(disk_findings) = evaluate_disk_space(&device_id, &sanitized, &self.disk_config) else {
+            return false;
+        };
+        if disk_findings.is_empty() {
+            return false;
+        }
+
+        let payload = QueuedHeartbeat {
+            tenant_id,
+            device_id,
+            observed_at_ms,
+            observation_key: format!("hb:{observed_at_ms}"),
+            disk_findings,
+            pending_reboot: None,
+        };
+        self.push_payload(payload, now_mono_ms, log);
         true
     }
 
@@ -2043,7 +2236,7 @@ impl HeartbeatMonitorIngester {
         slot.compare_exchange(prev, stamp, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    fn peek_front(&self) -> Option<(u64, QueuedDiskHeartbeat)> {
+    fn peek_front(&self) -> Option<(u64, QueuedHeartbeat)> {
         let state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         state.items.front().map(|item| (item.seq, item.payload.clone()))
     }
@@ -2062,8 +2255,31 @@ impl HeartbeatMonitorIngester {
         self.flush_gate.lock().await
     }
 
+    fn record_non_transient_eval_error(
+        &self,
+        state: &AppState,
+        err: &MonitorWorkerError,
+        report: &mut HeartbeatMonitorFlushReport,
+    ) {
+        let kind_label = match err {
+            MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
+            MonitorWorkerError::Config(_) => "Config".to_owned(),
+            MonitorWorkerError::Entropy => "Entropy".to_owned(),
+            MonitorWorkerError::Encoding => "Encoding".to_owned(),
+        };
+        let now_mono = state.0.clock.monotonic_ms();
+        if Self::should_log_rate_limited(&self.last_error_log_ms, now_mono) {
+            state.0.log.warn(
+                "heartbeat_monitor_eval_failed",
+                &[("kind", Logged::Text(&kind_label)), ("transient", Logged::Flag(false))],
+            );
+        }
+        report.dropped_errors = report.dropped_errors.saturating_add(1);
+        self.dropped_errors_total.fetch_add(1, Ordering::Release);
+    }
+
     /// Drains up to `batch_max` queued heartbeat monitor items sequentially on one pool connection
-    /// (`MT-23`, `MT-131.3`, `AL-10`, `Q-108`).
+    /// (`MT-23`, `MT-131.3`, `AL-10`, `AL-15`, `Q-108`).
     ///
     /// Transient database errors (`ErrorKind::Unavailable`) leave the current item at the head of the queue
     /// for idempotent retry (`AL-4.3`) and return `Err`. Non-transient errors log a rate-limited warning
@@ -2076,14 +2292,16 @@ impl HeartbeatMonitorIngester {
         let _guard = self.flush_gate.lock().await;
         let mut report = HeartbeatMonitorFlushReport::default();
         let disk_policy = MonitorPolicyConfig::for_kind(MonitorKind::DiskSpace);
+        let pending_reboot_policy = pending_reboot_policy_config(state.0.bounds.pending_reboot_threshold_ms);
 
         for _ in 0..self.batch_max {
             let Some((seq, item)) = self.peek_front() else {
                 break;
             };
 
+            let mut item_skipped_inactive = false;
             let mut item_dropped_error = false;
-            for finding in &item.findings {
+            for finding in &item.disk_findings {
                 let req = MonitorEvalRequest {
                     device_id: Some(item.device_id.clone()),
                     site_id: None,
@@ -2103,6 +2321,7 @@ impl HeartbeatMonitorIngester {
                     Ok(MonitorCommitResult::SkippedInactive) => {
                         report.evaluations_skipped_inactive = report.evaluations_skipped_inactive.saturating_add(1);
                         self.skipped_inactive_total.fetch_add(1, Ordering::Release);
+                        item_skipped_inactive = true;
                         break;
                     }
                     Ok(MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. }) => {
@@ -2118,23 +2337,46 @@ impl HeartbeatMonitorIngester {
                         return Err(MonitorWorkerError::Database(err));
                     }
                     Err(err) => {
-                        let kind_label = match &err {
-                            MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
-                            MonitorWorkerError::Config(_) => "Config".to_owned(),
-                            MonitorWorkerError::Entropy => "Entropy".to_owned(),
-                            MonitorWorkerError::Encoding => "Encoding".to_owned(),
-                        };
-                        let now_mono = state.0.clock.monotonic_ms();
-                        if Self::should_log_rate_limited(&self.last_error_log_ms, now_mono) {
-                            state.0.log.warn(
-                                "heartbeat_monitor_eval_failed",
-                                &[("kind", Logged::Text(&kind_label)), ("transient", Logged::Flag(false))],
-                            );
-                        }
-                        report.dropped_errors = report.dropped_errors.saturating_add(1);
-                        self.dropped_errors_total.fetch_add(1, Ordering::Release);
+                        self.record_non_transient_eval_error(state, &err, &mut report);
                         item_dropped_error = true;
                         break;
+                    }
+                }
+            }
+
+            if !item_skipped_inactive && let Some(pending_reboot) = item.pending_reboot {
+                let now_ms = state.0.wall.now_ms();
+                match evaluate_and_commit_pending_reboot(
+                    state,
+                    &item.tenant_id,
+                    &item.device_id,
+                    pending_reboot,
+                    item.observed_at_ms,
+                    &item.observation_key,
+                    pending_reboot_policy,
+                    now_ms,
+                )
+                .await
+                {
+                    Ok(MonitorCommitResult::SkippedInactive) => {
+                        report.evaluations_skipped_inactive = report.evaluations_skipped_inactive.saturating_add(1);
+                        self.skipped_inactive_total.fetch_add(1, Ordering::Release);
+                    }
+                    Ok(MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. }) => {
+                        report.evaluations_applied = report.evaluations_applied.saturating_add(1);
+                        self.applied_total.fetch_add(1, Ordering::Release);
+                    }
+                    Ok(MonitorCommitResult::Evaluated { .. }) => {
+                        report.evaluations_ignored = report.evaluations_ignored.saturating_add(1);
+                        self.ignored_total.fetch_add(1, Ordering::Release);
+                    }
+                    Err(MonitorWorkerError::Database(err)) if err.kind() == ErrorKind::Unavailable => {
+                        self.transient_errors_total.fetch_add(1, Ordering::Release);
+                        return Err(MonitorWorkerError::Database(err));
+                    }
+                    Err(err) => {
+                        self.record_non_transient_eval_error(state, &err, &mut report);
+                        item_dropped_error = true;
                     }
                 }
             }
@@ -3427,5 +3669,84 @@ mod tests {
         assert_eq!(second.get("principal_type"), Some(&Value::Str("domain_user".to_owned())));
         assert_eq!(second.get("source"), Some(&Value::Str("active_directory".to_owned())));
         assert_eq!(second.get("sid"), Some(&Value::Str("S-1-5-21-111-222-333-2000".to_owned())));
+    }
+
+    #[test]
+    fn al_15_pending_reboot_policy_reasons_and_empty_disk_enqueue_match_spec() {
+        let cfg = pending_reboot_policy_config(DEFAULT_PENDING_REBOOT_THRESHOLD_MS);
+        assert_eq!(cfg, MonitorPolicyConfig::for_kind(MonitorKind::PendingReboot));
+        assert_eq!(cfg.debounce_samples, 1);
+        assert_eq!(cfg.debounce_ms, 259_200_000);
+        assert_eq!(cfg.recovery_samples, 2);
+        assert_eq!(cfg.recovery_ms, 60_000);
+        assert_eq!(cfg.reopen_window_ms, 3_600_000);
+        assert_eq!(cfg.flap_window_ms, 7_200_000);
+        assert_eq!(cfg.flap_enter_transitions, 4);
+        assert_eq!(cfg.flap_clear_ms, 3_600_000);
+        assert_eq!(cfg.stale_after_ms, 86_400_000);
+        assert!(cfg.validate().is_ok());
+
+        let clamped = pending_reboot_policy_config(u64::MAX);
+        assert_eq!(clamped.debounce_ms, MAX_MONITOR_WINDOW_MS);
+        assert!(clamped.validate().is_ok());
+
+        // `extract_pending_reboot_reasons`: sorts/dedups `Ok` and `Partial` when `required == true`,
+        // returns empty for `required == false` or non-`Ok`/`Partial` statuses.
+        let make_os =
+            |pending: ownrmm_proto::inventory::Observed<ownrmm_proto::inventory::PendingReboot>| OsInventory {
+                hostname: "host-01".to_owned(),
+                os: ownrmm_proto::inventory::OsDetail {
+                    family: OsFamily::Windows,
+                    name: "Windows 11".to_owned(),
+                    version: "10.0".to_owned(),
+                    display_version: Some("24H2".to_owned()),
+                    build: "26100".to_owned(),
+                    ubr: Some(1),
+                    edition: "Pro".to_owned(),
+                    arch: ownrmm_proto::encoding::Arch::X86_64,
+                },
+                activation: ownrmm_proto::inventory::Observed::not_applicable(None),
+                join: ownrmm_proto::inventory::Observed::not_applicable(None),
+                boot_time_ms: ownrmm_proto::inventory::Observed::ok(1_700_000_000_000),
+                pending_reboot: pending,
+                timezone: ownrmm_proto::channel::Timezone { iana: Some("UTC".to_owned()), utc_offset_s: 0 },
+                capabilities: BTreeMap::new(),
+            };
+        let os_ok = make_os(ownrmm_proto::inventory::Observed::ok(ownrmm_proto::inventory::PendingReboot {
+            required: true,
+            reasons: vec![
+                PendingRebootReason::WindowsUpdate,
+                PendingRebootReason::Cbs,
+                PendingRebootReason::WindowsUpdate,
+            ],
+        }));
+        assert_eq!(
+            extract_pending_reboot_reasons(&os_ok),
+            vec![PendingRebootReason::Cbs, PendingRebootReason::WindowsUpdate]
+        );
+        let os_partial = make_os(ownrmm_proto::inventory::Observed::partial(
+            ownrmm_proto::inventory::PendingReboot { required: true, reasons: vec![PendingRebootReason::FileRename] },
+            Some("one registry hive denied".to_owned()),
+        ));
+        assert_eq!(extract_pending_reboot_reasons(&os_partial), vec![PendingRebootReason::FileRename]);
+        let os_false = make_os(ownrmm_proto::inventory::Observed::ok(ownrmm_proto::inventory::PendingReboot {
+            required: false,
+            reasons: vec![PendingRebootReason::WindowsUpdate],
+        }));
+        assert!(extract_pending_reboot_reasons(&os_false).is_empty());
+        let os_unavail = make_os(ownrmm_proto::inventory::Observed::unavailable(None));
+        assert!(extract_pending_reboot_reasons(&os_unavail).is_empty());
+
+        // `enqueue_heartbeat` ALWAYS enqueues `pending_reboot` even when `disks` is empty.
+        let ingester = HeartbeatMonitorIngester::new(4, 2);
+        let (log, _) = Log::captured();
+        let tenant = Id::from_bytes([3; 16]);
+        let device = Id::from_bytes([4; 16]);
+        assert!(ingester.enqueue_heartbeat(tenant, device, 5_000, &[], true, 10, &log));
+        assert_eq!(ingester.pending_len(), 1);
+        let (_, item) = ingester.peek_front().expect("queued");
+        assert!(item.disk_findings.is_empty());
+        assert_eq!(item.pending_reboot, Some(true));
+        assert_eq!(item.observation_key, "hb:5000");
     }
 }
