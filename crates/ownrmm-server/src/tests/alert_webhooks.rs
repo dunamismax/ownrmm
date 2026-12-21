@@ -520,7 +520,7 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
                     r#"{{"name":"04 ntfy","min_severity":"info","enabled":true,"config":{{"channel":"ntfy","server_url":"https://ntfy.example.com/","topic":"ops_alerts"}},"secret":{{"channel":"ntfy","access_token":"{ntfy_token}"}}}}"#
                 ),
                 AlertChannel::Ntfy,
-                false,
+                true,
                 true,
             ),
             (

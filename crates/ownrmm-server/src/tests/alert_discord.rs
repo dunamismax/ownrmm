@@ -988,9 +988,8 @@ fn p2_6e_s2_al_37_discord_test_send_204_200_redirect_ssrf_corrupt_secret_and_oth
         }
         assert_eq!(dialer.dials(), dials_before_blocks, "corrupt/tampered secrets must dial ZERO sockets");
 
-        // 7. Verify remaining 3 channels (`ntfy`, `pushover`, `smtp`) remain `unsupported_channel` with zero dials!
+        // 7. Verify remaining 2 channels (`pushover`, `smtp`) remain `unsupported_channel` with zero dials!
         let unsupported_creates = [
-            r#"{"name":"Ntfy Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"ntfy","server_url":"https://ntfy.example.com","topic":"ops"}}"#.to_owned(),
             r#"{"name":"Pushover Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"pushover"},"secret":{"channel":"pushover","api_token":"PushoverTok123","user_key":"PushoverUser456"}}"#.to_owned(),
             r#"{"name":"SMTP Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"a@example.com","to_addresses":["b@example.com"]}}"#.to_owned(),
         ];
@@ -1009,7 +1008,7 @@ fn p2_6e_s2_al_37_discord_test_send_204_200_redirect_ssrf_corrupt_secret_and_oth
 
         // 8. Verify zero Discord webhook URL/ID/token/response-body leaks across audit & logs, and 0 delivery rows.
         let audit_entries = world.tenant_audit(&tenant, &admin).await;
-        assert!(actions(&audit_entries).iter().filter(|a| **a == "alert_route.test").count() >= 15);
+        assert!(actions(&audit_entries).iter().filter(|a| **a == "alert_route.test").count() >= 14);
         let audit_dump = format!("{audit_entries:?}");
         let post_logs = world.server.log.lines().into_iter().skip(logs_before).collect::<Vec<_>>().join("\n");
         for forbidden in [

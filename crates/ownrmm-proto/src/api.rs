@@ -4900,7 +4900,8 @@ mod tests {
         assert!(AlertChannel::Webhook.is_delivery_supported());
         assert!(AlertChannel::Discord.is_delivery_supported());
         assert!(AlertChannel::Slack.is_delivery_supported());
-        for ch in [AlertChannel::Smtp, AlertChannel::Ntfy, AlertChannel::Pushover] {
+        assert!(AlertChannel::Ntfy.is_delivery_supported());
+        for ch in [AlertChannel::Smtp, AlertChannel::Pushover] {
             assert!(!ch.is_delivery_supported(), "{ch:?} must stay disabled until its dedicated session");
         }
         assert!(!AlertChannel::Webhook.requires_secret());

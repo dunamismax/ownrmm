@@ -32,8 +32,8 @@ use ownrmm_proto::json::{self, Value as JsonValue};
 
 use crate::delivery::{
     ZeroizingSecret, format_rfc3339_utc_ms, is_safe_alert_kind, normalize_untrusted_single_line,
-    open_sealed_webhook_url, render_detail_summary_with, resolve_snapshot_view, severity_upper, state_field_value,
-    state_headline_label,
+    open_sealed_webhook_url, render_detail_summary_with, resolve_snapshot_view, sanitize_plain_text, severity_upper,
+    starts_with_www_dot, state_field_value, state_headline_label,
 };
 use crate::outbound::{
     OutboundError, OutboundErrorKind, OutboundHeader, OutboundHttpRequest, OutboundMethod, ValidatedHost,
@@ -107,11 +107,6 @@ fn parse_slack_config(config_json: &str) -> Result<(), ()> {
         return Err(());
     };
     Ok(())
-}
-
-/// Checks whether `rest` starts with ASCII case-insensitive `"www."`.
-fn starts_with_www_dot(rest: &str) -> bool {
-    rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(b"www.")
 }
 
 /// Two-stage sanitizer and entity escaper for Slack top-level `"text"` fallback (`AL-38.3`, `AL-2`, `TM-37`).
@@ -196,67 +191,7 @@ pub fn escape_slack_text(input: &str, max_units: usize, max_bytes: usize) -> Str
 /// with atomic token-boundary checkpoint truncation so raw Slack mention/link tokens never appear in wire bytes.
 #[must_use]
 pub fn sanitize_slack_plain_text(input: &str, max_units: usize, max_bytes: usize) -> String {
-    if max_units == 0 || max_bytes == 0 {
-        return String::new();
-    }
-
-    let stage1 = normalize_untrusted_single_line(input, max_bytes);
-    let cleaned = stage1.trim();
-    if cleaned.is_empty() {
-        return String::new();
-    }
-
-    let checkpoint_unit_limit = max_units.saturating_sub(3);
-    let checkpoint_byte_limit = max_bytes.saturating_sub(3);
-    let mut out = String::with_capacity(cleaned.len().min(max_bytes));
-    let mut units: usize = 0;
-    let mut bytes: usize = 0;
-    let mut checkpoint_len: usize = 0;
-    let mut www_buf = [0u8; 7];
-
-    let mut idx: usize = 0;
-    while idx < cleaned.len() {
-        let rest = &cleaned[idx..];
-        let (tok, advance): (&str, usize) = if rest.starts_with("://") {
-            (":\u{200B}//", 3)
-        } else if starts_with_www_dot(rest) {
-            www_buf[..4].copy_from_slice(&rest.as_bytes()[..4]);
-            www_buf[4..7].copy_from_slice("\u{200B}".as_bytes());
-            let s = std::str::from_utf8(&www_buf).unwrap_or("www.\u{200B}");
-            (s, 4)
-        } else {
-            let Some(ch) = rest.chars().next() else {
-                break;
-            };
-            let adv = ch.len_utf8();
-            let escaped = match ch {
-                '<' => "<\u{200B}",
-                '@' => "@\u{200B}",
-                _ => &rest[..adv],
-            };
-            (escaped, adv)
-        };
-
-        let tok_units = tok.encode_utf16().count();
-        let tok_bytes = tok.len();
-        if units.saturating_add(tok_units) > max_units || bytes.saturating_add(tok_bytes) > max_bytes {
-            out.truncate(checkpoint_len);
-            if max_units >= 3 && max_bytes >= 3 {
-                out.push_str("...");
-            }
-            return out;
-        }
-
-        out.push_str(tok);
-        units = units.saturating_add(tok_units);
-        bytes = bytes.saturating_add(tok_bytes);
-        if units <= checkpoint_unit_limit && bytes <= checkpoint_byte_limit {
-            checkpoint_len = out.len();
-        }
-        idx += advance;
-    }
-
-    out
+    sanitize_plain_text(input, max_units, max_bytes)
 }
 
 /// Formats monitor `kind` for Slack `plain_text` `header` block (`AL-38.4`).

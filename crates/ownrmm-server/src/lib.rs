@@ -70,6 +70,7 @@ pub mod log;
 pub mod metrics_ingest;
 pub mod metrics_maintenance;
 pub mod monitor_worker;
+pub mod ntfy;
 pub mod operators;
 pub mod outbound;
 pub mod password;

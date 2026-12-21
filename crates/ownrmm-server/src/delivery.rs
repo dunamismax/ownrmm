@@ -35,6 +35,7 @@ use tokio::task::JoinSet;
 use crate::discord::{DiscordPrepareError, prepare_real_discord_request, prepare_test_discord_request};
 use crate::entropy::Clock;
 use crate::log::Value as Logged;
+use crate::ntfy::{NtfyPrepareError, prepare_real_ntfy_request, prepare_test_ntfy_request};
 #[cfg(test)]
 use crate::outbound::OutboundErrorKind;
 use crate::outbound::{OutboundClient, OutboundError, OutboundHeader, OutboundHttpRequest, OutboundMethod};
@@ -154,16 +155,17 @@ pub(crate) fn wipe_json_strings(val: &mut JsonValue) {
     }
 }
 
-/// Decrypts mandatory `alert_routes.secret_sealed` (`{"webhook_url":"..."}`) into a [`ZeroizingSecret`]
-/// (`AL-31.2`, `AL-31.3`, `AL-37.2`, `AL-38.2`, `TM-34`).
+/// Decrypts `alert_routes.secret_sealed` expecting a single-key JSON object `{ "<key>": "<non-empty>" }`
+/// into a [`ZeroizingSecret`] (`AL-31.2`, `AL-31.3`, `AL-31.4`, `AL-37.2`, `AL-38.2`, `AL-39.2`, `TM-34`).
 ///
 /// Fails closed (`Err(())` -> `route_secret_unreadable`) when decryption fails, JSON is invalid, object length
-/// is not `1`, or `"webhook_url"` is missing/empty/non-string. Moves the extracted string directly into
+/// is not `1`, or `key` is missing/empty/non-string. Moves the extracted string directly into
 /// [`ZeroizingSecret`] and wipes all intermediate plaintext buffers and rejected keys/values unconditionally.
-pub(crate) fn open_sealed_webhook_url(
+pub(crate) fn open_sealed_json_string(
     sealing_keys: &SealingKeys,
     route_id: &Id,
     sealed: &Sealed,
+    key: &str,
 ) -> Result<ZeroizingSecret, ()> {
     let mut plaintext = sealing_keys.open(SealedPlace::AlertRouteSecret, route_id, sealed).map_err(|_| ())?;
     let parsed = json::parse(&plaintext, 8 * 1024);
@@ -178,8 +180,8 @@ pub(crate) fn open_sealed_webhook_url(
         wipe_json_strings(&mut parsed);
         return Err(());
     }
-    match map.remove("webhook_url") {
-        Some(JsonValue::Str(url)) if !url.is_empty() => Ok(ZeroizingSecret::from_bytes(url.into_bytes())),
+    match map.remove(key) {
+        Some(JsonValue::Str(val)) if !val.is_empty() => Ok(ZeroizingSecret::from_bytes(val.into_bytes())),
         Some(mut other) => {
             wipe_json_strings(&mut other);
             Err(())
@@ -189,6 +191,16 @@ pub(crate) fn open_sealed_webhook_url(
             Err(())
         }
     }
+}
+
+/// Decrypts mandatory `alert_routes.secret_sealed` (`{"webhook_url":"..."}`) into a [`ZeroizingSecret`]
+/// (`AL-31.2`, `AL-31.3`, `AL-37.2`, `AL-38.2`, `TM-34`).
+pub(crate) fn open_sealed_webhook_url(
+    sealing_keys: &SealingKeys,
+    route_id: &Id,
+    sealed: &Sealed,
+) -> Result<ZeroizingSecret, ()> {
+    open_sealed_json_string(sealing_keys, route_id, sealed, "webhook_url")
 }
 
 /// Maximum millisecond timestamp encodable as 4-digit-year RFC 3339 (`9999-12-31T23:59:59.999Z`, `AL-37.4`, `AL-38.4`).
@@ -240,7 +252,85 @@ pub(crate) fn normalize_untrusted_single_line(input: &str, reserve_cap: usize) -
     stage1
 }
 
-/// Returns `true` if `kind` is a safe ASCII monitor kind (`1..=64` bytes in `[a-z0-9_.-]`, `AL-37.4`, `AL-38.4`).
+/// Checks whether `rest` starts with ASCII case-insensitive `"www."`.
+#[must_use]
+pub(crate) fn starts_with_www_dot(rest: &str) -> bool {
+    rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(b"www.")
+}
+
+/// Two-stage defense-in-depth plain-text sanitizer shared by plain-text notification adapters (`AL-2`,
+/// `AL-38.3`, `AL-39.3`, `TM-37`).
+///
+/// Omits HTML entities (`&amp;`/`&lt;`/`&gt;`, which plain-text surfaces display literally) while normalizing
+/// line/tab separators, stripping control/bidi characters, and neutralizing `<` -> `<\u{200B}`, `@` -> `@\u{200B}`,
+/// `://` -> `:\u{200B}//`, and ASCII case-insensitive `www.` -> `<orig_www>.\u{200B}` with atomic token-boundary
+/// checkpoint truncation within `(max_units, max_bytes)`.
+#[must_use]
+pub(crate) fn sanitize_plain_text(input: &str, max_units: usize, max_bytes: usize) -> String {
+    if max_units == 0 || max_bytes == 0 {
+        return String::new();
+    }
+
+    let stage1 = normalize_untrusted_single_line(input, max_bytes);
+    let cleaned = stage1.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+
+    let checkpoint_unit_limit = max_units.saturating_sub(3);
+    let checkpoint_byte_limit = max_bytes.saturating_sub(3);
+    let mut out = String::with_capacity(cleaned.len().min(max_bytes));
+    let mut units: usize = 0;
+    let mut bytes: usize = 0;
+    let mut checkpoint_len: usize = 0;
+    let mut www_buf = [0u8; 7];
+
+    let mut idx: usize = 0;
+    while idx < cleaned.len() {
+        let rest = &cleaned[idx..];
+        let (tok, advance): (&str, usize) = if rest.starts_with("://") {
+            (":\u{200B}//", 3)
+        } else if starts_with_www_dot(rest) {
+            www_buf[..4].copy_from_slice(&rest.as_bytes()[..4]);
+            www_buf[4..7].copy_from_slice("\u{200B}".as_bytes());
+            let s = std::str::from_utf8(&www_buf).unwrap_or("www.\u{200B}");
+            (s, 4)
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            let adv = ch.len_utf8();
+            let escaped = match ch {
+                '<' => "<\u{200B}",
+                '@' => "@\u{200B}",
+                _ => &rest[..adv],
+            };
+            (escaped, adv)
+        };
+
+        let tok_units = tok.encode_utf16().count();
+        let tok_bytes = tok.len();
+        if units.saturating_add(tok_units) > max_units || bytes.saturating_add(tok_bytes) > max_bytes {
+            out.truncate(checkpoint_len);
+            if max_units >= 3 && max_bytes >= 3 {
+                out.push_str("...");
+            }
+            return out;
+        }
+
+        out.push_str(tok);
+        units = units.saturating_add(tok_units);
+        bytes = bytes.saturating_add(tok_bytes);
+        if units <= checkpoint_unit_limit && bytes <= checkpoint_byte_limit {
+            checkpoint_len = out.len();
+        }
+        idx += advance;
+    }
+
+    out
+}
+
+/// Returns `true` if `kind` is a safe ASCII monitor kind (`1..=64` bytes in `[a-z0-9_.-]`, `AL-37.4`, `AL-38.4`, `AL-39.3`).
 #[must_use]
 pub(crate) fn is_safe_alert_kind(kind: &str) -> bool {
     !kind.is_empty()
@@ -379,8 +469,15 @@ fn append_compact_detail_raw(val: &JsonValue, depth: usize, buf: &mut String) {
     }
 }
 
-/// Renders sorted `detail` JSON into a bounded, channel-sanitized plain-text summary (`AL-37.4`, `AL-38.4`).
-pub(crate) fn render_detail_summary_with<F>(detail: &BTreeMap<String, JsonValue>, escape_fn: F) -> String
+/// Renders sorted `detail` JSON into a bounded, channel-sanitized plain-text summary using explicit value and
+/// total output caps (`AL-37.4`, `AL-38.4`, `AL-39.4`).
+pub(crate) fn render_detail_summary_bounded<F>(
+    detail: &BTreeMap<String, JsonValue>,
+    escape_fn: F,
+    val_max_bytes: usize,
+    desc_max_units: usize,
+    desc_max_bytes: usize,
+) -> String
 where
     F: Fn(&str, usize, usize) -> String,
 {
@@ -393,14 +490,14 @@ where
         let ek = escape_fn(k, DETAIL_KEY_MAX_UNITS, DETAIL_KEY_MAX_BYTES);
         let key_display = if ek.is_empty() { "(key)" } else { ek.as_str() };
         let val_escaped = match v {
-            JsonValue::Str(s) => escape_fn(s, DETAIL_VAL_MAX_UNITS, DETAIL_VAL_MAX_BYTES),
+            JsonValue::Str(s) => escape_fn(s, DETAIL_VAL_MAX_UNITS, val_max_bytes),
             JsonValue::Null => "null".to_owned(),
             JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
             JsonValue::Int(n) => n.to_string(),
             JsonValue::Array(_) | JsonValue::Object(_) => {
                 let mut raw = String::new();
                 append_compact_detail_raw(v, 0, &mut raw);
-                escape_fn(&raw, DETAIL_VAL_MAX_UNITS, DETAIL_VAL_MAX_BYTES)
+                escape_fn(&raw, DETAIL_VAL_MAX_UNITS, val_max_bytes)
             }
         };
         let val_display = if val_escaped.is_empty() { "(empty)" } else { val_escaped.as_str() };
@@ -421,8 +518,8 @@ where
         let line_units = line.encode_utf16().count();
         let line_bytes = line.len();
         let more_after = truncated_keys || idx + 1 < lines.len();
-        let limit_units = if more_after { DETAIL_DESC_MAX_UNITS - reserve_units } else { DETAIL_DESC_MAX_UNITS };
-        let limit_bytes = if more_after { DETAIL_DESC_MAX_BYTES - reserve_bytes } else { DETAIL_DESC_MAX_BYTES };
+        let limit_units = if more_after { desc_max_units.saturating_sub(reserve_units) } else { desc_max_units };
+        let limit_bytes = if more_after { desc_max_bytes.saturating_sub(reserve_bytes) } else { desc_max_bytes };
 
         if units.saturating_add(sep_len).saturating_add(line_units) > limit_units
             || bytes.saturating_add(sep_len).saturating_add(line_bytes) > limit_bytes
@@ -443,12 +540,21 @@ where
     if truncated || truncated_keys {
         if out.is_empty() {
             out.push_str("...");
-        } else if units + reserve_units <= DETAIL_DESC_MAX_UNITS && bytes + reserve_bytes <= DETAIL_DESC_MAX_BYTES {
+        } else if units + reserve_units <= desc_max_units && bytes + reserve_bytes <= desc_max_bytes {
             out.push_str(overflow_suffix);
         }
     }
 
     if out.is_empty() { "No additional details.".to_owned() } else { out }
+}
+
+/// Renders sorted `detail` JSON into a bounded, channel-sanitized plain-text summary using default Discord/Slack
+/// caps (`AL-37.4`, `AL-38.4`).
+pub(crate) fn render_detail_summary_with<F>(detail: &BTreeMap<String, JsonValue>, escape_fn: F) -> String
+where
+    F: Fn(&str, usize, usize) -> String,
+{
+    render_detail_summary_bounded(detail, escape_fn, DETAIL_VAL_MAX_BYTES, DETAIL_DESC_MAX_UNITS, DETAIL_DESC_MAX_BYTES)
 }
 
 impl Drop for ZeroizingSecret {
@@ -939,7 +1045,40 @@ impl AlertDeliveryCoordinator {
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
-            AlertChannel::Smtp | AlertChannel::Ntfy | AlertChannel::Pushover => TestSendOutcome::Failed {
+            AlertChannel::Ntfy => {
+                let client = self.outbound();
+                let req = match prepare_test_ntfy_request(
+                    tenant_id,
+                    target,
+                    sealing_keys,
+                    now_ms,
+                    client.bounds().https_ports,
+                ) {
+                    Ok(req) => req,
+                    Err(NtfyPrepareError::InvalidConfig) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            http_status: None,
+                        });
+                    }
+                    Err(NtfyPrepareError::SecretUnreadable) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            http_status: None,
+                        });
+                    }
+                    Err(NtfyPrepareError::Outbound(err)) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::from_outbound_error(err));
+                    }
+                };
+                match client.send_http(&req).await {
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Err(err) => TestSendOutcome::from_outbound_error(err),
+                }
+            }
+            AlertChannel::Smtp | AlertChannel::Pushover => TestSendOutcome::Failed {
                 error_code: CODE_UNSUPPORTED_CHANNEL,
                 error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
                 http_status: None,
@@ -1440,7 +1579,55 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
                 .await;
             }
         },
-        AlertChannel::Smtp | AlertChannel::Ntfy | AlertChannel::Pushover => {
+        AlertChannel::Ntfy => {
+            let client = state.0.delivery.outbound();
+            match prepare_real_ntfy_request(&snapshot, &state.0.sealing_keys, client.bounds().https_ports) {
+                Ok(req) => req,
+                Err(NtfyPrepareError::InvalidConfig) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: None,
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+                Err(NtfyPrepareError::SecretUnreadable) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: None,
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+                Err(NtfyPrepareError::Outbound(err)) => {
+                    return commit_transition(
+                        &state.0,
+                        &snapshot,
+                        AlertDeliveryTransition::PermanentFailure {
+                            http_status: err.http_status,
+                            error_code: err.code(),
+                            error_summary: err.summary(),
+                            consume_attempt: true,
+                            increment_rate_deferral: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        AlertChannel::Smtp | AlertChannel::Pushover => {
             return commit_transition(
                 &state.0,
                 &snapshot,

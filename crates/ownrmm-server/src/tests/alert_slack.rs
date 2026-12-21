@@ -1000,9 +1000,8 @@ fn p2_6e_s3_al_38_slack_test_send_200_redirect_404_ssrf_corrupt_secret_and_other
         }
         assert_eq!(dialer.dials(), dials_before_blocks, "corrupt/tampered secrets/config must dial ZERO sockets");
 
-        // 6. Verify remaining 3 channels (`ntfy`, `pushover`, `smtp`) remain `unsupported_channel` with zero dials!
+        // 6. Verify remaining 2 channels (`pushover`, `smtp`) remain `unsupported_channel` with zero dials!
         let unsupported_creates = [
-            r#"{"name":"Ntfy Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"ntfy","server_url":"https://ntfy.example.com","topic":"ops"}}"#,
             r#"{"name":"Pushover Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"pushover"},"secret":{"channel":"pushover","api_token":"PushoverTok123","user_key":"PushoverUser456"}}"#,
             r#"{"name":"SMTP Unimpl","min_severity":"warning","enabled":true,"config":{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"a@example.com","to_addresses":["b@example.com"]}}"#,
         ];
@@ -1021,7 +1020,7 @@ fn p2_6e_s3_al_38_slack_test_send_200_redirect_404_ssrf_corrupt_secret_and_other
 
         // 7. Verify zero Slack webhook URL/token/host/response-body leaks across audit & logs, and 0 delivery rows.
         let audit_entries = world.tenant_audit(&tenant, &admin).await;
-        assert!(actions(&audit_entries).iter().filter(|a| **a == "alert_route.test").count() >= 19);
+        assert!(actions(&audit_entries).iter().filter(|a| **a == "alert_route.test").count() >= 18);
         let audit_dump = format!("{audit_entries:?}");
         let post_logs = world.server.log.lines().into_iter().skip(logs_before).collect::<Vec<_>>().join("\n");
         for forbidden in [

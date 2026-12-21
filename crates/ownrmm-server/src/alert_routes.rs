@@ -42,7 +42,8 @@ use crate::authz::{Condition, Facts};
 use crate::delivery::{TestSendAdmission, TestSendOutcome};
 use crate::discord::{validate_discord_username, validate_discord_webhook_url};
 use crate::entropy::{new_id, random_bytes};
-use crate::outbound::{OUTBOUND_URL_MAX_BYTES, parse_https_url, validate_target_host};
+use crate::ntfy::{validate_and_normalize_ntfy_destination, validate_ntfy_access_token};
+use crate::outbound::{parse_https_url, validate_target_host};
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::slack::validate_slack_webhook_url;
@@ -54,9 +55,6 @@ pub const ROUTE_PARAMETER: &str = "route_id";
 
 /// Maximum UTF-8 bytes allowed for a route secret string (`AL-31`).
 const ROUTE_SECRET_MAX_BYTES: usize = 512;
-
-/// Maximum ASCII bytes allowed for an ntfy topic identifier (`AL-31.4`).
-const NTFY_TOPIC_MAX_BYTES: usize = 64;
 
 /// Maximum ASCII bytes allowed for a Pushover device identifier (`AL-31.5`).
 const PUSHOVER_DEVICE_MAX_BYTES: usize = 25;
@@ -258,32 +256,8 @@ pub(crate) fn validate_and_normalize_config(
         }
         AlertRouteConfig::Slack {} => Ok(AlertRouteConfig::Slack {}),
         AlertRouteConfig::Ntfy { server_url, topic } => {
-            let parsed = parse_https_url(&server_url, https_ports).map_err(|_| Refusal::BadRequest)?;
-            if parsed.path_and_query.contains('?') {
-                return Err(Refusal::BadRequest);
-            }
-            // Reject empty/repeated slashes (`//`) and dot-segments (`.`/`..`) in path (`AL-31.4`).
-            let path = parsed.path_and_query.as_str();
-            if path.contains("//") {
-                return Err(Refusal::BadRequest);
-            }
-            for seg in path.split('/').filter(|s| !s.is_empty()) {
-                if seg == "." || seg == ".." {
-                    return Err(Refusal::BadRequest);
-                }
-            }
-            // Normalize server_url to have NO trailing `/` even for root (`AL-31.4`).
-            let normalized = server_url.strip_suffix('/').unwrap_or(&server_url).to_owned();
-            if normalized.ends_with('/') {
-                return Err(Refusal::BadRequest);
-            }
-            if !is_valid_ascii_ident(&topic, NTFY_TOPIC_MAX_BYTES, true, true) {
-                return Err(Refusal::BadRequest);
-            }
-            // Combined `{normalized}/{topic}` must fit inside `OUTBOUND_URL_MAX_BYTES` (`AL-31.4`).
-            if normalized.len().saturating_add(1).saturating_add(topic.len()) > OUTBOUND_URL_MAX_BYTES {
-                return Err(Refusal::BadRequest);
-            }
+            let (normalized, _delivery_url) = validate_and_normalize_ntfy_destination(&server_url, &topic, https_ports)
+                .map_err(|_| Refusal::BadRequest)?;
             Ok(AlertRouteConfig::Ntfy { server_url: normalized, topic })
         }
         AlertRouteConfig::Pushover { device, sound } => {
@@ -351,10 +325,7 @@ pub(crate) fn validate_secret(secret: &AlertRouteSecretInput) -> Result<(), Refu
             Ok(())
         }
         AlertRouteSecretInput::Ntfy { access_token } => {
-            if access_token.is_empty()
-                || access_token.len() > ROUTE_SECRET_MAX_BYTES
-                || !access_token.bytes().all(|b| (0x21..=0x7E).contains(&b))
-            {
+            if !validate_ntfy_access_token(access_token) {
                 return Err(Refusal::BadRequest);
             }
             Ok(())
@@ -969,6 +940,7 @@ mod tests {
         );
         for (srv, topic) in [
             ("https://ntfy.example.com/a//b", "ops"),
+            ("https://ntfy.example.com/prefix\\..", "ops"),
             ("https://ntfy.example.com/..", "ops"),
             ("https://ntfy.example.com/.", "ops"),
             ("https://ntfy.example.com?x=1", "ops"),
