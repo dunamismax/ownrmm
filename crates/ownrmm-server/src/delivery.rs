@@ -32,6 +32,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
+use crate::discord::{DiscordPrepareError, prepare_real_discord_request, prepare_test_discord_request};
 use crate::entropy::Clock;
 use crate::log::Value as Logged;
 #[cfg(test)]
@@ -102,11 +103,15 @@ const SUMMARY_TEST_SEND_RATE_LIMITED: &str = "outbound test-send rate limit exce
 const CODE_TEST_SEND_BUSY: &str = "test_send_busy";
 const SUMMARY_TEST_SEND_BUSY: &str = "outbound test-send concurrency limit reached";
 
-/// Zeroizing buffer holding a decrypted signing secret in memory (`TM-34`, `AL-30.1`).
-struct ZeroizingSecret(Vec<u8>);
+/// Zeroizing buffer holding a decrypted route secret in memory (`TM-34`, `AL-30.1`, `AL-37.2`).
+pub(crate) struct ZeroizingSecret(Vec<u8>);
 
 impl ZeroizingSecret {
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 }
@@ -547,15 +552,39 @@ impl AlertDeliveryCoordinator {
                     Err(err) => TestSendOutcome::from_outbound_error(err),
                 }
             }
-            AlertChannel::Smtp
-            | AlertChannel::Discord
-            | AlertChannel::Slack
-            | AlertChannel::Ntfy
-            | AlertChannel::Pushover => TestSendOutcome::Failed {
-                error_code: CODE_UNSUPPORTED_CHANNEL,
-                error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
-                http_status: None,
-            },
+            AlertChannel::Discord => {
+                let req = match prepare_test_discord_request(tenant_id, target, sealing_keys, now_ms) {
+                    Ok(req) => req,
+                    Err(DiscordPrepareError::InvalidConfig) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_INVALID_ROUTE_CONFIG,
+                            error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                            http_status: None,
+                        });
+                    }
+                    Err(DiscordPrepareError::SecretUnreadable) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                            error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                            error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                            http_status: None,
+                        });
+                    }
+                    Err(DiscordPrepareError::Outbound(err)) => {
+                        return TestSendAdmission::Allowed(TestSendOutcome::from_outbound_error(err));
+                    }
+                };
+                match self.outbound().send_http(&req).await {
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Err(err) => TestSendOutcome::from_outbound_error(err),
+                }
+            }
+            AlertChannel::Smtp | AlertChannel::Slack | AlertChannel::Ntfy | AlertChannel::Pushover => {
+                TestSendOutcome::Failed {
+                    error_code: CODE_UNSUPPORTED_CHANNEL,
+                    error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
+                    http_status: None,
+                }
+            }
         };
         TestSendAdmission::Allowed(outcome)
     }
@@ -614,12 +643,12 @@ fn open_webhook_signing_secret(
     let mut plaintext = sealing_keys.open(SealedPlace::AlertRouteSecret, route_id, sealed).map_err(|_| ())?;
     let parsed = json::parse(&plaintext, 8 * 1024);
     plaintext.fill(0);
-    let parsed = parsed.map_err(|_| ())?;
-    let JsonValue::Object(map) = parsed else {
+    let mut parsed = parsed.map_err(|_| ())?;
+    let JsonValue::Object(ref mut map) = parsed else {
         return Err(());
     };
-    match map.get("signing_secret") {
-        Some(JsonValue::Str(secret)) if !secret.is_empty() => Ok(ZeroizingSecret(secret.as_bytes().to_vec())),
+    match map.remove("signing_secret") {
+        Some(JsonValue::Str(secret)) if !secret.is_empty() => Ok(ZeroizingSecret::from_bytes(secret.into_bytes())),
         _ => Err(()),
     }
 }
@@ -648,6 +677,26 @@ fn parse_stored_detail_object(raw: &str) -> BTreeMap<String, JsonValue> {
     }
 }
 
+/// Effective severity and detail map selected from [`AlertDeliverySnapshot`] under `AL-30.2` / `AL-17.2`.
+pub(crate) struct ResolvedSnapshotView {
+    pub(crate) severity: AlertSeverity,
+    pub(crate) detail: BTreeMap<String, JsonValue>,
+}
+
+/// Resolves snapshot-vs-coalescing `severity` and `detail` once for all channel adapters (`AL-30.2`, `AL-17.2`).
+pub(crate) fn resolve_snapshot_view(snap: &AlertDeliverySnapshot) -> ResolvedSnapshotView {
+    let use_live_site_coalesced = snap.alert_kind == "device_offline"
+        && matches!(snap.event_kind, AlertEventKind::Opened | AlertEventKind::Reopened);
+    let severity = if use_live_site_coalesced { snap.alert_severity } else { snap.event_severity };
+    let detail = if use_live_site_coalesced {
+        parse_stored_detail_object(&snap.alert_detail_json)
+    } else {
+        let ev = parse_stored_detail_object(&snap.event_detail_json);
+        if ev.is_empty() { parse_stored_detail_object(&snap.alert_detail_json) } else { ev }
+    };
+    ResolvedSnapshotView { severity, detail }
+}
+
 /// Builds the deterministic versioned `v: 1` webhook JSON payload for a real alert event (`AL-30.2`).
 ///
 /// Obeys `AL-4.3` (retried events preserve their immutable `event_id`, `event_seq`, `event_kind`, `state`,
@@ -655,18 +704,10 @@ fn parse_stored_detail_object(raw: &str) -> BTreeMap<String, JsonValue> {
 /// `title`, `severity`, and `detail` from `app.alerts`).
 #[must_use]
 pub fn build_real_webhook_body(snap: &AlertDeliverySnapshot) -> Vec<u8> {
-    let use_live_site_coalesced = snap.alert_kind == "device_offline"
-        && matches!(snap.event_kind, AlertEventKind::Opened | AlertEventKind::Reopened);
-    let severity = if use_live_site_coalesced { snap.alert_severity } else { snap.event_severity };
-    let detail_map = if use_live_site_coalesced {
-        parse_stored_detail_object(&snap.alert_detail_json)
-    } else {
-        let ev = parse_stored_detail_object(&snap.event_detail_json);
-        if ev.is_empty() { parse_stored_detail_object(&snap.alert_detail_json) } else { ev }
-    };
+    let view = resolve_snapshot_view(snap);
 
     let mut obj = BTreeMap::new();
-    obj.insert("detail".to_owned(), JsonValue::Object(detail_map));
+    obj.insert("detail".to_owned(), JsonValue::Object(view.detail));
     obj.insert("event_id".to_owned(), JsonValue::Str(snap.alert_event_id.as_str().to_owned()));
     obj.insert("event_kind".to_owned(), JsonValue::Str(snap.event_kind.as_str().to_owned()));
     obj.insert("event_seq".to_owned(), JsonValue::Int(i64::try_from(snap.event_seq).unwrap_or(i64::MAX)));
@@ -674,7 +715,7 @@ pub fn build_real_webhook_body(snap: &AlertDeliverySnapshot) -> Vec<u8> {
     obj.insert("incident_id".to_owned(), JsonValue::Str(snap.alert_id.as_str().to_owned()));
     obj.insert("kind".to_owned(), JsonValue::Str(snap.alert_kind.clone()));
     obj.insert("occurred_ms".to_owned(), JsonValue::Int(i64::try_from(snap.event_occurred_ms).unwrap_or(i64::MAX)));
-    obj.insert("severity".to_owned(), JsonValue::Str(severity.as_str().to_owned()));
+    obj.insert("severity".to_owned(), JsonValue::Str(view.severity.as_str().to_owned()));
     obj.insert("state".to_owned(), JsonValue::Str(snap.event_state_after.as_str().to_owned()));
     obj.insert("tenant_id".to_owned(), JsonValue::Str(snap.tenant_id.as_str().to_owned()));
     obj.insert("test".to_owned(), JsonValue::Bool(false));
@@ -941,11 +982,52 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
             }
             OutboundHttpRequest { method: OutboundMethod::Post, url, headers, body, max_response_body_bytes: None }
         }
-        AlertChannel::Smtp
-        | AlertChannel::Discord
-        | AlertChannel::Slack
-        | AlertChannel::Ntfy
-        | AlertChannel::Pushover => {
+        AlertChannel::Discord => match prepare_real_discord_request(&snapshot, &state.0.sealing_keys) {
+            Ok(req) => req,
+            Err(DiscordPrepareError::InvalidConfig) => {
+                return commit_transition(
+                    &state.0,
+                    &snapshot,
+                    AlertDeliveryTransition::PermanentFailure {
+                        http_status: None,
+                        error_code: CODE_INVALID_ROUTE_CONFIG,
+                        error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                        consume_attempt: true,
+                        increment_rate_deferral: false,
+                    },
+                )
+                .await;
+            }
+            Err(DiscordPrepareError::SecretUnreadable) => {
+                return commit_transition(
+                    &state.0,
+                    &snapshot,
+                    AlertDeliveryTransition::PermanentFailure {
+                        http_status: None,
+                        error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                        error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                        consume_attempt: true,
+                        increment_rate_deferral: false,
+                    },
+                )
+                .await;
+            }
+            Err(DiscordPrepareError::Outbound(err)) => {
+                return commit_transition(
+                    &state.0,
+                    &snapshot,
+                    AlertDeliveryTransition::PermanentFailure {
+                        http_status: err.http_status,
+                        error_code: err.code(),
+                        error_summary: err.summary(),
+                        consume_attempt: true,
+                        increment_rate_deferral: false,
+                    },
+                )
+                .await;
+            }
+        },
+        AlertChannel::Smtp | AlertChannel::Slack | AlertChannel::Ntfy | AlertChannel::Pushover => {
             return commit_transition(
                 &state.0,
                 &snapshot,

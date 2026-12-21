@@ -7751,8 +7751,9 @@ mod integration {
             );
         };
 
-        // Seed one alert and one unsupported-channel route (discord, zero network I/O on test-send) so
-        // GET .../deliveries, GET .../alert-routes, GET/PATCH/POST .../test walk against real resources.
+        // Seed one alert and one unsupported-channel route (smtp with sealed password, zero network I/O on
+        // test-send) so GET .../deliveries, GET .../alert-routes, GET/PATCH/POST .../test walk against real
+        // resources without contacting any external endpoint.
         let seeded_alert = new_id().expect("alert id");
         let seeded_route = new_id().expect("route id");
         {
@@ -7798,8 +7799,7 @@ mod integration {
             .await
             .expect("seed alert");
             let keys = ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("keys");
-            let seeded_secret =
-                format!(r#"{{"webhook_url":"https://{}/{}/123456789/walktoken"}}"#, "discord.com", "api/webhooks");
+            let seeded_secret = r#"{"password":"walk-smtp-placeholder"}"#;
             let sealed = keys
                 .seal(
                     ownrmm_db::credentials::SealedPlace::AlertRouteSecret,
@@ -7811,10 +7811,10 @@ mod integration {
             tx.create_alert_route(&ownrmm_db::NewAlertRoute {
                 id: seeded_route.clone(),
                 name: "Walk Seeded Route".to_owned(),
-                channel: ownrmm_proto::alert::AlertChannel::Discord,
+                channel: ownrmm_proto::alert::AlertChannel::Smtp,
                 min_severity: ownrmm_proto::alert::AlertSeverity::Warning,
                 enabled: false,
-                config_json: "{}".to_owned(),
+                config_json: r#"{"from_address":"alerts@example.com","host":"mail.example.com","port":587,"tls_mode":"starttls","to_addresses":["ops@example.com"],"username":"mailer"}"#.to_owned(),
                 secret_sealed: Some(sealed),
                 updated_ms: now_ms,
             })

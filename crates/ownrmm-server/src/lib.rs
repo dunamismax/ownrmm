@@ -54,6 +54,7 @@ pub mod compliance;
 pub mod config;
 pub mod delivery;
 pub mod devices;
+pub mod discord;
 pub mod enroll;
 pub mod enrollment_tokens;
 pub mod entropy;

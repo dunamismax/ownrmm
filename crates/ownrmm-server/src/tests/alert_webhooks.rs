@@ -502,7 +502,7 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
                     r#"{{"name":"02 Discord","min_severity":"high","enabled":true,"config":{{"channel":"discord","username":"OwnRMM Alerts"}},"secret":{{"channel":"discord","webhook_url":"{discord_secret_url}"}}}}"#
                 ),
                 AlertChannel::Discord,
-                false,
+                true,
                 true,
             ),
             (

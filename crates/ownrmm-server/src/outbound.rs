@@ -349,6 +349,15 @@ impl OutboundHeader {
     }
 }
 
+impl Drop for OutboundHeader {
+    fn drop(&mut self) {
+        if self.secret {
+            let mut bytes = std::mem::take(&mut self.value).into_bytes();
+            bytes.fill(0);
+        }
+    }
+}
+
 impl fmt::Debug for OutboundHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.secret {
@@ -375,6 +384,14 @@ pub struct OutboundHttpRequest {
     pub body: Vec<u8>,
     /// Optional per-request response body ceiling override (clamped to [`OUTBOUND_RESPONSE_BODY_HARD_MAX`]).
     pub max_response_body_bytes: Option<usize>,
+}
+
+impl Drop for OutboundHttpRequest {
+    fn drop(&mut self) {
+        // Zeroize destination URL (may hold bearer webhook tokens, `AL-37.2`, `TM-34`).
+        let mut bytes = std::mem::take(&mut self.url).into_bytes();
+        bytes.fill(0);
+    }
 }
 
 impl fmt::Debug for OutboundHttpRequest {
@@ -474,6 +491,14 @@ pub struct ValidatedHttpsUrl {
     pub port: u16,
     /// Normalized path and optional query beginning with `/` (visible ASCII only, no `#`).
     pub path_and_query: String,
+}
+
+impl Drop for ValidatedHttpsUrl {
+    fn drop(&mut self) {
+        // Zeroize normalized path/query (may hold bearer webhook tokens, `AL-37.2`, `TM-34`).
+        let mut bytes = std::mem::take(&mut self.path_and_query).into_bytes();
+        bytes.fill(0);
+    }
 }
 
 impl fmt::Debug for ValidatedHttpsUrl {
@@ -1374,8 +1399,11 @@ impl OutboundClient {
             self.dial_checked_tls(&parsed.host, parsed.port, self.bounds.https_ports, total_deadline).await?;
 
         // 4. Write HTTP/1.1 request (`Connection: close`, validated Host, zero implicit proxies/cookies).
-        let wire_head = build_http1_request_head(req, &parsed);
-        tls.write_all_plaintext(wire_head.as_bytes(), total_deadline).await?;
+        //    Wrap serialized request head in a zeroizing guard so bearer tokens in request paths or secret
+        //    headers are wiped on normal return, `?` error returns, and shutdown cancellation (`AL-37.2`).
+        let wire_head = ZeroizingString(build_http1_request_head(req, &parsed));
+        tls.write_all_plaintext(wire_head.0.as_bytes(), total_deadline).await?;
+        drop(wire_head);
         if !req.body.is_empty() {
             tls.write_all_plaintext(&req.body, total_deadline).await?;
         }
@@ -1391,6 +1419,16 @@ impl OutboundClient {
         .await;
         tls.close_gracefully().await;
         result
+    }
+}
+
+/// Zeroizing wrapper for serialized HTTP request head buffers (`AL-37.2`, `TM-34`).
+struct ZeroizingString(String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
     }
 }
 

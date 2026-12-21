@@ -40,6 +40,7 @@ use ownrmm_proto::json::Value;
 use crate::access::Granted;
 use crate::authz::{Condition, Facts};
 use crate::delivery::{TestSendAdmission, TestSendOutcome};
+use crate::discord::{validate_discord_username, validate_discord_webhook_url};
 use crate::entropy::{new_id, random_bytes};
 use crate::outbound::{OUTBOUND_URL_MAX_BYTES, ValidatedHost, parse_https_url, validate_target_host};
 use crate::respond::{self, Refusal};
@@ -52,9 +53,6 @@ pub const ROUTE_PARAMETER: &str = "route_id";
 
 /// Maximum UTF-8 bytes allowed for a route secret string (`AL-31`).
 const ROUTE_SECRET_MAX_BYTES: usize = 512;
-
-/// Maximum UTF-8 bytes allowed for a Discord display username override (`AL-31.2`).
-const DISCORD_USERNAME_MAX_BYTES: usize = 80;
 
 /// Maximum ASCII bytes allowed for an ntfy topic identifier (`AL-31.4`).
 const NTFY_TOPIC_MAX_BYTES: usize = 64;
@@ -251,7 +249,7 @@ pub(crate) fn validate_and_normalize_config(
         }
         AlertRouteConfig::Discord { username } => {
             if let Some(ref u) = username
-                && (u.is_empty() || u.len() > DISCORD_USERNAME_MAX_BYTES || u.trim() != u || has_control_char(u))
+                && !validate_discord_username(u)
             {
                 return Err(Refusal::BadRequest);
             }
@@ -344,36 +342,7 @@ pub(crate) fn validate_secret(secret: &AlertRouteSecretInput) -> Result<(), Refu
             Ok(())
         }
         AlertRouteSecretInput::Discord { webhook_url } => {
-            let parsed = parse_https_url(webhook_url, &[443]).map_err(|_| Refusal::BadRequest)?;
-            let ValidatedHost::Dns(ref host) = parsed.host else {
-                return Err(Refusal::BadRequest);
-            };
-            if host != "discord.com" && host != "discordapp.com" {
-                return Err(Refusal::BadRequest);
-            }
-            if parsed.path_and_query.contains('?') {
-                return Err(Refusal::BadRequest);
-            }
-            let Some(rest) = parsed.path_and_query.strip_prefix("/api/webhooks/") else {
-                return Err(Refusal::BadRequest);
-            };
-            let Some((id_part, token_part)) = rest.split_once('/') else {
-                return Err(Refusal::BadRequest);
-            };
-            if token_part.contains('/') {
-                return Err(Refusal::BadRequest);
-            }
-            if id_part.is_empty() || id_part.len() > 32 || !id_part.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Refusal::BadRequest);
-            }
-            if token_part.is_empty()
-                || token_part.len() > 256
-                || token_part == "."
-                || token_part == ".."
-                || !token_part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            {
-                return Err(Refusal::BadRequest);
-            }
+            validate_discord_webhook_url(webhook_url).map_err(|_| Refusal::BadRequest)?;
             Ok(())
         }
         AlertRouteSecretInput::Slack { webhook_url } => {
@@ -931,10 +900,16 @@ mod tests {
             validate_and_normalize_config(AlertRouteConfig::Discord { username: Some("OwnRMM".to_owned()) }, &[443])
                 .is_ok()
         );
-        assert_eq!(
-            validate_and_normalize_config(AlertRouteConfig::Discord { username: Some("   ".to_owned()) }, &[443]),
-            Err(Refusal::BadRequest)
-        );
+        for bad_user in ["   ", "My Discord Bot", "Clyde", "everyone", "here", "bad```ticks", "bidi\u{202E}name"] {
+            assert_eq!(
+                validate_and_normalize_config(
+                    AlertRouteConfig::Discord { username: Some(bad_user.to_owned()) },
+                    &[443]
+                ),
+                Err(Refusal::BadRequest),
+                "discord username must reject {bad_user:?}"
+            );
+        }
         let discord_host = "discord.com";
         let discord_prefix = "api/webhooks";
         assert!(
