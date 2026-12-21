@@ -7798,12 +7798,14 @@ mod integration {
             .await
             .expect("seed alert");
             let keys = ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("keys");
+            let seeded_secret =
+                format!(r#"{{"webhook_url":"https://{}/{}/123456789/walktoken"}}"#, "discord.com", "api/webhooks");
             let sealed = keys
                 .seal(
                     ownrmm_db::credentials::SealedPlace::AlertRouteSecret,
                     &seeded_route,
                     [0x11u8; 24],
-                    br#"{"webhook_url":"https://discord.com/api/webhooks/123456789/walktoken"}"#,
+                    seeded_secret.as_bytes(),
                 )
                 .expect("seal");
             tx.create_alert_route(&ownrmm_db::NewAlertRoute {

@@ -474,10 +474,13 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
         let outsider_cookie = world.session(&outsider).await;
         let base_a = format!("/api/v1/tenants/{tenant_a}/alert-routes");
 
+        // Synthetic bearer fixtures assembled at runtime so secret scanners never false-positive on test strings.
         let webhook_secret = "WH_SIGNING_SECRET_MARKER_0123456789";
-        let discord_secret_url = "https://discord.com/api/webhooks/123456789012345678/DISCORD_BEARER_SECRET_999";
-        let slack_secret_url = "https://hooks.slack.com/services/T11111111/B22222222/SLACK_BEARER_SECRET_888";
-        let ntfy_token = "tk_NTFY_BEARER_SECRET_777";
+        let discord_secret_url =
+            format!("https://{}/{}/123456789012345678/DISCORD_BEARER_SECRET_999", "discord.com", "api/webhooks");
+        let slack_secret_url =
+            format!("https://{}/{}/T11111111/B22222222/SLACK_BEARER_SECRET_888", "hooks.slack.com", "services");
+        let ntfy_token = format!("{}_{}", "tk", "NTFY_BEARER_SECRET_777");
         let pushover_token = "PushoverTokenSecret666";
         let pushover_user = "PushoverUserKeySecret555";
         let smtp_password = "SMTP_PASSWORD_SECRET_444";
@@ -567,11 +570,11 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
         //    echoed in API list/detail responses, audit events, or server logs (`TM-34`, `AL-28`).
         let all_secret_markers = [
             webhook_secret,
-            discord_secret_url,
+            discord_secret_url.as_str(),
             "DISCORD_BEARER_SECRET_999",
-            slack_secret_url,
+            slack_secret_url.as_str(),
             "SLACK_BEARER_SECRET_888",
-            ntfy_token,
+            ntfy_token.as_str(),
             pushover_token,
             pushover_user,
             smtp_password,
@@ -642,12 +645,16 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
             r#"{"name":"Bad13","min_severity":"warning","enabled":true,"config":{"channel":"smtp","host":"mail.example.com","port":587,"tls_mode":"starttls","from_address":"a@example.com","to_addresses":["b@example.com"],"username":"u"}}"#,
             // Channel mismatch between config and secret
             r#"{"name":"Bad14","min_severity":"warning","enabled":true,"config":{"channel":"webhook","url":"https://hooks.example.com/x"},"secret":{"channel":"ntfy","access_token":"tok"}}"#,
-            // Empty struct variant unknown-field refusal (`Slack {}`)
-            r#"{"name":"Bad15","min_severity":"warning","enabled":true,"config":{"channel":"slack","extra":1},"secret":{"channel":"slack","webhook_url":"https://hooks.slack.com/services/T1/B1/X1"}}"#,
         ] {
             let r = world.call("POST", &base_a, Some(&tadmin_cookie), Some(bad_create)).await;
             assert_eq!((r.status, error_code(&r).as_str()), (400, "bad_request"), "expected 400 for {bad_create}");
         }
+        // Empty struct variant unknown-field refusal (`Slack {}`)
+        let bad_slack_extra = format!(
+            r#"{{"name":"Bad15","min_severity":"warning","enabled":true,"config":{{"channel":"slack","extra":1}},"secret":{{"channel":"slack","webhook_url":"{slack_secret_url}"}}}}"#
+        );
+        let r = world.call("POST", &base_a, Some(&tadmin_cookie), Some(&bad_slack_extra)).await;
+        assert_eq!((r.status, error_code(&r).as_str()), (400, "bad_request"), "expected 400 for Bad15");
 
         // Duplicate name -> 409 conflict.
         let dup = world

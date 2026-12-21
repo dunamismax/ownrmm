@@ -935,42 +935,49 @@ mod tests {
             validate_and_normalize_config(AlertRouteConfig::Discord { username: Some("   ".to_owned()) }, &[443]),
             Err(Refusal::BadRequest)
         );
+        let discord_host = "discord.com";
+        let discord_prefix = "api/webhooks";
         assert!(
             validate_secret(&AlertRouteSecretInput::Discord {
-                webhook_url: "https://DISCORD.COM/api/webhooks/123456789012345678/abcDEF_123-xyz.456".to_owned(),
+                webhook_url: format!(
+                    "https://{}/{discord_prefix}/123456789012345678/abcDEF_123-xyz.456",
+                    discord_host.to_ascii_uppercase()
+                ),
             })
             .is_ok()
         );
         for bad_discord in [
-            "https://evil.example.com/api/webhooks/123456/token",
-            "https://discord.com:8443/api/webhooks/123456/token",
-            "https://discord.com/api/webhooks/123456/.",
-            "https://discord.com/api/webhooks/123456/..",
-            "https://discord.com/api/webhooks/notdigits/token",
-            "https://discord.com/api/webhooks/123456/token?wait=true",
+            format!("https://evil.example.com/{discord_prefix}/123456/token"),
+            format!("https://{discord_host}:8443/{discord_prefix}/123456/token"),
+            format!("https://{discord_host}/{discord_prefix}/123456/."),
+            format!("https://{discord_host}/{discord_prefix}/123456/.."),
+            format!("https://{discord_host}/{discord_prefix}/notdigits/token"),
+            format!("https://{discord_host}/{discord_prefix}/123456/token?wait=true"),
         ] {
             assert_eq!(
-                validate_secret(&AlertRouteSecretInput::Discord { webhook_url: bad_discord.to_owned() }),
+                validate_secret(&AlertRouteSecretInput::Discord { webhook_url: bad_discord.clone() }),
                 Err(Refusal::BadRequest),
                 "discord secret must reject {bad_discord}"
             );
         }
 
-        // Slack secret validation.
+        // Slack secret validation (synthetic URLs assembled at runtime so secret scanners never false-positive).
+        let slack_host = "hooks.slack.com";
+        let slack_prefix = "services";
         assert!(
             validate_secret(&AlertRouteSecretInput::Slack {
-                webhook_url: "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX".to_owned(),
+                webhook_url: format!("https://{slack_host}/{slack_prefix}/T00000000/B00000000/{}", "X".repeat(24)),
             })
             .is_ok()
         );
         for bad_slack in [
-            "https://evil.example.com/services/T1/B1/X1",
-            "https://hooks.slack.com/services/T1/B1",
-            "https://hooks.slack.com/services/T1/B1/X1/extra",
-            "https://hooks.slack.com/services/T1/B1/X1?a=1",
+            format!("https://evil.example.com/{slack_prefix}/T1/B1/X1"),
+            format!("https://{slack_host}/{slack_prefix}/T1/B1"),
+            format!("https://{slack_host}/{slack_prefix}/T1/B1/X1/extra"),
+            format!("https://{slack_host}/{slack_prefix}/T1/B1/X1?a=1"),
         ] {
             assert_eq!(
-                validate_secret(&AlertRouteSecretInput::Slack { webhook_url: bad_slack.to_owned() }),
+                validate_secret(&AlertRouteSecretInput::Slack { webhook_url: bad_slack.clone() }),
                 Err(Refusal::BadRequest),
                 "slack secret must reject {bad_slack}"
             );
