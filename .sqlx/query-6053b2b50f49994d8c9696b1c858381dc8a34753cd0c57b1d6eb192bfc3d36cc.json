@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.sites\n             SET site_offline_lease_until = CASE\n                 WHEN $3::bigint IS NOT NULL THEN 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                 ELSE NULL\n             END\n             WHERE tenant_id = $1 AND id = $2\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6053b2b50f49994d8c9696b1c858381dc8a34753cd0c57b1d6eb192bfc3d36cc"
+}

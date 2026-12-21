@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n             SET state = 'acknowledged',\n                 acknowledged_by = $3,\n                 acknowledged_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',\n                 acknowledged_note = $5,\n                 last_event_seq = $6,\n                 last_event_id = $7,\n                 version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END\n             WHERE tenant_id = $1 AND id = $2\n             RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "334ff29afaaf9512a3ff00c203ac6234379658c26b3f8da2ac2245b9a1ce8652"
+}

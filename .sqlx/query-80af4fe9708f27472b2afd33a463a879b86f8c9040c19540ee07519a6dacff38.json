@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n                   count(*) FILTER (WHERE a.state = 'open' AND NOT a.flapping)::bigint AS \"open_count!\",\n                   count(*) FILTER (WHERE a.state = 'acknowledged' AND NOT a.flapping)::bigint AS \"acknowledged_count!\",\n                   count(*) FILTER (WHERE a.state <> 'resolved' AND a.flapping)::bigint AS \"suppressed_count!\",\n                   count(*) FILTER (WHERE a.state = 'resolved')::bigint AS \"resolved_count!\"\n               FROM app.alerts AS a\n               LEFT JOIN app.devices AS d ON d.tenant_id = a.tenant_id AND d.id = a.device_id\n               WHERE a.tenant_id = $1\n                 AND ($2::uuid IS NULL OR coalesce(a.site_id, d.site_id) = $2)\n                 AND ($3::uuid IS NULL OR a.device_id = $3)\n                 AND ($4::text IS NULL OR a.severity = $4)\n                 AND ($5::text IS NULL OR a.kind = $5)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "open_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "acknowledged_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "suppressed_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "resolved_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "80af4fe9708f27472b2afd33a463a879b86f8c9040c19540ee07519a6dacff38"
+}

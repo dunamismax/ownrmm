@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n                     SET state = 'open',\n                         severity = $3,\n                         title = $4,\n                         detail = $5::text::jsonb,\n                         occurrences = CASE WHEN occurrences < 2147483647 THEN occurrences + 1 ELSE 2147483647 END,\n                         last_seen_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                         acknowledged_by = NULL,\n                         acknowledged_at = NULL,\n                         acknowledged_note = NULL,\n                         resolved_at = NULL,\n                         resolved_reason = NULL,\n                         reopen_count = CASE WHEN reopen_count < 2147483647 THEN reopen_count + 1 ELSE 2147483647 END,\n                         last_reopened_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                         flapping = $7,\n                         flapping_since = CASE WHEN $8::bigint IS NOT NULL THEN 'epoch'::timestamptz + $8::bigint * interval '1 millisecond' ELSE NULL END,\n                         observation_stale = false,\n                         observation_stale_at = NULL,\n                         notify_due_at = COALESCE(\n                             notify_due_at,\n                             CASE WHEN $9::bigint IS NOT NULL THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' ELSE NULL END\n                         ),\n                         last_event_seq = COALESCE($10, last_event_seq),\n                         last_event_id = COALESCE($11, last_event_id),\n                         version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "570cef01e0962f5a3aee1183f9c251580bd0bfe974cc6224420775fce1c0a3cf"
+}

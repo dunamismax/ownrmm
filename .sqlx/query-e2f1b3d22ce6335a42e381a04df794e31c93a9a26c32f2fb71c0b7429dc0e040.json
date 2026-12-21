@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.site_offline_members\n                     (id, tenant_id, alert_id, site_id, device_id, offline_since, last_seen_at, recovered_at, drop_count)\n                 VALUES ($1, $2, $3, $4, $5,\n                         'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                         'epoch'::timestamptz + $7::bigint * interval '1 millisecond',\n                         NULL, 1)\n                 ON CONFLICT (tenant_id, alert_id, device_id) DO UPDATE SET\n                     recovered_at = NULL,\n                     offline_since = EXCLUDED.offline_since,\n                     last_seen_at = EXCLUDED.last_seen_at,\n                     drop_count = CASE\n                         WHEN app.site_offline_members.drop_count < 2147483647\n                         THEN app.site_offline_members.drop_count + 1\n                         ELSE 2147483647\n                     END",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e2f1b3d22ce6335a42e381a04df794e31c93a9a26c32f2fb71c0b7429dc0e040"
+}

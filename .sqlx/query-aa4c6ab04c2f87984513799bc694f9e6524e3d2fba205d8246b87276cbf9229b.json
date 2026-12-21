@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.monitor_states\n                 SET device_id = $3,\n                     site_id = $4,\n                     phase = $5,\n                     incident_epoch = $6,\n                     alert_id = $7,\n                     last_resolved_alert_id = $8,\n                     last_resolved_at = CASE WHEN $9::bigint IS NOT NULL THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' ELSE NULL END,\n                     last_resolved_reason = $10,\n                     consecutive_fail = $11,\n                     first_fail_at = CASE WHEN $12::bigint IS NOT NULL THEN 'epoch'::timestamptz + $12::bigint * interval '1 millisecond' ELSE NULL END,\n                     consecutive_ok = $13,\n                     first_ok_at = CASE WHEN $14::bigint IS NOT NULL THEN 'epoch'::timestamptz + $14::bigint * interval '1 millisecond' ELSE NULL END,\n                     flapping = $15,\n                     flapping_since = CASE WHEN $16::bigint IS NOT NULL THEN 'epoch'::timestamptz + $16::bigint * interval '1 millisecond' ELSE NULL END,\n                     flap_stable_since = CASE WHEN $17::bigint IS NOT NULL THEN 'epoch'::timestamptz + $17::bigint * interval '1 millisecond' ELSE NULL END,\n                     flap_transitions_ms = $18,\n                     last_observed_at = CASE WHEN $19::bigint IS NOT NULL THEN 'epoch'::timestamptz + $19::bigint * interval '1 millisecond' ELSE NULL END,\n                     last_observation_key = $20,\n                     last_sample_failing = $21,\n                     last_severity = $22,\n                     last_detail = $23::text::jsonb,\n                     last_owners_digest = $24,\n                     stale_due_at = CASE WHEN $25::bigint IS NOT NULL THEN 'epoch'::timestamptz + $25::bigint * interval '1 millisecond' ELSE NULL END,\n                     lease_until = CASE WHEN $26::bigint IS NOT NULL THEN 'epoch'::timestamptz + $26::bigint * interval '1 millisecond' ELSE NULL END,\n                     updated_at = 'epoch'::timestamptz + $27::bigint * interval '1 millisecond'\n                 WHERE tenant_id = $1 AND id = $2\n                 RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int4",
+        "Int8",
+        "Int4",
+        "Int8",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Int8Array",
+        "Int8",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "aa4c6ab04c2f87984513799bc694f9e6524e3d2fba205d8246b87276cbf9229b"
+}

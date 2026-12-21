@@ -199,6 +199,27 @@ impl Db {
                 AND to_regprocedure('app.x_sa_defender_compliance_summary(uuid,timestamptz,uuid,uuid)') IS NOT NULL
                 AND to_regprocedure('app.x_sa_defender_compliance_devices(uuid,timestamptz,uuid,uuid,text,text,text,text,uuid,integer)') IS NOT NULL
                 AND to_regprocedure('app.x_sa_defender_compliance_diffs(uuid,uuid[],uuid[])') IS NOT NULL
+                AND to_regclass('app.alert_events') IS NOT NULL
+                AND to_regclass('app.monitor_states') IS NOT NULL
+                AND to_regclass('app.site_offline_members') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'sites'
+                      AND a.attname = 'site_offline_lease_until' AND NOT a.attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'alerts'
+                      AND a.attname = 'delivery_watermark_seq' AND NOT a.attisdropped
+                )
+                AND to_regprocedure('app.x_due_offline_sites(integer)') IS NOT NULL
+                AND to_regprocedure('app.x_due_stale_monitors(integer)') IS NOT NULL
+                AND to_regprocedure('app.x_sa_alerts(uuid,uuid,uuid,uuid,text,text,text,text,timestamptz,uuid,integer)') IS NOT NULL
+                AND to_regprocedure('app.x_sa_alert_totals(uuid,uuid,uuid,uuid,text,text)') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

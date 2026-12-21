@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n                     SET state = 'resolved',\n                         resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                         resolved_reason = $4,\n                         flapping = false,\n                         flapping_since = NULL,\n                         observation_stale = false,\n                         observation_stale_at = NULL,\n                         notify_due_at = CASE\n                             WHEN $5 THEN NULL\n                             WHEN $6::bigint IS NOT NULL THEN COALESCE(notify_due_at, 'epoch'::timestamptz + $6::bigint * interval '1 millisecond')\n                             ELSE notify_due_at\n                         END,\n                         lease_until = CASE WHEN $5 THEN NULL ELSE lease_until END,\n                         delivery_watermark_seq = GREATEST(delivery_watermark_seq, $7),\n                         last_event_seq = COALESCE($8, last_event_seq),\n                         last_event_id = COALESCE($9, last_event_id),\n                         version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ce42997c1cea42502e7a9642d66170d273b791d4fbbf248fe3a2df10bf07cacd"
+}

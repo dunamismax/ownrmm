@@ -13,6 +13,7 @@ pub mod compliance;
 pub mod defender;
 pub mod diff;
 pub mod fold;
+pub mod monitor;
 pub mod weaken;
 
 pub use applicability::{
@@ -42,6 +43,20 @@ pub use diff::{
     tamper_protection_alert_due, version_at_least,
 };
 pub use fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
+pub use monitor::{
+    AlertMutation, DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT, DISK_CRITICAL_FREE_PERMILLE_DEFAULT,
+    DISK_WARNING_FREE_PERMILLE_DEFAULT, DiskSpaceConfig, DiskSpaceFinding, EVENT_LOG_QUIET_RECOVERY_MS_DEFAULT,
+    EVENT_LOG_STALE_AFTER_MS, EvalOutcome, EventLogRuleConfig, HEARTBEAT_STALE_AFTER_MS, INVENTORY_STALE_AFTER_MS,
+    LocalAdminAllowlist, MAX_MONITOR_WINDOW_MS, MIN_MONITOR_WINDOW_MS, MonitorConfigError, MonitorEval,
+    MonitorEvalOutput, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot, PENDING_REBOOT_STALE_AFTER_MS,
+    PENDING_REBOOT_THRESHOLD_MS_DEFAULT, PlannedAlertEvent, SITE_OFFLINE_COALESCE_MS_DEFAULT,
+    SITE_OFFLINE_SAMPLE_IDS_MAX, ServiceWatchRule, SiteOfflineConfig, SiteOfflineDeviceInput, SiteOfflineEvaluation,
+    UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere, evaluate_defender_off,
+    evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
+    evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor, evaluate_pending_reboot,
+    evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline, evaluate_unexpected_local_admins,
+    expire_stale_monitor, parse_windows_domain_rid,
+};
 pub use weaken::{
     DeviceComparison, DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind,
     WeakeningPass, WeakeningReport, compare_defender_device, compare_defender_device_with_builtins,

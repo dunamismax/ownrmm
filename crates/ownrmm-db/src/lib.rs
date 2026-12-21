@@ -11,6 +11,7 @@
 //! how each secret is made, kept and checked. No function here reads the clock or makes an identifier: the
 //! caller passes both in, so every test is deterministic.
 
+mod alerts;
 mod audit;
 mod authority;
 mod compliance;
@@ -42,6 +43,11 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+pub use alerts::{
+    ALERT_EVENTS_INLINE_MAX, ALERTS_PAGE_MAX, AcknowledgeOutcome, AlertEventWrite, AlertTransitionWrite,
+    MonitorStateRecord, MonitorStateWrite, SITE_OFFLINE_MEMBERS_PAGE_MAX, SiteOfflineDeviceRow,
+    SiteOfflineMemberUpsert, TenantAlertFilter,
+};
 pub use audit::{AuditRecord, ChainHead};
 pub use authority::{Hold, LockedSession, Renewable};
 pub use compliance::{

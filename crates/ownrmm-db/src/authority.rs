@@ -103,9 +103,12 @@ pub(crate) enum Place {
     CompiledPolicy,
     /// 13: a device's policy compliance and report rows (`device_policy_reports`, `compliance`, MT-95, MT-114).
     Compliance,
-    /// 13: an alert of a tenant (PR-160, MT-105, MT-114; last among place-13 variants so compliance/report
-    /// transactions can upsert alerts after `Compliance`).
+    /// 13: a monitor evaluation state row (`monitor_states`, MT-95, MT-131).
+    MonitorState,
+    /// 13: an alert of a tenant (PR-160, MT-105, MT-114, MT-131; after `Compliance` and `MonitorState`).
     Alert,
+    /// 13: a site-grouped offline device membership row (`site_offline_members`, MT-95, MT-131; after `Alert`).
+    SiteOfflineMember,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
     /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
@@ -167,7 +170,9 @@ impl Held {
             | Place::Site
             | Place::Tag
             | Place::DeviceTag
+            | Place::MonitorState
             | Place::Alert
+            | Place::SiteOfflineMember
             | Place::TenantScript
             | Place::TenantScriptVersion
             | Place::DeviceInventory

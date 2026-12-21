@@ -15,6 +15,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::alert::{
+    ACK_NOTE_MAX_BYTES, AlertActorKind, AlertCursor, AlertEffectiveStatus, AlertEventKind, AlertResolvedReason,
+    AlertSeverity, AlertState, MonitorKind, SiteOfflineMemberCursor, is_valid_alert_kind, validate_ack_note,
+};
 pub use crate::channel::{Capability, PolicyRefusal, Timezone};
 pub use crate::encoding::{Arch, OsFamily};
 use crate::encoding::{Id, Sha256Hex};
@@ -3178,6 +3182,232 @@ pub struct DeviceDefenderComplianceDetail {
     pub settings: Vec<DeviceComplianceSettingDetail>,
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Incident tracking and alerts (`docs/spec/alerting.md`, `AL-19`, `AL-20`, `MT-133`, `MT-134`, `P2.6c`)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Status rollup counts returned alongside an alert listing (`AL-19`, `MT-133`).
+///
+/// Scoped by `(tenant_id, site_id, device_id, severity, kind)` independent of `state`/`status` filter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertStatusCounts {
+    /// Active, unacknowledged, non-flapping incidents (`effective_status == open`).
+    pub open: u64,
+    /// Active, acknowledged, non-flapping incidents (`effective_status == acknowledged`).
+    pub acknowledged: u64,
+    /// Active incidents suppressed while flapping (`effective_status == suppressed`).
+    pub suppressed: u64,
+    /// Resolved incidents (`effective_status == resolved`).
+    pub resolved: u64,
+}
+
+/// Summary row for one incident in fleet or tenant alert listings (`AL-19`, `MT-133`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertSummary {
+    /// Incident identifier (`app.alerts.id`, `AL-4`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Owning tenant identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub tenant_id: Id,
+    /// Owning tenant display name.
+    pub tenant_name: String,
+    /// Associated site identifier (always set for `device_offline`, set from device's site for device alerts).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub site_id: Option<Id>,
+    /// Associated site display name, if any.
+    pub site_name: Option<String>,
+    /// Associated device identifier (`null` for site-grouped `device_offline` incidents).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub device_id: Option<Id>,
+    /// Untrusted endpoint-reported hostname, if device-scoped and known (`AL-2`, `PR-66`).
+    pub device_hostname: Option<String>,
+    /// Machine-readable incident kind (`disk_space`, `device_offline`, `duplicate_identity`, etc.).
+    pub kind: String,
+    /// Incident severity (`info`, `warning`, `high`, `critical`).
+    pub severity: AlertSeverity,
+    /// Persisted lifecycle state (`open`, `acknowledged`, `resolved`).
+    pub state: AlertState,
+    /// Operator-facing derived status combining `state` and `flapping` (`AL-5`).
+    pub effective_status: AlertEffectiveStatus,
+    /// Whether outbound transition notifications are currently suppressed due to flapping (`AL-7`).
+    pub flapping: bool,
+    /// Server timestamp (ms) when flapping suppression began, if `flapping == true`.
+    pub flapping_since_ms: Option<u64>,
+    /// Whether fresh monitor observations stopped arriving past `stale_after_ms` (`Q-50`, `AL-8`).
+    pub observation_stale: bool,
+    /// Server timestamp (ms) when `observation_stale` was set, if `true`.
+    pub observation_stale_ms: Option<u64>,
+    /// Short human-readable title (untrusted endpoint text escaped on display, `AL-2`).
+    pub title: String,
+    /// Deduplicated occurrence count (`>= 1`, saturating at `i32::MAX`).
+    pub occurrences: u32,
+    /// Number of times this incident reopened in place within `reopen_window_ms` (`AL-6.3`).
+    pub reopen_count: u32,
+    /// Server timestamp (ms) when this incident first opened.
+    pub opened_ms: u64,
+    /// Server timestamp (ms) of the latest failing observation.
+    pub last_seen_ms: u64,
+    /// Operator who acknowledged this incident, if any.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub acknowledged_by: Option<Id>,
+    /// Server timestamp (ms) when this incident was acknowledged, if any.
+    pub acknowledged_ms: Option<u64>,
+    /// Server timestamp (ms) when this incident resolved, if `state == resolved`.
+    pub resolved_ms: Option<u64>,
+    /// Machine-readable resolution reason, if known.
+    pub resolved_reason: Option<AlertResolvedReason>,
+    /// Latest immutable event identifier (`AL-4`), if any event has been recorded.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub last_event_id: Option<Id>,
+    /// Latest immutable event sequence number (`0` for legacy pre-`0014` rows with no event yet).
+    pub last_event_seq: u64,
+    /// Monotonic lifecycle revision bumped on every transition (`>= 1`, `AL-5`).
+    pub version: u64,
+    /// Active (`recovered_at IS NULL`) offline device count for `device_offline` incidents (`0` otherwise).
+    pub offline_member_count: u64,
+}
+
+/// One immutable incident transition row from `app.alert_events` (`AL-1`, `AL-4`, `AL-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertEventInfo {
+    /// Deterministic, restart-stable event identifier (`AL-4`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Parent incident identifier (`app.alerts.id`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub alert_id: Id,
+    /// Strictly sequential per-incident event sequence (`>= 1`).
+    pub seq: u64,
+    /// Transition kind.
+    pub event_kind: AlertEventKind,
+    /// Incident lifecycle state immediately after this transition.
+    pub state_after: AlertState,
+    /// Incident severity at this transition.
+    pub severity: AlertSeverity,
+    /// Whether the incident was flapping immediately after this transition.
+    pub flapping: bool,
+    /// Whether outbound notification was suppressed by flapping/coalescing.
+    pub suppressed: bool,
+    /// Actor category that caused this transition.
+    pub actor_kind: AlertActorKind,
+    /// Actor identifier (`null` iff `actor_kind == system`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub actor_id: Option<Id>,
+    /// Structured transition metadata (untrusted strings rendered strictly as text, `AL-2`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub detail: serde_json::Value,
+    /// Server timestamp (ms) when this transition occurred.
+    pub occurred_ms: u64,
+    /// Whether this transition is eligible for outbound notification delivery (`P2.6d`, `P2.6e`).
+    pub notify_eligible: bool,
+}
+
+/// One device belonging to a site-grouped `device_offline` incident (`AL-17`, `AL-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SiteOfflineMemberInfo {
+    /// Affected device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Untrusted endpoint-reported hostname, if known (`PR-66`).
+    pub hostname: Option<String>,
+    /// Site identifier at which connectivity was lost.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Server timestamp (ms) when this device was marked offline on this incident.
+    pub offline_since_ms: u64,
+    /// Device's `last_seen_at` timestamp (ms) when it dropped offline.
+    pub last_seen_ms: u64,
+    /// Server timestamp (ms) when this device recovered (`null` while still offline).
+    pub recovered_ms: Option<u64>,
+    /// Number of times this device dropped during this incident lifecycle (`>= 1`).
+    pub drop_count: u32,
+}
+
+/// Response body for `GET /api/v1/fleet/alerts` and `GET /api/v1/tenants/{tenant_id}/alerts` (`AL-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertListResponse {
+    /// Page of incidents ordered by `(opened_ms DESC, id DESC)`.
+    pub alerts: Vec<AlertSummary>,
+    /// Validated `<opened_ms>:<uuid>` cursor for the next page, if more rows exist.
+    pub next_cursor: Option<String>,
+    /// Exact status rollup counts for the non-state filters.
+    pub totals: AlertStatusCounts,
+}
+
+/// Response body for `GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}` (`AL-19`, `AL-20`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertDetailResponse {
+    /// Incident summary fields.
+    pub alert: AlertSummary,
+    /// Canonical structured detail object (`app.alerts.detail`, untrusted endpoint strings escaped on display).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub detail: serde_json::Value,
+    /// Operator acknowledgement note, if provided (`AL-9`).
+    pub acknowledged_note: Option<String>,
+    /// Immutable transition history ordered by `seq DESC` (up to `100` inline).
+    pub events: Vec<AlertEventInfo>,
+    /// `true` when more than `100` events exist for this incident.
+    pub events_truncated: bool,
+    /// Affected devices for `device_offline` incidents (active first, then `offline_since DESC, device_id ASC`,
+    /// up to `200` inline; empty for non-site-grouped alerts).
+    pub offline_members: Vec<SiteOfflineMemberInfo>,
+    /// `true` when more than `200` offline members exist (fetch full set via `/members`).
+    pub offline_members_truncated: bool,
+}
+
+/// Response body for `GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}/members` (`AL-19`, `AL-20`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SiteOfflineMembersPage {
+    /// Page of site-offline members ordered active first, then `offline_since DESC, device_id ASC`.
+    pub members: Vec<SiteOfflineMemberInfo>,
+    /// Validated `<0|1>:<offline_since_ms>:<device_id>` cursor for the next page, if more rows exist.
+    pub next_cursor: Option<String>,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/alerts/{alert_id}/acknowledge` (`AL-9`, `AL-19`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeAlertRequest {
+    /// Optional operator note (`1..=512` UTF-8 bytes when present; empty string rejected `400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub note: Option<String>,
+}
+
+impl AcknowledgeAlertRequest {
+    /// Validates the acknowledgement request (`AL-9`).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::DecodeError::Invalid`] if `note` is present and empty, exceeds 512 bytes, or contains NUL /
+    /// disallowed control characters.
+    pub fn validate(&self) -> Result<(), crate::DecodeError> {
+        if let Some(note) = &self.note {
+            validate_ack_note(note)?;
+        }
+        Ok(())
+    }
+}
+
+/// Response body for `POST /api/v1/tenants/{tenant_id}/alerts/{alert_id}/acknowledge` (`AL-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AcknowledgeAlertResponse {
+    /// Updated incident summary (`state == acknowledged`).
+    pub alert: AlertSummary,
+    /// Newly recorded immutable `acknowledged` event with its stable `event_id`.
+    pub event: AlertEventInfo,
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -3392,6 +3622,22 @@ pub fn typescript() -> String {
         DefenderComplianceMatrixResponse::decl(&config),
         DeviceComplianceSettingDetail::decl(&config),
         DeviceDefenderComplianceDetail::decl(&config),
+        AlertSeverity::decl(&config),
+        AlertState::decl(&config),
+        AlertEffectiveStatus::decl(&config),
+        AlertEventKind::decl(&config),
+        AlertResolvedReason::decl(&config),
+        AlertActorKind::decl(&config),
+        MonitorKind::decl(&config),
+        AlertStatusCounts::decl(&config),
+        AlertSummary::decl(&config),
+        AlertEventInfo::decl(&config),
+        SiteOfflineMemberInfo::decl(&config),
+        AlertListResponse::decl(&config),
+        AlertDetailResponse::decl(&config),
+        SiteOfflineMembersPage::decl(&config),
+        AcknowledgeAlertRequest::decl(&config),
+        AcknowledgeAlertResponse::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\

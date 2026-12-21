@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.alerts\n                         (id, tenant_id, site_id, device_id, kind, severity, dedup_key, state, title, detail,\n                          occurrences, opened_at, last_seen_at, notify_due_at,\n                          flapping, flapping_since, last_event_seq, last_event_id, delivery_watermark_seq, version)\n                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', $8, $9::text::jsonb,\n                             1,\n                             'epoch'::timestamptz + $10::bigint * interval '1 millisecond',\n                             'epoch'::timestamptz + $10::bigint * interval '1 millisecond',\n                             CASE WHEN $11::bigint IS NOT NULL THEN 'epoch'::timestamptz + $11::bigint * interval '1 millisecond' ELSE NULL END,\n                             $12,\n                             CASE WHEN $13::bigint IS NOT NULL THEN 'epoch'::timestamptz + $13::bigint * interval '1 millisecond' ELSE NULL END,\n                             $14, $15, 0, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c532cbe510742cce38991ead99a9758c74eb17e1011b12af00fdd74484d140b0"
+}

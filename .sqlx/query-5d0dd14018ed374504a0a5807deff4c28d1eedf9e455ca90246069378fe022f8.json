@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                 SELECT m.id\n                 FROM app.monitor_states AS m\n                 WHERE m.tenant_id = $1 AND m.device_id = $2\n                 ORDER BY m.id ASC\n                 FOR NO KEY UPDATE OF m\n             )\n             UPDATE app.monitor_states AS m\n             SET phase = 'healthy',\n                 alert_id = NULL,\n                 last_resolved_alert_id = COALESCE(m.alert_id, m.last_resolved_alert_id),\n                 last_resolved_at = CASE\n                     WHEN m.alert_id IS NOT NULL THEN 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                     ELSE m.last_resolved_at\n                 END,\n                 last_resolved_reason = CASE\n                     WHEN m.alert_id IS NOT NULL THEN 'device_revoked'\n                     ELSE m.last_resolved_reason\n                 END,\n                 consecutive_fail = 0,\n                 first_fail_at = NULL,\n                 consecutive_ok = 0,\n                 first_ok_at = NULL,\n                 flapping = false,\n                 flapping_since = NULL,\n                 flap_stable_since = NULL,\n                 stale_due_at = NULL,\n                 lease_until = NULL,\n                 updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n             FROM targets\n             WHERE m.tenant_id = $1 AND m.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5d0dd14018ed374504a0a5807deff4c28d1eedf9e455ca90246069378fe022f8"
+}

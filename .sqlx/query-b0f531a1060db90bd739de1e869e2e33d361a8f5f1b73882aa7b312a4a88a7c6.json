@@ -1,0 +1,215 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\",\n                      tenant_id AS \"tenant_id!\",\n                      tenant_name AS \"tenant_name!\",\n                      site_id,\n                      site_name,\n                      device_id,\n                      device_hostname,\n                      kind AS \"kind!\",\n                      severity AS \"severity!\",\n                      state AS \"state!\",\n                      flapping AS \"flapping!\",\n                      (extract(epoch FROM flapping_since) * 1000)::bigint AS flapping_since_ms,\n                      observation_stale AS \"observation_stale!\",\n                      (extract(epoch FROM observation_stale_at) * 1000)::bigint AS observation_stale_ms,\n                      title AS \"title!\",\n                      occurrences AS \"occurrences!\",\n                      reopen_count AS \"reopen_count!\",\n                      (extract(epoch FROM opened_at) * 1000)::bigint AS \"opened_ms!\",\n                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS \"last_seen_ms!\",\n                      acknowledged_by,\n                      (extract(epoch FROM acknowledged_at) * 1000)::bigint AS acknowledged_ms,\n                      (extract(epoch FROM resolved_at) * 1000)::bigint AS resolved_ms,\n                      resolved_reason,\n                      last_event_id,\n                      last_event_seq AS \"last_event_seq!\",\n                      version AS \"version!\",\n                      offline_member_count AS \"offline_member_count!\"\n               FROM app.x_sa_alerts(\n                   $1, $2, $3, $4, $5, $6, $7, $8,\n                   CASE\n                       WHEN $9::bigint IS NULL THEN NULL\n                       ELSE 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'\n                   END,\n                   $10, $11\n               )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "tenant_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "site_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "device_hostname",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "severity!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "flapping!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "flapping_since_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "observation_stale!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "observation_stale_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "title!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "occurrences!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "reopen_count!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "opened_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "last_seen_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "acknowledged_by",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "acknowledged_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "resolved_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "resolved_reason",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "last_event_id",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "last_event_seq!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "version!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 26,
+        "name": "offline_member_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b0f531a1060db90bd739de1e869e2e33d361a8f5f1b73882aa7b312a4a88a7c6"
+}

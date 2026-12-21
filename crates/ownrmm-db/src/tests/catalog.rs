@@ -411,6 +411,25 @@ fn mt_78_the_web_role_cannot_rewrite_the_audit_log_run_ddl_or_become_the_owner()
             denied(super::in_tenant(&mut web, Some(&tenant), statement).await, statement);
         }
 
+        // MT-20, MT-130: alert_events is append-only (SELECT, INSERT only; no UPDATE/DELETE/TRUNCATE).
+        for statement in [
+            "UPDATE app.alert_events SET event_kind = 'edited'",
+            "DELETE FROM app.alert_events",
+            "TRUNCATE app.alert_events",
+        ] {
+            denied(exec(&mut web, statement).await, statement);
+            denied(super::in_tenant(&mut web, Some(&tenant), statement).await, statement);
+        }
+        let alert_event_grants = count(
+            &mut admin,
+            &format!(
+                "SELECT count(*) FROM unnest(ARRAY['SELECT', 'INSERT']) AS p
+                 WHERE has_table_privilege('{name}_web', 'app.alert_events', p)"
+            ),
+        )
+        .await;
+        assert_eq!(alert_event_grants, 2);
+
         // MT-21: no DDL in schema app, of any kind.
         for statement in [
             "CREATE TABLE app.sneaky (id uuid)",

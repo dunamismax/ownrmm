@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n                     SET severity = $3,\n                         title = COALESCE($4, title),\n                         detail = CASE WHEN $5::text IS NOT NULL THEN $5::text::jsonb ELSE detail END,\n                         occurrences = CASE\n                             WHEN $6 AND occurrences < 2147483647 THEN occurrences + 1\n                             ELSE occurrences\n                         END,\n                         last_seen_at = CASE\n                             WHEN $6 THEN 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'\n                             ELSE last_seen_at\n                         END,\n                         flapping = $8,\n                         flapping_since = CASE WHEN $9::bigint IS NOT NULL THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' ELSE NULL END,\n                         observation_stale = $10,\n                         observation_stale_at = CASE WHEN $11::bigint IS NOT NULL THEN 'epoch'::timestamptz + $11::bigint * interval '1 millisecond' ELSE NULL END,\n                         notify_due_at = CASE\n                             WHEN $12::bigint IS NOT NULL THEN COALESCE(notify_due_at, 'epoch'::timestamptz + $12::bigint * interval '1 millisecond')\n                             ELSE notify_due_at\n                         END,\n                         last_event_seq = COALESCE($13, last_event_seq),\n                         last_event_id = COALESCE($14, last_event_id),\n                         version = CASE\n                             WHEN $15 AND version < 9007199254740991 THEN version + 1\n                             ELSE version\n                         END\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int8",
+        "Bool",
+        "Int8",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "943f55efbae4ba6265e68c2a4ab3f4bb8d30748156b60192e8b1e95fa291cb26"
+}

@@ -6,7 +6,11 @@
 
 use std::collections::BTreeMap;
 
-use ownrmm_proto::api::{ComplianceRollupCounts, ComplianceStaleReason, ComplianceStatus, ComplianceUnknownReason};
+use ownrmm_proto::alert::{AlertCursor, AlertEffectiveStatus, AlertSeverity, AlertState};
+use ownrmm_proto::api::{
+    AlertListResponse, AlertStatusCounts, ComplianceRollupCounts, ComplianceStaleReason, ComplianceStatus,
+    ComplianceUnknownReason,
+};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
@@ -16,6 +20,7 @@ use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, PolicyOw
 use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
 
+use crate::alerts::{ALERTS_PAGE_MAX, build_alert_summary};
 use crate::audit::AuditRecord;
 use crate::authority::{Hold, Place};
 use crate::compliance::{
@@ -235,6 +240,38 @@ pub async fn due_job_expiry(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> 
 pub async fn due_alert_delivery(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
     let rows = sqlx::query!(
         r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_alert_delivery($1)"#,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
+/// MT-41, MT-132.2: claims up to `limit` (clamped `0..=500`) non-archived sites with pending device-offline
+/// drops, recoveries, or zero-member/flapping reconciliation.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_offline_sites(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_offline_sites($1)"#,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
+/// MT-41, MT-132.3: claims up to `limit` (clamped `0..=500`) non-archived `monitor_states` rows whose
+/// `stale_due_at <= now()`.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_stale_monitors(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_stale_monitors($1)"#,
         sweep_limit(limit)
     )
     .fetch_all(&db.pool)
@@ -549,6 +586,29 @@ pub struct SaComplianceMatrixResult {
     pub devices: Vec<ComplianceDeviceRow>,
     /// Differing `app.compliance` rows for `devices`.
     pub diffs: Vec<ComplianceDiffRow>,
+}
+
+/// Query parameters for [`PlatformTx::sa_list_alerts`] (`AL-19`, `MT-133`, `MT-134`).
+#[derive(Debug, Clone, Default)]
+pub struct SaAlertsQuery<'a> {
+    /// Optional tenant filter (`None` for all active tenants).
+    pub tenant_id: Option<&'a Id>,
+    /// Optional site filter.
+    pub site_id: Option<&'a Id>,
+    /// Optional device filter.
+    pub device_id: Option<&'a Id>,
+    /// Optional lifecycle state filter (`open | acknowledged | resolved`).
+    pub state: Option<AlertState>,
+    /// Optional derived effective status filter (`open | acknowledged | suppressed | resolved`).
+    pub status: Option<AlertEffectiveStatus>,
+    /// Optional severity filter.
+    pub severity: Option<AlertSeverity>,
+    /// Optional exact kind filter.
+    pub kind: Option<&'a str>,
+    /// Keyset cursor (`(opened_at, id) < (opened_ms, alert_id)`).
+    pub after: Option<&'a AlertCursor>,
+    /// Page size (`1..=200`, clamped to [`ALERTS_PAGE_MAX`]).
+    pub limit: u32,
 }
 
 impl PlatformTx {
@@ -997,6 +1057,168 @@ impl PlatformTx {
             devices,
             diffs,
         }))
+    }
+
+    /// MT-44, MT-94, MT-95, MT-133, MT-134: `super_admin` cross-tenant alert list over active (non-archived)
+    /// tenants, ordered by `(opened_at DESC, id DESC)` with exact effective-status totals.
+    ///
+    /// Validates active `super_admin` and explicit `(tenant_id, site_id, device_id)` scope first via
+    /// `app.x_sa_alert_totals`: returns `Ok(None)` on `P0002` (recording zero `sa_view_uses` and zero
+    /// `super_admin.view` audit entries per `MT-94`). On success, records `sa_view_uses` (`view = "alerts"`)
+    /// once at place 7 and fetches one paginated slice via `app.x_sa_alerts`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Denied`] when not an active `super_admin`, or another DB error.
+    pub async fn sa_list_alerts(
+        &mut self,
+        view: &SuperAdminView,
+        query: &SaAlertsQuery<'_>,
+        now_ms: u64,
+    ) -> Result<Option<AlertListResponse>, Error> {
+        let operator_uuid = convert::uuid(&view.operator)?;
+        let session_uuid = convert::uuid(&view.session)?;
+        self.held.require_exclusive(Place::Operator, operator_uuid)?;
+        self.held.require_exclusive(Place::Session, session_uuid)?;
+
+        let tenant_uuid = query.tenant_id.map(convert::uuid).transpose()?;
+        let site_uuid = query.site_id.map(convert::uuid).transpose()?;
+        let device_uuid = query.device_id.map(convert::uuid).transpose()?;
+        let state_str = query.state.map(AlertState::as_str);
+        let status_str = query.status.map(AlertEffectiveStatus::as_str);
+        let severity_str = query.severity.map(AlertSeverity::as_str);
+        let after_ms = query.after.map(|c| convert::ms(c.opened_ms)).transpose()?;
+        let after_id = query.after.map(|c| convert::uuid(&c.id)).transpose()?;
+        let page_size = query.limit.clamp(1, ALERTS_PAGE_MAX);
+        let fetch_limit = i32::try_from(page_size.saturating_add(1)).unwrap_or(201);
+
+        let totals_row = match sqlx::query!(
+            r#"SELECT open_count AS "open_count!",
+                      acknowledged_count AS "acknowledged_count!",
+                      suppressed_count AS "suppressed_count!",
+                      resolved_count AS "resolved_count!"
+               FROM app.x_sa_alert_totals($1, $2, $3, $4, $5, $6)"#,
+            operator_uuid,
+            tenant_uuid,
+            site_uuid,
+            device_uuid,
+            severity_str,
+            query.kind,
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                let mapped = Error::from(err);
+                if mapped.sqlstate() == Some("P0002") {
+                    return Ok(None);
+                }
+                return Err(mapped);
+            }
+        };
+
+        // Record `sa_view_uses` strictly after active `super_admin` and scope checks succeed (MT-94, MT-133).
+        self.held.take(Place::SaViewUse, session_uuid, Hold::Exclusive)?;
+        self.note_view_use(view, "alerts", now_ms).await?;
+
+        let rows = sqlx::query!(
+            r#"SELECT id AS "id!",
+                      tenant_id AS "tenant_id!",
+                      tenant_name AS "tenant_name!",
+                      site_id,
+                      site_name,
+                      device_id,
+                      device_hostname,
+                      kind AS "kind!",
+                      severity AS "severity!",
+                      state AS "state!",
+                      flapping AS "flapping!",
+                      (extract(epoch FROM flapping_since) * 1000)::bigint AS flapping_since_ms,
+                      observation_stale AS "observation_stale!",
+                      (extract(epoch FROM observation_stale_at) * 1000)::bigint AS observation_stale_ms,
+                      title AS "title!",
+                      occurrences AS "occurrences!",
+                      reopen_count AS "reopen_count!",
+                      (extract(epoch FROM opened_at) * 1000)::bigint AS "opened_ms!",
+                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS "last_seen_ms!",
+                      acknowledged_by,
+                      (extract(epoch FROM acknowledged_at) * 1000)::bigint AS acknowledged_ms,
+                      (extract(epoch FROM resolved_at) * 1000)::bigint AS resolved_ms,
+                      resolved_reason,
+                      last_event_id,
+                      last_event_seq AS "last_event_seq!",
+                      version AS "version!",
+                      offline_member_count AS "offline_member_count!"
+               FROM app.x_sa_alerts(
+                   $1, $2, $3, $4, $5, $6, $7, $8,
+                   CASE
+                       WHEN $9::bigint IS NULL THEN NULL
+                       ELSE 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'
+                   END,
+                   $10, $11
+               )"#,
+            operator_uuid,
+            tenant_uuid,
+            site_uuid,
+            device_uuid,
+            state_str,
+            status_str,
+            severity_str,
+            query.kind,
+            after_ms,
+            after_id,
+            fetch_limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let cap = usize::try_from(page_size).unwrap_or(200);
+        let has_more = rows.len() > cap;
+        let mut alerts = Vec::with_capacity(rows.len().min(cap));
+        for r in rows.into_iter().take(cap) {
+            alerts.push(build_alert_summary(
+                r.id,
+                r.tenant_id,
+                r.tenant_name,
+                r.site_id,
+                r.site_name,
+                r.device_id,
+                r.device_hostname,
+                r.kind,
+                &r.severity,
+                &r.state,
+                r.flapping,
+                r.flapping_since_ms,
+                r.observation_stale,
+                r.observation_stale_ms,
+                r.title,
+                r.occurrences,
+                r.reopen_count,
+                r.opened_ms,
+                r.last_seen_ms,
+                r.acknowledged_by,
+                r.acknowledged_ms,
+                r.resolved_ms,
+                r.resolved_reason,
+                r.last_event_id,
+                r.last_event_seq,
+                r.version,
+                r.offline_member_count,
+            )?);
+        }
+        let next_cursor = if has_more {
+            alerts.last().map(|last| AlertCursor { opened_ms: last.opened_ms, id: last.id.clone() }.format())
+        } else {
+            None
+        };
+        let totals = AlertStatusCounts {
+            open: convert::unsigned(totals_row.open_count)?,
+            acknowledged: convert::unsigned(totals_row.acknowledged_count)?,
+            suppressed: convert::unsigned(totals_row.suppressed_count)?,
+            resolved: convert::unsigned(totals_row.resolved_count)?,
+        };
+        Ok(Some(AlertListResponse { alerts, totals, next_cursor }))
     }
 
     /// MT-37, MT-95: the active (non-archived) tenants an enabled operator holds a role in, read on this

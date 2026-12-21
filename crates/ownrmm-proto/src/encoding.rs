@@ -253,6 +253,29 @@ impl Id {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The identifier's 16 raw big-endian UUID bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let mut idx = 0usize;
+        let mut hi: Option<u8> = None;
+        for byte in self.0.bytes() {
+            if byte == b'-' {
+                continue;
+            }
+            let nibble = hex_digit(byte).unwrap_or(0);
+            if let Some(high) = hi.take() {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = (high << 4) | nibble;
+                }
+                idx += 1;
+            } else {
+                hi = Some(nibble);
+            }
+        }
+        out
+    }
 }
 
 impl fmt::Display for Id {

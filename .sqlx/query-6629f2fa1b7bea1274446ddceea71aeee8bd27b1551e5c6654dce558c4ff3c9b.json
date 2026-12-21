@@ -1,0 +1,164 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      alert_id,\n                      seq,\n                      event_kind,\n                      state_after,\n                      severity,\n                      flapping,\n                      suppressed,\n                      actor_kind,\n                      actor_id,\n                      detail::text AS \"detail_json!\",\n                      (extract(epoch FROM occurred_at) * 1000)::bigint AS \"occurred_ms!\",\n                      notify_eligible\n               FROM app.alert_events\n               WHERE tenant_id = $1 AND alert_id = $2\n               ORDER BY seq DESC\n               LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "alert_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "alert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "event_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "event_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state_after",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "state_after"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "severity"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "flapping",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "flapping"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "suppressed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "suppressed"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "actor_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "actor_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "actor_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "actor_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "detail_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "occurred_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "notify_eligible",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "notify_eligible"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "6629f2fa1b7bea1274446ddceea71aeee8bd27b1551e5c6654dce558c4ff3c9b"
+}

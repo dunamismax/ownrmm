@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.sites\n             SET site_offline_lease_until = NULL\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "829dfd25270d64cf8254be17fd0cfd2899a4291d6b47e01e6c70379b3ae0fce2"
+}

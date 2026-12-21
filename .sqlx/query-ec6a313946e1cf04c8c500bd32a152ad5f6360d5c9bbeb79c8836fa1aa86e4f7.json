@@ -1,0 +1,363 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id,\n                      m.device_id,\n                      m.site_id,\n                      m.kind,\n                      m.dedup_key,\n                      m.phase,\n                      m.incident_epoch,\n                      m.alert_id,\n                      a.state AS \"alert_state?\",\n                      a.last_event_seq AS \"alert_last_event_seq?\",\n                      a.delivery_watermark_seq AS \"alert_delivery_watermark_seq?\",\n                      (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS \"alert_notify_due_at_ms?\",\n                      a.observation_stale AS \"alert_observation_stale?\",\n                      (extract(epoch FROM a.observation_stale_at) * 1000)::bigint AS \"alert_observation_stale_at_ms?\",\n                      m.last_resolved_alert_id,\n                      (extract(epoch FROM m.last_resolved_at) * 1000)::bigint AS \"last_resolved_at_ms?\",\n                      m.last_resolved_reason,\n                      ra.last_event_seq AS \"last_resolved_event_seq?\",\n                      m.consecutive_fail,\n                      (extract(epoch FROM m.first_fail_at) * 1000)::bigint AS \"first_fail_at_ms?\",\n                      m.consecutive_ok,\n                      (extract(epoch FROM m.first_ok_at) * 1000)::bigint AS \"first_ok_at_ms?\",\n                      m.flapping,\n                      (extract(epoch FROM m.flapping_since) * 1000)::bigint AS \"flapping_since_ms?\",\n                      (extract(epoch FROM m.flap_stable_since) * 1000)::bigint AS \"flap_stable_since_ms?\",\n                      m.flap_transitions_ms,\n                      (extract(epoch FROM m.last_observed_at) * 1000)::bigint AS \"last_observed_at_ms?\",\n                      m.last_observation_key,\n                      m.last_sample_failing,\n                      m.last_severity,\n                      m.last_detail::text AS \"last_detail_json!\",\n                      m.last_owners_digest,\n                      (extract(epoch FROM m.stale_due_at) * 1000)::bigint AS \"stale_due_at_ms?\"\n               FROM app.monitor_states AS m\n               LEFT JOIN app.alerts AS a ON a.tenant_id = m.tenant_id AND a.id = m.alert_id\n               LEFT JOIN app.alerts AS ra ON ra.tenant_id = m.tenant_id AND ra.id = m.last_resolved_alert_id\n               WHERE m.tenant_id = $1 AND m.id = $2\n               FOR NO KEY UPDATE OF m",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "dedup_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "dedup_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "phase",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "incident_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "incident_epoch"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "alert_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "alert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "alert_state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "alert_last_event_seq?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "last_event_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "alert_delivery_watermark_seq?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "delivery_watermark_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "alert_notify_due_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "alert_observation_stale?",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "observation_stale"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "alert_observation_stale_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "last_resolved_alert_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "last_resolved_alert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "last_resolved_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "last_resolved_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "last_resolved_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "last_resolved_event_seq?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "last_event_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "consecutive_fail",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "consecutive_fail"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "first_fail_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "consecutive_ok",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "consecutive_ok"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "first_ok_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "flapping",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "flapping"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "flapping_since_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "flap_stable_since_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "flap_transitions_ms",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "flap_transitions_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "last_observed_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "last_observation_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "last_observation_key"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "last_sample_failing",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "last_sample_failing"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "last_severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "last_severity"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "last_detail_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 31,
+        "name": "last_owners_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "last_owners_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "stale_due_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      null,
+      false,
+      null,
+      true,
+      null,
+      true,
+      false,
+      false,
+      null,
+      false,
+      null,
+      false,
+      null,
+      null,
+      false,
+      null,
+      true,
+      true,
+      true,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "ec6a313946e1cf04c8c500bd32a152ad5f6360d5c9bbeb79c8836fa1aa86e4f7"
+}

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT device_id\n             FROM app.site_offline_members\n             WHERE tenant_id = $1 AND site_id = $2 AND recovered_at IS NULL\n             ORDER BY device_id ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "site_offline_members",
+            "name": "device_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1b1e71fa8997ee9d99fc2871f7953bdab700281602b860b3e893f73314e7955b"
+}

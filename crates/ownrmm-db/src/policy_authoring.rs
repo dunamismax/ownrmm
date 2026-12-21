@@ -1464,6 +1464,14 @@ impl TenantTx {
         let site_uuid = convert::uuid(site_id)?;
         self.held.require_exclusive(Place::Device, device_uuid)?;
 
+        let old_site_id = sqlx::query_scalar!(
+            "SELECT site_id FROM app.devices WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
         sqlx::query!(
             "UPDATE app.devices SET site_id = $3, ring = $4 WHERE tenant_id = $1 AND id = $2",
             self.tenant,
@@ -1473,6 +1481,21 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
+
+        if let Some(old_site) = old_site_id
+            && old_site != site_uuid
+        {
+            self.held.take(Place::Site, old_site, Hold::Exclusive)?;
+            sqlx::query!(
+                "UPDATE app.sites
+                 SET site_offline_lease_until = NULL
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                old_site,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
 
         self.held.take(Place::DeviceTag, device_uuid, Hold::Exclusive)?;
         sqlx::query!("DELETE FROM app.device_tags WHERE tenant_id = $1 AND device_id = $2", self.tenant, device_uuid,)

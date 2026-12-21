@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ownrmm_proto::alert::alert_event_id;
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{PolicyAck, PolicyRefusal};
 use ownrmm_proto::encoding::Id;
@@ -1190,17 +1191,22 @@ impl TenantTx {
         let dedup_key = format!("policy_compile_limit:{device_id}");
         let detail_json = detail.to_canonical_json()?;
         let now = convert::ms(now_ms)?;
+        let open_event_id = alert_event_id(&self.tenant_id, alert_id, 1);
+        let open_event_uuid = convert::uuid(&open_event_id)?;
 
         let row = sqlx::query!(
             r#"INSERT INTO app.alerts
-                   (id, tenant_id, device_id, kind, severity, dedup_key, state, title, detail,
-                    occurrences, opened_at, last_seen_at, notify_due_at)
-               VALUES ($1, $2, $3, 'policy_compile_limit', 'high', $4, 'open',
+                   (id, tenant_id, site_id, device_id, kind, severity, dedup_key, state, title, detail,
+                    occurrences, opened_at, last_seen_at, notify_due_at, last_event_seq, last_event_id)
+               VALUES ($1, $2,
+                       (SELECT d.site_id FROM app.devices AS d WHERE d.tenant_id = $2 AND d.id = $3),
+                       $3, 'policy_compile_limit', 'high', $4, 'open',
                        'Policy compilation limit exceeded', $5::text::jsonb,
                        1,
                        'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
                        'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
-                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond')
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       1, $7)
                ON CONFLICT (tenant_id, dedup_key) WHERE state <> 'resolved'
                DO UPDATE SET
                    occurrences = CASE
@@ -1216,15 +1222,33 @@ impl TenantTx {
             dedup_key,
             detail_json,
             now,
+            open_event_uuid,
         )
         .fetch_one(&mut *self.tx)
         .await?;
         self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        if row.opened {
+            sqlx::query!(
+                "INSERT INTO app.alert_events
+                     (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                      actor_kind, actor_id, detail, occurred_at, notify_eligible)
+                 VALUES ($1, $2, $3, 1, 'opened', 'open', 'high', false, false,
+                         'system', NULL, $4::text::jsonb,
+                         'epoch'::timestamptz + $5::bigint * interval '1 millisecond', true)",
+                open_event_uuid,
+                self.tenant,
+                row.id,
+                detail_json,
+                now,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
         Ok(row.opened)
     }
 
     /// Resolves any open `policy_compile_limit` alert for one device after a successful Defender compile
-    /// (`MT-123.2`). Must run strictly after `Place::CompiledPolicy`.
+    /// (`MT-123.2`, `AL-18`). Must run strictly after `Place::CompiledPolicy`.
     ///
     /// # Errors
     ///
@@ -1234,30 +1258,69 @@ impl TenantTx {
         self.held.check_unknown_key(Place::Alert)?;
         let dedup_key = format!("policy_compile_limit:{device_id}");
         let now = convert::ms(now_ms)?;
-        let row = sqlx::query_scalar!(
-            "UPDATE app.alerts
-             SET state = 'resolved',
-                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
-                 notify_due_at = NULL,
-                 lease_until = NULL
-             WHERE tenant_id = $1 AND dedup_key = $2 AND state <> 'resolved'
-             RETURNING id",
+        let row = sqlx::query!(
+            r#"SELECT id, severity, last_event_seq
+               FROM app.alerts
+               WHERE tenant_id = $1 AND dedup_key = $2 AND state <> 'resolved'
+               FOR NO KEY UPDATE"#,
             self.tenant,
             dedup_key,
-            now,
         )
         .fetch_optional(&mut *self.tx)
         .await?;
-        if let Some(id) = row {
-            self.held.take(Place::Alert, id, Hold::Exclusive)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        let next_seq = convert::unsigned(row.last_event_seq)?.saturating_add(1);
+        let alert_id = convert::id(row.id);
+        let event_id = alert_event_id(&self.tenant_id, &alert_id, next_seq);
+        let event_uuid = convert::uuid(&event_id)?;
+        let next_seq_i64 = convert::ms(next_seq)?;
+        sqlx::query!(
+            "UPDATE app.alerts
+             SET state = 'resolved',
+                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 resolved_reason = 'recovered',
+                 flapping = false,
+                 flapping_since = NULL,
+                 observation_stale = false,
+                 observation_stale_at = NULL,
+                 notify_due_at = NULL,
+                 lease_until = NULL,
+                 last_event_seq = $4,
+                 last_event_id = $5,
+                 version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            row.id,
+            now,
+            next_seq_i64,
+            event_uuid,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        sqlx::query!(
+            "INSERT INTO app.alert_events
+                 (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                  actor_kind, actor_id, detail, occurred_at, notify_eligible)
+             VALUES ($1, $2, $3, $4, 'recovered', 'resolved', $5, false, false,
+                     'system', NULL, '{\"resolved_reason\":\"recovered\"}'::jsonb,
+                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond', false)",
+            event_uuid,
+            self.tenant,
+            row.id,
+            next_seq_i64,
+            row.severity,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(true)
     }
 
     /// Resolves open `policy_compile_limit` alerts for a batch of devices in one ascending-ID ordered
-    /// statement (`MT-123.2`, `MT-119`). Must run strictly **after all** `Place::CompiledPolicy` upserts
+    /// statement (`MT-123.2`, `MT-119`, `AL-18`). Must run strictly **after all** `Place::CompiledPolicy` upserts
     /// complete and before `TenantHead` (place 14).
     ///
     /// # Errors
@@ -1272,31 +1335,68 @@ impl TenantTx {
         self.held.take_batch(Place::Alert, Hold::Exclusive)?;
         let uuids: Vec<sqlx::types::Uuid> = device_ids.iter().map(convert::uuid).collect::<Result<_, _>>()?;
         let now = convert::ms(now_ms)?;
-        let updated = sqlx::query!(
-            "WITH targets AS MATERIALIZED (
-                 SELECT a.id
-                 FROM app.alerts AS a
-                 WHERE a.tenant_id = $1
-                   AND a.kind = 'policy_compile_limit'
-                   AND a.state <> 'resolved'
-                   AND a.device_id = ANY($2)
-                 ORDER BY a.id ASC
-                 FOR UPDATE OF a
-             )
-             UPDATE app.alerts AS a
-             SET state = 'resolved',
-                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
-                 notify_due_at = NULL,
-                 lease_until = NULL
-             FROM targets
-             WHERE a.tenant_id = $1 AND a.id = targets.id",
+        let targets = sqlx::query!(
+            "SELECT a.id, a.severity, a.last_event_seq
+             FROM app.alerts AS a
+             WHERE a.tenant_id = $1
+               AND a.kind = 'policy_compile_limit'
+               AND a.state <> 'resolved'
+               AND a.device_id = ANY($2)
+             ORDER BY a.id ASC
+             FOR NO KEY UPDATE OF a",
             self.tenant,
             &uuids,
-            now,
         )
-        .execute(&mut *self.tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let mut updated = 0u64;
+        for row in targets {
+            let next_seq = convert::unsigned(row.last_event_seq)?.saturating_add(1);
+            let alert_id = convert::id(row.id);
+            let event_id = alert_event_id(&self.tenant_id, &alert_id, next_seq);
+            let event_uuid = convert::uuid(&event_id)?;
+            let next_seq_i64 = convert::ms(next_seq)?;
+            sqlx::query!(
+                "UPDATE app.alerts
+                 SET state = 'resolved',
+                     resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                     resolved_reason = 'recovered',
+                     flapping = false,
+                     flapping_since = NULL,
+                     observation_stale = false,
+                     observation_stale_at = NULL,
+                     notify_due_at = NULL,
+                     lease_until = NULL,
+                     last_event_seq = $4,
+                     last_event_id = $5,
+                     version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                row.id,
+                now,
+                next_seq_i64,
+                event_uuid,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+            sqlx::query!(
+                "INSERT INTO app.alert_events
+                     (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                      actor_kind, actor_id, detail, occurred_at, notify_eligible)
+                 VALUES ($1, $2, $3, $4, 'recovered', 'resolved', $5, false, false,
+                         'system', NULL, '{\"resolved_reason\":\"recovered\"}'::jsonb,
+                         'epoch'::timestamptz + $6::bigint * interval '1 millisecond', false)",
+                event_uuid,
+                self.tenant,
+                row.id,
+                next_seq_i64,
+                row.severity,
+                now,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+            updated = updated.saturating_add(1);
+        }
         Ok(updated)
     }
 

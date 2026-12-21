@@ -300,6 +300,9 @@ impl TenantTx {
                    EXISTS (SELECT 1 FROM app.devices WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.enrollment_tokens WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.policy_assignments WHERE tenant_id = $1 AND site_id = $2)
+                   OR EXISTS (SELECT 1 FROM app.alerts WHERE tenant_id = $1 AND site_id = $2)
+                   OR EXISTS (SELECT 1 FROM app.monitor_states WHERE tenant_id = $1 AND site_id = $2)
+                   OR EXISTS (SELECT 1 FROM app.site_offline_members WHERE tenant_id = $1 AND site_id = $2)
                ) AS "in_use!""#,
             self.tenant,
             site_uuid,
@@ -489,15 +492,52 @@ impl TenantTx {
         .await?
         .rows_affected();
 
-        // Place 13: pending alert deliveries in ascending id order (alerts have no incoming foreign keys).
+        // Place 13 (MT-131.4): clear site offline leases, monitor stale timers/leases, and alert delivery
+        // leases/schedules in strict place-13 sub-order (Site -> MonitorState -> Alert), using FOR NO KEY UPDATE.
+        self.held.take_batch(Place::Site, Hold::Exclusive)?;
+        sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT s.id
+                 FROM app.sites AS s
+                 WHERE s.tenant_id = $1 AND s.site_offline_lease_until IS NOT NULL
+                 ORDER BY s.id
+                 FOR NO KEY UPDATE OF s
+             )
+             UPDATE app.sites AS s
+             SET site_offline_lease_until = NULL
+             FROM targets
+             WHERE s.tenant_id = $1 AND s.id = targets.id",
+            self.tenant,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
+        self.held.take_batch(Place::MonitorState, Hold::Exclusive)?;
+        sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT m.id
+                 FROM app.monitor_states AS m
+                 WHERE m.tenant_id = $1 AND (m.stale_due_at IS NOT NULL OR m.lease_until IS NOT NULL)
+                 ORDER BY m.id
+                 FOR NO KEY UPDATE OF m
+             )
+             UPDATE app.monitor_states AS m
+             SET stale_due_at = NULL, lease_until = NULL
+             FROM targets
+             WHERE m.tenant_id = $1 AND m.id = targets.id",
+            self.tenant,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
         self.held.take_batch(Place::Alert, Hold::Exclusive)?;
         sqlx::query!(
             "WITH targets AS MATERIALIZED (
                  SELECT a.id
                  FROM app.alerts AS a
-                 WHERE a.tenant_id = $1 AND a.notify_due_at IS NOT NULL
+                 WHERE a.tenant_id = $1 AND (a.notify_due_at IS NOT NULL OR a.lease_until IS NOT NULL)
                  ORDER BY a.id
-                 FOR UPDATE OF a
+                 FOR NO KEY UPDATE OF a
              )
              UPDATE app.alerts AS a
              SET notify_due_at = NULL, lease_until = NULL

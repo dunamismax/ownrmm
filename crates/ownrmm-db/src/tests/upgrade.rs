@@ -27,13 +27,13 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
         let versions = migration_versions();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=12) stepping forward to 13.
-        for start_version in 0..=12i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=13) stepping forward to 14.
+        for start_version in 0..=13i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -134,6 +134,21 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                 .execute(&mut admin)
                 .await
                 .expect("seed job");
+                let alert_id = Id::from_bytes([7u8; 16]);
+                sqlx::query(
+                    "INSERT INTO app.alerts (
+                         id, tenant_id, device_id, kind, severity, dedup_key, title, opened_at, last_seen_at
+                     ) VALUES (
+                         $1::uuid, $2::uuid, $3::uuid, 'disk_space', 'warning', 'disk_space:test',
+                         'Legacy alert before 0014', now(), now()
+                     )",
+                )
+                .bind(alert_id.as_str())
+                .bind(tenant_id.as_str())
+                .bind(dev_id.as_str())
+                .execute(&mut admin)
+                .await
+                .expect("seed pre-0014 alert");
             }
 
             if start_version >= 6 {
@@ -198,6 +213,16 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                     .fetch_one(&mut verify_conn)
                     .await
                     .expect("count jobs");
+                let backfilled_site: Option<String> =
+                    sqlx::query_scalar("SELECT site_id::text FROM app.alerts WHERE kind = 'disk_space'")
+                        .fetch_one(&mut verify_conn)
+                        .await
+                        .expect("verify backfilled alert site_id");
+                assert_eq!(
+                    backfilled_site.as_deref(),
+                    Some(site_id.as_str()),
+                    "migration 0014 must backfill alerts.site_id from devices.site_id (start_version={start_version})"
+                );
                 assert_eq!((dev_count, job_count), (1, 1), "start_version={start_version}");
             }
             if start_version >= 6 {

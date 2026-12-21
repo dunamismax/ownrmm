@@ -9,6 +9,7 @@ mod audit_chain;
 mod authority;
 mod catalog;
 mod ceremonies;
+mod incidents;
 mod inventory;
 mod isolation;
 mod job_transitions;
@@ -31,6 +32,7 @@ use crate::testing::TestDatabase;
 /// Every tenant-owned table of the schema (MT-9). `catalog::mt_74` fails if a relation of schema `app` is in
 /// neither this list nor [`PLATFORM_TABLES`], so a table added later is covered or the tests fail.
 pub(crate) const TENANT_TABLES: &[&str] = &[
+    "alert_events",
     "alert_routes",
     "alerts",
     "audit_chain_heads",
@@ -49,10 +51,12 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "jobs",
     "metric_rollups",
     "metric_samples",
+    "monitor_states",
     "operator_tenant_roles",
     "patch_status",
     "policies",
     "policy_assignments",
+    "site_offline_members",
     "sites",
     "tags",
     "tenant_script_versions",
@@ -90,7 +94,9 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_device_tenant",
     "x_due_alert_delivery",
     "x_due_job_expiry",
+    "x_due_offline_sites",
     "x_due_recompile",
+    "x_due_stale_monitors",
     "x_enrollment_token_tenant",
     "x_insert_metric_samples",
     "x_operator_tenants",
@@ -98,6 +104,8 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_purge_expired_job_output",
     "x_roll_partitions",
     "x_rollup_metrics",
+    "x_sa_alert_totals",
+    "x_sa_alerts",
     "x_sa_defender_compliance_devices",
     "x_sa_defender_compliance_diffs",
     "x_sa_defender_compliance_summary",
@@ -321,9 +329,22 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                   disk_total_bytes)
              VALUES ('{rollup}', '{tenant}', '{device}', date_trunc('hour', now(), 'UTC'), 60, 100, 300, 4, 5, 8,
                      50, 100);
-         INSERT INTO app.alerts (id, tenant_id, device_id, kind, severity, dedup_key, title, opened_at, last_seen_at)
-             VALUES ('{alert}', '{tenant}', '{device}', 'disk.low', 'warning', 'disk.low:{device}', 'Disk is low',
-                     now(), now());
+         INSERT INTO app.alerts
+                 (id, tenant_id, site_id, device_id, kind, severity, dedup_key, title, opened_at, last_seen_at,
+                  last_event_seq, last_event_id)
+             VALUES ('{alert}', '{tenant}', '{site}', '{device}', 'disk.low', 'warning', 'disk.low:{device}',
+                     'Disk is low', now(), now(), 1, '{alert_event}');
+         INSERT INTO app.alert_events
+                 (id, tenant_id, alert_id, seq, event_kind, state_after, severity, actor_kind, occurred_at)
+             VALUES ('{alert_event}', '{tenant}', '{alert}', 1, 'opened', 'open', 'warning', 'system', now());
+         INSERT INTO app.monitor_states
+                 (id, tenant_id, device_id, site_id, kind, dedup_key, phase, incident_epoch, alert_id,
+                  last_resolved_alert_id, last_resolved_at, last_resolved_reason, updated_at)
+             VALUES ('{monitor_state}', '{tenant}', '{device}', '{site}', 'disk.low', 'disk.low:{device}',
+                     'open', 2, '{alert}', '{alert}', now() - interval '1 hour', 'recovered', now());
+         INSERT INTO app.site_offline_members
+                 (id, tenant_id, alert_id, site_id, device_id, offline_since, last_seen_at, drop_count)
+             VALUES ('{offline_member}', '{tenant}', '{alert}', '{site}', '{device}', now(), now(), 1);
          INSERT INTO app.alert_routes (id, tenant_id, name, channel, updated_at)
              VALUES ('{route}', '{tenant}', 'ops', 'ntfy', now());
          INSERT INTO app.audit_events
@@ -357,6 +378,9 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         inv_software = t(0x18),
         policy_report = t(0x19),
         policy_report_id = t(0x1a),
+        alert_event = t(0x1c),
+        monitor_state = t(0x1d),
+        offline_member = t(0x1f),
     );
     must(admin, &sql).await;
 }

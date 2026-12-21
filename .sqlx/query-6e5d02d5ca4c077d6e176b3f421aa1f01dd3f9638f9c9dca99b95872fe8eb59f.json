@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.alert_events\n                     (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,\n                      actor_kind, actor_id, detail, occurred_at, notify_eligible)\n                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::jsonb,\n                         'epoch'::timestamptz + $13::bigint * interval '1 millisecond', $14)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool",
+        "Text",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6e5d02d5ca4c077d6e176b3f421aa1f01dd3f9638f9c9dca99b95872fe8eb59f"
+}

@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.monitor_states\n                     (id, tenant_id, device_id, site_id, kind, dedup_key, phase, incident_epoch, alert_id,\n                      last_resolved_alert_id, last_resolved_at, last_resolved_reason,\n                      consecutive_fail, first_fail_at, consecutive_ok, first_ok_at,\n                      flapping, flapping_since, flap_stable_since, flap_transitions_ms,\n                      last_observed_at, last_observation_key, last_sample_failing, last_severity,\n                      last_detail, last_owners_digest, stale_due_at, lease_until, updated_at)\n                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,\n                         $10,\n                         CASE WHEN $11::bigint IS NOT NULL THEN 'epoch'::timestamptz + $11::bigint * interval '1 millisecond' ELSE NULL END,\n                         $12,\n                         $13,\n                         CASE WHEN $14::bigint IS NOT NULL THEN 'epoch'::timestamptz + $14::bigint * interval '1 millisecond' ELSE NULL END,\n                         $15,\n                         CASE WHEN $16::bigint IS NOT NULL THEN 'epoch'::timestamptz + $16::bigint * interval '1 millisecond' ELSE NULL END,\n                         $17,\n                         CASE WHEN $18::bigint IS NOT NULL THEN 'epoch'::timestamptz + $18::bigint * interval '1 millisecond' ELSE NULL END,\n                         CASE WHEN $19::bigint IS NOT NULL THEN 'epoch'::timestamptz + $19::bigint * interval '1 millisecond' ELSE NULL END,\n                         $20,\n                         CASE WHEN $21::bigint IS NOT NULL THEN 'epoch'::timestamptz + $21::bigint * interval '1 millisecond' ELSE NULL END,\n                         $22, $23, $24, $25::text::jsonb, $26,\n                         CASE WHEN $27::bigint IS NOT NULL THEN 'epoch'::timestamptz + $27::bigint * interval '1 millisecond' ELSE NULL END,\n                         CASE WHEN $28::bigint IS NOT NULL THEN 'epoch'::timestamptz + $28::bigint * interval '1 millisecond' ELSE NULL END,\n                         'epoch'::timestamptz + $29::bigint * interval '1 millisecond')\n                 ON CONFLICT (tenant_id, dedup_key) DO UPDATE SET\n                     device_id = EXCLUDED.device_id,\n                     site_id = EXCLUDED.site_id,\n                     phase = EXCLUDED.phase,\n                     incident_epoch = EXCLUDED.incident_epoch,\n                     alert_id = EXCLUDED.alert_id,\n                     last_resolved_alert_id = EXCLUDED.last_resolved_alert_id,\n                     last_resolved_at = EXCLUDED.last_resolved_at,\n                     last_resolved_reason = EXCLUDED.last_resolved_reason,\n                     consecutive_fail = EXCLUDED.consecutive_fail,\n                     first_fail_at = EXCLUDED.first_fail_at,\n                     consecutive_ok = EXCLUDED.consecutive_ok,\n                     first_ok_at = EXCLUDED.first_ok_at,\n                     flapping = EXCLUDED.flapping,\n                     flapping_since = EXCLUDED.flapping_since,\n                     flap_stable_since = EXCLUDED.flap_stable_since,\n                     flap_transitions_ms = EXCLUDED.flap_transitions_ms,\n                     last_observed_at = EXCLUDED.last_observed_at,\n                     last_observation_key = EXCLUDED.last_observation_key,\n                     last_sample_failing = EXCLUDED.last_sample_failing,\n                     last_severity = EXCLUDED.last_severity,\n                     last_detail = EXCLUDED.last_detail,\n                     last_owners_digest = EXCLUDED.last_owners_digest,\n                     stale_due_at = EXCLUDED.stale_due_at,\n                     lease_until = EXCLUDED.lease_until,\n                     updated_at = EXCLUDED.updated_at\n                 RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "monitor_states",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int4",
+        "Int8",
+        "Int4",
+        "Int8",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Int8Array",
+        "Int8",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7514fe2df0e18da37edd76888a3a81ff5d0ea64fc6ff8a0d27f8394ee5279c09"
+}

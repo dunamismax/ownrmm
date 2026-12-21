@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                 SELECT m.id\n                 FROM app.site_offline_members AS m\n                 WHERE m.tenant_id = $1 AND m.device_id = $2 AND m.recovered_at IS NULL\n                 ORDER BY m.id ASC\n                 FOR NO KEY UPDATE OF m\n             )\n             UPDATE app.site_offline_members AS m\n             SET recovered_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n             FROM targets\n             WHERE m.tenant_id = $1 AND m.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cfbbce4b7006086baaa09a7cf8d28ce3a041f7046662df94f36f5ee3daaac176"
+}

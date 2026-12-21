@@ -18,6 +18,7 @@
 //! carries a `seq`, pass that to [`channel::SeqCheck::accept`] exactly as for a good frame, because a frame
 //! with a valid `seq` uses up its number whether or not the rest of it is valid (PR-55).
 
+pub mod alert;
 pub mod api;
 pub mod audit;
 pub mod channel;

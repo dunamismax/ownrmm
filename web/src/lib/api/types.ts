@@ -3745,3 +3745,304 @@ differing_count: number,
  * All stored `DF-56` setting rows ordered by `setting ASC`.
  */
 settings: Array<DeviceComplianceSettingDetail>, };
+
+export type AlertSeverity = "info" | "warning" | "high" | "critical";
+
+export type AlertState = "open" | "acknowledged" | "resolved";
+
+export type AlertEffectiveStatus = "open" | "acknowledged" | "suppressed" | "resolved";
+
+export type AlertEventKind = "opened" | "reopened" | "acknowledged" | "flapping_suppressed" | "flap_cleared" | "authority_changed" | "recovered" | "resolved" | "stale_marked" | "stale_cleared" | "site_group_updated";
+
+export type AlertResolvedReason = "recovered" | "device_revoked" | "tenant_archived" | "monitor_disabled" | "stale_quiet_window";
+
+export type AlertActorKind = "system" | "operator" | "device" | "rule";
+
+export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot2023_missing" | "device_offline";
+
+export type AlertStatusCounts = { 
+/**
+ * Active, unacknowledged, non-flapping incidents (`effective_status == open`).
+ */
+open: number, 
+/**
+ * Active, acknowledged, non-flapping incidents (`effective_status == acknowledged`).
+ */
+acknowledged: number, 
+/**
+ * Active incidents suppressed while flapping (`effective_status == suppressed`).
+ */
+suppressed: number, 
+/**
+ * Resolved incidents (`effective_status == resolved`).
+ */
+resolved: number, };
+
+export type AlertSummary = { 
+/**
+ * Incident identifier (`app.alerts.id`, `AL-4`).
+ */
+id: string, 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Associated site identifier (always set for `device_offline`, set from device's site for device alerts).
+ */
+site_id: string | null, 
+/**
+ * Associated site display name, if any.
+ */
+site_name: string | null, 
+/**
+ * Associated device identifier (`null` for site-grouped `device_offline` incidents).
+ */
+device_id: string | null, 
+/**
+ * Untrusted endpoint-reported hostname, if device-scoped and known (`AL-2`, `PR-66`).
+ */
+device_hostname: string | null, 
+/**
+ * Machine-readable incident kind (`disk_space`, `device_offline`, `duplicate_identity`, etc.).
+ */
+kind: string, 
+/**
+ * Incident severity (`info`, `warning`, `high`, `critical`).
+ */
+severity: AlertSeverity, 
+/**
+ * Persisted lifecycle state (`open`, `acknowledged`, `resolved`).
+ */
+state: AlertState, 
+/**
+ * Operator-facing derived status combining `state` and `flapping` (`AL-5`).
+ */
+effective_status: AlertEffectiveStatus, 
+/**
+ * Whether outbound transition notifications are currently suppressed due to flapping (`AL-7`).
+ */
+flapping: boolean, 
+/**
+ * Server timestamp (ms) when flapping suppression began, if `flapping == true`.
+ */
+flapping_since_ms: number | null, 
+/**
+ * Whether fresh monitor observations stopped arriving past `stale_after_ms` (`Q-50`, `AL-8`).
+ */
+observation_stale: boolean, 
+/**
+ * Server timestamp (ms) when `observation_stale` was set, if `true`.
+ */
+observation_stale_ms: number | null, 
+/**
+ * Short human-readable title (untrusted endpoint text escaped on display, `AL-2`).
+ */
+title: string, 
+/**
+ * Deduplicated occurrence count (`>= 1`, saturating at `i32::MAX`).
+ */
+occurrences: number, 
+/**
+ * Number of times this incident reopened in place within `reopen_window_ms` (`AL-6.3`).
+ */
+reopen_count: number, 
+/**
+ * Server timestamp (ms) when this incident first opened.
+ */
+opened_ms: number, 
+/**
+ * Server timestamp (ms) of the latest failing observation.
+ */
+last_seen_ms: number, 
+/**
+ * Operator who acknowledged this incident, if any.
+ */
+acknowledged_by: string | null, 
+/**
+ * Server timestamp (ms) when this incident was acknowledged, if any.
+ */
+acknowledged_ms: number | null, 
+/**
+ * Server timestamp (ms) when this incident resolved, if `state == resolved`.
+ */
+resolved_ms: number | null, 
+/**
+ * Machine-readable resolution reason, if known.
+ */
+resolved_reason: AlertResolvedReason | null, 
+/**
+ * Latest immutable event identifier (`AL-4`), if any event has been recorded.
+ */
+last_event_id: string | null, 
+/**
+ * Latest immutable event sequence number (`0` for legacy pre-`0014` rows with no event yet).
+ */
+last_event_seq: number, 
+/**
+ * Monotonic lifecycle revision bumped on every transition (`>= 1`, `AL-5`).
+ */
+version: number, 
+/**
+ * Active (`recovered_at IS NULL`) offline device count for `device_offline` incidents (`0` otherwise).
+ */
+offline_member_count: number, };
+
+export type AlertEventInfo = { 
+/**
+ * Deterministic, restart-stable event identifier (`AL-4`).
+ */
+id: string, 
+/**
+ * Parent incident identifier (`app.alerts.id`).
+ */
+alert_id: string, 
+/**
+ * Strictly sequential per-incident event sequence (`>= 1`).
+ */
+seq: number, 
+/**
+ * Transition kind.
+ */
+event_kind: AlertEventKind, 
+/**
+ * Incident lifecycle state immediately after this transition.
+ */
+state_after: AlertState, 
+/**
+ * Incident severity at this transition.
+ */
+severity: AlertSeverity, 
+/**
+ * Whether the incident was flapping immediately after this transition.
+ */
+flapping: boolean, 
+/**
+ * Whether outbound notification was suppressed by flapping/coalescing.
+ */
+suppressed: boolean, 
+/**
+ * Actor category that caused this transition.
+ */
+actor_kind: AlertActorKind, 
+/**
+ * Actor identifier (`null` iff `actor_kind == system`).
+ */
+actor_id: string | null, 
+/**
+ * Structured transition metadata (untrusted strings rendered strictly as text, `AL-2`).
+ */
+detail: Record<string, unknown>, 
+/**
+ * Server timestamp (ms) when this transition occurred.
+ */
+occurred_ms: number, 
+/**
+ * Whether this transition is eligible for outbound notification delivery (`P2.6d`, `P2.6e`).
+ */
+notify_eligible: boolean, };
+
+export type SiteOfflineMemberInfo = { 
+/**
+ * Affected device identifier.
+ */
+device_id: string, 
+/**
+ * Untrusted endpoint-reported hostname, if known (`PR-66`).
+ */
+hostname: string | null, 
+/**
+ * Site identifier at which connectivity was lost.
+ */
+site_id: string, 
+/**
+ * Server timestamp (ms) when this device was marked offline on this incident.
+ */
+offline_since_ms: number, 
+/**
+ * Device's `last_seen_at` timestamp (ms) when it dropped offline.
+ */
+last_seen_ms: number, 
+/**
+ * Server timestamp (ms) when this device recovered (`null` while still offline).
+ */
+recovered_ms: number | null, 
+/**
+ * Number of times this device dropped during this incident lifecycle (`>= 1`).
+ */
+drop_count: number, };
+
+export type AlertListResponse = { 
+/**
+ * Page of incidents ordered by `(opened_ms DESC, id DESC)`.
+ */
+alerts: Array<AlertSummary>, 
+/**
+ * Validated `<opened_ms>:<uuid>` cursor for the next page, if more rows exist.
+ */
+next_cursor: string | null, 
+/**
+ * Exact status rollup counts for the non-state filters.
+ */
+totals: AlertStatusCounts, };
+
+export type AlertDetailResponse = { 
+/**
+ * Incident summary fields.
+ */
+alert: AlertSummary, 
+/**
+ * Canonical structured detail object (`app.alerts.detail`, untrusted endpoint strings escaped on display).
+ */
+detail: Record<string, unknown>, 
+/**
+ * Operator acknowledgement note, if provided (`AL-9`).
+ */
+acknowledged_note: string | null, 
+/**
+ * Immutable transition history ordered by `seq DESC` (up to `100` inline).
+ */
+events: Array<AlertEventInfo>, 
+/**
+ * `true` when more than `100` events exist for this incident.
+ */
+events_truncated: boolean, 
+/**
+ * Affected devices for `device_offline` incidents (active first, then `offline_since DESC, device_id ASC`,
+ * up to `200` inline; empty for non-site-grouped alerts).
+ */
+offline_members: Array<SiteOfflineMemberInfo>, 
+/**
+ * `true` when more than `200` offline members exist (fetch full set via `/members`).
+ */
+offline_members_truncated: boolean, };
+
+export type SiteOfflineMembersPage = { 
+/**
+ * Page of site-offline members ordered active first, then `offline_since DESC, device_id ASC`.
+ */
+members: Array<SiteOfflineMemberInfo>, 
+/**
+ * Validated `<0|1>:<offline_since_ms>:<device_id>` cursor for the next page, if more rows exist.
+ */
+next_cursor: string | null, };
+
+export type AcknowledgeAlertRequest = { 
+/**
+ * Optional operator note (`1..=512` UTF-8 bytes when present; empty string rejected `400`).
+ */
+note?: string, };
+
+export type AcknowledgeAlertResponse = { 
+/**
+ * Updated incident summary (`state == acknowledged`).
+ */
+alert: AlertSummary, 
+/**
+ * Newly recorded immutable `acknowledged` event with its stable `event_id`.
+ */
+event: AlertEventInfo, };

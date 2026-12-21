@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ownrmm_proto::alert::alert_event_id;
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, hex_encode, sha256};
 use ownrmm_proto::job::{
@@ -1485,17 +1486,22 @@ impl TenantTx {
         )]))))
         .map_err(|_| Error::new(ErrorKind::Invalid, "an alert detail is not UTF-8"))?;
         let now = convert::ms(now_ms)?;
+        let open_event_id = alert_event_id(&self.tenant_id, alert_id, 1);
+        let open_event_uuid = convert::uuid(&open_event_id)?;
 
         let row = sqlx::query!(
             r#"INSERT INTO app.alerts
-                   (id, tenant_id, device_id, kind, severity, dedup_key, state, title, detail,
-                    occurrences, opened_at, last_seen_at, notify_due_at)
-               VALUES ($1, $2, $3, 'job_secret_unreadable', 'high', $4, 'open',
+                   (id, tenant_id, site_id, device_id, kind, severity, dedup_key, state, title, detail,
+                    occurrences, opened_at, last_seen_at, notify_due_at, last_event_seq, last_event_id)
+               VALUES ($1, $2,
+                       (SELECT d.site_id FROM app.devices AS d WHERE d.tenant_id = $2 AND d.id = $3),
+                       $3, 'job_secret_unreadable', 'high', $4, 'open',
                        'Job sealed secret could not be opened', $5::text::jsonb,
                        1,
                        'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
                        'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
-                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond')
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       1, $7)
                ON CONFLICT (tenant_id, dedup_key) WHERE state <> 'resolved'
                DO UPDATE SET
                    occurrences = CASE
@@ -1510,10 +1516,28 @@ impl TenantTx {
             dedup_key,
             detail,
             now,
+            open_event_uuid,
         )
         .fetch_one(&mut *self.tx)
         .await?;
         self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        if row.opened {
+            sqlx::query!(
+                "INSERT INTO app.alert_events
+                     (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                      actor_kind, actor_id, detail, occurred_at, notify_eligible)
+                 VALUES ($1, $2, $3, 1, 'opened', 'open', 'high', false, false,
+                         'system', NULL, $4::text::jsonb,
+                         'epoch'::timestamptz + $5::bigint * interval '1 millisecond', true)",
+                open_event_uuid,
+                self.tenant,
+                row.id,
+                detail,
+                now,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
         Ok(row.opened)
     }
 
@@ -1544,17 +1568,22 @@ impl TenantTx {
         ]))))
         .map_err(|_| Error::new(ErrorKind::Invalid, "an alert detail is not UTF-8"))?;
         let now = convert::ms(now_ms)?;
+        let open_event_id = alert_event_id(&self.tenant_id, alert_id, 1);
+        let open_event_uuid = convert::uuid(&open_event_id)?;
 
         let row = sqlx::query!(
             r#"INSERT INTO app.alerts
-                   (id, tenant_id, device_id, kind, severity, dedup_key, state, title, detail,
-                    occurrences, opened_at, last_seen_at, notify_due_at)
-               VALUES ($1, $2, $3, 'device_journal_full', 'high', $4, 'open',
+                   (id, tenant_id, site_id, device_id, kind, severity, dedup_key, state, title, detail,
+                    occurrences, opened_at, last_seen_at, notify_due_at, last_event_seq, last_event_id)
+               VALUES ($1, $2,
+                       (SELECT d.site_id FROM app.devices AS d WHERE d.tenant_id = $2 AND d.id = $3),
+                       $3, 'device_journal_full', 'high', $4, 'open',
                        'Agent job journal is full', $5::text::jsonb,
                        1,
                        'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
                        'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
-                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond')
+                       'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                       1, $7)
                ON CONFLICT (tenant_id, dedup_key) WHERE state <> 'resolved'
                DO UPDATE SET
                    occurrences = CASE
@@ -1570,10 +1599,28 @@ impl TenantTx {
             dedup_key,
             detail,
             now,
+            open_event_uuid,
         )
         .fetch_one(&mut *self.tx)
         .await?;
         self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        if row.opened {
+            sqlx::query!(
+                "INSERT INTO app.alert_events
+                     (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                      actor_kind, actor_id, detail, occurred_at, notify_eligible)
+                 VALUES ($1, $2, $3, 1, 'opened', 'open', 'high', false, false,
+                         'system', NULL, $4::text::jsonb,
+                         'epoch'::timestamptz + $5::bigint * interval '1 millisecond', true)",
+                open_event_uuid,
+                self.tenant,
+                row.id,
+                detail,
+                now,
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
         Ok(row.opened)
     }
 
