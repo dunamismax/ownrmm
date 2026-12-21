@@ -669,7 +669,7 @@
 		{:else if loading && !device}
 			<p class="text-muted" role="status">Loading device details…</p>
 		{:else if device}
-			{@const status = deviceStatus(device)}
+			{const status = $derived(deviceStatus(device))}
 			<section class="panel section-grid" aria-labelledby="device-heading">
 				<div class="heading-row">
 					<div>
@@ -825,7 +825,7 @@
 				</div>
 
 				{#if activeTab === 'services'}
-					{@const snap = inventory?.services ?? null}
+					{const snap = $derived(inventory?.services ?? null)}
 					<div
 						id="device-tabpanel-services"
 						role="tabpanel"
@@ -857,7 +857,7 @@
 							<p class="text-muted">Awaiting first inventory for services.</p>
 						{:else}
 							{#if snap.data.services.status !== 'ok'}
-								{@const badge = observationBadge(snap.data.services.status)}
+								{const badge = $derived(observationBadge(snap.data.services.status))}
 								<div class="notice notice-warn" role="status">
 									<span class={badgeClass(badge.tone)}>{badge.label}</span>
 									{#if snap.data.services.detail}
@@ -893,7 +893,7 @@
 										</thead>
 										<tbody>
 											{#each filteredServices as svc (svc.name)}
-												{@const st = serviceStateBadge(svc.state)}
+												{const st = $derived(serviceStateBadge(svc.state))}
 												<tr>
 													<th scope="row"><code>{svc.name}</code></th>
 													<td>{svc.display_name || '—'}</td>
@@ -920,7 +920,7 @@
 						{/if}
 					</div>
 				{:else if activeTab === 'software'}
-					{@const snap = inventory?.software ?? null}
+					{const snap = $derived(inventory?.software ?? null)}
 					<div
 						id="device-tabpanel-software"
 						role="tabpanel"
@@ -948,7 +948,7 @@
 						{#if !snap}
 							<p class="text-muted">Awaiting first inventory for installed software.</p>
 						{:else}
-							{@const unloadedBadge = observationBadge(snap.data.unloaded_profiles.status)}
+							{const unloadedBadge = $derived(observationBadge(snap.data.unloaded_profiles.status))}
 							<p class="field-hint">
 								Unloaded user profiles:
 								<span class={badgeClass(unloadedBadge.tone)}>{unloadedBadge.label}</span>
@@ -959,7 +959,7 @@
 							</p>
 
 							{#if snap.data.packages.status !== 'ok'}
-								{@const badge = observationBadge(snap.data.packages.status)}
+								{const badge = $derived(observationBadge(snap.data.packages.status))}
 								<div class="notice notice-warn" role="status">
 									<span class={badgeClass(badge.tone)}>{badge.label}</span>
 									{#if snap.data.packages.detail}
@@ -1024,7 +1024,7 @@
 						{/if}
 					</div>
 				{:else if activeTab === 'hardware'}
-					{@const snap = inventory?.hardware ?? null}
+					{const snap = $derived(inventory?.hardware ?? null)}
 					<div
 						id="device-tabpanel-hardware"
 						role="tabpanel"
@@ -1147,7 +1147,7 @@
 										</thead>
 										<tbody>
 											{#each snap.data.disks.value as disk (disk.device_id)}
-												{@const sm = smartBadge(disk.smart_status)}
+												{const sm = $derived(smartBadge(disk.smart_status))}
 												<tr>
 													<th scope="row">{disk.model}</th>
 													<td>{disk.interface_type}</td>
@@ -1199,7 +1199,7 @@
 																vol.bitlocker.value.lock_status
 															)}
 														{:else}
-															{@const blObs = observationBadge(vol.bitlocker.status)}
+															{const blObs = $derived(observationBadge(vol.bitlocker.status))}
 															<span class={badgeClass(blObs.tone)}>{blObs.label}</span>
 															{#if vol.bitlocker.detail}
 																<span class="field-hint"> {vol.bitlocker.detail}</span>
@@ -1220,8 +1220,8 @@
 						{/if}
 					</div>
 				{:else if activeTab === 'os'}
-					{@const osSnap = inventory?.os ?? null}
-					{@const rdSnap = inventory?.readiness ?? null}
+					{const osSnap = $derived(inventory?.os ?? null)}
+					{const rdSnap = $derived(inventory?.readiness ?? null)}
 					<div
 						id="device-tabpanel-os"
 						role="tabpanel"
@@ -1356,11 +1356,13 @@
 							{#if !rdSnap}
 								<p class="text-muted">Awaiting first inventory for readiness checks.</p>
 							{:else}
-								{@const w11Badge = triStateBadge(rdSnap.data.windows_11.eligible)}
-								{@const esuBadge = esuStatusBadge(rdSnap.data.esu.status)}
-								{@const fwCap = triStateBadge(rdSnap.data.secure_boot_2023.firmware_capable)}
-								{@const certsPresent = triStateBadge(
-									rdSnap.data.secure_boot_2023.certificates_present
+								{const w11Badge = $derived(triStateBadge(rdSnap.data.windows_11.eligible))}
+								{const esuBadge = $derived(esuStatusBadge(rdSnap.data.esu.status))}
+								{const fwCap = $derived(
+									triStateBadge(rdSnap.data.secure_boot_2023.firmware_capable)
+								)}
+								{const certsPresent = $derived(
+									triStateBadge(rdSnap.data.secure_boot_2023.certificates_present)
 								)}
 								<dl class="kv-grid">
 									<div class="kv-item">
@@ -1399,7 +1401,7 @@
 								</dl>
 
 								{#if rdSnap.data.windows_11.applicable}
-									{@const checks = rdSnap.data.windows_11.checks}
+									{const checks = $derived(rdSnap.data.windows_11.checks)}
 									<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 									<div
 										class="table-scroll"
@@ -1418,7 +1420,7 @@
 											</thead>
 											<tbody>
 												{#each [['TPM 2.0', checks.tpm_2_0], ['UEFI Secure Boot', checks.uefi_secure_boot], ['Supported CPU', checks.cpu_supported], ['Memory (>= 4 GiB)', checks.memory_4gib], ['Storage (>= 64 GB)', checks.storage_64gb]] as const as [label, check] (label)}
-													{@const cb = readinessCheckBadge(check.status)}
+													{const cb = $derived(readinessCheckBadge(check.status))}
 													<tr>
 														<th scope="row">{label}</th>
 														<td><span class={badgeClass(cb.tone)}>{cb.label}</span></td>
@@ -1434,7 +1436,7 @@
 						</div>
 					</div>
 				{:else if activeTab === 'network'}
-					{@const snap = inventory?.network ?? null}
+					{const snap = $derived(inventory?.network ?? null)}
 					<div
 						id="device-tabpanel-network"
 						role="tabpanel"
@@ -1478,7 +1480,7 @@
 									</thead>
 									<tbody>
 										{#each snap.data.adapters.value as adapter (adapter.name)}
-											{@const st = adapterStatusBadge(adapter.status)}
+											{const st = $derived(adapterStatusBadge(adapter.status))}
 											<tr>
 												<th scope="row">{adapter.name}</th>
 												<td>{adapterKindLabel(adapter.kind)}</td>
@@ -1500,7 +1502,7 @@
 						{/if}
 					</div>
 				{:else if activeTab === 'accounts'}
-					{@const snap = inventory?.accounts ?? null}
+					{const snap = $derived(inventory?.accounts ?? null)}
 					<div
 						id="device-tabpanel-accounts"
 						role="tabpanel"
@@ -1602,7 +1604,7 @@
 							<h3>Last signed-in user</h3>
 							<p>
 								{#if snap.data.last_signed_in_user.value?.user}
-									{@const last = snap.data.last_signed_in_user.value.user}
+									{const last = $derived(snap.data.last_signed_in_user.value.user)}
 									<strong>
 										{last.domain ? `${last.domain}\\${last.username}` : last.username}
 									</strong>
@@ -1766,7 +1768,7 @@
 							</dl>
 
 							{#if deviceCompliance}
-								{@const compMeta = complianceStatusMeta(deviceCompliance.status)}
+								{const compMeta = $derived(complianceStatusMeta(deviceCompliance.status))}
 								<div class="subpanel section-grid" data-testid="device-defender-compliance">
 									<h3>Defender compliance report</h3>
 									<dl class="kv-grid">
@@ -1842,7 +1844,7 @@
 												</thead>
 												<tbody>
 													{#each deviceCompliance.settings as row (row.setting)}
-														{@const rowMeta = df56StateMeta(row.state)}
+														{const rowMeta = $derived(df56StateMeta(row.state))}
 														<tr>
 															<th scope="row">{formatSettingLabel(row.setting)}</th>
 															<td>

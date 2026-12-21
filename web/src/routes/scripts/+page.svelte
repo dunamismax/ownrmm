@@ -1409,7 +1409,7 @@
 										{:else}
 											<div class="device-checklist">
 												{#each tenantDevices as dev (dev.id)}
-													{@const st = deviceStatus(dev)}
+													{const st = $derived(deviceStatus(dev))}
 													<label class="check device-option">
 														<input
 															type="checkbox"

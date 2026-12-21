@@ -397,7 +397,7 @@
 		>
 			<span>{statusNotice.text}</span>
 			{#if statusNotice.disableRouteTarget && canManage}
-				{@const target = statusNotice.disableRouteTarget}
+				{const target = $derived(statusNotice.disableRouteTarget)}
 				<button
 					type="button"
 					class="button button-inline"
@@ -440,10 +440,10 @@
 			</thead>
 			<tbody>
 				{#each routes as route (route.id)}
-					{@const chMeta = alertChannelMeta(route.channel)}
-					{@const sevMeta = alertSeverityMeta(route.min_severity)}
-					{@const healthMeta = routeLastDeliveryMeta(route.last_delivery_status)}
-					{@const testResult = testResults[route.id]}
+					{const chMeta = $derived(alertChannelMeta(route.channel))}
+					{const sevMeta = $derived(alertSeverityMeta(route.min_severity))}
+					{const healthMeta = $derived(routeLastDeliveryMeta(route.last_delivery_status))}
+					{const testResult = $derived(testResults[route.id])}
 					<tr
 						data-alert-route-row={route.id}
 						data-route-channel={route.channel}

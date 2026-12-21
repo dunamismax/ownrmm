@@ -373,7 +373,7 @@
 			{/if}
 
 			{#if editing && canManage}
-				{@const selfEdit = !canModifyOperatorAuthority(session, editing.id)}
+				{const selfEdit = $derived(!canModifyOperatorAuthority(session, editing.id))}
 				<section class="panel section-grid" aria-labelledby="edit-operator-heading">
 					<h2 id="edit-operator-heading">Edit operator: {editing.display_name}</h2>
 					{#if editError}
@@ -448,7 +448,7 @@
 			{/if}
 
 			{#if tokenTarget && canManage}
-				{@const isRecover = operatorHasFactors(tokenTarget)}
+				{const isRecover = $derived(operatorHasFactors(tokenTarget))}
 				<section class="panel section-grid" aria-labelledby="token-target-heading">
 					<h2 id="token-target-heading">
 						{isRecover ? 'Recover operator' : 'Reissue setup token'}: {tokenTarget.display_name}

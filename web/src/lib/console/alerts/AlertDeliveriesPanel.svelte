@@ -125,8 +125,8 @@
 			</thead>
 			<tbody>
 				{#each deliveries as delivery (delivery.id)}
-					{@const stMeta = alertDeliveryStatusMeta(delivery.status)}
-					{@const chMeta = alertChannelMeta(delivery.channel)}
+					{const stMeta = $derived(alertDeliveryStatusMeta(delivery.status))}
+					{const chMeta = $derived(alertChannelMeta(delivery.channel))}
 					<tr data-alert-delivery-row={delivery.id} data-delivery-status={delivery.status}>
 						<th scope="row" class="route-name-cell">
 							<span>{delivery.route_name}</span>

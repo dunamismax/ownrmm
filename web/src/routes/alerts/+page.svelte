@@ -908,12 +908,11 @@
 
 				<div class="status-grid" role="group" aria-label="Filter by incident status">
 					{#each ALERT_EFFECTIVE_STATUSES as entry (entry.status)}
-						{@const count = countForStatus(entry.status)}
-						{@const active = statusFilter === entry.status}
+						{const count = $derived(countForStatus(entry.status))}
+						{const active = $derived(statusFilter === entry.status)}
 						<button
 							type="button"
-							class="status-card"
-							class:status-card-active={active}
+							class={['status-card', active && 'status-card-active']}
 							data-alert-status-card={entry.status}
 							aria-pressed={active}
 							onclick={() => toggleStatus(entry.status)}
@@ -1065,8 +1064,8 @@
 								{detail ? detail.alert.title : 'Loading incident…'}
 							</h2>
 							{#if detail}
-								{@const stMeta = alertEffectiveStatusMeta(detail.alert.effective_status)}
-								{@const sevMeta = alertSeverityMeta(detail.alert.severity)}
+								{const stMeta = $derived(alertEffectiveStatusMeta(detail.alert.effective_status))}
+								{const sevMeta = $derived(alertSeverityMeta(detail.alert.severity))}
 								<div class="badge-row">
 									<span class={badgeClass(stMeta.tone)}>{stMeta.label}</span>
 									<span class={badgeClass(sevMeta.tone)}>{sevMeta.label}</span>
@@ -1495,9 +1494,9 @@
 							{#if orderedEvents.length > 0}
 								<ol class="timeline-list">
 									{#each orderedEvents as ev (ev.id)}
-										{@const evMeta = alertEventKindMeta(ev.event_kind)}
-										{@const evSev = alertSeverityMeta(ev.severity)}
-										{@const evDetails = formatDetailEntries(ev.detail)}
+										{const evMeta = $derived(alertEventKindMeta(ev.event_kind))}
+										{const evSev = $derived(alertSeverityMeta(ev.severity))}
+										{const evDetails = $derived(formatDetailEntries(ev.detail))}
 										<li
 											class="timeline-item"
 											data-timeline-seq={ev.seq}
@@ -1593,11 +1592,12 @@
 						</thead>
 						<tbody>
 							{#each visibleAlerts as alert (alert.id)}
-								{@const stMeta = alertEffectiveStatusMeta(alert.effective_status)}
-								{@const sevMeta = alertSeverityMeta(alert.severity)}
-								{@const isSelected =
+								{const stMeta = $derived(alertEffectiveStatusMeta(alert.effective_status))}
+								{const sevMeta = $derived(alertSeverityMeta(alert.severity))}
+								{const isSelected = $derived(
 									selectedAlertKey?.tenantId === alert.tenant_id &&
-									selectedAlertKey?.alertId === alert.id}
+										selectedAlertKey?.alertId === alert.id
+								)}
 								<tr
 									data-alert-row={alert.id}
 									data-alert-status={alert.effective_status}

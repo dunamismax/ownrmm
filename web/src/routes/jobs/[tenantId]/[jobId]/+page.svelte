@@ -329,13 +329,15 @@
 		{:else if loading && !job}
 			<p class="text-muted" role="status">Loading job details…</p>
 		{:else if job && effectiveState}
-			{@const badge = jobStateBadge(effectiveState, effectiveExitCode)}
-			{@const explanation = jobStateDescription(effectiveState, {
-				refusal_reason: job.refusal_reason,
-				restore_lost_ms: job.restore_lost_ms,
-				cancelled_ms: job.cancelled_ms,
-				cancel_resolved_ms: job.cancel_resolved_ms
-			})}
+			{const badge = $derived(jobStateBadge(effectiveState, effectiveExitCode))}
+			{const explanation = $derived(
+				jobStateDescription(effectiveState, {
+					refusal_reason: job.refusal_reason,
+					restore_lost_ms: job.restore_lost_ms,
+					cancelled_ms: job.cancelled_ms,
+					cancel_resolved_ms: job.cancel_resolved_ms
+				})
+			)}
 			<section class="panel section-grid" aria-labelledby="job-heading">
 				<div class="heading-row">
 					<div>
@@ -406,7 +408,7 @@
 								{device?.hostname ?? shortId(job.device_id)}
 							</a>
 							{#if device}
-								{@const devSt = deviceStatus(device)}
+								{const devSt = $derived(deviceStatus(device))}
 								<span class={badgeClass(devSt.tone)}>{devSt.label}</span>
 							{/if}
 						</dd>
@@ -507,7 +509,7 @@
 					<div class="title-row">
 						<h2 id="output-heading">Script output</h2>
 						{#if allowOutput && streamSnap}
-							{@const stBadge = streamStatusBadge(streamSnap.phase)}
+							{const stBadge = $derived(streamStatusBadge(streamSnap.phase))}
 							<span class={badgeClass(stBadge.tone)} role="status" data-testid="stream-status">
 								{stBadge.label}
 							</span>

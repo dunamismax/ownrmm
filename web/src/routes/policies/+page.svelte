@@ -1195,9 +1195,9 @@
 									</thead>
 									<tbody>
 										{#each policies as policy (policy.id)}
-											{@const assignCount = assignments.filter(
-												(a) => a.policy_id === policy.id
-											).length}
+											{const assignCount = $derived(
+												assignments.filter((a) => a.policy_id === policy.id).length
+											)}
 											<tr aria-selected={selectedPolicy?.id === policy.id}>
 												<th scope="row">{policy.name}</th>
 												<td class="numeric"><code>v{policy.version}</code></td>
@@ -1485,7 +1485,9 @@
 									</thead>
 									<tbody>
 										{#each filteredAssignments as assignment (assignment.id)}
-											{@const policySummary = policies.find((p) => p.id === assignment.policy_id)}
+											{const policySummary = $derived(
+												policies.find((p) => p.id === assignment.policy_id)
+											)}
 											<tr>
 												<td>
 													<span class={badgeClass(policyLevelTone(assignment.target.level))}>

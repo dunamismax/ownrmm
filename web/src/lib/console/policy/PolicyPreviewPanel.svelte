@@ -256,9 +256,10 @@
 				<h3>Inspect predicted effective policy &amp; provenance</h3>
 				<div class="inspect-selector">
 					{#each tenantPreview.sample_devices as sample (sample.device_id)}
-						{@const key = `device:${sample.device_id}`}
-						{@const label =
-							resolvers.deviceNames?.get(sample.device_id) ?? shortId(sample.device_id)}
+						{const key = $derived(`device:${sample.device_id}`)}
+						{const label = $derived(
+							resolvers.deviceNames?.get(sample.device_id) ?? shortId(sample.device_id)
+						)}
 						<button
 							type="button"
 							class="button {inspectedKey === key ? 'button-primary' : ''}"
@@ -279,7 +280,7 @@
 					{/each}
 
 					{#each tenantPreview.target_previews as targetPrev, idx (`target-${idx}`)}
-						{@const key = `target:${idx}`}
+						{const key = $derived(`target:${idx}`)}
 						<button
 							type="button"
 							class="button {inspectedKey === key ? 'button-primary' : ''}"

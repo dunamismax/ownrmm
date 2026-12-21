@@ -386,7 +386,7 @@
 							{:else}
 								<div class="device-checklist">
 									{#each activeDevices as dev (dev.id)}
-										{@const st = deviceStatus(dev)}
+										{const st = $derived(deviceStatus(dev))}
 										<label class="check">
 											<input
 												type="checkbox"
@@ -582,7 +582,7 @@
 						</thead>
 						<tbody>
 							{#each jobs as job (job.id)}
-								{@const st = jobStateBadge(job.state, job.exit_code)}
+								{const st = $derived(jobStateBadge(job.state, job.exit_code))}
 								<tr>
 									<th scope="row">
 										<a

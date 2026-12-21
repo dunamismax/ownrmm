@@ -13,7 +13,7 @@
 		"build": "vite build && node scripts/strip-scripts.js && node scripts/check-csp.js && node scripts/check-static.js",
 		"preview": "node scripts/serve-build.js",
 		"prepare": "svelte-kit sync || echo ''",
-		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write .",
 		"test": "vitest run",

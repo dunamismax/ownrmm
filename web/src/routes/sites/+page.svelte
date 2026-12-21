@@ -734,7 +734,7 @@
 							</thead>
 							<tbody>
 								{#each tokens as token (token.id)}
-									{@const status = tokenStatus(token)}
+									{const status = $derived(tokenStatus(token))}
 									<tr>
 										<th scope="row"><code>{shortId(token.id)}</code></th>
 										<td>{siteNameById.get(token.site_id) ?? shortId(token.site_id)}</td>

@@ -414,7 +414,7 @@
 						</thead>
 						<tbody>
 							{#each tenantDevices as device (device.id)}
-								{@const status = deviceStatus(device)}
+								{const status = $derived(deviceStatus(device))}
 								<tr>
 									<th scope="row">
 										<a
@@ -509,7 +509,7 @@
 						</thead>
 						<tbody>
 							{#each fleetDevices as device (device.device_id)}
-								{@const status = deviceStatus(device)}
+								{const status = $derived(deviceStatus(device))}
 								<tr>
 									<th scope="row">
 										<a

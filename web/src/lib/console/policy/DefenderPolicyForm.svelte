@@ -127,12 +127,12 @@
 			</p>
 			<div class="settings-grid">
 				{#each coreSettings as spec (spec.key)}
-					{@const entry = draft.scalars[spec.key]}
-					{@const errorText = errors[spec.key] ?? null}
-					{@const inputId = `${idPrefix}-${spec.key}`}
-					{@const lockId = `${idPrefix}-${spec.key}-lock`}
-					{@const errorId = `${idPrefix}-${spec.key}-error`}
-					{@const hintId = `${idPrefix}-${spec.key}-hint`}
+					{const entry = $derived(draft.scalars[spec.key])}
+					{const errorText = $derived(errors[spec.key] ?? null)}
+					{const inputId = $derived(`${idPrefix}-${spec.key}`)}
+					{const lockId = $derived(`${idPrefix}-${spec.key}-lock`)}
+					{const errorId = $derived(`${idPrefix}-${spec.key}-error`)}
+					{const hintId = $derived(`${idPrefix}-${spec.key}-hint`)}
 					<div class="setting-card">
 						<div class="field">
 							<label for={inputId}>{spec.label}</label>
@@ -179,12 +179,12 @@
 		<div class="group-body">
 			<div class="settings-grid">
 				{#each [...cloudSettings, ...operationalSettings] as spec (spec.key)}
-					{@const entry = draft.scalars[spec.key]}
-					{@const errorText = errors[spec.key] ?? null}
-					{@const inputId = `${idPrefix}-${spec.key}`}
-					{@const lockId = `${idPrefix}-${spec.key}-lock`}
-					{@const errorId = `${idPrefix}-${spec.key}-error`}
-					{@const hintId = `${idPrefix}-${spec.key}-hint`}
+					{const entry = $derived(draft.scalars[spec.key])}
+					{const errorText = $derived(errors[spec.key] ?? null)}
+					{const inputId = $derived(`${idPrefix}-${spec.key}`)}
+					{const lockId = $derived(`${idPrefix}-${spec.key}-lock`)}
+					{const errorId = $derived(`${idPrefix}-${spec.key}-error`)}
+					{const hintId = $derived(`${idPrefix}-${spec.key}-hint`)}
 					<div class="setting-card">
 						<div class="field">
 							<label for={inputId}>{spec.label}</label>
@@ -282,11 +282,13 @@
 					</thead>
 					<tbody>
 						{#each filteredAsrRules as rule (rule.guid)}
-							{@const entry = draft.asrRules[rule.guid]}
-							{@const errorText = errors[`asr_rules.${rule.guid}`] ?? null}
-							{@const selectId = `${idPrefix}-asr-${rule.number}`}
-							{@const lockId = `${idPrefix}-asr-${rule.number}-lock`}
-							{@const options = rule.supportsWarn ? ASR_MODE_OPTIONS_ALL : ASR_MODE_OPTIONS_NO_WARN}
+							{const entry = $derived(draft.asrRules[rule.guid])}
+							{const errorText = $derived(errors[`asr_rules.${rule.guid}`] ?? null)}
+							{const selectId = $derived(`${idPrefix}-asr-${rule.number}`)}
+							{const lockId = $derived(`${idPrefix}-asr-${rule.number}-lock`)}
+							{const options = $derived(
+								rule.supportsWarn ? ASR_MODE_OPTIONS_ALL : ASR_MODE_OPTIONS_NO_WARN
+							)}
 							<tr>
 								<td class="numeric">{rule.number}</td>
 								<th scope="row" class="wrap-cell">
@@ -356,12 +358,12 @@
 			</p>
 			<div class="sets-grid">
 				{#each EXCLUSION_SETS as spec (spec.key)}
-					{@const entry = draft.sets[spec.key]}
-					{@const errorText = errors[spec.key] ?? null}
-					{@const textareaId = `${idPrefix}-${spec.key}`}
-					{@const lockId = `${idPrefix}-${spec.key}-lock`}
-					{@const errorId = `${idPrefix}-${spec.key}-error`}
-					{@const hintId = `${idPrefix}-${spec.key}-hint`}
+					{const entry = $derived(draft.sets[spec.key])}
+					{const errorText = $derived(errors[spec.key] ?? null)}
+					{const textareaId = $derived(`${idPrefix}-${spec.key}`)}
+					{const lockId = $derived(`${idPrefix}-${spec.key}-lock`)}
+					{const errorId = $derived(`${idPrefix}-${spec.key}-error`)}
+					{const hintId = $derived(`${idPrefix}-${spec.key}-hint`)}
 					<div class="setting-card">
 						{#if spec.warning}
 							<div class="notice notice-warn">{spec.warning}</div>
@@ -420,10 +422,10 @@
 			{#if showAsrRuleExclusions}
 				<div class="sets-grid">
 					{#each ASR_RULES as rule (rule.guid)}
-						{@const entry = draft.asrRuleExclusions[rule.guid]}
-						{@const errorText = errors[`asr_rule_exclusions.${rule.guid}`] ?? null}
-						{@const textareaId = `${idPrefix}-asrexcl-${rule.number}`}
-						{@const lockId = `${idPrefix}-asrexcl-${rule.number}-lock`}
+						{const entry = $derived(draft.asrRuleExclusions[rule.guid])}
+						{const errorText = $derived(errors[`asr_rule_exclusions.${rule.guid}`] ?? null)}
+						{const textareaId = $derived(`${idPrefix}-asrexcl-${rule.number}`)}
+						{const lockId = $derived(`${idPrefix}-asrexcl-${rule.number}-lock`)}
 						<div class="setting-card">
 							<div class="field">
 								<label for={textareaId}>ASR #{rule.number}: {rule.name}</label>

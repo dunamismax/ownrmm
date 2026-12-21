@@ -466,12 +466,11 @@
 
 			<div class="status-grid" role="group" aria-label="Filter by compliance status">
 				{#each COMPLIANCE_STATUSES as entry (entry.status)}
-					{@const count = countForStatus(entry.status)}
-					{@const active = statusFilter === entry.status}
+					{const count = $derived(countForStatus(entry.status))}
+					{const active = $derived(statusFilter === entry.status)}
 					<button
 						type="button"
-						class="status-card"
-						class:status-card-active={active}
+						class={['status-card', active && 'status-card-active']}
 						data-status-card={entry.status}
 						aria-pressed={active}
 						onclick={() => toggleStatus(entry.status)}
@@ -567,12 +566,11 @@
 				</p>
 				<div class="df56-pills" role="group" aria-label="Filter by setting state">
 					{#each DF56_STATES as entry (entry.state)}
-						{@const count = matrix ? matrix.totals.df56[entry.countKey] : 0}
-						{@const active = df56Filter === entry.state}
+						{const count = $derived(matrix ? matrix.totals.df56[entry.countKey] : 0)}
+						{const active = $derived(df56Filter === entry.state)}
 						<button
 							type="button"
-							class="df56-pill"
-							class:df56-pill-active={active}
+							class={['df56-pill', active && 'df56-pill-active']}
 							data-df56-pill={entry.state}
 							aria-pressed={active}
 							onclick={() => toggleDf56(entry.state)}
@@ -620,13 +618,15 @@
 					</thead>
 					<tbody>
 						{#each devices as device (device.device_id)}
-							{@const meta = complianceStatusMeta(device.status)}
-							{@const conn = deviceStatus({
-								connected: device.connected,
-								revoked_ms: device.revoked_ms
-							})}
-							{@const expanded = Boolean(expandedDeviceIds[device.device_id])}
-							{@const fullDetail = deviceDetails[device.device_id]}
+							{const meta = $derived(complianceStatusMeta(device.status))}
+							{const conn = $derived(
+								deviceStatus({
+									connected: device.connected,
+									revoked_ms: device.revoked_ms
+								})
+							)}
+							{const expanded = $derived(Boolean(expandedDeviceIds[device.device_id]))}
+							{const fullDetail = $derived(deviceDetails[device.device_id])}
 							<tr data-device-row={device.device_id} data-device-status={device.status}>
 								<th scope="row">
 									<div class="cell-stack">
@@ -758,7 +758,7 @@
 															</thead>
 															<tbody>
 																{#each device.differing_fields as diff (diff.setting)}
-																	{@const stateMeta = df56StateMeta(diff.state)}
+																	{const stateMeta = $derived(df56StateMeta(diff.state))}
 																	<tr>
 																		<th scope="row">
 																			<div class="cell-stack">
@@ -871,7 +871,7 @@
 																</thead>
 																<tbody>
 																	{#each fullDetail.settings as row (row.setting)}
-																		{@const rowMeta = df56StateMeta(row.state)}
+																		{const rowMeta = $derived(df56StateMeta(row.state))}
 																		<tr>
 																			<th scope="row">
 																				<span>{formatSettingLabel(row.setting)}</span>
