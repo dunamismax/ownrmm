@@ -27,8 +27,9 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			await expect(page).toHaveTitle(/^OwnRMM/);
 			// What the step asks the page to say: what it is, its status, the architecture, the source.
 			for (const name of [
+				'From inventory to alerts.',
 				'Status',
-				'Planned for 1.0',
+				'Still to build for 1.0',
 				'After version 1.0',
 				'Architecture',
 				'What if someone gets in?',
@@ -75,7 +76,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			const surface = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
 			expect(surface).not.toBe('rgba(0, 0, 0, 0)');
 
-			// The wordmark and the hero arrived, decoded, in the reader's own colour scheme.
+			// The wordmark, the hero and the console's picture arrived, decoded, in the reader's own colour scheme.
 			const images = await page.locator('img').evaluateAll((all) =>
 				all.map((image) => {
 					const img = image as HTMLImageElement;
@@ -84,7 +85,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			);
 			expect(images.map((image) => image.src)).toEqual([
 				`/wordmark-${colorScheme}.svg`,
-				`/hero-${colorScheme}.svg`
+				`/hero-${colorScheme}.svg`,
+				`/console-${colorScheme}.png`
 			]);
 			for (const image of images) expect(image.width, image.src).toBeGreaterThan(0);
 
@@ -151,6 +153,8 @@ test('every response carries the security headers, and a path with no file is a 
 		'/wordmark-dark.svg',
 		'/hero-light.svg',
 		'/hero-dark.svg',
+		'/console-light.png',
+		'/console-dark.png',
 		'/social-card.png',
 		'/robots.txt'
 	]) {

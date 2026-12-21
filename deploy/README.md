@@ -1,6 +1,6 @@
 # Deploying ownrmm-server
 
-**The server is provisioned, bootstrapped (`P1.9d`, closed), and live-cutover/recovery-verified on `ubuntu-vm` (`P1.9e`, 2026-12-16; awaiting live agent reconnect in `P1.9` and an external down-alert destination).** The public site has its own runbook, [site/README.md](site/README.md).
+**The server is provisioned, bootstrapped (`P1.9d`, closed), and live-cutover/recovery-verified on `ubuntu-vm` (`P1.9e`, 2026-12-16). Lab machines are enrolled against it, and the host's own monitor alerts the owner when it goes down.** **Now** in [BUILD.md](../BUILD.md#now) names the live revision. The public site has its own runbook, [site/README.md](site/README.md).
 
 The host's web platform contract wins where this page differs: `docs/web-platform.md` and `config/web-platform.json` in the owner's `ubuntu-vm-backup` repository (updated at commit `9d4f460` with `ownrmm-server`'s ports, backup entries, and `caddy-dns/cloudflare` pin). The business domain, its two hostnames, every address and every other site's name stay out of this repository ([AGENTS.md](../AGENTS.md#12-repository-boundaries)); live hostnames exist only in host configuration and DNS.
 

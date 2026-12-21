@@ -6,7 +6,7 @@
 	const origin = 'https://ownrmm.com';
 	const title = 'OwnRMM: self-hosted RMM for Windows';
 	const description =
-		'Open-source remote monitoring and management for small IT teams. See how OwnRMM works, what’s built and what’s planned for Windows.';
+		'Open-source remote monitoring and management for small IT teams. See what OwnRMM does on Windows today and what is left before version 1.0.';
 
 	const icons = {
 		external: 'M5 19 19 5M6 5h13v13',
@@ -29,21 +29,47 @@
 		{ icon: 'people', name: 'Multi-tenant', text: 'Isolated by design' },
 		{ icon: 'shield', name: 'No telemetry', text: 'Your data stays yours' }
 	] as const;
+	const working = [
+		{
+			name: 'Inventory',
+			text: 'Hardware, disks, software, services, local administrators, pending reboots and Windows 11 readiness for every machine.'
+		},
+		{
+			name: 'Defender policy',
+			text: 'The agent applies the Microsoft Defender settings you choose. It checks for drift every 15 to 60 minutes and repairs it, even when the server is offline.'
+		},
+		{
+			name: 'Compliance',
+			text: 'One screen shows which machines are compliant, drifting or failing, and the settings behind each result.'
+		},
+		{
+			name: 'Scripts',
+			text: 'Run PowerShell or CMD from a versioned library with typed parameters and a timeout, and watch the output arrive live.'
+		},
+		{
+			name: 'Alerts',
+			text: 'Hear about low disk space, stopped services, new local administrators or an unapproved Defender exclusion through Discord, Slack, ntfy, Pushover or your own webhook.'
+		},
+		{
+			name: 'Audit log',
+			text: 'Each tenant has an append-only record of who did what. Its entries are hash-chained, so a check finds an altered one.'
+		}
+	];
 	const parts = [
 		{
 			icon: 'server',
 			name: 'Rust server',
-			text: 'Separate listeners handle agent and operator traffic. The server records changes in a hash-chained audit log.'
+			text: 'Separate listeners handle agent and operator traffic. Every operator change is written to the audit log.'
 		},
 		{
 			icon: 'agent',
 			name: 'Device agent',
-			text: 'Each agent will connect out over TLS 1.3 and keep applying its last verified policy when the server is unreachable.'
+			text: 'A Windows service that connects out over TLS 1.3 and never listens. It keeps applying its last verified policy when the server is unreachable.'
 		},
 		{
 			icon: 'console',
 			name: 'Web console',
-			text: 'A static console will give operators a view of their fleet. All requests stay on your own domain.'
+			text: 'Static files that load nothing from other sites. Operators sign in with a passkey, or a password and a one-time code.'
 		},
 		{
 			icon: 'database',
@@ -54,15 +80,15 @@
 	const protections = [
 		{
 			name: 'A key for each device',
-			text: 'Every machine will generate its own Ed25519 key. A stolen enrollment token cannot impersonate an enrolled device.'
+			text: 'Every machine generates its own Ed25519 key. A stolen enrollment token cannot impersonate an enrolled device.'
 		},
 		{
 			name: 'A second check for sensitive actions',
-			text: 'Operators will need a recent identity check to run a script or open a shell. The audit trail records who acted.'
+			text: 'High-risk actions, such as running an unreviewed script, need an identity check from the last five minutes. The server enforces it.'
 		},
 		{
 			name: 'An offline signing key',
-			text: 'Agents will accept only signed updates. Even someone who takes over the server cannot sign a new agent binary.'
+			text: 'Before 1.0, agents will update themselves only from releases signed offline. Someone who takes over the server will not be able to sign one.'
 		}
 	];
 	const after = [
@@ -154,7 +180,7 @@
 				src="/hero-light.svg"
 				width="720"
 				height="550"
-				alt="Planned network: two small machines, a laptop and a workstation, each connected to one OwnRMM server."
+				alt="Two small machines, a laptop and a workstation, each connected to one OwnRMM server."
 			/>
 		</picture>
 	</div>
@@ -169,14 +195,43 @@
 		</ul>
 	</div>
 
+	<section class="wrap block" id="today" aria-labelledby="today-heading">
+		<p class="eyebrow">Working today</p>
+		<h2 id="today-heading">From inventory to alerts.</h2>
+		<p class="lead">
+			The server, Windows agent and console run together on lab machines with Windows 10, Windows 11
+			and Windows Server 2019. None of it is released yet.
+		</p>
+		<figure>
+			<picture>
+				<source srcset="/console-dark.png" media="(prefers-color-scheme: dark)" />
+				<img
+					src="/console-light.png"
+					width="1920"
+					height="1425"
+					alt="The console’s device list: eight Windows machines at two sites, with their status, Windows version, agent version, update ring and last contact. Seven are online."
+				/>
+			</picture>
+			<figcaption>The console’s device list, shown with made-up machines.</figcaption>
+		</figure>
+		<dl class="parts features">
+			{#each working as item (item.name)}
+				<div>
+					<dt>{item.name}</dt>
+					<dd>{item.text}</dd>
+				</div>
+			{/each}
+		</dl>
+	</section>
+
 	<section class="wrap block" id="architecture" aria-labelledby="arch-heading">
 		<p class="eyebrow">Architecture</p>
 		<h2 id="arch-heading">
 			<span class="sr-only">Architecture — </span>Two programs. One database.
 		</h2>
 		<p class="lead">
-			The plan calls for one Rust server, a small agent on each device and PostgreSQL for storage
-			and job scheduling.
+			One Rust server, a small agent on each device, and PostgreSQL for storage and job scheduling.
+			There is no message broker or cache to run.
 		</p>
 		<dl class="parts">
 			{#each parts as part (part.name)}
@@ -226,24 +281,22 @@
 			<section id="status">
 				<h2>Project status</h2>
 				<p>
-					<strong>There is nothing to install yet.</strong> Operators can sign in with a password and
-					a one-time code. The server enforces roles and tenant boundaries and records changes in audit
-					logs. The agent and console are still placeholders.
+					<strong>There is nothing to install yet.</strong> Inventory, scripts and Defender
+					enforcement <a href="#today">work in the lab</a>. Alert delivery is being finished, and
+					Windows Update comes next.
 				</p>
 			</section>
 			<section id="does">
-				<h2>Planned for 1.0</h2>
+				<h2>Still to build for 1.0</h2>
 				<ul>
 					<li>
-						Inventory for Windows 10, 11 and Server, including disk space, pending reboots and
-						Windows 11 readiness.
+						Windows updates in staged rings, with approvals, maintenance windows, reboot notices and
+						patch timing reports.
 					</li>
-					<li>Defender policy enforcement and alerts for unauthorized exclusions.</li>
-					<li>Staged updates with maintenance windows, reboot notices and patch timing reports.</li>
-					<li>
-						Audited scripts and shell access, plus integrations with RustDesk and existing backup
-						tools.
-					</li>
+					<li>Scheduled scripts and an interactive shell, both audited.</li>
+					<li>RustDesk launch and backup job monitoring.</li>
+					<li>A signed Windows installer and signed agent updates.</li>
+					<li>A Docker Compose kit, single sign-on and documentation for self-hosters.</li>
 				</ul>
 			</section>
 			<section id="after">

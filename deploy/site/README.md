@@ -47,7 +47,7 @@ git clone https://github.com/dunamismax/ownrmm.git ~/github/ownrmm
    /usr/local/sbin/with-deploy-lock /home/sawyer/web-work/ownrmm.com-<commit>/src/deploy/site/cutover.sh /home/sawyer/web-work/ownrmm.com-<commit>
    ```
 
-The cutover runs in one locked process and stops at the first failure, naming the step:
+The cutover runs in one locked process and stops at the first failure, naming the step. Its steps are numbered from 2, because `prepare.sh` was step 1:
 
 2. **Stage** the release as `releases/<commit>`, root-owned and read-only to everyone else, checked against the prepared checksums, with no script in it.
 3. **Check** the fragment with `caddy-apply --check`, as the `caddy` user would load it, if it differs from the installed one. Nothing a reader sees has changed yet.
@@ -57,7 +57,7 @@ The cutover runs in one locked process and stops at the first failure, naming th
 
 ## If a deploy fails
 
-Up to and including step 3 the previous release is still serving and nothing needs cleaning up. If step 5 or 6 fails, the new release is live: read the cutover's output and `journalctl -u caddy`, fix the cause in a new commit, and deploy that. Never point `current` back at an older release. If the check missed something, extend `site/scripts/smoke.js` in the same commit.
+Up to and including cutover step 3 the previous release is still serving and nothing needs cleaning up. If cutover step 5 or 6 fails, the new release is live: read the cutover's output and `journalctl -u caddy`, fix the cause in a new commit, and deploy that. Never point `current` back at an older release. If the check missed something, extend `site/scripts/smoke.js` in the same commit.
 
 ## Checks
 

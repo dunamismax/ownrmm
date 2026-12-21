@@ -8,7 +8,7 @@ PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (
 - **Supported token input paths:**
   1. **Standard input pipe (`-TokenStdin`)** for automated deployments:
      ```powershell
-     $tokenSecure | ... # or pipe from a protected secret store:
+     # Pipe the token from a protected secret store:
      Get-Secret -Name OwnRMMEnrollToken -AsPlainText | .\install.ps1 -Origin agent.example.com -TokenStdin
      ```
   2. **PowerShell `SecureString` (`-EnrollmentToken`)** from an in-memory secret.

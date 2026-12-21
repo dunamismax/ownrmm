@@ -1,10 +1,10 @@
 # Contributing to OwnRMM
 
-How to set up a development machine from nothing and run every check. Read [AGENTS.md](AGENTS.md) for the conventions and invariants, and **Now** in [BUILD.md](BUILD.md) for what is being built.
+How to set up a development machine from nothing and run every check. Read [AGENTS.md](AGENTS.md) for the conventions and invariants, the manual it links for [the area you will edit](AGENTS.md#scoped-manuals-read-before-editing-that-area), and **Now** in [BUILD.md](BUILD.md) for what is being built.
 
 OwnRMM is MIT licensed ([LICENSE](LICENSE)). By contributing you agree that your work is distributed under it. OwnRMM is written clean-room: do not read, copy or translate the source of any other RMM or remote-support product while working on it ([AGENTS.md](AGENTS.md#8-conventions-and-invariants)).
 
-> **This software will run commands as `SYSTEM` and `root` on other people's computers.** Development builds talk only to lab machines. Never put a token, a key or a real hostname in this repository, a log or a commit message.
+> **This software runs commands as `SYSTEM` and `root` on other people's computers.** Development builds talk only to lab machines. Never put a token, a key or a real hostname in this repository, a log or a commit message.
 
 ## What you need
 
@@ -109,7 +109,7 @@ cargo test -p ownrmm-db --locked
 - With the variable unset, each database test prints `SKIPPED` and passes without having run. Set it. CI's Linux job sets `OWNRMM_TEST_DATABASE_REQUIRED=1` as well, which makes an unset variable a failure.
 - A build needs no database: the query macros read `.sqlx/`. After changing a query or a migration, run `./scripts/sqlx-prepare.sh` and commit `.sqlx/`; CI runs it with `--check`. `./scripts/sqlx-prepare.sh --keep` leaves a migrated database in place and prints a `DATABASE_URL` for it, to write queries against.
 - **Never edit a migration that has been applied anywhere.** Add a new file. sqlx stores each file's checksum and refuses to run when one has changed.
-- **A new table** goes in [MT-9 or MT-10](docs/spec/multi-tenancy.md) first, its migration, [docs/schema.md](docs/schema.md) and the lists in `crates/ownrmm-db/src/tests/mod.rs`. Catalog tests check the database against the lists. Review the docs separately, and a tenant-owned table needs a row for each fixture tenant in `seed_tenant` there, so that the isolation tests have something to try.
+- **A new table** goes in [MT-9 or MT-10](docs/spec/multi-tenancy.md) first, its migration, [docs/schema.md](docs/schema.md) and the lists in `crates/ownrmm-db/src/tests/mod.rs`. Catalog tests check the database against the lists, but nothing checks the two documents, so read them again yourself. A tenant-owned table also needs a row for each fixture tenant in `seed_tenant` there, so that the isolation tests have something to try.
 - **A new query** is a method on `TenantTx` that names `tenant_id` in its `WHERE` clause. Row-level security is the second barrier, not the first.
 
 ### The server
@@ -125,6 +125,8 @@ cargo test -p ownrmm-db --locked
 | `OWNRMM_AGENT_PROXY_SECRET`, `OWNRMM_OPERATOR_PROXY_SECRET` | The mark the reverse proxy adds to each listener's requests: 32 to 128 visible ASCII characters, and two different values. Secrets. |
 | `OWNRMM_OPERATOR_ORIGIN` | The console's origin, exactly as a browser writes it in `Origin`: `https://rmm.example.com`. `http` is accepted for `localhost` and `127.0.0.1` alone. |
 | `OWNRMM_AGENT_ORIGIN` | The agent origin's lowercase DNS hostname, matched against signed `audience` claims (PR-31, PR-33, PR-47), such as `rmm-agent.example.com` or `agent.localhost`. Must differ from `OWNRMM_OPERATOR_ORIGIN`'s host (D-16). |
+| `OWNRMM_STATE_DIR` | Optional. An absolute directory for the audit watermark and the quarantine latch, which let the server notice at startup that its database was rolled back (TM-53). Unset, neither check runs. |
+| `OWNRMM_MIGRATE_LOCK_TIMEOUT_MS` | Optional, for `migrate` alone. How long a migration waits for a lock before it gives up, 100 to 300000. Default 5000. |
 | `OWNRMM_SEALING_KEYS` | The keys that seal what the database must give back, such as a TOTP seed: `version:key` entries separated by commas, each key 32 bytes as 64 lower-case hexadecimal characters. A secret. `ownrmm-cli bootstrap` reads it too. Losing it loses every sealed value ([docs/security.md](docs/security.md#15-secrets-at-rest)). |
 
 To run it on your own machine, against a throwaway database that is provisioned and migrated as the host's would be:
@@ -160,7 +162,7 @@ curl -i -H "x-ownrmm-proxy: $OWNRMM_OPERATOR_PROXY_SECRET" -H 'x-ownrmm-client-a
 
 - **There is no default operator and no sign-up.** `ownrmm-cli bootstrap` creates the first operator of an instance and refuses to make a second. It reads `OWNRMM_DATABASE_URL` and `OWNRMM_SEALING_KEYS`, as the server does, and prints the generated password and TOTP secret to standard output once. Signing in needs both.
 - **An operator who has lost every way to sign in** is given a setup token by a `super_admin`, through the API, and sets new credentials with it. The last `super_admin` has nobody to ask: `cargo run -p ownrmm-cli --locked -- operator recover you@example.test`, with `OWNRMM_DATABASE_URL` set, ends their sessions, removes their factors and prints a setup token once. Never paste what it prints anywhere.
-- **The session cookie is always `Secure`.** `curl` sends it back over `http://127.0.0.1` only if you pass it yourself (`-H "cookie: __Host-ownrmm_session=<value>"`); a browser's rule for a `Secure` cookie on `http://localhost` differs between browsers, which is `P1.8`'s to settle for local development.
+- **The session cookie is always `Secure`.** `curl` sends it back over `http://127.0.0.1` only if you pass it yourself (`-H "cookie: __Host-ownrmm_session=<value>"`); browsers differ over a `Secure` cookie on `http://localhost`, so the browser tests use `https://localhost:4197` ([Web](#web)).
 - **Nothing answers without the proxy's mark.** A plain `curl http://127.0.0.1:4432/healthz` is a `403`, by design: on a shared host any local account can reach a loopback port ([docs/security.md](docs/security.md#2-the-proxys-mark-and-the-client-address)). There is no switch that turns the mark off.
 - **Do not name the server's database in `DATABASE_URL`.** sqlx's macros read that variable when the workspace is compiled. The server reads `OWNRMM_DATABASE_URL`.
 - **`revision` in `/healthz` is `unknown`** unless the build was given the commit: `OWNRMM_REVISION=$(git rev-parse HEAD) cargo build -p ownrmm-server --locked`. A deploy does that.
@@ -186,7 +188,7 @@ pnpm e2e:server                   # the browser tests with that stack behind the
 
 The browser tests run against the production build, so run `pnpm build` first. They start the local console origin (`scripts/serve-build.js`) on `https://localhost:4197` (`E2E_PORT` changes the port), which sends the console's security headers. It is served over TLS with a certificate made in memory for the run, which only the test browsers accept: the session cookie is `Secure`, and WebKit will not keep it from plain `http`. Nothing is added to your keychain. File arguments come before `--project`.
 
-`pnpm stack` and `pnpm e2e:server` need `OWNRMM_TEST_DATABASE_URL` (as [the database tests](#the-server) do), `cargo`, `psql` and sqlx-cli. `pnpm stack` builds the server, makes and migrates a database, creates the first operator and serves the console at `http://localhost:4197`, forwarding `/api/*` and `/healthz` to the server as the reverse proxy would. It prints that operator's password and TOTP secret once; Ctrl-C stops the server and drops the database. Chromium and Firefox keep the session cookie from that address, and WebKit does not, as Playwright's builds of each measured on 2026-12-13. For Safari, start it with `OWNRMM_CONSOLE_TLS=1` and accept the browser's warning for that page; that was verified in Playwright's WebKit with the certificate accepted, and not yet by hand in Safari itself. Without `pnpm e2e:server`, the tests that need a server are skipped and say so. CI runs `pnpm e2e:server` in a job of its own, with `OWNRMM_E2E_STACK_REQUIRED=1`: there a test that needs the server and did not run and pass, in any browser, fails the job. A test that needs the server carries the tag `@server` (`SERVER_TAG` in `e2e/lib/stack.ts`) beside its skip.
+`pnpm stack` and `pnpm e2e:server` need `OWNRMM_TEST_DATABASE_URL` (as [the database tests](#the-database) do), `cargo`, `psql` and sqlx-cli. `pnpm stack` builds the server, makes and migrates a database, creates the first operator and serves the console at `http://localhost:4197`, forwarding `/api/*` and `/healthz` to the server as the reverse proxy would. It prints that operator's password and TOTP secret once; Ctrl-C stops the server and drops the database. Chromium and Firefox keep the session cookie from that address, and WebKit does not, as Playwright's builds of each measured on 2026-12-13. For Safari, start it with `OWNRMM_CONSOLE_TLS=1` and accept the browser's warning for that page; that was verified in Playwright's WebKit with the certificate accepted, and not yet by hand in Safari itself. Without `pnpm e2e:server`, the tests that need a server are skipped and say so. CI runs `pnpm e2e:server` in a job of its own, with `OWNRMM_E2E_STACK_REQUIRED=1`: there a test that needs the server and did not run and pass, in any browser, fails the job. A test that needs the server carries the tag `@server` (`SERVER_TAG` in `e2e/lib/stack.ts`) beside its skip.
 
 Rules the build and the tests enforce:
 
@@ -248,7 +250,7 @@ Rules the checks enforce:
 
 Work happens on `main`. The source is mirrored on [GitHub](https://github.com/dunamismax/ownrmm) and [Codeberg](https://codeberg.org/dunamismax/ownrmm); bug reports are welcome on either.
 
-**A vulnerability is not a bug report.** Report one in private, through GitHub's private vulnerability reporting for the repository (**Security**, then **Report a vulnerability**), and not in a public issue. [docs/security.md](docs/security.md#16-reporting-a-vulnerability) says what to include.
+**A vulnerability is not a bug report.** Report one in private, through GitHub's private vulnerability reporting for the repository (**Security**, then **Report a vulnerability**), and not in a public issue. [SECURITY.md](SECURITY.md) says how and what to include.
 
 ## Feedback from operators
 

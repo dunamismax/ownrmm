@@ -273,6 +273,7 @@ h2 {
 	line-height: 1.65;
 	margin-top: 1.15rem;
 	max-width: 39rem;
+	text-wrap: pretty;
 }
 .parts {
 	gap: 2rem;
@@ -298,10 +299,37 @@ dd,
 	margin-top: 0.6rem;
 	line-height: 1.7;
 }
+#today {
+	padding-bottom: 0;
+}
+.features {
+	grid-template-columns: repeat(3, 1fr);
+}
+figure {
+	margin-top: 3rem;
+}
+figure img {
+	width: 100%;
+	height: auto;
+	border: 1px solid var(--line);
+	border-radius: 0.8rem;
+	box-shadow: 0 12px 32px #1324491a;
+}
+figcaption {
+	margin-top: 0.9rem;
+	font-size: 0.9rem;
+	color: var(--muted);
+}
 .split {
 	display: grid;
 	grid-template-columns: 4fr 5fr;
 	gap: 10%;
+}
+/* The roadmap's list is much taller than its heading, so the heading stays beside it. */
+#roadmap > div:first-child {
+	position: sticky;
+	top: 3rem;
+	align-self: start;
 }
 .security {
 	background: #101d39;
@@ -325,6 +353,7 @@ dd,
 }
 .text-link,
 .lead a,
+.timeline p a,
 summary {
 	color: var(--accent);
 	font-weight: 600;
@@ -335,6 +364,7 @@ summary {
 	margin-top: 1.4rem;
 }
 .lead a,
+.timeline p a,
 .text-link:hover,
 summary:hover,
 .stage:hover {
@@ -478,6 +508,9 @@ footer a {
 	.split {
 		grid-template-columns: 1fr;
 		gap: 2.5rem;
+	}
+	#roadmap > div:first-child {
+		position: static;
 	}
 	footer {
 		align-items: flex-start;

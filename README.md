@@ -11,7 +11,7 @@
 Rust agent and one PostgreSQL database, for Windows 10 and 11 first, then
 macOS and Linux. MIT licensed, with no paid tier.**
 
-[What it is being built to do](#what-it-is-being-built-to-do) &middot;
+[What it does](#what-it-does) &middot;
 [Security model](#security-model) &middot;
 [Platforms](#platforms) &middot;
 [Roadmap](#roadmap) &middot;
@@ -21,13 +21,16 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 
 </div>
 
-> **In development. There is no installable RMM release yet.** The console
-> supports operator sign-in, passkeys, inventory views and live job output.
-> The Windows service and script runner have passed lab tests. Native Windows
-> inventory collection and the complete installation workflow are still open.
-> The first usable milestone is a Windows 10 and a Windows 11 lab machine
-> reporting inventory, running a diagnostic with live output, and showing
-> who ran it. The features below describe the planned product. [Build tracker](BUILD.md)
+> **In development. There is no release to install yet.** The server, the
+> Windows agent and the console work together on lab machines running
+> Windows 10, Windows 11 and Windows Server 2019. The builds are unsigned and
+> for disposable lab machines only. The [roadmap](#roadmap) says what is left,
+> and the [build tracker](BUILD.md) has every step.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/console-dark.png">
+  <img src="docs/brand/console-light.png" alt="The OwnRMM console's device list, showing eight made-up Windows machines at two sites with their status, Windows version, update ring and last contact." width="100%">
+</picture>
 
 ## What OwnRMM is
 
@@ -56,50 +59,64 @@ Four choices shape it:
   `SYSTEM` or `root` on every machine it manages, so the design asks what each
   compromise is worth to an attacker and makes the answer as small as it can.
 
-## What it is being built to do
+## What it does
 
-Version 1.0 is for Windows 10, 11 and Server. What comes after it is under
+Version 1.0 is for Windows 10, 11 and Server. This section separates what is
+built today from what 1.0 still needs. What comes after 1.0 is under
 [After 1.0](#after-10-the-road-to-20).
+
+### Built
+
+These work in development builds. The agent parts are tested on Windows lab
+machines.
 
 - **See the fleet.** Hardware and serial numbers, operating system, disks and
   their health, disk encryption, installed software, services, network
-  addresses, signed-in users, uptime, pending reboots and local administrators,
-  with an alert when a new administrator appears that nobody expected. Each
-  Windows 10 machine shows whether it can take Windows 11, which requirements
-  it fails, and whether Extended Security Updates still cover it.
+  addresses, signed-in users, uptime, pending reboots and local administrators.
+  Each Windows 10 machine shows whether it can take Windows 11, which
+  requirements it fails, and whether Extended Security Updates still cover it.
 - **Harden Microsoft Defender and keep it hardened.** Real-time, behaviour and
-  script scanning, network protection, cloud protection and every attack
-  surface reduction rule, set as policy. The agent checks for drift on a
-  schedule, repairs it without needing the server, and raises a high-severity
-  alert when an exclusion appears that policy does not allow. One screen shows
-  every device as compliant, drifting or failing, field by field.
+  script scanning, network protection, cloud protection and the attack surface
+  reduction rules, set as policy. The agent checks for drift every 15 to 60
+  minutes and repairs it without needing the server. A setting that Group
+  Policy or another tool controls is reported, not fought over. One screen
+  shows every device as compliant, drifting or failing, setting by setting.
+- **Run scripts.** A versioned library of PowerShell and CMD scripts with typed
+  parameters, timeouts and live output. Running anything ad hoc needs a second
+  proof of identity.
+- **Alert without noise.** Monitors watch disk space, services, the event log,
+  local administrators, Defender, pending reboots and lost contact. A Defender
+  exclusion that policy does not allow raises a high-severity alert. Alerts are
+  deduplicated, held back while a check is flapping, and acknowledged by a
+  person. Each tenant routes them to a webhook, Discord, Slack, ntfy or
+  Pushover.
+- **Keep a record nobody can quietly edit.** Sign-ins, enrollments, policy
+  changes and script runs go into an append-only, hash-chained audit log.
+
+### Still to build for 1.0
+
 - **Patch Windows in rings.** Updates go through the Windows Update Agent in
   stages: canary machines at once, standard workstations a week later, critical
   machines two weeks later or by hand. Individual updates can be approved,
   declined or held. Installs keep to maintenance windows in the device's own
-  time, and a reboot never surprises the person at the desk, who is warned
-  first and can snooze it. Reports show how many days each update took to
-  install against the target a tenant sets, the evidence insurers now ask for.
-- **Run scripts and open a shell.** A versioned script library with typed
-  parameters, timeouts and live output; schedules; scripts that run when a
-  machine enrolls or when a check fails; and an interactive terminal. Running
-  anything ad hoc needs a second proof of identity and is written to the audit
-  log.
-- **Work with RustDesk instead of replacing it.** OwnRMM finds each machine's
-  RustDesk ID, checks that it points at your own relay, and puts a one-click
-  connect on every device. It can install or repair RustDesk from an installer
-  whose hash and signature it has verified.
+  time. The person at the desk is warned before a reboot and can snooze it.
+  Reports show how many days each update took to install against the target a
+  tenant sets, the evidence insurers now ask for.
+- **Schedule scripts and open a shell.** Scripts that run on a schedule, when a
+  machine enrolls or when a check fails, and an interactive terminal.
+- **Finish alerting.** Email delivery, an alert when the agent is uninstalled
+  rather than merely offline, and one when an unapproved remote-access tool
+  appears.
+- **Work with RustDesk instead of replacing it.** OwnRMM will find each
+  machine's RustDesk ID, check that it points at your own relay, and put a
+  one-click connect on every device. It will install or repair RustDesk only
+  from an installer whose hash and signature it has verified.
 - **Watch the backups.** Duplicati job health is read on the machine, so no
   backup passphrase is ever sent to the server, with an optional freshness
   check on a Backblaze B2 bucket.
-- **Alert without noise.** Alerts are deduplicated, suppressed while a check is
-  flapping, acknowledged by a person, and sent per tenant by email, webhook,
-  Discord, Slack, ntfy or Pushover. An agent that is removed is told apart
-  from one that is merely offline, and a remote-access tool that nobody
-  approved raises an alert the moment it appears.
-- **Keep a record nobody can quietly edit.** Every sign-in, enrollment, policy
-  change, script run, terminal session, reboot and remote-support launch goes
-  into an append-only, hash-chained audit log.
+- **Ship it safely.** A signed Windows installer, agent updates signed by a key
+  kept offline, a Docker Compose kit, optional single sign-on and
+  documentation for self-hosters.
 
 ## Platforms
 
@@ -115,9 +132,9 @@ error.
 | **Updates** | Windows Update Agent, rings, windows, reboot control | `softwareupdate`, Homebrew | `apt`, `dnf`, `pacman`, `zypper` |
 | **Scripts** | PowerShell, CMD | `zsh`, `bash`, `osascript` | `bash`, `sh`, `python3` |
 | **Shell** | ConPTY | POSIX PTY | POSIX PTY |
-| **Order of work** | 1.0 | After 1.0 (Phase 8) | After 1.0 (Phase 8) |
+| **Order of work** | 1.0 (in progress) | After 1.0 (Phase 8) | After 1.0 (Phase 8) |
 
-**Windows targets.** The planned x64 agent targets Windows 10 version 1809
+**Windows targets.** The x64 agent targets Windows 10 version 1809
 and later, Windows 11, and Windows Server 2019 and later. ARM64 builds require
 real-hardware verification before support. Windows 7 and 32-bit Windows are
 outside the plan. Agent compatibility and eligibility for Microsoft security
@@ -152,6 +169,8 @@ Around that:
   The operator supplies the server address and enrollment token at install time.
   Self-hosters can use the project build without a signing subscription or
   build and sign their own.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 Even with signed-script mode enabled, the server retains authority over
 Defender policy, patch approvals and reboots. The threat model explains these
@@ -201,9 +220,9 @@ why Windows patch evidence, reliable job results and recovery come first.
 
 | Phase | What | Status |
 | --- | --- | --- |
-| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
-| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | In progress. Windows inventory collection is next. See [Phase 1](BUILD.md#phase-1--the-core-slice) for outstanding checks. |
-| 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Not started |
+| 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the first four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
+| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and an outside evaluator. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
+| 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | In progress. Defender policy, compliance, metrics, monitors and incidents are done. Alert delivery is being finished. See [Phase 2](BUILD.md#phase-2--defender-and-alerting) |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |
 | 5 | The public kit: the Docker Compose kit, single sign-on and the documentation site | Not started |
@@ -233,25 +252,24 @@ a `1.x` release, in this order, and 2.0 is declared when all of them are done.
 
 ## Repository layout
 
-The target layout. Directories appear as the steps that create them land.
-
 ```text
 ownrmm/
 ├── AGENTS.md, BUILD.md, README.md   How work is done, where it stands, what this is
-├── CONTRIBUTING.md, LICENSE         Setting up and running every check; the MIT License
+├── CONTRIBUTING.md, SECURITY.md     Setting up and running every check; reporting a vulnerability
+├── LICENSE                          The MIT License
 ├── crates/
 │   ├── ownrmm-proto/                Wire types, device signatures, release manifests
 │   ├── ownrmm-policy/               The policy cascade and the desired-against-actual diff
 │   ├── ownrmm-db/                   Migrations, tenant-scoped queries, the audit log
 │   ├── ownrmm-server/               The server: API, agent channel, scheduler, alerts
 │   ├── ownrmm-agent-core/           The agent's loop, transport and offline cache
-│   ├── ownrmm-agent/                The agent binary and its Windows, macOS and Linux backends
-│   └── ownrmm-cli/                  Operator tool: bootstrap, tokens, the offline release signer
+│   ├── ownrmm-agent/                The agent binary and its Windows backend
+│   └── ownrmm-cli/                  Host tool: first operator, account recovery, audit checks
 ├── web/                             The operator console
-├── site/                            The public site and documentation
-├── installer/                       Windows MSI, macOS package, Linux packages
-├── deploy/                          systemd units, Caddy configuration, the Docker Compose kit
-├── docs/                            Specs, threat model, self-hosting guide
+├── site/                            The public site, ownrmm.com
+├── installer/                       Lab install scripts for Windows; the signed MSI comes in Phase 4
+├── deploy/                          systemd units, Caddy configuration, deploy and backup scripts
+├── docs/                            Specs, threat model, schema, security and design notes
 ├── scripts/                         Repository checks, such as the dependency walls between crates
 ├── .github/                         Filtered push CI and the nightly or manual macOS Rust gate
 └── licenses/                        Every third-party crate and package, with its license

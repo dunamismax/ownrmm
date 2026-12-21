@@ -169,7 +169,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; as
 ### Clean room & spec first
 
 - **Clean room (D-1):** never read, copy or translate source from any other RMM or remote-support product. Build from primary vendor documentation (cited in specs) and OwnRMM specs. Never adopt another product’s branding or appearance.
-- **Spec first:** write numbered rules (`PR-n`, `MT-n`, `TM-n`, `DF-n`, `OA-n`) under `docs/spec/` before code; IDs are permanent (withdrawn IDs stay marked *withdrawn*). Tests include their rule ID in the test name or first comment (`git grep -iE "PR[-_]74([^0-9]|$)" -- crates`).
+- **Spec first:** write numbered rules (`PR-n`, `MT-n`, `TM-n`, `DF-n`, `OA-n`, `AL-n`, `IN-n`) under `docs/spec/` before code; IDs are permanent (withdrawn IDs stay marked *withdrawn*). Tests include their rule ID in the test name or first comment (`git grep -iE "PR[-_]74([^0-9]|$)" -- crates`).
 - **Vendor lists** (ASR GUIDs, Defender settings, update categories) are extracted by script from fetched primary docs, compared with the page and dated — never typed from memory.
 - **Second reading (Q-87):** before coding new rules or substantive rule changes, the authoring session runs a fresh-context subagent reader (given spec, code and cases, not author reasoning), incorporates fixes, logs them at the spec's end, and proceeds in the same run.
 
@@ -222,11 +222,11 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for area-specific pitfa
 
 ## 10. The live server
 
-**https://ownrmm.com is live** (`/srv/www/ownrmm.com/current/build`, `P0.7`); **the server is not yet deployed.** Read `docs/web-platform.md` in `ubuntu-vm-backup` on `ubuntu-vm` (authoritative where it differs), [deploy/README.md](deploy/README.md), and [deploy/site/README.md](deploy/site/README.md) before host work.
+**https://ownrmm.com is live** (`/srv/www/ownrmm.com/current/build`, `P0.7`), **and so is `ownrmm-server`** (`P1.9d`, `P1.9e`), with lab machines only. **Now** in [BUILD.md](BUILD.md#now) names the live revisions. Read `docs/web-platform.md` in `ubuntu-vm-backup` on `ubuntu-vm` (authoritative where it differs), [deploy/README.md](deploy/README.md), and [deploy/site/README.md](deploy/site/README.md) before host work.
 
 - **Shared host:** Never restart Caddy, PostgreSQL or another site’s unit. Never print environment files or connection strings, or pass secrets on a command line. `ubuntu-vm` serves a dozen public sites. OwnRMM's resources/deploys have standing approval (Q-7); DNS, shared services (Caddy build, PostgreSQL config, backup system), other sites, and other hosts are owner gates. Root commands run over `ssh root@ubuntu-vm` inside `/usr/local/sbin/with-deploy-lock` using host tools (`caddy-apply`, `bin/provision-app-database`).
-- **Layout & ports:** `/srv/www/ownrmm-server`, `ownrmm-server.service`, user `ownrmm-web`, DB/config `/etc/web-apps/ownrmm/` (Q-73), sealing keys isolated outside `/etc` backup at `/var/lib/ownrmm-keys/sealing.env` (`0700`/`0600 root:root`, Q-48, proved in `P1.9b`), loopback ports `4341` (agent) / `4342` (operator) — recheck `ss -ltn`, `/etc/caddy/sites`, and units before installing.
-- **Proxy & hostnames:** Overwrite both incoming proxy headers. Keep idle connections per listener below its header-wait limit. `rmm-agent.<business domain>` (public, `/v1/agent/*`, no SPKI pin per Q-75) and `rmm.<business domain>` (tailnet-only, ACME DNS-01 via Cloudflare after `P1.9d`'s approved Caddy rebuild per Q-35). Business domain stays out of Git (Q-2, Q-34). Caddy injects `x-ownrmm-proxy` (`{file.*}`, Q-74) + `x-ownrmm-client-address`, keeps idle backend conns < 60 s, and uses a unique snippet name.
+- **Layout & ports:** `/srv/www/ownrmm-server`, `ownrmm-server.service`, user `ownrmm-web`, DB/config `/etc/web-apps/ownrmm/` (Q-73), sealing keys isolated outside `/etc` backup at `/var/lib/ownrmm-keys/sealing.env` (`0700`/`0600 root:root`, Q-48, proved in `P1.9b`), loopback ports `4341` (agent) / `4342` (operator). Deploy with `deploy/update.sh`.
+- **Proxy & hostnames:** Overwrite both incoming proxy headers. Keep idle connections per listener below its header-wait limit. `rmm-agent.<business domain>` (public, `/v1/agent/*`, no SPKI pin per Q-75) and `rmm.<business domain>` (tailnet-only, ACME DNS-01 via Cloudflare through the host's rebuilt Caddy, Q-35). Business domain stays out of Git (Q-2, Q-34). Caddy injects `x-ownrmm-proxy` (`{file.*}`, Q-74) + `x-ownrmm-client-address`, keeps idle backend conns < 60 s, and uses a unique snippet name.
 - **Releases & backups:** immutable fix-forward from `git archive` of `origin/main` (additive migrations only; Caddy reloads drop agent sockets, which reconnect with jitter). Register every new `/srv` dir or unit in `ubuntu-vm-backup` (`sudo bin/coverage` must pass before 07:30 UTC). **Lab machines only** enroll until `P6.4`.
 
 ## 11. Security baseline
@@ -266,11 +266,13 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | [AGENTS.md](AGENTS.md) | Universal conventions, owner gates, git/CI rules, security baseline, cross-cutting pitfalls |
 | [BUILD.md](BUILD.md) | **Now**, 1.0 phases/steps, `D-n` decisions, open `Q-n`, parallel tracks, latest 3 handoffs |
 | `docs/build-history.md` | Finished steps/phases & older handoffs. **Do not read** during normal work; paste newest first at marker |
-| [README.md](README.md) & [CONTRIBUTING.md](CONTRIBUTING.md) | Project overview (true to what is built) and dev setup/testing |
+| [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | Project overview, dev setup/testing, reporting a vulnerability. When a step ships something the README or `site/` lists as still to build, move it to the built list in the same commit |
 | [licenses/](licenses/) | `rust-crates.md`, `web-packages.md`, `agent-dependencies.md`, `brand.md` |
-| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources; future: `patching.md`, `software.md`, `baselines.md` |
+| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`); future: `patching.md`, `software.md`, `baselines.md` |
 | [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md) | Tables/locks/plans/sizes; enforced server security bounds/routes/headers/idle budgets |
-| [docs/design.md](docs/design.md), [docs/brand/](docs/brand/README.md) | Console tokens/contrast (`tokens.spec.ts` parity) and brand generator (`node docs/brand/draw.mjs`) |
+| [docs/design.md](docs/design.md), [docs/brand/](docs/brand/README.md) | Console tokens/contrast (`tokens.spec.ts` parity) and brand generator (`node docs/brand/draw.mjs`); `node docs/brand/console.mjs` retakes the console screenshots with made-up data |
+| [docs/lab-walkthrough.md](docs/lab-walkthrough.md), [installer/windows/README.md](installer/windows/README.md) | Lab-only Windows walkthrough for evaluators (`P1.10`); the unsigned install and uninstall scripts (`P1.6h`) |
+| [docs/windows-lab-matrix.md](docs/windows-lab-matrix.md), [docs/console-accessibility.md](docs/console-accessibility.md), [docs/compliance-matrix-benchmark.md](docs/compliance-matrix-benchmark.md) | Dated verification records: the agent on each Windows version, WCAG 2.2 AA, the 2,500-device compliance matrix |
 | [docs/community-priorities.md](docs/community-priorities.md) | Practitioner research and roadmap rationale |
 | [deploy/README.md](deploy/README.md), [deploy/site/README.md](deploy/site/README.md) | Server host runbook (`P1.9a`+) and `ownrmm.com` deploy runbook (`P0.7`) |
 | Planned docs | `docs/release-signing.md` (`P4.5`), `docs/self-hosting.md` (`P5.3`), `docs/load-test.md` (`P6.1`), `docs/security-review.md` (`P6.2`), `docs/shadow-run.md` (`P6.4`) |
