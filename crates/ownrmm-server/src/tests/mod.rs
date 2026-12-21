@@ -35,6 +35,7 @@ mod policy;
 mod policy_authoring;
 mod policy_recompile;
 mod revoke_archive;
+mod secure_boot_alerts;
 mod service_alerts;
 mod signin;
 mod sites_tokens;

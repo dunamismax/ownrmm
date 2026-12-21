@@ -1,5 +1,5 @@
 //! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-13` to `AL-15`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
+//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-13` to `AL-18`; `docs/spec/multi-tenancy.md`,
 //! `MT-41`, `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
@@ -14,6 +14,9 @@
 //! - [`evaluate_accounts_inventory`] wires the `AL-13` `unexpected_local_admin` monitor into `inventory.chunk`
 //!   (`accounts` section) ingestion using a short `MT-131.3` transaction and idempotent
 //!   `inventory:accounts:<generation>:<section_sha256>` replay keys (`AL-4.3`, `IN-10`).
+//! - [`evaluate_readiness_inventory`] wires the `AL-16` `secure_boot_2023_missing` monitor into
+//!   `inventory.chunk` (`readiness` section) ingestion using a short `MT-131.3` transaction and idempotent
+//!   `inventory:readiness:<generation>:<section_sha256>` replay keys (`AL-4.3`, `IN-10`, `IN-11`).
 //! - [`HeartbeatMonitorIngester`] buffers accepted heartbeat monitor evaluations (`AL-10` `disk_space` and
 //!   `AL-15` `pending_reboot`, with optional `inventory.os.pending_reboot.reasons` display metadata)
 //!   in O(1) without touching PostgreSQL on the WebSocket path (`PR-61`, `PR-63`, `MT-124`), draining them
@@ -50,8 +53,8 @@ use ownrmm_policy::monitor::{
     PENDING_REBOOT_THRESHOLD_MS_DEFAULT, PlannedAlertEvent, ServiceWatchRule, SiteOfflineConfig,
     SiteOfflineDeviceInput, UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere, evaluate_defender_off,
     evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
-    evaluate_disk_space, evaluate_monitor, evaluate_pending_reboot, evaluate_service_state, evaluate_site_offline,
-    evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
+    evaluate_disk_space, evaluate_monitor, evaluate_pending_reboot, evaluate_secure_boot_2023, evaluate_service_state,
+    evaluate_site_offline, evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
 };
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
@@ -59,7 +62,7 @@ use ownrmm_proto::channel::{Disk, OsInfo};
 use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
 use ownrmm_proto::inventory::{
     AccountSource, CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, LocalAdmin,
-    ObservationStatus, OsInventory, PendingRebootReason, PrincipalType,
+    ObservationStatus, OsInventory, PendingRebootReason, PrincipalType, SecureBootServicingStatus,
 };
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::policy::{
@@ -1810,6 +1813,133 @@ pub async fn evaluate_accounts_inventory_with_allowlist(
         device_id: Some(device_id.clone()),
         site_id: None,
         kind: MonitorKind::UnexpectedLocalAdmin.as_str().to_owned(),
+        dedup_key,
+        config,
+        observation: MonitorObservation {
+            observed_at_ms: completed.collected_at_ms,
+            observation_key: Some(obs_key),
+            verdict,
+        },
+        actor: MonitorEventActor::Device(device_id.clone()),
+        last_detail_override: None,
+    };
+    let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+    summary.record(res);
+
+    Ok(summary)
+}
+
+// =========================================================================================================
+// Secure Boot 2023 certificate monitor ingestion (`AL-16`, `IN-10`, `IN-11`, `MT-131.3`)
+// =========================================================================================================
+
+/// Summary of evaluating `AL-16` `secure_boot_2023_missing` for one `inventory.readiness` section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadinessInventoryEvalSummary {
+    /// Monitor evaluations applied (`EvalOutcome::Applied`).
+    pub applied: u64,
+    /// Monitor evaluations ignored (`IgnoredStale`, `DuplicateOrOutOfOrder`, `NoOpinion`).
+    pub ignored: u64,
+    /// `true` if the target tenant was archived or the device was revoked/missing.
+    pub skipped_inactive: bool,
+    /// `true` if the section generation is stale relative to the already-committed `device_inventory_current` row.
+    pub skipped_stale: bool,
+    /// `true` if `completed.time_source != InventoryTimeSource::ServerEstimate` (`IN-10`, `Q-50`).
+    pub ignored_ambiguous_time: bool,
+}
+
+impl ReadinessInventoryEvalSummary {
+    fn record(&mut self, res: MonitorCommitResult) {
+        match res {
+            MonitorCommitResult::SkippedInactive => {
+                self.skipped_inactive = true;
+            }
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. } => {
+                self.applied = self.applied.saturating_add(1);
+            }
+            MonitorCommitResult::Evaluated { .. } => {
+                self.ignored = self.ignored.saturating_add(1);
+            }
+        }
+    }
+}
+
+const fn secure_boot_servicing_status_wire_str(status: SecureBootServicingStatus) -> &'static str {
+    match status {
+        SecureBootServicingStatus::NotStarted => "not_started",
+        SecureBootServicingStatus::InProgress => "in_progress",
+        SecureBootServicingStatus::Updated => "updated",
+        SecureBootServicingStatus::Unknown => "unknown",
+        SecureBootServicingStatus::NotApplicable => "not_applicable",
+    }
+}
+
+/// Evaluates `AL-16` `secure_boot_2023_missing` for one completed `inventory.readiness` section.
+///
+/// Runs in one short `MT-131.3` transaction (`Tenant (8, S) -> Device (11, E) -> MonitorState (13, E) ->
+/// Alert (13, E)`) keyed by `inventory:readiness:<generation>:<section_sha256>` (`AL-4.3`), so duplicate
+/// `inventory.chunk` replays never duplicate alert events or bump occurrences while mid-commit crashes
+/// catch up idempotently on reconnect.
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_readiness_inventory(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    completed: &CompletedSection,
+    now_ms: u64,
+) -> Result<ReadinessInventoryEvalSummary, MonitorWorkerError> {
+    let mut summary = ReadinessInventoryEvalSummary::default();
+    if completed.section != InventorySection::Readiness {
+        return Ok(summary);
+    }
+    let InventorySectionData::Readiness(readiness_inv) = &completed.data else {
+        return Ok(summary);
+    };
+
+    // IN-10 / Q-50: unsynchronized `device_wall_clock` collection timestamps are ambiguous and treated as
+    // stale — never falsely opening alerts or resolving active incidents.
+    if completed.time_source != InventoryTimeSource::ServerEstimate {
+        summary.ignored_ambiguous_time = true;
+        return Ok(summary);
+    }
+
+    match load_inventory_eval_precheck(&state.0, tenant_id, device_id, InventorySection::Readiness, completed).await? {
+        LoadedInventoryEvalPrecheck::Ready => {}
+        LoadedInventoryEvalPrecheck::Inactive => {
+            summary.skipped_inactive = true;
+            return Ok(summary);
+        }
+        LoadedInventoryEvalPrecheck::Stale => {
+            summary.skipped_stale = true;
+            return Ok(summary);
+        }
+    }
+
+    let sb = &readiness_inv.secure_boot_2023;
+    let (dedup_key, mut verdict) = evaluate_secure_boot_2023(device_id, sb);
+    if matches!(verdict, MonitorEval::NoOpinion) {
+        summary.ignored = 1;
+        return Ok(summary);
+    }
+
+    // AL-2 / AL-16: include closed-enum `servicing_status` alongside `firmware_capable`, `certificates_present`,
+    // and optional non-zero `error_code` (zero untrusted endpoint text).
+    if let MonitorEval::Failing { detail, .. } = &mut verdict {
+        detail.insert(
+            "servicing_status".to_owned(),
+            Value::Str(secure_boot_servicing_status_wire_str(sb.servicing_status).to_owned()),
+        );
+    }
+
+    let obs_key = format!("inventory:readiness:{}:{}", completed.generation, completed.section_sha256);
+    let config = MonitorPolicyConfig::for_kind(MonitorKind::SecureBoot2023Missing);
+    let req = MonitorEvalRequest {
+        device_id: Some(device_id.clone()),
+        site_id: None,
+        kind: MonitorKind::SecureBoot2023Missing.as_str().to_owned(),
         dedup_key,
         config,
         observation: MonitorObservation {
@@ -3748,5 +3878,88 @@ mod tests {
         assert!(item.disk_findings.is_empty());
         assert_eq!(item.pending_reboot, Some(true));
         assert_eq!(item.observation_key, "hb:5000");
+    }
+
+    #[test]
+    fn al_16_secure_boot_2023_policy_defaults_classification_matrix_and_servicing_labels_match_spec() {
+        use ownrmm_proto::alert::{AlertResolvedReason, AlertSeverity};
+        use ownrmm_proto::inventory::{SecureBoot2023Readiness, TriState};
+
+        let cfg = MonitorPolicyConfig::for_kind(MonitorKind::SecureBoot2023Missing);
+        assert_eq!(cfg.debounce_samples, 1);
+        assert_eq!(cfg.debounce_ms, 0);
+        assert_eq!(cfg.recovery_samples, 1);
+        assert_eq!(cfg.recovery_ms, 0);
+        assert_eq!(cfg.reopen_window_ms, 3_600_000);
+        assert_eq!(cfg.flap_window_ms, 86_400_000);
+        assert_eq!(cfg.flap_enter_transitions, 4);
+        assert_eq!(cfg.flap_clear_ms, 21_600_000);
+        assert_eq!(cfg.stale_after_ms, 190_080_000);
+        assert_eq!(cfg.recovery_reason, AlertResolvedReason::Recovered);
+        assert!(cfg.validate().is_ok());
+
+        let dev = Id::from_bytes([0x6c; 16]);
+        let all_tri = [TriState::Yes, TriState::No, TriState::Unknown, TriState::NotApplicable];
+        for fw in all_tri {
+            for cert in all_tri {
+                let readiness = SecureBoot2023Readiness {
+                    firmware_capable: fw,
+                    certificates_present: cert,
+                    servicing_status: SecureBootServicingStatus::Unknown,
+                    error_code: None,
+                    detail: None,
+                };
+                let (key, verdict) = evaluate_secure_boot_2023(&dev, &readiness);
+                assert_eq!(key, format!("secure_boot_2023_missing:{dev}"));
+                match (fw, cert) {
+                    (TriState::No | TriState::NotApplicable, _) | (TriState::Yes, TriState::Yes) => {
+                        assert_eq!(verdict, MonitorEval::Healthy, "expected Healthy for ({fw:?}, {cert:?})");
+                    }
+                    (TriState::Unknown, _) | (TriState::Yes, TriState::Unknown | TriState::NotApplicable) => {
+                        assert_eq!(verdict, MonitorEval::NoOpinion, "expected NoOpinion for ({fw:?}, {cert:?})");
+                    }
+                    (TriState::Yes, TriState::No) => {
+                        assert!(
+                            matches!(verdict, MonitorEval::Failing { severity: AlertSeverity::Warning, .. }),
+                            "expected Warning for (Yes, No) without error_code"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact error_code boundary: `None` and `Some(0)` -> Warning (no error_code key); `Some(1)` and
+        // `Some(u32::MAX)` -> High with integer `error_code`.
+        for (code, expected_sev, expect_key) in [
+            (None, AlertSeverity::Warning, false),
+            (Some(0), AlertSeverity::Warning, false),
+            (Some(1), AlertSeverity::High, true),
+            (Some(0x8007_0005), AlertSeverity::High, true),
+            (Some(u32::MAX), AlertSeverity::High, true),
+        ] {
+            let readiness = SecureBoot2023Readiness {
+                firmware_capable: TriState::Yes,
+                certificates_present: TriState::No,
+                servicing_status: SecureBootServicingStatus::InProgress,
+                error_code: code,
+                detail: Some("untrusted endpoint note".to_owned()),
+            };
+            let (_, verdict) = evaluate_secure_boot_2023(&dev, &readiness);
+            let MonitorEval::Failing { severity, detail, .. } = verdict else {
+                panic!("expected Failing for error_code={code:?}");
+            };
+            assert_eq!(severity, expected_sev);
+            if expect_key {
+                assert_eq!(detail.get("error_code"), Some(&Value::Int(i64::from(code.unwrap_or(0)))));
+            } else {
+                assert!(!detail.contains_key("error_code"));
+            }
+        }
+
+        assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::NotStarted), "not_started");
+        assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::InProgress), "in_progress");
+        assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::Updated), "updated");
+        assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::Unknown), "unknown");
+        assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::NotApplicable), "not_applicable");
     }
 }

@@ -56,7 +56,7 @@ use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
 use crate::monitor_worker::{
     DefenderHelloFallback, MonitorWorkerError, evaluate_accounts_inventory, evaluate_defender_policy_report,
-    evaluate_services_inventory,
+    evaluate_readiness_inventory, evaluate_services_inventory,
 };
 use crate::policy;
 use crate::ratelimit::{Decision, FrameRateLimiter};
@@ -1890,11 +1890,11 @@ async fn commit_inventory_db(
     }
 
     let received_at_ms = state.wall.now_ms();
-    // Evaluate inventory-driven monitors (`AL-11` `service_state`, `AL-13` `unexpected_local_admin`) BEFORE
-    // committing `device_inventory_current` so inventory rows, alerts, and `InventoryAck` become visible
-    // together with zero gap (`MT-131.3`, `AL-4.3`). Stale, revoked, archived, `DeviceWallClock`, and non-`Ok`
-    // payloads skip cleanly; any transient error closes with `1001` before mutating `device_inventory_current`
-    // so the agent retries idempotently on reconnect.
+    // Evaluate inventory-driven monitors (`AL-11` `service_state`, `AL-13` `unexpected_local_admin`, `AL-16`
+    // `secure_boot_2023_missing`) BEFORE committing `device_inventory_current` so inventory rows, alerts, and
+    // `InventoryAck` become visible together with zero gap (`MT-131.3`, `AL-4.3`). Stale, revoked, archived,
+    // `DeviceWallClock`, and non-`Ok`/`NoOpinion` payloads skip cleanly; any transient error closes with `1001`
+    // before mutating `device_inventory_current` so the agent retries idempotently on reconnect.
     match completed.section {
         InventorySection::Services => {
             if let Err(err) = evaluate_services_inventory(
@@ -1921,6 +1921,20 @@ async fn commit_inventory_db(
             .await
             {
                 log_inventory_monitor_error(state, "unexpected_local_admin_monitor_eval_failed", &err);
+                return InventoryStep::CloseGoingAway;
+            }
+        }
+        InventorySection::Readiness => {
+            if let Err(err) = evaluate_readiness_inventory(
+                &AppState(Arc::clone(state)),
+                scope.tenant(),
+                device_id,
+                completed,
+                received_at_ms,
+            )
+            .await
+            {
+                log_inventory_monitor_error(state, "secure_boot_2023_monitor_eval_failed", &err);
                 return InventoryStep::CloseGoingAway;
             }
         }
