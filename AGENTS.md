@@ -281,7 +281,7 @@ Write plainly in short sentences; state facts with sources and mark anything unv
 
 ## 14. Toolchain
 
-Pin every version exact (`--locked` / `--frozen-lockfile`). Web packages in the host baseline follow `config/web-platform.json` in `ubuntu-vm-backup`. Full ledgers: [licenses/rust-crates.md](licenses/rust-crates.md), [licenses/web-packages.md](licenses/web-packages.md).
+**Keep dependencies at their latest release** (owner, 2026-12-21). Record the exact version that was tested and install it with `--locked` / `--frozen-lockfile`; an exact version makes a build repeatable and is never a reason to stay behind. When an update fixes a problem, take the update, not a workaround. The web baseline in `ubuntu-vm-backup` (`config/web-platform.json`) is a minimum. If something cannot move yet, name what blocks it in the ledger. Full ledgers: [licenses/rust-crates.md](licenses/rust-crates.md), [licenses/web-packages.md](licenses/web-packages.md).
 
 | Tool | Pinned version | Where pinned |
 | --- | --- | --- |
@@ -289,7 +289,7 @@ Pin every version exact (`--locked` / `--frozen-lockfile`). Web packages in the 
 | Crates & agent TLS | Exact `=x.y.z` in `[workspace.dependencies]`; agent TLS = `rustls` + `aws-lc-rs` (D-28; Windows x64 needs NASM, Q-92) | `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml` |
 | `sqlx-cli` / `cargo-fuzz` | `sqlx-cli` `0.9.1` (postgres only); `cargo-fuzz` `0.13.2` + nightly (dev only) | `scripts/ci-install-sqlx-cli.sh`, `crates/ownrmm-proto/fuzz/` |
 | Node / pnpm | Node `26.13.1` (build-time only), pnpm `12.18.0` | `web/.node-version`, `site/.node-version`, `packageManager` |
-| Web stack | SvelteKit `3.4.0`, Svelte `5.58.1`, `adapter-static` `4.0.1`, TS `6.0.3`, Vite `8.3.8`, Tailwind `4.3.5`, Vitest `5.1.1`, Playwright `1.65.1`, ESLint `10.15.0`, Prettier `3.10.1` | `web/package.json`, `site/package.json`, lockfiles |
+| Web stack | SvelteKit `3.5.3`, Svelte `5.63.0`, `adapter-static` `4.0.1`, TS `6.0.3`, Vite `8.4.4`, Tailwind `4.3.5`, Vitest `5.1.2`, Playwright `1.66.1`, ESLint `10.17.0`, Prettier `3.10.3` | `web/package.json`, `site/package.json`, lockfiles |
 | Windows targets | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (D-26) | `.github/workflows/ci.yml` |
 | PostgreSQL / Caddy | PostgreSQL `18` (`18.7` by digest in CI); Caddy + rate-limit plugin on host | `.github/workflows/ci.yml`, `ubuntu-vm` |
 | CI actions & linters | Commit-pinned actions; `actionlint` `1.7.12` (SHA-256); `jq`, `shellcheck`, `perl` | `.github/workflows/ci.yml`, `scripts/ci-install-actionlint.sh` |
