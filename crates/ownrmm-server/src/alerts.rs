@@ -26,7 +26,10 @@ use ownrmm_db::{AcknowledgeOutcome, ErrorKind, Hold, SuperAdminView, TenantAlert
 use ownrmm_proto::alert::{
     AlertCursor, AlertEffectiveStatus, AlertSeverity, AlertState, SiteOfflineMemberCursor, is_valid_alert_kind,
 };
-use ownrmm_proto::api::{AcknowledgeAlertRequest, AlertListResponse, AlertStatusCounts, AlertSummary};
+use ownrmm_proto::api::{
+    AcknowledgeAlertRequest, AlertDeliveryInfo, AlertDeliveryListResponse, AlertListResponse, AlertStatusCounts,
+    AlertSummary,
+};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::limits::KIB;
 
@@ -635,6 +638,80 @@ async fn try_acknowledge(
             Err(Refusal::NotFound)
         }
     }
+}
+
+fn parse_deliveries_query(query: Option<&str>, default_limit: u32, max_limit: u32) -> Result<u32, Refusal> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok(default_limit.clamp(1, max_limit));
+    };
+    let mut limit = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').ok_or(Refusal::BadRequest)?;
+        if value.is_empty() {
+            return Err(Refusal::BadRequest);
+        }
+        match key {
+            "limit" => {
+                if limit.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                limit = Some(parse_limit(value, max_limit)?);
+            }
+            _ => return Err(Refusal::BadRequest),
+        }
+    }
+    Ok(limit.unwrap_or_else(|| default_limit.clamp(1, max_limit)))
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries` (`Action::SeeDevices`, `AL-32`, `AL-33`, `MT-138`).
+pub async fn deliveries(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request: Request,
+) -> Response {
+    answer(try_deliveries(&state.0, granted, &parameters, request.uri().query()).await)
+}
+
+async fn try_deliveries(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    query: Option<&str>,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let alert_id = named_alert(parameters)?;
+    let limit =
+        parse_deliveries_query(query, state.bounds.alert_deliveries_page, state.bounds.alert_deliveries_page_max)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let mut reading = cleared.tenant_read(state).await?;
+    let page =
+        reading.tx.list_alert_deliveries_for_alert(&alert_id, limit).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let items: Vec<AlertDeliveryInfo> = page
+        .deliveries
+        .into_iter()
+        .map(|row| AlertDeliveryInfo {
+            id: row.delivery.id,
+            alert_id: row.delivery.alert_id,
+            alert_event_id: row.delivery.alert_event_id,
+            alert_route_id: row.delivery.alert_route_id,
+            route_name: row.route_name,
+            channel: row.channel,
+            status: row.delivery.status,
+            attempt_count: row.delivery.attempt_count,
+            max_attempts: row.delivery.max_attempts,
+            rate_limit_deferrals: row.delivery.rate_limit_deferrals,
+            next_attempt_ms: row.delivery.next_attempt_at_ms,
+            last_http_status: row.delivery.last_http_status,
+            last_error_code: row.delivery.last_error_code,
+            last_error_summary: row.delivery.last_error_summary,
+            created_ms: row.delivery.created_ms,
+            updated_ms: row.delivery.updated_ms,
+            completed_ms: row.delivery.completed_ms,
+        })
+        .collect();
+    Ok(respond::body(StatusCode::OK, &AlertDeliveryListResponse { deliveries: items, truncated: page.truncated }))
 }
 
 #[cfg(test)]

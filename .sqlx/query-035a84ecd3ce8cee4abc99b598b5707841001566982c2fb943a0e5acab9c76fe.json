@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alert_routes\n                     SET name = $3,\n                         min_severity = $4,\n                         enabled = $5,\n                         config = $6::text::jsonb,\n                         updated_at = 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "035a84ecd3ce8cee4abc99b598b5707841001566982c2fb943a0e5acab9c76fe"
+}

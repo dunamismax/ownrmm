@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.alert_routes (\n                 id, tenant_id, name, channel, min_severity, enabled, config,\n                 secret_sealed, secret_key_version, updated_at\n             ) VALUES (\n                 $1, $2, $3, $4, $5, $6, $7::text::jsonb,\n                 $8, $9, 'epoch'::timestamptz + $10::bigint * interval '1 millisecond'\n             )\n             ON CONFLICT (tenant_id, name) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Bytea",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e2f0935f79bb54937cc372e10e4bda5af01453283f38d5eb60e45ca39ce45636"
+}

@@ -16,8 +16,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use crate::alert::{
-    ACK_NOTE_MAX_BYTES, AlertActorKind, AlertCursor, AlertEffectiveStatus, AlertEventKind, AlertResolvedReason,
-    AlertSeverity, AlertState, MonitorKind, SiteOfflineMemberCursor, is_valid_alert_kind, validate_ack_note,
+    ACK_NOTE_MAX_BYTES, AlertActorKind, AlertChannel, AlertCursor, AlertDeliveryStatus, AlertEffectiveStatus,
+    AlertEventKind, AlertResolvedReason, AlertSeverity, AlertState, MonitorKind, SiteOfflineMemberCursor,
+    is_valid_alert_kind, validate_ack_note,
 };
 pub use crate::channel::{Capability, PolicyRefusal, Timezone};
 pub use crate::encoding::{Arch, OsFamily};
@@ -65,6 +66,8 @@ pub const ENROLLMENT_TOKEN_USES_DEFAULT: u32 = 1;
 pub const ENROLLMENT_TOKEN_USES_MAX: u32 = 10_000;
 /// Largest request body for creating a script or script version (PR-71: body up to 256 KiB plus parameters).
 pub const SCRIPT_REQUEST_BYTES: usize = 512 * KIB;
+/// Largest request body for creating or updating a tenant alert route (`AL-35`, `MT-138`: 16 KiB).
+pub const ALERT_ROUTE_REQUEST_BYTES: usize = 16 * KIB;
 /// Largest request body for policy authoring and preview routes (`MT-118`: 64 KiB).
 pub const POLICY_REQUEST_BYTES: usize = 64 * KIB;
 /// Maximum number of tags that may be assigned to a single device (`MT-118`).
@@ -3408,6 +3411,509 @@ pub struct AcknowledgeAlertResponse {
     pub event: AlertEventInfo,
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Alert route CRUD, channel configs, sealed-secret inputs, and delivery inspection (`AL-31`–`AL-36`, `MT-138`)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Deserializes an optional `PATCH` field that may be omitted (`None`) but rejects explicit `null` (`AL-32`).
+fn some_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// TLS transport mode for an SMTP alert route (`AL-31.6`, `AL-32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsMode {
+    /// Implicit TLS (SMTPS) on port `465`.
+    ImplicitTls,
+    /// Explicit STARTTLS upgrade on port `587`.
+    Starttls,
+}
+
+impl SmtpTlsMode {
+    /// Wire and stored JSON string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ImplicitTls => "implicit_tls",
+            Self::Starttls => "starttls",
+        }
+    }
+}
+
+/// Non-secret per-channel alert route configuration (`AL-31`, `AL-32`).
+///
+/// Secrets (signing secrets, Discord/Slack webhook URLs, access tokens, API keys, SMTP passwords) are NEVER
+/// placed here; they travel in [`AlertRouteSecretInput`] and are stored sealed in `app.alert_routes.secret_sealed`.
+/// `Debug` prints only the channel variant name (`AL-28`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "channel", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AlertRouteConfig {
+    /// JSON webhook route (`AL-31.1`, active in `P2.6e` Session 1).
+    Webhook {
+        /// HTTPS destination URL (`1..=2_048` B, validated against `AL-23` and `AL-24`).
+        url: String,
+    },
+    /// Discord webhook route (`AL-31.2`, adapter in `P2.6e` Session 2; webhook URL stored sealed).
+    Discord {
+        /// Optional trimmed display username (`1..=80` UTF-8 B, no control characters).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+        username: Option<String>,
+    },
+    /// Slack incoming webhook route (`AL-31.3`, adapter in `P2.6e` Session 3; webhook URL stored sealed).
+    Slack {},
+    /// ntfy push notification route (`AL-31.4`, adapter in `P2.6e` Session 4).
+    Ntfy {
+        /// HTTPS ntfy server base URL normalized with no trailing `/` (`AL-23`/`AL-24`).
+        server_url: String,
+        /// Target ntfy topic (`1..=64` ASCII `[A-Za-z0-9_-]`).
+        topic: String,
+    },
+    /// Pushover push notification route (`AL-31.5`, adapter in `P2.6e` Session 5; token & user key stored sealed).
+    Pushover {
+        /// Optional Pushover device name (`1..=25` ASCII `[A-Za-z0-9_-]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+        device: Option<String>,
+        /// Optional Pushover sound name (`1..=32` ASCII `[a-z0-9_-]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+        sound: Option<String>,
+    },
+    /// SMTP email route (`AL-31.6`, adapter in `P2.6e` Session 6; optional AUTH password stored sealed).
+    Smtp {
+        /// Mail server hostname or public IP literal (`AL-23.4`, `AL-24`).
+        host: String,
+        /// Mail submission port: strictly `465` (`implicit_tls`) or `587` (`starttls`).
+        port: u16,
+        /// TLS negotiation mode matching `port`.
+        tls_mode: SmtpTlsMode,
+        /// Sender mailbox (`local@domain`, `3..=254` ASCII).
+        from_address: String,
+        /// `1..=20` distinct recipient mailboxes.
+        to_addresses: Vec<String>,
+        /// Optional SMTP AUTH username (`1..=256` UTF-8 B; requires sealed password when present).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+        username: Option<String>,
+    },
+}
+
+impl fmt::Debug for AlertRouteConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertRouteConfig").field("channel", &self.channel()).finish_non_exhaustive()
+    }
+}
+
+impl AlertRouteConfig {
+    /// Channel discriminant for this configuration.
+    #[must_use]
+    pub const fn channel(&self) -> AlertChannel {
+        match self {
+            Self::Webhook { .. } => AlertChannel::Webhook,
+            Self::Discord { .. } => AlertChannel::Discord,
+            Self::Slack {} => AlertChannel::Slack,
+            Self::Ntfy { .. } => AlertChannel::Ntfy,
+            Self::Pushover { .. } => AlertChannel::Pushover,
+            Self::Smtp { .. } => AlertChannel::Smtp,
+        }
+    }
+
+    /// Encodes the non-secret channel configuration as canonical JSON for `app.alert_routes.config`
+    /// without duplicating `"channel"` (`AL-30.1`, `AL-31`).
+    #[must_use]
+    pub fn to_stored_json(&self) -> String {
+        use crate::json::{Value as JsonValue, to_canonical};
+        let mut map = BTreeMap::new();
+        match self {
+            Self::Webhook { url } => {
+                map.insert("url".to_owned(), JsonValue::Str(url.clone()));
+            }
+            Self::Discord { username } => {
+                if let Some(u) = username {
+                    map.insert("username".to_owned(), JsonValue::Str(u.clone()));
+                }
+            }
+            Self::Slack {} => {}
+            Self::Ntfy { server_url, topic } => {
+                map.insert("server_url".to_owned(), JsonValue::Str(server_url.clone()));
+                map.insert("topic".to_owned(), JsonValue::Str(topic.clone()));
+            }
+            Self::Pushover { device, sound } => {
+                if let Some(d) = device {
+                    map.insert("device".to_owned(), JsonValue::Str(d.clone()));
+                }
+                if let Some(s) = sound {
+                    map.insert("sound".to_owned(), JsonValue::Str(s.clone()));
+                }
+            }
+            Self::Smtp { host, port, tls_mode, from_address, to_addresses, username } => {
+                map.insert("from_address".to_owned(), JsonValue::Str(from_address.clone()));
+                map.insert("host".to_owned(), JsonValue::Str(host.clone()));
+                map.insert("port".to_owned(), JsonValue::Int(i64::from(*port)));
+                map.insert("tls_mode".to_owned(), JsonValue::Str(tls_mode.as_str().to_owned()));
+                map.insert(
+                    "to_addresses".to_owned(),
+                    JsonValue::Array(to_addresses.iter().map(|addr| JsonValue::Str(addr.clone())).collect()),
+                );
+                if let Some(u) = username {
+                    map.insert("username".to_owned(), JsonValue::Str(u.clone()));
+                }
+            }
+        }
+        let bytes = to_canonical(&JsonValue::Object(map));
+        String::from_utf8(bytes).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Reconstructs an [`AlertRouteConfig`] from `app.alert_routes.channel` and `app.alert_routes.config::text`
+    /// (`AL-31`, `AL-33`).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::DecodeError::Invalid`] if the stored JSON is malformed, contains `"channel"`, or violates the
+    /// channel's schema.
+    pub fn from_stored_json(channel: AlertChannel, raw: &str) -> Result<Self, crate::DecodeError> {
+        use crate::json::{Value as JsonValue, from_value, parse};
+        let parsed = parse(raw.as_bytes(), ALERT_ROUTE_REQUEST_BYTES)?;
+        let JsonValue::Object(mut map) = parsed else {
+            return Err(crate::DecodeError::Invalid);
+        };
+        if map.contains_key("channel") {
+            return Err(crate::DecodeError::Invalid);
+        }
+        map.insert("channel".to_owned(), JsonValue::Str(channel.as_str().to_owned()));
+        from_value(JsonValue::Object(map))
+    }
+}
+
+/// Write-only secret input for an alert route (`AL-31`, `AL-32`, `TM-34`).
+///
+/// Sealed under `SealedPlace::AlertRouteSecret` and never returned in any API response, audit entry, or log.
+/// `Debug` redacts every secret value (`PR-144`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "channel", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AlertRouteSecretInput {
+    /// Optional HMAC-SHA256 signing secret for JSON webhooks (`AL-30.1`, `AL-31.1`).
+    Webhook {
+        /// Non-empty signing secret (`1..=512` UTF-8 B, no ASCII control characters).
+        signing_secret: String,
+    },
+    /// Required bearer webhook URL for Discord (`AL-31.2`).
+    Discord {
+        /// Full Discord webhook HTTPS URL (`https://discord.com/api/webhooks/<id>/<token>`).
+        webhook_url: String,
+    },
+    /// Required bearer webhook URL for Slack (`AL-31.3`).
+    Slack {
+        /// Full Slack incoming webhook HTTPS URL (`https://hooks.slack.com/services/...`).
+        webhook_url: String,
+    },
+    /// Optional Bearer access token for ntfy (`AL-31.4`).
+    Ntfy {
+        /// ntfy Bearer access token (`1..=512` visible ASCII bytes).
+        access_token: String,
+    },
+    /// Required Pushover application token and user/group key (`AL-31.5`).
+    Pushover {
+        /// Pushover application API token (`1..=64` ASCII `[A-Za-z0-9]`).
+        api_token: String,
+        /// Pushover user or group key (`1..=64` ASCII `[A-Za-z0-9]`).
+        user_key: String,
+    },
+    /// Optional SMTP AUTH password paired with `config.username` (`AL-31.6`).
+    Smtp {
+        /// SMTP AUTH password (`1..=512` UTF-8 B, no control characters).
+        password: String,
+    },
+}
+
+impl fmt::Debug for AlertRouteSecretInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertRouteSecretInput")
+            .field("channel", &self.channel())
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AlertRouteSecretInput {
+    /// Channel discriminant for this secret payload.
+    #[must_use]
+    pub const fn channel(&self) -> AlertChannel {
+        match self {
+            Self::Webhook { .. } => AlertChannel::Webhook,
+            Self::Discord { .. } => AlertChannel::Discord,
+            Self::Slack { .. } => AlertChannel::Slack,
+            Self::Ntfy { .. } => AlertChannel::Ntfy,
+            Self::Pushover { .. } => AlertChannel::Pushover,
+            Self::Smtp { .. } => AlertChannel::Smtp,
+        }
+    }
+
+    /// Encodes the secret into its canonical UTF-8 JSON envelope for sealing under `SealedPlace::AlertRouteSecret`
+    /// (`AL-30.1`, `AL-31`). Callers should zeroize the returned buffer after sealing.
+    #[must_use]
+    pub fn to_sealed_json_bytes(&self) -> Vec<u8> {
+        use crate::json::{Value as JsonValue, to_canonical};
+        let mut map = BTreeMap::new();
+        match self {
+            Self::Webhook { signing_secret } => {
+                map.insert("signing_secret".to_owned(), JsonValue::Str(signing_secret.clone()));
+            }
+            Self::Discord { webhook_url } | Self::Slack { webhook_url } => {
+                map.insert("webhook_url".to_owned(), JsonValue::Str(webhook_url.clone()));
+            }
+            Self::Ntfy { access_token } => {
+                map.insert("access_token".to_owned(), JsonValue::Str(access_token.clone()));
+            }
+            Self::Pushover { api_token, user_key } => {
+                map.insert("api_token".to_owned(), JsonValue::Str(api_token.clone()));
+                map.insert("user_key".to_owned(), JsonValue::Str(user_key.clone()));
+            }
+            Self::Smtp { password } => {
+                map.insert("password".to_owned(), JsonValue::Str(password.clone()));
+            }
+        }
+        to_canonical(&JsonValue::Object(map))
+    }
+}
+
+/// Explicit 3-state secret update directive for `PATCH /api/v1/tenants/{tenant_id}/alert-routes/{route_id}`
+/// (`AL-32`).
+///
+/// Uses empty struct variants `Keep {}` and `Clear {}` so `deny_unknown_fields` rejects extra properties.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AlertRouteSecretUpdate {
+    /// Leave the stored sealed secret unchanged.
+    Keep {},
+    /// Remove the stored sealed secret (refused `400` on channels where a secret is required).
+    Clear {},
+    /// Replace the stored sealed secret with a newly sealed value matching the route's channel.
+    Replace {
+        /// New secret payload matching the route's channel.
+        secret: AlertRouteSecretInput,
+    },
+}
+
+impl fmt::Debug for AlertRouteSecretUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keep {} => f.write_str("AlertRouteSecretUpdate::Keep"),
+            Self::Clear {} => f.write_str("AlertRouteSecretUpdate::Clear"),
+            Self::Replace { secret } => f
+                .debug_struct("AlertRouteSecretUpdate::Replace")
+                .field("channel", &secret.channel())
+                .field("secret", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/alert-routes` (`AL-31`–`AL-33`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateAlertRouteRequest {
+    /// Tenant-unique route name (`1..=128` trimmed UTF-8 B, no control characters).
+    pub name: String,
+    /// Minimum incident severity delivered by this route.
+    pub min_severity: AlertSeverity,
+    /// Whether the route starts enabled.
+    pub enabled: bool,
+    /// Channel-tagged non-secret configuration (`AL-31`).
+    pub config: AlertRouteConfig,
+    /// Optional (or channel-required) write-only secret payload matching `config.channel()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub secret: Option<AlertRouteSecretInput>,
+}
+
+impl fmt::Debug for CreateAlertRouteRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateAlertRouteRequest")
+            .field("name", &self.name)
+            .field("channel", &self.config.channel())
+            .field("min_severity", &self.min_severity)
+            .field("enabled", &self.enabled)
+            .field("has_secret", &self.secret.is_some())
+            .finish()
+    }
+}
+
+/// Request body for `PATCH /api/v1/tenants/{tenant_id}/alert-routes/{route_id}` (`AL-32`, `AL-33`).
+///
+/// Every field may be omitted (unchanged) but explicit `null` is rejected (`400 bad_request`). At least one field
+/// must be provided.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAlertRouteRequest {
+    /// Replacement tenant-unique route name (`1..=128` trimmed UTF-8 B, no control characters).
+    #[serde(default, deserialize_with = "some_non_null", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub name: Option<String>,
+    /// Replacement minimum severity threshold.
+    #[serde(default, deserialize_with = "some_non_null", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub min_severity: Option<AlertSeverity>,
+    /// Replacement enabled flag.
+    #[serde(default, deserialize_with = "some_non_null", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub enabled: Option<bool>,
+    /// Replacement non-secret configuration (must match the route's existing channel).
+    #[serde(default, deserialize_with = "some_non_null", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub config: Option<AlertRouteConfig>,
+    /// Secret retention, clearing, or replacement directive.
+    #[serde(default, deserialize_with = "some_non_null", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub secret_update: Option<AlertRouteSecretUpdate>,
+}
+
+impl UpdateAlertRouteRequest {
+    /// Whether the request supplied zero fields (invalid on `PATCH`, `AL-32`).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.min_severity.is_none()
+            && self.enabled.is_none()
+            && self.config.is_none()
+            && self.secret_update.is_none()
+    }
+}
+
+impl fmt::Debug for UpdateAlertRouteRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateAlertRouteRequest")
+            .field("has_name", &self.name.is_some())
+            .field("min_severity", &self.min_severity)
+            .field("enabled", &self.enabled)
+            .field("config_channel", &self.config.as_ref().map(AlertRouteConfig::channel))
+            .field("secret_update", &self.secret_update)
+            .finish()
+    }
+}
+
+/// Redacted tenant alert route representation returned by route CRUD endpoints (`AL-32`, `AL-33`).
+///
+/// Never includes secret material; surfaces only `has_secret` and redacted delivery health diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertRouteInfo {
+    /// Route identifier (`app.alert_routes.id`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Tenant-unique route display name.
+    pub name: String,
+    /// Channel kind (immutable after creation).
+    pub channel: AlertChannel,
+    /// Whether live delivery and test-send are enabled for `channel` in this server build (`AL-31.7`).
+    pub channel_supported: bool,
+    /// Minimum incident severity delivered by this route.
+    pub min_severity: AlertSeverity,
+    /// Whether this route receives new alert deliveries.
+    pub enabled: bool,
+    /// Channel-tagged non-secret configuration (`AL-31`).
+    pub config: AlertRouteConfig,
+    /// Whether a sealed secret is currently stored for this route (`secret_sealed IS NOT NULL`).
+    pub has_secret: bool,
+    /// Latest delivery health status (`delivered`, `retrying`, `permanent_failure`, or `null`).
+    pub last_delivery_status: Option<String>,
+    /// Server timestamp (ms) of the last successful delivery, if any.
+    pub last_delivery_ms: Option<u64>,
+    /// Server timestamp (ms) of the last permanent failure, if any.
+    pub last_permanent_failure_ms: Option<u64>,
+    /// Consecutive failures since last success (`>= 0`).
+    pub consecutive_failures: u32,
+    /// Total permanent failures recorded on this route (`>= 0`).
+    pub permanent_failure_count: u32,
+    /// Latest redacted closed-vocabulary error code, if any (`AL-28`).
+    pub last_error_code: Option<String>,
+    /// Latest redacted static diagnostic summary, if any (`AL-28`).
+    pub last_error_summary: Option<String>,
+    /// Server timestamp (ms) when this route was last updated.
+    pub updated_ms: u64,
+}
+
+/// Redacted response body for `POST /api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test` (`AL-28`, `AL-32`, `AL-34`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TestAlertRouteResponse {
+    /// `true` iff the test notification was accepted by the remote receiver (`200..=299`).
+    pub delivered: bool,
+    /// HTTP status code returned by the remote receiver, if an HTTP response was received.
+    pub http_status: Option<u16>,
+    /// Closed-vocabulary redacted error code when `delivered == false` (`AL-28`).
+    pub error_code: Option<String>,
+    /// Static redacted diagnostic summary when `delivered == false` (`AL-28`).
+    pub error_summary: Option<String>,
+}
+
+/// One persisted per-route delivery attempt returned by `GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries`
+/// (`AL-32`, `AL-33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertDeliveryInfo {
+    /// Deterministic delivery identifier (`app.alert_deliveries.id`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Parent incident identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub alert_id: Id,
+    /// Immutable alert event identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub alert_event_id: Id,
+    /// Target alert route identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub alert_route_id: Id,
+    /// Display name of the target alert route.
+    pub route_name: String,
+    /// Channel kind of the target alert route.
+    pub channel: AlertChannel,
+    /// Current delivery lifecycle status.
+    pub status: AlertDeliveryStatus,
+    /// Completed delivery attempts so far.
+    pub attempt_count: u32,
+    /// Maximum attempts permitted for this delivery.
+    pub max_attempts: u32,
+    /// Rate-limit deferrals recorded so far.
+    pub rate_limit_deferrals: u32,
+    /// Next scheduled attempt timestamp (ms), if `pending` or `retrying`.
+    pub next_attempt_ms: Option<u64>,
+    /// HTTP status from the latest attempt, if any.
+    pub last_http_status: Option<u16>,
+    /// Latest redacted closed-vocabulary error code, if any (`AL-28`).
+    pub last_error_code: Option<String>,
+    /// Latest redacted static diagnostic summary, if any (`AL-28`).
+    pub last_error_summary: Option<String>,
+    /// Server timestamp (ms) when this delivery was queued.
+    pub created_ms: u64,
+    /// Server timestamp (ms) when this delivery was last updated.
+    pub updated_ms: u64,
+    /// Server timestamp (ms) when this delivery reached a terminal state, if terminal.
+    pub completed_ms: Option<u64>,
+}
+
+/// Response body for `GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries` (`AL-32`, `AL-33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AlertDeliveryListResponse {
+    /// Delivery rows ordered by `(created_ms DESC, id DESC)`.
+    pub deliveries: Vec<AlertDeliveryInfo>,
+    /// `true` when more delivery rows exist beyond the requested `limit`.
+    pub truncated: bool,
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -3623,6 +4129,8 @@ pub fn typescript() -> String {
         DeviceComplianceSettingDetail::decl(&config),
         DeviceDefenderComplianceDetail::decl(&config),
         AlertSeverity::decl(&config),
+        AlertChannel::decl(&config),
+        AlertDeliveryStatus::decl(&config),
         AlertState::decl(&config),
         AlertEffectiveStatus::decl(&config),
         AlertEventKind::decl(&config),
@@ -3638,6 +4146,16 @@ pub fn typescript() -> String {
         SiteOfflineMembersPage::decl(&config),
         AcknowledgeAlertRequest::decl(&config),
         AcknowledgeAlertResponse::decl(&config),
+        SmtpTlsMode::decl(&config),
+        AlertRouteConfig::decl(&config),
+        AlertRouteSecretInput::decl(&config),
+        AlertRouteSecretUpdate::decl(&config),
+        CreateAlertRouteRequest::decl(&config),
+        UpdateAlertRouteRequest::decl(&config),
+        AlertRouteInfo::decl(&config),
+        TestAlertRouteResponse::decl(&config),
+        AlertDeliveryInfo::decl(&config),
+        AlertDeliveryListResponse::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\
@@ -4371,6 +4889,148 @@ mod tests {
             "export type GlobalPolicyPreviewResponse =",
             "export type UpdateGlobalPolicyRequest =",
             "export type GlobalPolicyUpdateResponse =",
+        ] {
+            assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
+        }
+    }
+
+    #[test]
+    fn al_31_al_32_alert_route_wire_types_enforce_deny_unknown_fields_non_null_patch_and_redacted_debug() {
+        // Channel support flags: only webhook is enabled in Session 1 (`AL-31.7`).
+        assert!(AlertChannel::Webhook.is_delivery_supported());
+        for ch in
+            [AlertChannel::Smtp, AlertChannel::Discord, AlertChannel::Slack, AlertChannel::Ntfy, AlertChannel::Pushover]
+        {
+            assert!(!ch.is_delivery_supported(), "{ch:?} must stay disabled until its dedicated session");
+        }
+        assert!(!AlertChannel::Webhook.requires_secret());
+        assert!(!AlertChannel::Ntfy.requires_secret());
+        assert!(!AlertChannel::Smtp.requires_secret());
+        assert!(AlertChannel::Discord.requires_secret());
+        assert!(AlertChannel::Slack.requires_secret());
+        assert!(AlertChannel::Pushover.requires_secret());
+
+        // Empty struct variants reject unknown fields (`AL-32`, Q-87 finding #3).
+        assert!(crate::json::decode::<AlertRouteConfig>(br#"{"channel":"slack"}"#, ALERT_ROUTE_REQUEST_BYTES).is_ok());
+        assert!(
+            crate::json::decode::<AlertRouteConfig>(br#"{"channel":"slack","extra":1}"#, ALERT_ROUTE_REQUEST_BYTES)
+                .is_err()
+        );
+        assert!(
+            crate::json::decode::<AlertRouteSecretUpdate>(br#"{"action":"keep"}"#, ALERT_ROUTE_REQUEST_BYTES).is_ok()
+        );
+        assert!(
+            crate::json::decode::<AlertRouteSecretUpdate>(br#"{"action":"keep","extra":1}"#, ALERT_ROUTE_REQUEST_BYTES)
+                .is_err()
+        );
+        assert!(
+            crate::json::decode::<AlertRouteSecretUpdate>(br#"{"action":"clear"}"#, ALERT_ROUTE_REQUEST_BYTES).is_ok()
+        );
+        assert!(
+            crate::json::decode::<AlertRouteSecretUpdate>(
+                br#"{"action":"clear","extra":1}"#,
+                ALERT_ROUTE_REQUEST_BYTES
+            )
+            .is_err()
+        );
+
+        // PATCH rejects explicit null for every optional field while allowing omission (`AL-32`).
+        let empty: UpdateAlertRouteRequest =
+            crate::json::decode(br#"{}"#, ALERT_ROUTE_REQUEST_BYTES).expect("empty patch decodes");
+        assert!(empty.is_empty());
+        for bad in [
+            r#"{"name":null}"#,
+            r#"{"min_severity":null}"#,
+            r#"{"enabled":null}"#,
+            r#"{"config":null}"#,
+            r#"{"secret_update":null}"#,
+            r#"{"unknown":true}"#,
+        ] {
+            assert!(
+                crate::json::decode::<UpdateAlertRouteRequest>(bad.as_bytes(), ALERT_ROUTE_REQUEST_BYTES).is_err(),
+                "expected PATCH rejection for {bad}"
+            );
+        }
+
+        // Stored config round-trip across all 6 channels (without `"channel"` in stored jsonb).
+        let configs = [
+            AlertRouteConfig::Webhook { url: "https://hooks.example.com/ownrmm".to_owned() },
+            AlertRouteConfig::Discord { username: Some("OwnRMM Bot".to_owned()) },
+            AlertRouteConfig::Slack {},
+            AlertRouteConfig::Ntfy {
+                server_url: "https://ntfy.example.com".to_owned(),
+                topic: "ops-alerts".to_owned(),
+            },
+            AlertRouteConfig::Pushover { device: Some("phone1".to_owned()), sound: Some("siren".to_owned()) },
+            AlertRouteConfig::Smtp {
+                host: "smtp.example.com".to_owned(),
+                port: 587,
+                tls_mode: SmtpTlsMode::Starttls,
+                from_address: "alerts@example.com".to_owned(),
+                to_addresses: vec!["oncall@example.com".to_owned()],
+                username: Some("mailer".to_owned()),
+            },
+        ];
+        for cfg in &configs {
+            let stored = cfg.to_stored_json();
+            assert!(!stored.contains("\"channel\""), "stored json must omit channel: {stored}");
+            let restored = AlertRouteConfig::from_stored_json(cfg.channel(), &stored).expect("restore stored config");
+            assert_eq!(&restored, cfg);
+            // Redacted Debug never leaks URLs, hostnames, or email addresses (`AL-28`).
+            let dbg = format!("{cfg:?}");
+            assert!(!dbg.contains("example.com"), "config Debug leaked host/url: {dbg}");
+            assert!(!dbg.contains("oncall@"), "config Debug leaked email: {dbg}");
+        }
+        // Stored JSON containing a stray "channel" key is refused.
+        assert!(AlertRouteConfig::from_stored_json(AlertChannel::Slack, r#"{"channel":"slack"}"#).is_err());
+
+        // Redacted Debug on secret/create/update requests (`PR-144`, `TM-34`).
+        let secret_marker = "SUPER_SECRET_TOKEN_987654321";
+        let create = CreateAlertRouteRequest {
+            name: "Primary Webhook".to_owned(),
+            min_severity: AlertSeverity::Warning,
+            enabled: true,
+            config: AlertRouteConfig::Webhook { url: "https://secret-host.example.com/path?k=v".to_owned() },
+            secret: Some(AlertRouteSecretInput::Webhook { signing_secret: secret_marker.to_owned() }),
+        };
+        let create_dbg = format!("{create:?}");
+        assert!(!create_dbg.contains(secret_marker), "CreateAlertRouteRequest Debug leaked secret: {create_dbg}");
+        assert!(
+            !create_dbg.contains("secret-host.example.com"),
+            "CreateAlertRouteRequest Debug leaked url: {create_dbg}"
+        );
+
+        let update = UpdateAlertRouteRequest {
+            name: None,
+            min_severity: None,
+            enabled: Some(true),
+            config: None,
+            secret_update: Some(AlertRouteSecretUpdate::Replace {
+                secret: AlertRouteSecretInput::Pushover {
+                    api_token: secret_marker.to_owned(),
+                    user_key: "USER_KEY_SECRET_XYZ".to_owned(),
+                },
+            }),
+        };
+        let update_dbg = format!("{update:?}");
+        assert!(!update_dbg.contains(secret_marker));
+        assert!(!update_dbg.contains("USER_KEY_SECRET_XYZ"));
+
+        // TypeScript declarations include all new alert route and delivery types.
+        let ts = typescript();
+        for needle in [
+            "export type AlertChannel =",
+            "export type AlertDeliveryStatus =",
+            "export type SmtpTlsMode =",
+            "export type AlertRouteConfig =",
+            "export type AlertRouteSecretInput =",
+            "export type AlertRouteSecretUpdate =",
+            "export type CreateAlertRouteRequest =",
+            "export type UpdateAlertRouteRequest =",
+            "export type AlertRouteInfo =",
+            "export type TestAlertRouteResponse =",
+            "export type AlertDeliveryInfo =",
+            "export type AlertDeliveryListResponse =",
         ] {
             assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
         }

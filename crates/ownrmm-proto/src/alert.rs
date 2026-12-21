@@ -137,6 +137,20 @@ impl AlertChannel {
             _ => None,
         }
     }
+
+    /// Whether outbound delivery and synchronous test-send are enabled for this channel (`AL-31.7`, `P2.6e`).
+    ///
+    /// Session 1 enables `webhook` alone; Sessions 2–6 enable one channel adapter per session.
+    #[must_use]
+    pub const fn is_delivery_supported(self) -> bool {
+        matches!(self, Self::Webhook)
+    }
+
+    /// Whether this channel mandates a sealed secret (cannot be created without one or cleared, `AL-31`).
+    #[must_use]
+    pub const fn requires_secret(self) -> bool {
+        matches!(self, Self::Discord | Self::Slack | Self::Pushover)
+    }
 }
 
 /// Lifecycle state of a persisted per-route delivery attempt (`app.alert_deliveries.status`, `AL-29`, `MT-135`).

@@ -3748,6 +3748,10 @@ settings: Array<DeviceComplianceSettingDetail>, };
 
 export type AlertSeverity = "info" | "warning" | "high" | "critical";
 
+export type AlertChannel = "smtp" | "webhook" | "discord" | "slack" | "ntfy" | "pushover";
+
+export type AlertDeliveryStatus = "pending" | "retrying" | "delivered" | "permanent_failure" | "cancelled";
+
 export type AlertState = "open" | "acknowledged" | "resolved";
 
 export type AlertEffectiveStatus = "open" | "acknowledged" | "suppressed" | "resolved";
@@ -4046,3 +4050,299 @@ alert: AlertSummary,
  * Newly recorded immutable `acknowledged` event with its stable `event_id`.
  */
 event: AlertEventInfo, };
+
+export type SmtpTlsMode = "implicit_tls" | "starttls";
+
+export type AlertRouteConfig = { "channel": "webhook", 
+/**
+ * HTTPS destination URL (`1..=2_048` B, validated against `AL-23` and `AL-24`).
+ */
+url: string, } | { "channel": "discord", 
+/**
+ * Optional trimmed display username (`1..=80` UTF-8 B, no control characters).
+ */
+username?: string, } | { "channel": "slack", } | { "channel": "ntfy", 
+/**
+ * HTTPS ntfy server base URL normalized with no trailing `/` (`AL-23`/`AL-24`).
+ */
+server_url: string, 
+/**
+ * Target ntfy topic (`1..=64` ASCII `[A-Za-z0-9_-]`).
+ */
+topic: string, } | { "channel": "pushover", 
+/**
+ * Optional Pushover device name (`1..=25` ASCII `[A-Za-z0-9_-]`).
+ */
+device?: string, 
+/**
+ * Optional Pushover sound name (`1..=32` ASCII `[a-z0-9_-]`).
+ */
+sound?: string, } | { "channel": "smtp", 
+/**
+ * Mail server hostname or public IP literal (`AL-23.4`, `AL-24`).
+ */
+host: string, 
+/**
+ * Mail submission port: strictly `465` (`implicit_tls`) or `587` (`starttls`).
+ */
+port: number, 
+/**
+ * TLS negotiation mode matching `port`.
+ */
+tls_mode: SmtpTlsMode, 
+/**
+ * Sender mailbox (`local@domain`, `3..=254` ASCII).
+ */
+from_address: string, 
+/**
+ * `1..=20` distinct recipient mailboxes.
+ */
+to_addresses: Array<string>, 
+/**
+ * Optional SMTP AUTH username (`1..=256` UTF-8 B; requires sealed password when present).
+ */
+username?: string, };
+
+export type AlertRouteSecretInput = { "channel": "webhook", 
+/**
+ * Non-empty signing secret (`1..=512` UTF-8 B, no ASCII control characters).
+ */
+signing_secret: string, } | { "channel": "discord", 
+/**
+ * Full Discord webhook HTTPS URL (`https://discord.com/api/webhooks/<id>/<token>`).
+ */
+webhook_url: string, } | { "channel": "slack", 
+/**
+ * Full Slack incoming webhook HTTPS URL (`https://hooks.slack.com/services/...`).
+ */
+webhook_url: string, } | { "channel": "ntfy", 
+/**
+ * ntfy Bearer access token (`1..=512` visible ASCII bytes).
+ */
+access_token: string, } | { "channel": "pushover", 
+/**
+ * Pushover application API token (`1..=64` ASCII `[A-Za-z0-9]`).
+ */
+api_token: string, 
+/**
+ * Pushover user or group key (`1..=64` ASCII `[A-Za-z0-9]`).
+ */
+user_key: string, } | { "channel": "smtp", 
+/**
+ * SMTP AUTH password (`1..=512` UTF-8 B, no control characters).
+ */
+password: string, };
+
+export type AlertRouteSecretUpdate = { "action": "keep", } | { "action": "clear", } | { "action": "replace", 
+/**
+ * New secret payload matching the route's channel.
+ */
+secret: AlertRouteSecretInput, };
+
+export type CreateAlertRouteRequest = { 
+/**
+ * Tenant-unique route name (`1..=128` trimmed UTF-8 B, no control characters).
+ */
+name: string, 
+/**
+ * Minimum incident severity delivered by this route.
+ */
+min_severity: AlertSeverity, 
+/**
+ * Whether the route starts enabled.
+ */
+enabled: boolean, 
+/**
+ * Channel-tagged non-secret configuration (`AL-31`).
+ */
+config: AlertRouteConfig, 
+/**
+ * Optional (or channel-required) write-only secret payload matching `config.channel()`.
+ */
+secret?: AlertRouteSecretInput, };
+
+export type UpdateAlertRouteRequest = { 
+/**
+ * Replacement tenant-unique route name (`1..=128` trimmed UTF-8 B, no control characters).
+ */
+name?: string, 
+/**
+ * Replacement minimum severity threshold.
+ */
+min_severity?: AlertSeverity, 
+/**
+ * Replacement enabled flag.
+ */
+enabled?: boolean, 
+/**
+ * Replacement non-secret configuration (must match the route's existing channel).
+ */
+config?: AlertRouteConfig, 
+/**
+ * Secret retention, clearing, or replacement directive.
+ */
+secret_update?: AlertRouteSecretUpdate, };
+
+export type AlertRouteInfo = { 
+/**
+ * Route identifier (`app.alert_routes.id`).
+ */
+id: string, 
+/**
+ * Tenant-unique route display name.
+ */
+name: string, 
+/**
+ * Channel kind (immutable after creation).
+ */
+channel: AlertChannel, 
+/**
+ * Whether live delivery and test-send are enabled for `channel` in this server build (`AL-31.7`).
+ */
+channel_supported: boolean, 
+/**
+ * Minimum incident severity delivered by this route.
+ */
+min_severity: AlertSeverity, 
+/**
+ * Whether this route receives new alert deliveries.
+ */
+enabled: boolean, 
+/**
+ * Channel-tagged non-secret configuration (`AL-31`).
+ */
+config: AlertRouteConfig, 
+/**
+ * Whether a sealed secret is currently stored for this route (`secret_sealed IS NOT NULL`).
+ */
+has_secret: boolean, 
+/**
+ * Latest delivery health status (`delivered`, `retrying`, `permanent_failure`, or `null`).
+ */
+last_delivery_status: string | null, 
+/**
+ * Server timestamp (ms) of the last successful delivery, if any.
+ */
+last_delivery_ms: number | null, 
+/**
+ * Server timestamp (ms) of the last permanent failure, if any.
+ */
+last_permanent_failure_ms: number | null, 
+/**
+ * Consecutive failures since last success (`>= 0`).
+ */
+consecutive_failures: number, 
+/**
+ * Total permanent failures recorded on this route (`>= 0`).
+ */
+permanent_failure_count: number, 
+/**
+ * Latest redacted closed-vocabulary error code, if any (`AL-28`).
+ */
+last_error_code: string | null, 
+/**
+ * Latest redacted static diagnostic summary, if any (`AL-28`).
+ */
+last_error_summary: string | null, 
+/**
+ * Server timestamp (ms) when this route was last updated.
+ */
+updated_ms: number, };
+
+export type TestAlertRouteResponse = { 
+/**
+ * `true` iff the test notification was accepted by the remote receiver (`200..=299`).
+ */
+delivered: boolean, 
+/**
+ * HTTP status code returned by the remote receiver, if an HTTP response was received.
+ */
+http_status: number | null, 
+/**
+ * Closed-vocabulary redacted error code when `delivered == false` (`AL-28`).
+ */
+error_code: string | null, 
+/**
+ * Static redacted diagnostic summary when `delivered == false` (`AL-28`).
+ */
+error_summary: string | null, };
+
+export type AlertDeliveryInfo = { 
+/**
+ * Deterministic delivery identifier (`app.alert_deliveries.id`).
+ */
+id: string, 
+/**
+ * Parent incident identifier.
+ */
+alert_id: string, 
+/**
+ * Immutable alert event identifier.
+ */
+alert_event_id: string, 
+/**
+ * Target alert route identifier.
+ */
+alert_route_id: string, 
+/**
+ * Display name of the target alert route.
+ */
+route_name: string, 
+/**
+ * Channel kind of the target alert route.
+ */
+channel: AlertChannel, 
+/**
+ * Current delivery lifecycle status.
+ */
+status: AlertDeliveryStatus, 
+/**
+ * Completed delivery attempts so far.
+ */
+attempt_count: number, 
+/**
+ * Maximum attempts permitted for this delivery.
+ */
+max_attempts: number, 
+/**
+ * Rate-limit deferrals recorded so far.
+ */
+rate_limit_deferrals: number, 
+/**
+ * Next scheduled attempt timestamp (ms), if `pending` or `retrying`.
+ */
+next_attempt_ms: number | null, 
+/**
+ * HTTP status from the latest attempt, if any.
+ */
+last_http_status: number | null, 
+/**
+ * Latest redacted closed-vocabulary error code, if any (`AL-28`).
+ */
+last_error_code: string | null, 
+/**
+ * Latest redacted static diagnostic summary, if any (`AL-28`).
+ */
+last_error_summary: string | null, 
+/**
+ * Server timestamp (ms) when this delivery was queued.
+ */
+created_ms: number, 
+/**
+ * Server timestamp (ms) when this delivery was last updated.
+ */
+updated_ms: number, 
+/**
+ * Server timestamp (ms) when this delivery reached a terminal state, if terminal.
+ */
+completed_ms: number | null, };
+
+export type AlertDeliveryListResponse = { 
+/**
+ * Delivery rows ordered by `(created_ms DESC, id DESC)`.
+ */
+deliveries: Array<AlertDeliveryInfo>, 
+/**
+ * `true` when more delivery rows exist beyond the requested `limit`.
+ */
+truncated: boolean, };

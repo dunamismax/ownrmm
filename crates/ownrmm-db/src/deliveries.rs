@@ -21,6 +21,15 @@ use crate::scope::TenantTx;
 /// Maximum eligible `app.alert_events` rows fanned out per alert in one Stage 1 pass (`AL-29.2`).
 pub const DELIVERY_FANOUT_EVENTS_PER_PASS: i64 = 64;
 
+/// Maximum alert routes permitted per tenant (`AL-35`, `MT-138`, `Q-112`).
+pub const ALERT_ROUTES_PER_TENANT: u32 = 100;
+
+/// Default and maximum alert routes returned in one [`TenantTx::list_alert_routes`] page (`AL-35`, `MT-138`).
+pub const ALERT_ROUTES_PAGE: u32 = 100;
+
+/// Default `app.alert_deliveries` rows returned in one [`TenantTx::list_alert_deliveries_for_alert`] page (`AL-35`).
+pub const ALERT_DELIVERIES_PAGE: u32 = 50;
+
 /// Maximum `app.alert_deliveries` rows returned in one [`TenantTx::list_alert_deliveries`] page.
 pub const ALERT_DELIVERIES_PAGE_MAX: u32 = 200;
 
@@ -298,6 +307,193 @@ impl std::fmt::Debug for NewAlertRoute {
     }
 }
 
+/// Complete persisted `app.alert_routes` row returned by CRUD reads (`AL-33`, `MT-138`).
+///
+/// Never carries raw `secret_sealed` bytes; `Debug` omits `config_json` (`AL-28`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AlertRouteRecord {
+    /// Route identifier.
+    pub id: Id,
+    /// Tenant-unique route name.
+    pub name: String,
+    /// Channel kind (immutable after creation).
+    pub channel: AlertChannel,
+    /// Minimum incident severity delivered by this route.
+    pub min_severity: AlertSeverity,
+    /// Whether the route is enabled.
+    pub enabled: bool,
+    /// Stored non-secret configuration JSON text (`app.alert_routes.config::text`).
+    pub config_json: String,
+    /// Whether a sealed secret is currently stored (`secret_sealed IS NOT NULL`).
+    pub has_secret: bool,
+    /// Latest delivery status (`delivered`, `retrying`, `permanent_failure`, or `None`).
+    pub last_delivery_status: Option<String>,
+    /// Timestamp (ms) of last successful delivery, if any.
+    pub last_delivery_ms: Option<u64>,
+    /// Timestamp (ms) of last permanent failure, if any.
+    pub last_permanent_failure_ms: Option<u64>,
+    /// Consecutive failures since last success.
+    pub consecutive_failures: u32,
+    /// Total permanent failures recorded on this route.
+    pub permanent_failure_count: u32,
+    /// Latest redacted closed-vocabulary error code, if any.
+    pub last_error_code: Option<String>,
+    /// Latest redacted static error summary, if any.
+    pub last_error_summary: Option<String>,
+    /// Timestamp (ms) when the row was last updated.
+    pub updated_ms: u64,
+}
+
+impl std::fmt::Debug for AlertRouteRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertRouteRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("channel", &self.channel)
+            .field("min_severity", &self.min_severity)
+            .field("enabled", &self.enabled)
+            .field("has_secret", &self.has_secret)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Route payload loaded in Phase 1 of `POST .../alert-routes/{route_id}/test` (`AL-34.1`).
+///
+/// `Debug` omits both `config_json` and `secret_sealed` (`AL-28`, `TM-34`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AlertRouteTestTarget {
+    /// Route identifier.
+    pub id: Id,
+    /// Channel kind.
+    pub channel: AlertChannel,
+    /// Stored non-secret configuration JSON text.
+    pub config_json: String,
+    /// Optional sealed secret (`SealedPlace::AlertRouteSecret`).
+    pub secret_sealed: Option<Sealed>,
+}
+
+impl std::fmt::Debug for AlertRouteTestTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertRouteTestTarget")
+            .field("id", &self.id)
+            .field("channel", &self.channel)
+            .field("has_secret", &self.secret_sealed.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome of [`TenantTx::create_alert_route_checked`] (`AL-33`, `MT-138`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedAlertRoute {
+    /// Route created and persisted.
+    Created(AlertRouteRecord),
+    /// Another route in this tenant already holds `name`.
+    DuplicateName,
+    /// Tenant already holds `max_routes` routes (`AL-35`).
+    LimitReached,
+}
+
+/// Secret update operation for [`TenantTx::apply_alert_route_update`] (`AL-33`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum AlertRouteSecretMutation {
+    /// Leave `secret_sealed` and `secret_key_version` untouched.
+    Keep,
+    /// Clear both `secret_sealed` and `secret_key_version` to `NULL`.
+    Clear,
+    /// Replace `secret_sealed` and `secret_key_version` with a newly sealed value.
+    Replace(Sealed),
+}
+
+impl std::fmt::Debug for AlertRouteSecretMutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keep => f.write_str("AlertRouteSecretMutation::Keep"),
+            Self::Clear => f.write_str("AlertRouteSecretMutation::Clear"),
+            Self::Replace(_) => f.write_str("AlertRouteSecretMutation::Replace(<redacted>)"),
+        }
+    }
+}
+
+/// Input to [`TenantTx::apply_alert_route_update`] after locking the route via [`TenantTx::lock_alert_route`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpdateAlertRouteInput {
+    /// Target route identifier (must already be locked via [`TenantTx::lock_alert_route`]).
+    pub route_id: Id,
+    /// Final route name.
+    pub name: String,
+    /// Final minimum severity threshold.
+    pub min_severity: AlertSeverity,
+    /// Final enabled flag.
+    pub enabled: bool,
+    /// Final canonical non-secret configuration JSON.
+    pub config_json: String,
+    /// Secret column mutation.
+    pub secret: AlertRouteSecretMutation,
+    /// Timestamp (ms) for `updated_at`.
+    pub updated_ms: u64,
+}
+
+impl std::fmt::Debug for UpdateAlertRouteInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateAlertRouteInput")
+            .field("route_id", &self.route_id)
+            .field("name", &self.name)
+            .field("min_severity", &self.min_severity)
+            .field("enabled", &self.enabled)
+            .field("secret", &self.secret)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome of [`TenantTx::apply_alert_route_update`] (`AL-33`, `MT-138`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatedAlertRoute {
+    /// Route updated and returned.
+    Updated(AlertRouteRecord),
+    /// Another route in this tenant already holds the requested `name`.
+    DuplicateName,
+    /// Route no longer exists in this tenant.
+    NotFound,
+}
+
+/// Outcome of [`TenantTx::delete_alert_route`] (`AL-30.3`, `AL-33`, `MT-16`, `MT-138`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletedAlertRoute {
+    /// Route deleted cleanly.
+    Deleted {
+        /// Deleted route identifier.
+        id: Id,
+        /// Deleted route name (for `alert_route.delete` audit detail).
+        name: String,
+        /// Deleted route channel (for `alert_route.delete` audit detail).
+        channel: AlertChannel,
+    },
+    /// At least one `app.alert_deliveries` row references this route (`409 conflict`, `MT-16`).
+    InUse,
+    /// Route does not exist in this tenant.
+    NotFound,
+}
+
+/// Delivery attempt joined with its route display metadata (`AL-32`, `AL-33`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertDeliveryWithRoute {
+    /// Underlying delivery row.
+    pub delivery: AlertDeliveryRecord,
+    /// Target route display name.
+    pub route_name: String,
+    /// Target route channel.
+    pub channel: AlertChannel,
+}
+
+/// Paginated/bounded alert deliveries list returned by [`TenantTx::list_alert_deliveries_for_alert`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertDeliveriesPage {
+    /// Delivery rows ordered by `(created_ms DESC, id DESC)`.
+    pub deliveries: Vec<AlertDeliveryWithRoute>,
+    /// `true` when more delivery rows exist beyond `limit`.
+    pub truncated: bool,
+}
+
 fn parse_severity(raw: &str) -> Result<AlertSeverity, Error> {
     AlertSeverity::parse(raw).ok_or_else(|| Error::new(ErrorKind::Invalid, "unknown alert severity"))
 }
@@ -392,6 +588,453 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    /// Creates a new `app.alert_routes` row under `Tenant (8, E)` (`Place::AlertRoute`), enforcing
+    /// `max_routes` (`AL-35`) and `(tenant_id, name)` uniqueness (`AL-33`, `MT-138`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Check`], [`ErrorKind::Invalid`], or a database error.
+    pub async fn create_alert_route_checked(
+        &mut self,
+        input: &NewAlertRoute,
+        max_routes: u32,
+    ) -> Result<CreatedAlertRoute, Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        let route_uuid = convert::uuid(&input.id)?;
+        self.held.take(Place::AlertRoute, route_uuid, Hold::Exclusive)?;
+        let existing = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM app.alert_routes WHERE tenant_id = $1"#,
+            self.tenant,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        if existing >= i64::from(max_routes) {
+            return Ok(CreatedAlertRoute::LimitReached);
+        }
+        let (secret_bytes, secret_ver) = match &input.secret_sealed {
+            Some(sealed) => {
+                let ver = i32::try_from(sealed.key_version)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "key version out of range"))?;
+                (Some(sealed.bytes.as_slice()), Some(ver))
+            }
+            None => (None, None),
+        };
+        let inserted = sqlx::query!(
+            "INSERT INTO app.alert_routes (
+                 id, tenant_id, name, channel, min_severity, enabled, config,
+                 secret_sealed, secret_key_version, updated_at
+             ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7::text::jsonb,
+                 $8, $9, 'epoch'::timestamptz + $10::bigint * interval '1 millisecond'
+             )
+             ON CONFLICT (tenant_id, name) DO NOTHING",
+            route_uuid,
+            self.tenant,
+            input.name,
+            input.channel.as_str(),
+            input.min_severity.as_str(),
+            input.enabled,
+            input.config_json,
+            secret_bytes,
+            secret_ver,
+            convert::ms(input.updated_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+        if inserted != 1 {
+            return Ok(CreatedAlertRoute::DuplicateName);
+        }
+        Ok(CreatedAlertRoute::Created(AlertRouteRecord {
+            id: input.id.clone(),
+            name: input.name.clone(),
+            channel: input.channel,
+            min_severity: input.min_severity,
+            enabled: input.enabled,
+            config_json: input.config_json.clone(),
+            has_secret: input.secret_sealed.is_some(),
+            last_delivery_status: None,
+            last_delivery_ms: None,
+            last_permanent_failure_ms: None,
+            consecutive_failures: 0,
+            permanent_failure_count: 0,
+            last_error_code: None,
+            last_error_summary: None,
+            updated_ms: input.updated_ms,
+        }))
+    }
+
+    /// Lists tenant alert routes ordered by `name ASC`, fetching `limit + 1` rows so exact-page-size lists
+    /// return `has_more = false` (`AL-33`, `MT-138`).
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-format error.
+    pub async fn list_alert_routes(
+        &mut self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<AlertRouteRecord>, bool), Error> {
+        let page = limit.clamp(1, ALERT_ROUTES_PAGE);
+        let fetch_limit = i64::from(page) + 1;
+        let rows = sqlx::query!(
+            r#"SELECT id,
+                      name,
+                      channel,
+                      min_severity,
+                      enabled,
+                      config::text AS "config_json!",
+                      (secret_sealed IS NOT NULL) AS "has_secret!",
+                      last_delivery_status,
+                      (extract(epoch FROM last_delivery_at) * 1000)::bigint AS "last_delivery_ms?",
+                      (extract(epoch FROM last_permanent_failure_at) * 1000)::bigint AS "last_permanent_failure_ms?",
+                      consecutive_failures,
+                      permanent_failure_count,
+                      last_error_code,
+                      last_error_summary,
+                      (extract(epoch FROM updated_at) * 1000)::bigint AS "updated_ms!"
+               FROM app.alert_routes
+               WHERE tenant_id = $1
+                 AND ($2::text IS NULL OR name > $2)
+               ORDER BY name ASC
+               LIMIT $3"#,
+            self.tenant,
+            after,
+            fetch_limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let page_usize = usize::try_from(page).unwrap_or(usize::MAX);
+        let has_more = rows.len() > page_usize;
+        let mut out = Vec::with_capacity(rows.len().min(page_usize));
+        for row in rows.into_iter().take(page_usize) {
+            out.push(AlertRouteRecord {
+                id: convert::id(row.id),
+                name: row.name,
+                channel: parse_channel(&row.channel)?,
+                min_severity: parse_severity(&row.min_severity)?,
+                enabled: row.enabled,
+                config_json: row.config_json,
+                has_secret: row.has_secret,
+                last_delivery_status: row.last_delivery_status,
+                last_delivery_ms: opt_ms(row.last_delivery_ms)?,
+                last_permanent_failure_ms: opt_ms(row.last_permanent_failure_ms)?,
+                consecutive_failures: u32_from_i32(row.consecutive_failures)?,
+                permanent_failure_count: u32_from_i32(row.permanent_failure_count)?,
+                last_error_code: row.last_error_code,
+                last_error_summary: row.last_error_summary,
+                updated_ms: convert::unsigned(row.updated_ms)?,
+            });
+        }
+        Ok((out, has_more))
+    }
+
+    /// Reads one tenant alert route without returning raw secret bytes (`AL-33`, `MT-138`).
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-format error.
+    pub async fn get_alert_route(&mut self, route_id: &Id) -> Result<Option<AlertRouteRecord>, Error> {
+        let route_uuid = convert::uuid(route_id)?;
+        let row = sqlx::query!(
+            r#"SELECT id,
+                      name,
+                      channel,
+                      min_severity,
+                      enabled,
+                      config::text AS "config_json!",
+                      (secret_sealed IS NOT NULL) AS "has_secret!",
+                      last_delivery_status,
+                      (extract(epoch FROM last_delivery_at) * 1000)::bigint AS "last_delivery_ms?",
+                      (extract(epoch FROM last_permanent_failure_at) * 1000)::bigint AS "last_permanent_failure_ms?",
+                      consecutive_failures,
+                      permanent_failure_count,
+                      last_error_code,
+                      last_error_summary,
+                      (extract(epoch FROM updated_at) * 1000)::bigint AS "updated_ms!"
+               FROM app.alert_routes
+               WHERE tenant_id = $1 AND id = $2"#,
+            self.tenant,
+            route_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(AlertRouteRecord {
+            id: convert::id(row.id),
+            name: row.name,
+            channel: parse_channel(&row.channel)?,
+            min_severity: parse_severity(&row.min_severity)?,
+            enabled: row.enabled,
+            config_json: row.config_json,
+            has_secret: row.has_secret,
+            last_delivery_status: row.last_delivery_status,
+            last_delivery_ms: opt_ms(row.last_delivery_ms)?,
+            last_permanent_failure_ms: opt_ms(row.last_permanent_failure_ms)?,
+            consecutive_failures: u32_from_i32(row.consecutive_failures)?,
+            permanent_failure_count: u32_from_i32(row.permanent_failure_count)?,
+            last_error_code: row.last_error_code,
+            last_error_summary: row.last_error_summary,
+            updated_ms: convert::unsigned(row.updated_ms)?,
+        }))
+    }
+
+    /// Phase 1 read-only load for `POST /api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test` (`AL-34.1`).
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-format error.
+    pub async fn get_alert_route_for_test(&mut self, route_id: &Id) -> Result<Option<AlertRouteTestTarget>, Error> {
+        let route_uuid = convert::uuid(route_id)?;
+        let row = sqlx::query!(
+            r#"SELECT id,
+                      channel,
+                      config::text AS "config_json!",
+                      secret_sealed,
+                      secret_key_version
+               FROM app.alert_routes
+               WHERE tenant_id = $1 AND id = $2"#,
+            self.tenant,
+            route_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let secret_sealed = match (row.secret_sealed, row.secret_key_version) {
+            (Some(bytes), Some(ver)) => {
+                let key_version = u32::try_from(ver)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "stored sealing key version is invalid"))?;
+                Some(Sealed { key_version, bytes })
+            }
+            (None, None) => None,
+            _ => return Err(Error::new(ErrorKind::Invalid, "inconsistent route secret columns")),
+        };
+        Ok(Some(AlertRouteTestTarget {
+            id: convert::id(row.id),
+            channel: parse_channel(&row.channel)?,
+            config_json: row.config_json,
+            secret_sealed,
+        }))
+    }
+
+    /// Locks an existing `app.alert_routes` row `FOR NO KEY UPDATE` under `Tenant (8, E)` (`MT-95`, `MT-138.2`)
+    /// so `PATCH` can inspect the current row before validating and applying an update.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Invalid`], or a database error.
+    pub async fn lock_alert_route(&mut self, route_id: &Id) -> Result<Option<AlertRouteRecord>, Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        let route_uuid = convert::uuid(route_id)?;
+        self.held.take(Place::AlertRoute, route_uuid, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            r#"SELECT id,
+                      name,
+                      channel,
+                      min_severity,
+                      enabled,
+                      config::text AS "config_json!",
+                      (secret_sealed IS NOT NULL) AS "has_secret!",
+                      last_delivery_status,
+                      (extract(epoch FROM last_delivery_at) * 1000)::bigint AS "last_delivery_ms?",
+                      (extract(epoch FROM last_permanent_failure_at) * 1000)::bigint AS "last_permanent_failure_ms?",
+                      consecutive_failures,
+                      permanent_failure_count,
+                      last_error_code,
+                      last_error_summary,
+                      (extract(epoch FROM updated_at) * 1000)::bigint AS "updated_ms!"
+               FROM app.alert_routes
+               WHERE tenant_id = $1 AND id = $2
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            route_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(AlertRouteRecord {
+            id: convert::id(row.id),
+            name: row.name,
+            channel: parse_channel(&row.channel)?,
+            min_severity: parse_severity(&row.min_severity)?,
+            enabled: row.enabled,
+            config_json: row.config_json,
+            has_secret: row.has_secret,
+            last_delivery_status: row.last_delivery_status,
+            last_delivery_ms: opt_ms(row.last_delivery_ms)?,
+            last_permanent_failure_ms: opt_ms(row.last_permanent_failure_ms)?,
+            consecutive_failures: u32_from_i32(row.consecutive_failures)?,
+            permanent_failure_count: u32_from_i32(row.permanent_failure_count)?,
+            last_error_code: row.last_error_code,
+            last_error_summary: row.last_error_summary,
+            updated_ms: convert::unsigned(row.updated_ms)?,
+        }))
+    }
+
+    /// Applies an update to an already-locked `app.alert_routes` row under `Tenant (8, E)` (`AL-33`, `MT-138.2`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Check`], [`ErrorKind::Invalid`], or a database error.
+    pub async fn apply_alert_route_update(
+        &mut self,
+        input: &UpdateAlertRouteInput,
+    ) -> Result<UpdatedAlertRoute, Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        let route_uuid = convert::uuid(&input.route_id)?;
+        self.held.require_exclusive(Place::AlertRoute, route_uuid)?;
+
+        let taken = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM app.alert_routes WHERE tenant_id = $1 AND name = $2 AND id <> $3
+               ) AS "taken!""#,
+            self.tenant,
+            input.name,
+            route_uuid,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        if taken {
+            return Ok(UpdatedAlertRoute::DuplicateName);
+        }
+
+        let updated_ms = convert::ms(input.updated_ms)?;
+        let rows_affected = match &input.secret {
+            AlertRouteSecretMutation::Keep => sqlx::query!(
+                "UPDATE app.alert_routes
+                     SET name = $3,
+                         min_severity = $4,
+                         enabled = $5,
+                         config = $6::text::jsonb,
+                         updated_at = 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'
+                     WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                route_uuid,
+                input.name,
+                input.min_severity.as_str(),
+                input.enabled,
+                input.config_json,
+                updated_ms,
+            )
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected(),
+            AlertRouteSecretMutation::Clear => sqlx::query!(
+                "UPDATE app.alert_routes
+                     SET name = $3,
+                         min_severity = $4,
+                         enabled = $5,
+                         config = $6::text::jsonb,
+                         secret_sealed = NULL,
+                         secret_key_version = NULL,
+                         updated_at = 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'
+                     WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                route_uuid,
+                input.name,
+                input.min_severity.as_str(),
+                input.enabled,
+                input.config_json,
+                updated_ms,
+            )
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected(),
+            AlertRouteSecretMutation::Replace(sealed) => {
+                let ver = i32::try_from(sealed.key_version)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "key version out of range"))?;
+                sqlx::query!(
+                    "UPDATE app.alert_routes
+                     SET name = $3,
+                         min_severity = $4,
+                         enabled = $5,
+                         config = $6::text::jsonb,
+                         secret_sealed = $7,
+                         secret_key_version = $8,
+                         updated_at = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'
+                     WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    route_uuid,
+                    input.name,
+                    input.min_severity.as_str(),
+                    input.enabled,
+                    input.config_json,
+                    sealed.bytes.as_slice(),
+                    ver,
+                    updated_ms,
+                )
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected()
+            }
+        };
+
+        if rows_affected != 1 {
+            return Ok(UpdatedAlertRoute::NotFound);
+        }
+        match self.get_alert_route(&input.route_id).await? {
+            Some(record) => Ok(UpdatedAlertRoute::Updated(record)),
+            None => Ok(UpdatedAlertRoute::NotFound),
+        }
+    }
+
+    /// Deletes an unreferenced `app.alert_routes` row under `Tenant (8, E)` (`MT-16`, `MT-95`, `AL-30.3`, `AL-33`).
+    ///
+    /// Refuses with [`DeletedAlertRoute::InUse`] (`409 conflict`) if any `app.alert_deliveries` row references
+    /// the route.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::ForeignKey`], or a database error.
+    pub async fn delete_alert_route(&mut self, route_id: &Id) -> Result<DeletedAlertRoute, Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        let route_uuid = convert::uuid(route_id)?;
+        self.held.take(Place::AlertRoute, route_uuid, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            "SELECT id, name, channel
+             FROM app.alert_routes
+             WHERE tenant_id = $1 AND id = $2
+             FOR NO KEY UPDATE",
+            self.tenant,
+            route_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(DeletedAlertRoute::NotFound);
+        };
+        let in_use = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM app.alert_deliveries WHERE tenant_id = $1 AND alert_route_id = $2
+               ) AS "in_use!""#,
+            self.tenant,
+            route_uuid,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        if in_use {
+            return Ok(DeletedAlertRoute::InUse);
+        }
+        sqlx::query!("DELETE FROM app.alert_routes WHERE tenant_id = $1 AND id = $2", self.tenant, route_uuid)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(DeletedAlertRoute::Deleted {
+            id: convert::id(row.id),
+            name: row.name,
+            channel: parse_channel(&row.channel)?,
+        })
     }
 
     /// Enables or disables an existing `app.alert_routes` row (`Place::AlertRoute`, `FOR NO KEY UPDATE`).
@@ -1209,6 +1852,94 @@ impl TenantTx {
             });
         }
         Ok(out)
+    }
+
+    /// Lists delivery attempts for one alert joined with route metadata (`AL-33`, `MT-138`), verifying that
+    /// `alert_id` exists in the tenant (`Ok(None)` -> `404`) and fetching `limit + 1` rows to compute `truncated`.
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-format error.
+    pub async fn list_alert_deliveries_for_alert(
+        &mut self,
+        alert_id: &Id,
+        limit: u32,
+    ) -> Result<Option<AlertDeliveriesPage>, Error> {
+        let alert_uuid = convert::uuid(alert_id)?;
+        let exists = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM app.alerts WHERE tenant_id = $1 AND id = $2
+               ) AS "exists!""#,
+            self.tenant,
+            alert_uuid,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        if !exists {
+            return Ok(None);
+        }
+        let capped = limit.clamp(1, ALERT_DELIVERIES_PAGE_MAX);
+        let fetch_limit = i64::from(capped) + 1;
+        let rows = sqlx::query!(
+            r#"SELECT d.id,
+                      d.tenant_id,
+                      d.alert_id,
+                      d.alert_event_id,
+                      d.alert_route_id,
+                      r.name AS route_name,
+                      r.channel AS route_channel,
+                      d.status,
+                      d.attempt_count,
+                      d.max_attempts,
+                      d.rate_limit_deferrals,
+                      (extract(epoch FROM d.next_attempt_at) * 1000)::bigint AS "next_attempt_at_ms?",
+                      d.last_http_status,
+                      d.last_error_code,
+                      d.last_error_summary,
+                      (extract(epoch FROM d.created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM d.updated_at) * 1000)::bigint AS "updated_ms!",
+                      (extract(epoch FROM d.completed_at) * 1000)::bigint AS "completed_ms?"
+               FROM app.alert_deliveries AS d
+               JOIN app.alert_routes AS r
+                 ON r.tenant_id = d.tenant_id AND r.id = d.alert_route_id
+               WHERE d.tenant_id = $1 AND d.alert_id = $2
+               ORDER BY d.created_at DESC, d.id DESC
+               LIMIT $3"#,
+            self.tenant,
+            alert_uuid,
+            fetch_limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let cap_usize = usize::try_from(capped).unwrap_or(usize::MAX);
+        let truncated = rows.len() > cap_usize;
+        let mut deliveries = Vec::with_capacity(rows.len().min(cap_usize));
+        for row in rows.into_iter().take(cap_usize) {
+            deliveries.push(AlertDeliveryWithRoute {
+                delivery: AlertDeliveryRecord {
+                    id: convert::id(row.id),
+                    tenant_id: convert::id(row.tenant_id),
+                    alert_id: convert::id(row.alert_id),
+                    alert_event_id: convert::id(row.alert_event_id),
+                    alert_route_id: convert::id(row.alert_route_id),
+                    status: parse_delivery_status(&row.status)?,
+                    attempt_count: u32_from_i32(row.attempt_count)?,
+                    max_attempts: u32_from_i32(row.max_attempts)?,
+                    rate_limit_deferrals: u32_from_i32(row.rate_limit_deferrals)?,
+                    next_attempt_at_ms: opt_ms(row.next_attempt_at_ms)?,
+                    last_http_status: opt_http_status(row.last_http_status)?,
+                    last_error_code: row.last_error_code,
+                    last_error_summary: row.last_error_summary,
+                    created_ms: convert::unsigned(row.created_ms)?,
+                    updated_ms: convert::unsigned(row.updated_ms)?,
+                    completed_ms: opt_ms(row.completed_ms)?,
+                },
+                route_name: row.route_name,
+                channel: parse_channel(&row.route_channel)?,
+            });
+        }
+        Ok(Some(AlertDeliveriesPage { deliveries, truncated }))
     }
 
     /// Reads delivery health summary for one `app.alert_routes` row (`MT-135.1`, `AL-29.5`).

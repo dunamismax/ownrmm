@@ -236,6 +236,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let fixture_policy = new_id().expect("a policy id");
         let fixture_assignment = new_id().expect("an assignment id");
         let fixture_alert = new_id().expect("an alert id");
+        let fixture_alert_route = new_id().expect("an alert route id");
         {
             let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
                 .await
@@ -399,6 +400,22 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             .expect("fixture alert");
             tx.commit().await.expect("commit fixture alert");
 
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+            tx.create_alert_route(&ownrmm_db::NewAlertRoute {
+                id: fixture_alert_route.clone(),
+                name: "Walk Fixture Alert Route".to_owned(),
+                channel: ownrmm_proto::alert::AlertChannel::Webhook,
+                min_severity: ownrmm_proto::alert::AlertSeverity::Warning,
+                enabled: false,
+                config_json: r#"{"url":"https://hooks.example.com/walk"}"#.to_owned(),
+                secret_sealed: None,
+                updated_ms: now_ms,
+            })
+            .await
+            .expect("fixture alert route");
+            tx.commit().await.expect("commit fixture alert route");
+
             let mut ptx = PlatformTx::begin(&world.db).await.expect("ptx");
             ptx.create_global_script(
                 &NewScript {
@@ -438,6 +455,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let tag = format!("{{{}}}", crate::policy_api::TAG_PARAMETER);
         let family = format!("{{{}}}", crate::policy_api::FAMILY_PARAMETER);
         let alert = format!("{{{}}}", crate::alerts::ALERT_PARAMETER);
+        let alert_route = format!("{{{}}}", crate::alert_routes::ROUTE_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -461,7 +479,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&assignment, fixture_assignment.as_str())
                     .replace(&tag, fixture_tag.as_str())
                     .replace(&family, "defender")
-                    .replace(&alert, fixture_alert.as_str());
+                    .replace(&alert, fixture_alert.as_str())
+                    .replace(&alert_route, fixture_alert_route.as_str());
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -476,14 +495,20 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             // take `EmptyRequest` so an unexpected member returns `400` after the gate; `DELETE` on
             // `/policy-assignments/` or `/tags/` carries an unexpected query parameter so the query parser
             // returns `400` after the gate instead of deleting fixtures mid-walk).
-            let path = if method == "DELETE" && (path.contains("/policy-assignments/") || path.contains("/tags/")) {
+            let path = if method == "DELETE"
+                && (path.contains("/policy-assignments/") || path.contains("/tags/") || path.contains("/alert-routes/"))
+            {
                 format!("{path}?unexpected=1")
             } else {
                 path
             };
             let body = if method == "GET" {
                 None
-            } else if path.ends_with("/archive") || path.ends_with("/cancel") || path.ends_with("/acknowledge") {
+            } else if path.ends_with("/archive")
+                || path.ends_with("/cancel")
+                || path.ends_with("/acknowledge")
+                || path.ends_with("/test")
+            {
                 Some(r#"{"unexpected":true}"#)
             } else {
                 Some("{}")
@@ -877,6 +902,7 @@ mod integration {
             health_timeout: Bounds::default().health_timeout,
             operator_requests: roomy,
             setup_requests: roomy,
+            outbound_test_send_rate: roomy,
             ..roomy_bounds()
         }
     }
@@ -1979,7 +2005,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 94] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 101] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2072,6 +2098,13 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/members"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/acknowledge"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/alert-routes"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}"),
+                (Verb::Patch, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}"),
+                (Verb::Delete, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -4785,7 +4818,22 @@ mod integration {
             ))
             .await;
 
-            // Assert we actually executed every single one of the 86 non-open routes.
+            // =========================================================================
+            // 8. Alert routes CRUD, test-send & alert deliveries inspection (P2.6e Session 1: 7 routes)
+            // =========================================================================
+            Box::pin(walk_alert_route_and_delivery_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
+                &primary_site,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
+            // Assert we actually executed every single one of the 101 non-open routes.
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).
@@ -7669,5 +7717,331 @@ mod integration {
             assert!(p.iter().all(|e| matches!(e.entry.action.as_str(), "operator.sign_in" | "operator.step_up")));
             owned.stop().await;
         });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "MT-98 valid-resource walk over all 7 alert-route & delivery routes"
+    )]
+    async fn walk_alert_route_and_delivery_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        primary_site: &SiteInfo,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let access_of = |verb: Verb, path: &str| -> Access {
+            routes
+                .iter()
+                .find(|r| r.verb == verb && r.path == path)
+                .unwrap_or_else(|| panic!("missing route {verb:?} {path}"))
+                .access
+        };
+        let assert_unauth = |reply: &Reply, verb: Verb, template: &str| {
+            assert_eq!(
+                (reply.status, error_code(reply).as_str()),
+                (401, "unauthenticated"),
+                "unauthenticated {verb:?} {template}: {}",
+                reply.text()
+            );
+        };
+
+        // Seed one alert and one unsupported-channel route (discord, zero network I/O on test-send) so
+        // GET .../deliveries, GET .../alert-routes, GET/PATCH/POST .../test walk against real resources.
+        let seeded_alert = new_id().expect("alert id");
+        let seeded_route = new_id().expect("route id");
+        {
+            let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
+                .await
+                .expect("lookup")
+                .expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant");
+            let now_ms = world.now_ms();
+            let ev_id = ownrmm_proto::alert::alert_event_id(&cast.tenant_a, &seeded_alert, 1);
+            tx.apply_alert_transition(
+                &ownrmm_db::AlertTransitionWrite::Open {
+                    alert_id: seeded_alert.clone(),
+                    device_id: None,
+                    site_id: Some(primary_site.id.clone()),
+                    kind: "disk_space".to_owned(),
+                    dedup_key: format!("disk_space:route-walk:{seeded_alert}"),
+                    severity: ownrmm_proto::alert::AlertSeverity::High,
+                    title: "Route Walk Alert".to_owned(),
+                    detail_json: "{}".to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: None,
+                },
+                &[ownrmm_db::AlertEventWrite {
+                    id: ev_id,
+                    alert_id: seeded_alert.clone(),
+                    seq: 1,
+                    event_kind: ownrmm_proto::alert::AlertEventKind::Opened,
+                    state_after: ownrmm_proto::alert::AlertState::Open,
+                    severity: ownrmm_proto::alert::AlertSeverity::High,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: ownrmm_proto::alert::AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: "{}".to_owned(),
+                    occurred_ms: now_ms,
+                    notify_eligible: false,
+                }],
+                now_ms,
+            )
+            .await
+            .expect("seed alert");
+            let keys = ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("keys");
+            let sealed = keys
+                .seal(
+                    ownrmm_db::credentials::SealedPlace::AlertRouteSecret,
+                    &seeded_route,
+                    [0x11u8; 24],
+                    br#"{"webhook_url":"https://discord.com/api/webhooks/123456789/walktoken"}"#,
+                )
+                .expect("seal");
+            tx.create_alert_route(&ownrmm_db::NewAlertRoute {
+                id: seeded_route.clone(),
+                name: "Walk Seeded Route".to_owned(),
+                channel: ownrmm_proto::alert::AlertChannel::Discord,
+                min_severity: ownrmm_proto::alert::AlertSeverity::Warning,
+                enabled: false,
+                config_json: "{}".to_owned(),
+                secret_sealed: Some(sealed),
+                updated_ms: now_ms,
+            })
+            .await
+            .expect("seed route");
+            tx.commit().await.expect("commit");
+        }
+        audit.sync(world, &cast.tenant_a, admin_account).await;
+
+        // 1. GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries (Action::SeeDevices)
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/alerts/{}/deliveries", cast.tenant_a, seeded_alert);
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let list: ownrmm_proto::api::AlertDeliveryListResponse =
+                                serde_json::from_slice(&r.body).expect("AlertDeliveryListResponse");
+                            assert!(!list.truncated);
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // 2. GET /api/v1/tenants/{tenant_id}/alert-routes (Action::ManageTenantObjects, no step-up)
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/alert-routes");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/alert-routes", cast.tenant_a);
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let page: Page<ownrmm_proto::api::AlertRouteInfo> =
+                                serde_json::from_slice(&r.body).expect("Page<AlertRouteInfo>");
+                            assert!(page.items.iter().any(|item| item.id == seeded_route));
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // 3. POST /api/v1/tenants/{tenant_id}/alert-routes (Action::ManageTenantObjects, no step-up)
+        let mut created_routes: Vec<Id> = Vec::new();
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/alert-routes", cast.tenant_a);
+            assert_unauth(&world.call("POST", &path, None, Some("{}")).await, verb, tmpl);
+            let mut seq = 0u32;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    seq += 1;
+                    let body = format!(
+                        r#"{{"name":"Walk Created Route {seq}","min_severity":"warning","enabled":false,"config":{{"channel":"webhook","url":"https://hooks.example.com/walk/{seq}"}}}}"#
+                    );
+                    let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: ownrmm_proto::api::AlertRouteInfo =
+                                serde_json::from_slice(&r.body).expect("AlertRouteInfo");
+                            assert_eq!(actions(&t), ["alert_route.create"]);
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                            assert_eq!(t[0].entry.target, Some(("alert_route".to_owned(), Some(info.id.clone()))));
+                            created_routes.push(info.id);
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. GET /api/v1/tenants/{tenant_id}/alert-routes/{route_id} (Action::ManageTenantObjects, no step-up)
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/alert-routes/{}", cast.tenant_a, seeded_route);
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let info: ownrmm_proto::api::AlertRouteInfo =
+                                serde_json::from_slice(&r.body).expect("AlertRouteInfo");
+                            assert_eq!(info.id, seeded_route);
+                            assert!(info.has_secret);
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+        }
+
+        // 5. PATCH /api/v1/tenants/{tenant_id}/alert-routes/{route_id} (Action::ManageTenantObjects, no step-up)
+        {
+            let (verb, tmpl) = (Verb::Patch, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/alert-routes/{}", cast.tenant_a, seeded_route);
+            assert_unauth(&world.call("PATCH", &path, None, Some(r#"{"enabled":false}"#)).await, verb, tmpl);
+            let mut patch_seq = 0u32;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    patch_seq += 1;
+                    let body = format!(r#"{{"name":"Walk Seeded Route v{patch_seq}"}}"#);
+                    let r = world.call("PATCH", &path, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["alert_route.update"]);
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. POST /api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test (Action::ManageTenantObjects, no step-up)
+        {
+            let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let path = format!("/api/v1/tenants/{}/alert-routes/{}/test", cast.tenant_a, seeded_route);
+            assert_unauth(&world.call("POST", &path, None, Some("{}")).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: ownrmm_proto::api::TestAlertRouteResponse =
+                                serde_json::from_slice(&r.body).expect("TestAlertRouteResponse");
+                            assert!(!resp.delivered);
+                            assert_eq!(resp.error_code.as_deref(), Some("unsupported_channel"));
+                            assert_eq!(actions(&t), ["alert_route.test"]);
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. DELETE /api/v1/tenants/{tenant_id}/alert-routes/{route_id} (Action::ManageTenantObjects, no step-up)
+        {
+            let (verb, tmpl) = (Verb::Delete, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let fallback_path = format!("/api/v1/tenants/{}/alert-routes/{}", cast.tenant_a, seeded_route);
+            assert_unauth(&world.call("DELETE", &fallback_path, None, None).await, verb, tmpl);
+            let mut next_route = created_routes.into_iter();
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let target = if expect == GateExpect::Allow {
+                        next_route.next().expect("a created route to delete")
+                    } else {
+                        seeded_route.clone()
+                    };
+                    let path = format!("/api/v1/tenants/{}/alert-routes/{}", cast.tenant_a, target);
+                    let r = world.call("DELETE", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 204, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            assert_eq!(actions(&t), ["alert_route.delete"]);
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

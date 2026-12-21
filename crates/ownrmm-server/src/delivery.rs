@@ -22,8 +22,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use ownrmm_db::credentials::{Sealed, SealedPlace, SealingKeys};
 use ownrmm_db::cross_tenant::{self, Claimed};
 use ownrmm_db::{
-    AlertDeliverySnapshot, AlertDeliveryTransition, CommitAlertDeliveryInput, CommitAlertDeliveryOutcome, Hold,
-    TenantScope,
+    AlertDeliverySnapshot, AlertDeliveryTransition, AlertRouteTestTarget, CommitAlertDeliveryInput,
+    CommitAlertDeliveryOutcome, Hold, TenantScope,
 };
 use ownrmm_proto::alert::{AlertChannel, AlertEventKind, AlertSeverity, delivery_backoff_ms};
 use ownrmm_proto::encoding::Id;
@@ -314,8 +314,27 @@ pub enum TestSendOutcome {
     },
 }
 
+/// Admission and outcome of a synchronous test-send on `POST .../alert-routes/{route_id}/test` (`AL-34.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestSendAdmission {
+    /// Global test-send concurrency slots are saturated (`503 unavailable`, zero rate tokens burned).
+    Busy,
+    /// Per-tenant test-send rate limit exceeded (`429 rate_limited` with `Retry-After`).
+    RateLimited {
+        /// Seconds until the tenant may retry (`>= 1`).
+        retry_after_s: u64,
+    },
+    /// Test-send was admitted and completed with a redacted [`TestSendOutcome`].
+    Allowed(TestSendOutcome),
+}
+
+fn retry_after_seconds(wait: Duration) -> u64 {
+    let secs = wait.as_secs();
+    let rounded = if wait.subsec_nanos() > 0 { secs.saturating_add(1) } else { secs };
+    rounded.max(1)
+}
+/// Converts an [`OutboundError`] into a redacted [`TestSendOutcome`].
 impl TestSendOutcome {
-    /// Converts an [`OutboundError`] into a redacted [`TestSendOutcome`].
     #[must_use]
     pub const fn from_outbound_error(err: OutboundError) -> Self {
         Self::Failed { error_code: err.code(), error_summary: err.summary(), http_status: err.http_status }
@@ -467,8 +486,89 @@ impl AlertDeliveryCoordinator {
         self.test_send_http(tenant_id, &req, clock).await
     }
 
+    /// Synchronous test-send for a persisted [`AlertRouteTestTarget`] (`AL-22`, `AL-34.2`).
+    ///
+    /// Checks global concurrency (`outbound_test_send_concurrency`) BEFORE consuming a per-tenant rate token
+    /// (`outbound_test_send_rate`) so `503` never burns rate budget, and applies both checks uniformly to
+    /// unsupported channels so `audit_events` cannot be flooded.
+    pub async fn test_send_route(
+        &self,
+        tenant_id: &Id,
+        target: &AlertRouteTestTarget,
+        sealing_keys: &SealingKeys,
+        clock: &Clock,
+        now_ms: u64,
+    ) -> TestSendAdmission {
+        let Ok(_permit) = self.test_send_slots.try_acquire() else {
+            return TestSendAdmission::Busy;
+        };
+        if let Err(wait) = self.test_send_rate.check(tenant_id, clock.monotonic_ms()) {
+            return TestSendAdmission::RateLimited { retry_after_s: retry_after_seconds(wait) };
+        }
+        let outcome = match target.channel {
+            AlertChannel::Webhook => {
+                let Ok(url) = parse_webhook_url_from_config(&target.config_json) else {
+                    return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                        error_code: CODE_INVALID_ROUTE_CONFIG,
+                        error_summary: SUMMARY_INVALID_ROUTE_CONFIG,
+                        http_status: None,
+                    });
+                };
+                let signing_secret = match &target.secret_sealed {
+                    Some(sealed) => match open_webhook_signing_secret(sealing_keys, &target.id, sealed) {
+                        Ok(secret) => Some(secret),
+                        Err(()) => {
+                            return TestSendAdmission::Allowed(TestSendOutcome::Failed {
+                                error_code: CODE_ROUTE_SECRET_UNREADABLE,
+                                error_summary: SUMMARY_ROUTE_SECRET_UNREADABLE,
+                                http_status: None,
+                            });
+                        }
+                    },
+                    None => None,
+                };
+                let body = build_test_webhook_body(tenant_id, now_ms);
+                let mut headers = vec![OutboundHeader::plain("Content-Type", "application/json")];
+                if let Some(secret) = signing_secret {
+                    headers.push(OutboundHeader::secret(
+                        "X-OwnRMM-Signature-256",
+                        sign_webhook_payload(secret.as_bytes(), &body),
+                    ));
+                }
+                let req = OutboundHttpRequest {
+                    method: OutboundMethod::Post,
+                    url,
+                    headers,
+                    body,
+                    max_response_body_bytes: None,
+                };
+                match self.outbound().send_http(&req).await {
+                    Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
+                    Err(err) => TestSendOutcome::from_outbound_error(err),
+                }
+            }
+            AlertChannel::Smtp
+            | AlertChannel::Discord
+            | AlertChannel::Slack
+            | AlertChannel::Ntfy
+            | AlertChannel::Pushover => TestSendOutcome::Failed {
+                error_code: CODE_UNSUPPORTED_CHANNEL,
+                error_summary: SUMMARY_UNSUPPORTED_CHANNEL,
+                http_status: None,
+            },
+        };
+        TestSendAdmission::Allowed(outcome)
+    }
+
     /// Synchronous test-send for any explicit [`OutboundHttpRequest`] (`AL-22`, `AL-29.6`).
     pub async fn test_send_http(&self, tenant_id: &Id, req: &OutboundHttpRequest, clock: &Clock) -> TestSendOutcome {
+        let Ok(_permit) = self.test_send_slots.try_acquire() else {
+            return TestSendOutcome::Failed {
+                error_code: CODE_TEST_SEND_BUSY,
+                error_summary: SUMMARY_TEST_SEND_BUSY,
+                http_status: None,
+            };
+        };
         let now_ms = clock.monotonic_ms();
         if self.test_send_rate.check(tenant_id, now_ms).is_err() {
             return TestSendOutcome::Failed {
@@ -477,13 +577,6 @@ impl AlertDeliveryCoordinator {
                 http_status: None,
             };
         }
-        let Ok(_permit) = self.test_send_slots.try_acquire() else {
-            return TestSendOutcome::Failed {
-                error_code: CODE_TEST_SEND_BUSY,
-                error_summary: SUMMARY_TEST_SEND_BUSY,
-                http_status: None,
-            };
-        };
         let client = self.outbound();
         match client.send_http(req).await {
             Ok(resp) => TestSendOutcome::Delivered { http_status: resp.status },
@@ -508,12 +601,16 @@ fn parse_webhook_url_from_config(config_json: &str) -> Result<String, ()> {
 }
 
 /// Decrypts `alert_routes.secret_sealed` (`SealedPlace::AlertRouteSecret`) and extracts `"signing_secret"`
-/// into a [`ZeroizingSecret`] (`AL-30.1`, `TM-34`).
+/// into a [`ZeroizingSecret`] (`AL-30.1`, `AL-31.1`, `TM-34`).
+///
+/// Fails closed (`Err(())` -> `route_secret_unreadable`) whenever `secret_sealed IS NOT NULL` and the
+/// decrypted JSON is missing `"signing_secret"`, sets it to `null`, or holds an empty/non-string value —
+/// never silently downgrading a signed webhook to unsigned.
 fn open_webhook_signing_secret(
     sealing_keys: &SealingKeys,
     route_id: &Id,
     sealed: &Sealed,
-) -> Result<Option<ZeroizingSecret>, ()> {
+) -> Result<ZeroizingSecret, ()> {
     let mut plaintext = sealing_keys.open(SealedPlace::AlertRouteSecret, route_id, sealed).map_err(|_| ())?;
     let parsed = json::parse(&plaintext, 8 * 1024);
     plaintext.fill(0);
@@ -522,8 +619,7 @@ fn open_webhook_signing_secret(
         return Err(());
     };
     match map.get("signing_secret") {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::Str(secret)) if !secret.is_empty() => Ok(Some(ZeroizingSecret(secret.as_bytes().to_vec()))),
+        Some(JsonValue::Str(secret)) if !secret.is_empty() => Ok(ZeroizingSecret(secret.as_bytes().to_vec())),
         _ => Err(()),
     }
 }
@@ -816,7 +912,7 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
             let signing_secret = match &snapshot.route_secret_sealed {
                 Some(sealed) => {
                     match open_webhook_signing_secret(&state.0.sealing_keys, &snapshot.alert_route_id, sealed) {
-                        Ok(secret) => secret,
+                        Ok(secret) => Some(secret),
                         Err(()) => {
                             return commit_transition(
                                 &state.0,

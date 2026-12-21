@@ -9,11 +9,12 @@ use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParam
 use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
-    ALERTS_PAGE_MAX, COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE,
-    DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE,
-    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT,
-    POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE,
-    SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT,
+    ALERT_DELIVERIES_PAGE, ALERT_DELIVERIES_PAGE_MAX, ALERT_ROUTES_PAGE, ALERT_ROUTES_PER_TENANT, ALERTS_PAGE_MAX,
+    COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
+    ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
+    JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE,
+    SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE,
+    TAGS_PER_TENANT,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -483,6 +484,14 @@ pub struct Bounds {
     pub outbound_test_send_rate: Rule,
     /// Global concurrent synchronous outbound test-send cap (`AL-29.6`: 4).
     pub outbound_test_send_concurrency: usize,
+    /// Maximum alert routes permitted per tenant (`AL-35`, `MT-138`, `Q-112`: 100).
+    pub alert_routes_per_tenant: u32,
+    /// Default and maximum alert routes per page of `GET /api/v1/tenants/{tenant_id}/alert-routes` (`AL-35`: 100).
+    pub alert_routes_page: u32,
+    /// Default alert deliveries per page of `GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries` (`AL-35`: 50).
+    pub alert_deliveries_page: u32,
+    /// Maximum alert deliveries per page (`AL-35`: 200).
+    pub alert_deliveries_page_max: u32,
 }
 
 impl Bounds {
@@ -683,6 +692,10 @@ impl Default for Bounds {
             delivery_retry_max_backoff: DEFAULT_DELIVERY_RETRY_MAX_BACKOFF,
             outbound_test_send_rate: DEFAULT_OUTBOUND_TEST_SEND_RATE,
             outbound_test_send_concurrency: DEFAULT_OUTBOUND_TEST_SEND_CONCURRENCY,
+            alert_routes_per_tenant: ALERT_ROUTES_PER_TENANT,
+            alert_routes_page: ALERT_ROUTES_PAGE,
+            alert_deliveries_page: ALERT_DELIVERIES_PAGE,
+            alert_deliveries_page_max: ALERT_DELIVERIES_PAGE_MAX,
         }
     }
 }
@@ -1265,6 +1278,15 @@ mod tests {
             (100, 200, 2_000)
         );
         assert_eq!((bounds.alerts_page, bounds.alerts_page_max, bounds.site_offline_members_page_max), (100, 200, 200));
+        assert_eq!(
+            (
+                bounds.alert_routes_per_tenant,
+                bounds.alert_routes_page,
+                bounds.alert_deliveries_page,
+                bounds.alert_deliveries_page_max,
+            ),
+            (100, 100, 50, 200)
+        );
         assert_eq!(bounds.stale_monitor_sweep_interval, Duration::from_secs(30));
         assert_eq!(bounds.stale_monitor_batch_limit, 100);
         assert_eq!(bounds.stale_monitor_max_batches_per_pass, 25);

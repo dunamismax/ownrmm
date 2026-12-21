@@ -1,0 +1,173 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      name,\n                      channel,\n                      min_severity,\n                      enabled,\n                      config::text AS \"config_json!\",\n                      (secret_sealed IS NOT NULL) AS \"has_secret!\",\n                      last_delivery_status,\n                      (extract(epoch FROM last_delivery_at) * 1000)::bigint AS \"last_delivery_ms?\",\n                      (extract(epoch FROM last_permanent_failure_at) * 1000)::bigint AS \"last_permanent_failure_ms?\",\n                      consecutive_failures,\n                      permanent_failure_count,\n                      last_error_code,\n                      last_error_summary,\n                      (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.alert_routes\n               WHERE tenant_id = $1\n                 AND ($2::text IS NULL OR name > $2)\n               ORDER BY name ASC\n               LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "channel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "min_severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "min_severity"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "config_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "has_secret!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_delivery_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "last_delivery_status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "last_delivery_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "last_permanent_failure_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "consecutive_failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "consecutive_failures"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "permanent_failure_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "permanent_failure_count"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "last_error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "last_error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "last_error_summary",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "last_error_summary"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "updated_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      true,
+      null,
+      null,
+      false,
+      false,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "569c2d2d6a61fceede3ed77f00d5429dece5bd29b44f0c444a914d7a20452fc1"
+}

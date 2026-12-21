@@ -7,11 +7,13 @@ use ownrmm_proto::alert::{
 };
 
 use super::{ADMIN, T0, fixture_id, id, new_id, two_tenants};
+use crate::credentials::{SealedPlace, SealingKeys};
 use crate::cross_tenant::{Claimed, due_alert_delivery, due_alert_delivery_attempts};
 use crate::testing::run;
 use crate::{
-    AlertDeliveryTransition, AlertEventWrite, AlertTransitionWrite, CommitAlertDeliveryInput,
-    CommitAlertDeliveryOutcome, Db, Hold, NewAlertRoute, QUEUE_OVERFLOW_ERROR_CODE, TenantScope,
+    AlertDeliveryTransition, AlertEventWrite, AlertRouteSecretMutation, AlertTransitionWrite, CommitAlertDeliveryInput,
+    CommitAlertDeliveryOutcome, CreatedAlertRoute, Db, DeletedAlertRoute, ErrorKind, Hold, NewAlertRoute,
+    QUEUE_OVERFLOW_ERROR_CODE, TenantScope, UpdateAlertRouteInput, UpdatedAlertRoute,
 };
 
 fn tenant_scope(tenant: &ownrmm_proto::encoding::Id) -> TenantScope {
@@ -277,6 +279,270 @@ fn mt_135_mt_136_mt_137_fanout_queue_cap_guarded_commits_and_archive_cancellatio
         assert_eq!(seeded_status, "cancelled");
         let after_archive = due_alert_delivery_attempts(&db, 100).await.expect("sweep after archive");
         assert!(after_archive.iter().all(|c| c.tenant != tenant1), "archived tenant must not be claimed");
+
+        db.close().await;
+    });
+}
+
+#[test]
+fn mt_138_al_33_alert_route_crud_lock_order_in_use_refusal_and_deliveries_listing() {
+    run(async {
+        let Some((database, _admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 4).await.expect("connect web");
+        let tenant1 = id(&fixture_id(1, 1));
+        let tenant2 = id(&fixture_id(2, 1));
+        let keys = SealingKeys::parse(&format!("1:{}", "42".repeat(32))).expect("sealing keys");
+
+        let route_a = new_id(201);
+        let route_b = new_id(202);
+        let route_c = new_id(203);
+
+        // Lock-order guard: create/lock/delete refuse Hold::Shared on Tenant (`MT-95`, `MT-138.2`).
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock shared"), Some(false));
+            let err = tx
+                .create_alert_route_checked(
+                    &NewAlertRoute {
+                        id: route_a.clone(),
+                        name: "Alpha".to_owned(),
+                        channel: AlertChannel::Webhook,
+                        min_severity: AlertSeverity::Warning,
+                        enabled: true,
+                        config_json: r#"{"url":"https://hooks.example.com/a"}"#.to_owned(),
+                        secret_sealed: None,
+                        updated_ms: T0,
+                    },
+                    100,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::LockOrder);
+            assert_eq!(tx.lock_alert_route(&route_a).await.unwrap_err().kind(), ErrorKind::LockOrder);
+            assert_eq!(tx.delete_alert_route(&route_a).await.unwrap_err().kind(), ErrorKind::LockOrder);
+            tx.rollback().await;
+        }
+
+        // Create two routes (one sealed, one unsealed), enforce duplicate name & max_routes cap.
+        let sealed_initial = keys
+            .seal(SealedPlace::AlertRouteSecret, &route_a, [7u8; 24], br#"{"signing_secret":"initial-secret"}"#)
+            .expect("seal initial");
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("lock"), Some(false));
+            let created_a = tx
+                .create_alert_route_checked(
+                    &NewAlertRoute {
+                        id: route_a.clone(),
+                        name: "Alpha Webhook".to_owned(),
+                        channel: AlertChannel::Webhook,
+                        min_severity: AlertSeverity::Warning,
+                        enabled: true,
+                        config_json: r#"{"url":"https://hooks.example.com/a"}"#.to_owned(),
+                        secret_sealed: Some(sealed_initial.clone()),
+                        updated_ms: T0,
+                    },
+                    100,
+                )
+                .await
+                .expect("create A");
+            let CreatedAlertRoute::Created(rec_a) = created_a else {
+                panic!("expected Created, got {created_a:?}");
+            };
+            assert!(rec_a.has_secret);
+            assert_eq!(rec_a.channel, AlertChannel::Webhook);
+
+            // Duplicate name -> DuplicateName
+            let dup = tx
+                .create_alert_route_checked(
+                    &NewAlertRoute {
+                        id: route_b.clone(),
+                        name: "Alpha Webhook".to_owned(),
+                        channel: AlertChannel::Webhook,
+                        min_severity: AlertSeverity::High,
+                        enabled: true,
+                        config_json: r#"{"url":"https://hooks.example.com/b"}"#.to_owned(),
+                        secret_sealed: None,
+                        updated_ms: T0,
+                    },
+                    100,
+                )
+                .await
+                .expect("dup");
+            assert_eq!(dup, CreatedAlertRoute::DuplicateName);
+
+            // Cap reached (seeded route + route_a = 2 -> max_routes = 2 refuses route_b)
+            let capped = tx
+                .create_alert_route_checked(
+                    &NewAlertRoute {
+                        id: route_b.clone(),
+                        name: "Beta Webhook".to_owned(),
+                        channel: AlertChannel::Webhook,
+                        min_severity: AlertSeverity::High,
+                        enabled: true,
+                        config_json: r#"{"url":"https://hooks.example.com/b"}"#.to_owned(),
+                        secret_sealed: None,
+                        updated_ms: T0,
+                    },
+                    2,
+                )
+                .await
+                .expect("cap");
+            assert_eq!(capped, CreatedAlertRoute::LimitReached);
+
+            // With higher cap, route_b creates cleanly.
+            let created_b = tx
+                .create_alert_route_checked(
+                    &NewAlertRoute {
+                        id: route_b.clone(),
+                        name: "Beta Webhook".to_owned(),
+                        channel: AlertChannel::Webhook,
+                        min_severity: AlertSeverity::High,
+                        enabled: false,
+                        config_json: r#"{"url":"https://hooks.example.com/b"}"#.to_owned(),
+                        secret_sealed: None,
+                        updated_ms: T0 + 1,
+                    },
+                    100,
+                )
+                .await
+                .expect("create B");
+            assert!(matches!(created_b, CreatedAlertRoute::Created(_)));
+            tx.commit().await.expect("commit creates");
+        }
+
+        // Exact-page-size pagination (`limit + 1` -> has_more = false on final page) & cross-tenant isolation.
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin_read(&db).await.expect("begin_read");
+            let (page1, more1) = tx.list_alert_routes(None, 2).await.expect("page 1");
+            assert_eq!(page1.len(), 2);
+            assert!(more1, "3 total routes -> page of 2 has_more = true");
+            let last_name = page1.last().expect("last").name.clone();
+            let (page2, more2) = tx.list_alert_routes(Some(&last_name), 2).await.expect("page 2");
+            assert_eq!(page2.len(), 1);
+            assert!(!more2, "final page has_more = false");
+
+            let (exact_all, more_exact) = tx.list_alert_routes(None, 3).await.expect("exact 3");
+            assert_eq!(exact_all.len(), 3);
+            assert!(!more_exact, "exact page size 3 of 3 must return has_more = false");
+
+            let test_target = tx.get_alert_route_for_test(&route_a).await.expect("test target").expect("exists");
+            let opened = keys
+                .open(SealedPlace::AlertRouteSecret, &route_a, test_target.secret_sealed.as_ref().expect("sealed"))
+                .expect("open sealed");
+            assert_eq!(opened, br#"{"signing_secret":"initial-secret"}"#);
+            tx.commit().await.expect("commit read");
+        }
+        {
+            // Tenant 2 cannot see Tenant 1's route.
+            let scope2 = tenant_scope(&tenant2);
+            let mut tx2 = scope2.begin_read(&db).await.expect("begin_read t2");
+            assert_eq!(tx2.get_alert_route(&route_a).await.expect("get foreign"), None);
+            assert_eq!(tx2.get_alert_route_for_test(&route_a).await.expect("test foreign"), None);
+            tx2.commit().await.expect("commit t2");
+        }
+
+        // PATCH update: rename collision -> DuplicateName; secret replace -> Clear -> verified; delete unreferenced -> Deleted;
+        // delete referenced seeded route (referenced by seeded alert_deliveries) -> InUse (`MT-16`, `AL-30.3`).
+        let sealed_rotated = keys
+            .seal(SealedPlace::AlertRouteSecret, &route_a, [9u8; 24], br#"{"signing_secret":"rotated-secret"}"#)
+            .expect("seal rotated");
+        let seeded_route = id(&fixture_id(1, 0x15));
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin update");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("lock"), Some(false));
+            let locked = tx.lock_alert_route(&route_a).await.expect("lock route").expect("found");
+            assert_eq!(locked.name, "Alpha Webhook");
+
+            let dup_rename = tx
+                .apply_alert_route_update(&UpdateAlertRouteInput {
+                    route_id: route_a.clone(),
+                    name: "Beta Webhook".to_owned(),
+                    min_severity: AlertSeverity::Warning,
+                    enabled: true,
+                    config_json: r#"{"url":"https://hooks.example.com/a"}"#.to_owned(),
+                    secret: AlertRouteSecretMutation::Keep,
+                    updated_ms: T0 + 2,
+                })
+                .await
+                .expect("dup rename");
+            assert_eq!(dup_rename, UpdatedAlertRoute::DuplicateName);
+
+            let updated = tx
+                .apply_alert_route_update(&UpdateAlertRouteInput {
+                    route_id: route_a.clone(),
+                    name: "Alpha Renamed".to_owned(),
+                    min_severity: AlertSeverity::Critical,
+                    enabled: false,
+                    config_json: r#"{"url":"https://hooks.example.com/a2"}"#.to_owned(),
+                    secret: AlertRouteSecretMutation::Replace(sealed_rotated),
+                    updated_ms: T0 + 3,
+                })
+                .await
+                .expect("update route");
+            let UpdatedAlertRoute::Updated(rec) = updated else {
+                panic!("expected Updated, got {updated:?}");
+            };
+            assert_eq!(rec.name, "Alpha Renamed");
+            assert_eq!(rec.min_severity, AlertSeverity::Critical);
+            assert!(!rec.enabled);
+            assert!(rec.has_secret);
+
+            let cleared = tx
+                .apply_alert_route_update(&UpdateAlertRouteInput {
+                    route_id: route_a.clone(),
+                    name: "Alpha Renamed".to_owned(),
+                    min_severity: AlertSeverity::Critical,
+                    enabled: false,
+                    config_json: r#"{"url":"https://hooks.example.com/a2"}"#.to_owned(),
+                    secret: AlertRouteSecretMutation::Clear,
+                    updated_ms: T0 + 4,
+                })
+                .await
+                .expect("clear secret");
+            let UpdatedAlertRoute::Updated(rec_cleared) = cleared else {
+                panic!("expected Updated after clear");
+            };
+            assert!(!rec_cleared.has_secret);
+
+            // Deleting route_b (unreferenced) succeeds.
+            let del_b = tx.delete_alert_route(&route_b).await.expect("delete B");
+            assert_eq!(
+                del_b,
+                DeletedAlertRoute::Deleted {
+                    id: route_b.clone(),
+                    name: "Beta Webhook".to_owned(),
+                    channel: AlertChannel::Webhook,
+                }
+            );
+            // Deleting missing route_c returns NotFound.
+            assert_eq!(tx.delete_alert_route(&route_c).await.expect("delete C"), DeletedAlertRoute::NotFound);
+            // Deleting seeded_route (referenced by seeded alert_deliveries) returns InUse (`MT-16`, `AL-30.3`).
+            assert_eq!(tx.delete_alert_route(&seeded_route).await.expect("delete seeded"), DeletedAlertRoute::InUse);
+            tx.commit().await.expect("commit updates/deletes");
+        }
+
+        // Delivery listing for alert verifies alert existence (`404` -> None), joins route name/channel, and computes truncated.
+        let seeded_alert = id(&fixture_id(1, 0x14));
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin_read(&db).await.expect("begin_read deliveries");
+            assert_eq!(tx.list_alert_deliveries_for_alert(&route_c, 50).await.expect("missing alert"), None);
+            let page = tx
+                .list_alert_deliveries_for_alert(&seeded_alert, 50)
+                .await
+                .expect("seeded alert deliveries")
+                .expect("alert exists");
+            assert_eq!(page.deliveries.len(), 1);
+            assert!(!page.truncated);
+            assert_eq!(page.deliveries[0].channel, AlertChannel::Ntfy);
+            assert!(!page.deliveries[0].route_name.is_empty());
+            tx.commit().await.expect("commit deliveries read");
+        }
 
         db.close().await;
     });

@@ -19,8 +19,8 @@ use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
-    account, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health, inventory,
-    jobs, library, operators, policy_api, setup, signin, sites, stream, tenants,
+    account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
+    inventory, jobs, library, operators, policy_api, setup, signin, sites, stream, tenants,
 };
 
 /// The methods a route may take.
@@ -469,6 +469,49 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/acknowledge",
             action(Action::AcknowledgeAlert),
             alerts::acknowledge,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries",
+            action(Action::SeeDevices),
+            alerts::deliveries,
+        ),
+        // Tenant alert routes & synchronous test-send (AL-31 to AL-35, MT-138).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/alert-routes",
+            action(Action::ManageTenantObjects),
+            alert_routes::list,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/alert-routes",
+            action(Action::ManageTenantObjects),
+            alert_routes::create,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}",
+            action(Action::ManageTenantObjects),
+            alert_routes::show,
+        ),
+        route(
+            Verb::Patch,
+            "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}",
+            action(Action::ManageTenantObjects),
+            alert_routes::update,
+        ),
+        route(
+            Verb::Delete,
+            "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}",
+            action(Action::ManageTenantObjects),
+            alert_routes::delete,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test",
+            action(Action::ManageTenantObjects),
+            alert_routes::test_send,
         ),
         // The audit chains.
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/audit", action(Action::ReadTenantAudit), audit_log::tenant),
