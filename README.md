@@ -221,7 +221,7 @@ why Windows patch evidence, reliable job results and recovery come first.
 | --- | --- | --- |
 | 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the first four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and an outside evaluator. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
-| 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | In progress. Defender policy, compliance, metrics, monitors and incidents are done. Alert delivery is being finished. See [Phase 2](BUILD.md#phase-2--defender-and-alerting) |
+| 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | In progress. Defender policy, compliance, metrics, monitors, incidents and alert delivery are done. Uninstall reporting and remote-access detection are left. See [Phase 2](BUILD.md#phase-2--defender-and-alerting) |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |
 | 5 | The public kit: the Docker Compose kit, single sign-on and the documentation site | Not started |

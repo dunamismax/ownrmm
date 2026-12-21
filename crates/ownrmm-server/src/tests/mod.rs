@@ -5,6 +5,7 @@
 //! given a connection string that nothing answers, which is itself the case `GET /healthz` must report. The
 //! tests in `health` that need a real one get a throwaway database from `ownrmm-db`'s harness.
 
+mod alert_defender_lab;
 mod alert_discord;
 mod alert_ntfy;
 mod alert_pushover;

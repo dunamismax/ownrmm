@@ -3314,29 +3314,26 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
         (a_out, d_out)
     };
 
+    let drain_policy_ack = |mut a: AgentLoop, mut d: RealFsSimDriver, label: &str| -> (AgentLoop, RealFsSimDriver) {
+        let ack_deadline = Instant::now() + Duration::from_secs(5);
+        while a.store().policy_store().queued_len() > 0 {
+            assert!(Instant::now() < ack_deadline, "{label}: policy.report.ack did not drain spool");
+            let start = Instant::now();
+            (a, d) =
+                run_until(a, d, harness.agent_transport(), label, &|| start.elapsed() >= Duration::from_millis(50));
+        }
+        (a, d)
+    };
+
     // 1. Initial online sessions: both receive `policy.set`, observe third-party AV `on` -> 0 writes, seq 1 uploaded!
-    let (mut agent1, mut driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 seq 1", &|| {
+    let (agent1, driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 seq 1", &|| {
         query_report(&harness, &did1).is_some_and(|(seq, _, _)| seq >= 1)
     });
-    let ack_deadline = Instant::now() + Duration::from_secs(5);
-    while agent1.store().policy_store().queued_len() > 0 {
-        assert!(Instant::now() < ack_deadline, "dev1 seq 1 ack did not arrive before cut");
-        let start = Instant::now();
-        (agent1, driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 seq 1 ack", &|| {
-            start.elapsed() >= Duration::from_millis(50)
-        });
-    }
-    let (mut agent2, mut driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 seq 1", &|| {
+    let (agent1, mut driver1) = drain_policy_ack(agent1, driver1, "dev1 seq 1 ack");
+    let (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 seq 1", &|| {
         query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq >= 1)
     });
-    let ack_deadline = Instant::now() + Duration::from_secs(5);
-    while agent2.store().policy_store().queued_len() > 0 {
-        assert!(Instant::now() < ack_deadline, "dev2 seq 1 ack did not arrive before cut");
-        let start = Instant::now();
-        (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 seq 1 ack", &|| {
-            start.elapsed() >= Duration::from_millis(50)
-        });
-    }
+    let (agent2, mut driver2) = drain_policy_ack(agent2, driver2, "dev2 seq 1 ack");
     let sha1 = agent1.store().policy_sha256().expect("dev1 policy cached");
     let sha2 = agent2.store().policy_sha256().expect("dev2 policy cached");
     assert_eq!(
@@ -3428,10 +3425,11 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
     let (agent1, driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 uploads seq 3", &|| {
         query_report(&harness, &did1).is_some_and(|(seq, _, _)| seq == 3)
     });
-    let (mut agent2, mut driver2) =
-        run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 3", &|| {
-            query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 3)
-        });
+    let (agent1, driver1) = drain_policy_ack(agent1, driver1, "dev1 seq 3 ack");
+    let (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 3", &|| {
+        query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 3)
+    });
+    let (mut agent2, mut driver2) = drain_policy_ack(agent2, driver2, "dev2 seq 3 ack");
 
     assert_eq!(agent1.store().policy_store().queued_len(), 0);
     assert_eq!(agent2.store().policy_store().queued_len(), 0);
@@ -3481,9 +3479,10 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
     let dev2_report_seq4 = agent2.store().policy_store().last_report().expect("dev2 seq4").clone();
     assert_eq!(dev2_report_seq4.sequence, 4);
 
-    let (agent2, _driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 4", &|| {
+    let (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 4", &|| {
         query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 4)
     });
+    let (agent2, _driver2) = drain_policy_ack(agent2, driver2, "dev2 seq 4 ack");
     assert_eq!(agent2.store().policy_store().queued_len(), 0);
     assert_eq!(query_report(&harness, &did2), Some((4, sha2.to_string(), "active".to_owned())));
     assert_eq!(
