@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version, is_name, require, text_within};
 use crate::error::{DecodeError, EncodeError};
+use crate::event_log::{EVENT_LOG_FEATURE, EventLogReport, EventLogReportAck};
 use crate::inventory::{INVENTORY_FEATURE, InventoryAck, InventoryChunk};
 use crate::job::{
     AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, START_GRANT_FEATURE,
@@ -592,6 +593,8 @@ pub enum AgentFrame {
     PolicyAck(PolicyAck),
     /// `policy.report`, of the feature `policy.report.v1` (PR-173).
     PolicyReport(Box<PolicyReport>),
+    /// `event_log.report`, of the feature `event-log.v1` (PR-178).
+    EventLogReport(Box<EventLogReport>),
     /// `update.status`.
     UpdateStatus(UpdateStatus),
     /// `error`.
@@ -621,6 +624,8 @@ pub enum ServerFrame {
     PolicySet(PolicySet),
     /// `policy.report_ack`, of the feature `policy.report.v1` (PR-174).
     PolicyReportAck(PolicyReportAck),
+    /// `event_log.report_ack`, of the feature `event-log.v1` (PR-179).
+    EventLogReportAck(EventLogReportAck),
     /// `update.offer`.
     UpdateOffer(UpdateOffer),
     /// `bye`.
@@ -688,6 +693,7 @@ impl AgentFrame {
             Self::InventoryChunk(_) => "inventory.chunk",
             Self::PolicyAck(_) => "policy.ack",
             Self::PolicyReport(_) => "policy.report",
+            Self::EventLogReport(_) => "event_log.report",
             Self::UpdateStatus(_) => "update.status",
             Self::Error(_) => "error",
         }
@@ -702,6 +708,7 @@ impl AgentFrame {
             Self::JobStartRequest(_) => Some(START_GRANT_FEATURE),
             Self::InventoryChunk(_) => Some(INVENTORY_FEATURE),
             Self::PolicyReport(_) => Some(POLICY_REPORT_FEATURE),
+            Self::EventLogReport(_) => Some(EVENT_LOG_FEATURE),
             _ => None,
         }
     }
@@ -717,6 +724,7 @@ impl AgentFrame {
             Self::InventoryChunk(chunk) => chunk.validate(),
             Self::PolicyAck(ack) => ack.validate(),
             Self::PolicyReport(report) => report.validate(),
+            Self::EventLogReport(report) => report.validate(),
             Self::UpdateStatus(status) => text_within(status.reason.as_deref().unwrap_or_default(), 64),
             Self::Error(error) => error.validate(),
         }
@@ -734,6 +742,7 @@ impl AgentFrame {
             Self::InventoryChunk(chunk) => to_object(chunk),
             Self::PolicyAck(ack) => to_object(ack),
             Self::PolicyReport(report) => report.to_json(),
+            Self::EventLogReport(report) => report.to_json(),
             Self::UpdateStatus(status) => to_object(status),
             Self::Error(error) => to_object(error),
         }
@@ -761,6 +770,7 @@ impl AgentFrame {
             "inventory.chunk" => json::from_value(value).map(Self::InventoryChunk),
             "policy.ack" => json::from_value(value).map(Self::PolicyAck),
             "policy.report" => PolicyReport::from_value(value).map(|r| Self::PolicyReport(Box::new(r))),
+            "event_log.report" => EventLogReport::from_value(value).map(|r| Self::EventLogReport(Box::new(r))),
             "update.status" => json::from_value(value).map(Self::UpdateStatus),
             "error" => json::from_value(value).map(Self::Error),
             _ => return None,
@@ -783,6 +793,7 @@ impl ServerFrame {
             Self::InventoryAck(_) => "inventory.ack",
             Self::PolicySet(_) => "policy.set",
             Self::PolicyReportAck(_) => "policy.report_ack",
+            Self::EventLogReportAck(_) => "event_log.report_ack",
             Self::UpdateOffer(_) => "update.offer",
             Self::Bye(_) => "bye",
             Self::Error(_) => "error",
@@ -797,6 +808,7 @@ impl ServerFrame {
             Self::JobStartGrant(_) | Self::JobStartRefusal(_) => Some(START_GRANT_FEATURE),
             Self::InventoryAck(_) => Some(INVENTORY_FEATURE),
             Self::PolicyReportAck(_) => Some(POLICY_REPORT_FEATURE),
+            Self::EventLogReportAck(_) => Some(EVENT_LOG_FEATURE),
             _ => None,
         }
     }
@@ -812,6 +824,7 @@ impl ServerFrame {
                 | Self::JobStartRefusal(_)
                 | Self::InventoryAck(_)
                 | Self::PolicyReportAck(_)
+                | Self::EventLogReportAck(_)
         )
     }
 
@@ -821,6 +834,7 @@ impl ServerFrame {
             Self::InventoryAck(ack) => ack.validate(),
             Self::PolicySet(policy) => policy.validate(),
             Self::PolicyReportAck(ack) => ack.validate(),
+            Self::EventLogReportAck(ack) => ack.validate(),
             Self::Bye(bye) => require(bye.retry_after_s <= 3600),
             Self::Error(error) => error.validate(),
             Self::HeartbeatAck(_)
@@ -844,6 +858,7 @@ impl ServerFrame {
             Self::InventoryAck(ack) => to_object(ack),
             Self::PolicySet(policy) => to_object(policy),
             Self::PolicyReportAck(ack) => ack.to_json(),
+            Self::EventLogReportAck(ack) => ack.to_json(),
             Self::UpdateOffer(offer) => to_object(offer),
             Self::Bye(bye) => to_object(bye),
             Self::Error(error) => to_object(error),
@@ -935,6 +950,7 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "inventory.ack" => json::from_value(head.value).map(ServerFrame::InventoryAck),
         "policy.set" => json::from_value(head.value).map(ServerFrame::PolicySet),
         "policy.report_ack" => PolicyReportAck::from_value(head.value).map(ServerFrame::PolicyReportAck),
+        "event_log.report_ack" => EventLogReportAck::from_value(head.value).map(ServerFrame::EventLogReportAck),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),
         "bye" => json::from_value(head.value).map(ServerFrame::Bye),
         "error" => json::from_value(head.value).map(ServerFrame::Error),

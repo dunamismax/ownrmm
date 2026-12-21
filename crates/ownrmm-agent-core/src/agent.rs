@@ -18,6 +18,10 @@ use ownrmm_proto::channel::{
 };
 use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
+use ownrmm_proto::event_log::{
+    DEFAULT_EVENT_LOG_POLL_INTERVAL_MS, DEFAULT_EVENT_LOG_SCAN_CAP, EVENT_LOG_FEATURE, EventLogWatchSpec,
+    default_event_log_watch_specs, event_log_negotiated,
+};
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, inventory_negotiated};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, START_GRANT_FEATURE, StartGrant, StartRefusal,
@@ -32,6 +36,7 @@ use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use crate::clock::{
     ClockInvalidReason, HeartbeatTimeOutcome, MonotonicClock, RandomSource, ResumeOutcome, ServerTimeEstimator,
 };
+use crate::event_log::{DEFAULT_EVENT_LOG_ACK_TIMEOUT_MS, EventLogEngine, EventLogSessionCtx};
 use crate::inventory::{
     DEFAULT_INVENTORY_ACK_TIMEOUT_MS, DEFAULT_INVENTORY_COLLECT_INTERVAL_MS,
     DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS, InventoryDeliveryEngine, InventorySessionCtx,
@@ -586,9 +591,17 @@ pub struct AgentLoopConfig {
     pub policy_startup_grace_ms: u64,
     /// Timeout waiting for `policy.report_ack` before retransmitting the head report (default 30 s).
     pub policy_report_ack_timeout_ms: u64,
+    /// Configured Windows Event Log watch rules (`AL-12`, `PR-178`, `Q-110`).
+    pub event_log_rules: Vec<EventLogWatchSpec>,
+    /// Event-log poll cadence in milliseconds (default `300_000` = 5 minutes, `AL-12`).
+    pub event_log_poll_interval_ms: u64,
+    /// Timeout waiting for `event_log.report_ack` before retransmitting (default `30_000` = 30 s).
+    pub event_log_ack_timeout_ms: u64,
+    /// Maximum Windows Event Log records scanned per rule per poll (default `1_000`, `PR-178`).
+    pub event_log_scan_cap: u32,
     /// Maximum receive poll slice in milliseconds before checking timers and shutdown.
     pub poll_slice_ms: u64,
-    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`).
+    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`, `PR-178`).
     pub features: Vec<String>,
     /// Whether the agent is in post-update probation (`PR-59`, `PR-151`: immediate first heartbeat).
     pub probation_mode: bool,
@@ -608,11 +621,16 @@ impl AgentLoopConfig {
             inventory_ack_timeout_ms: DEFAULT_INVENTORY_ACK_TIMEOUT_MS,
             policy_startup_grace_ms: DEFAULT_STARTUP_GRACE_MS,
             policy_report_ack_timeout_ms: DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS,
+            event_log_rules: default_event_log_watch_specs(),
+            event_log_poll_interval_ms: DEFAULT_EVENT_LOG_POLL_INTERVAL_MS,
+            event_log_ack_timeout_ms: DEFAULT_EVENT_LOG_ACK_TIMEOUT_MS,
+            event_log_scan_cap: DEFAULT_EVENT_LOG_SCAN_CAP,
             poll_slice_ms: DEFAULT_POLL_SLICE_MS,
             features: vec![
                 START_GRANT_FEATURE.to_owned(),
                 INVENTORY_FEATURE.to_owned(),
                 POLICY_REPORT_FEATURE.to_owned(),
+                EVENT_LOG_FEATURE.to_owned(),
             ],
             probation_mode: false,
         }
@@ -654,6 +672,7 @@ pub struct AgentLoop<H = JobEngine> {
     job_handler: H,
     inventory_engine: InventoryDeliveryEngine,
     policy_engine: PolicyEnforcementEngine,
+    event_log_engine: EventLogEngine,
     next_connection_id: u64,
 }
 
@@ -727,6 +746,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             job_handler,
             inventory_engine,
             policy_engine,
+            event_log_engine: EventLogEngine::new(),
             next_connection_id: 1,
         })
     }
@@ -775,6 +795,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Mutably borrow the offline/online policy enforcement engine (`P2.4b`).
     pub const fn policy_engine_mut(&mut self) -> &mut PolicyEnforcementEngine {
         &mut self.policy_engine
+    }
+
+    /// Borrow the event-log checkpoint engine (`PR-178`, `AL-12`).
+    #[must_use]
+    pub const fn event_log_engine(&self) -> &EventLogEngine {
+        &self.event_log_engine
+    }
+
+    /// Mutably borrow the event-log checkpoint engine (for deterministic tests).
+    pub const fn event_log_engine_mut(&mut self) -> &mut EventLogEngine {
+        &mut self.event_log_engine
     }
 
     /// Executes one local policy enforcement tick (offline) without opening a network channel (`P2.4b`).
@@ -841,6 +872,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.config.inventory_full_refresh_interval_ms,
         );
         self.policy_engine.reset(mono_now);
+        self.event_log_engine.reset();
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
         driver.log().record(LogEvent::IdentityReset);
@@ -1059,6 +1091,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         self.config.inventory_full_refresh_interval_ms,
                     );
                     self.policy_engine.reset(mono_now);
+                    self.event_log_engine.reset();
                 }
                 driver.erase_enrollment_token();
                 self.backoff.reset();
@@ -1234,6 +1267,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // PR-147, PR-153 item 5: unbind every start-grant attempt immediately when a session ends.
         self.job_handler.on_session_ended(driver, &mut self.store);
         self.inventory_engine.on_session_ended();
+        self.event_log_engine.on_session_ended();
         if driver.is_shutdown_requested() {
             driver.processes().kill_all();
             return LoopStep::Shutdown;
@@ -1289,7 +1323,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let has_start_grant = start_grant_negotiated(&self.config.features, &opened.welcome.features);
         let has_inventory = inventory_negotiated(&self.config.features, &opened.welcome.features);
         let has_policy_report = policy_report_negotiated(&self.config.features, &opened.welcome.features);
+        let has_event_log = event_log_negotiated(&self.config.features, &opened.welcome.features);
         self.policy_engine.on_session_start();
+        self.event_log_engine.on_session_start();
 
         // PR-58: first frame after `welcome` MUST be `hello`.
         let mut last_hello = self.build_hello(driver);
@@ -1491,6 +1527,26 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
             }
 
+            // Drive bounded event-log polling and checkpoint uploads when `event-log.v1` is negotiated
+            // (`PR-178`, `PR-179`, `AL-12`).
+            {
+                let mut ev_ctx = EventLogSessionCtx {
+                    driver,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                    has_event_log,
+                    rules: &self.config.event_log_rules,
+                    poll_interval_ms: self.config.event_log_poll_interval_ms,
+                    ack_timeout_ms: self.config.event_log_ack_timeout_ms,
+                    scan_cap: self.config.event_log_scan_cap,
+                };
+                if let Err(err) = self.event_log_engine.on_session_tick(&mut ev_ctx, mono_now) {
+                    return err.to_connection_ending();
+                }
+            }
+
             // PR-69: check whether machine facts changed and resend `hello` at most once per minute.
             // Advance `last_hello_mono_ms` even when unchanged so OS capability probes never spin on every
             // 500 ms poll slice (`TM-41`, discovered during `P1.6h` Windows 11 idle baseline measurement).
@@ -1550,6 +1606,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.config.inventory_ack_timeout_ms,
             ) {
                 next_wake = next_wake.min(inv_wake);
+            }
+            if let Some(ev_wake) = self.event_log_engine.next_wake_mono_ms(
+                mono_now,
+                has_event_log,
+                !self.config.event_log_rules.is_empty(),
+                self.config.event_log_poll_interval_ms,
+                self.config.event_log_ack_timeout_ms,
+            ) {
+                next_wake = next_wake.min(ev_wake);
             }
             let wait_ms = next_wake.saturating_sub(mono_now).clamp(1, self.config.poll_slice_ms.max(1));
 
@@ -2080,6 +2145,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 driver.log().record(LogEvent::ServerError { code: err.code, re: framed.re });
                 self.inventory_engine.on_server_error(framed.re, frame_mono_ms);
                 self.policy_engine.on_server_error(driver, &mut self.store, &code, framed.re);
+                self.event_log_engine.on_server_error(&code, framed.re);
                 {
                     let mut ctx = JobSessionCtx {
                         driver,
@@ -2135,6 +2201,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     .on_policy_report_ack(&mut pol_ctx, ack, framed.re, frame_mono_ms)
                     .err()
                     .map(|e| e.to_connection_ending())
+            }
+            ServerFrame::EventLogReportAck(ack) => {
+                self.event_log_engine.on_report_ack(&ack, framed.re);
+                None
             }
         }
     }

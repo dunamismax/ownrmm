@@ -10,6 +10,7 @@ mod defender_enforce_asr;
 mod defender_enforce_exclusions;
 mod defender_integration;
 mod defender_observe;
+mod event_log_delivery;
 mod inventory_delivery;
 mod journal_and_grant;
 mod offline_policy;

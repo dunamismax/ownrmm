@@ -646,8 +646,7 @@ fn proxy_one_connection(
                 break;
             }
             match upstream_tcp.write(&to_upstream[to_upstream_pos..]) {
-                Ok(0) => break,
-                Ok(n) => {
+                Ok(n) if n > 0 => {
                     progressed = true;
                     to_upstream_pos += n;
                     if to_upstream_pos == to_upstream.len() {
@@ -656,7 +655,13 @@ fn proxy_one_connection(
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => break,
+                Ok(_) | Err(_) => {
+                    // Upstream may have closed after writing a server Close frame (e.g. `4403`); stop
+                    // forwarding client->upstream bytes but keep draining upstream->client in Steps 3 & 4.
+                    to_upstream.clear();
+                    to_upstream_pos = 0;
+                    client_eof = true;
+                }
             }
         }
 

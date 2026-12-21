@@ -4,6 +4,7 @@
 //! under `crates/ownrmm-agent/src/os/`. `main.rs` calls only the portable types and functions exported here.
 
 pub mod config;
+pub mod event_log_parse;
 pub mod inventory_net_accounts_parse;
 pub mod inventory_parse;
 pub mod inventory_readiness_parse;

@@ -18,6 +18,7 @@ use ownrmm_proto::channel::{
 };
 use ownrmm_proto::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollResponse, EnrollmentToken, ErrorBody, build_enroll_request};
+use ownrmm_proto::event_log::EVENT_LOG_FEATURE;
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryChunk, InventorySection, InventoryTimeSource};
 use ownrmm_proto::job::{
     FullOffer, Interpreter, JobOffer, JobRef, START_GRANT_FEATURE, Script, StartGrant, StartNonce, StartRequest,
@@ -557,7 +558,12 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
         assert_eq!(welcome.server_time_ms, world.now_ms());
         assert_eq!(
             welcome.features,
-            vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned(), POLICY_REPORT_FEATURE.to_owned()]
+            vec![
+                START_GRANT_FEATURE.to_owned(),
+                INVENTORY_FEATURE.to_owned(),
+                POLICY_REPORT_FEATURE.to_owned(),
+                EVENT_LOG_FEATURE.to_owned(),
+            ]
         );
         until("upgrade stage released after welcome", || {
             world.state().room(Stage::Upgrade, Listener::Agent).occupied() == 0
@@ -1266,7 +1272,12 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
         let welcome = ws.authenticate(&device, &key, world.now_ms()).await;
         assert_eq!(
             welcome.features,
-            vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned(), POLICY_REPORT_FEATURE.to_owned()]
+            vec![
+                START_GRANT_FEATURE.to_owned(),
+                INVENTORY_FEATURE.to_owned(),
+                POLICY_REPORT_FEATURE.to_owned(),
+                EVENT_LOG_FEATURE.to_owned(),
+            ]
         );
 
         // Direction 1: Old agent (omits `job.start-grant`) + New server (announces `job.start-grant`).

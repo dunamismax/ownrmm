@@ -380,6 +380,7 @@ pub enum MonitorKind {
     /// Sustained pending reboot (`AL-15`).
     PendingReboot,
     /// Missing 2023 Secure Boot UEFI CA certificates (`AL-16`, `IN-11`).
+    #[serde(rename = "secure_boot_2023_missing")]
     SecureBoot2023Missing,
     /// Site-grouped loss of device connectivity (`AL-17`).
     DeviceOffline,
@@ -682,5 +683,103 @@ mod tests {
         assert!(!is_valid_alert_kind(""));
         assert!(!is_valid_alert_kind("DiskSpace"));
         assert!(!is_valid_alert_kind("1bad"));
+    }
+
+    #[test]
+    fn al_16_al_19_monitor_kind_and_alert_enums_serde_match_as_str_and_parse() {
+        let kinds = [
+            MonitorKind::DiskSpace,
+            MonitorKind::ServiceState,
+            MonitorKind::EventLogMatch,
+            MonitorKind::UnexpectedLocalAdmin,
+            MonitorKind::DefenderSignatureAge,
+            MonitorKind::DefenderUnauthorizedExclusion,
+            MonitorKind::DefenderManagedElsewhere,
+            MonitorKind::DefenderOff,
+            MonitorKind::DefenderTamperProtection,
+            MonitorKind::PendingReboot,
+            MonitorKind::SecureBoot2023Missing,
+            MonitorKind::DeviceOffline,
+        ];
+        for kind in kinds {
+            let expected_json = format!("\"{}\"", kind.as_str());
+            let encoded = serde_json::to_string(&kind).expect("serialize MonitorKind");
+            assert_eq!(encoded, expected_json, "MonitorKind::{kind:?} serde must equal as_str()");
+            let decoded: MonitorKind = serde_json::from_str(&encoded).expect("deserialize MonitorKind");
+            assert_eq!(decoded, kind);
+            assert_eq!(MonitorKind::parse(kind.as_str()), Some(kind));
+            assert!(is_valid_alert_kind(kind.as_str()));
+        }
+        assert_eq!(
+            serde_json::to_string(&MonitorKind::SecureBoot2023Missing).expect("secure boot"),
+            "\"secure_boot_2023_missing\""
+        );
+        assert!(serde_json::from_str::<MonitorKind>("\"secure_boot2023_missing\"").is_err());
+
+        for sev in [AlertSeverity::Info, AlertSeverity::Warning, AlertSeverity::High, AlertSeverity::Critical] {
+            let encoded = serde_json::to_string(&sev).expect("serialize severity");
+            assert_eq!(encoded, format!("\"{}\"", sev.as_str()));
+            assert_eq!(serde_json::from_str::<AlertSeverity>(&encoded).expect("deserialize severity"), sev);
+            assert_eq!(AlertSeverity::parse(sev.as_str()), Some(sev));
+        }
+        for state in [AlertState::Open, AlertState::Acknowledged, AlertState::Resolved] {
+            let encoded = serde_json::to_string(&state).expect("serialize state");
+            assert_eq!(encoded, format!("\"{}\"", state.as_str()));
+            assert_eq!(serde_json::from_str::<AlertState>(&encoded).expect("deserialize state"), state);
+            assert_eq!(AlertState::parse(state.as_str()), Some(state));
+        }
+        for eff in [
+            AlertEffectiveStatus::Open,
+            AlertEffectiveStatus::Acknowledged,
+            AlertEffectiveStatus::Suppressed,
+            AlertEffectiveStatus::Resolved,
+        ] {
+            let encoded = serde_json::to_string(&eff).expect("serialize eff");
+            assert_eq!(encoded, format!("\"{}\"", eff.as_str()));
+            assert_eq!(serde_json::from_str::<AlertEffectiveStatus>(&encoded).expect("deserialize eff"), eff);
+            assert_eq!(AlertEffectiveStatus::parse(eff.as_str()), Some(eff));
+        }
+        for kind in [
+            AlertEventKind::Opened,
+            AlertEventKind::Reopened,
+            AlertEventKind::Acknowledged,
+            AlertEventKind::FlappingSuppressed,
+            AlertEventKind::FlapCleared,
+            AlertEventKind::AuthorityChanged,
+            AlertEventKind::Recovered,
+            AlertEventKind::Resolved,
+            AlertEventKind::StaleMarked,
+            AlertEventKind::StaleCleared,
+            AlertEventKind::SiteGroupUpdated,
+        ] {
+            let encoded = serde_json::to_string(&kind).expect("serialize event kind");
+            assert_eq!(encoded, format!("\"{}\"", kind.as_str()));
+            assert_eq!(serde_json::from_str::<AlertEventKind>(&encoded).expect("deserialize event kind"), kind);
+            assert_eq!(AlertEventKind::parse(kind.as_str()), Some(kind));
+        }
+        for reason in [
+            AlertResolvedReason::Recovered,
+            AlertResolvedReason::DeviceRevoked,
+            AlertResolvedReason::TenantArchived,
+            AlertResolvedReason::MonitorDisabled,
+            AlertResolvedReason::StaleQuietWindow,
+        ] {
+            let encoded = serde_json::to_string(&reason).expect("serialize reason");
+            assert_eq!(encoded, format!("\"{}\"", reason.as_str()));
+            assert_eq!(serde_json::from_str::<AlertResolvedReason>(&encoded).expect("deserialize reason"), reason);
+            assert_eq!(AlertResolvedReason::parse(reason.as_str()), Some(reason));
+        }
+        for actor in [AlertActorKind::System, AlertActorKind::Operator, AlertActorKind::Device, AlertActorKind::Rule] {
+            let encoded = serde_json::to_string(&actor).expect("serialize actor");
+            assert_eq!(encoded, format!("\"{}\"", actor.as_str()));
+            assert_eq!(serde_json::from_str::<AlertActorKind>(&encoded).expect("deserialize actor"), actor);
+            assert_eq!(AlertActorKind::parse(actor.as_str()), Some(actor));
+        }
+        for phase in [MonitorPhase::Healthy, MonitorPhase::Debouncing, MonitorPhase::Open, MonitorPhase::Recovering] {
+            let encoded = serde_json::to_string(&phase).expect("serialize phase");
+            assert_eq!(encoded, format!("\"{}\"", phase.as_str()));
+            assert_eq!(serde_json::from_str::<MonitorPhase>(&encoded).expect("deserialize phase"), phase);
+            assert_eq!(MonitorPhase::parse(phase.as_str()), Some(phase));
+        }
     }
 }

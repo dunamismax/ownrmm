@@ -27,6 +27,7 @@ use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::VerifiedPolicy;
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone};
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy::DEFENDER_FAMILY;
@@ -1005,5 +1006,14 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
         Some(&mut self.defender)
+    }
+
+    fn poll_event_log_matches(
+        &self,
+        rules: &[EventLogWatchSpec],
+        local_wall_now_ms: u64,
+        scan_cap: u32,
+    ) -> Vec<EventLogRuleObservation> {
+        super::event_log::poll_windows_event_log_matches(rules, local_wall_now_ms, scan_cap)
     }
 }

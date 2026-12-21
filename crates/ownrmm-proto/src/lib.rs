@@ -25,6 +25,7 @@ pub mod channel;
 pub mod encoding;
 pub mod enroll;
 pub mod error;
+pub mod event_log;
 #[doc(hidden)]
 pub mod fuzz;
 pub mod inventory;

@@ -2876,3 +2876,95 @@ fn p2_3_df_47_df_48_windows_wsc_change_registration_dynamic_load_and_service_sig
     let ports = process_listening_ports(current_pid()).expect("inspect ports");
     assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: WSC watcher opens zero sockets");
 }
+
+#[test]
+fn pr_178_al_12_windows_event_log_query_reads_system_channel_maps_missing_and_leaks_zero_handles() {
+    use ownrmm_proto::event_log::{
+        DEFAULT_EVENT_LOG_SCAN_CAP, DEFAULT_EVENT_LOG_WATCH_SPECS, EventLogMinLevel, EventLogWatchSpec,
+        default_event_log_watch_specs,
+    };
+    use ownrmm_proto::inventory::ObservationStatus;
+
+    use super::event_log::{poll_windows_event_log_matches, query_windows_event_log_rule};
+
+    let _exclusive = handle_measurement_exclusive();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let builtin_rules = default_event_log_watch_specs();
+    assert_eq!(builtin_rules.len(), DEFAULT_EVENT_LOG_WATCH_SPECS.len());
+
+    // Warm up Windows Event Log RPC client handles before measuring steady-state handle count.
+    let warmup = poll_windows_event_log_matches(&builtin_rules, now_ms, DEFAULT_EVENT_LOG_SCAN_CAP);
+    assert_eq!(warmup.len(), builtin_rules.len());
+    for (spec, obs) in builtin_rules.iter().zip(warmup.iter()) {
+        assert_eq!(obs.rule_key, spec.rule_key);
+        assert_eq!(obs.channel, spec.channel);
+        assert_eq!(obs.status, ObservationStatus::Ok, "System channel query must succeed: {obs:?}");
+        assert_eq!(obs.window_ms, spec.match_window_ms);
+        obs.validate().expect("PR-178 built-in System observation must validate");
+    }
+
+    // Nonexistent channel maps fail-closed to `NotApplicable` with zero matches (`PR-178`).
+    let missing_spec = EventLogWatchSpec {
+        rule_key: "missing_channel_test".to_owned(),
+        channel: "OwnRMM-Nonexistent-Channel-Test".to_owned(),
+        event_ids: vec![7],
+        providers: Vec::new(),
+        min_level: EventLogMinLevel::Error,
+        min_matches: 1,
+        match_window_ms: 900_000,
+        quiet_recovery_ms: 900_000,
+        severity: ownrmm_proto::alert::AlertSeverity::Warning,
+    };
+    let missing_obs = query_windows_event_log_rule(&missing_spec, now_ms, DEFAULT_EVENT_LOG_SCAN_CAP);
+    assert_eq!(missing_obs.status, ObservationStatus::NotApplicable);
+    assert_eq!(missing_obs.match_count, 0);
+    assert!(!missing_obs.truncated);
+    missing_obs.validate().expect("missing channel observation must validate");
+
+    // Tiny scan cap (`scan_cap = 1`) stays strictly bounded and valid even on an active System channel.
+    let capped_spec = EventLogWatchSpec {
+        rule_key: "system_cap_probe".to_owned(),
+        channel: "System".to_owned(),
+        event_ids: Vec::new(),
+        providers: Vec::new(),
+        min_level: EventLogMinLevel::Information,
+        min_matches: 1,
+        match_window_ms: 86_400_000,
+        quiet_recovery_ms: 900_000,
+        severity: ownrmm_proto::alert::AlertSeverity::Info,
+    };
+    let capped_obs = query_windows_event_log_rule(&capped_spec, now_ms, 1);
+    assert!(matches!(capped_obs.status, ObservationStatus::Ok | ObservationStatus::Partial));
+    assert!(capped_obs.match_count <= 1);
+    capped_obs.validate().expect("capped System observation must validate");
+
+    // Exercise `WindowsAgentDriver::poll_event_log_matches` and confirm steady-state handle hygiene + zero sockets.
+    let root = TempTestDir::new("p26c-event-log");
+    let state_dir = root.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
+    let keys = WindowsDpapiKeyCustody::for_current_user_test(state_dir.join("keys")).expect("open dpapi");
+    let signal = Arc::new(ServiceSignal::new().expect("ServiceSignal"));
+    let driver =
+        WindowsAgentDriver::new(storage, keys, state_dir.join("agent.log"), state_dir.join("enroll.token"), signal);
+
+    let handles_before = current_process_handle_count().expect("handle count before");
+    for _ in 0..5 {
+        let obs = driver.poll_event_log_matches(&builtin_rules, now_ms, DEFAULT_EVENT_LOG_SCAN_CAP);
+        assert_eq!(obs.len(), builtin_rules.len());
+        for item in &obs {
+            assert_eq!(item.status, ObservationStatus::Ok);
+            item.validate().expect("driver observation validates");
+        }
+    }
+    let handles_after = current_process_handle_count().expect("handle count after");
+    assert!(
+        handles_after <= handles_before.saturating_add(4),
+        "PR-178: repeated Event Log queries leaked handles: before={handles_before}, after={handles_after}"
+    );
+
+    let ports = process_listening_ports(current_pid()).expect("inspect ports");
+    assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: Event Log query opens zero sockets");
+}

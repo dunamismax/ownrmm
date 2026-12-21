@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod clock;
 pub mod defender;
+pub mod event_log;
 pub mod inventory;
 pub mod jobs;
 pub mod journal;

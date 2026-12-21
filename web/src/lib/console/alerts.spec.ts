@@ -108,7 +108,6 @@ describe('alert formatting, filtering, and validation helpers (AL-1 to AL-20)', 
 		expect(ALERT_KINDS.some((k) => k.kind === 'duplicate_identity')).toBe(true);
 		expect(alertKindLabel('device_offline')).toBe('Device offline (site)');
 		expect(alertKindLabel('secure_boot_2023_missing')).toBe('Secure Boot 2023 missing');
-		expect(alertKindLabel('secure_boot2023_missing')).toBe('Secure Boot 2023 missing');
 		expect(alertKindLabel('custom.future_check')).toBe('Custom Future Check');
 	});
 

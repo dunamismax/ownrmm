@@ -3758,7 +3758,7 @@ export type AlertResolvedReason = "recovered" | "device_revoked" | "tenant_archi
 
 export type AlertActorKind = "system" | "operator" | "device" | "rule";
 
-export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot2023_missing" | "device_offline";
+export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline";
 
 export type AlertStatusCounts = { 
 /**

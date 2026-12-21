@@ -890,7 +890,8 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::JobStartGrant(_)
         | ServerFrame::JobStartRefusal(_)
         | ServerFrame::InventoryAck(_)
-        | ServerFrame::PolicyReportAck(_) => true,
+        | ServerFrame::PolicyReportAck(_)
+        | ServerFrame::EventLogReportAck(_) => true,
         ServerFrame::JobOffer(_)
         | ServerFrame::JobOutputAck(_)
         | ServerFrame::JobResultAck(_)

@@ -121,7 +121,6 @@ export const ALERT_KINDS: readonly AlertKindOption[] = [
 
 const KIND_LABELS = new Map<string, string>([
 	...ALERT_KINDS.map((entry): [string, string] => [entry.kind, entry.label]),
-	['secure_boot2023_missing', 'Secure Boot 2023 missing'],
 	['agent_removed', 'Agent removed'],
 	['unapproved_remote_access', 'Unapproved remote access']
 ]);

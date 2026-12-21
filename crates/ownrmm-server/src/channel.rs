@@ -33,6 +33,7 @@ use ownrmm_proto::channel::{
 };
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
+use ownrmm_proto::event_log::{EventLogReport, EventLogReportAck, EventLogReportAckStatus, EventLogReportRejectReason};
 use ownrmm_proto::inventory::{
     AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
     InventoryRejectReason, InventorySection, InventorySectionData, SectionAssembler,
@@ -55,8 +56,9 @@ use crate::entropy::{new_id, random_bytes};
 use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
 use crate::monitor_worker::{
-    DefenderHelloFallback, MonitorWorkerError, evaluate_accounts_inventory, evaluate_defender_policy_report,
-    evaluate_readiness_inventory, evaluate_services_inventory,
+    DefenderHelloFallback, EventLogReportEvalOutcome, MonitorWorkerError, evaluate_accounts_inventory,
+    evaluate_defender_policy_report, evaluate_event_log_report, evaluate_readiness_inventory,
+    evaluate_services_inventory,
 };
 use crate::policy;
 use crate::ratelimit::{Decision, FrameRateLimiter};
@@ -1769,6 +1771,33 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
+                        AgentFrame::EventLogReport(report) => {
+                            match handle_event_log_report(state, &ctx, &report).await {
+                                EventLogReportStep::Reply(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::EventLogReportAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                EventLogReportStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                EventLogReportStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            }
+                        }
                         AgentFrame::UpdateStatus(_) => {
                             // PR-116: valid frame type not permitted for this connection yet (no update held).
                             if !send_error_bounded(
@@ -2655,6 +2684,62 @@ enum PolicyReportStep {
     Reply(PolicyReportAck),
     CloseRevoked,
     CloseGoingAway,
+}
+
+/// Outcome of processing one `event_log.report` frame (`PR-178`, `PR-179`, `AL-12`, `MT-131.3`).
+enum EventLogReportStep {
+    Reply(EventLogReportAck),
+    CloseRevoked,
+    CloseGoingAway,
+}
+
+async fn handle_event_log_report(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    report: &EventLogReport,
+) -> EventLogReportStep {
+    if ctx.scope.is_read_only() {
+        return EventLogReportStep::Reply(EventLogReportAck {
+            report_id: report.report_id.clone(),
+            sequence: report.sequence,
+            status: EventLogReportAckStatus::Rejected,
+            reason: Some(EventLogReportRejectReason::ArchivedTenant),
+        });
+    }
+
+    let now_ms = state.wall.now_ms();
+    match evaluate_event_log_report(&AppState(Arc::clone(state)), ctx.scope.tenant(), &ctx.device_id, report, now_ms)
+        .await
+    {
+        Ok(EventLogReportEvalOutcome::TenantArchived) => EventLogReportStep::Reply(EventLogReportAck {
+            report_id: report.report_id.clone(),
+            sequence: report.sequence,
+            status: EventLogReportAckStatus::Rejected,
+            reason: Some(EventLogReportRejectReason::ArchivedTenant),
+        }),
+        Ok(EventLogReportEvalOutcome::DeviceRevoked) => EventLogReportStep::CloseRevoked,
+        Ok(EventLogReportEvalOutcome::Evaluated { duplicate, wrote, .. }) => {
+            // PR-179: reply `duplicate` iff at least one configured rule was a duplicate/out-of-order replay
+            // and zero configured rules committed a state update (so mid-loop crash recovery still returns
+            // `accepted` while full replay with unallocated healthy sibling rules returns `duplicate`).
+            let status = if duplicate > 0 && wrote == 0 {
+                EventLogReportAckStatus::Duplicate
+            } else {
+                EventLogReportAckStatus::Accepted
+            };
+            EventLogReportStep::Reply(EventLogReportAck {
+                report_id: report.report_id.clone(),
+                sequence: report.sequence,
+                status,
+                reason: None,
+            })
+        }
+        Err(err) => {
+            // AL-2: log error kind alone, never any endpoint text; close `1001` so the agent retries idempotently.
+            log_inventory_monitor_error(state, "event_log_monitor_eval_failed", &err);
+            EventLogReportStep::CloseGoingAway
+        }
+    }
 }
 
 fn rejected_policy_report_ack(report: &PolicyReport, reason: PolicyReportRejectReason) -> PolicyReportAck {

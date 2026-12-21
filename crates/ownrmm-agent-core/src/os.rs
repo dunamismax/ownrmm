@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy_report::PolicyReportRejectReason;
@@ -863,6 +864,20 @@ pub trait AgentDriver: fmt::Debug {
     /// Returns `None` on non-Windows platforms or drivers that do not enforce Defender locally.
     fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
         None
+    }
+
+    /// Evaluates bounded event-log watch rules against the local OS event log (`AL-12`, `PR-178`).
+    ///
+    /// Returns one [`EventLogRuleObservation`] per rule in `rules` on platforms with Windows Event Log
+    /// (never reading or returning raw event message bodies per `AL-2`). Defaults to an empty vector on
+    /// non-Windows platforms so non-Windows agents do not emit empty `event_log.report` frames.
+    fn poll_event_log_matches(
+        &self,
+        _rules: &[EventLogWatchSpec],
+        _local_wall_now_ms: u64,
+        _scan_cap: u32,
+    ) -> Vec<EventLogRuleObservation> {
+        Vec::new()
     }
 }
 

@@ -1,5 +1,5 @@
 //! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-13` to `AL-18`; `docs/spec/multi-tenancy.md`,
+//! `docs/spec/alerting.md`, `AL-1` to `AL-18`; `docs/spec/multi-tenancy.md`,
 //! `MT-41`, `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
@@ -48,18 +48,20 @@ use ownrmm_db::{
 };
 use ownrmm_policy::compliance::DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES;
 use ownrmm_policy::monitor::{
-    AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, LocalAdminAllowlist, MAX_MONITOR_WINDOW_MS,
-    MonitorConfigError, MonitorEval, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot,
+    AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, EventLogRuleConfig, LocalAdminAllowlist,
+    MAX_MONITOR_WINDOW_MS, MonitorConfigError, MonitorEval, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot,
     PENDING_REBOOT_THRESHOLD_MS_DEFAULT, PlannedAlertEvent, ServiceWatchRule, SiteOfflineConfig,
     SiteOfflineDeviceInput, UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere, evaluate_defender_off,
     evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
-    evaluate_disk_space, evaluate_monitor, evaluate_pending_reboot, evaluate_secure_boot_2023, evaluate_service_state,
-    evaluate_site_offline, evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
+    evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor, evaluate_pending_reboot,
+    evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline, evaluate_unexpected_local_admins,
+    expire_stale_monitor, parse_windows_domain_rid,
 };
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
 use ownrmm_proto::channel::{Disk, OsInfo};
 use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
+use ownrmm_proto::event_log::{EventLogReport, EventLogRuleObservation, EventLogWatchSpec, StaticEventLogWatchSpec};
 use ownrmm_proto::inventory::{
     AccountSource, CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, LocalAdmin,
     ObservationStatus, OsInventory, PendingRebootReason, PrincipalType, SecureBootServicingStatus,
@@ -633,6 +635,24 @@ pub async fn evaluate_and_commit_monitor(
     input: &MonitorEvalRequest,
     now_ms: u64,
 ) -> Result<MonitorCommitResult, MonitorWorkerError> {
+    let (result, _wrote) = evaluate_and_commit_monitor_detailed(state, tenant_id, input, now_ms).await?;
+    Ok(result)
+}
+
+/// Same as [`evaluate_and_commit_monitor`], additionally returning `wrote: bool` indicating whether a
+/// `monitor_states` write committed in PostgreSQL (used by multi-rule `event_log.report` ingestion to
+/// distinguish pure duplicate replays from mid-loop crash catch-up when some rules are unallocated healthy,
+/// `PR-179`).
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on invalid monitor config, entropy failure, or database error.
+pub async fn evaluate_and_commit_monitor_detailed(
+    state: &AppState,
+    tenant_id: &Id,
+    input: &MonitorEvalRequest,
+    now_ms: u64,
+) -> Result<(MonitorCommitResult, bool), MonitorWorkerError> {
     let shared = &state.0;
     input.config.validate()?;
     let target_id = input.device_id.clone().or_else(|| input.site_id.clone()).unwrap_or_else(|| tenant_id.clone());
@@ -643,7 +663,7 @@ pub async fn evaluate_and_commit_monitor(
         Some(false) => {}
         Some(true) | None => {
             let _ = tx.rollback().await;
-            return Ok(MonitorCommitResult::SkippedInactive);
+            return Ok((MonitorCommitResult::SkippedInactive, false));
         }
     }
 
@@ -660,13 +680,13 @@ pub async fn evaluate_and_commit_monitor(
         };
         if !locked.first().is_some_and(|dev| !dev.revoked) {
             let _ = tx.rollback().await;
-            return Ok(MonitorCommitResult::SkippedInactive);
+            return Ok((MonitorCommitResult::SkippedInactive, false));
         }
         let live_site_id = match tx.device(device_id).await {
             Ok(Some(dev)) => Some(dev.site),
             Ok(None) => {
                 let _ = tx.rollback().await;
-                return Ok(MonitorCommitResult::SkippedInactive);
+                return Ok((MonitorCommitResult::SkippedInactive, false));
             }
             Err(err) => {
                 let _ = tx.rollback().await;
@@ -690,7 +710,7 @@ pub async fn evaluate_and_commit_monitor(
 
     if !wrote {
         let _ = tx.rollback().await;
-        return Ok(result);
+        return Ok((result, false));
     }
 
     #[cfg(test)]
@@ -702,7 +722,7 @@ pub async fn evaluate_and_commit_monitor(
     }
 
     tx.commit().await?;
-    Ok(result)
+    Ok((result, true))
 }
 
 // =========================================================================================================
@@ -1954,6 +1974,253 @@ pub async fn evaluate_readiness_inventory(
     summary.record(res);
 
     Ok(summary)
+}
+
+// =========================================================================================================
+// Event log match monitor ingestion (`AL-12`, `PR-178` to `PR-181`, `MT-131.3`, `Q-50`, `Q-110`)
+// =========================================================================================================
+
+/// Outcome of evaluating one validated `event_log.report` against configured `AL-12` watch rules (`PR-179`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventLogReportEvalOutcome {
+    /// Device and tenant are active; every configured rule in the report was evaluated (or safely skipped).
+    Evaluated {
+        /// Rule evaluations returning `EvalOutcome::Applied` (including zero-write unallocated healthy probes).
+        applied: u64,
+        /// Rule evaluations that actually committed a `monitor_states` update in PostgreSQL.
+        wrote: u64,
+        /// Rule evaluations returning `EvalOutcome::DuplicateOrOutOfOrder`.
+        duplicate: u64,
+        /// Observations skipped fail-closed (unknown `rule_key`, non-`Ok`, mismatched `channel`/`window_ms`,
+        /// `truncated && match_count < min_matches`, or `IgnoredStale` / `NoOpinion`).
+        ignored: u64,
+        /// `true` if `report.time_source != InventoryTimeSource::ServerEstimate` (`PR-179`, `Q-50`).
+        ignored_ambiguous_time: bool,
+    },
+    /// Target tenant is archived (reply `event_log.report_ack` `rejected` with `archived_tenant`, `PR-179`).
+    TenantArchived,
+    /// Target device is revoked or missing (close WebSocket with `4403`, `PR-179`).
+    DeviceRevoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventLogDeviceStatus {
+    Active,
+    TenantArchived,
+    DeviceRevoked,
+}
+
+async fn load_event_log_device_status(
+    shared: &Shared,
+    tenant_id: &Id,
+    device_id: &Id,
+) -> Result<EventLogDeviceStatus, MonitorWorkerError> {
+    let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: device_id.clone() })?;
+    let mut tx = scope.begin_read(&shared.db).await?;
+    let row = match tx.device_for_handshake(device_id).await {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+    let _ = tx.rollback().await;
+    Ok(match row {
+        Some(dev) if dev.tenant_archived => EventLogDeviceStatus::TenantArchived,
+        Some(dev) if dev.revoked => EventLogDeviceStatus::DeviceRevoked,
+        Some(_) => EventLogDeviceStatus::Active,
+        None => EventLogDeviceStatus::DeviceRevoked,
+    })
+}
+
+/// Validates and deterministically indexes server-side `AL-12` event-log watch rules by `rule_key`, dropping
+/// any malformed entries and keeping the first valid definition for duplicate `rule_key`s (`PR-178`, `PR-179`).
+#[must_use]
+pub(crate) fn sanitize_event_log_rules(rules: &[EventLogWatchSpec]) -> BTreeMap<String, (EventLogRuleConfig, u64)> {
+    let mut map = BTreeMap::new();
+    for spec in rules {
+        if spec.quiet_recovery_ms > MAX_MONITOR_WINDOW_MS {
+            continue;
+        }
+        let cfg = EventLogRuleConfig {
+            rule_key: spec.rule_key.clone(),
+            channel: spec.channel.clone(),
+            min_matches: spec.min_matches,
+            match_window_ms: spec.match_window_ms,
+            severity: spec.severity,
+        };
+        if cfg.validate().is_err() {
+            continue;
+        }
+        map.entry(cfg.rule_key.clone()).or_insert((cfg, spec.quiet_recovery_ms));
+    }
+    map
+}
+
+/// Builds the `AL-12` [`MonitorPolicyConfig`] for `event_log_match`, applying the rule's bounded
+/// `quiet_recovery_ms` (`<= 7 days`, default `900_000 ms` = 15 min) while preserving all other pinned `AL-12`
+/// defaults (`debounce_samples = 1`, `debounce_ms = 0`, `recovery_samples = 1`, `reopen_window_ms = 30 m`,
+/// `flap_window_ms = 60 m`, `flap_enter_transitions = 4`, `flap_clear_ms = 30 m`, `stale_after_ms = 660_000 ms`,
+/// `recovery_reason = StaleQuietWindow`).
+#[must_use]
+pub(crate) fn event_log_policy_config(quiet_recovery_ms: u64) -> MonitorPolicyConfig {
+    let mut cfg = MonitorPolicyConfig::for_kind(MonitorKind::EventLogMatch);
+    cfg.recovery_ms = quiet_recovery_ms.min(MAX_MONITOR_WINDOW_MS);
+    cfg
+}
+
+/// Builds canonical, bounded `AL-2`-safe extra metadata for an `event_log_match` observation (`PR-178`).
+///
+/// Strictly structured fields (`truncated`, optional `matched_event_ids`, `latest_event_ms`,
+/// `latest_record_id`, `sample_providers`) — zero raw event message text or user-data XML (`AL-2`).
+#[must_use]
+pub(crate) fn build_event_log_extra_detail(obs: &EventLogRuleObservation) -> BTreeMap<String, Value> {
+    let mut extra = BTreeMap::new();
+    extra.insert("truncated".to_owned(), Value::Bool(obs.truncated));
+    if !obs.matched_event_ids.is_empty() {
+        extra.insert(
+            "matched_event_ids".to_owned(),
+            Value::Array(obs.matched_event_ids.iter().map(|&id| Value::Int(i64::from(id))).collect()),
+        );
+    }
+    if let Some(ts) = obs.latest_event_ms {
+        extra.insert("latest_event_ms".to_owned(), Value::Int(i64::try_from(ts).unwrap_or(i64::MAX)));
+    }
+    if let Some(rec_id) = obs.latest_record_id {
+        extra.insert("latest_record_id".to_owned(), Value::Int(i64::try_from(rec_id).unwrap_or(i64::MAX)));
+    }
+    if !obs.sample_providers.is_empty() {
+        extra.insert(
+            "sample_providers".to_owned(),
+            Value::Array(obs.sample_providers.iter().map(|p| Value::Str(p.clone())).collect()),
+        );
+    }
+    extra
+}
+
+/// Evaluates one validated `event_log.report` against `Bounds::event_log_rules` (`AL-12`, `PR-178`, `PR-179`,
+/// `MT-131.3`).
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_event_log_report(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    report: &EventLogReport,
+    now_ms: u64,
+) -> Result<EventLogReportEvalOutcome, MonitorWorkerError> {
+    let rules: Vec<EventLogWatchSpec> =
+        state.0.bounds.event_log_rules.iter().copied().map(StaticEventLogWatchSpec::to_owned_spec).collect();
+    evaluate_event_log_report_with_rules(state, tenant_id, device_id, report, &rules, now_ms).await
+}
+
+/// Evaluates one validated `event_log.report` against explicit `AL-12` watch rules (`PR-178`, `PR-179`, `MT-131.3`).
+///
+/// Always checks `(tenant_archived, device_revoked)` via a lock-free `REPEATABLE READ, READ ONLY` snapshot
+/// FIRST (before `DeviceWallClock` or allowlist skips) so archived tenants always receive
+/// `Rejected(ArchivedTenant)` and revoked devices always close with `4403`. Each configured rule runs in its
+/// own short `MT-131.3` transaction keyed by `event_log:<report_id>` (`AL-4.3`).
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_event_log_report_with_rules(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    report: &EventLogReport,
+    rules: &[EventLogWatchSpec],
+    now_ms: u64,
+) -> Result<EventLogReportEvalOutcome, MonitorWorkerError> {
+    // PR-179: check tenant archive & device revocation BEFORE any `DeviceWallClock` or allowlist short-circuit.
+    match load_event_log_device_status(&state.0, tenant_id, device_id).await? {
+        EventLogDeviceStatus::Active => {}
+        EventLogDeviceStatus::TenantArchived => return Ok(EventLogReportEvalOutcome::TenantArchived),
+        EventLogDeviceStatus::DeviceRevoked => return Ok(EventLogReportEvalOutcome::DeviceRevoked),
+    }
+
+    // PR-179 / Q-50: `device_wall_clock` reports carry unsynchronized timestamps and yield `NoOpinion` for all
+    // rules (accepted with zero monitor_states mutations so the agent does not spin-retry).
+    if report.time_source != InventoryTimeSource::ServerEstimate {
+        return Ok(EventLogReportEvalOutcome::Evaluated {
+            applied: 0,
+            wrote: 0,
+            duplicate: 0,
+            ignored: u64::try_from(report.observations.len()).unwrap_or(u64::MAX),
+            ignored_ambiguous_time: true,
+        });
+    }
+
+    let allowed = sanitize_event_log_rules(rules);
+    let obs_key = format!("event_log:{}", report.report_id);
+
+    let mut applied: u64 = 0;
+    let mut wrote: u64 = 0;
+    let mut duplicate: u64 = 0;
+    let mut ignored: u64 = 0;
+
+    for obs in &report.observations {
+        let Some((rule_cfg, quiet_recovery_ms)) = allowed.get(&obs.rule_key) else {
+            ignored = ignored.saturating_add(1);
+            continue;
+        };
+        // PR-178 / PR-179 / AL-12: fail closed on non-`Ok`, mismatched channel or window, or scan-cap
+        // truncation with `match_count < min_matches`.
+        if obs.status != ObservationStatus::Ok
+            || !obs.channel.eq_ignore_ascii_case(&rule_cfg.channel)
+            || obs.window_ms != rule_cfg.match_window_ms
+            || (obs.truncated && obs.match_count < rule_cfg.min_matches)
+        {
+            ignored = ignored.saturating_add(1);
+            continue;
+        }
+
+        let extra_detail = build_event_log_extra_detail(obs);
+        let (dedup_key, verdict) = evaluate_event_log_matches(device_id, rule_cfg, obs.match_count, extra_detail)?;
+        let req = MonitorEvalRequest {
+            device_id: Some(device_id.clone()),
+            site_id: None,
+            kind: MonitorKind::EventLogMatch.as_str().to_owned(),
+            dedup_key,
+            config: event_log_policy_config(*quiet_recovery_ms),
+            observation: MonitorObservation {
+                observed_at_ms: report.collected_at_ms,
+                observation_key: Some(obs_key.clone()),
+                verdict,
+            },
+            actor: MonitorEventActor::Device(device_id.clone()),
+            last_detail_override: None,
+        };
+
+        let (commit_res, rule_wrote) = evaluate_and_commit_monitor_detailed(state, tenant_id, &req, now_ms).await?;
+        match commit_res {
+            MonitorCommitResult::SkippedInactive => {
+                // Re-read status so concurrent tenant archive vs device revocation returns the exact response.
+                return match load_event_log_device_status(&state.0, tenant_id, device_id).await? {
+                    EventLogDeviceStatus::TenantArchived => Ok(EventLogReportEvalOutcome::TenantArchived),
+                    EventLogDeviceStatus::DeviceRevoked | EventLogDeviceStatus::Active => {
+                        Ok(EventLogReportEvalOutcome::DeviceRevoked)
+                    }
+                };
+            }
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. } => {
+                applied = applied.saturating_add(1);
+                if rule_wrote {
+                    wrote = wrote.saturating_add(1);
+                }
+            }
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::DuplicateOrOutOfOrder, .. } => {
+                duplicate = duplicate.saturating_add(1);
+            }
+            MonitorCommitResult::Evaluated { .. } => {
+                ignored = ignored.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(EventLogReportEvalOutcome::Evaluated { applied, wrote, duplicate, ignored, ignored_ambiguous_time: false })
 }
 
 // =========================================================================================================
@@ -3961,5 +4228,95 @@ mod tests {
         assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::Updated), "updated");
         assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::Unknown), "unknown");
         assert_eq!(secure_boot_servicing_status_wire_str(SecureBootServicingStatus::NotApplicable), "not_applicable");
+    }
+
+    #[test]
+    fn al_12_pr_178_pr_179_event_log_rule_sanitization_config_and_extra_detail() {
+        use ownrmm_proto::alert::{AlertResolvedReason, AlertSeverity};
+        use ownrmm_proto::event_log::{DEFAULT_EVENT_LOG_WATCH_SPECS, EventLogMinLevel, default_event_log_watch_specs};
+
+        let mut rules = default_event_log_watch_specs();
+        assert_eq!(rules.len(), DEFAULT_EVENT_LOG_WATCH_SPECS.len());
+        // Add invalid rules and a duplicate rule_key (first valid wins).
+        rules.push(EventLogWatchSpec {
+            rule_key: "system_disk_errors".to_owned(),
+            channel: "Application".to_owned(),
+            event_ids: vec![1],
+            providers: Vec::new(),
+            min_level: EventLogMinLevel::Error,
+            match_window_ms: 60_000,
+            quiet_recovery_ms: 60_000,
+            min_matches: 9,
+            severity: AlertSeverity::Info,
+        });
+        rules.push(EventLogWatchSpec {
+            rule_key: "Bad-Key!".to_owned(),
+            channel: "System".to_owned(),
+            event_ids: vec![7],
+            providers: Vec::new(),
+            min_level: EventLogMinLevel::Error,
+            match_window_ms: 900_000,
+            quiet_recovery_ms: 900_000,
+            min_matches: 1,
+            severity: AlertSeverity::Warning,
+        });
+        rules.push(EventLogWatchSpec {
+            rule_key: "over_max_quiet".to_owned(),
+            channel: "System".to_owned(),
+            event_ids: vec![7],
+            providers: Vec::new(),
+            min_level: EventLogMinLevel::Error,
+            match_window_ms: 900_000,
+            quiet_recovery_ms: MAX_MONITOR_WINDOW_MS + 1,
+            min_matches: 1,
+            severity: AlertSeverity::Warning,
+        });
+        rules.push(EventLogWatchSpec {
+            rule_key: "over_max_matches".to_owned(),
+            channel: "System".to_owned(),
+            event_ids: vec![7],
+            providers: Vec::new(),
+            min_level: EventLogMinLevel::Error,
+            match_window_ms: 900_000,
+            quiet_recovery_ms: 900_000,
+            min_matches: 1_001,
+            severity: AlertSeverity::Warning,
+        });
+
+        let sanitized = sanitize_event_log_rules(&rules);
+        assert_eq!(sanitized.len(), DEFAULT_EVENT_LOG_WATCH_SPECS.len());
+        let (disk_cfg, disk_quiet) = sanitized.get("system_disk_errors").expect("disk rule present");
+        assert_eq!(disk_cfg.channel, "System");
+        assert_eq!(disk_cfg.min_matches, 1);
+        assert_eq!(*disk_quiet, 900_000);
+
+        let cfg = event_log_policy_config(1_200_000);
+        assert_eq!(cfg.debounce_samples, 1);
+        assert_eq!(cfg.debounce_ms, 0);
+        assert_eq!(cfg.recovery_samples, 1);
+        assert_eq!(cfg.recovery_ms, 1_200_000);
+        assert_eq!(cfg.stale_after_ms, 660_000);
+        assert_eq!(cfg.recovery_reason, AlertResolvedReason::StaleQuietWindow);
+        assert!(cfg.validate().is_ok());
+
+        let obs = EventLogRuleObservation {
+            rule_key: "system_disk_errors".to_owned(),
+            channel: "System".to_owned(),
+            status: ObservationStatus::Ok,
+            window_ms: 900_000,
+            match_count: 2,
+            truncated: true,
+            matched_event_ids: vec![7, 55],
+            latest_event_ms: Some(1_760_000_000_000),
+            latest_record_id: Some(42),
+            sample_providers: vec!["disk".to_owned()],
+        };
+        let extra = build_event_log_extra_detail(&obs);
+        assert_eq!(extra.get("truncated"), Some(&Value::Bool(true)));
+        assert_eq!(extra.get("matched_event_ids"), Some(&Value::Array(vec![Value::Int(7), Value::Int(55)])));
+        assert_eq!(extra.get("latest_event_ms"), Some(&Value::Int(1_760_000_000_000)));
+        assert_eq!(extra.get("latest_record_id"), Some(&Value::Int(42)));
+        assert_eq!(extra.get("sample_providers"), Some(&Value::Array(vec![Value::Str("disk".to_owned())])));
+        assert!(!extra.contains_key("message"));
     }
 }

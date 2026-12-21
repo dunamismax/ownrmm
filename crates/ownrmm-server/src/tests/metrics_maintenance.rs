@@ -91,12 +91,25 @@ fn mt_126_partitions_created_at_startup_and_daily_and_candidate_runs_no_ddl() {
             "active startup created missing metric_rollups +1m partition"
         );
 
+        // Wait for the initial background daily pass before dropping the partition so we unambiguously
+        // observe a subsequent periodic pass even under heavy CI load.
+        let initial_pass = wait_until(Duration::from_secs(5), || async {
+            server.running.state.0.metrics_maintenance.daily_passes_completed() >= 1
+        })
+        .await;
+        assert!(initial_pass, "initial background daily pass completed");
+        let passes_before = server.running.state.0.metrics_maintenance.daily_passes_completed();
+
         // 4. Daily periodic pass recreates a missing upcoming partition while the server stays running.
         database.drop_metric_sample_partition_offset(3).await;
         assert!(!database.metric_sample_partition_exists_offset(3).await);
-        let recreated = wait_until(Duration::from_secs(5), || database.metric_sample_partition_exists_offset(3)).await;
+        let recreated = wait_until(Duration::from_secs(5), || async {
+            database.metric_sample_partition_exists_offset(3).await
+                && server.running.state.0.metrics_maintenance.daily_passes_completed() > passes_before
+        })
+        .await;
         assert!(recreated, "daily periodic partition roll recreated metric_samples +3d partition");
-        assert!(server.running.state.0.metrics_maintenance.daily_passes_completed() >= 2);
+        assert!(server.running.state.0.metrics_maintenance.daily_passes_completed() > passes_before);
 
         server.stop().await;
         database.destroy().await;

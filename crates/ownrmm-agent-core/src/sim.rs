@@ -13,6 +13,7 @@ use std::time::Duration;
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone, Welcome};
 use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
+use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::inventory::{
     AccountSource, AccountsInventory, ActivationStatus, AdapterKind, AdapterStatus, BiosInfo,
     BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo, DirectoryJoin,
@@ -37,6 +38,7 @@ use crate::defender::{
     DefenderObservationSnapshot, GpoRegistrySnapshot, RawDefenderPreferences, RawDefenderStatus,
     is_tamper_protected_setting,
 };
+use crate::event_log::{RawEventLogRecord, aggregate_event_log_matches};
 use crate::os::{
     AgentDriver, DefenderAsrRuleWrite, DefenderBackend, DefenderExclusionWrite, DefenderScalarWrite,
     DefenderWriteError, EnforcementReport, EventLog, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessError,
@@ -1017,6 +1019,12 @@ pub struct SimulatedDriver {
     pub defender_snapshot: Arc<Mutex<DefenderObservationSnapshot>>,
     /// Optional read-write simulated Defender backend for offline/online policy enforcement tests (`P2.4b`).
     pub defender_backend: Option<SimulatedDefenderBackend>,
+    /// Simulated raw Windows Event Log records keyed by channel name (`AL-12`, `PR-178`).
+    pub event_log_records: Arc<Mutex<BTreeMap<String, Vec<RawEventLogRecord>>>>,
+    /// Optional per-`rule_key` status override (e.g., `Unavailable`, `AccessDenied`, `Partial`, `NotApplicable`).
+    pub event_log_status_overrides: Arc<Mutex<BTreeMap<String, ObservationStatus>>>,
+    /// Total number of `poll_event_log_matches` invocations recorded.
+    pub event_log_polls: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1101,6 +1109,9 @@ impl SimulatedDriver {
             inventory_collections: Arc::new(AtomicU64::new(0)),
             defender_snapshot: Arc::new(Mutex::new(default_simulated_defender_snapshot())),
             defender_backend: None,
+            event_log_records: Arc::new(Mutex::new(BTreeMap::new())),
+            event_log_status_overrides: Arc::new(Mutex::new(BTreeMap::new())),
+            event_log_polls: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1140,6 +1151,33 @@ impl SimulatedDriver {
     #[must_use]
     pub fn inventory_collection_count(&self) -> u64 {
         self.inventory_collections.load(Ordering::SeqCst)
+    }
+
+    /// Replaces the simulated event-log records for `channel` (`AL-12`, `PR-178`).
+    pub fn set_event_log_records(&self, channel: impl Into<String>, records: Vec<RawEventLogRecord>) {
+        if let Ok(mut map) = self.event_log_records.lock() {
+            map.insert(channel.into(), records);
+        }
+    }
+
+    /// Forces a specific [`ObservationStatus`] (e.g., `Unavailable` or `AccessDenied`) for `rule_key`.
+    pub fn set_event_log_status_override(&self, rule_key: impl Into<String>, status: Option<ObservationStatus>) {
+        if let Ok(mut map) = self.event_log_status_overrides.lock() {
+            match status {
+                Some(st) => {
+                    map.insert(rule_key.into(), st);
+                }
+                None => {
+                    map.remove(&rule_key.into());
+                }
+            }
+        }
+    }
+
+    /// Total number of `poll_event_log_matches` calls observed on this driver.
+    #[must_use]
+    pub fn event_log_poll_count(&self) -> u64 {
+        self.event_log_polls.load(Ordering::SeqCst)
     }
 
     /// Requests a clean shutdown of the agent loop.
@@ -1298,6 +1336,46 @@ impl AgentDriver for SimulatedDriver {
 
     fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
         self.defender_backend.as_mut().map(|b| b as &mut dyn DefenderBackend)
+    }
+
+    fn poll_event_log_matches(
+        &self,
+        rules: &[EventLogWatchSpec],
+        local_wall_now_ms: u64,
+        scan_cap: u32,
+    ) -> Vec<EventLogRuleObservation> {
+        self.event_log_polls.fetch_add(1, Ordering::SeqCst);
+        let overrides = self.event_log_status_overrides.lock().map(|g| g.clone()).unwrap_or_default();
+        let records_by_channel = self.event_log_records.lock().map(|g| g.clone()).unwrap_or_default();
+        if overrides.is_empty() && records_by_channel.is_empty() {
+            return Vec::new();
+        }
+        rules
+            .iter()
+            .map(|rule| {
+                if let Some(&forced_status) = overrides.get(&rule.rule_key)
+                    && forced_status != ObservationStatus::Ok
+                {
+                    return EventLogRuleObservation {
+                        rule_key: rule.rule_key.clone(),
+                        channel: rule.channel.clone(),
+                        status: forced_status,
+                        window_ms: rule.match_window_ms,
+                        match_count: 0,
+                        truncated: false,
+                        matched_event_ids: Vec::new(),
+                        latest_event_ms: None,
+                        latest_record_id: None,
+                        sample_providers: Vec::new(),
+                    };
+                }
+                let records = records_by_channel
+                    .iter()
+                    .find(|(ch, _)| ch.eq_ignore_ascii_case(&rule.channel))
+                    .map_or(&[][..], |(_, recs)| recs.as_slice());
+                aggregate_event_log_matches(rule, records, local_wall_now_ms, scan_cap, false)
+            })
+            .collect()
     }
 }
 

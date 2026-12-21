@@ -21,6 +21,7 @@ use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX, JOB_DEVICES_MAX, JOB_EXPIRY_DEFAULT_S, JOB_EXPIRY_MAX_S,
     JOB_EXPIRY_MIN_S, TAGS_PER_DEVICE_MAX,
 };
+use ownrmm_proto::event_log::{DEFAULT_EVENT_LOG_WATCH_SPECS, EVENT_LOG_FEATURE, StaticEventLogWatchSpec};
 use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
@@ -437,6 +438,8 @@ pub struct Bounds {
     pub service_watch_rules: &'static [StaticServiceWatchRule],
     /// Built-in local administrator allowlist evaluated on `inventory.accounts` commits (`AL-13`, `D-20`).
     pub local_admin_allowlist: StaticLocalAdminAllowlist,
+    /// Built-in Windows Event Log watch rules evaluated on `event_log.report` frames (`AL-12`, `PR-178`, `PR-179`, `Q-110`).
+    pub event_log_rules: &'static [StaticEventLogWatchSpec],
 }
 
 impl Bounds {
@@ -506,7 +509,7 @@ impl Default for Bounds {
             channel_frame_bytes_to_agent: FRAME_BYTES_TO_AGENT,
             policy_set_min_interval: Duration::from_secs(60),
             policy_set_tracker_entries: 65_536,
-            channel_features: &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE],
+            channel_features: &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE, EVENT_LOG_FEATURE],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
@@ -619,6 +622,7 @@ impl Default for Bounds {
             pending_reboot_threshold_ms: DEFAULT_PENDING_REBOOT_THRESHOLD_MS,
             service_watch_rules: DEFAULT_SERVICE_WATCH_RULES,
             local_admin_allowlist: DEFAULT_LOCAL_ADMIN_ALLOWLIST,
+            event_log_rules: DEFAULT_EVENT_LOG_WATCH_SPECS,
         }
     }
 }
@@ -1061,7 +1065,10 @@ mod tests {
             (bounds.channel_frame_bytes_to_server, bounds.channel_frame_bytes_to_agent),
             (256 * 1024, 1024 * 1024)
         );
-        assert_eq!(bounds.channel_features, &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE]);
+        assert_eq!(
+            bounds.channel_features,
+            &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE, EVENT_LOG_FEATURE]
+        );
         assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));
         assert_eq!(bounds.policy_set_tracker_entries, 65_536);
         assert_eq!(bounds.agent_body_bytes, 8 * 1024);
@@ -1211,6 +1218,9 @@ mod tests {
         assert!(bounds.local_admin_allowlist.allow_domain_admins);
         assert!(bounds.local_admin_allowlist.allowed_sids.is_empty());
         assert!(bounds.local_admin_allowlist.allowed_names.is_empty());
+        assert_eq!(bounds.event_log_rules, DEFAULT_EVENT_LOG_WATCH_SPECS);
+        assert!(!bounds.event_log_rules.is_empty());
+        assert!(bounds.channel_features.contains(&EVENT_LOG_FEATURE));
     }
 
     #[test]

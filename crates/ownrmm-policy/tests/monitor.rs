@@ -541,6 +541,174 @@ fn al_12_event_log_matches_exact_threshold_subthreshold_and_quiet_recovery() {
 }
 
 #[test]
+fn al_12_subthreshold_resets_debouncing_and_breaks_flapping_stability() {
+    let t_a = tenant_a();
+    let dev = device_id(30);
+    let rule = EventLogRuleConfig {
+        rule_key: "custom_threshold".to_owned(),
+        channel: "Application".to_owned(),
+        min_matches: 3,
+        match_window_ms: 900_000,
+        severity: AlertSeverity::Warning,
+    };
+    let (key, v0) = evaluate_event_log_matches(&dev, &rule, 0, BTreeMap::new()).expect("0");
+    let (_, v_sub) = evaluate_event_log_matches(&dev, &rule, 2, BTreeMap::new()).expect("2");
+    let (_, v_fail) = evaluate_event_log_matches(&dev, &rule, 3, BTreeMap::new()).expect("3");
+
+    // 1. SubThreshold resets Debouncing back to Healthy so non-consecutive failing samples cannot combine.
+    let mut deb_cfg = MonitorPolicyConfig::for_kind(MonitorKind::EventLogMatch);
+    deb_cfg.debounce_samples = 2;
+    let d1 = evaluate_monitor(
+        &t_a,
+        &key,
+        &deb_cfg,
+        &MonitorSnapshot::new(),
+        &MonitorObservation { observed_at_ms: T0, observation_key: Some("d1".to_owned()), verdict: v_fail.clone() },
+        T0,
+    )
+    .expect("d1");
+    assert_eq!(d1.next.phase, MonitorPhase::Debouncing);
+    assert_eq!(d1.next.consecutive_fail, 1);
+
+    let d2 = evaluate_monitor(
+        &t_a,
+        &key,
+        &deb_cfg,
+        &d1.next,
+        &MonitorObservation {
+            observed_at_ms: T0 + 60_000,
+            observation_key: Some("d2".to_owned()),
+            verdict: v_sub.clone(),
+        },
+        T0 + 60_000,
+    )
+    .expect("d2 subthreshold");
+    assert_eq!(d2.next.phase, MonitorPhase::Healthy);
+    assert_eq!(d2.next.consecutive_fail, 0);
+    assert_eq!(d2.next.first_fail_at_ms, None);
+    assert_eq!(d2.next.last_sample_failing, None);
+
+    // 2. While flapping, SubThreshold breaks both failing-stability and healthy-stability streaks (AL-7, AL-12).
+    let mut flap_cfg = MonitorPolicyConfig::for_kind(MonitorKind::EventLogMatch);
+    flap_cfg.recovery_ms = 0;
+    flap_cfg.flap_enter_transitions = 2;
+    flap_cfg.flap_clear_ms = 1_800_000;
+
+    // Transition 1: open; Transition 2: recovery attempt -> enters flapping with last_sample_failing = Some(false).
+    let f1 = evaluate_monitor(
+        &t_a,
+        &key,
+        &flap_cfg,
+        &MonitorSnapshot::new(),
+        &MonitorObservation { observed_at_ms: T0, observation_key: Some("f1".to_owned()), verdict: v_fail.clone() },
+        T0,
+    )
+    .expect("f1");
+    let f2 = evaluate_monitor(
+        &t_a,
+        &key,
+        &flap_cfg,
+        &f1.next,
+        &MonitorObservation {
+            observed_at_ms: T0 + 60_000,
+            observation_key: Some("f2".to_owned()),
+            verdict: v0.clone(),
+        },
+        T0 + 60_000,
+    )
+    .expect("f2 flap enter");
+    assert!(f2.next.flapping);
+    assert_eq!(f2.next.flap_stable_since_ms, Some(T0 + 60_000));
+
+    // SubThreshold at +300s resets flap_stable_since_ms and clears last_sample_failing to None.
+    let f3 = evaluate_monitor(
+        &t_a,
+        &key,
+        &flap_cfg,
+        &f2.next,
+        &MonitorObservation { observed_at_ms: T0 + 360_000, observation_key: Some("f3".to_owned()), verdict: v_sub },
+        T0 + 360_000,
+    )
+    .expect("f3 subthreshold");
+    assert!(f3.next.flapping);
+    assert_eq!(f3.next.flap_stable_since_ms, Some(T0 + 360_000));
+    assert_eq!(f3.next.last_sample_failing, None);
+
+    // First Healthy at T0 + 660_000 (300 s after f3, still fresh) must restart healthy stability window
+    // (cannot inherit f3's SubThreshold timestamp).
+    let f4_t = T0 + 660_000;
+    let mut cur = evaluate_monitor(
+        &t_a,
+        &key,
+        &flap_cfg,
+        &f3.next,
+        &MonitorObservation { observed_at_ms: f4_t, observation_key: Some("f4".to_owned()), verdict: v0.clone() },
+        f4_t,
+    )
+    .expect("f4 first healthy after subthreshold")
+    .next;
+    assert!(cur.flapping, "first Healthy after SubThreshold must restart healthy stability window");
+    assert_eq!(cur.flap_stable_since_ms, Some(f4_t));
+
+    // Periodic fresh Healthy checkpoints every 5 min stay flapping at flap_clear_ms - 1, then clear & resolve at exact flap_clear_ms.
+    for step in 1..=5u64 {
+        let t = f4_t + step * 300_000;
+        let out = evaluate_monitor(
+            &t_a,
+            &key,
+            &flap_cfg,
+            &cur,
+            &MonitorObservation { observed_at_ms: t, observation_key: Some(format!("fh-{step}")), verdict: v0.clone() },
+            t,
+        )
+        .expect("fresh healthy step");
+        assert!(out.next.flapping, "must stay flapping at +{} ms", step * 300_000);
+        cur = out.next;
+    }
+    let f5_before = evaluate_monitor(
+        &t_a,
+        &key,
+        &flap_cfg,
+        &cur,
+        &MonitorObservation {
+            observed_at_ms: f4_t + 1_799_999,
+            observation_key: Some("f5-before".to_owned()),
+            verdict: v0.clone(),
+        },
+        f4_t + 1_799_999,
+    )
+    .expect("f5-before");
+    assert!(f5_before.next.flapping, "flap_clear_ms - 1 stays flapping");
+
+    let f5 = evaluate_monitor(
+        &t_a,
+        &key,
+        &flap_cfg,
+        &f5_before.next,
+        &MonitorObservation { observed_at_ms: f4_t + 1_800_000, observation_key: Some("f5".to_owned()), verdict: v0 },
+        f4_t + 1_800_000,
+    )
+    .expect("f5 clear");
+    assert!(!f5.next.flapping);
+    assert_eq!(f5.next.phase, MonitorPhase::Healthy);
+    assert!(matches!(f5.alert_mutation, AlertMutation::Resolve { reason: AlertResolvedReason::StaleQuietWindow, .. }));
+
+    // 3. Rule validation rejects bad rule_key, NUL/untrimmed channel, min_matches > 1000, window > 7d.
+    let bad_rules = [
+        EventLogRuleConfig { rule_key: "BadKey".to_owned(), ..rule.clone() },
+        EventLogRuleConfig { channel: "System\0".to_owned(), ..rule.clone() },
+        EventLogRuleConfig { channel: " System ".to_owned(), ..rule.clone() },
+        EventLogRuleConfig { min_matches: 0, ..rule.clone() },
+        EventLogRuleConfig { min_matches: 1_001, ..rule.clone() },
+        EventLogRuleConfig { match_window_ms: 0, ..rule.clone() },
+        EventLogRuleConfig { match_window_ms: 604_800_001, ..rule },
+    ];
+    for bad in bad_rules {
+        assert!(bad.validate().is_err(), "must reject invalid rule {bad:?}");
+    }
+}
+
+#[test]
 fn al_13_unexpected_local_admin_strict_sid_and_boundaries() {
     let dev = device_id(4);
     let allowlist = LocalAdminAllowlist::default();

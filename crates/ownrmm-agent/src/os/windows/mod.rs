@@ -7,6 +7,7 @@ pub mod acl;
 pub mod defender;
 pub mod dpapi;
 pub mod driver;
+pub mod event_log;
 pub mod handle;
 pub mod inspect;
 pub mod inventory;

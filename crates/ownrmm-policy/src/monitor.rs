@@ -14,6 +14,9 @@ use ownrmm_proto::alert::{
 };
 use ownrmm_proto::channel::Disk;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::event_log::{
+    DEFAULT_EVENT_LOG_SCAN_CAP, MAX_EVENT_LOG_CHANNEL_BYTES, is_valid_event_log_rule_key, is_valid_event_log_text,
+};
 use ownrmm_proto::inventory::{
     AccountSource, LocalAdmin, ObservationStatus, Observed, PendingRebootReason, SecureBoot2023Readiness, ServiceInfo,
     ServiceState, TriState,
@@ -747,13 +750,21 @@ fn evaluate_monitor_with_coalesce(
     match &observation.verdict {
         MonitorEval::NoOpinion => unreachable!("handled above"),
         MonitorEval::SubThreshold { detail } => {
-            // AL-12: 0 < match_count < min_matches cancels partial quiet recovery without opening or bumping occurrences.
-            next.last_sample_failing = Some(false);
+            // AL-12: 0 < match_count < min_matches cancels partial failure debounce and partial quiet recovery,
+            // and breaks flapping stability without opening an alert or bumping occurrences.
+            next.last_sample_failing = None;
             let mut alert_mutation = AlertMutation::None;
-            if next.phase == MonitorPhase::Recovering {
+            if next.phase == MonitorPhase::Debouncing {
+                next.phase = MonitorPhase::Healthy;
+                next.consecutive_fail = 0;
+                next.first_fail_at_ms = None;
+            } else if next.phase == MonitorPhase::Recovering {
                 next.phase = MonitorPhase::Open;
                 next.consecutive_ok = 0;
                 next.first_ok_at_ms = None;
+            }
+            if next.flapping {
+                next.flap_stable_since_ms = Some(now_ms);
             }
             if stale_cleared_event && let Some(alert_id) = next.alert_id.clone() {
                 alert_mutation = AlertMutation::UpdateActive {
@@ -939,7 +950,7 @@ fn evaluate_monitor_with_coalesce(
 
                     // AL-7.3 & AL-7.4: While flapping, track polarity stability and clear once stable >= flap_clear_ms.
                     if next.flapping {
-                        if prev_sample_failing == Some(false) {
+                        if prev_sample_failing != Some(true) {
                             next.flap_stable_since_ms = Some(now_ms);
                         } else if let Some(stable_since) = next.flap_stable_since_ms
                             && now_ms.saturating_sub(stable_since) >= config.flap_clear_ms
@@ -1035,7 +1046,7 @@ fn evaluate_monitor_with_coalesce(
                         next.phase = MonitorPhase::Open;
                         next.consecutive_ok = 0;
                         next.first_ok_at_ms = None;
-                        if prev_sample_failing == Some(true) {
+                        if prev_sample_failing != Some(false) {
                             next.flap_stable_since_ms = Some(now_ms);
                         }
                         let stable_enough = next
@@ -1580,15 +1591,22 @@ pub struct EventLogRuleConfig {
 }
 
 impl EventLogRuleConfig {
-    /// Validates `min_matches >= 1` and non-empty `rule_key`/`channel`.
+    /// Validates `AL-12` / `PR-178` / `PR-179` rule bounds (`rule_key`, `channel`, `min_matches` in
+    /// `1..=1_000`, `match_window_ms` in `1..=MAX_MONITOR_WINDOW_MS`).
     ///
     /// # Errors
     ///
     /// [`MonitorConfigError::InvalidThresholdConfig`] on invalid fields.
     pub fn validate(&self) -> Result<(), MonitorConfigError> {
-        if self.rule_key.is_empty() || self.channel.is_empty() || self.min_matches == 0 || self.match_window_ms == 0 {
+        if !is_valid_event_log_rule_key(&self.rule_key)
+            || !is_valid_event_log_text(&self.channel, MAX_EVENT_LOG_CHANNEL_BYTES)
+            || self.min_matches == 0
+            || self.min_matches > DEFAULT_EVENT_LOG_SCAN_CAP
+            || self.match_window_ms == 0
+            || self.match_window_ms > MAX_MONITOR_WINDOW_MS
+        {
             return Err(MonitorConfigError::InvalidThresholdConfig(
-                "event log rule requires non-empty rule_key/channel, min_matches >= 1, match_window_ms >= 1",
+                "event log rule requires valid rule_key/channel, min_matches in 1..=1000, match_window_ms in 1..=604800000",
             ));
         }
         Ok(())
