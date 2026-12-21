@@ -9,10 +9,11 @@ use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParam
 use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
-    COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
-    ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
-    JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE,
-    SCRIPTS_PAGE, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT,
+    ALERTS_PAGE_MAX, COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE,
+    DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE,
+    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT,
+    POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE,
+    SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -27,12 +28,17 @@ use ownrmm_proto::metrics::METRIC_SAMPLE_BATCH_MAX;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::sign::PublicKey;
 
+use crate::alerts::ALERTS_PAGE_DEFAULT;
 use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
 use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGEST_QUEUE_MAX, MetricIngester};
 use crate::metrics_maintenance::MetricsMaintenance;
+use crate::monitor_worker::{
+    DEFAULT_STALE_MONITOR_BATCH_LIMIT, DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
+    DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, StaleMonitorSweeper,
+};
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::recompiler::PolicyRecompiler;
@@ -397,6 +403,19 @@ pub struct Bounds {
     pub compliance_page_max: u32,
     /// Maximum site rollup rows returned in one Defender compliance matrix response (`MT-128`: 2,000).
     pub compliance_summary_sites_max: usize,
+    /// Default alert listing page size (`AL-20`, `MT-134`: 100).
+    pub alerts_page: u32,
+    /// Maximum alert listing page size (`AL-20`, `MT-134`: 200).
+    pub alerts_page_max: u32,
+    /// Maximum site-offline members returned inline or per `/members` page (`AL-19`, `MT-134`: 200).
+    pub site_offline_members_page_max: u32,
+    /// Periodic background sweep cadence for `app.x_due_stale_monitors` (`AL-8`, `MT-132.3`, `Q-106`: 30 seconds).
+    pub stale_monitor_sweep_interval: Duration,
+    /// Maximum `app.monitor_states` rows claimed per `app.x_due_stale_monitors` call (`MT-132.3`, `Q-106`: 100,
+    /// clamped `1..=500`).
+    pub stale_monitor_batch_limit: u32,
+    /// Maximum `app.x_due_stale_monitors` batches drained per pass before yielding (`Q-106`: 25).
+    pub stale_monitor_max_batches_per_pass: usize,
 }
 
 impl Bounds {
@@ -565,6 +584,12 @@ impl Default for Bounds {
             compliance_page: COMPLIANCE_PAGE,
             compliance_page_max: COMPLIANCE_PAGE_MAX,
             compliance_summary_sites_max: COMPLIANCE_SUMMARY_SITES_MAX,
+            alerts_page: ALERTS_PAGE_DEFAULT,
+            alerts_page_max: ALERTS_PAGE_MAX,
+            site_offline_members_page_max: SITE_OFFLINE_MEMBERS_PAGE_MAX,
+            stale_monitor_sweep_interval: DEFAULT_STALE_MONITOR_SWEEP_INTERVAL,
+            stale_monitor_batch_limit: DEFAULT_STALE_MONITOR_BATCH_LIMIT,
+            stale_monitor_max_batches_per_pass: DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
         }
     }
 }
@@ -643,6 +668,8 @@ pub(crate) struct Shared {
     pub(crate) metrics_maintenance: Arc<MetricsMaintenance>,
     /// Bounded asynchronous heartbeat metric sample ingester (`P2.6b`, `MT-124`).
     pub(crate) metrics_ingest: Arc<MetricIngester>,
+    /// Cross-tenant stale-monitor expiry sweep coordinator (`P2.6c`, `AL-8`, `MT-132.3`).
+    pub(crate) stale_monitors: Arc<StaleMonitorSweeper>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -664,6 +691,11 @@ pub(crate) struct Shared {
     /// `MT-97`, `TM-6`).
     #[cfg(test)]
     pub(crate) commit_hook: std::sync::Mutex<Option<crate::turns::CommitHook>>,
+    /// Test-only synchronization hook fired inside [`crate::monitor_worker::evaluate_and_commit_monitor`]
+    /// right before `tx.commit().await` so tests can deterministically race monitor recovery against
+    /// real-socket `POST .../acknowledge` (`AL-9`, `MT-131`).
+    #[cfg(test)]
+    pub(crate) monitor_commit_hook: std::sync::Mutex<Option<crate::monitor_worker::MonitorCommitHook>>,
     /// Server-wide concurrency bound on enrollments and handshakes in their database step (protocol section 16).
     pub(crate) agent_db_slots: Arc<tokio::sync::Semaphore>,
     /// Server-wide cap on concurrent incomplete multi-chunk inventory assemblies (IN-9, PR-165, MT-109: 64).
@@ -862,6 +894,7 @@ impl AppState {
             recompiler: PolicyRecompiler::new(),
             metrics_maintenance: MetricsMaintenance::new(),
             metrics_ingest: MetricIngester::new(bounds.metric_ingest_queue_max, bounds.metric_sample_batch_max),
+            stale_monitors: StaleMonitorSweeper::new(),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -879,6 +912,8 @@ impl AppState {
             enroll_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             commit_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            monitor_commit_hook: std::sync::Mutex::new(None),
             agent_db_slots: Arc::new(tokio::sync::Semaphore::new(bounds.agent_db_concurrency.max(1))),
             inventory_assemblies: Arc::new(tokio::sync::Semaphore::new(bounds.inventory_assemblies_in_flight)),
             enroll_refusals_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
@@ -1106,6 +1141,17 @@ mod tests {
         assert!((1..=METRIC_SAMPLE_BATCH_MAX).contains(&bounds.metric_sample_batch_max));
         assert!(bounds.metric_ingest_queue_max >= bounds.metric_sample_batch_max);
         assert!(bounds.metric_rollup_max_batches_per_pass >= 1);
+        // `docs/spec/multi-tenancy.md`, MT-128, MT-132, MT-134; `docs/security.md`, section 6.
+        assert_eq!(
+            (bounds.compliance_page, bounds.compliance_page_max, bounds.compliance_summary_sites_max),
+            (100, 200, 2_000)
+        );
+        assert_eq!((bounds.alerts_page, bounds.alerts_page_max, bounds.site_offline_members_page_max), (100, 200, 200));
+        assert_eq!(bounds.stale_monitor_sweep_interval, Duration::from_secs(30));
+        assert_eq!(bounds.stale_monitor_batch_limit, 100);
+        assert_eq!(bounds.stale_monitor_max_batches_per_pass, 25);
+        assert!((1..=500).contains(&bounds.stale_monitor_batch_limit));
+        assert!(bounds.stale_monitor_max_batches_per_pass >= 1);
     }
 
     #[test]

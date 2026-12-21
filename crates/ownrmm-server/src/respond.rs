@@ -54,6 +54,10 @@ pub enum Refusal {
     EnrollmentRefused,
     /// The request is well formed and cannot be carried out as things stand.
     Conflict,
+    /// The alert was already acknowledged (`AL-9`).
+    AlertAlreadyAcknowledged,
+    /// The alert was already resolved (`AL-9`).
+    AlertAlreadyResolved,
     /// Something the server depends on did not answer.
     Unavailable,
     /// The server failed. The log says how; the answer does not.
@@ -72,7 +76,7 @@ impl Refusal {
             | Self::StepUpFailed
             | Self::EnrollmentRefused => StatusCode::FORBIDDEN,
             Self::Unauthenticated | Self::SignInFailed | Self::SetupRefused => StatusCode::UNAUTHORIZED,
-            Self::Conflict => StatusCode::CONFLICT,
+            Self::Conflict | Self::AlertAlreadyAcknowledged | Self::AlertAlreadyResolved => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest | Self::PasskeyRefused => StatusCode::BAD_REQUEST,
@@ -105,6 +109,8 @@ impl Refusal {
             Self::PasskeyRefused => "passkey_refused",
             Self::EnrollmentRefused => ErrorBody::ENROLLMENT_REFUSED,
             Self::Conflict => "conflict",
+            Self::AlertAlreadyAcknowledged => "alert_already_acknowledged",
+            Self::AlertAlreadyResolved => "alert_already_resolved",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
@@ -129,6 +135,8 @@ impl Refusal {
             Self::PasskeyRefused => "That passkey was not accepted.",
             Self::EnrollmentRefused => "Enrollment was refused.",
             Self::Conflict => "This cannot be done as things stand.",
+            Self::AlertAlreadyAcknowledged => "This alert is already acknowledged.",
+            Self::AlertAlreadyResolved => "This alert is already resolved.",
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
         }
@@ -188,7 +196,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 19] = [
+    const ALL: [Refusal; 21] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
@@ -206,6 +214,8 @@ mod tests {
         Refusal::PasskeyRefused,
         Refusal::EnrollmentRefused,
         Refusal::Conflict,
+        Refusal::AlertAlreadyAcknowledged,
+        Refusal::AlertAlreadyResolved,
         Refusal::Unavailable,
         Refusal::Internal,
     ];

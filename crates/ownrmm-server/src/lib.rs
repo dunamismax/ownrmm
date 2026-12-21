@@ -42,6 +42,7 @@
 
 pub mod access;
 pub mod account;
+pub mod alerts;
 pub mod audit_log;
 pub mod authz;
 pub mod ceremony;
@@ -65,6 +66,7 @@ pub mod listener;
 pub mod log;
 pub mod metrics_ingest;
 pub mod metrics_maintenance;
+pub mod monitor_worker;
 pub mod operators;
 pub mod password;
 pub mod policy;

@@ -272,7 +272,7 @@ impl TestWsClient {
         self.send_raw(&frame).await;
     }
 
-    async fn send_pong(&mut self, payload: &[u8]) {
+    pub(super) async fn send_pong(&mut self, payload: &[u8]) {
         let frame = self.encode_masked_frame(true, 0xA, payload);
         self.send_raw(&frame).await;
     }

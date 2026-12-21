@@ -19,8 +19,8 @@ use crate::access::{Access, gate};
 use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
-    account, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health, inventory, jobs,
-    library, operators, policy_api, setup, signin, sites, stream, tenants,
+    account, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health, inventory,
+    jobs, library, operators, policy_api, setup, signin, sites, stream, tenants,
 };
 
 /// The methods a route may take.
@@ -454,6 +454,22 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::SeeDevices),
             compliance::device_defender,
         ),
+        // Incident tracking & operator alert routes (AL-9, AL-19, AL-20, MT-131, MT-133, MT-134).
+        route(Verb::Get, "/api/v1/fleet/alerts", Session, alerts::fleet_list),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/alerts", action(Action::SeeDevices), alerts::tenant_list),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/alerts/{alert_id}", action(Action::SeeDevices), alerts::show),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/members",
+            action(Action::SeeDevices),
+            alerts::members,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/alerts/{alert_id}/acknowledge",
+            action(Action::AcknowledgeAlert),
+            alerts::acknowledge,
+        ),
         // The audit chains.
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/audit", action(Action::ReadTenantAudit), audit_log::tenant),
         route(Verb::Get, "/api/v1/audit", action(Action::ReadAcrossTenants), audit_log::platform),
@@ -535,6 +551,7 @@ mod tests {
                         || route.path == "/api/v1/account/factors"
                         || route.path == "/api/v1/fleet/devices"
                         || (route.verb == Verb::Get && route.path == "/api/v1/fleet/compliance/defender")
+                        || (route.verb == Verb::Get && route.path == "/api/v1/fleet/alerts")
                         || (route.verb == Verb::Get
                             && (route.path == "/api/v1/scripts" || route.path.starts_with("/api/v1/scripts/"))),
                     "{route:?}"
