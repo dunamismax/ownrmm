@@ -1,5 +1,5 @@
 //! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-14`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
+//! `docs/spec/alerting.md`, `AL-1` to `AL-11`, `AL-13`, `AL-14`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
 //! `MT-41`, `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
@@ -11,6 +11,9 @@
 //! - [`evaluate_services_inventory`] wires the `AL-11` `service_state` monitor into `inventory.chunk`
 //!   (`services` section) ingestion using short per-service `MT-131.3` transactions and idempotent
 //!   `inventory:services:<generation>:<section_sha256>` replay keys (`AL-4.3`, `IN-10`, `Q-109`).
+//! - [`evaluate_accounts_inventory`] wires the `AL-13` `unexpected_local_admin` monitor into `inventory.chunk`
+//!   (`accounts` section) ingestion using a short `MT-131.3` transaction and idempotent
+//!   `inventory:accounts:<generation>:<section_sha256>` replay keys (`AL-4.3`, `IN-10`).
 //! - [`HeartbeatMonitorIngester`] buffers accepted heartbeat monitor evaluations (`AL-10` `disk_space`)
 //!   in O(1) without touching PostgreSQL on the WebSocket path (`PR-61`, `PR-63`, `MT-124`), draining them
 //!   sequentially on one pool connection in `ServerMode::Active` only (`TM-56`, `Q-108`).
@@ -41,18 +44,20 @@ use ownrmm_db::{
 };
 use ownrmm_policy::compliance::DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES;
 use ownrmm_policy::monitor::{
-    AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, MonitorConfigError, MonitorEval, MonitorObservation,
-    MonitorPolicyConfig, MonitorSnapshot, PlannedAlertEvent, ServiceWatchRule, SiteOfflineConfig,
-    SiteOfflineDeviceInput, evaluate_defender_managed_elsewhere, evaluate_defender_off,
-    evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
-    evaluate_disk_space, evaluate_monitor, evaluate_service_state, evaluate_site_offline, expire_stale_monitor,
+    AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, LocalAdminAllowlist, MonitorConfigError,
+    MonitorEval, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot, PlannedAlertEvent, ServiceWatchRule,
+    SiteOfflineConfig, SiteOfflineDeviceInput, UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere,
+    evaluate_defender_off, evaluate_defender_signature_age, evaluate_defender_tamper_protection,
+    evaluate_defender_unauthorized_exclusions, evaluate_disk_space, evaluate_monitor, evaluate_service_state,
+    evaluate_site_offline, evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
 };
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
 use ownrmm_proto::channel::{Disk, OsInfo};
 use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
 use ownrmm_proto::inventory::{
-    CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, ObservationStatus, OsInventory,
+    AccountSource, CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, LocalAdmin,
+    ObservationStatus, OsInventory, PrincipalType,
 };
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::policy::{
@@ -99,6 +104,56 @@ pub const DEFAULT_SERVICE_WATCH_RULES: &[StaticServiceWatchRule] = &[
 
 /// Maximum UTF-8 byte length of a watched service name (matching `IN-1` `ServiceInfo.name`).
 const SERVICE_NAME_MAX_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length of an allowlisted local administrator SID (matching `IN-1` `LocalAdmin.sid`).
+const LOCAL_ADMIN_SID_MAX_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length of an allowlisted local administrator name (matching `IN-1` `LocalAdmin.name`).
+const LOCAL_ADMIN_NAME_MAX_BYTES: usize = 256;
+
+/// Static allowlisted `(source, name)` entry for `AL-13` (`unexpected_local_admin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticAllowedLocalAdminName {
+    /// Authority that owns the principal (`local_sam`, `active_directory`, `entra_id`, `unknown`).
+    pub source: AccountSource,
+    /// Principal name matched ASCII case-insensitively (`1..=256` bytes, no NUL).
+    pub name: &'static str,
+}
+
+/// Static allowlist configuration for `AL-13` (`unexpected_local_admin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticLocalAdminAllowlist {
+    /// Allow canonical `S-1-5-21-<u32>-<u32>-<u32>-500` (built-in Administrator). Default `true`.
+    pub allow_builtin_administrator: bool,
+    /// Allow canonical `S-1-5-21-<u32>-<u32>-<u32>-512` (Domain Admins). Default `true`.
+    pub allow_domain_admins: bool,
+    /// Explicit allowlisted SIDs (matched ASCII case-insensitively, `1..=128` bytes, no NUL).
+    pub allowed_sids: &'static [&'static str],
+    /// Explicit allowlisted `(source, name)` pairs (matched on exact `source` and ASCII-lowercase `name`).
+    pub allowed_names: &'static [StaticAllowedLocalAdminName],
+}
+
+impl StaticLocalAdminAllowlist {
+    /// Converts this static allowlist into the owned [`LocalAdminAllowlist`] consumed by `ownrmm_policy::monitor`.
+    #[must_use]
+    pub fn to_allowlist(self) -> LocalAdminAllowlist {
+        LocalAdminAllowlist {
+            allow_builtin_administrator: self.allow_builtin_administrator,
+            allow_domain_admins: self.allow_domain_admins,
+            allowed_sids: self.allowed_sids.iter().map(|sid| (*sid).to_owned()).collect(),
+            allowed_names: self.allowed_names.iter().map(|entry| (entry.source, entry.name.to_owned())).collect(),
+        }
+    }
+}
+
+/// Default built-in `AL-13` allowlist: allows canonical built-in Administrator (`-500`) and Domain Admins (`-512`)
+/// only, with zero implicit extra SIDs or account names (`D-20`, `AL-13`).
+pub const DEFAULT_LOCAL_ADMIN_ALLOWLIST: StaticLocalAdminAllowlist = StaticLocalAdminAllowlist {
+    allow_builtin_administrator: true,
+    allow_domain_admins: true,
+    allowed_sids: &[],
+    allowed_names: &[],
+};
 
 /// Clock-skew lease backoff (5 seconds) when PostgreSQL `now()` considers a monitor due while the server
 /// wall clock is slightly behind (`MT-131.3`, `MT-132.3`).
@@ -1353,7 +1408,7 @@ impl ServicesInventoryEvalSummary {
     }
 }
 
-enum LoadedServicesEvalPrecheck {
+enum LoadedInventoryEvalPrecheck {
     Ready,
     Inactive,
     Stale,
@@ -1384,16 +1439,17 @@ pub(crate) fn sanitize_service_watch_rules(rules: &[ServiceWatchRule]) -> Vec<Se
     deduped.into_values().collect()
 }
 
-async fn load_services_eval_precheck(
+async fn load_inventory_eval_precheck(
     shared: &Shared,
     tenant_id: &Id,
     device_id: &Id,
+    section: InventorySection,
     completed: &CompletedSection,
-) -> Result<LoadedServicesEvalPrecheck, MonitorWorkerError> {
+) -> Result<LoadedInventoryEvalPrecheck, MonitorWorkerError> {
     let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: device_id.clone() })?;
     let mut tx = scope.begin_read(&shared.db).await?;
 
-    let check = match tx.inventory_section_state(device_id, InventorySection::Services).await {
+    let check = match tx.inventory_section_state(device_id, section).await {
         Ok(check) => check,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -1403,20 +1459,20 @@ async fn load_services_eval_precheck(
     let _ = tx.rollback().await;
 
     let Some(check) = check else {
-        return Ok(LoadedServicesEvalPrecheck::Inactive);
+        return Ok(LoadedInventoryEvalPrecheck::Inactive);
     };
     if check.tenant_archived || check.device_revoked {
-        return Ok(LoadedServicesEvalPrecheck::Inactive);
+        return Ok(LoadedInventoryEvalPrecheck::Inactive);
     }
     if let Some(stored) = check.stored {
         let is_stale = completed.generation < stored.generation
             || (completed.generation == stored.generation && completed.section_sha256 != stored.section_sha256);
         if is_stale {
-            return Ok(LoadedServicesEvalPrecheck::Stale);
+            return Ok(LoadedInventoryEvalPrecheck::Stale);
         }
     }
 
-    Ok(LoadedServicesEvalPrecheck::Ready)
+    Ok(LoadedInventoryEvalPrecheck::Ready)
 }
 
 /// Evaluates all configured `AL-11` `service_state` watch rules (`Bounds::service_watch_rules`) for one
@@ -1475,13 +1531,13 @@ pub async fn evaluate_services_inventory_with_rules(
         return Ok(summary);
     }
 
-    match load_services_eval_precheck(&state.0, tenant_id, device_id, completed).await? {
-        LoadedServicesEvalPrecheck::Ready => {}
-        LoadedServicesEvalPrecheck::Inactive => {
+    match load_inventory_eval_precheck(&state.0, tenant_id, device_id, InventorySection::Services, completed).await? {
+        LoadedInventoryEvalPrecheck::Ready => {}
+        LoadedInventoryEvalPrecheck::Inactive => {
             summary.skipped_inactive = true;
             return Ok(summary);
         }
-        LoadedServicesEvalPrecheck::Stale => {
+        LoadedInventoryEvalPrecheck::Stale => {
             summary.skipped_stale = true;
             return Ok(summary);
         }
@@ -1519,6 +1575,248 @@ pub async fn evaluate_services_inventory_with_rules(
             return Ok(summary);
         }
     }
+
+    Ok(summary)
+}
+
+// =========================================================================================================
+// Unexpected local administrator monitor ingestion (`AL-13`, `D-20`, `IN-1`, `IN-10`, `MT-131.3`)
+// =========================================================================================================
+
+/// Summary of evaluating `AL-13` `unexpected_local_admin` for one `inventory.accounts` section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountsInventoryEvalSummary {
+    /// Monitor evaluations applied (`EvalOutcome::Applied`).
+    pub applied: u64,
+    /// Monitor evaluations ignored (`IgnoredStale`, `DuplicateOrOutOfOrder`, `NoOpinion`).
+    pub ignored: u64,
+    /// `true` if the target tenant was archived or the device was revoked/missing.
+    pub skipped_inactive: bool,
+    /// `true` if the section generation is stale relative to the already-committed `device_inventory_current` row.
+    pub skipped_stale: bool,
+    /// `true` if `completed.time_source != InventoryTimeSource::ServerEstimate` (`IN-10`, `Q-50`).
+    pub ignored_ambiguous_time: bool,
+}
+
+impl AccountsInventoryEvalSummary {
+    fn record(&mut self, res: MonitorCommitResult) {
+        match res {
+            MonitorCommitResult::SkippedInactive => {
+                self.skipped_inactive = true;
+            }
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. } => {
+                self.applied = self.applied.saturating_add(1);
+            }
+            MonitorCommitResult::Evaluated { .. } => {
+                self.ignored = self.ignored.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Validates and deterministically normalizes an `AL-13` [`LocalAdminAllowlist`] (`AL-2`, `AL-13`).
+///
+/// Drops empty, overlong (`> 128` B SID / `> 256` B name), or NUL-bearing entries and folds SIDs and names
+/// to ASCII lowercase so allowlist comparisons are canonical and bounded.
+#[must_use]
+pub(crate) fn sanitize_local_admin_allowlist(allowlist: &LocalAdminAllowlist) -> LocalAdminAllowlist {
+    let allowed_sids = allowlist
+        .allowed_sids
+        .iter()
+        .filter(|sid| !sid.is_empty() && sid.len() <= LOCAL_ADMIN_SID_MAX_BYTES && !sid.contains('\0'))
+        .map(|sid| sid.to_ascii_lowercase())
+        .collect();
+    let allowed_names = allowlist
+        .allowed_names
+        .iter()
+        .filter(|(_, name)| !name.is_empty() && name.len() <= LOCAL_ADMIN_NAME_MAX_BYTES && !name.contains('\0'))
+        .map(|(source, name)| (*source, name.to_ascii_lowercase()))
+        .collect();
+    LocalAdminAllowlist {
+        allow_builtin_administrator: allowlist.allow_builtin_administrator,
+        allow_domain_admins: allowlist.allow_domain_admins,
+        allowed_sids,
+        allowed_names,
+    }
+}
+
+const fn principal_type_wire_str(kind: PrincipalType) -> &'static str {
+    match kind {
+        PrincipalType::DomainUser => "domain_user",
+        PrincipalType::EntraUser => "entra_user",
+        PrincipalType::Group => "group",
+        PrincipalType::LocalUser => "local_user",
+        PrincipalType::Unknown => "unknown",
+        PrincipalType::WellKnown => "well_known",
+    }
+}
+
+const fn account_source_wire_str(source: AccountSource) -> &'static str {
+    match source {
+        AccountSource::ActiveDirectory => "active_directory",
+        AccountSource::EntraId => "entra_id",
+        AccountSource::LocalSam => "local_sam",
+        AccountSource::Unknown => "unknown",
+    }
+}
+
+fn is_allowed_local_admin(admin: &LocalAdmin, sanitized: &LocalAdminAllowlist) -> bool {
+    if let Some(sid) = &admin.sid {
+        if let Some(rid) = parse_windows_domain_rid(sid)
+            && ((sanitized.allow_builtin_administrator && rid == 500) || (sanitized.allow_domain_admins && rid == 512))
+        {
+            return true;
+        }
+        if sanitized.allowed_sids.contains(&sid.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    sanitized.allowed_names.contains(&(admin.source, admin.name.to_ascii_lowercase()))
+}
+
+/// Builds canonical, bounded (`<= 64`) `AL-13` `detail.members` entries carrying `name`, optional `sid`,
+/// `principal_type`, and `source` sorted deterministically.
+fn build_unexpected_admin_detail_members(
+    admins: &[LocalAdmin],
+    sanitized: &LocalAdminAllowlist,
+) -> (usize, Vec<Value>) {
+    let mut unexpected: Vec<&LocalAdmin> =
+        admins.iter().filter(|admin| !is_allowed_local_admin(admin, sanitized)).collect();
+    unexpected.sort_by(|a, b| {
+        a.sid
+            .cmp(&b.sid)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.principal_type.cmp(&b.principal_type))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    let total = unexpected.len();
+    let entries = unexpected
+        .into_iter()
+        .take(UNEXPECTED_ADMIN_DETAIL_MAX)
+        .map(|admin| {
+            let mut m = BTreeMap::new();
+            m.insert("name".to_owned(), Value::Str(admin.name.clone()));
+            m.insert("principal_type".to_owned(), Value::Str(principal_type_wire_str(admin.principal_type).to_owned()));
+            if let Some(sid) = &admin.sid {
+                m.insert("sid".to_owned(), Value::Str(sid.clone()));
+            }
+            m.insert("source".to_owned(), Value::Str(account_source_wire_str(admin.source).to_owned()));
+            Value::Object(m)
+        })
+        .collect();
+    (total, entries)
+}
+
+/// Evaluates `AL-13` `unexpected_local_admin` using `Bounds::local_admin_allowlist` for one completed
+/// `inventory.accounts` section.
+///
+/// Runs in one short `MT-131.3` transaction (`Tenant (8, S) -> Device (11, E) -> MonitorState (13, E) ->
+/// Alert (13, E)`) keyed by `inventory:accounts:<generation>:<section_sha256>` (`AL-4.3`), so duplicate
+/// `inventory.chunk` replays never duplicate alert events or bump occurrences while mid-commit crashes
+/// catch up idempotently on reconnect.
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_accounts_inventory(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    completed: &CompletedSection,
+    now_ms: u64,
+) -> Result<AccountsInventoryEvalSummary, MonitorWorkerError> {
+    let allowlist = state.0.bounds.local_admin_allowlist.to_allowlist();
+    evaluate_accounts_inventory_with_allowlist(state, tenant_id, device_id, completed, &allowlist, now_ms).await
+}
+
+/// Evaluates `AL-13` `unexpected_local_admin` with an explicit [`LocalAdminAllowlist`] for one completed
+/// `inventory.accounts` section.
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_accounts_inventory_with_allowlist(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    completed: &CompletedSection,
+    allowlist: &LocalAdminAllowlist,
+    now_ms: u64,
+) -> Result<AccountsInventoryEvalSummary, MonitorWorkerError> {
+    let mut summary = AccountsInventoryEvalSummary::default();
+    if completed.section != InventorySection::Accounts {
+        return Ok(summary);
+    }
+    let InventorySectionData::Accounts(accounts_inv) = &completed.data else {
+        return Ok(summary);
+    };
+
+    // IN-10 / Q-50: unsynchronized `device_wall_clock` collection timestamps are ambiguous and treated as
+    // stale — never falsely opening alerts or resolving active incidents.
+    if completed.time_source != InventoryTimeSource::ServerEstimate {
+        summary.ignored_ambiguous_time = true;
+        return Ok(summary);
+    }
+
+    match load_inventory_eval_precheck(&state.0, tenant_id, device_id, InventorySection::Accounts, completed).await? {
+        LoadedInventoryEvalPrecheck::Ready => {}
+        LoadedInventoryEvalPrecheck::Inactive => {
+            summary.skipped_inactive = true;
+            return Ok(summary);
+        }
+        LoadedInventoryEvalPrecheck::Stale => {
+            summary.skipped_stale = true;
+            return Ok(summary);
+        }
+    }
+
+    // AL-13: only `ObservationStatus::Ok` evaluates; `Partial`, `NotApplicable`, `Unavailable`, and
+    // `AccessDenied` yield `MonitorEval::NoOpinion` (zero DB writes and zero false alerts/recoveries).
+    let Some(admins_list) = &accounts_inv.local_administrators.value else {
+        summary.ignored = 1;
+        return Ok(summary);
+    };
+    if accounts_inv.local_administrators.status != ObservationStatus::Ok {
+        summary.ignored = 1;
+        return Ok(summary);
+    }
+
+    let sanitized = sanitize_local_admin_allowlist(allowlist);
+    let (dedup_key, mut verdict) =
+        evaluate_unexpected_local_admins(device_id, &accounts_inv.local_administrators, &sanitized);
+    if matches!(verdict, MonitorEval::NoOpinion) {
+        summary.ignored = 1;
+        return Ok(summary);
+    }
+
+    // AL-13: include `principal_type` and `source` alongside `name` and optional `sid` in bounded `detail.members`.
+    if let MonitorEval::Failing { detail, .. } = &mut verdict {
+        let (total, members) = build_unexpected_admin_detail_members(admins_list, &sanitized);
+        debug_assert_eq!(
+            detail.get("total_unexpected_count"),
+            Some(&Value::Int(i64::try_from(total).unwrap_or(i64::MAX)))
+        );
+        detail.insert("members".to_owned(), Value::Array(members));
+    }
+
+    let obs_key = format!("inventory:accounts:{}:{}", completed.generation, completed.section_sha256);
+    let config = MonitorPolicyConfig::for_kind(MonitorKind::UnexpectedLocalAdmin);
+    let req = MonitorEvalRequest {
+        device_id: Some(device_id.clone()),
+        site_id: None,
+        kind: MonitorKind::UnexpectedLocalAdmin.as_str().to_owned(),
+        dedup_key,
+        config,
+        observation: MonitorObservation {
+            observed_at_ms: completed.collected_at_ms,
+            observation_key: Some(obs_key),
+            verdict,
+        },
+        actor: MonitorEventActor::Device(device_id.clone()),
+        last_detail_override: None,
+    };
+    let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+    summary.record(res);
 
     Ok(summary)
 }
@@ -3052,5 +3350,82 @@ mod tests {
         let default_owned: Vec<ServiceWatchRule> =
             DEFAULT_SERVICE_WATCH_RULES.iter().copied().map(StaticServiceWatchRule::to_watch_rule).collect();
         assert_eq!(sanitize_service_watch_rules(&default_owned).len(), DEFAULT_SERVICE_WATCH_RULES.len());
+    }
+
+    #[test]
+    fn al_2_al_13_sanitize_local_admin_allowlist_and_member_enrichment_are_bounded_and_canonical() {
+        let overlong_sid = format!("S-1-5-21-{}", "1".repeat(LOCAL_ADMIN_SID_MAX_BYTES));
+        let overlong_name = "a".repeat(LOCAL_ADMIN_NAME_MAX_BYTES + 1);
+        let raw = LocalAdminAllowlist {
+            allow_builtin_administrator: true,
+            allow_domain_admins: false,
+            allowed_sids: BTreeSet::from([
+                String::new(),
+                "S-1-5-21-1-2-3-1000\0evil".to_owned(),
+                overlong_sid,
+                "S-1-5-21-111-222-333-1050".to_owned(),
+                "s-1-5-21-111-222-333-1050".to_owned(),
+            ]),
+            allowed_names: BTreeSet::from([
+                (AccountSource::LocalSam, String::new()),
+                (AccountSource::LocalSam, "bad\0name".to_owned()),
+                (AccountSource::LocalSam, overlong_name),
+                (AccountSource::ActiveDirectory, "IT-Admins".to_owned()),
+                (AccountSource::ActiveDirectory, "it-admins".to_owned()),
+            ]),
+        };
+        let sanitized = sanitize_local_admin_allowlist(&raw);
+        assert!(sanitized.allow_builtin_administrator);
+        assert!(!sanitized.allow_domain_admins);
+        assert_eq!(sanitized.allowed_sids, BTreeSet::from(["s-1-5-21-111-222-333-1050".to_owned()]));
+        assert_eq!(sanitized.allowed_names, BTreeSet::from([(AccountSource::ActiveDirectory, "it-admins".to_owned())]));
+
+        let default_owned = DEFAULT_LOCAL_ADMIN_ALLOWLIST.to_allowlist();
+        assert_eq!(default_owned, LocalAdminAllowlist::default());
+
+        // 70 unexpected principals cap `detail.members` at 64 (`UNEXPECTED_ADMIN_DETAIL_MAX`) with `principal_type` + `source`.
+        let mut admins = Vec::new();
+        admins.push(LocalAdmin {
+            name: "Administrator".to_owned(),
+            sid: Some("S-1-5-21-111-222-333-500".to_owned()),
+            principal_type: PrincipalType::LocalUser,
+            enabled: Some(true),
+            source: AccountSource::LocalSam,
+        });
+        admins.push(LocalAdmin {
+            name: "NoSidAdmin".to_owned(),
+            sid: None,
+            principal_type: PrincipalType::Unknown,
+            enabled: None,
+            source: AccountSource::Unknown,
+        });
+        for idx in 0..69u32 {
+            admins.push(LocalAdmin {
+                name: format!("ExtraAdmin{idx:03}"),
+                sid: Some(format!("S-1-5-21-111-222-333-{}", 2000 + idx)),
+                principal_type: PrincipalType::DomainUser,
+                enabled: Some(true),
+                source: AccountSource::ActiveDirectory,
+            });
+        }
+        let (total, members) = build_unexpected_admin_detail_members(&admins, &sanitized);
+        assert_eq!(total, 70);
+        assert_eq!(members.len(), UNEXPECTED_ADMIN_DETAIL_MAX);
+        // `sid: None` sorts before `Some(...)` and omits `"sid"` while keeping `name`, `principal_type`, `source`.
+        let Value::Object(first) = &members[0] else {
+            panic!("expected member object");
+        };
+        assert_eq!(first.get("name"), Some(&Value::Str("NoSidAdmin".to_owned())));
+        assert_eq!(first.get("principal_type"), Some(&Value::Str("unknown".to_owned())));
+        assert_eq!(first.get("source"), Some(&Value::Str("unknown".to_owned())));
+        assert!(!first.contains_key("sid"));
+
+        let Value::Object(second) = &members[1] else {
+            panic!("expected member object");
+        };
+        assert_eq!(second.get("name"), Some(&Value::Str("ExtraAdmin000".to_owned())));
+        assert_eq!(second.get("principal_type"), Some(&Value::Str("domain_user".to_owned())));
+        assert_eq!(second.get("source"), Some(&Value::Str("active_directory".to_owned())));
+        assert_eq!(second.get("sid"), Some(&Value::Str("S-1-5-21-111-222-333-2000".to_owned())));
     }
 }

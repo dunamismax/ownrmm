@@ -36,11 +36,11 @@ use crate::log::Log;
 use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGEST_QUEUE_MAX, MetricIngester};
 use crate::metrics_maintenance::MetricsMaintenance;
 use crate::monitor_worker::{
-    DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX, DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX, DEFAULT_SERVICE_WATCH_RULES,
-    DEFAULT_SITE_OFFLINE_BATCH_LIMIT, DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS, DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL,
-    DEFAULT_STALE_MONITOR_BATCH_LIMIT, DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
+    DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX, DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX, DEFAULT_LOCAL_ADMIN_ALLOWLIST,
+    DEFAULT_SERVICE_WATCH_RULES, DEFAULT_SITE_OFFLINE_BATCH_LIMIT, DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS,
+    DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL, DEFAULT_STALE_MONITOR_BATCH_LIMIT, DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
     DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, HeartbeatMonitorIngester, SiteOfflineSweeper, StaleMonitorSweeper,
-    StaticServiceWatchRule,
+    StaticLocalAdminAllowlist, StaticServiceWatchRule,
 };
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
@@ -432,6 +432,8 @@ pub struct Bounds {
     pub heartbeat_monitor_batch_max: usize,
     /// Built-in watched OS services evaluated on `inventory.services` commits (`AL-11`, `Q-109`).
     pub service_watch_rules: &'static [StaticServiceWatchRule],
+    /// Built-in local administrator allowlist evaluated on `inventory.accounts` commits (`AL-13`, `D-20`).
+    pub local_admin_allowlist: StaticLocalAdminAllowlist,
 }
 
 impl Bounds {
@@ -612,6 +614,7 @@ impl Default for Bounds {
             heartbeat_monitor_queue_max: DEFAULT_HEARTBEAT_MONITOR_QUEUE_MAX,
             heartbeat_monitor_batch_max: DEFAULT_HEARTBEAT_MONITOR_BATCH_MAX,
             service_watch_rules: DEFAULT_SERVICE_WATCH_RULES,
+            local_admin_allowlist: DEFAULT_LOCAL_ADMIN_ALLOWLIST,
         }
     }
 }
@@ -1197,6 +1200,11 @@ mod tests {
         assert!(bounds.service_watch_rules.iter().all(|rule| {
             !rule.service_name.is_empty() && rule.service_name.len() <= 256 && !rule.service_name.contains('\0')
         }));
+        assert_eq!(bounds.local_admin_allowlist, DEFAULT_LOCAL_ADMIN_ALLOWLIST);
+        assert!(bounds.local_admin_allowlist.allow_builtin_administrator);
+        assert!(bounds.local_admin_allowlist.allow_domain_admins);
+        assert!(bounds.local_admin_allowlist.allowed_sids.is_empty());
+        assert!(bounds.local_admin_allowlist.allowed_names.is_empty());
     }
 
     #[test]
