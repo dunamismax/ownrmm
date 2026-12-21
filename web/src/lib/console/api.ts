@@ -7,6 +7,8 @@ import type {
 	CancelJobResponse,
 	ChangeOperatorRequest,
 	ChangePasswordRequest,
+	ComplianceState,
+	ComplianceStatus,
 	ConfirmTotpRequest,
 	CreatedEnrollmentToken,
 	CreatedJobs,
@@ -20,6 +22,8 @@ import type {
 	CreateSiteRequest,
 	CreateTagRequest,
 	CreateTenantRequest,
+	DefenderComplianceMatrixResponse,
+	DeviceDefenderComplianceDetail,
 	DeviceEffectivePolicy,
 	DeviceInfo,
 	DeviceInventory,
@@ -50,6 +54,7 @@ import type {
 	PolicyAssignmentInfo,
 	PolicyAssignmentResponse,
 	PolicyInfo,
+	PolicyOwner,
 	PolicyPreviewRequest,
 	PolicyPreviewResponse,
 	PolicySummary,
@@ -160,6 +165,7 @@ type RequestOptions = {
 	submissionKey?: string;
 	tenantScoped?: boolean;
 	expectEmpty?: boolean;
+	signal?: AbortSignal;
 };
 
 function buildQuery(params: Record<string, string | boolean | undefined>): string {
@@ -246,7 +252,8 @@ export class ApiClient {
 			actionLabel = 'this action',
 			submissionKey,
 			tenantScoped = false,
-			expectEmpty = false
+			expectEmpty = false,
+			signal: externalSignal
 		} = options;
 
 		if (submissionKey !== undefined) {
@@ -262,8 +269,17 @@ export class ApiClient {
 			if (tenantScoped && this.#tenantEpoch !== startEpoch) {
 				throw new RequestCancelledError('tenant_switched');
 			}
-			const controller = tenantScoped ? new AbortController() : null;
-			if (controller) this.#tenantControllers.add(controller);
+			if (externalSignal?.aborted) {
+				throw new RequestCancelledError('aborted');
+			}
+			const controller = tenantScoped || externalSignal ? new AbortController() : null;
+			if (controller && tenantScoped) this.#tenantControllers.add(controller);
+			const onExternalAbort = () => {
+				controller?.abort();
+			};
+			if (externalSignal && controller) {
+				externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+			}
 
 			const headers: Record<string, string> = {};
 			const init: RequestInit = {
@@ -289,12 +305,18 @@ export class ApiClient {
 				return response;
 			} catch (error) {
 				if (error instanceof RequestCancelledError) throw error;
+				if (externalSignal?.aborted) {
+					throw new RequestCancelledError('aborted');
+				}
 				if (controller?.signal.aborted) {
 					throw new RequestCancelledError('tenant_switched');
 				}
 				throw error;
 			} finally {
-				if (controller) this.#tenantControllers.delete(controller);
+				if (externalSignal) {
+					externalSignal.removeEventListener('abort', onExternalAbort);
+				}
+				if (controller && tenantScoped) this.#tenantControllers.delete(controller);
 			}
 		};
 
@@ -1500,5 +1522,81 @@ export class ApiClient {
 	listPlatformAudit(after?: string): Promise<Page<AuditEvent>> {
 		const query = buildQuery({ after });
 		return this.#send({ method: 'GET', path: `/api/v1/audit${query}`, authenticated: true });
+	}
+
+	getFleetDefenderCompliance(
+		options: {
+			tenantId?: string;
+			siteId?: string;
+			status?: ComplianceStatus;
+			df56State?: ComplianceState;
+			owner?: PolicyOwner;
+			q?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<DefenderComplianceMatrixResponse> {
+		const query = buildQuery({
+			tenant_id: options.tenantId,
+			site_id: options.siteId,
+			status: options.status,
+			df56_state: options.df56State,
+			owner: options.owner,
+			q: options.q,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/fleet/compliance/defender${query}`,
+			authenticated: true,
+			signal
+		});
+	}
+
+	getTenantDefenderCompliance(
+		tenantId: string,
+		options: {
+			siteId?: string;
+			status?: ComplianceStatus;
+			df56State?: ComplianceState;
+			owner?: PolicyOwner;
+			q?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<DefenderComplianceMatrixResponse> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			status: options.status,
+			df56_state: options.df56State,
+			owner: options.owner,
+			q: options.q,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/compliance/defender${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	getDeviceDefenderCompliance(
+		tenantId: string,
+		deviceId: string,
+		signal?: AbortSignal
+	): Promise<DeviceDefenderComplianceDetail> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/compliance`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
 	}
 }

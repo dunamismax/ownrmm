@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.compiled_policies\n                       SET version = $3,\n                           sha256 = $4,\n                           document = $5,\n                           unsupported_families = $6,\n                           global_policy_version = $7,\n                           builtin_policy_version = $8,\n                           compiled_at = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond',\n                           drift_interval_minutes = $10\n                       WHERE tenant_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Bytea",
+        "Bytea",
+        "TextArray",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "11e51005a8b14772303e1f6939b35346ac77e4d510316d30ab72b80f09568101"
+}

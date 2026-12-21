@@ -22,7 +22,9 @@ use crate::{
     SaveCompiledPolicyInput, TenantScope, migrate_up_to, migrate_with_lock_timeout,
 };
 
-use super::{ADMIN, T0, fixture_id, id, new_id, seed_platform, seed_tenant, two_tenants};
+use super::{
+    ADMIN, ADMIN_SESSION, T0, count, fixture_id, id, must, new_id, seed_platform, seed_tenant, sqlstate, two_tenants,
+};
 
 /// `P2.4a` proof test:
 /// 1. At schema version 9, the 6-value `compliance_state` constraint accepts only the legacy 6 values and
@@ -1033,6 +1035,424 @@ fn mt_121_mt_122_mt_123_builtin_sync_monotonic_save_recompile_check_and_limit_al
         assert_eq!(lease_after, None);
 
         db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_127_df_65_compliance_matrix_rollups_staleness_and_x_sa_guards() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 4).await.expect("connect web");
+
+        let tenant1 = id(&fixture_id(1, 1));
+        let site1 = id(&fixture_id(1, 2));
+        let dev1 = id(&fixture_id(1, 6));
+        let tenant2 = id(&fixture_id(2, 1));
+        let site2 = id(&fixture_id(2, 2));
+        let dev2 = id(&fixture_id(2, 6));
+        let admin_id = id(ADMIN);
+        let admin_session = id(ADMIN_SESSION);
+
+        let sample_obs = || DefenderReportObservation {
+            running_mode: DefenderRunningMode::Active,
+            raw_running_mode: Some("Normal".to_owned()),
+            disable_antispyware_gpo: Some(false),
+            tamper_protected: Some(true),
+            tamper_protection_source: Some("Signatures".to_owned()),
+            signature_age_hours: Some(3),
+            signature_never_updated: false,
+            signature_version: Some("1.421.100.0".to_owned()),
+            product_version: Some("4.18.26110.10".to_owned()),
+            engine_version: Some("1.1.26110.10".to_owned()),
+            managed_defender_product_type: Some(0),
+            controlled_configuration_state: None,
+            security_center_available: Some(true),
+            registered_antivirus: Vec::new(),
+            unmanaged_asr_rules: BTreeMap::new(),
+            unlisted_exclusions: BTreeMap::new(),
+        };
+
+        // Save compiled policy on dev1 with custom drift_interval_minutes = 15 (33 min stale threshold).
+        let compiled_doc_15 = br#"{"families":{"defender":{"settings":{"drift_interval_minutes":{"value":15}}}}}"#;
+        let hash1 = [0x44u8; 32];
+        let scope1 = TenantScope::for_device(&db, &dev1).await.expect("scope1").expect("dev1");
+        let mut tx = scope1.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        let _ = tx.lock_device_for_recompile(&dev1).await.expect("lock dev1");
+        tx.save_compiled_policy(&SaveCompiledPolicyInput {
+            row_id: new_id(700),
+            device_id: dev1.clone(),
+            sha256: hash1,
+            document: compiled_doc_15,
+            unsupported_families: &[],
+            global_policy_version: 0,
+            builtin_policy_version: 1,
+            compiled_ms: T0,
+        })
+        .await
+        .expect("save compiled dev1");
+
+        // Commit a policy report with compliant + managed_elsewhere(group_policy) + not_enforced(server_opt_in).
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "realtime_protection".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::Compliant,
+                reason: None,
+                owner: None,
+                desired: Some(Value::Str("on".to_owned())),
+                actual: Some(Value::Str("on".to_owned())),
+                unmet_dependencies: Vec::new(),
+            },
+        );
+        settings.insert(
+            "cloud_block_level".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::ManagedElsewhere,
+                reason: None,
+                owner: Some(PolicyOwner::GroupPolicy),
+                desired: Some(Value::Str("high".to_owned())),
+                actual: Some(Value::Str("default".to_owned())),
+                unmet_dependencies: Vec::new(),
+            },
+        );
+        settings.insert(
+            "network_protection".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::NotEnforced,
+                reason: Some("server_opt_in".to_owned()),
+                owner: None,
+                desired: Some(Value::Str("audit".to_owned())),
+                actual: Some(Value::Str("off".to_owned())),
+                unmet_dependencies: Vec::new(),
+            },
+        );
+        let report1 = PolicyReport {
+            report_id: new_id(701),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(Sha256Hex(hash1)),
+            collected_at_ms: T0,
+            time_source: InventoryTimeSource::ServerEstimate,
+            defender: Some(sample_obs()),
+            settings,
+        };
+        let ids1 = [new_id(702), new_id(703), new_id(704)];
+        let outcome = tx
+            .commit_policy_report(&CommitPolicyReportInput {
+                report_row_id: new_id(705),
+                device_id: dev1.clone(),
+                report: &report1,
+                compliance_row_ids: &ids1,
+                received_at_ms: T0,
+            })
+            .await
+            .expect("commit report1");
+        assert!(matches!(outcome, CommitPolicyReportOutcome::Accepted { sequence: 2, .. }), "got {outcome:?}");
+        tx.commit().await.expect("commit dev1");
+
+        // Verify drift_interval_minutes = 15 and all pre-aggregated counts stored cleanly.
+        let mut rtx = scope1.begin_read(&db).await.expect("read");
+        let detail = rtx.device_defender_compliance_detail(&dev1).await.expect("detail").expect("found");
+        assert_eq!(detail.drift_interval_minutes, 15);
+        let m = detail.report_metrics.expect("metrics");
+        assert_eq!(m.settings_total, 3);
+        assert_eq!(m.df56_counts.compliant, 1);
+        assert_eq!(m.df56_counts.managed_elsewhere, 1);
+        assert_eq!(m.df56_counts.not_enforced, 1);
+        assert!(!m.has_blocking_not_enforced);
+        assert!(!m.has_observation_only);
+        assert_eq!(m.owners, vec![PolicyOwner::GroupPolicy]);
+        assert_eq!(m.differing_count, 2);
+
+        // At T0 + 33m - 1ms (1_979_999 ms): dev1 is fresh (`failing` due to managed_elsewhere); at T0 + 33m: `stale`.
+        let sum_fresh = rtx.defender_compliance_summary(T0 + 1_979_999, None, false).await.expect("sum").expect("some");
+        assert_eq!(sum_fresh.totals.total_devices, 1);
+        assert_eq!(sum_fresh.totals.failing, 1);
+        assert_eq!(sum_fresh.totals.stale, 0);
+        assert_eq!(sum_fresh.totals.df56.managed_elsewhere, 1);
+
+        let sum_stale = rtx.defender_compliance_summary(T0 + 1_980_000, None, false).await.expect("sum").expect("some");
+        assert_eq!(sum_stale.totals.total_devices, 1);
+        assert_eq!(sum_stale.totals.failing, 0);
+        assert_eq!(sum_stale.totals.stale, 1);
+        assert_eq!(sum_stale.totals.df56.managed_elsewhere, 0, "stale devices excluded from current DF-56 counts");
+
+        // Foreign site_id returns None.
+        assert!(rtx.defender_compliance_summary(T0, Some(&site2), false).await.expect("foreign site").is_none());
+        drop(rtx);
+
+        // Non-super_admin calling x_sa_* directly gets 42501.
+        let non_sa = id(&fixture_id(1, 0x05));
+        let mut web = sqlx::postgres::PgConnection::connect(&database.web_url()).await.expect("web conn");
+        let denied = sqlx::query("SELECT * FROM app.x_sa_defender_compliance_summary($1::uuid, now(), NULL, NULL)")
+            .bind(non_sa.as_str())
+            .fetch_all(&mut web)
+            .await
+            .expect_err("non-super_admin must be denied");
+        assert_eq!(sqlstate(&denied), "42501");
+
+        // Invalid enum / empty array validation.
+        let bad_status = sqlx::query(
+            "SELECT * FROM app.x_sa_defender_compliance_devices($1::uuid, now(), NULL, NULL, 'bogus', NULL, NULL, NULL, NULL, 10)",
+        )
+        .bind(admin_id.as_str())
+        .fetch_all(&mut web)
+        .await
+        .expect_err("bad status");
+        assert_eq!(sqlstate(&bad_status), "22023");
+
+        let empty_diffs =
+            sqlx::query("SELECT * FROM app.x_sa_defender_compliance_diffs($1::uuid, '{}'::uuid[], '{}'::uuid[])")
+                .bind(admin_id.as_str())
+                .fetch_all(&mut web)
+                .await
+                .expect("empty array returns 0 rows");
+        assert!(empty_diffs.is_empty());
+        web.close().await.expect("close web");
+
+        // super_admin P0002 (unknown tenant) returns Ok(None) and writes ZERO super_admin.view audit entries (MT-94).
+        let mut ptx = crate::PlatformTx::begin(&db).await.expect("ptx");
+        let locked = ptx.lock_actor(&admin_id, &admin_session).await.expect("lock actor").expect("session");
+        let view = crate::SuperAdminView::from_locked_session(&locked).expect("sa view");
+        let missing = ptx
+            .sa_defender_compliance_matrix(
+                &view,
+                &crate::cross_tenant::SaComplianceMatrixQuery {
+                    tenant_id: Some(&new_id(999)),
+                    limit: 100,
+                    ..Default::default()
+                },
+                T0 + 1_000,
+            )
+            .await
+            .expect("p0002 -> None");
+        assert!(missing.is_none());
+        ptx.commit().await.expect("commit empty");
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.platform_audit_events WHERE action = 'super_admin.view'").await,
+            0,
+            "404 scope check must write zero super_admin.view audit entries"
+        );
+
+        // Valid super_admin fleet call sees both tenants (dev1 failing; dev2 seeded report is stale against fixture compiled policy) and writes 1 super_admin.view.
+        let mut ptx = crate::PlatformTx::begin(&db).await.expect("ptx");
+        let locked = ptx.lock_actor(&admin_id, &admin_session).await.expect("lock actor").expect("session");
+        let view = crate::SuperAdminView::from_locked_session(&locked).expect("sa view");
+        let matrix = ptx
+            .sa_defender_compliance_matrix(
+                &view,
+                &crate::cross_tenant::SaComplianceMatrixQuery { limit: 100, ..Default::default() },
+                T0 + 1_000,
+            )
+            .await
+            .expect("matrix")
+            .expect("some");
+        ptx.commit().await.expect("commit matrix");
+        assert_eq!(matrix.summary.totals.total_devices, 2);
+        assert_eq!(matrix.summary.totals.failing, 1);
+        assert_eq!(matrix.summary.totals.stale + matrix.summary.totals.unknown, 1);
+        assert_eq!(matrix.devices.len(), 2);
+        assert_eq!(matrix.diffs.len(), 2, "only the 2 non-compliant/non-applicable settings on dev1");
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.platform_audit_events WHERE action = 'super_admin.view'").await,
+            1
+        );
+
+        // Empty-cache report resets all 14 pre-aggregated columns cleanly (`ON CONFLICT DO UPDATE`, MT-127.1).
+        let empty_report = PolicyReport {
+            report_id: new_id(710),
+            sequence: 3,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: None,
+            collected_at_ms: T0 + 2_000,
+            time_source: InventoryTimeSource::ServerEstimate,
+            defender: Some(sample_obs()),
+            settings: BTreeMap::new(),
+        };
+        let mut tx = scope1.begin(&db).await.expect("tx empty");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        tx.commit_policy_report(&CommitPolicyReportInput {
+            report_row_id: new_id(711),
+            device_id: dev1.clone(),
+            report: &empty_report,
+            compliance_row_ids: &[],
+            received_at_ms: T0 + 2_000,
+        })
+        .await
+        .expect("commit empty report");
+        tx.commit().await.expect("commit");
+        let mut rtx = scope1.begin_read(&db).await.expect("read after empty");
+        let d_after = rtx.device_defender_compliance_detail(&dev1).await.expect("detail").expect("some");
+        let m_after = d_after.report_metrics.expect("metrics");
+        assert_eq!(m_after.settings_total, 0);
+        assert_eq!(m_after.differing_count, 0);
+        assert!(m_after.owners.is_empty());
+        assert_eq!(
+            rtx.defender_compliance_summary(T0 + 3_000, Some(&site1), false)
+                .await
+                .expect("sum")
+                .expect("some")
+                .totals
+                .unknown,
+            1
+        );
+        drop(rtx);
+
+        let _ = (tenant1, tenant2, dev2);
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_129_compliance_matrix_query_plans_at_2500_devices() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        let admin_id = id(ADMIN);
+
+        // Seed 1 super_admin, 5 tenants × 5 sites = 25 sites, 2,500 devices, 2,500 compiled_policies,
+        // 2,300 device_policy_reports (200 unknown), and 2,300 * 41 = 94,300 app.compliance rows!
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
+                 VALUES ('{admin_id}', 'sa@example.test', 'Admin', true, '2027-01-15T08:00:00Z');
+                 INSERT INTO app.tenants (id, name, created_at)
+                 SELECT ('10000000-0000-4000-8000-' || lpad(to_hex(t), 12, '0'))::uuid,
+                        'Tenant ' || t, '2027-01-15T08:00:00Z'
+                 FROM generate_series(1, 5) AS t;
+                 INSERT INTO app.sites (id, tenant_id, name, created_at)
+                 SELECT ('20000000-0000-4000-8000-' || lpad(to_hex((t - 1) * 5 + s), 12, '0'))::uuid,
+                        ('10000000-0000-4000-8000-' || lpad(to_hex(t), 12, '0'))::uuid,
+                        'Site ' || t || '-' || s, '2027-01-15T08:00:00Z'
+                 FROM generate_series(1, 5) AS t, generate_series(1, 5) AS s;
+                 INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, hostname, os_family, arch, agent_version, ring, connected, presence_epoch, last_seen_at)
+                 SELECT ('30000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
+                        ('10000000-0000-4000-8000-' || lpad(to_hex(((n - 1) % 5) + 1), 12, '0'))::uuid,
+                        ('20000000-0000-4000-8000-' || lpad(to_hex((((n - 1) % 5) * 5) + (((n - 1) / 5) % 5) + 1), 12, '0'))::uuid,
+                        '2027-01-15T08:00:00Z',
+                        'ws-' || lpad(n::text, 4, '0'),
+                        'windows', 'x86_64', '0.1.0', 'standard',
+                        true, (SELECT presence_epoch FROM app.platform_state WHERE singleton), '2027-01-15T09:00:00Z'
+                 FROM generate_series(1, 2500) AS n;
+                 INSERT INTO app.compiled_policies (id, tenant_id, device_id, version, sha256, document, global_policy_version, builtin_policy_version, compiled_at, drift_interval_minutes)
+                 SELECT ('40000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
+                        d.tenant_id, d.id, 1, decode(repeat('aa', 32), 'hex'), '{{}}'::bytea, 0, 1, '2027-01-15T08:00:00Z', 30
+                 FROM app.devices AS d
+                 JOIN generate_series(1, 2500) AS n ON d.id = ('30000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid;
+                 INSERT INTO app.device_policy_reports
+                     (id, tenant_id, device_id, family, report_id, sequence, schema_version, policy_sha256, summary,
+                      collected_at, time_source, received_at, settings_total,
+                      cnt_not_applicable, cnt_not_enforced, cnt_defender_off, cnt_managed_elsewhere,
+                      cnt_not_auditable, cnt_error, cnt_compliant, cnt_repaired, cnt_drift,
+                      has_blocking_not_enforced, has_observation_only, owners, differing_count)
+                 SELECT ('50000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
+                        d.tenant_id, d.id, 'defender',
+                        ('60000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
+                        1, '1.0', decode(repeat('aa', 32), 'hex'),
+                        '{{\"running_mode\":\"active\",\"tamper_protected\":true,\"signature_age_hours\":4,\"signature_never_updated\":false}}'::jsonb,
+                        CASE WHEN n % 10 = 0 THEN '2027-01-15T07:00:00Z'::timestamptz ELSE '2027-01-15T08:55:00Z'::timestamptz END,
+                        'server_estimate',
+                        CASE WHEN n % 10 = 0 THEN '2027-01-15T07:00:00Z'::timestamptz ELSE '2027-01-15T08:55:00Z'::timestamptz END,
+                        41,
+                        2, 0,
+                        CASE WHEN n % 20 = 1 THEN 1 ELSE 0 END,
+                        CASE WHEN n % 20 = 2 THEN 1 ELSE 0 END,
+                        0, 0,
+                        CASE WHEN n % 20 IN (1, 2, 3) THEN 38 ELSE 39 END,
+                        0,
+                        CASE WHEN n % 20 = 3 THEN 1 ELSE 0 END,
+                        false, false,
+                        CASE WHEN n % 20 = 2 THEN ARRAY['group_policy']::text[] ELSE '{{}}'::text[] END,
+                        CASE WHEN n % 20 IN (1, 2, 3) THEN 1 ELSE 0 END
+                 FROM app.devices AS d
+                 JOIN generate_series(1, 2300) AS n ON d.id = ('30000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid;
+                 INSERT INTO app.compliance (id, tenant_id, device_id, family, setting, state, owner, desired, actual, reported_at)
+                 SELECT md5(d.id::text || ':' || k)::uuid,
+                        d.tenant_id, d.id, 'defender', 'setting_' || lpad(k::text, 2, '0'),
+                        CASE
+                            WHEN k <= 2 THEN 'not_applicable'
+                            WHEN k = 3 AND n % 20 = 1 THEN 'defender_off'
+                            WHEN k = 3 AND n % 20 = 2 THEN 'managed_elsewhere'
+                            WHEN k = 3 AND n % 20 = 3 THEN 'drift'
+                            ELSE 'compliant'
+                        END,
+                        CASE WHEN k = 3 AND n % 20 = 2 THEN 'group_policy' ELSE NULL END,
+                        '\"on\"'::jsonb,
+                        CASE WHEN k = 3 AND n % 20 IN (1, 2, 3) THEN '\"off\"'::jsonb ELSE '\"on\"'::jsonb END,
+                        '2027-01-15T08:55:00Z'::timestamptz
+                 FROM app.devices AS d
+                 JOIN generate_series(1, 2300) AS n ON d.id = ('30000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid
+                 CROSS JOIN generate_series(1, 41) AS k;
+                 ANALYZE app.tenants, app.sites, app.devices, app.compiled_policies, app.device_policy_reports, app.compliance;"
+            ),
+        )
+        .await;
+
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.devices").await, 2500);
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.compliance").await, 94_300);
+
+        let mut web = sqlx::postgres::PgConnection::connect(&database.web_url()).await.expect("web conn");
+
+        let summary_start = std::time::Instant::now();
+        let summary_rows = sqlx::query(
+            "SELECT * FROM app.x_sa_defender_compliance_summary($1::uuid, '2027-01-15T09:00:00Z'::timestamptz, NULL, NULL)",
+        )
+        .bind(admin_id.as_str())
+        .fetch_all(&mut web)
+        .await
+        .expect("summary");
+        let summary_ms = summary_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(summary_rows.len(), 26, "1 total row + 25 site rows");
+
+        let dev_start = std::time::Instant::now();
+        let dev_rows = sqlx::query(
+            "SELECT * FROM app.x_sa_defender_compliance_devices($1::uuid, '2027-01-15T09:00:00Z'::timestamptz, NULL, NULL, 'failing', NULL, NULL, NULL, NULL, 100)",
+        )
+        .bind(admin_id.as_str())
+        .fetch_all(&mut web)
+        .await
+        .expect("devices");
+        let dev_ms = dev_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(dev_rows.len(), 100);
+
+        // Verify EXPLAIN (ANALYZE, BUFFERS) on the diffs query uses `compliance_tenant_device_differing`.
+        let explain_diffs: Vec<(String,)> = sqlx::query_as(
+            "EXPLAIN (ANALYZE, BUFFERS)
+             SELECT c.tenant_id, c.device_id, c.setting, c.state, c.reason, c.owner, c.desired::text, c.actual::text, c.unmet_dependencies::text
+             FROM app.devices AS d
+             JOIN app.compliance AS c
+               ON c.tenant_id = d.tenant_id AND c.device_id = d.id
+              AND c.family = 'defender' AND c.state NOT IN ('compliant', 'not_applicable')
+             WHERE d.tenant_id = '10000000-0000-4000-8000-000000000001'::uuid
+               AND d.id = ANY(ARRAY[
+                   '30000000-0000-4000-8000-000000000001'::uuid,
+                   '30000000-0000-4000-8000-000000000006'::uuid,
+                   '30000000-0000-4000-8000-00000000000b'::uuid
+               ])
+             ORDER BY c.device_id ASC, c.setting ASC",
+        )
+        .fetch_all(&mut admin)
+        .await
+        .expect("explain diffs");
+        let plan_text: String = explain_diffs.into_iter().map(|(line,)| line).collect::<Vec<_>>().join("\n");
+        eprintln!(
+            "MT-129 2,500-device timings: summary={summary_ms:.2} ms, failing_page_100={dev_ms:.2} ms\nDiffs plan:\n{plan_text}"
+        );
+        assert!(
+            plan_text.contains("compliance_tenant_device_differing"),
+            "diffs query must use partial index compliance_tenant_device_differing:\n{plan_text}"
+        );
+        assert!(summary_ms < 5000.0, "summary query took {summary_ms:.2} ms");
+        assert!(dev_ms < 5000.0, "device page query took {dev_ms:.2} ms");
+
+        web.close().await.expect("close web");
         database.destroy().await;
     });
 }

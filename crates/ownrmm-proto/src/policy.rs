@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::api::DeviceRing;
 use crate::channel::{PolicyRefusal, PolicySet};
 use crate::encoding::{Bytes, Id, Sha256Hex, is_name, require};
@@ -961,17 +963,23 @@ pub fn asr_rule_by_guid(guid: &str) -> Option<&'static AsrRuleSpec> {
 }
 
 /// Which Defender exclusion set an entry belongs to (`DF-30`, `PR-170`, `PR-173`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub enum ExclusionKind {
     /// `exclusion_paths`.
+    #[serde(rename = "exclusion_paths")]
     Path,
     /// `exclusion_extensions`.
+    #[serde(rename = "exclusion_extensions")]
     Extension,
     /// `exclusion_processes`.
+    #[serde(rename = "exclusion_processes")]
     Process,
     /// `exclusion_ip_addresses`.
+    #[serde(rename = "exclusion_ip_addresses")]
     IpAddress,
     /// `asr_exclusions` or `asr_rule_exclusions`.
+    #[serde(rename = "asr_exclusions")]
     AsrPath,
 }
 

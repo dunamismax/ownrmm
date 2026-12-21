@@ -3187,3 +3187,561 @@ policy: GlobalPolicyInfo,
  * Whether this change weakened Defender (`MT-63`).
  */
 weakened: boolean, };
+
+export type ExclusionKind = "exclusion_paths" | "exclusion_extensions" | "exclusion_processes" | "exclusion_ip_addresses" | "asr_exclusions";
+
+export type ComplianceState = "not_applicable" | "not_enforced" | "defender_off" | "managed_elsewhere" | "not_auditable" | "error" | "compliant" | "repaired" | "drift";
+
+export type PolicyOwner = "other_antivirus" | "controlled_configuration" | "group_policy" | "tamper_protection" | "mdm" | "unknown";
+
+export type DefenderRunningMode = "active" | "passive" | "off";
+
+export type AntivirusRegistrationState = "on" | "off" | "snoozed" | "expired";
+
+export type RegisteredAntivirus = { 
+/**
+ * Display name reported by Security Center: 1..=128 bytes, no control chars.
+ */
+name: string, 
+/**
+ * Protection state (`DF-48`).
+ */
+state: AntivirusRegistrationState, 
+/**
+ * Whether WSC reports its definitions as up to date, if known.
+ */
+signatures_up_to_date: boolean | null, };
+
+export type UnlistedExclusionEntry = { 
+/**
+ * Unlisted exclusion string, truncated on a UTF-8 char boundary to at most 1,024 bytes, no NUL.
+ */
+value: string, 
+/**
+ * Authority that wrote the exclusion, if known (`DF-59`).
+ */
+owner: PolicyOwner | null, };
+
+export type UnlistedExclusionBucket = { 
+/**
+ * True count of unlisted exclusions of this kind observed on the machine (`1..=2^53-1`).
+ */
+total_count: number, 
+/**
+ * Up to 64 sampled entries (`0..=64` allowed when frame budget leaves room for `total_count` only).
+ */
+entries: Array<UnlistedExclusionEntry>, };
+
+export type DefenderReportObservation = { 
+/**
+ * Classified Defender running mode (`DF-12`).
+ */
+running_mode: DefenderRunningMode, 
+/**
+ * Raw `AMRunningMode` string when reported (`DF-12`).
+ */
+raw_running_mode: string | null, 
+/**
+ * Whether `DisableAntiSpyware` exists under Group Policy (`DF-46`).
+ */
+disable_antispyware_gpo: boolean | null, 
+/**
+ * `IsTamperProtected` (`None` means unknown, `DF-13`).
+ */
+tamper_protected: boolean | null, 
+/**
+ * `TamperProtectionSource` (`DF-13`).
+ */
+tamper_protection_source: string | null, 
+/**
+ * Whole UTC hours since last signature update (`None` when unknown or `signature_never_updated == true`, `DF-14`).
+ */
+signature_age_hours: number | null, 
+/**
+ * `true` when `AntivirusSignatureLastUpdated` is null or age is `65535` (`DF-14`).
+ */
+signature_never_updated: boolean, 
+/**
+ * `AntivirusSignatureVersion` (`DF-57`).
+ */
+signature_version: string | null, 
+/**
+ * `AMProductVersion` (`DF-57`).
+ */
+product_version: string | null, 
+/**
+ * `AMEngineVersion` (`DF-57`).
+ */
+engine_version: string | null, 
+/**
+ * `ManagedDefenderProductType` (`DF-57`, section 3).
+ */
+managed_defender_product_type: number | null, 
+/**
+ * `ControlledConfigurationState` (`DF-57`, section 3).
+ */
+controlled_configuration_state: string | null, 
+/**
+ * Whether Windows Security Center could be read (`DF-48`).
+ */
+security_center_available: boolean | null, 
+/**
+ * Registered antivirus products (`DF-48`, at most 32).
+ */
+registered_antivirus: Array<RegisteredAntivirus>, 
+/**
+ * Extra ASR rule GUIDs present on the machine outside the managed catalog (`DF-26`, at most 64).
+ */
+unmanaged_asr_rules: Record<string, string>, 
+/**
+ * Unlisted exclusions grouped by kind (`DF-59`, `DF-62`).
+ */
+unlisted_exclusions: Partial<Record<ExclusionKind, UnlistedExclusionBucket>>, };
+
+export type ComplianceStatus = "compliant" | "drifting" | "failing" | "not_applicable" | "stale" | "unknown";
+
+export type ComplianceStaleReason = "receipt_expired" | "ambiguous_observation_time" | "observation_expired" | "policy_superseded";
+
+export type ComplianceUnknownReason = "never_reported" | "no_policy_applied";
+
+export type Df56Counts = { 
+/**
+ * `not_applicable` (`DF-2`, `DF-7`, `DF-24`, `DF-29`).
+ */
+not_applicable: number, 
+/**
+ * `not_enforced` (`DF-19`, `DF-22`, `DF-60`, `DF-64`).
+ */
+not_enforced: number, 
+/**
+ * `defender_off` (`DF-46`).
+ */
+defender_off: number, 
+/**
+ * `managed_elsewhere` (`DF-39`, `DF-42`).
+ */
+managed_elsewhere: number, 
+/**
+ * `not_auditable` (`DF-36`).
+ */
+not_auditable: number, 
+/**
+ * `error` (`DF-10`, `DF-16`).
+ */
+error: number, 
+/**
+ * `compliant` (`DF-56`, `DF-61`).
+ */
+compliant: number, 
+/**
+ * `repaired` (`DF-53`, `DF-56`).
+ */
+repaired: number, 
+/**
+ * `drift` (`DF-56`).
+ */
+drift: number, };
+
+export type ComplianceRollupCounts = { 
+/**
+ * Total devices in this scope (`compliant + drifting + failing + not_applicable + stale + unknown`).
+ */
+total_devices: number, 
+/**
+ * Devices currently compliant with their compiled policy.
+ */
+compliant: number, 
+/**
+ * Devices currently drifting (`drift` or `repaired` with no `failing` setting).
+ */
+drifting: number, 
+/**
+ * Devices currently failing (`defender_off`, `error`, `not_auditable`, `managed_elsewhere`, or blocking `not_enforced`).
+ */
+failing: number, 
+/**
+ * Devices currently not applicable (all non-applicable or `observation_only` with no failing/drifting setting).
+ */
+not_applicable: number, 
+/**
+ * Devices with an existing Defender report that is stale under `Q-50` / `DF-65`.
+ */
+stale: number, 
+/**
+ * Devices with no Defender compliance report or an empty/unapplied report (`DF-55`, `DF-65`).
+ */
+unknown: number, 
+/**
+ * Current (non-stale) device counts for each of the nine `DF-56` states (`DF-65.3`).
+ */
+df56: Df56Counts, };
+
+export type ComplianceTenantSummary = { 
+/**
+ * Tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Aggregated device compliance counts for this tenant.
+ */
+counts: ComplianceRollupCounts, };
+
+export type ComplianceSiteSummary = { 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Site identifier.
+ */
+site_id: string, 
+/**
+ * Site display name.
+ */
+site_name: string, 
+/**
+ * Aggregated device compliance counts for this site.
+ */
+counts: ComplianceRollupCounts, };
+
+export type ComplianceSettingDiff = { 
+/**
+ * Canonical Defender setting key (e.g. `"realtime_protection"` or `"asr_rules.<guid>"`).
+ */
+setting: string, 
+/**
+ * Reported `DF-56` compliance state.
+ */
+state: ComplianceState, 
+/**
+ * Machine-readable reason (`not_enforced`, `not_auditable`, `error`, optional on `defender_off`/`drift`).
+ */
+reason: string | null, 
+/**
+ * Controlling authority (`DF-39`, present iff `state == ManagedElsewhere`).
+ */
+owner: PolicyOwner | null, 
+/**
+ * Desired policy value reported for this setting, if any.
+ */
+desired: unknown, 
+/**
+ * Actual value observed on the device (or pre-repair value for `repaired`), if any.
+ */
+actual: unknown, 
+/**
+ * Unmet dependency codes reported beside this setting (`DF-18`, `DF-23`, `DF-27`).
+ */
+unmet_dependencies: Array<string>, };
+
+export type ComplianceDeviceSummary = { 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant name.
+ */
+tenant_name: string, 
+/**
+ * Device's current site identifier.
+ */
+site_id: string, 
+/**
+ * Device's current site name.
+ */
+site_name: string, 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Endpoint-reported hostname, if known (untrusted text, `PR-66`).
+ */
+hostname: string | null, 
+/**
+ * Device's update ring.
+ */
+ring: DeviceRing, 
+/**
+ * Whether the agent channel is connected now (heartbeats/presence, distinct from Defender report freshness).
+ */
+connected: boolean, 
+/**
+ * Server timestamp of the last agent heartbeat/activity, if any.
+ */
+last_seen_ms: number | null, 
+/**
+ * Revocation timestamp if revoked (`null` for active devices; non-null on archived tenant inspection).
+ */
+revoked_ms: number | null, 
+/**
+ * Computed 6-bucket compliance status at `evaluated_at_ms` (`DF-65`).
+ */
+status: ComplianceStatus, 
+/**
+ * Present iff `status == Stale` (`Q-50`, `DF-65`).
+ */
+stale_reason: ComplianceStaleReason | null, 
+/**
+ * Present iff `status == Unknown` (`DF-55`, `DF-65`).
+ */
+unknown_reason: ComplianceUnknownReason | null, 
+/**
+ * Effective `drift_interval_minutes` (`15..=60`, default `30`) governing `stale_after_ms`.
+ */
+drift_interval_minutes: number, 
+/**
+ * Exact `Q-50` staleness threshold in milliseconds (`drift_interval_minutes * 132_000`).
+ */
+stale_after_ms: number, 
+/**
+ * Server receipt timestamp (ms) of the last Defender `policy.report`, if any.
+ */
+last_observation_received_ms: number | null, 
+/**
+ * Agent observation timestamp (ms) of the last Defender `policy.report`, if any.
+ */
+last_observation_collected_ms: number | null, 
+/**
+ * Time source reported by the agent for `last_observation_collected_ms`.
+ */
+last_observation_time_source: InventoryTimeSource | null, 
+/**
+ * Whether the latest report's `policy_sha256` equals the device's current `compiled_policies.sha256`.
+ */
+policy_sha256_matches: boolean, 
+/**
+ * Last reported Defender running mode (`DF-12`), if known.
+ */
+defender_running_mode: DefenderRunningMode | null, 
+/**
+ * Last reported `IsTamperProtected` (`DF-13`), if known.
+ */
+tamper_protected: boolean | null, 
+/**
+ * Last reported `TamperProtectionSource` (`DF-13`), if known.
+ */
+tamper_protection_source: string | null, 
+/**
+ * Last reported signature age in whole UTC hours (`DF-14`), if known.
+ */
+signature_age_hours: number | null, 
+/**
+ * Whether Defender reported signatures were never updated (`DF-14`).
+ */
+signature_never_updated: boolean, 
+/**
+ * Per-`DF-56`-state setting counts from the latest Defender report.
+ */
+df56_counts: Df56Counts, 
+/**
+ * Sorted distinct `DF-39` authorities currently owning one or more settings on this device.
+ */
+owners: Array<PolicyOwner>, 
+/**
+ * Number of settings with `state NOT IN ('compliant', 'not_applicable')` in the latest report.
+ */
+differing_count: number, 
+/**
+ * Field-by-field desired vs actual diffs for non-compliant/non-applicable settings on this device.
+ */
+differing_fields: Array<ComplianceSettingDiff>, };
+
+export type DefenderComplianceMatrixResponse = { 
+/**
+ * Server wall-clock timestamp (ms) at which freshness and staleness were evaluated (`MT-128`).
+ */
+evaluated_at_ms: number, 
+/**
+ * Exact compliance counts across all devices in the `(tenant_id, site_id)` scope.
+ */
+totals: ComplianceRollupCounts, 
+/**
+ * Per-tenant compliance rollups across authorized tenants in scope (derived from returned sites).
+ */
+tenants: Array<ComplianceTenantSummary>, 
+/**
+ * Per-site compliance rollups across authorized sites in scope (capped at `compliance_summary_sites_max`).
+ */
+sites: Array<ComplianceSiteSummary>, 
+/**
+ * `true` if more than `compliance_summary_sites_max` sites exist in scope (`totals` remains exact).
+ */
+sites_truncated: boolean, 
+/**
+ * One paginated slice of devices matching all active filters, ordered by `device_id ASC`.
+ */
+devices: Array<ComplianceDeviceSummary>, 
+/**
+ * Keyset cursor (`device_id`) to pass as `after=` for the next page, or `null` at end.
+ */
+next_cursor: string | null, };
+
+export type DeviceComplianceSettingDetail = { 
+/**
+ * Canonical Defender setting key.
+ */
+setting: string, 
+/**
+ * Reported `DF-56` compliance state.
+ */
+state: ComplianceState, 
+/**
+ * Machine-readable reason, if any.
+ */
+reason: string | null, 
+/**
+ * Controlling authority (`DF-39`, present iff `state == ManagedElsewhere`).
+ */
+owner: PolicyOwner | null, 
+/**
+ * Desired policy value reported for this setting, if any.
+ */
+desired: unknown, 
+/**
+ * Actual value observed on the device (or pre-repair value for `repaired`), if any.
+ */
+actual: unknown, 
+/**
+ * Unmet dependency codes reported beside this setting (`DF-18`, `DF-23`, `DF-27`).
+ */
+unmet_dependencies: Array<string>, 
+/**
+ * Observation timestamp (ms) stored on this setting row, if any.
+ */
+collected_ms: number | null, 
+/**
+ * Time source stored on this setting row, if any.
+ */
+time_source: InventoryTimeSource | null, 
+/**
+ * Server receipt timestamp (ms) stored on this setting row.
+ */
+reported_ms: number, };
+
+export type DeviceDefenderComplianceDetail = { 
+/**
+ * Server wall-clock timestamp (ms) at which freshness and staleness were evaluated (`MT-128`).
+ */
+evaluated_at_ms: number, 
+/**
+ * Owning tenant identifier.
+ */
+tenant_id: string, 
+/**
+ * Owning tenant display name.
+ */
+tenant_name: string, 
+/**
+ * Device's current site identifier.
+ */
+site_id: string, 
+/**
+ * Device's current site display name.
+ */
+site_name: string, 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Endpoint-reported hostname, if known (untrusted text, `PR-66`).
+ */
+hostname: string | null, 
+/**
+ * Device's update ring.
+ */
+ring: DeviceRing, 
+/**
+ * Whether the agent channel is connected now.
+ */
+connected: boolean, 
+/**
+ * Server timestamp of the last agent heartbeat/activity, if any.
+ */
+last_seen_ms: number | null, 
+/**
+ * Revocation timestamp if revoked (`null` for active devices).
+ */
+revoked_ms: number | null, 
+/**
+ * Computed 6-bucket compliance status at `evaluated_at_ms` (`DF-65`).
+ */
+status: ComplianceStatus, 
+/**
+ * Present iff `status == Stale` (`Q-50`, `DF-65`).
+ */
+stale_reason: ComplianceStaleReason | null, 
+/**
+ * Present iff `status == Unknown` (`DF-55`, `DF-65`).
+ */
+unknown_reason: ComplianceUnknownReason | null, 
+/**
+ * Effective `drift_interval_minutes` (`15..=60`, default `30`) governing `stale_after_ms`.
+ */
+drift_interval_minutes: number, 
+/**
+ * Exact `Q-50` staleness threshold in milliseconds (`drift_interval_minutes * 132_000`).
+ */
+stale_after_ms: number, 
+/**
+ * Lowercase hex SHA-256 of the device's current `compiled_policies.sha256`, if compiled.
+ */
+compiled_policy_sha256: string | null, 
+/**
+ * Monotonic sequence number of the latest Defender `policy.report`, if any.
+ */
+report_sequence: number | null, 
+/**
+ * Schema version of the latest Defender `policy.report`, if any.
+ */
+report_schema_version: string | null, 
+/**
+ * Lowercase hex SHA-256 of the policy evaluated by the latest report, if any.
+ */
+report_policy_sha256: string | null, 
+/**
+ * Whether `report_policy_sha256` equals `compiled_policy_sha256`.
+ */
+policy_sha256_matches: boolean, 
+/**
+ * Server receipt timestamp (ms) of the latest Defender report, if any.
+ */
+last_observation_received_ms: number | null, 
+/**
+ * Agent observation timestamp (ms) of the latest Defender report, if any.
+ */
+last_observation_collected_ms: number | null, 
+/**
+ * Time source reported by the agent for `last_observation_collected_ms`.
+ */
+last_observation_time_source: InventoryTimeSource | null, 
+/**
+ * Full Defender family observation (`DF-57`), if a report exists.
+ */
+observation: DefenderReportObservation | null, 
+/**
+ * Per-`DF-56`-state setting counts for this device.
+ */
+df56_counts: Df56Counts, 
+/**
+ * Sorted distinct `DF-39` authorities currently owning one or more settings on this device.
+ */
+owners: Array<PolicyOwner>, 
+/**
+ * Number of settings with `state NOT IN ('compliant', 'not_applicable')`.
+ */
+differing_count: number, 
+/**
+ * All stored `DF-56` setting rows ordered by `setting ASC`.
+ */
+settings: Array<DeviceComplianceSettingDetail>, };

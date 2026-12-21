@@ -1,0 +1,256 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tenant_id AS \"tenant_id!\",\n                      tenant_name AS \"tenant_name!\",\n                      site_id AS \"site_id!\",\n                      site_name AS \"site_name!\",\n                      device_id AS \"device_id!\",\n                      hostname,\n                      ring AS \"ring!\",\n                      connected AS \"connected!\",\n                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms,\n                      status AS \"status!\",\n                      stale_reason,\n                      unknown_reason,\n                      drift_interval_minutes AS \"drift_interval_minutes!\",\n                      (extract(epoch FROM collected_at) * 1000)::bigint AS collected_ms,\n                      (extract(epoch FROM received_at) * 1000)::bigint AS received_ms,\n                      time_source,\n                      policy_sha256_matches AS \"policy_sha256_matches!\",\n                      running_mode,\n                      tamper_protected,\n                      tamper_protection_source,\n                      signature_age_hours,\n                      signature_never_updated AS \"signature_never_updated!\",\n                      cnt_not_applicable AS \"cnt_not_applicable!\",\n                      cnt_not_enforced AS \"cnt_not_enforced!\",\n                      cnt_defender_off AS \"cnt_defender_off!\",\n                      cnt_managed_elsewhere AS \"cnt_managed_elsewhere!\",\n                      cnt_not_auditable AS \"cnt_not_auditable!\",\n                      cnt_error AS \"cnt_error!\",\n                      cnt_compliant AS \"cnt_compliant!\",\n                      cnt_repaired AS \"cnt_repaired!\",\n                      cnt_drift AS \"cnt_drift!\",\n                      owners AS \"owners!\",\n                      differing_count AS \"differing_count!\"\n               FROM app.x_sa_defender_compliance_devices(\n                   $1,\n                   timezone('UTC', 'epoch'::timestamp\n                       + make_interval(days => ($2::bigint / 86400000)::integer)\n                       + ($2::bigint % 86400000) * interval '1 millisecond'),\n                   $3, $4, $5, $6, $7, $8, $9, $10\n               )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "site_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "site_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "device_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "ring!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_seen_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "stale_reason",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "unknown_reason",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "drift_interval_minutes!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "collected_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "received_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "time_source",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "policy_sha256_matches!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "running_mode",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "tamper_protected",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "tamper_protection_source",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "signature_age_hours",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "signature_never_updated!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "cnt_not_applicable!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "cnt_not_enforced!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "cnt_defender_off!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "cnt_managed_elsewhere!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 26,
+        "name": "cnt_not_auditable!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "cnt_error!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 28,
+        "name": "cnt_compliant!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 29,
+        "name": "cnt_repaired!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 30,
+        "name": "cnt_drift!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 31,
+        "name": "owners!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 32,
+        "name": "differing_count!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ba87415ccbab4a1f0d15c1e16e973b8f61e67eef68269e3e6a25c43afeb5a056"
+}

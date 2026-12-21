@@ -5,14 +5,17 @@
 //! All queries are literal SQL compiled against PostgreSQL 18 via `sqlx`, scoped strictly by `tenant_id`
 //! inside [`TenantTx`], and enforce `MT-114` row lock order through [`crate::authority::Held`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{PolicyAck, PolicyRefusal};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
-use ownrmm_proto::policy::DEFENDER_FAMILY;
+use ownrmm_proto::limits::POLICY_BYTES;
+use ownrmm_proto::policy::{
+    DEFENDER_FAMILY, DRIFT_INTERVAL_BUILTIN_MINUTES, DRIFT_INTERVAL_MAX_MINUTES, DRIFT_INTERVAL_MIN_MINUTES,
+};
 use ownrmm_proto::policy_report::{ComplianceState, PolicyOwner, PolicyReport};
 
 use crate::authority::{Hold, Place};
@@ -109,6 +112,38 @@ fn encode_policy_schemas_json(schemas: &BTreeMap<String, u16>) -> Result<String,
     }
     let bytes = json::to_canonical(&Value::Object(map));
     String::from_utf8(bytes).map_err(|_| Error::new(ErrorKind::Invalid, "policy_schemas JSON is not UTF-8"))
+}
+
+/// Extracts effective Defender `drift_interval_minutes` (`15..=60`, default `30`) from canonical compiled
+/// policy JSON bytes (`MT-127.1`, `DF-50`). Falls back to `30` when `"defender"` is absent or non-JSON.
+fn extract_drift_interval_minutes(document: &[u8]) -> i32 {
+    let default_min = i32::try_from(DRIFT_INTERVAL_BUILTIN_MINUTES).unwrap_or(30);
+    let Ok(Value::Object(root)) = json::parse(document, POLICY_BYTES) else {
+        return default_min;
+    };
+    let Some(Value::Object(families)) = root.get("families") else {
+        return default_min;
+    };
+    let Some(Value::Object(defender)) = families.get(DEFENDER_FAMILY) else {
+        return default_min;
+    };
+    let Some(Value::Object(settings)) = defender.get("settings") else {
+        return default_min;
+    };
+    let Some(Value::Object(entry)) = settings.get("drift_interval_minutes") else {
+        return default_min;
+    };
+    let Some(Value::Int(raw)) = entry.get("value") else {
+        return default_min;
+    };
+    let Ok(val) = u64::try_from(*raw) else {
+        return default_min;
+    };
+    if (DRIFT_INTERVAL_MIN_MINUTES..=DRIFT_INTERVAL_MAX_MINUTES).contains(&val) {
+        i32::try_from(val).unwrap_or(default_min)
+    } else {
+        default_min
+    }
 }
 
 /// One raw source policy layer loaded from PostgreSQL for compilation (`MT-50`, `MT-62`).
@@ -844,6 +879,7 @@ impl TenantTx {
         let global_v = convert::ms(input.global_policy_version)?;
         let builtin_v = convert::ms(input.builtin_policy_version)?;
         let compiled_ms = convert::ms(input.compiled_ms)?;
+        let drift_interval_minutes = extract_drift_interval_minutes(input.document);
 
         if let Some(row) = &existing {
             let existing_global_v = convert::unsigned(row.global_policy_version)?;
@@ -858,9 +894,9 @@ impl TenantTx {
                 sqlx::query!(
                     r#"INSERT INTO app.compiled_policies
                            (id, tenant_id, device_id, version, sha256, document, unsupported_families,
-                            global_policy_version, builtin_policy_version, compiled_at)
+                            global_policy_version, builtin_policy_version, compiled_at, drift_interval_minutes)
                        VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8,
-                               'epoch'::timestamptz + $9::bigint * interval '1 millisecond')"#,
+                               'epoch'::timestamptz + $9::bigint * interval '1 millisecond', $10)"#,
                     row_uuid,
                     self.tenant,
                     device_uuid,
@@ -870,6 +906,7 @@ impl TenantTx {
                     global_v,
                     builtin_v,
                     compiled_ms,
+                    drift_interval_minutes,
                 )
                 .execute(&mut *self.tx)
                 .await?;
@@ -881,7 +918,8 @@ impl TenantTx {
                        SET unsupported_families = $3,
                            global_policy_version = $4,
                            builtin_policy_version = $5,
-                           compiled_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'
+                           compiled_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
+                           drift_interval_minutes = $7
                        WHERE tenant_id = $1 AND device_id = $2"#,
                     self.tenant,
                     device_uuid,
@@ -889,6 +927,7 @@ impl TenantTx {
                     global_v,
                     builtin_v,
                     compiled_ms,
+                    drift_interval_minutes,
                 )
                 .execute(&mut *self.tx)
                 .await?;
@@ -906,7 +945,8 @@ impl TenantTx {
                            unsupported_families = $6,
                            global_policy_version = $7,
                            builtin_policy_version = $8,
-                           compiled_at = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'
+                           compiled_at = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
+                           drift_interval_minutes = $10
                        WHERE tenant_id = $1 AND device_id = $2"#,
                     self.tenant,
                     device_uuid,
@@ -917,6 +957,7 @@ impl TenantTx {
                     global_v,
                     builtin_v,
                     compiled_ms,
+                    drift_interval_minutes,
                 )
                 .execute(&mut *self.tx)
                 .await?;
@@ -1614,10 +1655,61 @@ impl TenantTx {
         let time_source_str = input.report.time_source.as_str();
         let received_ms = convert::ms(input.received_at_ms)?;
 
+        // Pre-aggregate DF-56 counts, deferral flags, authorities, and differing count atomically (`MT-127.1`).
+        let mut settings_total: i32 = 0;
+        let mut cnt_not_applicable: i32 = 0;
+        let mut cnt_not_enforced: i32 = 0;
+        let mut cnt_defender_off: i32 = 0;
+        let mut cnt_managed_elsewhere: i32 = 0;
+        let mut cnt_not_auditable: i32 = 0;
+        let mut cnt_error: i32 = 0;
+        let mut cnt_compliant: i32 = 0;
+        let mut cnt_repaired: i32 = 0;
+        let mut cnt_drift: i32 = 0;
+        let mut has_blocking_not_enforced = false;
+        let mut has_observation_only = false;
+        let mut owner_set: BTreeSet<&'static str> = BTreeSet::new();
+        let mut differing_count: i32 = 0;
+
+        for setting in input.report.settings.values() {
+            settings_total = settings_total.saturating_add(1);
+            match setting.state {
+                ComplianceState::NotApplicable => cnt_not_applicable += 1,
+                ComplianceState::NotEnforced => {
+                    cnt_not_enforced += 1;
+                    match setting.reason.as_deref() {
+                        Some("observation_only") => has_observation_only = true,
+                        Some("server_opt_in" | "configuration_manager") => {}
+                        _ => has_blocking_not_enforced = true,
+                    }
+                }
+                ComplianceState::DefenderOff => cnt_defender_off += 1,
+                ComplianceState::ManagedElsewhere => {
+                    cnt_managed_elsewhere += 1;
+                    if let Some(owner) = setting.owner {
+                        owner_set.insert(owner.as_str());
+                    }
+                }
+                ComplianceState::NotAuditable => cnt_not_auditable += 1,
+                ComplianceState::Error => cnt_error += 1,
+                ComplianceState::Compliant => cnt_compliant += 1,
+                ComplianceState::Repaired => cnt_repaired += 1,
+                ComplianceState::Drift => cnt_drift += 1,
+            }
+            if !matches!(setting.state, ComplianceState::Compliant | ComplianceState::NotApplicable) {
+                differing_count = differing_count.saturating_add(1);
+            }
+        }
+        let report_owners: Vec<String> = owner_set.into_iter().map(str::to_owned).collect();
+
         sqlx::query!(
             r#"INSERT INTO app.device_policy_reports
                    (id, tenant_id, device_id, family, report_id, sequence, schema_version, policy_sha256,
-                    summary, collected_at, time_source, received_at)
+                    summary, collected_at, time_source, received_at,
+                    settings_total, cnt_not_applicable, cnt_not_enforced, cnt_defender_off,
+                    cnt_managed_elsewhere, cnt_not_auditable, cnt_error, cnt_compliant,
+                    cnt_repaired, cnt_drift, has_blocking_not_enforced, has_observation_only,
+                    owners, differing_count)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb,
                        timezone('UTC', 'epoch'::timestamp
                            + make_interval(days => ($10::bigint / 86400000)::integer)
@@ -1625,7 +1717,8 @@ impl TenantTx {
                        $11,
                        timezone('UTC', 'epoch'::timestamp
                            + make_interval(days => ($12::bigint / 86400000)::integer)
-                           + ($12::bigint % 86400000) * interval '1 millisecond'))
+                           + ($12::bigint % 86400000) * interval '1 millisecond'),
+                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
                ON CONFLICT (tenant_id, device_id, family) DO UPDATE
                SET report_id = EXCLUDED.report_id,
                    sequence = EXCLUDED.sequence,
@@ -1634,7 +1727,21 @@ impl TenantTx {
                    summary = EXCLUDED.summary,
                    collected_at = EXCLUDED.collected_at,
                    time_source = EXCLUDED.time_source,
-                   received_at = EXCLUDED.received_at"#,
+                   received_at = EXCLUDED.received_at,
+                   settings_total = EXCLUDED.settings_total,
+                   cnt_not_applicable = EXCLUDED.cnt_not_applicable,
+                   cnt_not_enforced = EXCLUDED.cnt_not_enforced,
+                   cnt_defender_off = EXCLUDED.cnt_defender_off,
+                   cnt_managed_elsewhere = EXCLUDED.cnt_managed_elsewhere,
+                   cnt_not_auditable = EXCLUDED.cnt_not_auditable,
+                   cnt_error = EXCLUDED.cnt_error,
+                   cnt_compliant = EXCLUDED.cnt_compliant,
+                   cnt_repaired = EXCLUDED.cnt_repaired,
+                   cnt_drift = EXCLUDED.cnt_drift,
+                   has_blocking_not_enforced = EXCLUDED.has_blocking_not_enforced,
+                   has_observation_only = EXCLUDED.has_observation_only,
+                   owners = EXCLUDED.owners,
+                   differing_count = EXCLUDED.differing_count"#,
             report_row_uuid,
             self.tenant,
             device_uuid,
@@ -1647,6 +1754,20 @@ impl TenantTx {
             collected_ms,
             time_source_str,
             received_ms,
+            settings_total,
+            cnt_not_applicable,
+            cnt_not_enforced,
+            cnt_defender_off,
+            cnt_managed_elsewhere,
+            cnt_not_auditable,
+            cnt_error,
+            cnt_compliant,
+            cnt_repaired,
+            cnt_drift,
+            has_blocking_not_enforced,
+            has_observation_only,
+            &report_owners,
+            differing_count,
         )
         .execute(&mut *self.tx)
         .await?;

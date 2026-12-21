@@ -1,0 +1,303 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH now_ts AS (\n                   SELECT timezone(\n                       'UTC',\n                       'epoch'::timestamp\n                           + make_interval(days => ($2::bigint / 86400000)::integer)\n                           + ($2::bigint % 86400000) * interval '1 millisecond'\n                   ) AS p_now\n               )\n               SELECT rows.tenant_id AS \"tenant_id!\",\n                      rows.tenant_name AS \"tenant_name!\",\n                      rows.site_id AS \"site_id!\",\n                      rows.site_name AS \"site_name!\",\n                      rows.device_id AS \"device_id!\",\n                      rows.hostname,\n                      rows.ring AS \"ring!\",\n                      rows.connected AS \"connected!\",\n                      (extract(epoch FROM rows.last_seen_at) * 1000)::bigint AS last_seen_ms,\n                      (extract(epoch FROM rows.revoked_at) * 1000)::bigint AS revoked_ms,\n                      rows.status AS \"status!\",\n                      rows.stale_reason,\n                      rows.unknown_reason,\n                      rows.drift_interval_minutes AS \"drift_interval_minutes!\",\n                      (extract(epoch FROM rows.collected_at) * 1000)::bigint AS collected_ms,\n                      (extract(epoch FROM rows.received_at) * 1000)::bigint AS received_ms,\n                      rows.time_source AS \"time_source?\",\n                      rows.policy_sha256_matches AS \"policy_sha256_matches!\",\n                      rows.running_mode,\n                      rows.tamper_protected,\n                      rows.tamper_protection_source,\n                      rows.signature_age_hours,\n                      rows.signature_never_updated AS \"signature_never_updated!\",\n                      rows.cnt_not_applicable AS \"cnt_not_applicable!\",\n                      rows.cnt_not_enforced AS \"cnt_not_enforced!\",\n                      rows.cnt_defender_off AS \"cnt_defender_off!\",\n                      rows.cnt_managed_elsewhere AS \"cnt_managed_elsewhere!\",\n                      rows.cnt_not_auditable AS \"cnt_not_auditable!\",\n                      rows.cnt_error AS \"cnt_error!\",\n                      rows.cnt_compliant AS \"cnt_compliant!\",\n                      rows.cnt_repaired AS \"cnt_repaired!\",\n                      rows.cnt_drift AS \"cnt_drift!\",\n                      rows.owners AS \"owners!\",\n                      rows.differing_count AS \"differing_count!\"\n               FROM (\n                   SELECT d.tenant_id,\n                          t.name AS tenant_name,\n                          d.site_id,\n                          s.name AS site_name,\n                          d.id AS device_id,\n                          d.hostname,\n                          d.ring,\n                          (d.connected AND d.presence_epoch = ps.presence_epoch) AS connected,\n                          d.last_seen_at,\n                          d.revoked_at,\n                          cls.status,\n                          cls.stale_reason,\n                          cls.unknown_reason,\n                          coalesce(cp.drift_interval_minutes, 30) AS drift_interval_minutes,\n                          r.collected_at,\n                          r.received_at,\n                          r.time_source,\n                          (cp.sha256 IS NOT NULL AND r.policy_sha256 IS NOT NULL AND r.policy_sha256 = cp.sha256) AS policy_sha256_matches,\n                          CASE WHEN jsonb_typeof(r.summary -> 'running_mode') = 'string'\n                               THEN r.summary ->> 'running_mode' ELSE NULL END AS running_mode,\n                          CASE WHEN jsonb_typeof(r.summary -> 'tamper_protected') = 'boolean'\n                               THEN (r.summary ->> 'tamper_protected')::boolean ELSE NULL END AS tamper_protected,\n                          CASE WHEN jsonb_typeof(r.summary -> 'tamper_protection_source') = 'string'\n                               THEN r.summary ->> 'tamper_protection_source' ELSE NULL END AS tamper_protection_source,\n                          CASE WHEN jsonb_typeof(r.summary -> 'signature_age_hours') = 'number'\n                                AND (r.summary ->> 'signature_age_hours') ~ '^[0-9]{1,15}$'\n                               THEN (r.summary ->> 'signature_age_hours')::bigint ELSE NULL END AS signature_age_hours,\n                          CASE WHEN jsonb_typeof(r.summary -> 'signature_never_updated') = 'boolean'\n                               THEN (r.summary ->> 'signature_never_updated')::boolean ELSE false END AS signature_never_updated,\n                          coalesce(r.cnt_not_applicable, 0) AS cnt_not_applicable,\n                          coalesce(r.cnt_not_enforced, 0) AS cnt_not_enforced,\n                          coalesce(r.cnt_defender_off, 0) AS cnt_defender_off,\n                          coalesce(r.cnt_managed_elsewhere, 0) AS cnt_managed_elsewhere,\n                          coalesce(r.cnt_not_auditable, 0) AS cnt_not_auditable,\n                          coalesce(r.cnt_error, 0) AS cnt_error,\n                          coalesce(r.cnt_compliant, 0) AS cnt_compliant,\n                          coalesce(r.cnt_repaired, 0) AS cnt_repaired,\n                          coalesce(r.cnt_drift, 0) AS cnt_drift,\n                          coalesce(r.owners, '{}'::text[]) AS owners,\n                          coalesce(r.differing_count, 0) AS differing_count\n                   FROM app.devices AS d\n                   JOIN app.tenants AS t ON t.id = d.tenant_id\n                   JOIN app.sites AS s ON s.tenant_id = d.tenant_id AND s.id = d.site_id\n                   CROSS JOIN app.platform_state AS ps\n                   CROSS JOIN now_ts AS n\n                   LEFT JOIN app.compiled_policies AS cp\n                          ON cp.tenant_id = d.tenant_id AND cp.device_id = d.id\n                   LEFT JOIN app.device_policy_reports AS r\n                          ON r.tenant_id = d.tenant_id AND r.device_id = d.id AND r.family = 'defender'\n                   CROSS JOIN LATERAL (\n                       SELECT\n                           CASE\n                               WHEN r.device_id IS NULL OR r.policy_sha256 IS NULL OR r.settings_total = 0 THEN 'unknown'\n                               WHEN r.received_at > n.p_now\n                                 OR n.p_now - r.received_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132)\n                                 OR r.time_source <> 'server_estimate'\n                                 OR r.collected_at < 'epoch'::timestamptz\n                                 OR r.collected_at > n.p_now + interval '5 minutes'\n                                 OR r.collected_at > r.received_at + interval '5 minutes'\n                                 OR (r.collected_at <= n.p_now\n                                     AND n.p_now - r.collected_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))\n                                 OR cp.sha256 IS NULL\n                                 OR r.policy_sha256 IS DISTINCT FROM cp.sha256\n                                   THEN 'stale'\n                               WHEN r.cnt_defender_off > 0\n                                 OR r.cnt_error > 0\n                                 OR r.cnt_not_auditable > 0\n                                 OR r.cnt_managed_elsewhere > 0\n                                 OR r.has_blocking_not_enforced\n                                   THEN 'failing'\n                               WHEN r.cnt_drift > 0 OR r.cnt_repaired > 0 THEN 'drifting'\n                               WHEN r.has_observation_only OR r.cnt_compliant = 0 THEN 'not_applicable'\n                               ELSE 'compliant'\n                           END AS status,\n                           CASE\n                               WHEN r.device_id IS NULL OR r.policy_sha256 IS NULL OR r.settings_total = 0 THEN NULL\n                               WHEN r.received_at > n.p_now\n                                 OR n.p_now - r.received_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132)\n                                   THEN 'receipt_expired'\n                               WHEN r.time_source <> 'server_estimate'\n                                 OR r.collected_at < 'epoch'::timestamptz\n                                 OR r.collected_at > n.p_now + interval '5 minutes'\n                                 OR r.collected_at > r.received_at + interval '5 minutes'\n                                   THEN 'ambiguous_observation_time'\n                               WHEN r.collected_at <= n.p_now\n                                 AND n.p_now - r.collected_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132)\n                                   THEN 'observation_expired'\n                               WHEN cp.sha256 IS NULL OR r.policy_sha256 IS DISTINCT FROM cp.sha256\n                                   THEN 'policy_superseded'\n                               ELSE NULL\n                           END AS stale_reason,\n                           CASE\n                               WHEN r.device_id IS NULL THEN 'never_reported'\n                               WHEN r.policy_sha256 IS NULL OR r.settings_total = 0 THEN 'no_policy_applied'\n                               ELSE NULL\n                           END AS unknown_reason\n                   ) AS cls\n                   WHERE d.tenant_id = $1\n                     AND ($10::boolean OR d.revoked_at IS NULL)\n                     AND ($3::uuid IS NULL OR d.site_id = $3)\n                     AND ($8::uuid IS NULL OR d.id > $8)\n                     AND ($7::text IS NULL OR (d.hostname IS NOT NULL AND strpos(lower(d.hostname), lower($7)) > 0))\n               ) AS rows\n               WHERE ($4::text IS NULL OR rows.status = $4)\n                 AND (\n                     $5::text IS NULL\n                     OR (\n                         ($4::text IS NULL AND rows.status NOT IN ('stale', 'unknown')\n                          OR $4::text = 'stale' AND rows.status = 'stale'\n                          OR $4::text IN ('compliant', 'drifting', 'failing', 'not_applicable'))\n                         AND (\n                             ($5::text = 'not_applicable' AND rows.cnt_not_applicable > 0)\n                             OR ($5::text = 'not_enforced' AND rows.cnt_not_enforced > 0)\n                             OR ($5::text = 'defender_off' AND rows.cnt_defender_off > 0)\n                             OR ($5::text = 'managed_elsewhere' AND rows.cnt_managed_elsewhere > 0)\n                             OR ($5::text = 'not_auditable' AND rows.cnt_not_auditable > 0)\n                             OR ($5::text = 'error' AND rows.cnt_error > 0)\n                             OR ($5::text = 'compliant' AND rows.cnt_compliant > 0)\n                             OR ($5::text = 'repaired' AND rows.cnt_repaired > 0)\n                             OR ($5::text = 'drift' AND rows.cnt_drift > 0)\n                         )\n                     )\n                 )\n                 AND (\n                     $6::text IS NULL\n                     OR (\n                         ($4::text IS NULL AND rows.status NOT IN ('stale', 'unknown')\n                          OR $4::text = 'stale' AND rows.status = 'stale'\n                          OR $4::text IN ('compliant', 'drifting', 'failing', 'not_applicable'))\n                         AND $6::text = ANY(rows.owners)\n                     )\n                 )\n               ORDER BY rows.device_id ASC\n               LIMIT $9",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "site_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "site_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "device_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "ring!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "ring"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "connected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_seen_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "revoked_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "stale_reason",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "unknown_reason",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "drift_interval_minutes!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "collected_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "received_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "time_source?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "policy_sha256_matches!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "running_mode",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "tamper_protected",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "tamper_protection_source",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "signature_age_hours",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "signature_never_updated!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "cnt_not_applicable!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "cnt_not_enforced!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "cnt_defender_off!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 26,
+        "name": "cnt_managed_elsewhere!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "cnt_not_auditable!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 28,
+        "name": "cnt_error!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 29,
+        "name": "cnt_compliant!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 30,
+        "name": "cnt_repaired!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 31,
+        "name": "cnt_drift!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 32,
+        "name": "owners!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 33,
+        "name": "differing_count!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0bf5c2ac8121a79a19d1fd503cd4f7ea852d3b78a13e18a4c72daef44826913b"
+}

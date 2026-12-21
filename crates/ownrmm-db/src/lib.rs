@@ -13,6 +13,7 @@
 
 mod audit;
 mod authority;
+mod compliance;
 mod convert;
 pub mod credentials;
 pub mod cross_tenant;
@@ -43,6 +44,11 @@ mod tests;
 
 pub use audit::{AuditRecord, ChainHead};
 pub use authority::{Hold, LockedSession, Renewable};
+pub use compliance::{
+    COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, ComplianceDeviceRow, ComplianceDevicesQuery,
+    ComplianceDiffRow, ComplianceSiteRollupRow, ComplianceSummaryRows, DeviceComplianceDetailRow,
+    StoredReportRollupMetrics,
+};
 pub use db::{Db, RolledBack};
 pub use devices::{
     DEVICES_PAGE, DUPLICATE_IDENTITY_AUDIT_COOLDOWN_MS, Device, DeviceDetail, DeviceSummaryRow, DuplicateIdentityEvent,

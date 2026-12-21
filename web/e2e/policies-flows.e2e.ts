@@ -759,6 +759,53 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 				} satisfies DeviceInventory)
 			})
 		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}/compliance`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					evaluated_at_ms: NOW_MS,
+					tenant_id: TENANT_A,
+					tenant_name: 'Harbour Clinic',
+					site_id: SITE_A1,
+					site_name: 'Main Office',
+					device_id: DEV_A1,
+					hostname: 'CLINIC-WIN11-01',
+					ring: 'standard',
+					connected: true,
+					last_seen_ms: NOW_MS,
+					revoked_ms: null,
+					status: 'compliant',
+					stale_reason: null,
+					unknown_reason: null,
+					drift_interval_minutes: 30,
+					stale_after_ms: 3_960_000,
+					compiled_policy_sha256: 'a'.repeat(64),
+					report_policy_sha256: 'a'.repeat(64),
+					policy_sha256_matches: true,
+					report_sequence: 1,
+					report_schema_version: '1.0',
+					last_observation_received_ms: NOW_MS - 30_000,
+					last_observation_collected_ms: NOW_MS - 31_000,
+					last_observation_time_source: 'server_estimate',
+					owners: [],
+					df56_counts: {
+						not_applicable: 0,
+						not_enforced: 0,
+						defender_off: 0,
+						managed_elsewhere: 0,
+						not_auditable: 0,
+						error: 0,
+						compliant: 1,
+						repaired: 0,
+						drift: 0
+					},
+					differing_count: 0,
+					observation: null,
+					settings: []
+				})
+			})
+		);
 		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}/policy`, (route) =>
 			route.fulfill({
 				status: 200,

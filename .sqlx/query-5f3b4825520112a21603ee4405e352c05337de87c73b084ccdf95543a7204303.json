@@ -1,0 +1,166 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT is_total AS \"is_total!\",\n                      tenant_id,\n                      tenant_name AS \"tenant_name!\",\n                      site_id,\n                      site_name AS \"site_name!\",\n                      total_devices AS \"total_devices!\",\n                      compliant AS \"compliant!\",\n                      drifting AS \"drifting!\",\n                      failing AS \"failing!\",\n                      not_applicable AS \"not_applicable!\",\n                      stale AS \"stale!\",\n                      unknown AS \"unknown!\",\n                      df56_not_applicable AS \"df56_not_applicable!\",\n                      df56_not_enforced AS \"df56_not_enforced!\",\n                      df56_defender_off AS \"df56_defender_off!\",\n                      df56_managed_elsewhere AS \"df56_managed_elsewhere!\",\n                      df56_not_auditable AS \"df56_not_auditable!\",\n                      df56_error AS \"df56_error!\",\n                      df56_compliant AS \"df56_compliant!\",\n                      df56_repaired AS \"df56_repaired!\",\n                      df56_drift AS \"df56_drift!\"\n               FROM app.x_sa_defender_compliance_summary(\n                   $1,\n                   timezone('UTC', 'epoch'::timestamp\n                       + make_interval(days => ($2::bigint / 86400000)::integer)\n                       + ($2::bigint % 86400000) * interval '1 millisecond'),\n                   $3,\n                   $4\n               )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_total!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "tenant_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "site_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "total_devices!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "compliant!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "drifting!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "failing!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "not_applicable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "stale!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "unknown!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "df56_not_applicable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "df56_not_enforced!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "df56_defender_off!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "df56_managed_elsewhere!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "df56_not_auditable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "df56_error!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "df56_compliant!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "df56_repaired!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "df56_drift!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "5f3b4825520112a21603ee4405e352c05337de87c73b084ccdf95543a7204303"
+}

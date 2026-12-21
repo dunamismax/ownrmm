@@ -5,6 +5,7 @@
 	import { page } from '$app/state';
 	import type {
 		Capability,
+		DeviceDefenderComplianceDetail,
 		DeviceEffectivePolicy,
 		DeviceInfo,
 		DeviceInventory,
@@ -24,6 +25,17 @@
 		DuplicateSubmissionError,
 		RequestCancelledError
 	} from '#lib/console/api.ts';
+	import {
+		complianceStatusMeta,
+		df56StateMeta,
+		formatComplianceValue,
+		formatElapsedFrom,
+		formatSettingLabel,
+		formatStaleThresholdMinutes,
+		policyOwnerLabel,
+		staleReasonLabel,
+		unknownReasonLabel
+	} from '#lib/console/compliance.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import {
 		activationLabel,
@@ -119,8 +131,9 @@
 	let loadingHistory = $state(false);
 	let historyError = $state<string | null>(null);
 
-	// Device effective policy & placement (loaded lazily when the Policy tab opens)
+	// Device effective policy, compliance & placement (loaded lazily when the Policy tab opens)
 	let effectivePolicy = $state<DeviceEffectivePolicy | null>(null);
+	let deviceCompliance = $state<DeviceDefenderComplianceDetail | null>(null);
 	let placement = $state<DevicePlacementInfo | null>(null);
 	let tenantTags = $state<TagInfo[]>([]);
 	let tenantPolicies = $state<PolicySummary[]>([]);
@@ -383,6 +396,7 @@
 	function clearPolicyState() {
 		policySeq += 1;
 		effectivePolicy = null;
+		deviceCompliance = null;
 		placement = null;
 		tenantTags = [];
 		tenantPolicies = [];
@@ -404,16 +418,18 @@
 		loadingPolicy = true;
 		policyError = null;
 		try {
-			const [eff, place, tagPage, policyPage] = await Promise.all([
+			const [eff, place, tagPage, policyPage, comp] = await Promise.all([
 				consoleStore.api.getDevicePolicy(tenantId, deviceId),
 				consoleStore.api.getDevicePlacement(tenantId, deviceId),
 				consoleStore.api.listTags(tenantId).catch(() => ({ items: [], next_cursor: null })),
 				consoleStore.api
 					.listPolicies(tenantId, { family: DEFENDER_FAMILY })
-					.catch(() => ({ items: [], next_cursor: null }))
+					.catch(() => ({ items: [], next_cursor: null })),
+				consoleStore.api.getDeviceDefenderCompliance(tenantId, deviceId).catch(() => null)
 			]);
 			if (seq !== policySeq || routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
 			effectivePolicy = eff;
+			deviceCompliance = comp;
 			placement = place;
 			tenantTags = tagPage.items;
 			tenantPolicies = policyPage.items;
@@ -1659,6 +1675,7 @@
 								</p>
 							</div>
 							<div class="row-actions">
+								<a href={resolve('/compliance')} class="button">Compliance matrix</a>
 								<a href={resolve('/policies')} class="button">Manage policies</a>
 								<button
 									type="button"
@@ -1747,6 +1764,108 @@
 									<dd class="kv-value">{formatDateTime(effectivePolicy.compiled_ms)}</dd>
 								</div>
 							</dl>
+
+							{#if deviceCompliance}
+								{@const compMeta = complianceStatusMeta(deviceCompliance.status)}
+								<div class="subpanel section-grid" data-testid="device-defender-compliance">
+									<h3>Defender compliance report</h3>
+									<dl class="kv-grid">
+										<div class="kv-item">
+											<dt class="kv-label">Compliance status</dt>
+											<dd class="kv-value">
+												<span class={badgeClass(compMeta.tone)}>{compMeta.label}</span>
+												{#if deviceCompliance.stale_reason}
+													<span class="field-hint">
+														{staleReasonLabel(deviceCompliance.stale_reason)}
+													</span>
+												{:else if deviceCompliance.unknown_reason}
+													<span class="field-hint">
+														{unknownReasonLabel(deviceCompliance.unknown_reason)}
+													</span>
+												{/if}
+											</dd>
+										</div>
+										<div class="kv-item">
+											<dt class="kv-label">Last Defender observation</dt>
+											<dd class="kv-value numeric">
+												{#if deviceCompliance.last_observation_received_ms !== null}
+													{formatDateTime(deviceCompliance.last_observation_received_ms)}
+													({formatElapsedFrom(
+														deviceCompliance.last_observation_received_ms,
+														deviceCompliance.evaluated_at_ms
+													)})
+													{#if deviceCompliance.last_observation_time_source}
+														· {timeSourceLabel(deviceCompliance.last_observation_time_source)}
+													{/if}
+												{:else}
+													Never reported
+												{/if}
+											</dd>
+										</div>
+										<div class="kv-item">
+											<dt class="kv-label">Staleness threshold (Q-50)</dt>
+											<dd class="kv-value numeric">
+												{formatStaleThresholdMinutes(deviceCompliance.stale_after_ms)} ({deviceCompliance.drift_interval_minutes}
+												min interval)
+											</dd>
+										</div>
+										<div class="kv-item">
+											<dt class="kv-label">Authorities (DF-39)</dt>
+											<dd class="kv-value">
+												{#if deviceCompliance.owners.length > 0}
+													{deviceCompliance.owners.map((o) => policyOwnerLabel(o)).join(', ')}
+												{:else}
+													—
+												{/if}
+											</dd>
+										</div>
+									</dl>
+
+									{#if deviceCompliance.settings.length > 0}
+										<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+										<div
+											class="table-scroll"
+											role="region"
+											aria-label="Reported Defender setting compliance"
+											tabindex="0"
+										>
+											<table class="data-table">
+												<thead>
+													<tr>
+														<th scope="col">Setting</th>
+														<th scope="col">DF-56 state</th>
+														<th scope="col">Authority</th>
+														<th scope="col">Desired</th>
+														<th scope="col">Actual</th>
+														<th scope="col">Reason</th>
+													</tr>
+												</thead>
+												<tbody>
+													{#each deviceCompliance.settings as row (row.setting)}
+														{@const rowMeta = df56StateMeta(row.state)}
+														<tr>
+															<th scope="row">{formatSettingLabel(row.setting)}</th>
+															<td>
+																<span class={badgeClass(rowMeta.tone)}>{rowMeta.label}</span>
+															</td>
+															<td>{row.owner ? policyOwnerLabel(row.owner) : '—'}</td>
+															<td><code>{formatComplianceValue(row.desired)}</code></td>
+															<td><code>{formatComplianceValue(row.actual)}</code></td>
+															<td>
+																{#if row.reason}
+																	<code>{row.reason}</code>
+																{:else}
+																	<span class="text-muted">—</span>
+																{/if}
+															</td>
+														</tr>
+													{/each}
+												</tbody>
+											</table>
+										</div>
+									{/if}
+								</div>
+							{/if}
 
 							{#if placement}
 								<div class="subpanel">

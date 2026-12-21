@@ -1,0 +1,279 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      report_id,\n                      sequence,\n                      schema_version,\n                      policy_sha256,\n                      summary::text AS \"summary_json!\",\n                      (extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                      time_source,\n                      (extract(epoch FROM received_at) * 1000)::bigint AS \"received_at_ms!\",\n                      settings_total,\n                      cnt_not_applicable,\n                      cnt_not_enforced,\n                      cnt_defender_off,\n                      cnt_managed_elsewhere,\n                      cnt_not_auditable,\n                      cnt_error,\n                      cnt_compliant,\n                      cnt_repaired,\n                      cnt_drift,\n                      has_blocking_not_enforced,\n                      has_observation_only,\n                      owners,\n                      differing_count\n               FROM app.device_policy_reports\n               WHERE tenant_id = $1 AND device_id = $2 AND family = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "report_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "report_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "schema_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "schema_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "policy_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "policy_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "summary_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "collected_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "time_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "received_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "settings_total",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "settings_total"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "cnt_not_applicable",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_not_applicable"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "cnt_not_enforced",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_not_enforced"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "cnt_defender_off",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_defender_off"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "cnt_managed_elsewhere",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_managed_elsewhere"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "cnt_not_auditable",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_not_auditable"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "cnt_error",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_error"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "cnt_compliant",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_compliant"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "cnt_repaired",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_repaired"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "cnt_drift",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "cnt_drift"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "has_blocking_not_enforced",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "has_blocking_not_enforced"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "has_observation_only",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "has_observation_only"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "owners",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "owners"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "differing_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "differing_count"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7f05cb156d9b75633fdb99f694af80f38370cf3df85dcaebe1018f84ec6d948b"
+}

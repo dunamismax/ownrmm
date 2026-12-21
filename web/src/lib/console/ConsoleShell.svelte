@@ -21,6 +21,7 @@
 	type NavRoute =
 		| '/'
 		| '/devices'
+		| '/compliance'
 		| '/policies'
 		| '/software'
 		| '/scripts'
@@ -122,6 +123,13 @@
 						aria-current={current === '/devices' ? 'page' : undefined}
 					>
 						Devices
+					</a>
+					<a
+						href={resolve('/compliance')}
+						class="nav-link"
+						aria-current={current === '/compliance' ? 'page' : undefined}
+					>
+						Compliance
 					</a>
 					{#if showPolicies}
 						<a

@@ -35,6 +35,11 @@ pub use crate::job::{
     is_valid_env_name,
 };
 use crate::limits::KIB;
+pub use crate::policy::ExclusionKind;
+pub use crate::policy_report::{
+    AntivirusRegistrationState, ComplianceState, DefenderReportObservation, DefenderRunningMode, PolicyOwner,
+    RegisteredAntivirus, UnlistedExclusionBucket, UnlistedExclusionEntry,
+};
 
 /// The largest body of a request that signs in, proves a second factor or changes a credential. The server
 /// reads no more of one.
@@ -2723,6 +2728,456 @@ pub struct GlobalPolicyUpdateResponse {
     pub weakened: bool,
 }
 
+/// Six-bucket device compliance rollup status (`DF-65`, `MT-127`, `MT-128`, `P2.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ComplianceStatus {
+    /// Fresh report matching current compiled policy with zero failing/drifting settings and at least one compliant setting.
+    Compliant,
+    /// Fresh report with zero failing settings and at least one `drift` or `repaired` setting (`DF-53`).
+    Drifting,
+    /// Fresh report with at least one `defender_off`, `error`, `not_auditable`, `managed_elsewhere`, or blocking `not_enforced` setting.
+    Failing,
+    /// Fresh report with zero failing/drifting settings in `observation_only` mode (`DF-64`) or with zero `compliant` settings.
+    NotApplicable,
+    /// Report exists with settings but fails `Q-50` freshness or does not match the current compiled policy (`DF-65`).
+    Stale,
+    /// Device has never reported Defender compliance or last report held no applied policy/settings (`DF-55`, `DF-65`).
+    Unknown,
+}
+
+impl ComplianceStatus {
+    /// All six compliance rollup buckets in canonical order.
+    pub const ALL: [Self; 6] =
+        [Self::Compliant, Self::Drifting, Self::Failing, Self::NotApplicable, Self::Stale, Self::Unknown];
+
+    /// Canonical wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compliant => "compliant",
+            Self::Drifting => "drifting",
+            Self::Failing => "failing",
+            Self::NotApplicable => "not_applicable",
+            Self::Stale => "stale",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses one of the six canonical rollup status strings.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "compliant" => Some(Self::Compliant),
+            "drifting" => Some(Self::Drifting),
+            "failing" => Some(Self::Failing),
+            "not_applicable" => Some(Self::NotApplicable),
+            "stale" => Some(Self::Stale),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Why a Defender compliance report is classified as `stale` (`Q-50`, `DF-65`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ComplianceStaleReason {
+    /// Server receipt age reached or exceeded two missed scheduled observations (`DF-65`), or receipt was after server clock.
+    ReceiptExpired,
+    /// Observation timestamp used unsynchronized `device_wall_clock` or exceeded the 5-minute future skew ceiling (`Q-50`, `DF-65`).
+    AmbiguousObservationTime,
+    /// Known observation age (`collected_at`) reached or exceeded the stale threshold (offline-buffered report, `Q-50`).
+    ObservationExpired,
+    /// No compiled policy exists or the report's `policy_sha256` differs from the current `compiled_policies.sha256` (`DF-65`).
+    PolicySuperseded,
+}
+
+impl ComplianceStaleReason {
+    /// Canonical wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReceiptExpired => "receipt_expired",
+            Self::AmbiguousObservationTime => "ambiguous_observation_time",
+            Self::ObservationExpired => "observation_expired",
+            Self::PolicySuperseded => "policy_superseded",
+        }
+    }
+
+    /// Parses one of the four canonical stale reasons.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "receipt_expired" => Some(Self::ReceiptExpired),
+            "ambiguous_observation_time" => Some(Self::AmbiguousObservationTime),
+            "observation_expired" => Some(Self::ObservationExpired),
+            "policy_superseded" => Some(Self::PolicySuperseded),
+            _ => None,
+        }
+    }
+}
+
+/// Why a device's Defender compliance is classified as `unknown` (`DF-55`, `DF-65`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ComplianceUnknownReason {
+    /// Device has not yet submitted a Defender `policy.report`.
+    NeverReported,
+    /// Latest Defender report carried no applied policy hash or zero settings (e.g. `DF-55` corrupt cache).
+    NoPolicyApplied,
+}
+
+impl ComplianceUnknownReason {
+    /// Canonical wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NeverReported => "never_reported",
+            Self::NoPolicyApplied => "no_policy_applied",
+        }
+    }
+
+    /// Parses one of the two canonical unknown reasons.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "never_reported" => Some(Self::NeverReported),
+            "no_policy_applied" => Some(Self::NoPolicyApplied),
+            _ => None,
+        }
+    }
+}
+
+/// Counts for every one of the nine `DF-56` per-setting compliance states (`DF-56`, `DF-65`).
+///
+/// At the fleet/tenant/site rollup level, each field counts **current (non-stale)** devices having at least
+/// one setting in that state (`DF-65.3`). On a single device, each field counts settings in that state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct Df56Counts {
+    /// `not_applicable` (`DF-2`, `DF-7`, `DF-24`, `DF-29`).
+    pub not_applicable: u64,
+    /// `not_enforced` (`DF-19`, `DF-22`, `DF-60`, `DF-64`).
+    pub not_enforced: u64,
+    /// `defender_off` (`DF-46`).
+    pub defender_off: u64,
+    /// `managed_elsewhere` (`DF-39`, `DF-42`).
+    pub managed_elsewhere: u64,
+    /// `not_auditable` (`DF-36`).
+    pub not_auditable: u64,
+    /// `error` (`DF-10`, `DF-16`).
+    pub error: u64,
+    /// `compliant` (`DF-56`, `DF-61`).
+    pub compliant: u64,
+    /// `repaired` (`DF-53`, `DF-56`).
+    pub repaired: u64,
+    /// `drift` (`DF-56`).
+    pub drift: u64,
+}
+
+impl Df56Counts {
+    /// Adds another count struct element-wise.
+    pub const fn add_assign(&mut self, other: Self) {
+        self.not_applicable += other.not_applicable;
+        self.not_enforced += other.not_enforced;
+        self.defender_off += other.defender_off;
+        self.managed_elsewhere += other.managed_elsewhere;
+        self.not_auditable += other.not_auditable;
+        self.error += other.error;
+        self.compliant += other.compliant;
+        self.repaired += other.repaired;
+        self.drift += other.drift;
+    }
+
+    /// Sum of all nine setting counts (equals `settings_total` for a single device).
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.not_applicable
+            + self.not_enforced
+            + self.defender_off
+            + self.managed_elsewhere
+            + self.not_auditable
+            + self.error
+            + self.compliant
+            + self.repaired
+            + self.drift
+    }
+}
+
+/// Six-bucket device rollup counts plus current per-`DF-56`-state device counts (`DF-65`, `MT-127`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ComplianceRollupCounts {
+    /// Total devices in this scope (`compliant + drifting + failing + not_applicable + stale + unknown`).
+    pub total_devices: u64,
+    /// Devices currently compliant with their compiled policy.
+    pub compliant: u64,
+    /// Devices currently drifting (`drift` or `repaired` with no `failing` setting).
+    pub drifting: u64,
+    /// Devices currently failing (`defender_off`, `error`, `not_auditable`, `managed_elsewhere`, or blocking `not_enforced`).
+    pub failing: u64,
+    /// Devices currently not applicable (all non-applicable or `observation_only` with no failing/drifting setting).
+    pub not_applicable: u64,
+    /// Devices with an existing Defender report that is stale under `Q-50` / `DF-65`.
+    pub stale: u64,
+    /// Devices with no Defender compliance report or an empty/unapplied report (`DF-55`, `DF-65`).
+    pub unknown: u64,
+    /// Current (non-stale) device counts for each of the nine `DF-56` states (`DF-65.3`).
+    pub df56: Df56Counts,
+}
+
+impl ComplianceRollupCounts {
+    /// Adds another rollup count struct element-wise.
+    pub const fn add_assign(&mut self, other: Self) {
+        self.total_devices += other.total_devices;
+        self.compliant += other.compliant;
+        self.drifting += other.drifting;
+        self.failing += other.failing;
+        self.not_applicable += other.not_applicable;
+        self.stale += other.stale;
+        self.unknown += other.unknown;
+        self.df56.add_assign(other.df56);
+    }
+}
+
+/// Per-tenant rollup row in [`DefenderComplianceMatrixResponse`] (`MT-127`, `MT-128`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ComplianceTenantSummary {
+    /// Tenant identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub tenant_id: Id,
+    /// Tenant display name.
+    pub tenant_name: String,
+    /// Aggregated device compliance counts for this tenant.
+    pub counts: ComplianceRollupCounts,
+}
+
+/// Per-site rollup row in [`DefenderComplianceMatrixResponse`] (`MT-127`, `MT-128`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ComplianceSiteSummary {
+    /// Owning tenant identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub tenant_id: Id,
+    /// Owning tenant display name.
+    pub tenant_name: String,
+    /// Site identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Site display name.
+    pub site_name: String,
+    /// Aggregated device compliance counts for this site.
+    pub counts: ComplianceRollupCounts,
+}
+
+/// One differing / non-compliant Defender setting on a matrix device row (`DF-56`, `DF-39`, `MT-127`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ComplianceSettingDiff {
+    /// Canonical Defender setting key (e.g. `"realtime_protection"` or `"asr_rules.<guid>"`).
+    pub setting: String,
+    /// Reported `DF-56` compliance state.
+    pub state: ComplianceState,
+    /// Machine-readable reason (`not_enforced`, `not_auditable`, `error`, optional on `defender_off`/`drift`).
+    pub reason: Option<String>,
+    /// Controlling authority (`DF-39`, present iff `state == ManagedElsewhere`).
+    pub owner: Option<PolicyOwner>,
+    /// Desired policy value reported for this setting, if any.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "unknown"))]
+    pub desired: Option<serde_json::Value>,
+    /// Actual value observed on the device (or pre-repair value for `repaired`), if any.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "unknown"))]
+    pub actual: Option<serde_json::Value>,
+    /// Unmet dependency codes reported beside this setting (`DF-18`, `DF-23`, `DF-27`).
+    pub unmet_dependencies: Vec<String>,
+}
+
+/// One device row in [`DefenderComplianceMatrixResponse`] (`DF-65`, `MT-127`, `MT-128`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ComplianceDeviceSummary {
+    /// Owning tenant identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub tenant_id: Id,
+    /// Owning tenant name.
+    pub tenant_name: String,
+    /// Device's current site identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Device's current site name.
+    pub site_name: String,
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Endpoint-reported hostname, if known (untrusted text, `PR-66`).
+    pub hostname: Option<String>,
+    /// Device's update ring.
+    pub ring: DeviceRing,
+    /// Whether the agent channel is connected now (heartbeats/presence, distinct from Defender report freshness).
+    pub connected: bool,
+    /// Server timestamp of the last agent heartbeat/activity, if any.
+    pub last_seen_ms: Option<u64>,
+    /// Revocation timestamp if revoked (`null` for active devices; non-null on archived tenant inspection).
+    pub revoked_ms: Option<u64>,
+    /// Computed 6-bucket compliance status at `evaluated_at_ms` (`DF-65`).
+    pub status: ComplianceStatus,
+    /// Present iff `status == Stale` (`Q-50`, `DF-65`).
+    pub stale_reason: Option<ComplianceStaleReason>,
+    /// Present iff `status == Unknown` (`DF-55`, `DF-65`).
+    pub unknown_reason: Option<ComplianceUnknownReason>,
+    /// Effective `drift_interval_minutes` (`15..=60`, default `30`) governing `stale_after_ms`.
+    pub drift_interval_minutes: u16,
+    /// Exact `Q-50` staleness threshold in milliseconds (`drift_interval_minutes * 132_000`).
+    pub stale_after_ms: u64,
+    /// Server receipt timestamp (ms) of the last Defender `policy.report`, if any.
+    pub last_observation_received_ms: Option<u64>,
+    /// Agent observation timestamp (ms) of the last Defender `policy.report`, if any.
+    pub last_observation_collected_ms: Option<u64>,
+    /// Time source reported by the agent for `last_observation_collected_ms`.
+    pub last_observation_time_source: Option<InventoryTimeSource>,
+    /// Whether the latest report's `policy_sha256` equals the device's current `compiled_policies.sha256`.
+    pub policy_sha256_matches: bool,
+    /// Last reported Defender running mode (`DF-12`), if known.
+    pub defender_running_mode: Option<DefenderRunningMode>,
+    /// Last reported `IsTamperProtected` (`DF-13`), if known.
+    pub tamper_protected: Option<bool>,
+    /// Last reported `TamperProtectionSource` (`DF-13`), if known.
+    pub tamper_protection_source: Option<String>,
+    /// Last reported signature age in whole UTC hours (`DF-14`), if known.
+    pub signature_age_hours: Option<u64>,
+    /// Whether Defender reported signatures were never updated (`DF-14`).
+    pub signature_never_updated: bool,
+    /// Per-`DF-56`-state setting counts from the latest Defender report.
+    pub df56_counts: Df56Counts,
+    /// Sorted distinct `DF-39` authorities currently owning one or more settings on this device.
+    pub owners: Vec<PolicyOwner>,
+    /// Number of settings with `state NOT IN ('compliant', 'not_applicable')` in the latest report.
+    pub differing_count: u64,
+    /// Field-by-field desired vs actual diffs for non-compliant/non-applicable settings on this device.
+    pub differing_fields: Vec<ComplianceSettingDiff>,
+}
+
+/// Response body for `GET /api/v1/fleet/compliance/defender` and `GET /api/v1/tenants/{tenant_id}/compliance/defender`
+/// (`DF-65`, `MT-127` to `MT-129`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DefenderComplianceMatrixResponse {
+    /// Server wall-clock timestamp (ms) at which freshness and staleness were evaluated (`MT-128`).
+    pub evaluated_at_ms: u64,
+    /// Exact compliance counts across all devices in the `(tenant_id, site_id)` scope.
+    pub totals: ComplianceRollupCounts,
+    /// Per-tenant compliance rollups across authorized tenants in scope (derived from returned sites).
+    pub tenants: Vec<ComplianceTenantSummary>,
+    /// Per-site compliance rollups across authorized sites in scope (capped at `compliance_summary_sites_max`).
+    pub sites: Vec<ComplianceSiteSummary>,
+    /// `true` if more than `compliance_summary_sites_max` sites exist in scope (`totals` remains exact).
+    pub sites_truncated: bool,
+    /// One paginated slice of devices matching all active filters, ordered by `device_id ASC`.
+    pub devices: Vec<ComplianceDeviceSummary>,
+    /// Keyset cursor (`device_id`) to pass as `after=` for the next page, or `null` at end.
+    pub next_cursor: Option<String>,
+}
+
+/// One setting row in [`DeviceDefenderComplianceDetail`] (`DF-56`, `MT-128`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceComplianceSettingDetail {
+    /// Canonical Defender setting key.
+    pub setting: String,
+    /// Reported `DF-56` compliance state.
+    pub state: ComplianceState,
+    /// Machine-readable reason, if any.
+    pub reason: Option<String>,
+    /// Controlling authority (`DF-39`, present iff `state == ManagedElsewhere`).
+    pub owner: Option<PolicyOwner>,
+    /// Desired policy value reported for this setting, if any.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "unknown"))]
+    pub desired: Option<serde_json::Value>,
+    /// Actual value observed on the device (or pre-repair value for `repaired`), if any.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "unknown"))]
+    pub actual: Option<serde_json::Value>,
+    /// Unmet dependency codes reported beside this setting (`DF-18`, `DF-23`, `DF-27`).
+    pub unmet_dependencies: Vec<String>,
+    /// Observation timestamp (ms) stored on this setting row, if any.
+    pub collected_ms: Option<u64>,
+    /// Time source stored on this setting row, if any.
+    pub time_source: Option<InventoryTimeSource>,
+    /// Server receipt timestamp (ms) stored on this setting row.
+    pub reported_ms: u64,
+}
+
+/// Response body for `GET /api/v1/tenants/{tenant_id}/devices/{device_id}/compliance` (`DF-65`, `MT-128`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceDefenderComplianceDetail {
+    /// Server wall-clock timestamp (ms) at which freshness and staleness were evaluated (`MT-128`).
+    pub evaluated_at_ms: u64,
+    /// Owning tenant identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub tenant_id: Id,
+    /// Owning tenant display name.
+    pub tenant_name: String,
+    /// Device's current site identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Device's current site display name.
+    pub site_name: String,
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Endpoint-reported hostname, if known (untrusted text, `PR-66`).
+    pub hostname: Option<String>,
+    /// Device's update ring.
+    pub ring: DeviceRing,
+    /// Whether the agent channel is connected now.
+    pub connected: bool,
+    /// Server timestamp of the last agent heartbeat/activity, if any.
+    pub last_seen_ms: Option<u64>,
+    /// Revocation timestamp if revoked (`null` for active devices).
+    pub revoked_ms: Option<u64>,
+    /// Computed 6-bucket compliance status at `evaluated_at_ms` (`DF-65`).
+    pub status: ComplianceStatus,
+    /// Present iff `status == Stale` (`Q-50`, `DF-65`).
+    pub stale_reason: Option<ComplianceStaleReason>,
+    /// Present iff `status == Unknown` (`DF-55`, `DF-65`).
+    pub unknown_reason: Option<ComplianceUnknownReason>,
+    /// Effective `drift_interval_minutes` (`15..=60`, default `30`) governing `stale_after_ms`.
+    pub drift_interval_minutes: u16,
+    /// Exact `Q-50` staleness threshold in milliseconds (`drift_interval_minutes * 132_000`).
+    pub stale_after_ms: u64,
+    /// Lowercase hex SHA-256 of the device's current `compiled_policies.sha256`, if compiled.
+    pub compiled_policy_sha256: Option<String>,
+    /// Monotonic sequence number of the latest Defender `policy.report`, if any.
+    pub report_sequence: Option<u64>,
+    /// Schema version of the latest Defender `policy.report`, if any.
+    pub report_schema_version: Option<String>,
+    /// Lowercase hex SHA-256 of the policy evaluated by the latest report, if any.
+    pub report_policy_sha256: Option<String>,
+    /// Whether `report_policy_sha256` equals `compiled_policy_sha256`.
+    pub policy_sha256_matches: bool,
+    /// Server receipt timestamp (ms) of the latest Defender report, if any.
+    pub last_observation_received_ms: Option<u64>,
+    /// Agent observation timestamp (ms) of the latest Defender report, if any.
+    pub last_observation_collected_ms: Option<u64>,
+    /// Time source reported by the agent for `last_observation_collected_ms`.
+    pub last_observation_time_source: Option<InventoryTimeSource>,
+    /// Full Defender family observation (`DF-57`), if a report exists.
+    pub observation: Option<DefenderReportObservation>,
+    /// Per-`DF-56`-state setting counts for this device.
+    pub df56_counts: Df56Counts,
+    /// Sorted distinct `DF-39` authorities currently owning one or more settings on this device.
+    pub owners: Vec<PolicyOwner>,
+    /// Number of settings with `state NOT IN ('compliant', 'not_applicable')`.
+    pub differing_count: u64,
+    /// All stored `DF-56` setting rows ordered by `setting ASC`.
+    pub settings: Vec<DeviceComplianceSettingDetail>,
+}
+
 /// The whole of `web/src/lib/api/types.ts`: a header, then every type's declaration.
 #[cfg(any(test, feature = "typescript"))]
 #[must_use]
@@ -2916,6 +3371,27 @@ pub fn typescript() -> String {
         GlobalPolicyPreviewResponse::decl(&config),
         UpdateGlobalPolicyRequest::decl(&config),
         GlobalPolicyUpdateResponse::decl(&config),
+        ExclusionKind::decl(&config),
+        ComplianceState::decl(&config),
+        PolicyOwner::decl(&config),
+        DefenderRunningMode::decl(&config),
+        AntivirusRegistrationState::decl(&config),
+        RegisteredAntivirus::decl(&config),
+        UnlistedExclusionEntry::decl(&config),
+        UnlistedExclusionBucket::decl(&config),
+        DefenderReportObservation::decl(&config),
+        ComplianceStatus::decl(&config),
+        ComplianceStaleReason::decl(&config),
+        ComplianceUnknownReason::decl(&config),
+        Df56Counts::decl(&config),
+        ComplianceRollupCounts::decl(&config),
+        ComplianceTenantSummary::decl(&config),
+        ComplianceSiteSummary::decl(&config),
+        ComplianceSettingDiff::decl(&config),
+        ComplianceDeviceSummary::decl(&config),
+        DefenderComplianceMatrixResponse::decl(&config),
+        DeviceComplianceSettingDetail::decl(&config),
+        DeviceDefenderComplianceDetail::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\

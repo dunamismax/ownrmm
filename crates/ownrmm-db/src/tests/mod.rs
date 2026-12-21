@@ -98,6 +98,9 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_purge_expired_job_output",
     "x_roll_partitions",
     "x_rollup_metrics",
+    "x_sa_defender_compliance_devices",
+    "x_sa_defender_compliance_diffs",
+    "x_sa_defender_compliance_summary",
     "x_sa_devices",
     "x_sa_tenants",
 ];

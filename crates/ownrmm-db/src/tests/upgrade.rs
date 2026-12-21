@@ -25,11 +25,15 @@ fn wrong_sealing_keys() -> SealingKeys {
 fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_readiness() {
     run(async {
         let versions = migration_versions();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "update test if a new migration is added");
+        assert_eq!(
+            versions,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            "update test if a new migration is added"
+        );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=11) stepping forward to 12.
-        for start_version in 0..=11i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=12) stepping forward to 13.
+        for start_version in 0..=12i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();

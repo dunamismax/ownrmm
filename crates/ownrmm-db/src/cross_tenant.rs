@@ -6,19 +6,28 @@
 
 use std::collections::BTreeMap;
 
+use ownrmm_proto::api::{ComplianceRollupCounts, ComplianceStaleReason, ComplianceStatus, ComplianceUnknownReason};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::Value;
 use ownrmm_proto::metrics::{METRIC_ROLLUP_HOURS_MAX, METRIC_SAMPLE_BATCH_MAX, MetricSampleValues};
+use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, PolicyOwner};
 use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
 
 use crate::audit::AuditRecord;
 use crate::authority::{Hold, Place};
+use crate::compliance::{
+    COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, ComplianceDeviceRow, ComplianceDiffRow, ComplianceSiteRollupRow,
+    ComplianceSummaryRows, build_df56_counts_i32, build_rollup_counts, parse_drift_minutes, parse_non_negative_i32_u64,
+    parse_owners, parse_unmet_deps_json,
+};
 use crate::convert;
 use crate::db::Db;
 use crate::error::{Error, ErrorKind};
 use crate::platform::PlatformTx;
+use crate::policy::parse_ring;
 use crate::scope::{Role, SuperAdminView};
 
 /// Default page size for `GET /api/v1/tenants` (MT-103).
@@ -510,6 +519,38 @@ pub struct FleetDevice {
     pub revoked: bool,
 }
 
+/// Query parameters for [`PlatformTx::sa_defender_compliance_matrix`] (`MT-127`, `MT-128`).
+#[derive(Debug, Clone, Default)]
+pub struct SaComplianceMatrixQuery<'a> {
+    /// Optional tenant filter (`None` for all active tenants).
+    pub tenant_id: Option<&'a Id>,
+    /// Optional site filter.
+    pub site_id: Option<&'a Id>,
+    /// Optional 6-bucket status filter.
+    pub status: Option<ComplianceStatus>,
+    /// Optional `DF-56` state drilldown filter.
+    pub df56_state: Option<ComplianceState>,
+    /// Optional `DF-39` controlling authority filter.
+    pub owner: Option<PolicyOwner>,
+    /// Optional case-insensitive literal hostname substring (`1..=64` UTF-8 bytes).
+    pub query: Option<&'a str>,
+    /// Keyset cursor (`device_id > after`).
+    pub after: Option<&'a Id>,
+    /// Maximum device rows to return (`1..=200`).
+    pub limit: u32,
+}
+
+/// Complete `super_admin` fleet Defender compliance matrix slice (`MT-127`, `MT-128`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaComplianceMatrixResult {
+    /// Exact fleet/scope totals and capped per-site rollups.
+    pub summary: ComplianceSummaryRows,
+    /// Paginated devices ordered by `device_id ASC`.
+    pub devices: Vec<ComplianceDeviceRow>,
+    /// Differing `app.compliance` rows for `devices`.
+    pub diffs: Vec<ComplianceDiffRow>,
+}
+
 impl PlatformTx {
     /// Records the use of a view across tenants in `sa_view_uses` (place 7) and queues `super_admin.view`
     /// on this transaction when this is the first call for `(session, view, UTC hour)` (MT-45, MT-94,
@@ -644,6 +685,318 @@ impl PlatformTx {
                 })
             })
             .collect()
+    }
+
+    /// MT-44, MT-94, MT-95, MT-127, MT-128: `super_admin` cross-tenant Defender compliance matrix over active
+    /// (non-archived) tenants and non-revoked devices.
+    ///
+    /// Validates `tenant_id`/`site_id` scope first via `app.x_sa_defender_compliance_summary`: returns
+    /// `Ok(None)` when an explicit `tenant_id` or `site_id` does not match an active tenant/site (`P0002`),
+    /// recording zero `sa_view_uses` and zero `super_admin.view` audit entries (`MT-94`). On success, records
+    /// `sa_view_uses` (`view = "defender_compliance"`) once at place 7 and loads the paginated device page and
+    /// its differing `app.compliance` rows.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Denied`] when not an active `super_admin`, or another DB error.
+    pub async fn sa_defender_compliance_matrix(
+        &mut self,
+        view: &SuperAdminView,
+        query: &SaComplianceMatrixQuery<'_>,
+        now_ms: u64,
+    ) -> Result<Option<SaComplianceMatrixResult>, Error> {
+        let operator_uuid = convert::uuid(&view.operator)?;
+        let session_uuid = convert::uuid(&view.session)?;
+        self.held.require_exclusive(Place::Operator, operator_uuid)?;
+        self.held.require_exclusive(Place::Session, session_uuid)?;
+
+        let now_i64 = convert::ms(now_ms)?;
+        let tenant_uuid = query.tenant_id.map(convert::uuid).transpose()?;
+        let site_uuid = query.site_id.map(convert::uuid).transpose()?;
+
+        let summary_rows = match sqlx::query!(
+            r#"SELECT is_total AS "is_total!",
+                      tenant_id,
+                      tenant_name AS "tenant_name!",
+                      site_id,
+                      site_name AS "site_name!",
+                      total_devices AS "total_devices!",
+                      compliant AS "compliant!",
+                      drifting AS "drifting!",
+                      failing AS "failing!",
+                      not_applicable AS "not_applicable!",
+                      stale AS "stale!",
+                      unknown AS "unknown!",
+                      df56_not_applicable AS "df56_not_applicable!",
+                      df56_not_enforced AS "df56_not_enforced!",
+                      df56_defender_off AS "df56_defender_off!",
+                      df56_managed_elsewhere AS "df56_managed_elsewhere!",
+                      df56_not_auditable AS "df56_not_auditable!",
+                      df56_error AS "df56_error!",
+                      df56_compliant AS "df56_compliant!",
+                      df56_repaired AS "df56_repaired!",
+                      df56_drift AS "df56_drift!"
+               FROM app.x_sa_defender_compliance_summary(
+                   $1,
+                   timezone('UTC', 'epoch'::timestamp
+                       + make_interval(days => ($2::bigint / 86400000)::integer)
+                       + ($2::bigint % 86400000) * interval '1 millisecond'),
+                   $3,
+                   $4
+               )"#,
+            operator_uuid,
+            now_i64,
+            tenant_uuid,
+            site_uuid,
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let mapped = Error::from(err);
+                if mapped.sqlstate() == Some("P0002") {
+                    return Ok(None);
+                }
+                return Err(mapped);
+            }
+        };
+
+        // Record `sa_view_uses` strictly after active `super_admin` and scope checks succeed (MT-94).
+        self.held.take(Place::SaViewUse, session_uuid, Hold::Exclusive)?;
+        self.note_view_use(view, "defender_compliance", now_ms).await?;
+
+        let mut totals = ComplianceRollupCounts::default();
+        let mut raw_sites = Vec::new();
+        for row in summary_rows {
+            let counts = build_rollup_counts(
+                row.total_devices,
+                row.compliant,
+                row.drifting,
+                row.failing,
+                row.not_applicable,
+                row.stale,
+                row.unknown,
+                row.df56_not_applicable,
+                row.df56_not_enforced,
+                row.df56_defender_off,
+                row.df56_managed_elsewhere,
+                row.df56_not_auditable,
+                row.df56_error,
+                row.df56_compliant,
+                row.df56_repaired,
+                row.df56_drift,
+            )?;
+            if row.is_total {
+                totals = counts;
+            } else {
+                let tid = row
+                    .tenant_id
+                    .ok_or_else(|| Error::new(ErrorKind::Invalid, "site summary row missing tenant_id"))?;
+                let sid =
+                    row.site_id.ok_or_else(|| Error::new(ErrorKind::Invalid, "site summary row missing site_id"))?;
+                raw_sites.push(ComplianceSiteRollupRow {
+                    tenant_id: convert::id(tid),
+                    tenant_name: row.tenant_name,
+                    site_id: convert::id(sid),
+                    site_name: row.site_name,
+                    counts,
+                });
+            }
+        }
+        let sites_truncated = raw_sites.len() > COMPLIANCE_SUMMARY_SITES_MAX;
+        raw_sites.truncate(COMPLIANCE_SUMMARY_SITES_MAX);
+
+        let status_str = query.status.map(ComplianceStatus::as_str);
+        let df56_str = query.df56_state.map(ComplianceState::as_str);
+        let owner_str = query.owner.map(PolicyOwner::as_str);
+        let after_uuid = query.after.map(convert::uuid).transpose()?;
+        let limit = i32::try_from(query.limit.clamp(1, COMPLIANCE_PAGE_MAX)).unwrap_or(200);
+
+        let device_rows = sqlx::query!(
+            r#"SELECT tenant_id AS "tenant_id!",
+                      tenant_name AS "tenant_name!",
+                      site_id AS "site_id!",
+                      site_name AS "site_name!",
+                      device_id AS "device_id!",
+                      hostname,
+                      ring AS "ring!",
+                      connected AS "connected!",
+                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms,
+                      status AS "status!",
+                      stale_reason,
+                      unknown_reason,
+                      drift_interval_minutes AS "drift_interval_minutes!",
+                      (extract(epoch FROM collected_at) * 1000)::bigint AS collected_ms,
+                      (extract(epoch FROM received_at) * 1000)::bigint AS received_ms,
+                      time_source,
+                      policy_sha256_matches AS "policy_sha256_matches!",
+                      running_mode,
+                      tamper_protected,
+                      tamper_protection_source,
+                      signature_age_hours,
+                      signature_never_updated AS "signature_never_updated!",
+                      cnt_not_applicable AS "cnt_not_applicable!",
+                      cnt_not_enforced AS "cnt_not_enforced!",
+                      cnt_defender_off AS "cnt_defender_off!",
+                      cnt_managed_elsewhere AS "cnt_managed_elsewhere!",
+                      cnt_not_auditable AS "cnt_not_auditable!",
+                      cnt_error AS "cnt_error!",
+                      cnt_compliant AS "cnt_compliant!",
+                      cnt_repaired AS "cnt_repaired!",
+                      cnt_drift AS "cnt_drift!",
+                      owners AS "owners!",
+                      differing_count AS "differing_count!"
+               FROM app.x_sa_defender_compliance_devices(
+                   $1,
+                   timezone('UTC', 'epoch'::timestamp
+                       + make_interval(days => ($2::bigint / 86400000)::integer)
+                       + ($2::bigint % 86400000) * interval '1 millisecond'),
+                   $3, $4, $5, $6, $7, $8, $9, $10
+               )"#,
+            operator_uuid,
+            now_i64,
+            tenant_uuid,
+            site_uuid,
+            status_str,
+            df56_str,
+            owner_str,
+            query.query,
+            after_uuid,
+            limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let mut devices = Vec::with_capacity(device_rows.len());
+        let mut diff_tenants = Vec::with_capacity(device_rows.len());
+        let mut diff_devices = Vec::with_capacity(device_rows.len());
+        for row in device_rows {
+            let status = ComplianceStatus::parse(&row.status)
+                .ok_or_else(|| Error::new(ErrorKind::Invalid, "computed compliance status is invalid"))?;
+            let stale_reason = row
+                .stale_reason
+                .as_deref()
+                .map(|s| {
+                    ComplianceStaleReason::parse(s)
+                        .ok_or_else(|| Error::new(ErrorKind::Invalid, "computed stale_reason is invalid"))
+                })
+                .transpose()?;
+            let unknown_reason = row
+                .unknown_reason
+                .as_deref()
+                .map(|s| {
+                    ComplianceUnknownReason::parse(s)
+                        .ok_or_else(|| Error::new(ErrorKind::Invalid, "computed unknown_reason is invalid"))
+                })
+                .transpose()?;
+            let time_source = row
+                .time_source
+                .as_deref()
+                .map(|s| {
+                    InventoryTimeSource::parse(s)
+                        .ok_or_else(|| Error::new(ErrorKind::Invalid, "stored time_source is invalid"))
+                })
+                .transpose()?;
+            let running_mode = row.running_mode.as_deref().and_then(DefenderRunningMode::parse);
+            let signature_age_hours = row.signature_age_hours.and_then(|v| u64::try_from(v).ok());
+            let differing_count = parse_non_negative_i32_u64(row.differing_count)?;
+            if differing_count > 0 {
+                diff_tenants.push(row.tenant_id);
+                diff_devices.push(row.device_id);
+            }
+            devices.push(ComplianceDeviceRow {
+                tenant_id: convert::id(row.tenant_id),
+                tenant_name: row.tenant_name,
+                site_id: convert::id(row.site_id),
+                site_name: row.site_name,
+                device_id: convert::id(row.device_id),
+                hostname: row.hostname,
+                ring: parse_ring(&row.ring)?,
+                connected: row.connected,
+                last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
+                revoked_ms: None,
+                status,
+                stale_reason,
+                unknown_reason,
+                drift_interval_minutes: parse_drift_minutes(row.drift_interval_minutes)?,
+                received_ms: row.received_ms.and_then(|v| u64::try_from(v).ok()),
+                collected_ms: row.collected_ms.and_then(|v| u64::try_from(v).ok()),
+                time_source,
+                policy_sha256_matches: row.policy_sha256_matches,
+                running_mode,
+                tamper_protected: row.tamper_protected,
+                tamper_protection_source: row.tamper_protection_source,
+                signature_age_hours,
+                signature_never_updated: row.signature_never_updated,
+                df56_counts: build_df56_counts_i32(
+                    row.cnt_not_applicable,
+                    row.cnt_not_enforced,
+                    row.cnt_defender_off,
+                    row.cnt_managed_elsewhere,
+                    row.cnt_not_auditable,
+                    row.cnt_error,
+                    row.cnt_compliant,
+                    row.cnt_repaired,
+                    row.cnt_drift,
+                )?,
+                owners: parse_owners(&row.owners)?,
+                differing_count,
+            });
+        }
+
+        let diffs = if diff_devices.is_empty() {
+            Vec::new()
+        } else {
+            let diff_rows = sqlx::query!(
+                r#"SELECT tenant_id AS "tenant_id!",
+                          device_id AS "device_id!",
+                          setting AS "setting!",
+                          state AS "state!",
+                          reason,
+                          owner,
+                          desired_json,
+                          actual_json,
+                          unmet_deps_json AS "unmet_deps_json!"
+                   FROM app.x_sa_defender_compliance_diffs($1, $2, $3)"#,
+                operator_uuid,
+                &diff_tenants,
+                &diff_devices,
+            )
+            .fetch_all(&mut *self.tx)
+            .await?;
+
+            let mut out = Vec::with_capacity(diff_rows.len());
+            for row in diff_rows {
+                let state = ComplianceState::parse(&row.state)
+                    .ok_or_else(|| Error::new(ErrorKind::Invalid, "stored compliance state is invalid"))?;
+                let owner = row
+                    .owner
+                    .as_deref()
+                    .map(|o| {
+                        PolicyOwner::parse(o).ok_or_else(|| Error::new(ErrorKind::Invalid, "stored owner is invalid"))
+                    })
+                    .transpose()?;
+                out.push(ComplianceDiffRow {
+                    tenant_id: convert::id(row.tenant_id),
+                    device_id: convert::id(row.device_id),
+                    setting: row.setting,
+                    state,
+                    reason: row.reason,
+                    owner,
+                    desired_json: row.desired_json,
+                    actual_json: row.actual_json,
+                    unmet_dependencies: parse_unmet_deps_json(&row.unmet_deps_json)?,
+                });
+            }
+            out
+        };
+
+        Ok(Some(SaComplianceMatrixResult {
+            summary: ComplianceSummaryRows { totals, sites: raw_sites, sites_truncated },
+            devices,
+            diffs,
+        }))
     }
 
     /// MT-37, MT-95: the active (non-archived) tenants an enabled operator holds a role in, read on this

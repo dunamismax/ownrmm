@@ -182,6 +182,23 @@ impl Db {
                     WHERE n.nspname = 'app' AND c.relname = 'metric_samples'
                       AND x.conname = 'metric_samples_tenant_device_time_key'
                 )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'compiled_policies'
+                      AND a.attname = 'drift_interval_minutes' AND NOT a.attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'device_policy_reports'
+                      AND a.attname = 'settings_total' AND NOT a.attisdropped
+                )
+                AND to_regprocedure('app.x_sa_defender_compliance_summary(uuid,timestamptz,uuid,uuid)') IS NOT NULL
+                AND to_regprocedure('app.x_sa_defender_compliance_devices(uuid,timestamptz,uuid,uuid,text,text,text,text,uuid,integer)') IS NOT NULL
+                AND to_regprocedure('app.x_sa_defender_compliance_diffs(uuid,uuid[],uuid[])') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

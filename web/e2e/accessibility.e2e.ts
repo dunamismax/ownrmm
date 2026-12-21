@@ -4,6 +4,8 @@ import { expect, test, type Page } from '@playwright/test';
 import type {
 	AccountFactors,
 	AuditEvent,
+	DefenderComplianceMatrixResponse,
+	DeviceDefenderComplianceDetail,
 	DeviceEffectivePolicy,
 	DeviceInfo,
 	DeviceInventory,
@@ -865,6 +867,228 @@ async function mountConsoleFixtures(page: Page) {
 			} satisfies GlobalPolicyInfo)
 		})
 	);
+	const complianceMatrixFixture: DefenderComplianceMatrixResponse = {
+		evaluated_at_ms: RECEIVED_MS,
+		totals: {
+			total_devices: 2,
+			compliant: 0,
+			drifting: 1,
+			failing: 0,
+			not_applicable: 0,
+			stale: 1,
+			unknown: 0,
+			df56: {
+				not_applicable: 0,
+				not_enforced: 0,
+				defender_off: 0,
+				managed_elsewhere: 0,
+				not_auditable: 0,
+				error: 0,
+				compliant: 1,
+				repaired: 0,
+				drift: 1
+			}
+		},
+		tenants: [
+			{
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				counts: {
+					total_devices: 2,
+					compliant: 0,
+					drifting: 1,
+					failing: 0,
+					not_applicable: 0,
+					stale: 1,
+					unknown: 0,
+					df56: {
+						not_applicable: 0,
+						not_enforced: 0,
+						defender_off: 0,
+						managed_elsewhere: 0,
+						not_auditable: 0,
+						error: 0,
+						compliant: 1,
+						repaired: 0,
+						drift: 1
+					}
+				}
+			}
+		],
+		sites: [
+			{
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				site_id: SITE_A1,
+				site_name: 'Main Clinic',
+				counts: {
+					total_devices: 2,
+					compliant: 0,
+					drifting: 1,
+					failing: 0,
+					not_applicable: 0,
+					stale: 1,
+					unknown: 0,
+					df56: {
+						not_applicable: 0,
+						not_enforced: 0,
+						defender_off: 0,
+						managed_elsewhere: 0,
+						not_auditable: 0,
+						error: 0,
+						compliant: 1,
+						repaired: 0,
+						drift: 1
+					}
+				}
+			}
+		],
+		sites_truncated: false,
+		devices: [
+			{
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				site_id: SITE_A1,
+				site_name: 'Main Clinic',
+				device_id: DEV_A1,
+				hostname: 'LAB-WIN11-01',
+				ring: 'standard',
+				connected: true,
+				last_seen_ms: RECEIVED_MS,
+				revoked_ms: null,
+				status: 'drifting',
+				stale_reason: null,
+				unknown_reason: null,
+				drift_interval_minutes: 30,
+				stale_after_ms: 3_960_000,
+				last_observation_received_ms: RECEIVED_MS - 60_000,
+				last_observation_collected_ms: COLLECTED_MS,
+				last_observation_time_source: 'server_estimate',
+				policy_sha256_matches: true,
+				defender_running_mode: 'active',
+				tamper_protected: true,
+				tamper_protection_source: 'ATP',
+				signature_age_hours: 1,
+				signature_never_updated: false,
+				owners: ['group_policy'],
+				df56_counts: {
+					not_applicable: 0,
+					not_enforced: 0,
+					defender_off: 0,
+					managed_elsewhere: 0,
+					not_auditable: 0,
+					error: 0,
+					compliant: 1,
+					repaired: 0,
+					drift: 1
+				},
+				differing_count: 1,
+				differing_fields: [
+					{
+						setting: 'network_protection',
+						state: 'drift',
+						reason: 'value_mismatch',
+						owner: 'group_policy',
+						desired: 'block',
+						actual: 'audit',
+						unmet_dependencies: []
+					}
+				]
+			}
+		],
+		next_cursor: null
+	};
+	await page.route('**/api/v1/fleet/compliance/defender**', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(complianceMatrixFixture)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/compliance/defender**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(complianceMatrixFixture)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_A1}/compliance`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				evaluated_at_ms: RECEIVED_MS,
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				site_id: SITE_A1,
+				site_name: 'Main Clinic',
+				device_id: DEV_A1,
+				hostname: 'LAB-WIN11-01',
+				ring: 'standard',
+				connected: true,
+				last_seen_ms: RECEIVED_MS,
+				revoked_ms: null,
+				status: 'drifting',
+				stale_reason: null,
+				unknown_reason: null,
+				drift_interval_minutes: 30,
+				stale_after_ms: 3_960_000,
+				compiled_policy_sha256: 'b'.repeat(64),
+				report_policy_sha256: 'b'.repeat(64),
+				policy_sha256_matches: true,
+				report_sequence: 1,
+				report_schema_version: '1.0',
+				last_observation_received_ms: RECEIVED_MS - 60_000,
+				last_observation_collected_ms: COLLECTED_MS,
+				last_observation_time_source: 'server_estimate',
+				owners: ['group_policy'],
+				df56_counts: {
+					not_applicable: 0,
+					not_enforced: 0,
+					defender_off: 0,
+					managed_elsewhere: 0,
+					not_auditable: 0,
+					error: 0,
+					compliant: 1,
+					repaired: 0,
+					drift: 1
+				},
+				differing_count: 1,
+				observation: {
+					running_mode: 'active',
+					raw_running_mode: 'Normal',
+					disable_antispyware_gpo: false,
+					tamper_protected: true,
+					tamper_protection_source: 'ATP',
+					signature_age_hours: 1,
+					signature_never_updated: false,
+					signature_version: '1.421.100.0',
+					product_version: '4.18.25010.11',
+					engine_version: '1.1.25010.7',
+					managed_defender_product_type: 6,
+					controlled_configuration_state: null,
+					security_center_available: true,
+					registered_antivirus: [],
+					unmanaged_asr_rules: {},
+					unlisted_exclusions: {}
+				},
+				settings: [
+					{
+						setting: 'network_protection',
+						state: 'drift',
+						reason: 'value_mismatch',
+						owner: 'group_policy',
+						desired: 'block',
+						actual: 'audit',
+						unmet_dependencies: [],
+						collected_ms: COLLECTED_MS,
+						time_source: 'server_estimate',
+						reported_ms: RECEIVED_MS - 60_000
+					}
+				]
+			} satisfies DeviceDefenderComplianceDetail)
+		})
+	);
 }
 
 async function expectAccessibleNoOverflow(page: Page, label: string) {
@@ -1034,6 +1258,14 @@ test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive
 				);
 				await expectAccessibleNoOverflow(page, `/policies ${tabName} (${scheme})`);
 			}
+
+			await page.goto('/compliance', { waitUntil: 'networkidle' });
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Defender compliance' })
+			).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/compliance (${scheme})`);
+			await page.getByRole('button', { name: /Show 1 diff/ }).click();
+			await expectAccessibleNoOverflow(page, `/compliance expanded diffs (${scheme})`);
 		}
 
 		expect(seen.errors).toEqual([]);
@@ -1222,6 +1454,7 @@ test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/
 				'/setup',
 				'/devices',
 				`/devices/${TENANT_A}/${DEV_A1}`,
+				'/compliance',
 				'/policies',
 				'/software',
 				'/scripts',

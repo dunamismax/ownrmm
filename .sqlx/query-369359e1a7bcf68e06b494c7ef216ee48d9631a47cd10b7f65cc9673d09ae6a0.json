@@ -1,0 +1,179 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH now_ts AS (\n                   SELECT timezone(\n                       'UTC',\n                       'epoch'::timestamp\n                           + make_interval(days => ($2::bigint / 86400000)::integer)\n                           + ($2::bigint % 86400000) * interval '1 millisecond'\n                   ) AS p_now\n               )\n               SELECT s.tenant_id AS \"tenant_id!\",\n                      t.name AS \"tenant_name!\",\n                      s.id AS \"site_id!\",\n                      s.name AS \"site_name!\",\n                      count(d.id)::bigint AS \"total_devices!\",\n                      count(d.id) FILTER (WHERE dev.status = 'compliant')::bigint AS \"compliant!\",\n                      count(d.id) FILTER (WHERE dev.status = 'drifting')::bigint AS \"drifting!\",\n                      count(d.id) FILTER (WHERE dev.status = 'failing')::bigint AS \"failing!\",\n                      count(d.id) FILTER (WHERE dev.status = 'not_applicable')::bigint AS \"not_applicable!\",\n                      count(d.id) FILTER (WHERE dev.status = 'stale')::bigint AS \"stale!\",\n                      count(d.id) FILTER (WHERE dev.status = 'unknown')::bigint AS \"unknown!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_not_applicable > 0)::bigint AS \"df56_not_applicable!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_not_enforced > 0)::bigint AS \"df56_not_enforced!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_defender_off > 0)::bigint AS \"df56_defender_off!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_managed_elsewhere > 0)::bigint AS \"df56_managed_elsewhere!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_not_auditable > 0)::bigint AS \"df56_not_auditable!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_error > 0)::bigint AS \"df56_error!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_compliant > 0)::bigint AS \"df56_compliant!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_repaired > 0)::bigint AS \"df56_repaired!\",\n                      count(d.id) FILTER (WHERE dev.is_fresh AND dev.cnt_drift > 0)::bigint AS \"df56_drift!\"\n               FROM app.tenants AS t\n               JOIN app.sites AS s ON s.tenant_id = t.id\n               CROSS JOIN now_ts AS n\n               LEFT JOIN app.devices AS d\n                      ON d.tenant_id = s.tenant_id\n                     AND d.site_id = s.id\n                     AND ($4::boolean OR d.revoked_at IS NULL)\n               LEFT JOIN app.compiled_policies AS cp\n                      ON cp.tenant_id = d.tenant_id AND cp.device_id = d.id\n               LEFT JOIN app.device_policy_reports AS r\n                      ON r.tenant_id = d.tenant_id AND r.device_id = d.id AND r.family = 'defender'\n               LEFT JOIN LATERAL (\n                   SELECT\n                       CASE\n                           WHEN d.id IS NULL THEN NULL\n                           WHEN r.device_id IS NULL OR r.policy_sha256 IS NULL OR r.settings_total = 0 THEN 'unknown'\n                           WHEN r.received_at > n.p_now\n                             OR n.p_now - r.received_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132)\n                             OR r.time_source <> 'server_estimate'\n                             OR r.collected_at < 'epoch'::timestamptz\n                             OR r.collected_at > n.p_now + interval '5 minutes'\n                             OR r.collected_at > r.received_at + interval '5 minutes'\n                             OR (r.collected_at <= n.p_now\n                                 AND n.p_now - r.collected_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))\n                             OR cp.sha256 IS NULL\n                             OR r.policy_sha256 IS DISTINCT FROM cp.sha256\n                               THEN 'stale'\n                           WHEN r.cnt_defender_off > 0\n                             OR r.cnt_error > 0\n                             OR r.cnt_not_auditable > 0\n                             OR r.cnt_managed_elsewhere > 0\n                             OR r.has_blocking_not_enforced\n                               THEN 'failing'\n                           WHEN r.cnt_drift > 0 OR r.cnt_repaired > 0 THEN 'drifting'\n                           WHEN r.has_observation_only OR r.cnt_compliant = 0 THEN 'not_applicable'\n                           ELSE 'compliant'\n                       END AS status,\n                       (\n                           d.id IS NOT NULL\n                           AND r.device_id IS NOT NULL\n                           AND r.policy_sha256 IS NOT NULL\n                           AND r.settings_total > 0\n                           AND r.received_at <= n.p_now\n                           AND n.p_now - r.received_at < make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132)\n                           AND r.time_source = 'server_estimate'\n                           AND r.collected_at >= 'epoch'::timestamptz\n                           AND r.collected_at <= n.p_now + interval '5 minutes'\n                           AND r.collected_at <= r.received_at + interval '5 minutes'\n                           AND (r.collected_at > n.p_now\n                                OR n.p_now - r.collected_at < make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))\n                           AND cp.sha256 IS NOT NULL\n                           AND r.policy_sha256 = cp.sha256\n                       ) AS is_fresh,\n                       coalesce(r.cnt_not_applicable, 0) AS cnt_not_applicable,\n                       coalesce(r.cnt_not_enforced, 0) AS cnt_not_enforced,\n                       coalesce(r.cnt_defender_off, 0) AS cnt_defender_off,\n                       coalesce(r.cnt_managed_elsewhere, 0) AS cnt_managed_elsewhere,\n                       coalesce(r.cnt_not_auditable, 0) AS cnt_not_auditable,\n                       coalesce(r.cnt_error, 0) AS cnt_error,\n                       coalesce(r.cnt_compliant, 0) AS cnt_compliant,\n                       coalesce(r.cnt_repaired, 0) AS cnt_repaired,\n                       coalesce(r.cnt_drift, 0) AS cnt_drift\n               ) AS dev ON true\n               WHERE t.id = $1\n                 AND s.tenant_id = $1\n                 AND ($3::uuid IS NULL OR s.id = $3)\n               GROUP BY s.tenant_id, t.name, s.id, s.name\n               ORDER BY s.name ASC, s.id ASC\n               LIMIT 2001",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenants",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "site_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "site_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sites",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "total_devices!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "compliant!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "drifting!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "failing!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "not_applicable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "stale!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "unknown!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "df56_not_applicable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "df56_not_enforced!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "df56_defender_off!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "df56_managed_elsewhere!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "df56_not_auditable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "df56_error!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "df56_compliant!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "df56_repaired!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "df56_drift!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "369359e1a7bcf68e06b494c7ef216ee48d9631a47cd10b7f65cc9673d09ae6a0"
+}

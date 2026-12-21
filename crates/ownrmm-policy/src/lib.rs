@@ -9,6 +9,7 @@ use ownrmm_proto::DecodeError;
 use ownrmm_proto::policy::{PolicyLevel, ProvenanceSource};
 
 pub mod applicability;
+pub mod compliance;
 pub mod defender;
 pub mod diff;
 pub mod fold;
@@ -19,6 +20,12 @@ pub use applicability::{
     CAP_DEFENDER_MODERN, CAP_SECURITY_CENTER2, DefenderApplicability, DeviceProfile, NotApplicableReason,
     WINDOWS_10_1903_BUILD, WINDOWS_1809_BUILD, WMI_PARAM_ASR_RULE_EXCLUSIONS, WMI_PARAM_ASR_RULE_EXCLUSIONS_ID,
     WindowsRole, evaluate_defender_applicability,
+};
+pub use compliance::{
+    DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES, DEFENDER_FUTURE_SKEW_TOLERANCE_MS, DEFENDER_STALE_MS_PER_DRIFT_MINUTE,
+    DefenderComplianceClassification, DefenderComplianceInput, DefenderReportSnapshot, PolicyReportSummaryMetrics,
+    classify_defender_device, defender_stale_after_ms, is_blocking_not_enforced_reason,
+    summarize_policy_report_settings,
 };
 pub use defender::{
     CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, compile_defender,

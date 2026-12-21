@@ -48,6 +48,7 @@ pub mod ceremony;
 pub mod channel;
 pub mod cli;
 pub mod client;
+pub mod compliance;
 pub mod config;
 pub mod devices;
 pub mod enroll;

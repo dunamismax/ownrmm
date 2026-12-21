@@ -182,7 +182,13 @@ export class SimulatedAgent {
 	}
 
 	async connect(
-		options: { sendHello?: boolean; journalId?: string; features?: string[] } = {}
+		options: {
+			sendHello?: boolean;
+			journalId?: string;
+			features?: string[];
+			policySchemas?: Record<string, number>;
+			policySha256?: string | null;
+		} = {}
 	): Promise<void> {
 		if (!this.deviceId) throw new Error('SimulatedAgent must enroll before connecting');
 		if (this.#socket && !this.#socket.destroyed) {
@@ -304,8 +310,8 @@ export class SimulatedAgent {
 					},
 					timezone: { iana: 'America/New_York', utc_offset_s: -18000 },
 					boot_time_ms: Date.now() - 3_600_000,
-					policy_sha256: null,
-					policy_schemas: {},
+					policy_sha256: options.policySha256 ?? null,
+					policy_schemas: options.policySchemas ?? {},
 					journal_id: options.journalId ?? randomUUID(),
 					capabilities: {
 						conpty: { available: true },
@@ -349,6 +355,60 @@ export class SimulatedAgent {
 				accepted: true
 			})
 		);
+	}
+
+	sendPolicyAck(sha256: string): void {
+		this.#seq += 1;
+		this.#sendText(
+			JSON.stringify({
+				t: 'policy.ack',
+				seq: this.#seq,
+				sha256,
+				accepted: true
+			})
+		);
+	}
+
+	async sendPolicyReport(report: {
+		sequence: number;
+		policy_sha256: string | null;
+		collected_at_ms: number;
+		time_source: 'server_estimate' | 'device_wall_clock';
+		settings: Record<string, unknown>;
+		defender?: Record<string, unknown>;
+	}): Promise<Record<string, unknown>> {
+		this.#seq += 1;
+		const seq = this.#seq;
+		const frame: Record<string, unknown> = {
+			t: 'policy.report',
+			seq,
+			report_id: randomUUID(),
+			sequence: report.sequence,
+			family: 'defender',
+			schema_version: '1.0',
+			collected_at_ms: report.collected_at_ms,
+			time_source: report.time_source,
+			settings: report.settings,
+			defender: report.defender ?? {
+				running_mode: 'active',
+				raw_running_mode: 'Normal',
+				disable_antispyware_gpo: false,
+				tamper_protected: true,
+				tamper_protection_source: 'ATP',
+				signature_age_hours: 1,
+				signature_never_updated: false,
+				signature_version: '1.421.100.0',
+				product_version: '4.18.25010.11',
+				engine_version: '1.1.25010.7',
+				managed_defender_product_type: 6,
+				security_center_available: true
+			}
+		};
+		if (report.policy_sha256 !== null) {
+			frame.policy_sha256 = report.policy_sha256;
+		}
+		this.#sendText(JSON.stringify(frame));
+		return await this.waitForFrame((f) => f.t === 'policy.report_ack' && f.re === seq);
 	}
 
 	sendJobAckRefused(

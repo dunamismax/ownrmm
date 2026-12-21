@@ -9,10 +9,10 @@ use ownrmm_db::credentials::{Decoy, PASSWORD_PARAMS, PasswordHash, PasswordParam
 use ownrmm_db::cross_tenant::{FLEET_PAGE, TENANTS_PAGE};
 use ownrmm_db::platform::{CeremonyBounds, OPERATORS_PAGE};
 use ownrmm_db::{
-    DEVICES_PAGE, DEVICES_PER_TENANT, Db, ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE,
-    INVENTORY_HISTORY_PER_SECTION, JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT,
-    POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE,
-    TAGS_PAGE, TAGS_PER_TENANT,
+    COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
+    ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
+    JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE,
+    SCRIPTS_PAGE, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -391,6 +391,12 @@ pub struct Bounds {
     /// Maximum metric samples buffered in memory across all devices before evicting the oldest sample
     /// (`P2.6b`, `MT-124`, `Q-104`: 10,000).
     pub metric_ingest_queue_max: usize,
+    /// Default Defender compliance matrix page size (`MT-128`, `DF-65`: 100).
+    pub compliance_page: u32,
+    /// Maximum Defender compliance matrix page size (`MT-128`, `DF-65`: 200).
+    pub compliance_page_max: u32,
+    /// Maximum site rollup rows returned in one Defender compliance matrix response (`MT-128`: 2,000).
+    pub compliance_summary_sites_max: usize,
 }
 
 impl Bounds {
@@ -556,6 +562,9 @@ impl Default for Bounds {
             metric_sample_batch_max: METRIC_SAMPLE_BATCH_MAX,
             metric_ingest_interval: DEFAULT_METRIC_INGEST_INTERVAL,
             metric_ingest_queue_max: DEFAULT_METRIC_INGEST_QUEUE_MAX,
+            compliance_page: COMPLIANCE_PAGE,
+            compliance_page_max: COMPLIANCE_PAGE_MAX,
+            compliance_summary_sites_max: COMPLIANCE_SUMMARY_SITES_MAX,
         }
     }
 }

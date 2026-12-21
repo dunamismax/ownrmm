@@ -1,0 +1,39 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_policy_reports\n                   (id, tenant_id, device_id, family, report_id, sequence, schema_version, policy_sha256,\n                    summary, collected_at, time_source, received_at,\n                    settings_total, cnt_not_applicable, cnt_not_enforced, cnt_defender_off,\n                    cnt_managed_elsewhere, cnt_not_auditable, cnt_error, cnt_compliant,\n                    cnt_repaired, cnt_drift, has_blocking_not_enforced, has_observation_only,\n                    owners, differing_count)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb,\n                       timezone('UTC', 'epoch'::timestamp\n                           + make_interval(days => ($10::bigint / 86400000)::integer)\n                           + ($10::bigint % 86400000) * interval '1 millisecond'),\n                       $11,\n                       timezone('UTC', 'epoch'::timestamp\n                           + make_interval(days => ($12::bigint / 86400000)::integer)\n                           + ($12::bigint % 86400000) * interval '1 millisecond'),\n                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)\n               ON CONFLICT (tenant_id, device_id, family) DO UPDATE\n               SET report_id = EXCLUDED.report_id,\n                   sequence = EXCLUDED.sequence,\n                   schema_version = EXCLUDED.schema_version,\n                   policy_sha256 = EXCLUDED.policy_sha256,\n                   summary = EXCLUDED.summary,\n                   collected_at = EXCLUDED.collected_at,\n                   time_source = EXCLUDED.time_source,\n                   received_at = EXCLUDED.received_at,\n                   settings_total = EXCLUDED.settings_total,\n                   cnt_not_applicable = EXCLUDED.cnt_not_applicable,\n                   cnt_not_enforced = EXCLUDED.cnt_not_enforced,\n                   cnt_defender_off = EXCLUDED.cnt_defender_off,\n                   cnt_managed_elsewhere = EXCLUDED.cnt_managed_elsewhere,\n                   cnt_not_auditable = EXCLUDED.cnt_not_auditable,\n                   cnt_error = EXCLUDED.cnt_error,\n                   cnt_compliant = EXCLUDED.cnt_compliant,\n                   cnt_repaired = EXCLUDED.cnt_repaired,\n                   cnt_drift = EXCLUDED.cnt_drift,\n                   has_blocking_not_enforced = EXCLUDED.has_blocking_not_enforced,\n                   has_observation_only = EXCLUDED.has_observation_only,\n                   owners = EXCLUDED.owners,\n                   differing_count = EXCLUDED.differing_count",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Bytea",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Bool",
+        "TextArray",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d04a9c09d299ba899e717a3a304600e0a854067646eb9177f7ceb5d83251147b"
+}

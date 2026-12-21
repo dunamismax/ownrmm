@@ -111,6 +111,7 @@ pub fn policy_report_negotiated(agent_features: &[String], server_features: &[St
 
 /// All nine `DF-56` per-setting compliance states, ordered in exact `DF-56` precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ComplianceState {
     /// Machine cannot have this setting (`DF-2`, `DF-7`, `DF-24`, `DF-29`, `MT-59`, `MT-61`).
@@ -183,6 +184,7 @@ impl ComplianceState {
 
 /// Authority that owns a setting instead of OwnRMM (`DF-39`, `DF-46`, `DF-53`, `DF-59`, `DF-60`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyOwner {
     /// Another active or declared third-party antivirus owns protection (`DF-46`, `DF-60`).
@@ -240,6 +242,7 @@ impl PolicyOwner {
 
 /// Defender's classified running mode (`DF-12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum DefenderRunningMode {
     /// `AMRunningMode == "Normal"` (or `EDR Block Mode` with `ForceDefenderPassiveMode == 0`) and service enabled.
@@ -275,6 +278,7 @@ impl DefenderRunningMode {
 
 /// Reported state of a Windows Security Center registered antivirus product (`DF-48`, `PR-173`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum AntivirusRegistrationState {
     /// Actively protecting.
@@ -313,7 +317,8 @@ impl AntivirusRegistrationState {
 }
 
 /// One Windows Security Center registered antivirus product (`DF-48`, `PR-173`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct RegisteredAntivirus {
     /// Display name reported by Security Center: 1..=128 bytes, no control chars.
     pub name: String,
@@ -324,7 +329,8 @@ pub struct RegisteredAntivirus {
 }
 
 /// One local exclusion not allowed by policy, with its detected owner if known (`DF-59`, `DF-62`, `PR-173`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct UnlistedExclusionEntry {
     /// Unlisted exclusion string, truncated on a UTF-8 char boundary to at most 1,024 bytes, no NUL.
     pub value: String,
@@ -333,7 +339,8 @@ pub struct UnlistedExclusionEntry {
 }
 
 /// Bounded unlisted exclusions reported for one [`ExclusionKind`] (`DF-59`, `DF-62`, `PR-173`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct UnlistedExclusionBucket {
     /// True count of unlisted exclusions of this kind observed on the machine (`1..=2^53-1`).
     pub total_count: u64,
@@ -342,7 +349,8 @@ pub struct UnlistedExclusionBucket {
 }
 
 /// Family-level Microsoft Defender observation accompanying setting compliance states (`DF-57`, `PR-173`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct DefenderReportObservation {
     /// Classified Defender running mode (`DF-12`).
     pub running_mode: DefenderRunningMode,
@@ -373,8 +381,13 @@ pub struct DefenderReportObservation {
     /// Registered antivirus products (`DF-48`, at most 32).
     pub registered_antivirus: Vec<RegisteredAntivirus>,
     /// Extra ASR rule GUIDs present on the machine outside the managed catalog (`DF-26`, at most 64).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, string>"))]
     pub unmanaged_asr_rules: BTreeMap<Id, String>,
     /// Unlisted exclusions grouped by kind (`DF-59`, `DF-62`).
+    #[cfg_attr(
+        any(test, feature = "typescript"),
+        ts(type = "Partial<Record<ExclusionKind, UnlistedExclusionBucket>>")
+    )]
     pub unlisted_exclusions: BTreeMap<ExclusionKind, UnlistedExclusionBucket>,
 }
 
