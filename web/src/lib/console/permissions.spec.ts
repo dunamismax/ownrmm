@@ -9,6 +9,7 @@ import {
 	canEditGlobalLibrary,
 	canEditGlobalPolicy,
 	canEditTenantLibrary,
+	canManageAlertRoutes,
 	canManageEnrollmentTokens,
 	canManageOperators,
 	canManagePolicies,
@@ -28,6 +29,7 @@ import {
 	canRunLibraryScript,
 	canRunUnapprovedOrAdHoc,
 	canSeeAlerts,
+	canSeeAlertRoutes,
 	canSeeAnyAudit,
 	canSeeDevices,
 	canSeeEnrollmentTokens,
@@ -333,5 +335,35 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canAcknowledgeAlert(sa, 't-admin', false, 'resolved')).toBe(false);
 		expect(canAcknowledgeAlert(multi, 't-tech', false, 'acknowledged')).toBe(false);
 		expect(canAcknowledgeAlert(multi, 't-tech', false, 'resolved')).toBe(false);
+	});
+
+	it('gates alert routes visibility and management per AL-33 / MT-138 (Action::ManageTenantObjects)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		// super_admin and tenant_admin may view and manage alert routes on active tenants.
+		expect(canSeeAlertRoutes(sa, 't-admin')).toBe(true);
+		expect(canManageAlertRoutes(sa, 't-admin', false)).toBe(true);
+		expect(canSeeAlertRoutes(multi, 't-admin')).toBe(true);
+		expect(canManageAlertRoutes(multi, 't-admin', false)).toBe(true);
+
+		// technician, auditor, foreign tenants, and unauthenticated sessions cannot see or manage routes.
+		expect(canSeeAlertRoutes(multi, 't-tech')).toBe(false);
+		expect(canManageAlertRoutes(multi, 't-tech', false)).toBe(false);
+		expect(canSeeAlertRoutes(multi, 't-audit')).toBe(false);
+		expect(canManageAlertRoutes(multi, 't-audit', false)).toBe(false);
+		expect(canSeeAlertRoutes(multi, 't-foreign')).toBe(false);
+		expect(canManageAlertRoutes(multi, 't-foreign', false)).toBe(false);
+		expect(canSeeAlertRoutes(null, 't-admin')).toBe(false);
+		expect(canManageAlertRoutes(null, 't-admin', false)).toBe(false);
+
+		// Archived tenants: super_admin retains read-only visibility; all mutations/tests are blocked.
+		expect(canSeeAlertRoutes(sa, 't-admin')).toBe(true);
+		expect(canManageAlertRoutes(sa, 't-admin', true)).toBe(false);
+		expect(canManageAlertRoutes(multi, 't-admin', true)).toBe(false);
 	});
 });

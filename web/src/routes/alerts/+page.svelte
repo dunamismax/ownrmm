@@ -29,6 +29,8 @@
 		siteOfflineMemberCursor,
 		validateAcknowledgeNote
 	} from '#lib/console/alerts.ts';
+	import AlertDeliveriesPanel from '#lib/console/alerts/AlertDeliveriesPanel.svelte';
+	import AlertRoutesPanel from '#lib/console/alerts/AlertRoutesPanel.svelte';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -36,7 +38,11 @@
 	} from '#lib/console/api.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import { badgeClass, formatDateTime, shortId } from '#lib/console/format.ts';
-	import { canAcknowledgeAlert } from '#lib/console/permissions.ts';
+	import {
+		canAcknowledgeAlert,
+		canManageAlertRoutes,
+		canSeeAlertRoutes
+	} from '#lib/console/permissions.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -44,7 +50,7 @@
 	const MEMBERS_PAGE_LIMIT = 50;
 
 	let ready = $state(false);
-	let scope = $state<'fleet' | 'tenant'>('fleet');
+	let scope = $state<'fleet' | 'tenant' | 'routes'>('fleet');
 	let tenantFilter = $state<string>('');
 	let siteFilter = $state<string>('');
 	let deviceFilter = $state<string>('');
@@ -71,6 +77,7 @@
 	let detail = $state<AlertDetailResponse | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state<string | null>(null);
+	let deliveriesRefreshNonce = $state(0);
 	let timelineOrder = $state<'oldest_first' | 'newest_first'>('oldest_first');
 	let detailHeadingEl = $state<HTMLHeadingElement | null>(null);
 
@@ -102,11 +109,26 @@
 	const selectedTenantRecord = $derived(
 		knownTenants.find((t) => t.tenant_id === selectedTenantId) ?? null
 	);
-	const effectiveScope = $derived<'fleet' | 'tenant'>(
-		scope === 'tenant' && selectedTenantId !== null ? 'tenant' : 'fleet'
+	const canSeeRoutes = $derived(
+		selectedTenantId !== null && canSeeAlertRoutes(session, selectedTenantId)
+	);
+	const canManageRoutes = $derived(
+		selectedTenantId !== null &&
+			canManageAlertRoutes(session, selectedTenantId, selectedTenantRecord?.archived === true)
+	);
+	const effectiveScope = $derived<'fleet' | 'tenant' | 'routes'>(
+		scope === 'routes' && canSeeRoutes && selectedTenantId !== null
+			? 'routes'
+			: scope === 'tenant' && selectedTenantId !== null
+				? 'tenant'
+				: 'fleet'
 	);
 	const activeSiteTenantId = $derived(
-		effectiveScope === 'tenant' ? selectedTenantId : tenantFilter !== '' ? tenantFilter : null
+		effectiveScope === 'tenant'
+			? selectedTenantId
+			: effectiveScope === 'fleet' && tenantFilter !== ''
+				? tenantFilter
+				: null
 	);
 
 	// Site options come from listSites(tenantId) when scoped to one tenant, or from loaded incidents otherwise.
@@ -201,7 +223,10 @@
 		ready = true;
 		const params = new URLSearchParams(window.location.search);
 		const urlScope = params.get('scope');
-		if (urlScope === 'tenant' || urlScope === 'fleet') {
+		const urlTab = params.get('tab');
+		if (urlTab === 'routes' || urlScope === 'routes') {
+			scope = 'routes';
+		} else if (urlScope === 'tenant' || urlScope === 'fleet') {
 			scope = urlScope;
 		}
 		const urlTenant = params.get('tenant_id') ?? '';
@@ -294,6 +319,9 @@
 		}
 
 		const activeScope = effectiveScope;
+		if (activeScope === 'routes') {
+			return;
+		}
 		const selTenant = selectedTenantId;
 		const tFilter = tenantFilter;
 		const sFilter = siteFilter;
@@ -460,6 +488,7 @@
 			}
 			// Keep the list row synchronized with fresh detail summary.
 			alerts = alerts.map((item) => (item.id === loaded.alert.id ? loaded.alert : item));
+			deliveriesRefreshNonce += 1;
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;
 			if (seq !== detailSeq) return;
@@ -625,18 +654,21 @@
 		}
 	}
 
-	function setScope(next: 'fleet' | 'tenant') {
+	function setScope(next: 'fleet' | 'tenant' | 'routes') {
 		if (scope === next) return;
 		scope = next;
-		siteFilter = '';
-		if (next === 'tenant') {
-			tenantFilter = '';
+		if (next !== 'routes') {
+			siteFilter = '';
+			if (next === 'tenant') {
+				tenantFilter = '';
+			}
 		}
 	}
 
 	function handleScopeTabKeydown(event: KeyboardEvent) {
-		const tabs: Array<'fleet' | 'tenant'> =
-			selectedTenantId !== null ? ['fleet', 'tenant'] : ['fleet'];
+		const tabs: Array<'fleet' | 'tenant' | 'routes'> = ['fleet'];
+		if (selectedTenantId !== null) tabs.push('tenant');
+		if (canSeeRoutes) tabs.push('routes');
 		if (tabs.length < 2) return;
 		const currentIndex = tabs.indexOf(effectiveScope);
 		let nextIndex: number | null = null;
@@ -709,6 +741,7 @@
 	}
 
 	async function refreshNow() {
+		if (effectiveScope === 'routes') return;
 		await loadAlerts({
 			scope: effectiveScope,
 			selectedTenantId,
@@ -724,7 +757,7 @@
 	}
 
 	function loadMore() {
-		if (!nextCursor || loadingMore || loading) return;
+		if (effectiveScope === 'routes' || !nextCursor || loadingMore || loading) return;
 		void loadAlerts({
 			scope: effectiveScope,
 			selectedTenantId,
@@ -778,14 +811,16 @@
 					suppression, site-level offline device inspection, and audited operator acknowledgement.
 				</p>
 			</div>
-			<div class="head-actions">
-				<button type="button" class="button" onclick={() => void refreshNow()} disabled={loading}>
-					{loading ? 'Refreshing…' : 'Refresh'}
-				</button>
-			</div>
+			{#if effectiveScope !== 'routes'}
+				<div class="head-actions">
+					<button type="button" class="button" onclick={() => void refreshNow()} disabled={loading}>
+						{loading ? 'Refreshing…' : 'Refresh'}
+					</button>
+				</div>
+			{/if}
 		</div>
 
-		<!-- Scope tabs: Fleet vs Selected tenant -->
+		<!-- Scope & settings tabs: Fleet, Selected tenant, and (for admins) Notification routes -->
 		<div
 			class="tabs"
 			role="tablist"
@@ -817,838 +852,870 @@
 					Selected tenant{selectedTenantRecord ? `: ${selectedTenantRecord.name}` : ''}
 				</button>
 			{/if}
+			{#if canSeeRoutes && selectedTenantId !== null}
+				<button
+					id="alerts-scope-tab-routes"
+					type="button"
+					role="tab"
+					class="tab"
+					aria-selected={effectiveScope === 'routes'}
+					tabindex={effectiveScope === 'routes' ? 0 : -1}
+					onclick={() => setScope('routes')}
+				>
+					Notification routes
+				</button>
+			{/if}
 		</div>
 
-		{#if selectedTenantRecord?.archived && effectiveScope === 'fleet' && tenantFilter !== selectedTenantRecord.tenant_id}
-			<div class="notice notice-info" role="status">
-				Archived tenant <strong>{selectedTenantRecord.name}</strong> is excluded from the active
-				fleet view.
-				<button type="button" class="button button-inline" onclick={() => setScope('tenant')}>
-					Inspect archived tenant
-				</button>
-			</div>
-		{/if}
-
-		{#if errorMessage}
-			<div class="notice notice-critical" role="alert">
-				{errorMessage}
-				{#if fleetLimitConflict && selectedTenantId !== null}
+		{#if effectiveScope === 'routes' && selectedTenantId !== null && canSeeRoutes}
+			<AlertRoutesPanel
+				tenantId={selectedTenantId}
+				tenantName={selectedTenantRecord?.name ?? shortId(selectedTenantId)}
+				archived={selectedTenantRecord?.archived === true}
+				canManage={canManageRoutes}
+			/>
+		{:else}
+			{#if selectedTenantRecord?.archived && effectiveScope === 'fleet' && tenantFilter !== selectedTenantRecord.tenant_id}
+				<div class="notice notice-info" role="status">
+					Archived tenant <strong>{selectedTenantRecord.name}</strong> is excluded from the active
+					fleet view.
 					<button type="button" class="button button-inline" onclick={() => setScope('tenant')}>
-						Switch to Selected tenant
-					</button>
-				{/if}
-			</div>
-		{/if}
-
-		<!-- Status summary cards (`AlertStatusCounts`: open, acknowledged, suppressed, resolved) -->
-		<section class="section-grid" aria-labelledby="alerts-summary-heading">
-			<div class="section-head">
-				<h2 id="alerts-summary-heading">Incident summary</h2>
-				<p class="field-hint numeric" role="status" aria-live="polite">
-					{totalScopedCount.toLocaleString()}
-					{totalScopedCount === 1 ? 'incident' : 'incidents'} matching current scope &amp; filters
-				</p>
-			</div>
-
-			<div class="status-grid" role="group" aria-label="Filter by incident status">
-				{#each ALERT_EFFECTIVE_STATUSES as entry (entry.status)}
-					{@const count = countForStatus(entry.status)}
-					{@const active = statusFilter === entry.status}
-					<button
-						type="button"
-						class="status-card"
-						class:status-card-active={active}
-						data-alert-status-card={entry.status}
-						aria-pressed={active}
-						onclick={() => toggleStatus(entry.status)}
-					>
-						<span class="status-card-head">
-							<span class="status-card-label">{entry.label}</span>
-							<span class={badgeClass(entry.tone)}>{entry.label}</span>
-						</span>
-						<span class="status-card-count numeric" data-alert-status-count={entry.status}>
-							{count.toLocaleString()}
-						</span>
-						<span class="status-card-desc">{entry.shortDescription}</span>
-					</button>
-				{/each}
-			</div>
-		</section>
-
-		<!-- Filters panel -->
-		<section class="panel section-grid" aria-labelledby="alerts-filters-heading">
-			<div class="section-head">
-				<h2 id="alerts-filters-heading">Filters</h2>
-				{#if hasActiveFilters}
-					<button type="button" class="button" onclick={resetFilters} data-reset-filters="true">
-						Reset filters
-					</button>
-				{/if}
-			</div>
-
-			<div class="filter-bar">
-				{#if effectiveScope === 'fleet' && knownTenants.length > 0}
-					<div class="field">
-						<label for="alerts-tenant-filter">Tenant</label>
-						<select id="alerts-tenant-filter" value={tenantFilter} onchange={handleTenantSelect}>
-							<option value="">
-								All active tenants ({knownTenants.filter((t) => !t.archived).length})
-							</option>
-							{#each knownTenants as tenant (tenant.tenant_id)}
-								<option value={tenant.tenant_id}>
-									{tenant.name}{tenant.archived ? ' (archived)' : ''}
-								</option>
-							{/each}
-						</select>
-					</div>
-				{/if}
-
-				<div class="field">
-					<label for="alerts-site-filter">Site</label>
-					<select
-						id="alerts-site-filter"
-						value={siteFilter}
-						onchange={handleSiteSelect}
-						disabled={siteOptions.length === 0 && siteFilter === ''}
-					>
-						<option value="">All sites ({siteOptions.length})</option>
-						{#each siteOptions as site (site.id)}
-							<option value={site.id}>{site.label}</option>
-						{/each}
-					</select>
-				</div>
-
-				<div class="field">
-					<label for="alerts-status-filter">Status</label>
-					<select id="alerts-status-filter" value={statusFilter} onchange={handleStatusSelect}>
-						<option value="">All statuses</option>
-						{#each ALERT_EFFECTIVE_STATUSES as entry (entry.status)}
-							<option value={entry.status}>{entry.label}</option>
-						{/each}
-					</select>
-				</div>
-
-				<div class="field">
-					<label for="alerts-severity-filter">Severity</label>
-					<select
-						id="alerts-severity-filter"
-						value={severityFilter}
-						onchange={handleSeveritySelect}
-					>
-						<option value="">All severities</option>
-						{#each ALERT_SEVERITIES as entry (entry.severity)}
-							<option value={entry.severity}>{entry.label}</option>
-						{/each}
-					</select>
-				</div>
-
-				<div class="field">
-					<label for="alerts-kind-filter">Kind</label>
-					<select id="alerts-kind-filter" value={kindFilter} onchange={handleKindSelect}>
-						<option value="">All kinds</option>
-						{#each kindOptions as entry (entry.kind)}
-							<option value={entry.kind}>{entry.label}</option>
-						{/each}
-					</select>
-				</div>
-
-				<form class="search-form" onsubmit={handleSearchSubmit}>
-					<div class="field">
-						<label for="alerts-search-input">Search loaded incidents</label>
-						<div class="search-row">
-							<input
-								id="alerts-search-input"
-								type="search"
-								maxlength="128"
-								placeholder="Title, hostname, site, kind…"
-								value={searchInput}
-								oninput={handleSearchInput}
-							/>
-							<button type="submit" class="button">Filter</button>
-							{#if appliedQuery !== ''}
-								<button type="button" class="button" onclick={clearSearch}>Clear</button>
-							{/if}
-						</div>
-						{#if appliedQuery !== '' && nextCursor !== null}
-							<span class="field-hint">
-								Filtering loaded incidents; load more pages to search older history.
-							</span>
-						{/if}
-					</div>
-				</form>
-			</div>
-
-			{#if deviceFilter !== ''}
-				<div class="active-chip-row">
-					<span class="badge badge-info">Device filter: <code>{shortId(deviceFilter)}</code></span>
-					<button
-						type="button"
-						class="button button-compact"
-						onclick={() => {
-							deviceFilter = '';
-						}}
-					>
-						Clear device filter
+						Inspect archived tenant
 					</button>
 				</div>
 			{/if}
-		</section>
 
-		<!-- Incident detail panel / drawer -->
-		{#if selectedAlertKey !== null}
-			<section
-				class="panel section-grid detail-panel"
-				aria-labelledby="alert-detail-heading"
-				data-alert-detail-panel="true"
-			>
-				<div class="section-head">
-					<div class="detail-title-block">
-						<h2 id="alert-detail-heading" tabindex="-1" bind:this={detailHeadingEl}>
-							{detail ? detail.alert.title : 'Loading incident…'}
-						</h2>
-						{#if detail}
-							{@const stMeta = alertEffectiveStatusMeta(detail.alert.effective_status)}
-							{@const sevMeta = alertSeverityMeta(detail.alert.severity)}
-							<div class="badge-row">
-								<span class={badgeClass(stMeta.tone)}>{stMeta.label}</span>
-								<span class={badgeClass(sevMeta.tone)}>{sevMeta.label}</span>
-								{#if detail.alert.flapping}
-									<span class="badge badge-warn">Flapping</span>
-								{/if}
-								{#if detail.alert.observation_stale}
-									<span class="badge badge-warn">Observation stale</span>
-								{/if}
-							</div>
-						{/if}
-					</div>
-					<div class="detail-actions">
-						{#if selectedAlertKey}
-							<button
-								type="button"
-								class="button button-compact"
-								disabled={detailLoading}
-								onclick={() =>
-									selectedAlertKey &&
-									void loadAlertDetail(selectedAlertKey.tenantId, selectedAlertKey.alertId, {
-										resetAckUi: false
-									})}
-							>
-								{detailLoading ? 'Refreshing…' : 'Refresh incident'}
-							</button>
-						{/if}
-						<button type="button" class="button button-compact" onclick={closeDetail}>
-							Close detail
+			{#if errorMessage}
+				<div class="notice notice-critical" role="alert">
+					{errorMessage}
+					{#if fleetLimitConflict && selectedTenantId !== null}
+						<button type="button" class="button button-inline" onclick={() => setScope('tenant')}>
+							Switch to Selected tenant
 						</button>
-					</div>
+					{/if}
+				</div>
+			{/if}
+
+			<!-- Status summary cards (`AlertStatusCounts`: open, acknowledged, suppressed, resolved) -->
+			<section class="section-grid" aria-labelledby="alerts-summary-heading">
+				<div class="section-head">
+					<h2 id="alerts-summary-heading">Incident summary</h2>
+					<p class="field-hint numeric" role="status" aria-live="polite">
+						{totalScopedCount.toLocaleString()}
+						{totalScopedCount === 1 ? 'incident' : 'incidents'} matching current scope &amp; filters
+					</p>
 				</div>
 
-				{#if detailError}
-					<div class="notice notice-critical" role="alert">{detailError}</div>
-				{:else if detailLoading && !detail}
-					<p class="text-muted" role="status">Loading incident details…</p>
-				{:else if detail}
-					<!-- Metadata -->
-					<dl class="kv-grid">
-						<div class="kv-item">
-							<dt class="kv-label">Incident ID</dt>
-							<dd class="kv-value"><code>{detail.alert.id}</code></dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Kind</dt>
-							<dd class="kv-value">
-								{alertKindLabel(detail.alert.kind)}
-								<span class="field-hint"><code>{detail.alert.kind}</code></span>
-							</dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Tenant</dt>
-							<dd class="kv-value">{detail.alert.tenant_name}</dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Site</dt>
-							<dd class="kv-value">{detail.alert.site_name ?? '—'}</dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Target</dt>
-							<dd class="kv-value">
-								{#if detail.alert.device_id}
-									<a
-										href={resolve('/devices/[tenantId]/[deviceId]', {
-											tenantId: detail.alert.tenant_id,
-											deviceId: detail.alert.device_id
-										})}
-									>
-										{detail.alert.device_hostname ?? `Unnamed (${shortId(detail.alert.device_id)})`}
-									</a>
-								{:else if detail.alert.kind === 'device_offline'}
-									Site-grouped ({detail.alert.offline_member_count.toLocaleString()} currently offline)
-								{:else}
-									Tenant / site scope
-								{/if}
-							</dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Lifecycle state</dt>
-							<dd class="kv-value">
-								{alertStateLabel(detail.alert.state)}
-								<span class="field-hint">· rev {detail.alert.version}</span>
-							</dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Opened</dt>
-							<dd class="kv-value">{formatDateTime(detail.alert.opened_ms)}</dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Last seen</dt>
-							<dd class="kv-value">{formatDateTime(detail.alert.last_seen_ms)}</dd>
-						</div>
-						<div class="kv-item">
-							<dt class="kv-label">Occurrences</dt>
-							<dd class="kv-value">
-								{detail.alert.occurrences.toLocaleString()}
-								{#if detail.alert.reopen_count > 0}
-									<span class="field-hint">
-										· Reopened {detail.alert.reopen_count.toLocaleString()}×
-									</span>
-								{/if}
-							</dd>
-						</div>
-						{#if detail.alert.flapping_since_ms !== null}
-							<div class="kv-item">
-								<dt class="kv-label">Flapping since</dt>
-								<dd class="kv-value">{formatDateTime(detail.alert.flapping_since_ms)}</dd>
-							</div>
-						{/if}
-						{#if detail.alert.observation_stale_ms !== null}
-							<div class="kv-item">
-								<dt class="kv-label">Observation stale since</dt>
-								<dd class="kv-value">{formatDateTime(detail.alert.observation_stale_ms)}</dd>
-							</div>
-						{/if}
-						{#if detail.alert.acknowledged_ms !== null}
-							<div class="kv-item">
-								<dt class="kv-label">Acknowledged</dt>
-								<dd class="kv-value">
-									{formatDateTime(detail.alert.acknowledged_ms)}
-									{#if detail.alert.acknowledged_by}
-										<span class="field-hint">
-											by <code>{shortId(detail.alert.acknowledged_by)}</code>
-										</span>
-									{/if}
-								</dd>
-							</div>
-						{/if}
-						{#if detail.alert.resolved_ms !== null}
-							<div class="kv-item">
-								<dt class="kv-label">Resolved</dt>
-								<dd class="kv-value">
-									{formatDateTime(detail.alert.resolved_ms)}
-									{#if detail.alert.resolved_reason}
-										<span class="field-hint">
-											({alertResolvedReasonLabel(detail.alert.resolved_reason)})
-										</span>
-									{/if}
-								</dd>
-							</div>
-						{/if}
-						{#if detail.alert.last_event_id}
-							<div class="kv-item">
-								<dt class="kv-label">Latest event</dt>
-								<dd class="kv-value">
-									#{detail.alert.last_event_seq} · <code>{detail.alert.last_event_id}</code>
-								</dd>
-							</div>
-						{/if}
-					</dl>
-
-					<!-- Acknowledgement workflow / status -->
-					<div class="sub-panel" aria-labelledby="alert-ack-heading">
-						<h3 id="alert-ack-heading">Operator acknowledgement</h3>
-
-						{#if ackNotice}
-							<div
-								class={ackNotice.tone === 'ok'
-									? 'notice notice-ok'
-									: ackNotice.tone === 'warn'
-										? 'notice notice-warn'
-										: 'notice notice-critical'}
-								role={ackNotice.tone === 'critical' ? 'alert' : 'status'}
-								data-ack-notice={ackNotice.tone}
-							>
-								{ackNotice.text}
-							</div>
-						{/if}
-
-						{#if detail.alert.state === 'open'}
-							{#if detailCanAcknowledge}
-								<form
-									class="ack-form"
-									data-ack-form="true"
-									onsubmit={(e) => void handleAcknowledgeSubmit(e)}
-								>
-									<div class="field">
-										<label for="alert-ack-note">Acknowledgement note (optional)</label>
-										<textarea
-											id="alert-ack-note"
-											rows="3"
-											placeholder="Record who is investigating or what action is underway…"
-											bind:value={ackNoteInput}
-											aria-invalid={displayedAckError !== null ? 'true' : undefined}
-											aria-describedby={displayedAckError !== null
-												? 'alert-ack-note-error alert-ack-note-hint'
-												: 'alert-ack-note-hint'}
-											oninput={() => {
-												ackNoteError = null;
-											}}></textarea>
-										{#if displayedAckError}
-											<p id="alert-ack-note-error" class="field-error" role="alert">
-												{displayedAckError}
-											</p>
-										{/if}
-										<p id="alert-ack-note-hint" class="field-hint numeric">
-											{ackNoteValidation.byteLength} / {ACK_NOTE_MAX_BYTES} UTF-8 bytes · Optional; tabs
-											and newlines allowed. Written to the incident timeline and tenant audit log.
-										</p>
-									</div>
-									<div class="ack-actions">
-										<button type="submit" class="button button-primary" disabled={ackSubmitting}>
-											{ackSubmitting ? 'Acknowledging…' : 'Acknowledge incident'}
-										</button>
-									</div>
-								</form>
-							{:else if !detailHasAckRole}
-								<div class="notice notice-info" role="status" data-ack-readonly="true">
-									{#if detailTenantArchived}
-										This tenant is archived; incidents are read-only and cannot be acknowledged.
-									{:else}
-										Read-only access: your role in this tenant cannot acknowledge incidents.
-									{/if}
-								</div>
-							{/if}
-						{:else if detail.alert.state === 'acknowledged'}
-							<div class="notice notice-info" role="status" data-ack-state="acknowledged">
-								<span>
-									Acknowledged {formatDateTime(detail.alert.acknowledged_ms)}
-									{#if detail.alert.acknowledged_by}
-										by <code>{shortId(detail.alert.acknowledged_by)}</code>
-									{/if}.
-								</span>
-								{#if detail.acknowledged_note}
-									<div class="ack-note-display" data-acknowledged-note="true">
-										<strong>Note:</strong>
-										{detail.acknowledged_note}
-									</div>
-								{/if}
-							</div>
-						{:else}
-							<div class="notice notice-ok" role="status" data-ack-state="resolved">
-								<span>
-									Resolved {formatDateTime(detail.alert.resolved_ms)}
-									{#if detail.alert.resolved_reason}
-										({alertResolvedReasonLabel(detail.alert.resolved_reason)})
-									{/if}.
-								</span>
-								{#if detail.alert.acknowledged_ms !== null}
-									<div class="ack-note-display" data-acknowledged-note="true">
-										Previously acknowledged {formatDateTime(
-											detail.alert.acknowledged_ms
-										)}{#if detail.acknowledged_note}:
-											{detail.acknowledged_note}{/if}
-									</div>
-								{/if}
-							</div>
-						{/if}
-					</div>
-
-					<!-- Structured details (strictly plain text, AL-2) -->
-					<div class="sub-panel" aria-labelledby="alert-structured-detail-heading">
-						<h3 id="alert-structured-detail-heading">Structured details</h3>
-						{#if structuredDetailEntries.length > 0}
-							<dl class="kv-grid" data-alert-structured-detail="true">
-								{#each structuredDetailEntries as entry (entry.key)}
-									<div class="kv-item">
-										<dt class="kv-label">{entry.label}</dt>
-										<dd class="kv-value">
-											{#if entry.monospace}
-												<code>{entry.value}</code>
-											{:else}
-												{entry.value}
-											{/if}
-										</dd>
-									</div>
-								{/each}
-							</dl>
-						{:else}
-							<p class="text-muted">No structured detail fields recorded.</p>
-						{/if}
-
-						<details class="raw-json-disclosure">
-							<summary class="disclosure-summary">Raw detail JSON (plain text)</summary>
-							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-							<pre class="code-block" tabindex="0">{rawDetailJson}</pre>
-						</details>
-					</div>
-
-					<!-- Site-offline affected devices (`kind === 'device_offline'`, AL-17 / AL-19 / AL-20) -->
-					{#if showOfflineMembersSection}
-						<div
-							class="sub-panel"
-							aria-labelledby="alert-members-heading"
-							data-site-offline-members="true"
+				<div class="status-grid" role="group" aria-label="Filter by incident status">
+					{#each ALERT_EFFECTIVE_STATUSES as entry (entry.status)}
+						{@const count = countForStatus(entry.status)}
+						{@const active = statusFilter === entry.status}
+						<button
+							type="button"
+							class="status-card"
+							class:status-card-active={active}
+							data-alert-status-card={entry.status}
+							aria-pressed={active}
+							onclick={() => toggleStatus(entry.status)}
 						>
-							<div class="section-head">
-								<h3 id="alert-members-heading">
-									Affected site devices ({members.length.toLocaleString()}{membersHasMore
-										? '+'
-										: ''})
-								</h3>
-								<label class="check">
-									<input
-										type="checkbox"
-										checked={membersActiveOnly}
-										disabled={membersLoading}
-										onchange={handleMembersActiveOnlyToggle}
-									/>
-									Show currently offline devices only
-								</label>
-							</div>
+							<span class="status-card-head">
+								<span class="status-card-label">{entry.label}</span>
+								<span class={badgeClass(entry.tone)}>{entry.label}</span>
+							</span>
+							<span class="status-card-count numeric" data-alert-status-count={entry.status}>
+								{count.toLocaleString()}
+							</span>
+							<span class="status-card-desc">{entry.shortDescription}</span>
+						</button>
+					{/each}
+				</div>
+			</section>
 
-							<p class="field-hint">
-								Observation only: lists devices at this site that stopped checking in past the
-								offline threshold. Devices that reconnect stay visible in history until the site
-								incident resolves.
-							</p>
+			<!-- Filters panel -->
+			<section class="panel section-grid" aria-labelledby="alerts-filters-heading">
+				<div class="section-head">
+					<h2 id="alerts-filters-heading">Filters</h2>
+					{#if hasActiveFilters}
+						<button type="button" class="button" onclick={resetFilters} data-reset-filters="true">
+							Reset filters
+						</button>
+					{/if}
+				</div>
 
-							{#if membersError}
-								<div class="notice notice-critical" role="alert">{membersError}</div>
-							{/if}
-
-							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-							<div
-								class="table-scroll"
-								role="region"
-								aria-labelledby="alert-members-heading"
-								tabindex="0"
-							>
-								<table class="data-table">
-									<thead>
-										<tr>
-											<th scope="col">Device</th>
-											<th scope="col">Connectivity</th>
-											<th scope="col">Offline since</th>
-											<th scope="col">Last seen</th>
-											<th scope="col">Recovered</th>
-											<th scope="col" class="numeric">Drops</th>
-										</tr>
-									</thead>
-									<tbody>
-										{#each members as member (member.device_id)}
-											<tr
-												data-offline-member-row={member.device_id}
-												data-member-active={member.recovered_ms === null ? 'true' : 'false'}
-											>
-												<th scope="row">
-													<a
-														href={resolve('/devices/[tenantId]/[deviceId]', {
-															tenantId: detail.alert.tenant_id,
-															deviceId: member.device_id
-														})}
-													>
-														{member.hostname ?? `Unnamed (${shortId(member.device_id)})`}
-													</a>
-												</th>
-												<td>
-													{#if member.recovered_ms === null}
-														<span class="badge badge-critical">Offline</span>
-													{:else}
-														<span class="badge badge-ok">Recovered</span>
-													{/if}
-												</td>
-												<td class="numeric">{formatDateTime(member.offline_since_ms)}</td>
-												<td class="numeric">{formatDateTime(member.last_seen_ms)}</td>
-												<td class="numeric">
-													{member.recovered_ms !== null
-														? formatDateTime(member.recovered_ms)
-														: 'Still offline'}
-												</td>
-												<td class="numeric">{member.drop_count.toLocaleString()}</td>
-											</tr>
-										{:else}
-											<tr>
-												<td colspan="6" class="text-muted">
-													{membersLoading
-														? 'Loading affected devices…'
-														: membersActiveOnly
-															? 'No devices are currently offline in this incident.'
-															: 'No affected devices recorded.'}
-												</td>
-											</tr>
-										{/each}
-									</tbody>
-								</table>
-							</div>
-
-							{#if membersHasMore}
-								<div class="pager-row">
-									<button
-										type="button"
-										class="button"
-										disabled={membersLoading}
-										data-load-more-members="true"
-										onclick={handleLoadMoreMembers}
-									>
-										{membersLoading ? 'Loading more devices…' : 'Load more affected devices'}
-									</button>
-								</div>
-							{/if}
+				<div class="filter-bar">
+					{#if effectiveScope === 'fleet' && knownTenants.length > 0}
+						<div class="field">
+							<label for="alerts-tenant-filter">Tenant</label>
+							<select id="alerts-tenant-filter" value={tenantFilter} onchange={handleTenantSelect}>
+								<option value="">
+									All active tenants ({knownTenants.filter((t) => !t.archived).length})
+								</option>
+								{#each knownTenants as tenant (tenant.tenant_id)}
+									<option value={tenant.tenant_id}>
+										{tenant.name}{tenant.archived ? ' (archived)' : ''}
+									</option>
+								{/each}
+							</select>
 						</div>
 					{/if}
 
-					<!-- Chronological append-only event timeline (`AL-1`, `AL-4`) -->
-					<div
-						class="sub-panel"
-						aria-labelledby="alert-timeline-heading"
-						data-alert-timeline="true"
-					>
-						<div class="section-head">
-							<h3 id="alert-timeline-heading">
-								Event timeline ({orderedEvents.length.toLocaleString()})
-							</h3>
-							<button
-								type="button"
-								class="button button-compact"
-								onclick={() => {
-									timelineOrder =
-										timelineOrder === 'oldest_first' ? 'newest_first' : 'oldest_first';
-								}}
-							>
-								Order: {timelineOrder === 'oldest_first' ? 'Oldest first' : 'Newest first'}
+					<div class="field">
+						<label for="alerts-site-filter">Site</label>
+						<select
+							id="alerts-site-filter"
+							value={siteFilter}
+							onchange={handleSiteSelect}
+							disabled={siteOptions.length === 0 && siteFilter === ''}
+						>
+							<option value="">All sites ({siteOptions.length})</option>
+							{#each siteOptions as site (site.id)}
+								<option value={site.id}>{site.label}</option>
+							{/each}
+						</select>
+					</div>
+
+					<div class="field">
+						<label for="alerts-status-filter">Status</label>
+						<select id="alerts-status-filter" value={statusFilter} onchange={handleStatusSelect}>
+							<option value="">All statuses</option>
+							{#each ALERT_EFFECTIVE_STATUSES as entry (entry.status)}
+								<option value={entry.status}>{entry.label}</option>
+							{/each}
+						</select>
+					</div>
+
+					<div class="field">
+						<label for="alerts-severity-filter">Severity</label>
+						<select
+							id="alerts-severity-filter"
+							value={severityFilter}
+							onchange={handleSeveritySelect}
+						>
+							<option value="">All severities</option>
+							{#each ALERT_SEVERITIES as entry (entry.severity)}
+								<option value={entry.severity}>{entry.label}</option>
+							{/each}
+						</select>
+					</div>
+
+					<div class="field">
+						<label for="alerts-kind-filter">Kind</label>
+						<select id="alerts-kind-filter" value={kindFilter} onchange={handleKindSelect}>
+							<option value="">All kinds</option>
+							{#each kindOptions as entry (entry.kind)}
+								<option value={entry.kind}>{entry.label}</option>
+							{/each}
+						</select>
+					</div>
+
+					<form class="search-form" onsubmit={handleSearchSubmit}>
+						<div class="field">
+							<label for="alerts-search-input">Search loaded incidents</label>
+							<div class="search-row">
+								<input
+									id="alerts-search-input"
+									type="search"
+									maxlength="128"
+									placeholder="Title, hostname, site, kind…"
+									value={searchInput}
+									oninput={handleSearchInput}
+								/>
+								<button type="submit" class="button">Filter</button>
+								{#if appliedQuery !== ''}
+									<button type="button" class="button" onclick={clearSearch}>Clear</button>
+								{/if}
+							</div>
+							{#if appliedQuery !== '' && nextCursor !== null}
+								<span class="field-hint">
+									Filtering loaded incidents; load more pages to search older history.
+								</span>
+							{/if}
+						</div>
+					</form>
+				</div>
+
+				{#if deviceFilter !== ''}
+					<div class="active-chip-row">
+						<span class="badge badge-info">
+							Device filter: <code>{shortId(deviceFilter)}</code>
+						</span>
+						<button
+							type="button"
+							class="button button-compact"
+							onclick={() => {
+								deviceFilter = '';
+							}}
+						>
+							Clear device filter
+						</button>
+					</div>
+				{/if}
+			</section>
+
+			<!-- Incident detail panel / drawer -->
+			{#if selectedAlertKey !== null}
+				<section
+					class="panel section-grid detail-panel"
+					aria-labelledby="alert-detail-heading"
+					data-alert-detail-panel="true"
+				>
+					<div class="section-head">
+						<div class="detail-title-block">
+							<h2 id="alert-detail-heading" tabindex="-1" bind:this={detailHeadingEl}>
+								{detail ? detail.alert.title : 'Loading incident…'}
+							</h2>
+							{#if detail}
+								{@const stMeta = alertEffectiveStatusMeta(detail.alert.effective_status)}
+								{@const sevMeta = alertSeverityMeta(detail.alert.severity)}
+								<div class="badge-row">
+									<span class={badgeClass(stMeta.tone)}>{stMeta.label}</span>
+									<span class={badgeClass(sevMeta.tone)}>{sevMeta.label}</span>
+									{#if detail.alert.flapping}
+										<span class="badge badge-warn">Flapping</span>
+									{/if}
+									{#if detail.alert.observation_stale}
+										<span class="badge badge-warn">Observation stale</span>
+									{/if}
+								</div>
+							{/if}
+						</div>
+						<div class="detail-actions">
+							{#if selectedAlertKey}
+								<button
+									type="button"
+									class="button button-compact"
+									disabled={detailLoading}
+									onclick={() =>
+										selectedAlertKey &&
+										void loadAlertDetail(selectedAlertKey.tenantId, selectedAlertKey.alertId, {
+											resetAckUi: false
+										})}
+								>
+									{detailLoading ? 'Refreshing…' : 'Refresh incident'}
+								</button>
+							{/if}
+							<button type="button" class="button button-compact" onclick={closeDetail}>
+								Close detail
 							</button>
 						</div>
+					</div>
 
-						{#if detail.events_truncated}
-							<div class="notice notice-info" role="status">
-								Showing the latest 100 immutable transitions for this incident; earlier events are
-								retained in PostgreSQL.
+					{#if detailError}
+						<div class="notice notice-critical" role="alert">{detailError}</div>
+					{:else if detailLoading && !detail}
+						<p class="text-muted" role="status">Loading incident details…</p>
+					{:else if detail}
+						<!-- Metadata -->
+						<dl class="kv-grid">
+							<div class="kv-item">
+								<dt class="kv-label">Incident ID</dt>
+								<dd class="kv-value"><code>{detail.alert.id}</code></dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Kind</dt>
+								<dd class="kv-value">
+									{alertKindLabel(detail.alert.kind)}
+									<span class="field-hint"><code>{detail.alert.kind}</code></span>
+								</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Tenant</dt>
+								<dd class="kv-value">{detail.alert.tenant_name}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Site</dt>
+								<dd class="kv-value">{detail.alert.site_name ?? '—'}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Target</dt>
+								<dd class="kv-value">
+									{#if detail.alert.device_id}
+										<a
+											href={resolve('/devices/[tenantId]/[deviceId]', {
+												tenantId: detail.alert.tenant_id,
+												deviceId: detail.alert.device_id
+											})}
+										>
+											{detail.alert.device_hostname ??
+												`Unnamed (${shortId(detail.alert.device_id)})`}
+										</a>
+									{:else if detail.alert.kind === 'device_offline'}
+										Site-grouped ({detail.alert.offline_member_count.toLocaleString()} currently offline)
+									{:else}
+										Tenant / site scope
+									{/if}
+								</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Lifecycle state</dt>
+								<dd class="kv-value">
+									{alertStateLabel(detail.alert.state)}
+									<span class="field-hint">· rev {detail.alert.version}</span>
+								</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Opened</dt>
+								<dd class="kv-value">{formatDateTime(detail.alert.opened_ms)}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Last seen</dt>
+								<dd class="kv-value">{formatDateTime(detail.alert.last_seen_ms)}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Occurrences</dt>
+								<dd class="kv-value">
+									{detail.alert.occurrences.toLocaleString()}
+									{#if detail.alert.reopen_count > 0}
+										<span class="field-hint">
+											· Reopened {detail.alert.reopen_count.toLocaleString()}×
+										</span>
+									{/if}
+								</dd>
+							</div>
+							{#if detail.alert.flapping_since_ms !== null}
+								<div class="kv-item">
+									<dt class="kv-label">Flapping since</dt>
+									<dd class="kv-value">{formatDateTime(detail.alert.flapping_since_ms)}</dd>
+								</div>
+							{/if}
+							{#if detail.alert.observation_stale_ms !== null}
+								<div class="kv-item">
+									<dt class="kv-label">Observation stale since</dt>
+									<dd class="kv-value">{formatDateTime(detail.alert.observation_stale_ms)}</dd>
+								</div>
+							{/if}
+							{#if detail.alert.acknowledged_ms !== null}
+								<div class="kv-item">
+									<dt class="kv-label">Acknowledged</dt>
+									<dd class="kv-value">
+										{formatDateTime(detail.alert.acknowledged_ms)}
+										{#if detail.alert.acknowledged_by}
+											<span class="field-hint">
+												by <code>{shortId(detail.alert.acknowledged_by)}</code>
+											</span>
+										{/if}
+									</dd>
+								</div>
+							{/if}
+							{#if detail.alert.resolved_ms !== null}
+								<div class="kv-item">
+									<dt class="kv-label">Resolved</dt>
+									<dd class="kv-value">
+										{formatDateTime(detail.alert.resolved_ms)}
+										{#if detail.alert.resolved_reason}
+											<span class="field-hint">
+												({alertResolvedReasonLabel(detail.alert.resolved_reason)})
+											</span>
+										{/if}
+									</dd>
+								</div>
+							{/if}
+							{#if detail.alert.last_event_id}
+								<div class="kv-item">
+									<dt class="kv-label">Latest event</dt>
+									<dd class="kv-value">
+										#{detail.alert.last_event_seq} · <code>{detail.alert.last_event_id}</code>
+									</dd>
+								</div>
+							{/if}
+						</dl>
+
+						<!-- Acknowledgement workflow / status -->
+						<div class="sub-panel" aria-labelledby="alert-ack-heading">
+							<h3 id="alert-ack-heading">Operator acknowledgement</h3>
+
+							{#if ackNotice}
+								<div
+									class={ackNotice.tone === 'ok'
+										? 'notice notice-ok'
+										: ackNotice.tone === 'warn'
+											? 'notice notice-warn'
+											: 'notice notice-critical'}
+									role={ackNotice.tone === 'critical' ? 'alert' : 'status'}
+									data-ack-notice={ackNotice.tone}
+								>
+									{ackNotice.text}
+								</div>
+							{/if}
+
+							{#if detail.alert.state === 'open'}
+								{#if detailCanAcknowledge}
+									<form
+										class="ack-form"
+										data-ack-form="true"
+										onsubmit={(e) => void handleAcknowledgeSubmit(e)}
+									>
+										<div class="field">
+											<label for="alert-ack-note">Acknowledgement note (optional)</label>
+											<textarea
+												id="alert-ack-note"
+												rows="3"
+												placeholder="Record who is investigating or what action is underway…"
+												bind:value={ackNoteInput}
+												aria-invalid={displayedAckError !== null ? 'true' : undefined}
+												aria-describedby={displayedAckError !== null
+													? 'alert-ack-note-error alert-ack-note-hint'
+													: 'alert-ack-note-hint'}
+												oninput={() => {
+													ackNoteError = null;
+												}}></textarea>
+											{#if displayedAckError}
+												<p id="alert-ack-note-error" class="field-error" role="alert">
+													{displayedAckError}
+												</p>
+											{/if}
+											<p id="alert-ack-note-hint" class="field-hint numeric">
+												{ackNoteValidation.byteLength} / {ACK_NOTE_MAX_BYTES} UTF-8 bytes · Optional;
+												tabs and newlines allowed. Written to the incident timeline and tenant audit log.
+											</p>
+										</div>
+										<div class="ack-actions">
+											<button type="submit" class="button button-primary" disabled={ackSubmitting}>
+												{ackSubmitting ? 'Acknowledging…' : 'Acknowledge incident'}
+											</button>
+										</div>
+									</form>
+								{:else if !detailHasAckRole}
+									<div class="notice notice-info" role="status" data-ack-readonly="true">
+										{#if detailTenantArchived}
+											This tenant is archived; incidents are read-only and cannot be acknowledged.
+										{:else}
+											Read-only access: your role in this tenant cannot acknowledge incidents.
+										{/if}
+									</div>
+								{/if}
+							{:else if detail.alert.state === 'acknowledged'}
+								<div class="notice notice-info" role="status" data-ack-state="acknowledged">
+									<span>
+										Acknowledged {formatDateTime(detail.alert.acknowledged_ms)}
+										{#if detail.alert.acknowledged_by}
+											by <code>{shortId(detail.alert.acknowledged_by)}</code>
+										{/if}.
+									</span>
+									{#if detail.acknowledged_note}
+										<div class="ack-note-display" data-acknowledged-note="true">
+											<strong>Note:</strong>
+											{detail.acknowledged_note}
+										</div>
+									{/if}
+								</div>
+							{:else}
+								<div class="notice notice-ok" role="status" data-ack-state="resolved">
+									<span>
+										Resolved {formatDateTime(detail.alert.resolved_ms)}
+										{#if detail.alert.resolved_reason}
+											({alertResolvedReasonLabel(detail.alert.resolved_reason)})
+										{/if}.
+									</span>
+									{#if detail.alert.acknowledged_ms !== null}
+										<div class="ack-note-display" data-acknowledged-note="true">
+											Previously acknowledged {formatDateTime(
+												detail.alert.acknowledged_ms
+											)}{#if detail.acknowledged_note}:
+												{detail.acknowledged_note}{/if}
+										</div>
+									{/if}
+								</div>
+							{/if}
+						</div>
+
+						<!-- Structured details (strictly plain text, AL-2) -->
+						<div class="sub-panel" aria-labelledby="alert-structured-detail-heading">
+							<h3 id="alert-structured-detail-heading">Structured details</h3>
+							{#if structuredDetailEntries.length > 0}
+								<dl class="kv-grid" data-alert-structured-detail="true">
+									{#each structuredDetailEntries as entry (entry.key)}
+										<div class="kv-item">
+											<dt class="kv-label">{entry.label}</dt>
+											<dd class="kv-value">
+												{#if entry.monospace}
+													<code>{entry.value}</code>
+												{:else}
+													{entry.value}
+												{/if}
+											</dd>
+										</div>
+									{/each}
+								</dl>
+							{:else}
+								<p class="text-muted">No structured detail fields recorded.</p>
+							{/if}
+
+							<details class="raw-json-disclosure">
+								<summary class="disclosure-summary">Raw detail JSON (plain text)</summary>
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<pre class="code-block" tabindex="0">{rawDetailJson}</pre>
+							</details>
+						</div>
+
+						<!-- Site-offline affected devices (`kind === 'device_offline'`, AL-17 / AL-19 / AL-20) -->
+						{#if showOfflineMembersSection}
+							<div
+								class="sub-panel"
+								aria-labelledby="alert-members-heading"
+								data-site-offline-members="true"
+							>
+								<div class="section-head">
+									<h3 id="alert-members-heading">
+										Affected site devices ({members.length.toLocaleString()}{membersHasMore
+											? '+'
+											: ''})
+									</h3>
+									<label class="check">
+										<input
+											type="checkbox"
+											checked={membersActiveOnly}
+											disabled={membersLoading}
+											onchange={handleMembersActiveOnlyToggle}
+										/>
+										Show currently offline devices only
+									</label>
+								</div>
+
+								<p class="field-hint">
+									Observation only: lists devices at this site that stopped checking in past the
+									offline threshold. Devices that reconnect stay visible in history until the site
+									incident resolves.
+								</p>
+
+								{#if membersError}
+									<div class="notice notice-critical" role="alert">{membersError}</div>
+								{/if}
+
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<div
+									class="table-scroll"
+									role="region"
+									aria-labelledby="alert-members-heading"
+									tabindex="0"
+								>
+									<table class="data-table">
+										<thead>
+											<tr>
+												<th scope="col">Device</th>
+												<th scope="col">Connectivity</th>
+												<th scope="col">Offline since</th>
+												<th scope="col">Last seen</th>
+												<th scope="col">Recovered</th>
+												<th scope="col" class="numeric">Drops</th>
+											</tr>
+										</thead>
+										<tbody>
+											{#each members as member (member.device_id)}
+												<tr
+													data-offline-member-row={member.device_id}
+													data-member-active={member.recovered_ms === null ? 'true' : 'false'}
+												>
+													<th scope="row">
+														<a
+															href={resolve('/devices/[tenantId]/[deviceId]', {
+																tenantId: detail.alert.tenant_id,
+																deviceId: member.device_id
+															})}
+														>
+															{member.hostname ?? `Unnamed (${shortId(member.device_id)})`}
+														</a>
+													</th>
+													<td>
+														{#if member.recovered_ms === null}
+															<span class="badge badge-critical">Offline</span>
+														{:else}
+															<span class="badge badge-ok">Recovered</span>
+														{/if}
+													</td>
+													<td class="numeric">{formatDateTime(member.offline_since_ms)}</td>
+													<td class="numeric">{formatDateTime(member.last_seen_ms)}</td>
+													<td class="numeric">
+														{member.recovered_ms !== null
+															? formatDateTime(member.recovered_ms)
+															: 'Still offline'}
+													</td>
+													<td class="numeric">{member.drop_count.toLocaleString()}</td>
+												</tr>
+											{:else}
+												<tr>
+													<td colspan="6" class="text-muted">
+														{membersLoading
+															? 'Loading affected devices…'
+															: membersActiveOnly
+																? 'No devices are currently offline in this incident.'
+																: 'No affected devices recorded.'}
+													</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+
+								{#if membersHasMore}
+									<div class="pager-row">
+										<button
+											type="button"
+											class="button"
+											disabled={membersLoading}
+											data-load-more-members="true"
+											onclick={handleLoadMoreMembers}
+										>
+											{membersLoading ? 'Loading more devices…' : 'Load more affected devices'}
+										</button>
+									</div>
+								{/if}
 							</div>
 						{/if}
 
-						{#if orderedEvents.length > 0}
-							<ol class="timeline-list">
-								{#each orderedEvents as ev (ev.id)}
-									{@const evMeta = alertEventKindMeta(ev.event_kind)}
-									{@const evSev = alertSeverityMeta(ev.severity)}
-									{@const evDetails = formatDetailEntries(ev.detail)}
-									<li
-										class="timeline-item"
-										data-timeline-seq={ev.seq}
-										data-timeline-kind={ev.event_kind}
-									>
-										<div class="timeline-head">
-											<div class="badge-row">
-												<span class="timeline-seq numeric">#{ev.seq}</span>
-												<span class={badgeClass(evMeta.tone)}>{evMeta.label}</span>
-												<span class={badgeClass(evSev.tone)}>{evSev.label}</span>
-												{#if ev.suppressed}
-													<span class="badge badge-warn">Suppressed</span>
+						<!-- Chronological append-only event timeline (`AL-1`, `AL-4`) -->
+						<div
+							class="sub-panel"
+							aria-labelledby="alert-timeline-heading"
+							data-alert-timeline="true"
+						>
+							<div class="section-head">
+								<h3 id="alert-timeline-heading">
+									Event timeline ({orderedEvents.length.toLocaleString()})
+								</h3>
+								<button
+									type="button"
+									class="button button-compact"
+									onclick={() => {
+										timelineOrder =
+											timelineOrder === 'oldest_first' ? 'newest_first' : 'oldest_first';
+									}}
+								>
+									Order: {timelineOrder === 'oldest_first' ? 'Oldest first' : 'Newest first'}
+								</button>
+							</div>
+
+							{#if detail.events_truncated}
+								<div class="notice notice-info" role="status">
+									Showing the latest 100 immutable transitions for this incident; earlier events are
+									retained in PostgreSQL.
+								</div>
+							{/if}
+
+							{#if orderedEvents.length > 0}
+								<ol class="timeline-list">
+									{#each orderedEvents as ev (ev.id)}
+										{@const evMeta = alertEventKindMeta(ev.event_kind)}
+										{@const evSev = alertSeverityMeta(ev.severity)}
+										{@const evDetails = formatDetailEntries(ev.detail)}
+										<li
+											class="timeline-item"
+											data-timeline-seq={ev.seq}
+											data-timeline-kind={ev.event_kind}
+										>
+											<div class="timeline-head">
+												<div class="badge-row">
+													<span class="timeline-seq numeric">#{ev.seq}</span>
+													<span class={badgeClass(evMeta.tone)}>{evMeta.label}</span>
+													<span class={badgeClass(evSev.tone)}>{evSev.label}</span>
+													{#if ev.suppressed}
+														<span class="badge badge-warn">Suppressed</span>
+													{/if}
+													{#if ev.notify_eligible}
+														<span class="badge badge-info">Notify eligible</span>
+													{/if}
+												</div>
+												<span class="field-hint numeric">{formatDateTime(ev.occurred_ms)}</span>
+											</div>
+											<div class="timeline-meta">
+												<span>
+													State after: <strong>{alertStateLabel(ev.state_after)}</strong>
+												</span>
+												<span>Actor: {alertActorLabel(ev.actor_kind, ev.actor_id)}</span>
+												<span>Event ID: <code>{ev.id}</code></span>
+											</div>
+											{#if evDetails.length > 0}
+												<dl class="timeline-detail-list">
+													{#each evDetails as entry (entry.key)}
+														<div class="timeline-detail-pair">
+															<dt>{entry.label}:</dt>
+															<dd>
+																{#if entry.monospace}
+																	<code>{entry.value}</code>
+																{:else}
+																	{entry.value}
+																{/if}
+															</dd>
+														</div>
+													{/each}
+												</dl>
+											{/if}
+										</li>
+									{/each}
+								</ol>
+							{:else}
+								<p class="text-muted">No transition events recorded for this incident.</p>
+							{/if}
+						</div>
+
+						<!-- Outbound notification delivery history (`AL-33`, visible to all 4 roles per Action::SeeDevices) -->
+						<AlertDeliveriesPanel
+							tenantId={detail.alert.tenant_id}
+							alertId={detail.alert.id}
+							refreshNonce={deliveriesRefreshNonce}
+						/>
+					{/if}
+				</section>
+			{/if}
+
+			<!-- Incidents list table -->
+			<section class="section-grid" aria-labelledby="alerts-list-heading">
+				<div class="section-head">
+					<h2 id="alerts-list-heading">Incidents</h2>
+					<p class="field-hint numeric" role="status" aria-live="polite" data-alerts-summary="true">
+						{#if loading}
+							Updating incidents…
+						{:else}
+							Showing {visibleAlerts.length.toLocaleString()}
+							{#if appliedQuery !== ''}
+								of {alerts.length.toLocaleString()} loaded
+							{/if}
+							{visibleAlerts.length === 1 ? 'incident' : 'incidents'}{nextCursor
+								? ' (more available)'
+								: ''}
+						{/if}
+					</p>
+				</div>
+
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="table-scroll" role="region" aria-labelledby="alerts-list-heading" tabindex="0">
+					<table class="data-table" data-alerts-table="true">
+						<thead>
+							<tr>
+								<th scope="col">Incident</th>
+								<th scope="col">Status</th>
+								<th scope="col">Severity</th>
+								<th scope="col">Scope / Target</th>
+								<th scope="col" class="numeric">Occurrences</th>
+								<th scope="col" class="numeric">Opened / Last seen</th>
+								<th scope="col">Actions</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each visibleAlerts as alert (alert.id)}
+								{@const stMeta = alertEffectiveStatusMeta(alert.effective_status)}
+								{@const sevMeta = alertSeverityMeta(alert.severity)}
+								{@const isSelected =
+									selectedAlertKey?.tenantId === alert.tenant_id &&
+									selectedAlertKey?.alertId === alert.id}
+								<tr
+									data-alert-row={alert.id}
+									data-alert-status={alert.effective_status}
+									data-alert-kind={alert.kind}
+									aria-selected={isSelected ? 'true' : undefined}
+								>
+									<th scope="row" class="incident-title-cell">
+										<div class="cell-stack">
+											<span class="incident-title">{alert.title}</span>
+											<div class="cell-meta">
+												<span class="text-muted">{alertKindLabel(alert.kind)}</span>
+												{#if alert.flapping}
+													<span class="badge badge-warn">Flapping</span>
 												{/if}
-												{#if ev.notify_eligible}
-													<span class="badge badge-info">Notify eligible</span>
+												{#if alert.observation_stale}
+													<span class="badge badge-warn">Stale</span>
+												{/if}
+												{#if alert.kind === 'device_offline' && alert.offline_member_count > 0}
+													<span class="badge badge-info">
+														{alert.offline_member_count.toLocaleString()} offline
+													</span>
+												{/if}
+												{#if alert.reopen_count > 0}
+													<span class="numeric text-muted">
+														Reopened {alert.reopen_count.toLocaleString()}×
+													</span>
 												{/if}
 											</div>
-											<span class="field-hint numeric">{formatDateTime(ev.occurred_ms)}</span>
 										</div>
-										<div class="timeline-meta">
-											<span>
-												State after: <strong>{alertStateLabel(ev.state_after)}</strong>
-											</span>
-											<span>Actor: {alertActorLabel(ev.actor_kind, ev.actor_id)}</span>
-											<span>Event ID: <code>{ev.id}</code></span>
+									</th>
+									<td>
+										<div class="cell-stack">
+											<span class={badgeClass(stMeta.tone)}>{stMeta.label}</span>
+											{#if alert.effective_status === 'suppressed' && alert.state === 'acknowledged'}
+												<span class="field-hint">Acknowledged</span>
+											{:else if alert.state === 'resolved' && alert.resolved_reason}
+												<span class="field-hint">
+													{alertResolvedReasonLabel(alert.resolved_reason)}
+												</span>
+											{/if}
 										</div>
-										{#if evDetails.length > 0}
-											<dl class="timeline-detail-list">
-												{#each evDetails as entry (entry.key)}
-													<div class="timeline-detail-pair">
-														<dt>{entry.label}:</dt>
-														<dd>
-															{#if entry.monospace}
-																<code>{entry.value}</code>
-															{:else}
-																{entry.value}
-															{/if}
-														</dd>
-													</div>
-												{/each}
-											</dl>
+									</td>
+									<td>
+										<span class={badgeClass(sevMeta.tone)}>{sevMeta.label}</span>
+									</td>
+									<td>
+										<div class="cell-stack">
+											{#if effectiveScope === 'fleet'}
+												<span>{alert.tenant_name}</span>
+											{/if}
+											{#if alert.site_name}
+												<span class="text-muted">{alert.site_name}</span>
+											{/if}
+											{#if alert.device_id}
+												<a
+													href={resolve('/devices/[tenantId]/[deviceId]', {
+														tenantId: alert.tenant_id,
+														deviceId: alert.device_id
+													})}
+												>
+													{alert.device_hostname ?? `Unnamed (${shortId(alert.device_id)})`}
+												</a>
+											{:else if alert.kind === 'device_offline'}
+												<span class="text-muted">Site-level group</span>
+											{/if}
+										</div>
+									</td>
+									<td class="numeric">{alert.occurrences.toLocaleString()}</td>
+									<td class="numeric">
+										<div class="cell-stack">
+											<span>{formatDateTime(alert.opened_ms)}</span>
+											<span class="text-muted">Last {formatDateTime(alert.last_seen_ms)}</span>
+										</div>
+									</td>
+									<td>
+										<button
+											type="button"
+											class="button button-compact"
+											aria-expanded={isSelected}
+											data-inspect-alert={alert.id}
+											onclick={() => void inspectAlert(alert)}
+										>
+											{isSelected ? 'Inspecting' : 'Inspect'}
+										</button>
+									</td>
+								</tr>
+							{:else}
+								<tr>
+									<td colspan="7" class="text-muted">
+										{#if loading}
+											Loading incidents…
+										{:else if hasActiveFilters}
+											No incidents match the active filters.
+										{:else}
+											No incidents recorded in this scope.
 										{/if}
-									</li>
-								{/each}
-							</ol>
-						{:else}
-							<p class="text-muted">No transition events recorded for this incident.</p>
-						{/if}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+
+				{#if nextCursor}
+					<div class="pager-row">
+						<button
+							type="button"
+							class="button"
+							disabled={loadingMore || loading}
+							data-load-more-alerts="true"
+							onclick={loadMore}
+						>
+							{loadingMore ? 'Loading more…' : 'Load more incidents'}
+						</button>
 					</div>
 				{/if}
 			</section>
 		{/if}
-
-		<!-- Incidents list table -->
-		<section class="section-grid" aria-labelledby="alerts-list-heading">
-			<div class="section-head">
-				<h2 id="alerts-list-heading">Incidents</h2>
-				<p class="field-hint numeric" role="status" aria-live="polite" data-alerts-summary="true">
-					{#if loading}
-						Updating incidents…
-					{:else}
-						Showing {visibleAlerts.length.toLocaleString()}
-						{#if appliedQuery !== ''}
-							of {alerts.length.toLocaleString()} loaded
-						{/if}
-						{visibleAlerts.length === 1 ? 'incident' : 'incidents'}{nextCursor
-							? ' (more available)'
-							: ''}
-					{/if}
-				</p>
-			</div>
-
-			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<div class="table-scroll" role="region" aria-labelledby="alerts-list-heading" tabindex="0">
-				<table class="data-table" data-alerts-table="true">
-					<thead>
-						<tr>
-							<th scope="col">Incident</th>
-							<th scope="col">Status</th>
-							<th scope="col">Severity</th>
-							<th scope="col">Scope / Target</th>
-							<th scope="col" class="numeric">Occurrences</th>
-							<th scope="col" class="numeric">Opened / Last seen</th>
-							<th scope="col">Actions</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each visibleAlerts as alert (alert.id)}
-							{@const stMeta = alertEffectiveStatusMeta(alert.effective_status)}
-							{@const sevMeta = alertSeverityMeta(alert.severity)}
-							{@const isSelected =
-								selectedAlertKey?.tenantId === alert.tenant_id &&
-								selectedAlertKey?.alertId === alert.id}
-							<tr
-								data-alert-row={alert.id}
-								data-alert-status={alert.effective_status}
-								data-alert-kind={alert.kind}
-								aria-selected={isSelected ? 'true' : undefined}
-							>
-								<th scope="row" class="incident-title-cell">
-									<div class="cell-stack">
-										<span class="incident-title">{alert.title}</span>
-										<div class="cell-meta">
-											<span class="text-muted">{alertKindLabel(alert.kind)}</span>
-											{#if alert.flapping}
-												<span class="badge badge-warn">Flapping</span>
-											{/if}
-											{#if alert.observation_stale}
-												<span class="badge badge-warn">Stale</span>
-											{/if}
-											{#if alert.kind === 'device_offline' && alert.offline_member_count > 0}
-												<span class="badge badge-info">
-													{alert.offline_member_count.toLocaleString()} offline
-												</span>
-											{/if}
-											{#if alert.reopen_count > 0}
-												<span class="numeric text-muted">
-													Reopened {alert.reopen_count.toLocaleString()}×
-												</span>
-											{/if}
-										</div>
-									</div>
-								</th>
-								<td>
-									<div class="cell-stack">
-										<span class={badgeClass(stMeta.tone)}>{stMeta.label}</span>
-										{#if alert.effective_status === 'suppressed' && alert.state === 'acknowledged'}
-											<span class="field-hint">Acknowledged</span>
-										{:else if alert.state === 'resolved' && alert.resolved_reason}
-											<span class="field-hint">
-												{alertResolvedReasonLabel(alert.resolved_reason)}
-											</span>
-										{/if}
-									</div>
-								</td>
-								<td>
-									<span class={badgeClass(sevMeta.tone)}>{sevMeta.label}</span>
-								</td>
-								<td>
-									<div class="cell-stack">
-										{#if effectiveScope === 'fleet'}
-											<span>{alert.tenant_name}</span>
-										{/if}
-										{#if alert.site_name}
-											<span class="text-muted">{alert.site_name}</span>
-										{/if}
-										{#if alert.device_id}
-											<a
-												href={resolve('/devices/[tenantId]/[deviceId]', {
-													tenantId: alert.tenant_id,
-													deviceId: alert.device_id
-												})}
-											>
-												{alert.device_hostname ?? `Unnamed (${shortId(alert.device_id)})`}
-											</a>
-										{:else if alert.kind === 'device_offline'}
-											<span class="text-muted">Site-level group</span>
-										{/if}
-									</div>
-								</td>
-								<td class="numeric">{alert.occurrences.toLocaleString()}</td>
-								<td class="numeric">
-									<div class="cell-stack">
-										<span>{formatDateTime(alert.opened_ms)}</span>
-										<span class="text-muted">Last {formatDateTime(alert.last_seen_ms)}</span>
-									</div>
-								</td>
-								<td>
-									<button
-										type="button"
-										class="button button-compact"
-										aria-expanded={isSelected}
-										data-inspect-alert={alert.id}
-										onclick={() => void inspectAlert(alert)}
-									>
-										{isSelected ? 'Inspecting' : 'Inspect'}
-									</button>
-								</td>
-							</tr>
-						{:else}
-							<tr>
-								<td colspan="7" class="text-muted">
-									{#if loading}
-										Loading incidents…
-									{:else if hasActiveFilters}
-										No incidents match the active filters.
-									{:else}
-										No incidents recorded in this scope.
-									{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-
-			{#if nextCursor}
-				<div class="pager-row">
-					<button
-						type="button"
-						class="button"
-						disabled={loadingMore || loading}
-						data-load-more-alerts="true"
-						onclick={loadMore}
-					>
-						{loadingMore ? 'Loading more…' : 'Load more incidents'}
-					</button>
-				</div>
-			{/if}
-		</section>
 	</ConsoleShell>
 {/if}
 

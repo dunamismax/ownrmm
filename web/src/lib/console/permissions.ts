@@ -67,6 +67,27 @@ export function canAcknowledgeAlert(
 	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
 }
 
+/**
+ * AL-33, MT-138: tenant alert notification routes require Action::ManageTenantObjects
+ * (`super_admin` and `tenant_admin`; never `technician` or `auditor`).
+ */
+export function canSeeAlertRoutes(session: SessionInfo | null, tenantId: string | null): boolean {
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
+/**
+ * AL-33, MT-138: creating, updating, deleting, or testing alert routes requires
+ * Action::ManageTenantObjects on an active (non-archived) tenant.
+ */
+export function canManageAlertRoutes(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	return !archived && canSeeAlertRoutes(session, tenantId);
+}
+
 export function canManageTenantRoles(
 	session: SessionInfo | null,
 	tenantId: string | null,

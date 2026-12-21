@@ -8,15 +8,19 @@ import {
 	type IsolatedStack
 } from './lib/stack.ts';
 
-// Full end-to-end P2.6c console verification against a real ownrmm-server, PostgreSQL 18 database,
-// and real Ed25519/WebSocket simulated agents. Proves:
+// Full end-to-end P2.6c + P2.6e console verification against a real ownrmm-server, PostgreSQL 18
+// database, and real Ed25519/WebSocket simulated agents. Proves:
 // 1. Live `duplicate_identity` incident triggered over the agent WebSocket channel (`PR-51`,
 //    `PR-160`, `AL-18`) surfaces in `/alerts` across both Fleet and Selected tenant views with
 //    exact status summary counts.
 // 2. Incident detail panel renders the chronological append-only timeline (`#1 Opened`), structured
-//    detail (`trigger: live_pong`), and accepts operator acknowledgement with a note (`AL-9`),
-//    appending `#2 Acknowledged` and writing `alert.acknowledge` to the tenant audit chain.
-// 3. Revoking the device resolves the acknowledged incident (`resolved_reason = device_revoked`),
+//    detail (`trigger: live_pong`), per-alert delivery history (`GET .../deliveries`, `AL-33`), and
+//    accepts operator acknowledgement with a note (`AL-9`), appending `#2 Acknowledged` and writing
+//    `alert.acknowledge` to the tenant audit chain.
+// 3. Notification routes settings UI exercises real `POST`, `GET`, `PATCH`, `POST .../test`, and
+//    `DELETE` against `ownrmm-server` (`AL-31` to `AL-34`, `MT-138`) and verifies `alert_route.*`
+//    entries in the tenant audit chain.
+// 4. Revoking the device resolves the acknowledged incident (`resolved_reason = device_revoked`),
 //    appending `#3 Resolved` while preserving prior acknowledgement metadata and note.
 
 test.describe(
@@ -126,6 +130,7 @@ test.describe(
 				await expect(detailPanel).toBeVisible();
 				await expect(detailPanel).toContainText('live_pong');
 				await expect(detailPanel.locator('[data-timeline-seq="1"]')).toContainText('Opened');
+				await expect(detailPanel.locator('[data-alert-deliveries-panel="true"]')).toBeVisible();
 
 				// 6. Acknowledge incident with an operator note.
 				await page.getByLabel('Acknowledgement note (optional)').fill('Verified cloned lab VM key');
@@ -139,12 +144,66 @@ test.describe(
 				);
 				await expect(detailPanel.locator('[data-timeline-seq="2"]')).toContainText('Acknowledged');
 
-				// 7. Confirm `alert.acknowledge` landed in the tenant audit chain.
+				// 7. Manage tenant alert notification routes (POST, PATCH, POST /test, DELETE) against real server.
+				await page.getByRole('tab', { name: 'Notification routes' }).click();
+				await expect(page.locator('[data-alert-routes-panel="true"]')).toBeVisible();
+
+				await page.locator('[data-new-alert-route="true"]').click();
+				await page.getByLabel('Route name').fill('Lab Ticketing Hook');
+				await page.getByLabel('Minimum severity').selectOption('high');
+				await page
+					.getByLabel('Destination HTTPS URL')
+					.fill('https://hooks.example.invalid/ownrmm-alerts');
+				await page.getByLabel('Signing secret (optional)').fill('synthetic-server-e2e-hmac-secret');
+				await page.locator('[data-submit-alert-route="true"]').click();
+				await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText(
+					'Notification route "Lab Ticketing Hook" created.'
+				);
+
+				const routeRow = page.locator('[data-alert-route-row]').first();
+				await expect(routeRow).toContainText('Lab Ticketing Hook');
+				await expect(routeRow.locator('[data-channel-supported="true"]')).toHaveText(
+					'Adapter active'
+				);
+				await expect(routeRow.locator('[data-route-has-secret="true"]')).toHaveText(
+					'Secret stored'
+				);
+
+				// Test-send exercises the real two-phase outbound transport (`AL-34`) and writes `alert_route.test`.
+				await routeRow.locator('[data-test-route]').click();
+				await expect(routeRow.locator('[data-route-test-result]')).toBeVisible({ timeout: 15_000 });
+
+				// Edit via PATCH: rename, disable, and clear stored secret.
+				await routeRow.locator('[data-edit-route]').click();
+				await page.getByLabel('Route name').fill('Lab Ticketing Hook (Disabled)');
+				await page.getByLabel('Enabled (deliver matching alert transitions)').uncheck();
+				await page.getByLabel('Clear stored secret').check();
+				await page.locator('[data-submit-alert-route="true"]').click();
+				await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText(
+					'Notification route "Lab Ticketing Hook (Disabled)" updated.'
+				);
+				await expect(routeRow).toHaveAttribute('data-route-enabled', 'false');
+				await expect(routeRow.locator('[data-route-has-secret="false"]')).toHaveText('No secret');
+
+				// Delete the unreferenced route (`DELETE` -> 204).
+				await routeRow.locator('[data-delete-route]').click();
+				await expect(page.getByRole('dialog')).toBeVisible();
+				await page.locator('[data-confirm-delete-route="true"]').click();
+				await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText(
+					'Notification route "Lab Ticketing Hook (Disabled)" deleted.'
+				);
+				await expect(page.locator('[data-alert-route-row]')).toHaveCount(0);
+
+				// 8. Confirm `alert.acknowledge` and `alert_route.*` landed in the tenant audit chain.
 				await nav.getByRole('link', { name: 'Audit' }).click();
 				await page.getByRole('button', { name: 'Tenant chain' }).click();
 				await expect(page.getByText('alert.acknowledge')).toBeVisible();
+				await expect(page.getByText('alert_route.create')).toBeVisible();
+				await expect(page.getByText('alert_route.test')).toBeVisible();
+				await expect(page.getByText('alert_route.update')).toBeVisible();
+				await expect(page.getByText('alert_route.delete')).toBeVisible();
 
-				// 8. Revoke the device -> closes the duplicate agent connection with 4403 and resolves the
+				// 9. Revoke the device -> closes the duplicate agent connection with 4403 and resolves the
 				//    acknowledged incident cleanly while preserving acknowledgement history.
 				const dupClosePromise = duplicate.waitForClose(15_000);
 				await nav.getByRole('link', { name: 'Devices' }).click();

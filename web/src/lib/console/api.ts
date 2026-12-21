@@ -2,9 +2,11 @@ import type {
 	AccountFactors,
 	AcknowledgeAlertRequest,
 	AcknowledgeAlertResponse,
+	AlertDeliveryListResponse,
 	AlertDetailResponse,
 	AlertEffectiveStatus,
 	AlertListResponse,
+	AlertRouteInfo,
 	AlertSeverity,
 	AlertState,
 	ApiError,
@@ -17,6 +19,7 @@ import type {
 	ComplianceState,
 	ComplianceStatus,
 	ConfirmTotpRequest,
+	CreateAlertRouteRequest,
 	CreatedEnrollmentToken,
 	CreatedJobs,
 	CreatedOperator,
@@ -89,6 +92,8 @@ import type {
 	TagUpdateResponse,
 	TenantInfo,
 	TenantSummary,
+	TestAlertRouteResponse,
+	UpdateAlertRouteRequest,
 	UpdateDevicePlacementRequest,
 	UpdateGlobalPolicyRequest,
 	UpdatePolicyRequest,
@@ -164,7 +169,7 @@ export type ApiClientHooks = {
 };
 
 type RequestOptions = {
-	method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+	method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 	path: string;
 	body?: unknown;
 	authenticated?: boolean;
@@ -1726,6 +1731,105 @@ export class ApiClient {
 			authenticated: true,
 			submissionKey: `acknowledge-alert:${tenantId}:${alertId}`,
 			tenantScoped: true
+		});
+	}
+
+	// ---- Alert notification routes & delivery history (P2.6e, AL-31 to AL-36, MT-138) ----
+
+	listAlertRoutes(
+		tenantId: string,
+		options: {
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<Page<AlertRouteInfo>> {
+		const query = buildQuery({
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alert-routes${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	getAlertRoute(tenantId: string, routeId: string, signal?: AbortSignal): Promise<AlertRouteInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alert-routes/${encodeURIComponent(routeId)}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	createAlertRoute(tenantId: string, body: CreateAlertRouteRequest): Promise<AlertRouteInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alert-routes`,
+			body,
+			authenticated: true,
+			submissionKey: `create-alert-route:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	updateAlertRoute(
+		tenantId: string,
+		routeId: string,
+		body: UpdateAlertRouteRequest
+	): Promise<AlertRouteInfo> {
+		return this.#send({
+			method: 'PATCH',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alert-routes/${encodeURIComponent(routeId)}`,
+			body,
+			authenticated: true,
+			submissionKey: `update-alert-route:${tenantId}:${routeId}`,
+			tenantScoped: true
+		});
+	}
+
+	deleteAlertRoute(tenantId: string, routeId: string): Promise<void> {
+		return this.#send({
+			method: 'DELETE',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alert-routes/${encodeURIComponent(routeId)}`,
+			authenticated: true,
+			submissionKey: `delete-alert-route:${tenantId}:${routeId}`,
+			tenantScoped: true,
+			expectEmpty: true
+		});
+	}
+
+	testAlertRoute(tenantId: string, routeId: string): Promise<TestAlertRouteResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alert-routes/${encodeURIComponent(routeId)}/test`,
+			body: {},
+			authenticated: true,
+			submissionKey: `test-alert-route:${tenantId}:${routeId}`,
+			tenantScoped: true
+		});
+	}
+
+	listAlertDeliveries(
+		tenantId: string,
+		alertId: string,
+		options: { limit?: number } = {},
+		signal?: AbortSignal
+	): Promise<AlertDeliveryListResponse> {
+		const query = buildQuery({
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alerts/${encodeURIComponent(alertId)}/deliveries${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
 		});
 	}
 }

@@ -3,8 +3,10 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import type {
 	AccountFactors,
+	AlertDeliveryListResponse,
 	AlertDetailResponse,
 	AlertListResponse,
+	AlertRouteInfo,
 	AuditEvent,
 	DefenderComplianceMatrixResponse,
 	DeviceDefenderComplianceDetail,
@@ -1171,6 +1173,65 @@ async function mountConsoleFixtures(page: Page) {
 			} satisfies SiteOfflineMembersPage)
 		})
 	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts/${ALERT_ID}/deliveries**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				deliveries: [
+					{
+						id: 'dddd0000-0000-4000-8000-000000000001',
+						alert_id: ALERT_ID,
+						alert_event_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01',
+						alert_route_id: 'rrrr0000-0000-4000-8000-000000000001',
+						route_name: 'Primary Webhook',
+						channel: 'webhook',
+						status: 'delivered',
+						attempt_count: 1,
+						max_attempts: 5,
+						rate_limit_deferrals: 0,
+						next_attempt_ms: null,
+						last_http_status: 200,
+						last_error_code: null,
+						last_error_summary: null,
+						created_ms: RECEIVED_MS - 290_000,
+						updated_ms: RECEIVED_MS - 289_000,
+						completed_ms: RECEIVED_MS - 289_000
+					}
+				],
+				truncated: false
+			} satisfies AlertDeliveryListResponse)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alert-routes**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [
+					{
+						id: 'rrrr0000-0000-4000-8000-000000000001',
+						name: 'Primary Webhook',
+						channel: 'webhook',
+						channel_supported: true,
+						min_severity: 'high',
+						enabled: true,
+						config: { channel: 'webhook', url: 'https://tickets.example/hooks/ownrmm' },
+						has_secret: true,
+						last_delivery_status: 'delivered',
+						last_delivery_ms: RECEIVED_MS - 289_000,
+						last_permanent_failure_ms: null,
+						consecutive_failures: 0,
+						permanent_failure_count: 0,
+						last_error_code: null,
+						last_error_summary: null,
+						updated_ms: RECEIVED_MS - 3_600_000
+					}
+				],
+				next_cursor: null
+			} satisfies ApiPage<AlertRouteInfo>)
+		})
+	);
 	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts/${ALERT_ID}`, (route) =>
 		route.fulfill({
 			status: 200,
@@ -1404,7 +1465,18 @@ test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive
 			await expectAccessibleNoOverflow(page, `/alerts (${scheme})`);
 			await page.locator(`[data-inspect-alert="${ALERT_ID}"]`).click();
 			await expect(page.locator('[data-alert-detail-panel="true"]')).toBeVisible();
+			await expect(page.locator('[data-alert-deliveries-panel="true"]')).toBeVisible();
 			await expectAccessibleNoOverflow(page, `/alerts detail (${scheme})`);
+			await page.getByRole('tab', { name: 'Notification routes' }).click();
+			await expect(page.locator('[data-alert-routes-panel="true"]')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/alerts routes (${scheme})`);
+			await page.locator('[data-new-alert-route="true"]').click();
+			await expect(page.locator('[data-alert-route-form="create"]')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/alerts routes create form (${scheme})`);
+			await page.getByRole('button', { name: 'Cancel' }).first().click();
+			await page.locator('[data-edit-route]').first().click();
+			await expect(page.locator('[data-alert-route-form="edit"]')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/alerts routes edit form (${scheme})`);
 		}
 
 		expect(seen.errors).toEqual([]);
@@ -1595,6 +1667,7 @@ test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/
 				`/devices/${TENANT_A}/${DEV_A1}`,
 				'/alerts',
 				`/alerts?tenant_id=${TENANT_A}&alert_id=${ALERT_ID}`,
+				'/alerts?tab=routes',
 				'/compliance',
 				'/policies',
 				'/software',

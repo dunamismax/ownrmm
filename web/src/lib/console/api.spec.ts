@@ -504,4 +504,124 @@ describe('ApiClient invariants (P1.8b)', () => {
 			}
 		]);
 	});
+
+	it('formats alert route CRUD, PATCH, test-send, Retry-After 429, and delivery list requests (P2.6e, AL-32, AL-33, AL-34)', async () => {
+		const calls: Array<{ url: string; method: string; body: string | null }> = [];
+		let testCallCount = 0;
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const body = typeof init?.body === 'string' ? init.body : null;
+			calls.push({ url, method, body });
+
+			if (method === 'DELETE') {
+				return new Response(null, { status: 204 });
+			}
+			if (url.endsWith('/test')) {
+				testCallCount += 1;
+				if (testCallCount === 1) {
+					return jsonResponse(200, {
+						delivered: true,
+						http_status: 202,
+						error_code: null,
+						error_summary: null
+					});
+				}
+				return jsonResponse(
+					429,
+					{ error: 'rate_limited', message: 'Too many test notifications.' },
+					{ 'retry-after': '17' }
+				);
+			}
+			if (url.includes('/deliveries')) {
+				return jsonResponse(200, { deliveries: [], truncated: false });
+			}
+			if (url.endsWith('/alert-routes') && method === 'POST') {
+				return jsonResponse(201, { id: 'r1', name: 'Primary Webhook' });
+			}
+			if (url.includes('/alert-routes/r1')) {
+				return jsonResponse(200, { id: 'r1', name: 'Primary Webhook' });
+			}
+			return jsonResponse(200, { items: [], next_cursor: null });
+		});
+		const onWrite = vi.fn();
+		const client = new ApiClient({ fetchFn, onWrite });
+
+		await client.listAlertRoutes('t1', { after: 'UHJpbWFyeQ', limit: 25 });
+		await client.getAlertRoute('t1', 'r1');
+		await client.createAlertRoute('t1', {
+			name: 'Primary Webhook',
+			min_severity: 'high',
+			enabled: true,
+			config: { channel: 'webhook', url: 'https://tickets.example/hooks' }
+		});
+		await client.updateAlertRoute('t1', 'r1', {
+			enabled: false,
+			secret_update: { action: 'clear' }
+		});
+		const testOk = await client.testAlertRoute('t1', 'r1');
+		expect(testOk.delivered).toBe(true);
+		expect(testOk.http_status).toBe(202);
+
+		await expect(client.testAlertRoute('t1', 'r1')).rejects.toMatchObject({
+			status: 429,
+			code: 'rate_limited',
+			retryAfterSeconds: 17
+		});
+		await client.deleteAlertRoute('t1', 'r1');
+		await client.listAlertDeliveries('t1', 'a1', { limit: 50 });
+
+		expect(calls).toEqual([
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/alert-routes?after=UHJpbWFyeQ&limit=25',
+				body: null
+			},
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/alert-routes/r1',
+				body: null
+			},
+			{
+				method: 'POST',
+				url: '/api/v1/tenants/t1/alert-routes',
+				body: JSON.stringify({
+					name: 'Primary Webhook',
+					min_severity: 'high',
+					enabled: true,
+					config: { channel: 'webhook', url: 'https://tickets.example/hooks' }
+				})
+			},
+			{
+				method: 'PATCH',
+				url: '/api/v1/tenants/t1/alert-routes/r1',
+				body: JSON.stringify({
+					enabled: false,
+					secret_update: { action: 'clear' }
+				})
+			},
+			{
+				method: 'POST',
+				url: '/api/v1/tenants/t1/alert-routes/r1/test',
+				body: JSON.stringify({})
+			},
+			{
+				method: 'POST',
+				url: '/api/v1/tenants/t1/alert-routes/r1/test',
+				body: JSON.stringify({})
+			},
+			{
+				method: 'DELETE',
+				url: '/api/v1/tenants/t1/alert-routes/r1',
+				body: null
+			},
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/alerts/a1/deliveries?limit=50',
+				body: null
+			}
+		]);
+		// 5 write calls (POST create, PATCH update, 2x POST test, DELETE) notify onWrite.
+		expect(onWrite).toHaveBeenCalledTimes(5);
+	});
 });

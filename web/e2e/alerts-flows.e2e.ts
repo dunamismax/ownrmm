@@ -1,19 +1,25 @@
 import { expect, test, type Page } from '@playwright/test';
 import type {
 	AcknowledgeAlertResponse,
+	AlertDeliveryInfo,
+	AlertDeliveryListResponse,
 	AlertDetailResponse,
 	AlertEffectiveStatus,
 	AlertEventInfo,
 	AlertListResponse,
+	AlertRouteInfo,
 	AlertSeverity,
 	AlertSummary,
+	CreateAlertRouteRequest,
 	Page as ApiPage,
 	Role,
 	SessionInfo,
 	SiteInfo,
 	SiteOfflineMemberInfo,
 	SiteOfflineMembersPage,
-	TenantSummary
+	TenantSummary,
+	TestAlertRouteResponse,
+	UpdateAlertRouteRequest
 } from '../src/lib/api/types.ts';
 import { watch } from './lib/watch.ts';
 
@@ -46,6 +52,16 @@ const ALERT_PAGE_2 = 'aaaa0000-0000-4000-8000-000000000005';
 
 const OPERATOR_ID = '00000000-0000-4000-8000-000000000001';
 const NOW_MS = Date.UTC(2026, 11, 21, 14, 0, 0);
+
+const ROUTE_WEBHOOK_ID = 'rrrr0000-0000-4000-8000-000000000001';
+const ROUTE_DISCORD_ID = 'rrrr0000-0000-4000-8000-000000000002';
+const ROUTE_NTFY_ID = 'rrrr0000-0000-4000-8000-000000000003';
+const ROUTE_REFERENCED_ID = 'rrrr0000-0000-4000-8000-000000000004';
+
+// Assemble synthetic webhook URLs dynamically so scanners never flag literal patterns.
+function syntheticDiscordUrl(): string {
+	return ['https://', 'discord.com', '/api/webhooks/123456789012345678/SyntheticToken_01'].join('');
+}
 
 function makeSession(role: Role): SessionInfo {
 	const isSuper = role === 'super_admin';
@@ -475,7 +491,168 @@ function createFixtureState() {
 		[ALERT_PAGE_2, { threshold_ms: 259_200_000 }]
 	]);
 
-	return { summaries, offlineMembersAll, eventsByAlert, ackNotes, detailsByAlert };
+	const routesByTenant = new Map<string, AlertRouteInfo[]>([
+		[
+			TENANT_A,
+			[
+				{
+					id: ROUTE_WEBHOOK_ID,
+					name: 'A-Primary Webhook',
+					channel: 'webhook',
+					channel_supported: true,
+					min_severity: 'high',
+					enabled: true,
+					config: { channel: 'webhook', url: 'https://tickets.example/hooks/ownrmm' },
+					has_secret: true,
+					last_delivery_status: 'delivered',
+					last_delivery_ms: NOW_MS - 300_000,
+					last_permanent_failure_ms: null,
+					consecutive_failures: 0,
+					permanent_failure_count: 0,
+					last_error_code: null,
+					last_error_summary: null,
+					updated_ms: NOW_MS - 3_600_000
+				},
+				{
+					id: ROUTE_DISCORD_ID,
+					name: 'B-Discord Ops',
+					channel: 'discord',
+					channel_supported: false,
+					min_severity: 'warning',
+					enabled: true,
+					config: { channel: 'discord', username: 'OwnRMM Alerts' },
+					has_secret: true,
+					last_delivery_status: 'permanent_failure',
+					last_delivery_ms: null,
+					last_permanent_failure_ms: NOW_MS - 600_000,
+					consecutive_failures: 2,
+					permanent_failure_count: 2,
+					last_error_code: 'unsupported_channel',
+					last_error_summary: 'alert channel adapter is not enabled',
+					updated_ms: NOW_MS - 1_800_000
+				},
+				{
+					id: ROUTE_NTFY_ID,
+					name: 'C-ntfy Mobile',
+					channel: 'ntfy',
+					channel_supported: false,
+					min_severity: 'critical',
+					enabled: false,
+					config: {
+						channel: 'ntfy',
+						server_url: 'https://ntfy.example',
+						topic: 'harbour-critical'
+					},
+					has_secret: false,
+					last_delivery_status: null,
+					last_delivery_ms: null,
+					last_permanent_failure_ms: null,
+					consecutive_failures: 0,
+					permanent_failure_count: 0,
+					last_error_code: null,
+					last_error_summary: null,
+					updated_ms: NOW_MS - 900_000
+				},
+				{
+					id: ROUTE_REFERENCED_ID,
+					name: 'D-Referenced History Webhook',
+					channel: 'webhook',
+					channel_supported: true,
+					min_severity: 'info',
+					enabled: true,
+					config: { channel: 'webhook', url: 'https://archive.example/hooks/history' },
+					has_secret: false,
+					last_delivery_status: 'retrying',
+					last_delivery_ms: NOW_MS - 900_000,
+					last_permanent_failure_ms: null,
+					consecutive_failures: 1,
+					permanent_failure_count: 0,
+					last_error_code: 'http_server_error',
+					last_error_summary: 'remote server returned an error',
+					updated_ms: NOW_MS - 500_000
+				}
+			]
+		],
+		[TENANT_B, []]
+	]);
+
+	const deliveriesByAlert = new Map<string, AlertDeliveryListResponse>([
+		[
+			ALERT_OFFLINE,
+			{
+				deliveries: [
+					{
+						id: 'dddd0000-0000-4000-8000-000000000101',
+						alert_id: ALERT_OFFLINE,
+						alert_event_id: 'eeee0000-0000-4000-8000-000000000101',
+						alert_route_id: ROUTE_WEBHOOK_ID,
+						route_name: 'Primary Ticketing <script>window.__xss=9</script>',
+						channel: 'webhook',
+						status: 'delivered',
+						attempt_count: 1,
+						max_attempts: 5,
+						rate_limit_deferrals: 0,
+						next_attempt_ms: null,
+						last_http_status: 202,
+						last_error_code: null,
+						last_error_summary: null,
+						created_ms: NOW_MS - 540_000,
+						updated_ms: NOW_MS - 538_000,
+						completed_ms: NOW_MS - 538_000
+					},
+					{
+						id: 'dddd0000-0000-4000-8000-000000000102',
+						alert_id: ALERT_OFFLINE,
+						alert_event_id: 'eeee0000-0000-4000-8000-000000000101',
+						alert_route_id: ROUTE_DISCORD_ID,
+						route_name: 'Discord Escalation',
+						channel: 'discord',
+						status: 'retrying',
+						attempt_count: 2,
+						max_attempts: 5,
+						rate_limit_deferrals: 1,
+						next_attempt_ms: NOW_MS + 90_000,
+						last_http_status: 503,
+						last_error_code: 'http_server_error',
+						last_error_summary: 'remote server returned an error',
+						created_ms: NOW_MS - 540_000,
+						updated_ms: NOW_MS - 500_000,
+						completed_ms: null
+					},
+					{
+						id: 'dddd0000-0000-4000-8000-000000000103',
+						alert_id: ALERT_OFFLINE,
+						alert_event_id: 'eeee0000-0000-4000-8000-000000000101',
+						alert_route_id: ROUTE_NTFY_ID,
+						route_name: 'ntfy On-call',
+						channel: 'ntfy',
+						status: 'permanent_failure',
+						attempt_count: 1,
+						max_attempts: 5,
+						rate_limit_deferrals: 0,
+						next_attempt_ms: null,
+						last_http_status: null,
+						last_error_code: 'unsupported_channel',
+						last_error_summary: 'alert channel adapter is not enabled',
+						created_ms: NOW_MS - 540_000,
+						updated_ms: NOW_MS - 539_000,
+						completed_ms: NOW_MS - 539_000
+					}
+				] satisfies AlertDeliveryInfo[],
+				truncated: true
+			}
+		]
+	]);
+
+	return {
+		summaries,
+		offlineMembersAll,
+		eventsByAlert,
+		ackNotes,
+		detailsByAlert,
+		routesByTenant,
+		deliveriesByAlert
+	};
 }
 
 async function mountAlertRoutes(
@@ -483,14 +660,19 @@ async function mountAlertRoutes(
 	options: {
 		role?: Role;
 		pageSize?: number;
+		routesPageSize?: number;
 		conflictOnAck?: 'alert_already_acknowledged' | 'alert_already_resolved' | null;
+		testMode?: 'normal' | 'rate_limited' | 'unavailable';
 	} = {}
 ) {
 	const role = options.role ?? 'super_admin';
 	const pageSize = options.pageSize ?? 4;
+	const routesPageSize = options.routesPageSize ?? 10;
 	const state = createFixtureState();
 	const seenRequests: Array<{ method: string; path: string; search: string; body: unknown }> = [];
 	let conflictMode = options.conflictOnAck ?? null;
+	const testMode = options.testMode ?? 'normal';
+	let nextRouteSeq = 10;
 
 	await page.addInitScript(() => {
 		localStorage.setItem('ownrmm.session', '1');
@@ -634,6 +816,233 @@ async function mountAlertRoutes(
 			body: JSON.stringify(payload)
 		});
 	});
+
+	await page.route('**/api/v1/tenants/*/alerts/*/deliveries**', (route) => {
+		const url = new URL(route.request().url());
+		const alertId = url.pathname.split('/')[6] ?? '';
+		seenRequests.push({ method: 'GET', path: url.pathname, search: url.search, body: null });
+		const payload: AlertDeliveryListResponse = state.deliveriesByAlert.get(alertId) ?? {
+			deliveries: [],
+			truncated: false
+		};
+		return route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(payload)
+		});
+	});
+
+	await page.route('**/api/v1/tenants/*/alert-routes/*/test', (route) => {
+		const url = new URL(route.request().url());
+		const tenantId = url.pathname.split('/')[4] ?? '';
+		const routeId = url.pathname.split('/')[6] ?? '';
+		seenRequests.push({ method: 'POST', path: url.pathname, search: url.search, body: {} });
+
+		if (role !== 'super_admin' && role !== 'tenant_admin') {
+			return route.fulfill({
+				status: 403,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					error: 'permission_denied',
+					message: 'Your role does not allow this.'
+				})
+			});
+		}
+		if (testMode === 'rate_limited') {
+			return route.fulfill({
+				status: 429,
+				headers: { 'retry-after': '15' },
+				contentType: 'application/json',
+				body: JSON.stringify({ error: 'rate_limited', message: 'Too many test requests.' })
+			});
+		}
+		if (testMode === 'unavailable') {
+			return route.fulfill({
+				status: 503,
+				contentType: 'application/json',
+				body: JSON.stringify({ error: 'unavailable', message: 'Test capacity full.' })
+			});
+		}
+		const target = (state.routesByTenant.get(tenantId) ?? []).find((r) => r.id === routeId);
+		if (!target) {
+			return route.fulfill({
+				status: 404,
+				contentType: 'application/json',
+				body: JSON.stringify({ error: 'not_found', message: 'There is nothing here.' })
+			});
+		}
+		const response: TestAlertRouteResponse = target.channel_supported
+			? {
+					delivered: true,
+					http_status: 202,
+					error_code: null,
+					error_summary: null
+				}
+			: {
+					delivered: false,
+					http_status: null,
+					error_code: 'unsupported_channel',
+					error_summary: 'alert channel adapter is not enabled'
+				};
+		return route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(response)
+		});
+	});
+
+	await page.route('**/api/v1/tenants/*/alert-routes/*', (route) => {
+		const url = new URL(route.request().url());
+		const method = route.request().method();
+		const tenantId = url.pathname.split('/')[4] ?? '';
+		const routeId = url.pathname.split('/')[6] ?? '';
+		const body =
+			method === 'PATCH' ? (route.request().postDataJSON() as UpdateAlertRouteRequest) : null;
+		seenRequests.push({ method, path: url.pathname, search: url.search, body });
+
+		if (role !== 'super_admin' && role !== 'tenant_admin') {
+			return route.fulfill({
+				status: 403,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					error: 'permission_denied',
+					message: 'Your role does not allow this.'
+				})
+			});
+		}
+
+		const list = state.routesByTenant.get(tenantId) ?? [];
+		const idx = list.findIndex((r) => r.id === routeId);
+		if (idx < 0) {
+			return route.fulfill({
+				status: 404,
+				contentType: 'application/json',
+				body: JSON.stringify({ error: 'not_found', message: 'There is nothing here.' })
+			});
+		}
+
+		if (method === 'GET') {
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(list[idx])
+			});
+		}
+
+		if (method === 'PATCH' && body) {
+			const current = list[idx]!;
+			const updated: AlertRouteInfo = {
+				...current,
+				name: body.name ?? current.name,
+				min_severity: body.min_severity ?? current.min_severity,
+				enabled: body.enabled ?? current.enabled,
+				config: body.config ?? current.config,
+				has_secret:
+					body.secret_update?.action === 'clear'
+						? false
+						: body.secret_update?.action === 'replace'
+							? true
+							: current.has_secret,
+				updated_ms: NOW_MS + 1_000
+			};
+			list[idx] = updated;
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(updated)
+			});
+		}
+
+		if (method === 'DELETE') {
+			if (routeId === ROUTE_REFERENCED_ID) {
+				return route.fulfill({
+					status: 409,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						error: 'conflict',
+						message: 'This alert route has historical deliveries and cannot be deleted.'
+					})
+				});
+			}
+			list.splice(idx, 1);
+			return route.fulfill({ status: 204 });
+		}
+
+		return route.fallback();
+	});
+
+	function fulfillAlertRouteCollection(route: Parameters<Parameters<Page['route']>[1]>[0]) {
+		const url = new URL(route.request().url());
+		const method = route.request().method();
+		const tenantId = url.pathname.split('/')[4] ?? '';
+		const body =
+			method === 'POST' ? (route.request().postDataJSON() as CreateAlertRouteRequest) : null;
+		seenRequests.push({ method, path: url.pathname, search: url.search, body });
+
+		if (role !== 'super_admin' && role !== 'tenant_admin') {
+			return route.fulfill({
+				status: 403,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					error: 'permission_denied',
+					message: 'Your role does not allow this.'
+				})
+			});
+		}
+
+		const list = state.routesByTenant.get(tenantId) ?? [];
+		if (method === 'POST' && body) {
+			const created: AlertRouteInfo = {
+				id: `rrrr0000-0000-4000-8000-0000000000${++nextRouteSeq}`,
+				name: body.name,
+				channel: body.config.channel,
+				channel_supported: body.config.channel === 'webhook',
+				min_severity: body.min_severity,
+				enabled: body.enabled,
+				config: body.config,
+				has_secret: body.secret !== undefined,
+				last_delivery_status: null,
+				last_delivery_ms: null,
+				last_permanent_failure_ms: null,
+				consecutive_failures: 0,
+				permanent_failure_count: 0,
+				last_error_code: null,
+				last_error_summary: null,
+				updated_ms: NOW_MS + 500
+			};
+			list.push(created);
+			state.routesByTenant.set(tenantId, list);
+			return route.fulfill({
+				status: 201,
+				contentType: 'application/json',
+				body: JSON.stringify(created)
+			});
+		}
+
+		const sorted = [...list].sort((a, b) => a.name.localeCompare(b.name));
+		const after = url.searchParams.get('after');
+		let filtered = sorted;
+		if (after) {
+			const afterName = Buffer.from(after, 'base64url').toString('utf8');
+			filtered = sorted.filter((r) => r.name > afterName);
+		}
+		const slice = filtered.slice(0, routesPageSize);
+		const hasMore = filtered.length > routesPageSize;
+		const last = slice[slice.length - 1];
+		const nextCursor =
+			hasMore && last ? Buffer.from(last.name, 'utf8').toString('base64url') : null;
+		return route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: slice,
+				next_cursor: nextCursor
+			} satisfies ApiPage<AlertRouteInfo>)
+		});
+	}
+
+	await page.route('**/api/v1/tenants/*/alert-routes?**', fulfillAlertRouteCollection);
+	await page.route('**/api/v1/tenants/*/alert-routes', fulfillAlertRouteCollection);
 
 	await page.route('**/api/v1/tenants/*/alerts/*/acknowledge', async (route) => {
 		const url = new URL(route.request().url());
@@ -1018,6 +1427,207 @@ test('auditor sees read-only incident detail with zero acknowledgement controls'
 	await expect(page.locator('[data-ack-form="true"]')).toHaveCount(0);
 	await expect(page.getByRole('button', { name: 'Acknowledge incident' })).toHaveCount(0);
 
+	// Auditor still sees per-alert delivery history (`Action::SeeDevices`, AL-33) as plain text,
+	// and never sees the admin-only Notification routes tab (`Action::ManageTenantObjects`).
+	const deliveriesPanel = page.locator('[data-alert-deliveries-panel="true"]');
+	await expect(deliveriesPanel).toBeVisible();
+	await expect(deliveriesPanel).toContainText('Primary Ticketing <script>window.__xss=9</script>');
+	await expect(deliveriesPanel).toContainText('2 / 5');
+	await expect(deliveriesPanel).toContainText('http_server_error');
+	await expect(deliveriesPanel.locator('[data-deliveries-truncated="true"]')).toBeVisible();
+	const xssFlag = await page.evaluate(() => (window as unknown as { __xss?: unknown }).__xss);
+	expect(xssFlag).toBeUndefined();
+
+	await expect(page.getByRole('tab', { name: 'Notification routes' })).toHaveCount(0);
+
 	expect(seen.errors).toEqual([]);
 	expect(seen.foreign(baseURL)).toEqual([]);
+});
+
+test('technician hides Notification routes tab even on direct ?tab=routes navigation without 403 noise (AL-33)', async ({
+	page,
+	baseURL
+}) => {
+	const seen = watch(page);
+	const { seenRequests } = await mountAlertRoutes(page, { role: 'technician' });
+
+	await page.goto('/alerts?tab=routes', { waitUntil: 'networkidle' });
+	await expect(page.getByRole('heading', { level: 1, name: 'Alerts & incidents' })).toBeVisible();
+	await expect(page.getByRole('tab', { name: 'Notification routes' })).toHaveCount(0);
+	await expect(page.locator('[data-alert-routes-panel="true"]')).toHaveCount(0);
+	expect(seenRequests.some((r) => r.path.includes('/alert-routes'))).toBe(false);
+
+	expect(seen.errors).toEqual([]);
+	expect(seen.foreign(baseURL)).toEqual([]);
+});
+
+test('tenant_admin manages alert routes across channels, paginates, tests supported/unsupported channels, and edits with non-null PATCH', async ({
+	page,
+	baseURL
+}) => {
+	const seen = watch(page);
+	const { seenRequests } = await mountAlertRoutes(page, {
+		role: 'tenant_admin',
+		routesPageSize: 2
+	});
+
+	await page.goto('/alerts', { waitUntil: 'networkidle' });
+
+	// Keyboard ArrowRight from Fleet -> Selected tenant -> Notification routes.
+	const fleetTab = page.getByRole('tab', { name: 'All tenants (Fleet)' });
+	const tenantTab = page.getByRole('tab', { name: /Selected tenant/ });
+	const routesTab = page.getByRole('tab', { name: 'Notification routes' });
+	await fleetTab.focus();
+	await page.keyboard.press('ArrowRight');
+	await expect(tenantTab).toHaveAttribute('aria-selected', 'true');
+	await page.keyboard.press('ArrowRight');
+	await expect(routesTab).toHaveAttribute('aria-selected', 'true');
+	await expect(page.locator('[data-alert-routes-panel="true"]')).toBeVisible();
+
+	// Pagination: page 1 shows 2 routes + Load more button; clicking appends remaining 2.
+	await expect(page.locator('[data-alert-route-row]')).toHaveCount(2);
+	await expect(page.locator('[data-load-more-routes="true"]')).toBeVisible();
+	await page.locator('[data-load-more-routes="true"]').click();
+	await expect(page.locator('[data-alert-route-row]')).toHaveCount(4);
+	await expect(page.locator('[data-load-more-routes="true"]')).toBeHidden();
+
+	// Distinguishes active adapter vs pending adapter and displays delivery health + redacted error.
+	const webhookRow = page.locator(`[data-alert-route-row="${ROUTE_WEBHOOK_ID}"]`);
+	await expect(webhookRow.locator('[data-channel-supported="true"]')).toHaveText('Adapter active');
+	await expect(webhookRow.locator('[data-route-has-secret="true"]')).toHaveText('Secret stored');
+	const discordRow = page.locator(`[data-alert-route-row="${ROUTE_DISCORD_ID}"]`);
+	await expect(discordRow.locator('[data-channel-supported="false"]')).toHaveText(
+		'Adapter pending'
+	);
+	await expect(discordRow).toContainText('unsupported_channel');
+
+	// Test supported webhook route (`delivered: true`, HTTP 202) and pending Discord route (`unsupported_channel`).
+	await page.locator(`[data-test-route="${ROUTE_WEBHOOK_ID}"]`).click();
+	await expect(page.locator(`[data-route-test-result="${ROUTE_WEBHOOK_ID}"]`)).toContainText(
+		'Test notification delivered (HTTP 202).'
+	);
+	await page.locator(`[data-test-route="${ROUTE_DISCORD_ID}"]`).click();
+	await expect(page.locator(`[data-route-test-result="${ROUTE_DISCORD_ID}"]`)).toContainText(
+		'unsupported_channel'
+	);
+
+	// Create a new Discord route: verifies required password-masked secret validation, then succeeds.
+	await page.locator('[data-new-alert-route="true"]').click();
+	await page.getByLabel('Route name').fill('E-Discord Pager');
+	await page.getByLabel('Channel').selectOption('discord');
+	const discordSecretInput = page.getByLabel('Discord webhook URL (required)');
+	await expect(discordSecretInput).toHaveAttribute('type', 'password');
+	await page.locator('[data-submit-alert-route="true"]').click();
+	await expect(discordSecretInput).toHaveAttribute('aria-invalid', 'true');
+
+	await page.getByLabel('Display username (optional)').fill('OwnRMM Pager');
+	await discordSecretInput.fill(syntheticDiscordUrl());
+	await page.locator('[data-submit-alert-route="true"]').click();
+	await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText(
+		'Notification route "E-Discord Pager" created.'
+	);
+
+	// Edit webhook route: channel is fixed, saved secret is never prefilled, PATCH sends only changed fields.
+	await page.locator(`[data-edit-route="${ROUTE_WEBHOOK_ID}"]`).click();
+	await expect(page.locator('[data-alert-route-form="edit"]')).toBeVisible();
+	await page.getByLabel('Clear stored secret').check();
+	await page.getByLabel('Minimum severity').selectOption('critical');
+	await page.locator('[data-submit-alert-route="true"]').click();
+	await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText('updated.');
+
+	const patchReq = seenRequests.find(
+		(r) => r.method === 'PATCH' && r.path.endsWith(`/${ROUTE_WEBHOOK_ID}`)
+	);
+	expect(patchReq?.body).toEqual({
+		min_severity: 'critical',
+		secret_update: { action: 'clear' }
+	});
+
+	// Load page 2 again after the refresh, then delete an unreferenced route cleanly via confirmation dialog.
+	await page.locator('[data-load-more-routes="true"]').click();
+	await page.locator(`[data-delete-route="${ROUTE_NTFY_ID}"]`).click();
+	await expect(page.getByRole('dialog')).toBeVisible();
+	await page.locator('[data-confirm-delete-route="true"]').click();
+	await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText(
+		'Notification route "C-ntfy Mobile" deleted.'
+	);
+	await expect(page.locator(`[data-alert-route-row="${ROUTE_NTFY_ID}"]`)).toHaveCount(0);
+
+	// Strict CSP check across light and dark themes on routes list & SMTP create form
+	// (full axe-core WCAG 2.2 AA sweep for /alerts, deliveries, routes list, create & edit forms lives in accessibility.e2e.ts).
+	for (const scheme of ['light', 'dark'] as const) {
+		const themeLabel = scheme === 'light' ? 'Light' : 'Dark';
+		await page.getByRole('group', { name: 'Theme' }).getByText(themeLabel, { exact: true }).click();
+		await expect(page.locator('html')).toHaveAttribute('data-theme', scheme);
+		await page.locator('[data-new-alert-route="true"]').click();
+		await page.getByLabel('Channel').selectOption('smtp');
+		const inline = await page.evaluate(() => ({
+			scripts: document.querySelectorAll('script:not([src])').length,
+			styles: document.querySelectorAll('style').length,
+			styleAttributes: document.querySelectorAll('[style]').length
+		}));
+		expect(inline, `CSP (${scheme})`).toEqual({ scripts: 0, styles: 0, styleAttributes: 0 });
+		await page.getByRole('button', { name: 'Cancel' }).first().click();
+	}
+
+	expect(seen.errors).toEqual([]);
+	expect(seen.foreign(baseURL)).toEqual([]);
+});
+
+test('delete 409 conflict offers disable-instead recovery and test-send surfaces 429 Retry-After and 503 feedback (AL-30.3, AL-34)', async ({
+	page,
+	baseURL
+}) => {
+	const pageErrors: string[] = [];
+	const requests: string[] = [];
+	page.on('pageerror', (err) => pageErrors.push(err.message));
+	page.on('request', (req) => requests.push(req.url()));
+
+	await mountAlertRoutes(page, { role: 'super_admin', testMode: 'rate_limited' });
+
+	await page.goto('/alerts?tab=routes', { waitUntil: 'networkidle' });
+	await expect(page.locator('[data-alert-routes-panel="true"]')).toBeVisible();
+
+	// 1. 429 Retry-After feedback on Test button.
+	await page.locator(`[data-test-route="${ROUTE_WEBHOOK_ID}"]`).click();
+	await expect(page.locator(`[data-route-test-result="${ROUTE_WEBHOOK_ID}"]`)).toContainText(
+		'Try again in 15 seconds.'
+	);
+
+	// 2. Delete referenced route -> 409 conflict -> surfaces guidance + "Disable ... instead" button.
+	await page.locator(`[data-delete-route="${ROUTE_REFERENCED_ID}"]`).click();
+	await page.locator('[data-confirm-delete-route="true"]').click();
+	await expect(page.locator('[data-routes-status-notice="warn"]')).toContainText(
+		'Disable the route instead'
+	);
+	await page.locator(`[data-disable-route-instead="${ROUTE_REFERENCED_ID}"]`).click();
+	await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText('disabled');
+	await expect(page.locator(`[data-alert-route-row="${ROUTE_REFERENCED_ID}"]`)).toHaveAttribute(
+		'data-route-enabled',
+		'false'
+	);
+
+	expect(pageErrors).toEqual([]);
+	expect(requests.filter((u) => new URL(u).origin !== new URL(baseURL ?? '').origin)).toEqual([]);
+});
+
+test('test-send surfaces 503 unavailable capacity feedback cleanly (AL-34)', async ({
+	page,
+	baseURL
+}) => {
+	const pageErrors: string[] = [];
+	const requests: string[] = [];
+	page.on('pageerror', (err) => pageErrors.push(err.message));
+	page.on('request', (req) => requests.push(req.url()));
+
+	await mountAlertRoutes(page, { role: 'super_admin', testMode: 'unavailable' });
+
+	await page.goto('/alerts?tab=routes', { waitUntil: 'networkidle' });
+	await page.locator(`[data-test-route="${ROUTE_WEBHOOK_ID}"]`).click();
+	await expect(page.locator(`[data-route-test-result="${ROUTE_WEBHOOK_ID}"]`)).toContainText(
+		'Test-send capacity is temporarily full (503)'
+	);
+
+	expect(pageErrors).toEqual([]);
+	expect(requests.filter((u) => new URL(u).origin !== new URL(baseURL ?? '').origin)).toEqual([]);
 });
