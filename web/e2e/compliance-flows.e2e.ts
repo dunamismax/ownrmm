@@ -482,12 +482,38 @@ test('compliance matrix displays all 6 buckets, heartbeat-resumed stale separati
 	await expect(diffRow).toContainText('4.18.25010.11');
 
 	// 7. Open published Q-50 staleness threshold reference.
-	await page.getByText('When reports become stale (Q-50 / DF-65 thresholds)').click();
+	await page.getByText('When reports become stale').click();
 	await expect(page.getByText('33 min (1,980 s)')).toBeVisible();
 	await expect(page.getByText('66 min (3,960 s)')).toBeVisible();
 	await expect(page.getByText('132 min (7,920 s)')).toBeVisible();
 
+	// 8. With everything open, no rule or decision number of ours reaches the operator.
+	expect(await page.locator('body').innerText()).not.toMatch(
+		/\b(?:AL|D|DF|IN|MT|OA|PR|Q|TM)-\d+\b/
+	);
+
 	expect(queries.some((q) => q.includes('df56_state=managed_elsewhere'))).toBe(true);
 	expect(seen.errors).toEqual([]);
 	expect(seen.foreign(baseURL)).toEqual([]);
+});
+
+test('every status badge stays inside its card at every width', async ({ page }) => {
+	await mountRoutes(page);
+	await page.goto('/compliance', { waitUntil: 'networkidle' });
+	const badges = page.locator('[data-status-card] .badge');
+	await expect(badges).toHaveCount(6);
+
+	for (const width of [320, 390, 640, 768, 1024, 1180, 1280, 1440, 1920]) {
+		await page.setViewportSize({ width, height: 900 });
+		const spilled = await badges.evaluateAll((elements) =>
+			elements
+				.filter((badge) => {
+					const card = badge.closest('[data-status-card]')!.getBoundingClientRect();
+					const box = badge.getBoundingClientRect();
+					return box.left < card.left || box.right > card.right;
+				})
+				.map((badge) => badge.textContent!.trim())
+		);
+		expect(spilled, `badges outside their card at ${width}px`).toEqual([]);
+	}
 });

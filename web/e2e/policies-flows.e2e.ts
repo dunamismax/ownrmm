@@ -22,7 +22,7 @@ import type {
 	TenantSummary
 } from '../src/lib/api/types.ts';
 import { ASR_RULES } from '../src/lib/console/policy.ts';
-import { watch, WCAG_TAGS } from './lib/watch.ts';
+import { settleBeforeNavigating, watch, WCAG_TAGS } from './lib/watch.ts';
 
 // P2.5b Playwright flow tests (fixture-backed, runs in `pnpm e2e` across all 5 browser projects).
 // Verifies policy editing across all cascade levels, empty-scope preview, weakening step-up flow,
@@ -165,6 +165,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 
 		const pageErrors: string[] = [];
 		const requests: string[] = [];
+		settleBeforeNavigating(page);
 		page.on('pageerror', (err) => pageErrors.push(err.message));
 		page.on('request', (req) => requests.push(req.url()));
 

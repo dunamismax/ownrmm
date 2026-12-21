@@ -560,12 +560,16 @@ test.describe('idle timeout and read-only activity renewal (Q-45, Q-77)', () => 
 		expect(activityPosts).toBe(0);
 
 		// Real keyboard press -> sends exactly one POST /api/v1/session/activity.
-		const activityWait = page.waitForRequest(
-			(req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/session/activity'
+		// Waits for the answer, not the request: the count goes up when the route handles it, which
+		// is after the browser reports that it was sent.
+		const activityWait = page.waitForResponse(
+			(res) =>
+				res.request().method() === 'POST' &&
+				new URL(res.url()).pathname === '/api/v1/session/activity'
 		);
 		await page.keyboard.press('Tab');
-		const sent = await activityWait;
-		expect(sent.postData()).toBeNull();
+		const answered = await activityWait;
+		expect(answered.request().postData()).toBeNull();
 		expect(activityPosts).toBe(1);
 	});
 });

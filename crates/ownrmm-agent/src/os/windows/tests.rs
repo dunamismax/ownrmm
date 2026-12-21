@@ -2232,6 +2232,44 @@ fn p2_2b_df_7_df_11_df_40_df_48_defender_readonly_observation_and_policy_report(
     assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: observation must open zero sockets");
 }
 
+/// Asserts what a Windows Server whose primary antivirus is undeclared (`DF-60`) reports for `key`.
+///
+/// Defender's own state decides it (`DF-51`), and a test cannot choose that state: the CI image has Defender on,
+/// but one run found it off. While Defender is active the setting is `not_enforced(server_antivirus_undeclared)`.
+/// While it is not, `DF-46` governs and the setting is `defender_off`. A status that could not be read is
+/// `error(status_read_error)`, which is neither and fails here.
+fn assert_undeclared_server_setting(
+    evaluation: &ownrmm_agent_core::defender::DefenderObservationEvaluation,
+    key: &str,
+) {
+    use ownrmm_agent_core::defender::{AntivirusOwnership, AntivirusUnknownReason, AntivirusUnprotectedReason};
+    use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode};
+
+    let mode = evaluation.actual.running_mode;
+    let raw_mode = evaluation.report.defender.as_ref().and_then(|defender| defender.raw_running_mode.as_deref());
+    let (state, reason, ownership) = match mode {
+        DefenderRunningMode::Active => (
+            ComplianceState::NotEnforced,
+            Some("server_antivirus_undeclared"),
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::ServerAntivirusUndeclared),
+        ),
+        DefenderRunningMode::Passive => (
+            ComplianceState::DefenderOff,
+            None,
+            AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderPassiveNoOtherAv),
+        ),
+        DefenderRunningMode::Off => (
+            ComplianceState::DefenderOff,
+            None,
+            AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderOffNoOtherAv),
+        ),
+    };
+    let setting = &evaluation.report.settings[key];
+    assert_eq!(setting.state, state, "{key} with Defender {mode:?} ({raw_mode:?})");
+    assert_eq!(setting.reason.as_deref(), reason, "{key} with Defender {mode:?} ({raw_mode:?})");
+    assert_eq!(evaluation.antivirus_ownership, ownership, "Defender {mode:?} ({raw_mode:?})");
+}
+
 #[test]
 fn p2_2c_df_51_df_60_windows_defender_backend_readonly_queries_and_lab_guard() {
     use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
@@ -2295,14 +2333,7 @@ fn p2_2c_df_51_df_60_windows_defender_backend_readonly_queries_and_lab_guard() {
         )
         .expect("enforce_defender_family1 on Server undeclared");
         assert_eq!(outcome.writes_attempted, 0, "DF-60: zero writes on Windows Server undeclared");
-        assert_eq!(
-            outcome.evaluation.report.settings["realtime_protection"].state,
-            ownrmm_proto::policy_report::ComplianceState::NotEnforced
-        );
-        assert_eq!(
-            outcome.evaluation.report.settings["realtime_protection"].reason.as_deref(),
-            Some("server_antivirus_undeclared")
-        );
+        assert_undeclared_server_setting(&outcome.evaluation, "realtime_protection");
     }
 }
 
@@ -2381,14 +2412,7 @@ fn p2_2c_df_25_df_60_windows_defender_family2_add_schema_and_lab_guard() {
         )
         .expect("enforce_defender_family2 on Server undeclared");
         assert_eq!(outcome.writes_attempted, 0, "DF-60: zero ASR writes on Windows Server undeclared");
-        assert_eq!(
-            outcome.evaluation.report.settings["asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5"].state,
-            ownrmm_proto::policy_report::ComplianceState::NotEnforced
-        );
-        assert_eq!(
-            outcome.evaluation.report.settings["asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5"].reason.as_deref(),
-            Some("server_antivirus_undeclared")
-        );
+        assert_undeclared_server_setting(&outcome.evaluation, "asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5");
         assert_eq!(
             outcome.evaluation.report.settings["asr_rules.92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b"].state,
             ownrmm_proto::policy_report::ComplianceState::NotApplicable
@@ -2468,14 +2492,7 @@ fn p2_2c_df_32_df_60_q_105_windows_defender_family3_exclusion_schema_and_lab_gua
         )
         .expect("enforce_defender_family3 on Server undeclared");
         assert_eq!(outcome.writes_attempted, 0, "DF-60: zero exclusion writes on Windows Server undeclared");
-        assert_eq!(
-            outcome.evaluation.report.settings["exclusion_paths"].state,
-            ownrmm_proto::policy_report::ComplianceState::NotEnforced
-        );
-        assert_eq!(
-            outcome.evaluation.report.settings["exclusion_paths"].reason.as_deref(),
-            Some("server_antivirus_undeclared")
-        );
+        assert_undeclared_server_setting(&outcome.evaluation, "exclusion_paths");
     }
 }
 
@@ -2538,16 +2555,7 @@ fn p2_2_df_41_df_60_df_63_windows_defender_integration_all_scope_and_lab_guard()
         assert!(outcome.settings_failed_readback.is_empty());
 
         for key in ["realtime_protection", "asr_rules.56a863a9-875e-4185-98a7-b882c64b5ce5", "exclusion_paths"] {
-            assert_eq!(
-                outcome.evaluation.report.settings[key].state,
-                ownrmm_proto::policy_report::ComplianceState::NotEnforced,
-                "{key}"
-            );
-            assert_eq!(
-                outcome.evaluation.report.settings[key].reason.as_deref(),
-                Some("server_antivirus_undeclared"),
-                "{key}"
-            );
+            assert_undeclared_server_setting(&outcome.evaluation, key);
         }
         assert_eq!(
             outcome.evaluation.report.settings["asr_rules.92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b"].state,
@@ -2676,8 +2684,8 @@ fn p2_4b_df_50_service_signal_notify_resume_wakes_wait_immediately() {
 fn p2_3a_df_45_df_48_df_60_windows_antivirus_ownership_wsc_and_server_declaration() {
     use ownrmm_agent_core::clock::{SystemWallClock, WallClock};
     use ownrmm_agent_core::defender::{
-        AntivirusOwnership, AntivirusUnknownReason, DefenderEnforcementState, DefenderObservationContext,
-        DeviceProfile, compile_local_defender_policy, enforce_defender_all, evaluate_defender_observation,
+        AntivirusOwnership, DefenderEnforcementState, DefenderObservationContext, DeviceProfile,
+        compile_local_defender_policy, enforce_defender_all, evaluate_defender_observation,
         report_counts_as_df49_unprotected,
     };
     use ownrmm_proto::channel::{AgentFrame, Framed, decode_agent_frame};
@@ -2711,8 +2719,8 @@ fn p2_3a_df_45_df_48_df_60_windows_antivirus_ownership_wsc_and_server_declaratio
         assert_eq!(snapshot.security_center_available, Some(false));
         assert!(snapshot.registered_antivirus.is_empty());
 
-        // 2. Built-in policy (`server_primary_antivirus = undeclared`) -> ZERO writes, Unknown(ServerAntivirusUndeclared)
-        //    if Defender is Active, `not_enforced(server_antivirus_undeclared)`.
+        // 2. Built-in policy (`server_primary_antivirus = undeclared`) -> ZERO writes. What is reported follows
+        //    Defender's own state: `assert_undeclared_server_setting`.
         let mut backend = super::defender::WindowsDefenderBackend;
         let mut state = DefenderEnforcementState::default();
         let builtin = compile_local_defender_policy(None).expect("compile builtin");
@@ -2727,17 +2735,7 @@ fn p2_3a_df_45_df_48_df_60_windows_antivirus_ownership_wsc_and_server_declaratio
         )
         .expect("server undeclared enforce");
         assert_eq!(out_undec.writes_attempted, 0, "DF-60: zero writes on Server undeclared");
-        if out_undec.evaluation.actual.running_mode == DefenderRunningMode::Active {
-            assert_eq!(
-                out_undec.evaluation.antivirus_ownership,
-                AntivirusOwnership::Unknown(AntivirusUnknownReason::ServerAntivirusUndeclared)
-            );
-            assert_eq!(out_undec.evaluation.report.settings["realtime_protection"].state, ComplianceState::NotEnforced);
-            assert_eq!(
-                out_undec.evaluation.report.settings["realtime_protection"].reason.as_deref(),
-                Some("server_antivirus_undeclared")
-            );
-        }
+        assert_undeclared_server_setting(&out_undec.evaluation, "realtime_protection");
 
         // 3. Explicit `server_primary_antivirus = third_party` -> ZERO writes, OtherAntivirusDeclared,
         //    `managed_elsewhere(other_antivirus)` (never drift), and DF-49 does NOT count it as unprotected!

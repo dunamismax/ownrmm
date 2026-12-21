@@ -12,6 +12,7 @@ import {
 	startIsolatedStack,
 	type IsolatedStack
 } from './lib/stack.ts';
+import { settleBeforeNavigating } from './lib/watch.ts';
 
 // Full end-to-end P2.5b verification against a real ownrmm-server, PostgreSQL 18 database, and a
 // real Ed25519/WebSocket simulated lab agent. Proves:
@@ -51,6 +52,7 @@ test.describe(
 			const pageErrors: string[] = [];
 			const consoleErrors: string[] = [];
 			const requests: string[] = [];
+			settleBeforeNavigating(page);
 			page.on('pageerror', (err) => pageErrors.push(err.message));
 			page.on('console', (msg) => {
 				if (msg.type() === 'error') consoleErrors.push(msg.text());

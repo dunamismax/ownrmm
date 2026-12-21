@@ -21,7 +21,7 @@ import type {
 	TestAlertRouteResponse,
 	UpdateAlertRouteRequest
 } from '../src/lib/api/types.ts';
-import { watch } from './lib/watch.ts';
+import { settleBeforeNavigating, watch } from './lib/watch.ts';
 
 // P2.6c Session 3 mocked Playwright flows for `/alerts` (runs in `pnpm e2e` across all 5 browsers).
 // Verifies:
@@ -1363,6 +1363,7 @@ test('operator acknowledgement recovers cleanly from 409 alert_already_resolved 
 }) => {
 	const pageErrors: string[] = [];
 	const requests: string[] = [];
+	settleBeforeNavigating(page);
 	page.on('pageerror', (err) => pageErrors.push(err.message));
 	page.on('request', (req) => requests.push(req.url()));
 
@@ -1391,6 +1392,7 @@ test('operator acknowledgement recovers cleanly from 409 alert_already_acknowled
 }) => {
 	const pageErrors: string[] = [];
 	const requests: string[] = [];
+	settleBeforeNavigating(page);
 	page.on('pageerror', (err) => pageErrors.push(err.message));
 	page.on('request', (req) => requests.push(req.url()));
 
@@ -1580,6 +1582,7 @@ test('delete 409 conflict offers disable-instead recovery and test-send surfaces
 }) => {
 	const pageErrors: string[] = [];
 	const requests: string[] = [];
+	settleBeforeNavigating(page);
 	page.on('pageerror', (err) => pageErrors.push(err.message));
 	page.on('request', (req) => requests.push(req.url()));
 
@@ -1617,6 +1620,7 @@ test('test-send surfaces 503 unavailable capacity feedback cleanly (AL-34)', asy
 }) => {
 	const pageErrors: string[] = [];
 	const requests: string[] = [];
+	settleBeforeNavigating(page);
 	page.on('pageerror', (err) => pageErrors.push(err.message));
 	page.on('request', (req) => requests.push(req.url()));
 

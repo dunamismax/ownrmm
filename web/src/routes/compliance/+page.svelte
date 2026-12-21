@@ -477,14 +477,7 @@
 						onclick={() => toggleStatus(entry.status)}
 					>
 						<span class="status-card-head">
-							<span class="status-card-label">{entry.label}</span>
-							<span class={badgeClass(entry.tone)}>
-								{entry.status === 'stale'
-									? 'Stale'
-									: entry.status === 'unknown'
-										? 'Unknown'
-										: entry.label}
-							</span>
+							<span class={badgeClass(entry.tone)}>{entry.label}</span>
 						</span>
 						<span class="status-card-count numeric" data-status-count={entry.status}>
 							{count.toLocaleString()}
@@ -498,7 +491,7 @@
 		<!-- Filter bar + DF-56 9-state drilldown -->
 		<section class="panel section-grid" aria-labelledby="compliance-filters-heading">
 			<div class="section-head">
-				<h2 id="compliance-filters-heading">Filters &amp; DF-56 drilldown</h2>
+				<h2 id="compliance-filters-heading">Filters</h2>
 				{#if hasActiveFilters}
 					<button type="button" class="button" onclick={resetFilters} data-reset-filters="true">
 						Reset filters
@@ -538,7 +531,7 @@
 				</div>
 
 				<div class="field">
-					<label for="compliance-owner-filter">Controlling authority (DF-39)</label>
+					<label for="compliance-owner-filter">Controlling authority</label>
 					<select id="compliance-owner-filter" value={ownerFilter} onchange={handleOwnerChange}>
 						<option value="">All authorities</option>
 						{#each POLICY_OWNERS as entry (entry.owner)}
@@ -569,9 +562,10 @@
 
 			<div class="df56-block">
 				<p class="field-hint">
-					<strong>Per-setting DF-56 states</strong> (counts reflect devices with current, non-stale reports):
+					<strong>Setting states</strong> (each count is the devices with a current report that have at
+					least one setting in that state):
 				</p>
-				<div class="df56-pills" role="group" aria-label="Filter by DF-56 setting state">
+				<div class="df56-pills" role="group" aria-label="Filter by setting state">
 					{#each DF56_STATES as entry (entry.state)}
 						{@const count = matrix ? matrix.totals.df56[entry.countKey] : 0}
 						{@const active = df56Filter === entry.state}
@@ -620,7 +614,7 @@
 							<th scope="col">Tenant / Site</th>
 							<th scope="col">Compliance</th>
 							<th scope="col">Last Defender observation</th>
-							<th scope="col">Authority (DF-39)</th>
+							<th scope="col">Authority</th>
 							<th scope="col">Differing fields</th>
 						</tr>
 					</thead>
@@ -755,7 +749,7 @@
 															<thead>
 																<tr>
 																	<th scope="col">Setting</th>
-																	<th scope="col">DF-56 state</th>
+																	<th scope="col">State</th>
 																	<th scope="col">Authority</th>
 																	<th scope="col">Desired</th>
 																	<th scope="col">Actual</th>
@@ -868,7 +862,7 @@
 																<thead>
 																	<tr>
 																		<th scope="col">Setting</th>
-																		<th scope="col">DF-56 state</th>
+																		<th scope="col">State</th>
 																		<th scope="col">Authority</th>
 																		<th scope="col">Desired</th>
 																		<th scope="col">Actual</th>
@@ -1055,16 +1049,14 @@
 
 		<!-- Published Q-50 / DF-65 freshness thresholds (Criterion 2) -->
 		<details class="panel section-grid">
-			<summary class="disclosure-summary">
-				When reports become stale (Q-50 / DF-65 thresholds)
-			</summary>
+			<summary class="disclosure-summary"> When reports become stale </summary>
 			<p class="text-muted">
 				A Defender policy report becomes <strong>stale</strong> once two scheduled observations
 				(including ±10% bounded jitter) are missed on either server receipt time or endpoint
-				observation age, when the endpoint clock is ambiguous (<code>device_wall_clock</code> or
-				&gt; 5 min ahead of server time), or when a newer compiled policy supersedes the last
-				reported policy hash. Stale endpoints are always excluded from current
-				<strong>Compliant</strong> counts and <strong>DF-56</strong> drilldowns.
+				observation age, when the endpoint's clock cannot be relied on (the time came from the
+				device clock alone, or is more than 5 min ahead of server time), or when a newer policy has
+				replaced the one last reported. Stale endpoints are always excluded from current
+				<strong>Compliant</strong> counts and setting state counts.
 			</p>
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
@@ -1179,14 +1171,6 @@
 
 	.status-card-head {
 		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.5rem;
-	}
-
-	.status-card-label {
-		font-size: 0.875rem;
-		font-weight: 600;
 	}
 
 	.status-card-count {

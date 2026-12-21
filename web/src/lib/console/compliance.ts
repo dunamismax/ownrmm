@@ -44,7 +44,8 @@ export const COMPLIANCE_STATUSES: readonly ComplianceStatusMeta[] = [
 	{
 		status: 'stale',
 		label: 'Stale',
-		shortDescription: 'Last Defender report exceeded its Q-50 freshness window or policy hash.',
+		shortDescription:
+			'Last Defender report is too old, or a newer policy has replaced the one it covers.',
 		tone: 'warn'
 	},
 	{
