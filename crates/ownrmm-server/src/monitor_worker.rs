@@ -1,9 +1,13 @@
 //! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-10`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`, `MT-41`,
-//! `MT-93`, `MT-95`, `MT-130` to `MT-132`).
+//! `docs/spec/alerting.md`, `AL-1` to `AL-10`, `AL-14`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`,
+//! `MT-41`, `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
 //!   and `ownrmm_db` inside strict `MT-131` lock order (`Tenant (8, S) -> [Device (11, E)] -> MonitorState (13, E) -> Alert (13, E)`).
+//! - [`evaluate_defender_policy_report`] wires all five `AL-14` Defender findings monitors
+//!   (`defender_signature_age`, `defender_unauthorized_exclusion`, `defender_managed_elsewhere` `DF-41`,
+//!   `defender_off` `DF-49`, and `defender_tamper_protection` `DF-43`) into `policy.report` ingestion using
+//!   short per-monitor `MT-131.3` transactions and idempotent `policy_report:<report_id>` replay keys (`AL-4`).
 //! - [`HeartbeatMonitorIngester`] buffers accepted heartbeat monitor evaluations (`AL-10` `disk_space`)
 //!   in O(1) without touching PostgreSQL on the WebSocket path (`PR-61`, `PR-63`, `MT-124`), draining them
 //!   sequentially on one pool connection in `ServerMode::Active` only (`TM-56`, `Q-108`).
@@ -29,18 +33,30 @@ use std::time::Duration;
 
 use ownrmm_db::cross_tenant::{self, Claimed};
 use ownrmm_db::{
-    AlertEventWrite, AlertTransitionWrite, ErrorKind, Hold, MonitorStateRecord, MonitorStateWrite,
+    AlertEventWrite, AlertTransitionWrite, CompiledPolicyRow, ErrorKind, Hold, MonitorStateRecord, MonitorStateWrite,
     SiteOfflineMemberUpsert, TenantScope, TenantTx,
 };
+use ownrmm_policy::compliance::DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES;
 use ownrmm_policy::monitor::{
     AlertMutation, DiskSpaceConfig, DiskSpaceFinding, EvalOutcome, MonitorConfigError, MonitorEval, MonitorObservation,
     MonitorPolicyConfig, MonitorSnapshot, PlannedAlertEvent, SiteOfflineConfig, SiteOfflineDeviceInput,
-    evaluate_disk_space, evaluate_monitor, evaluate_site_offline, expire_stale_monitor,
+    evaluate_defender_managed_elsewhere, evaluate_defender_off, evaluate_defender_signature_age,
+    evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions, evaluate_disk_space,
+    evaluate_monitor, evaluate_site_offline, expire_stale_monitor,
 };
+use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
-use ownrmm_proto::channel::Disk;
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::channel::{Disk, OsInfo};
+use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
+use ownrmm_proto::inventory::{
+    InventorySection, InventorySectionData, InventoryTimeSource, ObservationStatus, OsInventory,
+};
 use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::policy::{
+    CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY, MergedScalar, PolicyLevel,
+    PolicyValue, ProvenanceSource, Toggle,
+};
+use ownrmm_proto::policy_report::{DefenderReportObservation, DefenderRunningMode, PolicyReport};
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::Instant;
 
@@ -591,6 +607,679 @@ pub async fn evaluate_and_commit_monitor(
 }
 
 // =========================================================================================================
+// Defender findings monitor ingestion (`AL-14`, `DF-14`, `DF-34`, `DF-41`, `DF-43`, `DF-49`, `DF-56`, `DF-62`)
+// =========================================================================================================
+
+/// Maximum JSON byte length accepted when parsing internal `monitor_states.last_detail` metadata.
+const MONITOR_DETAIL_PARSE_LIMIT: usize = 65_536;
+
+/// Connection-scoped fallback OS profile and boot timestamp from `hello`, used only when `inventory.os` has
+/// not yet been committed for a device (`AL-14.1`, `AL-14.5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenderHelloFallback {
+    /// OS/capability profile derived from `hello.os` and `hello.capabilities`.
+    pub profile: DeviceProfile,
+    /// Endpoint boot time in Unix milliseconds (`None` if `hello.boot_time_ms == 0`).
+    pub boot_time_ms: Option<u64>,
+}
+
+/// Summary of evaluating all five `AL-14` Defender findings monitors for one `policy.report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DefenderPolicyReportEvalSummary {
+    /// Per-monitor evaluations applied (`EvalOutcome::Applied`).
+    pub applied: u64,
+    /// Per-monitor evaluations ignored (`IgnoredStale`, `DuplicateOrOutOfOrder`, `NoOpinion`).
+    pub ignored: u64,
+    /// `true` if the target tenant was archived or the device was revoked/missing.
+    pub skipped_inactive: bool,
+    /// `true` if the report sequence is stale relative to the already-committed `device_policy_reports` row.
+    pub skipped_stale: bool,
+    /// `true` if `report.time_source != InventoryTimeSource::ServerEstimate` (`DF-65.2`, `Q-50`).
+    pub ignored_ambiguous_time: bool,
+}
+
+enum LoadedDefenderEvalContext {
+    Ready(Box<DefenderEvalContext>),
+    Inactive,
+    Stale,
+}
+
+impl DefenderPolicyReportEvalSummary {
+    fn record(&mut self, res: MonitorCommitResult) -> bool {
+        match res {
+            MonitorCommitResult::SkippedInactive => {
+                self.skipped_inactive = true;
+                false
+            }
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, .. } => {
+                self.applied = self.applied.saturating_add(1);
+                true
+            }
+            MonitorCommitResult::Evaluated { .. } => {
+                self.ignored = self.ignored.saturating_add(1);
+                true
+            }
+        }
+    }
+}
+
+struct DefenderEvalContext {
+    drift_interval_minutes: u16,
+    signature_max_age_hours: u64,
+    expect_tamper_protection: MergedScalar<PolicyValue<Toggle>>,
+    profile: DeviceProfile,
+    boot_time_ms: Option<u64>,
+}
+
+/// Parses persisted `AL-14.1` signature-age grace metadata from `monitor_states.last_detail`.
+///
+/// Returns `(active_or_passive_since_ms, defender_was_off)`.
+#[must_use]
+pub(crate) fn parse_signature_age_tracking(last_detail_json: &str) -> (Option<u64>, bool) {
+    let Ok(Value::Object(map)) = json::parse(last_detail_json.as_bytes(), MONITOR_DETAIL_PARSE_LIMIT) else {
+        return (None, false);
+    };
+    let since_ms = match map.get("active_or_passive_since_ms") {
+        Some(Value::Int(v)) => u64::try_from(*v).ok(),
+        _ => None,
+    };
+    let was_off = matches!(map.get("defender_was_off"), Some(Value::Bool(true)));
+    (since_ms, was_off)
+}
+
+/// Resolves `(prev_active_or_passive_since_ms, effective_boot_time_ms)` for `evaluate_defender_signature_age`
+/// (`AL-14.1`, `DF-14`):
+///
+/// - Coming out of `Off` (`prev_was_off == true`) ignores an older `boot_time_ms` so the 4-hour grace period
+///   starts at `observed_at_ms` rather than at a much older boot timestamp.
+/// - While `is_healthy == true` (no active signature-age incident), a newer boot timestamp (`prev < boot <=
+///   observed_at_ms`) grants a fresh 4-hour post-boot grace period (`DF-14`, e.g. a laptop asleep over a weekend).
+/// - While an incident is already active (`is_healthy == false`), rebooting never resets `prev_since_ms` so a
+///   reboot cannot falsely resolve an open out-of-date-signatures alert.
+#[must_use]
+pub(crate) fn resolve_signature_age_inputs(
+    prev_since_ms: Option<u64>,
+    prev_was_off: bool,
+    is_healthy: bool,
+    boot_time_ms: Option<u64>,
+    observed_at_ms: u64,
+) -> (Option<u64>, Option<u64>) {
+    if prev_was_off {
+        return (None, None);
+    }
+    if let Some(prev) = prev_since_ms {
+        if is_healthy
+            && let Some(boot) = boot_time_ms
+            && boot > prev
+            && boot <= observed_at_ms
+        {
+            return (Some(boot), Some(boot));
+        }
+        return (Some(prev), boot_time_ms);
+    }
+    (None, boot_time_ms)
+}
+
+fn default_expect_tamper_protection(builtins: &DefenderBuiltins) -> MergedScalar<PolicyValue<Toggle>> {
+    MergedScalar {
+        value: PolicyValue::Known(builtins.expect_tamper_protection),
+        lock: None,
+        refused: Vec::new(),
+        source: ProvenanceSource {
+            level: PolicyLevel::Builtin,
+            target: None,
+            tag_priority: None,
+            policy_id: None,
+            policy_version: builtins.version,
+        },
+    }
+}
+
+fn unknown_windows_profile() -> DeviceProfile {
+    DeviceProfile {
+        os_family: OsFamily::Windows,
+        windows_role: None,
+        windows_build: None,
+        defender_modern_available: true,
+        defender_modern_detail: None,
+        security_center2_available: true,
+        available_wmi_parameters: None,
+        local_asr_rule_exclusions_supported: false,
+    }
+}
+
+pub(crate) fn profile_from_os_inventory(os_inv: &OsInventory) -> (DeviceProfile, Option<u64>) {
+    let os_info = OsInfo {
+        family: os_inv.os.family,
+        name: os_inv.os.name.clone(),
+        version: os_inv.os.version.clone(),
+        build: os_inv.os.build.clone(),
+        edition: os_inv.os.edition.clone(),
+        arch: os_inv.os.arch,
+    };
+    let profile = DeviceProfile::from_hello(&os_info, &os_inv.capabilities);
+    let boot_time_ms =
+        if os_inv.boot_time_ms.status == ObservationStatus::Ok { os_inv.boot_time_ms.value } else { None };
+    (profile, boot_time_ms)
+}
+
+fn decode_defender_compiled_settings(
+    compiled: &CompiledPolicyRow,
+    device_id: &Id,
+) -> Option<Box<CompiledDefenderSettings>> {
+    let supported = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+    let doc = CompiledPolicyDocument::decode_canonical_bytes(
+        &compiled.document,
+        &Sha256Hex(compiled.sha256),
+        device_id,
+        &supported,
+    )
+    .ok()?;
+    doc.families
+        .into_iter()
+        .find(|(k, _)| k == DEFENDER_FAMILY)
+        .map(|(_, CompiledFamily::Defender { settings, .. })| settings)
+}
+
+fn drift_minutes_from_compiled(compiled: Option<&CompiledPolicyRow>, device_id: &Id, default_minutes: u64) -> u16 {
+    let fallback = u16::try_from(default_minutes).unwrap_or(DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES);
+    compiled
+        .and_then(|row| decode_defender_compiled_settings(row, device_id))
+        .and_then(|settings| settings.drift_interval_minutes.value.as_known().copied())
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(fallback)
+}
+
+async fn load_defender_eval_context(
+    shared: &Shared,
+    tenant_id: &Id,
+    device_id: &Id,
+    report: &PolicyReport,
+    fallback_hello: Option<&DefenderHelloFallback>,
+) -> Result<LoadedDefenderEvalContext, MonitorWorkerError> {
+    let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: device_id.clone() })?;
+    let mut tx = scope.begin_read(&shared.db).await?;
+
+    // Check `device_policy_reports` first so stale/out-of-order reports never trigger monitor evaluation
+    // when invoked before `commit_policy_report`, while exact duplicates still run idempotently (`AL-4.3`).
+    match tx.device_policy_report(device_id, &report.family).await {
+        Ok(Some(prev)) => {
+            let is_duplicate = report.sequence == prev.sequence && report.report_id == prev.report_id;
+            if !is_duplicate && report.sequence <= prev.sequence {
+                let _ = tx.rollback().await;
+                return Ok(LoadedDefenderEvalContext::Stale);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    }
+
+    let delivery = match tx.device_policy_delivery_state(device_id).await {
+        Ok(Some(row)) if !row.revoked => row,
+        Ok(Some(_) | None) => {
+            let _ = tx.rollback().await;
+            return Ok(LoadedDefenderEvalContext::Inactive);
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+
+    let os_section = match tx.device_inventory_section(device_id, InventorySection::Os).await {
+        Ok(Some(opt)) => opt,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return Ok(LoadedDefenderEvalContext::Inactive);
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+    let _ = tx.rollback().await;
+
+    let decoded = delivery.compiled.as_ref().and_then(|row| decode_defender_compiled_settings(row, device_id));
+    let default_drift =
+        u16::try_from(shared.builtins.drift_interval_minutes).unwrap_or(DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES);
+    let (drift_interval_minutes, signature_max_age_hours, expect_tamper_protection) = match decoded {
+        Some(settings) => (
+            settings
+                .drift_interval_minutes
+                .value
+                .as_known()
+                .copied()
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(default_drift),
+            settings
+                .signature_max_age_hours
+                .value
+                .as_known()
+                .copied()
+                .unwrap_or(shared.builtins.signature_max_age_hours),
+            settings.expect_tamper_protection,
+        ),
+        None => {
+            (default_drift, shared.builtins.signature_max_age_hours, default_expect_tamper_protection(&shared.builtins))
+        }
+    };
+
+    let (profile, boot_time_ms) = match os_section {
+        Some(snapshot) => match snapshot.payload {
+            InventorySectionData::Os(os_inv) => profile_from_os_inventory(&os_inv),
+            _ => match fallback_hello {
+                Some(hello) => (hello.profile.clone(), hello.boot_time_ms),
+                None => (unknown_windows_profile(), None),
+            },
+        },
+        None => match fallback_hello {
+            Some(hello) => (hello.profile.clone(), hello.boot_time_ms),
+            None => (unknown_windows_profile(), None),
+        },
+    };
+
+    Ok(LoadedDefenderEvalContext::Ready(Box::new(DefenderEvalContext {
+        drift_interval_minutes,
+        signature_max_age_hours,
+        expect_tamper_protection,
+        profile,
+        boot_time_ms,
+    })))
+}
+
+#[expect(clippy::too_many_arguments, reason = "locks MonitorState before computing AL-14.1 active_or_passive_since_ms")]
+async fn evaluate_and_commit_defender_signature_age(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    obs: &DefenderReportObservation,
+    ctx: &DefenderEvalContext,
+    observed_at_ms: u64,
+    observation_key: &str,
+    now_ms: u64,
+) -> Result<MonitorCommitResult, MonitorWorkerError> {
+    let shared = &state.0;
+    let config = MonitorPolicyConfig::for_kind_with_defender_drift(
+        MonitorKind::DefenderSignatureAge,
+        ctx.drift_interval_minutes,
+    );
+    config.validate()?;
+    let dedup_key = format!("defender_signature_age:{device_id}");
+
+    let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: device_id.clone() })?;
+    let mut tx = scope.begin(&shared.db).await?;
+
+    match tx.lock_tenant(Hold::Shared).await? {
+        Some(false) => {}
+        Some(true) | None => {
+            let _ = tx.rollback().await;
+            return Ok(MonitorCommitResult::SkippedInactive);
+        }
+    }
+
+    // MT-131.3: Place::Device (11, E) before Place::MonitorState (13, E).
+    let locked = match tx.lock_devices_for_run(std::slice::from_ref(device_id)).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+    if !locked.first().is_some_and(|dev| !dev.revoked) {
+        let _ = tx.rollback().await;
+        return Ok(MonitorCommitResult::SkippedInactive);
+    }
+    let live_site_id = match tx.device(device_id).await {
+        Ok(Some(dev)) => Some(dev.site),
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return Ok(MonitorCommitResult::SkippedInactive);
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+
+    // Place::MonitorState (13, E): read persisted `active_or_passive_since_ms` / `defender_was_off` under lock.
+    let existing = match tx.lock_monitor_state_by_key(&dedup_key).await {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+    let (prev_since_ms, prev_was_off) =
+        existing.as_ref().map(|rec| parse_signature_age_tracking(&rec.last_detail_json)).unwrap_or((None, false));
+    let is_healthy = existing.as_ref().is_none_or(|rec| rec.phase == MonitorPhase::Healthy);
+    let (effective_prev, effective_boot) =
+        resolve_signature_age_inputs(prev_since_ms, prev_was_off, is_healthy, ctx.boot_time_ms, observed_at_ms);
+
+    let (computed_key, next_since_ms, mut verdict) = evaluate_defender_signature_age(
+        device_id,
+        obs,
+        ctx.signature_max_age_hours,
+        effective_prev,
+        effective_boot,
+        observed_at_ms,
+    );
+    debug_assert_eq!(computed_key, dedup_key);
+
+    // DF-14: On Windows Server, note that Windows Update must be allowed to install security intelligence updates.
+    if ctx.profile.windows_role == Some(WindowsRole::Server)
+        && let MonitorEval::Failing { detail, .. } = &mut verdict
+    {
+        detail.insert(
+            "windows_server_note".to_owned(),
+            Value::Str(
+                "Windows Update must be allowed to install security intelligence updates on Windows Server".to_owned(),
+            ),
+        );
+    }
+
+    let last_detail_override = if matches!(obs.running_mode, DefenderRunningMode::Off) {
+        Some(BTreeMap::from([("defender_was_off".to_owned(), Value::Bool(true))]))
+    } else if matches!(verdict, MonitorEval::Failing { .. }) {
+        // Failing detail already contains `active_or_passive_since_ms` alongside signature age fields.
+        None
+    } else {
+        next_since_ms.map(|since| {
+            BTreeMap::from([(
+                "active_or_passive_since_ms".to_owned(),
+                Value::Int(i64::try_from(since).unwrap_or(i64::MAX)),
+            )])
+        })
+    };
+
+    let observation = MonitorObservation {
+        observed_at_ms,
+        observation_key: Some(observation_key.to_owned()),
+        verdict: verdict.clone(),
+    };
+
+    let record = match existing {
+        Some(row) => row,
+        None => {
+            let probe =
+                evaluate_monitor(tenant_id, &dedup_key, &config, &MonitorSnapshot::new(), &observation, now_ms)?;
+            let needs_row = probe.outcome == EvalOutcome::Applied
+                && (probe.next.phase != MonitorPhase::Healthy
+                    || probe.alert_mutation != AlertMutation::None
+                    || !probe.events.is_empty()
+                    || last_detail_override.is_some());
+            if !needs_row {
+                let _ = tx.rollback().await;
+                return Ok(MonitorCommitResult::Evaluated {
+                    outcome: probe.outcome,
+                    alert_id: None,
+                    event_ids: Vec::new(),
+                    next: Box::new(probe.next),
+                });
+            }
+            let seed_id = new_id().map_err(|_| MonitorWorkerError::Entropy)?;
+            match tx
+                .ensure_and_lock_monitor_state(
+                    &seed_id,
+                    Some(device_id),
+                    live_site_id.as_ref(),
+                    MonitorKind::DefenderSignatureAge.as_str(),
+                    &dedup_key,
+                    now_ms,
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err.into());
+                }
+            }
+        }
+    };
+
+    let snapshot = snapshot_from_record(&record);
+    let output = evaluate_monitor(tenant_id, &dedup_key, &config, &snapshot, &observation, now_ms)?;
+    if output.outcome != EvalOutcome::Applied {
+        let _ = tx.rollback().await;
+        return Ok(MonitorCommitResult::Evaluated {
+            outcome: output.outcome,
+            alert_id: record.alert_id,
+            event_ids: Vec::new(),
+            next: Box::new(output.next),
+        });
+    }
+
+    let actor = MonitorEventActor::Device(device_id.clone());
+    let event_writes = event_writes_from_planned(&output.events, &actor)?;
+    let event_ids: Vec<Id> = output.events.iter().map(|ev| ev.id.clone()).collect();
+
+    if let Some(transition) = transition_from_mutation(
+        &output.alert_mutation,
+        Some(device_id),
+        live_site_id.as_ref(),
+        &record.kind,
+        &record.dedup_key,
+    )? && let Err(err) = tx.apply_alert_transition(&transition, &event_writes, now_ms).await
+    {
+        let _ = tx.rollback().await;
+        return Err(err.into());
+    }
+
+    let last_detail_json = if let Some(override_detail) = &last_detail_override {
+        canonical_object_json(override_detail)?
+    } else {
+        match &verdict {
+            MonitorEval::Failing { detail, .. } | MonitorEval::SubThreshold { detail } => {
+                canonical_object_json(detail)?
+            }
+            MonitorEval::Healthy | MonitorEval::NoOpinion => record.last_detail_json.clone(),
+        }
+    };
+
+    let state_write = write_from_snapshot(
+        &record,
+        &output.next,
+        Some(device_id.clone()),
+        live_site_id,
+        last_detail_json,
+        None,
+        now_ms,
+    );
+    if let Err(err) = tx.save_monitor_state(&state_write, true).await {
+        let _ = tx.rollback().await;
+        return Err(err.into());
+    }
+
+    #[cfg(test)]
+    {
+        let hook = shared.monitor_commit_hook.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(&dedup_key).await;
+        }
+    }
+
+    tx.commit().await?;
+    let alert_id = output.next.alert_id.clone().or(record.alert_id);
+    Ok(MonitorCommitResult::Evaluated {
+        outcome: EvalOutcome::Applied,
+        alert_id,
+        event_ids,
+        next: Box::new(output.next),
+    })
+}
+
+/// Evaluates all five `AL-14` Defender findings monitors (`defender_signature_age`,
+/// `defender_unauthorized_exclusion`, `defender_managed_elsewhere` `DF-41`, `defender_off` `DF-49`, and
+/// `defender_tamper_protection` `DF-43`) for a committed or replayed Defender `policy.report`.
+///
+/// Each monitor runs in its own short `MT-131.3` transaction (`Tenant (8, S) -> Device (11, E) ->
+/// MonitorState (13, E) -> Alert (13, E)`) using the idempotent replay key `policy_report:<report_id>`
+/// (`AL-4.3`), so duplicate `policy.report` deliveries never duplicate alert events or mutate state while
+/// mid-report crashes still catch up cleanly on replay.
+///
+/// # Errors
+///
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+pub async fn evaluate_defender_policy_report(
+    state: &AppState,
+    tenant_id: &Id,
+    device_id: &Id,
+    report: &PolicyReport,
+    fallback_hello: Option<&DefenderHelloFallback>,
+    now_ms: u64,
+) -> Result<DefenderPolicyReportEvalSummary, MonitorWorkerError> {
+    let mut summary = DefenderPolicyReportEvalSummary::default();
+    if report.family != DEFENDER_FAMILY {
+        return Ok(summary);
+    }
+    let Some(defender_obs) = &report.defender else {
+        return Ok(summary);
+    };
+
+    // DF-65.2 / Q-50: untrusted/unsynchronized `device_wall_clock` timestamps are ambiguous and treated as
+    // stale — never falsely opening alerts, advancing debounce, or resolving active incidents.
+    if report.time_source != InventoryTimeSource::ServerEstimate {
+        summary.ignored_ambiguous_time = true;
+        return Ok(summary);
+    }
+
+    let ctx = match load_defender_eval_context(&state.0, tenant_id, device_id, report, fallback_hello).await? {
+        LoadedDefenderEvalContext::Ready(ctx) => ctx,
+        LoadedDefenderEvalContext::Inactive => {
+            summary.skipped_inactive = true;
+            return Ok(summary);
+        }
+        LoadedDefenderEvalContext::Stale => {
+            summary.skipped_stale = true;
+            return Ok(summary);
+        }
+    };
+
+    let obs_key = format!("policy_report:{}", report.report_id);
+    let obs_ms = report.collected_at_ms;
+    let drift = ctx.drift_interval_minutes;
+
+    // 1. AL-14.1 / DF-14: Signature age (persisting `active_or_passive_since_ms` / `defender_was_off` under lock).
+    let sig_res = evaluate_and_commit_defender_signature_age(
+        state,
+        tenant_id,
+        device_id,
+        defender_obs,
+        &ctx,
+        obs_ms,
+        &obs_key,
+        now_ms,
+    )
+    .await?;
+    if !summary.record(sig_res) {
+        return Ok(summary);
+    }
+
+    // 2. AL-14.2 / TM-21 / DF-34 / DF-59 / DF-62: Unauthorized exclusions (one independent monitor per ExclusionKind).
+    let excl_config =
+        MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderUnauthorizedExclusion, drift);
+    for (_excl_kind, dedup_key, verdict) in evaluate_defender_unauthorized_exclusions(device_id, report) {
+        if matches!(verdict, MonitorEval::NoOpinion) {
+            summary.ignored = summary.ignored.saturating_add(1);
+            continue;
+        }
+        let req = MonitorEvalRequest {
+            device_id: Some(device_id.clone()),
+            site_id: None,
+            kind: MonitorKind::DefenderUnauthorizedExclusion.as_str().to_owned(),
+            dedup_key,
+            config: excl_config,
+            observation: MonitorObservation { observed_at_ms: obs_ms, observation_key: Some(obs_key.clone()), verdict },
+            actor: MonitorEventActor::Device(device_id.clone()),
+            last_detail_override: None,
+        };
+        let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+        if !summary.record(res) {
+            return Ok(summary);
+        }
+    }
+
+    // 3. AL-14.3 / DF-41 / DF-39: Managed elsewhere / external authority change.
+    let (me_key, me_verdict) = evaluate_defender_managed_elsewhere(device_id, report);
+    if matches!(me_verdict, MonitorEval::NoOpinion) {
+        summary.ignored = summary.ignored.saturating_add(1);
+    } else {
+        let req = MonitorEvalRequest {
+            device_id: Some(device_id.clone()),
+            site_id: None,
+            kind: MonitorKind::DefenderManagedElsewhere.as_str().to_owned(),
+            dedup_key: me_key,
+            config: MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderManagedElsewhere, drift),
+            observation: MonitorObservation {
+                observed_at_ms: obs_ms,
+                observation_key: Some(obs_key.clone()),
+                verdict: me_verdict,
+            },
+            actor: MonitorEventActor::Device(device_id.clone()),
+            last_detail_override: None,
+        };
+        let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+        if !summary.record(res) {
+            return Ok(summary);
+        }
+    }
+
+    // 4. AL-14.4 / DF-49 / DF-46: Defender off with no other antivirus (2 consecutive cycles).
+    let (off_key, off_verdict) = evaluate_defender_off(device_id, report);
+    if matches!(off_verdict, MonitorEval::NoOpinion) {
+        summary.ignored = summary.ignored.saturating_add(1);
+    } else {
+        let req = MonitorEvalRequest {
+            device_id: Some(device_id.clone()),
+            site_id: None,
+            kind: MonitorKind::DefenderOff.as_str().to_owned(),
+            dedup_key: off_key,
+            config: MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderOff, drift),
+            observation: MonitorObservation {
+                observed_at_ms: obs_ms,
+                observation_key: Some(obs_key.clone()),
+                verdict: off_verdict,
+            },
+            actor: MonitorEventActor::Device(device_id.clone()),
+            last_detail_override: None,
+        };
+        let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+        if !summary.record(res) {
+            return Ok(summary);
+        }
+    }
+
+    // 5. AL-14.5 / DF-43: Tamper Protection off (respecting builtin vs tenant override and OS version).
+    let (tp_key, tp_verdict) =
+        evaluate_defender_tamper_protection(device_id, defender_obs, &ctx.expect_tamper_protection, &ctx.profile);
+    if matches!(tp_verdict, MonitorEval::NoOpinion) {
+        summary.ignored = summary.ignored.saturating_add(1);
+    } else {
+        let req = MonitorEvalRequest {
+            device_id: Some(device_id.clone()),
+            site_id: None,
+            kind: MonitorKind::DefenderTamperProtection.as_str().to_owned(),
+            dedup_key: tp_key,
+            config: MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderTamperProtection, drift),
+            observation: MonitorObservation {
+                observed_at_ms: obs_ms,
+                observation_key: Some(obs_key),
+                verdict: tp_verdict,
+            },
+            actor: MonitorEventActor::Device(device_id.clone()),
+            last_detail_override: None,
+        };
+        let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+        let _ = summary.record(res);
+    }
+
+    Ok(summary)
+}
+
+// =========================================================================================================
 // Bounded asynchronous heartbeat monitor ingester (`AL-10` `disk_space`, `PR-60`, `PR-61`, `PR-63`, `Q-108`)
 // =========================================================================================================
 
@@ -1075,10 +1764,34 @@ enum StaleMonitorStep {
     Error,
 }
 
-fn config_for_stale_expiry(kind: &str) -> MonitorPolicyConfig {
-    MonitorKind::parse(kind)
-        .map(MonitorPolicyConfig::for_kind)
-        .unwrap_or_else(|| MonitorPolicyConfig::for_kind(MonitorKind::DiskSpace))
+fn is_defender_monitor_kind(kind: MonitorKind) -> bool {
+    matches!(
+        kind,
+        MonitorKind::DefenderSignatureAge
+            | MonitorKind::DefenderUnauthorizedExclusion
+            | MonitorKind::DefenderManagedElsewhere
+            | MonitorKind::DefenderOff
+            | MonitorKind::DefenderTamperProtection
+    )
+}
+
+async fn config_for_stale_expiry(
+    tx: &mut TenantTx,
+    state: &Shared,
+    record: &MonitorStateRecord,
+) -> MonitorPolicyConfig {
+    let Some(kind) = MonitorKind::parse(&record.kind) else {
+        return MonitorPolicyConfig::for_kind(MonitorKind::DiskSpace);
+    };
+    if is_defender_monitor_kind(kind)
+        && let Some(device_id) = &record.device_id
+        && let Ok(Some(delivery)) = tx.device_policy_delivery_state(device_id).await
+    {
+        let drift =
+            drift_minutes_from_compiled(delivery.compiled.as_ref(), device_id, state.builtins.drift_interval_minutes);
+        return MonitorPolicyConfig::for_kind_with_defender_drift(kind, drift);
+    }
+    MonitorPolicyConfig::for_kind(kind)
 }
 
 async fn expire_one_stale_monitor(state: &Shared, claimed: &Claimed) -> StaleMonitorStep {
@@ -1119,7 +1832,7 @@ async fn expire_one_stale_monitor(state: &Shared, claimed: &Claimed) -> StaleMon
     };
 
     let snapshot = snapshot_from_record(&record);
-    let config = config_for_stale_expiry(&record.kind);
+    let config = config_for_stale_expiry(&mut tx, state, &record).await;
     let now_ms = state.wall.now_ms();
 
     let output = match expire_stale_monitor(scope.tenant(), &record.dedup_key, &config, &snapshot, now_ms) {
@@ -2029,5 +2742,45 @@ mod tests {
         assert_eq!(ingester.pending_len(), 3);
         let (_, remaining) = ingester.peek_front().expect("remaining");
         assert_eq!(remaining.observed_at_ms, 3_000);
+    }
+
+    #[test]
+    fn al_14_signature_age_tracking_parser_and_grace_resolution_cover_boot_off_and_reboot() {
+        assert_eq!(
+            parse_signature_age_tracking(r#"{"active_or_passive_since_ms":1700000000000}"#),
+            (Some(1_700_000_000_000), false)
+        );
+        assert_eq!(parse_signature_age_tracking(r#"{"defender_was_off":true}"#), (None, true));
+        assert_eq!(
+            parse_signature_age_tracking(r#"{"active_or_passive_since_ms":-5,"defender_was_off":"yes"}"#),
+            (None, false)
+        );
+        assert_eq!(parse_signature_age_tracking("not json"), (None, false));
+
+        // First report: passes boot_time_ms directly.
+        assert_eq!(resolve_signature_age_inputs(None, false, true, Some(1_000), 20_000), (None, Some(1_000)));
+        // Off -> Active/Passive transition: drops old boot_time_ms so 4h grace starts at observed_at_ms.
+        assert_eq!(resolve_signature_age_inputs(Some(1_000), true, true, Some(1_000), 20_000), (None, None));
+        assert_eq!(resolve_signature_age_inputs(None, true, true, Some(1_000), 20_000), (None, None));
+        // Steady Active/Passive without reboot: preserves prev_since_ms.
+        assert_eq!(
+            resolve_signature_age_inputs(Some(5_000), false, true, Some(1_000), 20_000),
+            (Some(5_000), Some(1_000))
+        );
+        // Reboot after prev_since_ms while healthy (and <= observed_at_ms): resets grace anchor to new boot_time_ms.
+        assert_eq!(
+            resolve_signature_age_inputs(Some(5_000), false, true, Some(15_000), 20_000),
+            (Some(15_000), Some(15_000))
+        );
+        // Reboot while an incident is ALREADY active (`is_healthy = false`): keeps `prev_since_ms` so reboot cannot falsely clear alert.
+        assert_eq!(
+            resolve_signature_age_inputs(Some(5_000), false, false, Some(15_000), 20_000),
+            (Some(5_000), Some(15_000))
+        );
+        // Future skewed boot_time_ms (> observed_at_ms): does not corrupt prev_since_ms.
+        assert_eq!(
+            resolve_signature_age_inputs(Some(5_000), false, true, Some(25_000), 20_000),
+            (Some(5_000), Some(25_000))
+        );
     }
 }

@@ -24,6 +24,7 @@ use ownrmm_db::{
     JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
     RecordPolicyAckOutcome, SectionCheck, StartGrantOutcome, TenantScope,
 };
+use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::JobOutputPiece;
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
@@ -41,6 +42,7 @@ use ownrmm_proto::job::{
     StartRequest,
 };
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
+use ownrmm_proto::policy::DEFENDER_FAMILY;
 use ownrmm_proto::policy_report::{
     PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason, policy_hello_fingerprint,
 };
@@ -52,6 +54,7 @@ use crate::client::ClientKey;
 use crate::entropy::{new_id, random_bytes};
 use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
+use crate::monitor_worker::{DefenderHelloFallback, MonitorWorkerError, evaluate_defender_policy_report};
 use crate::policy;
 use crate::ratelimit::{Decision, FrameRateLimiter};
 use crate::registry::{BackoffStatus, ChannelRegistry, ChannelSignal, ControlSignal, PolicySendGate, QueuedFrame};
@@ -1007,6 +1010,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     let mut last_reported_policy_sha256: Option<Sha256Hex> = None;
     let mut last_compiled_policy_sha256: Option<Sha256Hex> = None;
     let mut policy_retry_deadline: Option<Instant> = None;
+    let mut last_hello_fallback: Option<DefenderHelloFallback> = None;
     let mut assembler = SectionAssembler::new();
     let mut assembly_permit: Option<OwnedSemaphorePermit> = None;
     let mut assembly_active_key: Option<(InventorySection, u64)> = None;
@@ -1327,6 +1331,10 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 JobStep::Continue => {
                                     hello_received = true;
                                     last_hello_mono_ms = Some(now_mono);
+                                    last_hello_fallback = Some(DefenderHelloFallback {
+                                        profile: DeviceProfile::from_hello(&hello.os, &hello.capabilities),
+                                        boot_time_ms: (hello.boot_time_ms > 0).then_some(hello.boot_time_ms),
+                                    });
                                 }
                                 JobStep::CloseRevoked => {
                                     close_with(ws, close::REVOKED, "revoked").await;
@@ -1427,6 +1435,10 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                             assembly_deadline = None;
                                         }
                                         last_hello_mono_ms = Some(now_mono);
+                                        last_hello_fallback = Some(DefenderHelloFallback {
+                                            profile: DeviceProfile::from_hello(&hello.os, &hello.capabilities),
+                                            boot_time_ms: (hello.boot_time_ms > 0).then_some(hello.boot_time_ms),
+                                        });
                                     }
                                     JobStep::CloseRevoked => {
                                         close_with(ws, close::REVOKED, "revoked").await;
@@ -1726,7 +1738,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                             }
                         }
                         AgentFrame::PolicyReport(report) => {
-                            match handle_policy_report(state, &ctx, &report).await {
+                            match handle_policy_report(state, &ctx, &report, last_hello_fallback.as_ref()).await {
                                 PolicyReportStep::Reply(ack) => {
                                     if send_server_frame(
                                         ws,
@@ -2591,7 +2603,22 @@ fn rejected_policy_report_ack(report: &PolicyReport, reason: PolicyReportRejectR
     }
 }
 
-async fn handle_policy_report(state: &Arc<Shared>, ctx: &AuthenticatedCtx, report: &PolicyReport) -> PolicyReportStep {
+fn log_defender_monitor_error(state: &Shared, err: &MonitorWorkerError) {
+    let kind_label = match err {
+        MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
+        MonitorWorkerError::Config(_) => "Config".to_owned(),
+        MonitorWorkerError::Entropy => "Entropy".to_owned(),
+        MonitorWorkerError::Encoding => "Encoding".to_owned(),
+    };
+    state.log.error("defender_monitor_eval_failed", &[("kind", Logged::Text(&kind_label))]);
+}
+
+async fn handle_policy_report(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    report: &PolicyReport,
+    fallback_hello: Option<&DefenderHelloFallback>,
+) -> PolicyReportStep {
     if let Err(reason) = policy::validate_policy_report_semantics(report) {
         return PolicyReportStep::Reply(rejected_policy_report_ack(report, reason));
     }
@@ -2607,6 +2634,27 @@ async fn handle_policy_report(state: &Arc<Shared>, ctx: &AuthenticatedCtx, repor
             return PolicyReportStep::CloseGoingAway;
         };
         compliance_row_ids.push(row_id);
+    }
+
+    let received_at_ms = state.wall.now_ms();
+    // Evaluate all five `AL-14` Defender findings monitors BEFORE committing `device_policy_reports` so
+    // `device_policy_reports`, alerts, and `PolicyReportAck` become visible together with zero gap between
+    // DB commit and ack delivery (`MT-131.3`, `AL-4.3`). Stale, revoked, and archived reports skip cleanly;
+    // any transient error closes with `1001` before mutating `device_policy_reports` so the agent retries
+    // idempotently from its local spool (`DF-55`).
+    if report.family == DEFENDER_FAMILY
+        && let Err(err) = evaluate_defender_policy_report(
+            &AppState(Arc::clone(state)),
+            ctx.scope.tenant(),
+            &ctx.device_id,
+            report,
+            fallback_hello,
+            received_at_ms,
+        )
+        .await
+    {
+        log_defender_monitor_error(state, &err);
+        return PolicyReportStep::CloseGoingAway;
     }
 
     let mut tx = match ctx.scope.begin(&state.db).await {
@@ -2638,7 +2686,7 @@ async fn handle_policy_report(state: &Arc<Shared>, ctx: &AuthenticatedCtx, repor
             device_id: ctx.device_id.clone(),
             report,
             compliance_row_ids: &compliance_row_ids,
-            received_at_ms: state.wall.now_ms(),
+            received_at_ms,
         })
         .await
     {
