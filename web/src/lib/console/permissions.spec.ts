@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AccountFactors, SessionInfo } from '#lib/api/types.ts';
 import {
+	canAcknowledgeAlert,
 	canAddPasskey,
 	canArchiveTenant,
 	canCancelJob,
@@ -26,6 +27,7 @@ import {
 	canRevokeDevice,
 	canRunLibraryScript,
 	canRunUnapprovedOrAdHoc,
+	canSeeAlerts,
 	canSeeAnyAudit,
 	canSeeDevices,
 	canSeeEnrollmentTokens,
@@ -294,5 +296,42 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canPlaceDevice(multi, 't-admin', true)).toBe(false);
 		expect(canPlaceDevice(multi, 't-tech', false)).toBe(false);
 		expect(canPlaceDevice(multi, 't-audit', false)).toBe(false);
+	});
+
+	it('gates alert visibility and Action::AcknowledgeAlert across roles, archived tenants, and states (AL-9, AL-20, MT-134)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canSeeAlerts(null, 't-admin')).toBe(false);
+		expect(canSeeAlerts(sa, 't-admin')).toBe(true);
+		expect(canSeeAlerts(multi, 't-admin')).toBe(true);
+		expect(canSeeAlerts(multi, 't-tech')).toBe(true);
+		expect(canSeeAlerts(multi, 't-audit')).toBe(true);
+		expect(canSeeAlerts(multi, 't-foreign')).toBe(false);
+
+		// super_admin, tenant_admin, and technician may acknowledge open incidents on active tenants.
+		expect(canAcknowledgeAlert(sa, 't-admin', false, 'open')).toBe(true);
+		expect(canAcknowledgeAlert(multi, 't-admin', false, 'open')).toBe(true);
+		expect(canAcknowledgeAlert(multi, 't-tech', false, 'open')).toBe(true);
+
+		// Auditor and foreign tenants may never acknowledge.
+		expect(canAcknowledgeAlert(multi, 't-audit', false, 'open')).toBe(false);
+		expect(canAcknowledgeAlert(multi, 't-foreign', false, 'open')).toBe(false);
+		expect(canAcknowledgeAlert(null, 't-admin', false, 'open')).toBe(false);
+
+		// Archived tenants are read-only for all roles (including super_admin).
+		expect(canAcknowledgeAlert(sa, 't-admin', true, 'open')).toBe(false);
+		expect(canAcknowledgeAlert(multi, 't-admin', true, 'open')).toBe(false);
+		expect(canAcknowledgeAlert(multi, 't-tech', true, 'open')).toBe(false);
+
+		// Already acknowledged or resolved incidents cannot be acknowledged again.
+		expect(canAcknowledgeAlert(sa, 't-admin', false, 'acknowledged')).toBe(false);
+		expect(canAcknowledgeAlert(sa, 't-admin', false, 'resolved')).toBe(false);
+		expect(canAcknowledgeAlert(multi, 't-tech', false, 'acknowledged')).toBe(false);
+		expect(canAcknowledgeAlert(multi, 't-tech', false, 'resolved')).toBe(false);
 	});
 });

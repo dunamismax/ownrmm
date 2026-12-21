@@ -1,0 +1,280 @@
+import { describe, expect, it } from 'vitest';
+import type { AlertEventInfo, AlertSummary, SiteOfflineMemberInfo } from '#lib/api/types.ts';
+import {
+	ACK_NOTE_MAX_BYTES,
+	acknowledgeConflictMessage,
+	ALERT_EFFECTIVE_STATUSES,
+	ALERT_KINDS,
+	ALERT_SEVERITIES,
+	alertActorLabel,
+	alertEffectiveStatusMeta,
+	alertEventKindMeta,
+	alertKindLabel,
+	alertResolvedReasonLabel,
+	alertSeverityMeta,
+	alertStateLabel,
+	filterAlertsBySearch,
+	formatDetailEntries,
+	formatDetailValue,
+	formatDurationMs,
+	orderEventsChronologically,
+	siteOfflineMemberCursor,
+	validateAcknowledgeNote
+} from './alerts.ts';
+
+function makeAlert(overrides: Partial<AlertSummary> = {}): AlertSummary {
+	return {
+		id: 'aaaa1111-1111-4111-8111-111111111111',
+		tenant_id: '11111111-1111-4111-8111-111111111111',
+		tenant_name: 'Harbour Clinic',
+		site_id: 'bbbb1111-1111-4111-8111-111111111111',
+		site_name: 'Main Clinic',
+		device_id: 'cccc1111-1111-4111-8111-111111111111',
+		device_hostname: 'CLINIC-WS-01',
+		kind: 'disk_space',
+		severity: 'critical',
+		state: 'open',
+		effective_status: 'open',
+		flapping: false,
+		flapping_since_ms: null,
+		observation_stale: false,
+		observation_stale_ms: null,
+		title: 'Disk space critical on C:\\ (4.1% free)',
+		occurrences: 3,
+		reopen_count: 0,
+		opened_ms: 1_800_000_000_000,
+		last_seen_ms: 1_800_000_120_000,
+		acknowledged_by: null,
+		acknowledged_ms: null,
+		resolved_ms: null,
+		resolved_reason: null,
+		last_event_id: 'eeee1111-1111-4111-8111-111111111111',
+		last_event_seq: 1,
+		version: 1,
+		offline_member_count: 0,
+		...overrides
+	};
+}
+
+function makeEvent(seq: number, overrides: Partial<AlertEventInfo> = {}): AlertEventInfo {
+	return {
+		id: `eeee0000-0000-4000-8000-00000000000${seq}`,
+		alert_id: 'aaaa1111-1111-4111-8111-111111111111',
+		seq,
+		event_kind: 'opened',
+		state_after: 'open',
+		severity: 'high',
+		flapping: false,
+		suppressed: false,
+		actor_kind: 'system',
+		actor_id: null,
+		detail: {},
+		occurred_ms: 1_800_000_000_000 + seq * 1_000,
+		notify_eligible: true,
+		...overrides
+	};
+}
+
+describe('alert formatting, filtering, and validation helpers (AL-1 to AL-20)', () => {
+	it('covers all 4 effective statuses, 3 lifecycle states, 4 severities, and built-in/direct kinds', () => {
+		expect(ALERT_EFFECTIVE_STATUSES.map((s) => s.status)).toEqual([
+			'open',
+			'acknowledged',
+			'suppressed',
+			'resolved'
+		]);
+		expect(alertEffectiveStatusMeta('open').tone).toBe('critical');
+		expect(alertEffectiveStatusMeta('acknowledged').tone).toBe('info');
+		expect(alertEffectiveStatusMeta('suppressed').tone).toBe('warn');
+		expect(alertEffectiveStatusMeta('resolved').tone).toBe('ok');
+
+		expect(alertStateLabel('open')).toBe('Open');
+		expect(alertStateLabel('acknowledged')).toBe('Acknowledged');
+		expect(alertStateLabel('resolved')).toBe('Resolved');
+
+		expect(ALERT_SEVERITIES.map((s) => s.severity)).toEqual([
+			'critical',
+			'high',
+			'warning',
+			'info'
+		]);
+		expect(alertSeverityMeta('critical').label).toBe('Critical');
+		expect(alertSeverityMeta('high').label).toBe('High');
+		expect(alertSeverityMeta('warning').tone).toBe('warn');
+		expect(alertSeverityMeta('info').tone).toBe('info');
+
+		expect(ALERT_KINDS.some((k) => k.kind === 'device_offline')).toBe(true);
+		expect(ALERT_KINDS.some((k) => k.kind === 'secure_boot_2023_missing')).toBe(true);
+		expect(ALERT_KINDS.some((k) => k.kind === 'duplicate_identity')).toBe(true);
+		expect(alertKindLabel('device_offline')).toBe('Device offline (site)');
+		expect(alertKindLabel('secure_boot_2023_missing')).toBe('Secure Boot 2023 missing');
+		expect(alertKindLabel('secure_boot2023_missing')).toBe('Secure Boot 2023 missing');
+		expect(alertKindLabel('custom.future_check')).toBe('Custom Future Check');
+	});
+
+	it('formats all event kinds, resolved reasons, and actors', () => {
+		expect(alertEventKindMeta('opened').label).toBe('Opened');
+		expect(alertEventKindMeta('reopened').label).toBe('Reopened');
+		expect(alertEventKindMeta('acknowledged').tone).toBe('info');
+		expect(alertEventKindMeta('flapping_suppressed').tone).toBe('warn');
+		expect(alertEventKindMeta('flap_cleared').label).toBe('Flap cleared');
+		expect(alertEventKindMeta('authority_changed').label).toBe('Authority changed');
+		expect(alertEventKindMeta('recovered').tone).toBe('ok');
+		expect(alertEventKindMeta('resolved').tone).toBe('ok');
+		expect(alertEventKindMeta('stale_marked').tone).toBe('warn');
+		expect(alertEventKindMeta('stale_cleared').tone).toBe('ok');
+		expect(alertEventKindMeta('site_group_updated').label).toBe('Site group updated');
+
+		expect(alertResolvedReasonLabel('recovered')).toBe('Condition recovered');
+		expect(alertResolvedReasonLabel('device_revoked')).toBe('Device revoked');
+		expect(alertResolvedReasonLabel('tenant_archived')).toBe('Tenant archived');
+		expect(alertResolvedReasonLabel('monitor_disabled')).toBe('Monitor disabled');
+		expect(alertResolvedReasonLabel('stale_quiet_window')).toBe('Quiet window elapsed');
+
+		expect(alertActorLabel('system', null)).toBe('System');
+		expect(alertActorLabel('operator', '12345678-1111-4111-8111-111111111111')).toBe(
+			'Operator (12345678)'
+		);
+		expect(alertActorLabel('device', 'abcdef12-1111-4111-8111-111111111111')).toBe(
+			'Device (abcdef12)'
+		);
+		expect(alertActorLabel('rule', '99999999-1111-4111-8111-111111111111')).toBe('Rule (99999999)');
+	});
+
+	it('validates operator acknowledgement notes at exact AL-9 UTF-8 byte boundaries and control characters', () => {
+		// Empty or whitespace-only omits note (never sends empty string "").
+		expect(validateAcknowledgeNote('')).toEqual({ valid: true, note: undefined, byteLength: 0 });
+		expect(validateAcknowledgeNote('   \n\t  ')).toEqual({
+			valid: true,
+			note: undefined,
+			byteLength: 0
+		});
+
+		// Permitted tabs and newlines inside text; CRLF normalized to LF.
+		expect(validateAcknowledgeNote('Checking disk\r\n\tstep 1')).toEqual({
+			valid: true,
+			note: 'Checking disk\n\tstep 1',
+			byteLength: 21
+		});
+
+		// Exact 512-byte ASCII boundary passes; 513 bytes fails.
+		const exact512 = 'a'.repeat(ACK_NOTE_MAX_BYTES);
+		expect(validateAcknowledgeNote(exact512)).toEqual({
+			valid: true,
+			note: exact512,
+			byteLength: 512
+		});
+		const over513 = 'a'.repeat(ACK_NOTE_MAX_BYTES + 1);
+		const overResult = validateAcknowledgeNote(over513);
+		expect(overResult.valid).toBe(false);
+		expect(overResult.byteLength).toBe(513);
+
+		// Multi-byte UTF-8 boundary (each 'é' is 2 bytes: 256 * 2 = 512 valid, 257 * 2 = 514 invalid).
+		expect(validateAcknowledgeNote('é'.repeat(256)).valid).toBe(true);
+		const multiOver = validateAcknowledgeNote('é'.repeat(257));
+		expect(multiOver.valid).toBe(false);
+		expect(multiOver.byteLength).toBe(514);
+
+		// Disallowed NUL and control characters rejected.
+		expect(validateAcknowledgeNote('bad\0nul').valid).toBe(false);
+		expect(validateAcknowledgeNote('bad\x1besc').valid).toBe(false);
+		expect(validateAcknowledgeNote('bad\x07bell').valid).toBe(false);
+	});
+
+	it('maps 409 conflict codes to recovery messages and orders timeline events strictly by seq', () => {
+		expect(acknowledgeConflictMessage('alert_already_acknowledged')).toContain(
+			'already acknowledged'
+		);
+		expect(acknowledgeConflictMessage('alert_already_resolved')).toContain('resolved');
+		expect(acknowledgeConflictMessage('conflict')).toContain('refreshed');
+		expect(acknowledgeConflictMessage('not_found')).toBeNull();
+
+		const reversed = [makeEvent(3), makeEvent(1), makeEvent(2)];
+		expect(orderEventsChronologically(reversed, 'oldest_first').map((e) => e.seq)).toEqual([
+			1, 2, 3
+		]);
+		expect(orderEventsChronologically(reversed, 'newest_first').map((e) => e.seq)).toEqual([
+			3, 2, 1
+		]);
+	});
+
+	it('formats site-offline member keyset cursors matching AL-19 wire syntax', () => {
+		const activeMember: SiteOfflineMemberInfo = {
+			device_id: 'dddd0000-0000-4000-8000-000000000001',
+			hostname: 'PC-01',
+			site_id: 'bbbb1111-1111-4111-8111-111111111111',
+			offline_since_ms: 1_800_000_000_000,
+			last_seen_ms: 1_799_999_800_000,
+			recovered_ms: null,
+			drop_count: 1
+		};
+		const recoveredMember: SiteOfflineMemberInfo = {
+			...activeMember,
+			device_id: 'dddd0000-0000-4000-8000-000000000002',
+			recovered_ms: 1_800_000_300_000
+		};
+
+		expect(siteOfflineMemberCursor(activeMember)).toBe(
+			'0:1800000000000:dddd0000-0000-4000-8000-000000000001'
+		);
+		expect(siteOfflineMemberCursor(recoveredMember)).toBe(
+			'1:1800000000000:dddd0000-0000-4000-8000-000000000002'
+		);
+	});
+
+	it('filters loaded incidents client-side across title, kind, tenant, site, hostname, and id', () => {
+		const diskAlert = makeAlert();
+		const siteAlert = makeAlert({
+			id: 'aaaa2222-2222-4222-8222-222222222222',
+			tenant_name: 'Northwood Dental',
+			site_name: 'Northwood HQ',
+			device_id: null,
+			device_hostname: null,
+			kind: 'device_offline',
+			title: '10 devices lost connectivity at site'
+		});
+		const all = [diskAlert, siteAlert];
+
+		expect(filterAlertsBySearch(all, '')).toHaveLength(2);
+		expect(filterAlertsBySearch(all, 'CLINIC-WS-01').map((a) => a.id)).toEqual([diskAlert.id]);
+		expect(filterAlertsBySearch(all, 'northwood').map((a) => a.id)).toEqual([siteAlert.id]);
+		expect(filterAlertsBySearch(all, 'lost connectivity').map((a) => a.id)).toEqual([siteAlert.id]);
+		expect(filterAlertsBySearch(all, 'disk space').map((a) => a.id)).toEqual([diskAlert.id]);
+		expect(filterAlertsBySearch(all, 'aaaa2222').map((a) => a.id)).toEqual([siteAlert.id]);
+		expect(filterAlertsBySearch(all, 'no-such-match')).toEqual([]);
+	});
+
+	it('formats structured detail objects deterministically as plain text without losing untrusted strings', () => {
+		expect(formatDurationMs(500)).toBe('500 ms');
+		expect(formatDurationMs(45_000)).toBe('45 s');
+		expect(formatDurationMs(180_000)).toBe('3 min');
+		expect(formatDurationMs(90_000)).toBe('1m 30s');
+		expect(formatDurationMs(3_600_000)).toBe('1 h');
+		expect(formatDurationMs(5_400_000)).toBe('1h 30m');
+
+		expect(formatDetailValue('observation', 'loss_of_connectivity')).toBe(
+			'Loss of connectivity (observed)'
+		);
+		expect(formatDetailValue('free_permille', 45)).toBe('4.5%');
+		expect(formatDetailValue('free_kib', 2 * 1024 * 1024)).toBe('2.0 GiB');
+		expect(formatDetailValue('mount', '<script>alert(1)</script>')).toBe(
+			'<script>alert(1)</script>'
+		);
+
+		const entries = formatDetailEntries({
+			threshold_ms: 180_000,
+			observation: 'loss_of_connectivity',
+			offline_device_count: 10,
+			sample_device_ids: ['d1', 'd2']
+		});
+		expect(entries.map((e) => e.key)).toEqual([
+			'observation',
+			'offline_device_count',
+			'sample_device_ids',
+			'threshold_ms'
+		]);
+		expect(entries[0]?.value).toBe('Loss of connectivity (observed)');
+		expect(entries[2]?.monospace).toBe(true);
+		expect(entries[3]?.value).toBe('3 min');
+	});
+});

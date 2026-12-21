@@ -95,14 +95,43 @@ export class SimulatedAgent {
 	#closedResolvers: Array<(code: number | null) => void> = [];
 	#closed = false;
 
-	constructor(stack: IsolatedStack, options: { hostname: string; agentVersion?: string }) {
+	constructor(
+		stack: IsolatedStack,
+		options: {
+			hostname: string;
+			agentVersion?: string;
+			identity?: { privateKey: KeyObject; publicKeyRaw: Buffer; deviceId: string | null };
+		}
+	) {
 		this.#stack = stack;
 		this.hostname = options.hostname;
 		this.agentVersion = options.agentVersion ?? '0.1.0';
-		const pair = generateKeyPairSync('ed25519');
-		this.#privateKey = pair.privateKey;
-		const spki = pair.publicKey.export({ type: 'spki', format: 'der' });
-		this.#publicKeyRaw = Buffer.from(spki.subarray(spki.length - 32));
+		if (options.identity) {
+			this.#privateKey = options.identity.privateKey;
+			this.#publicKeyRaw = Buffer.from(options.identity.publicKeyRaw);
+			this.deviceId = options.identity.deviceId;
+		} else {
+			const pair = generateKeyPairSync('ed25519');
+			this.#privateKey = pair.privateKey;
+			const spki = pair.publicKey.export({ type: 'spki', format: 'der' });
+			this.#publicKeyRaw = Buffer.from(spki.subarray(spki.length - 32));
+		}
+	}
+
+	/**
+	 * Creates a second simulated connection holding the exact same device identity and Ed25519 key
+	 * pair (used to exercise PR-51 / PR-160 duplicate_identity detection in `@server` tests).
+	 */
+	cloneIdentity(hostname = this.hostname): SimulatedAgent {
+		return new SimulatedAgent(this.#stack, {
+			hostname,
+			agentVersion: this.agentVersion,
+			identity: {
+				privateKey: this.#privateKey,
+				publicKeyRaw: this.#publicKeyRaw,
+				deviceId: this.deviceId
+			}
+		});
 	}
 
 	#seal(purpose: string, keyId: string, payloadBytes: Buffer) {

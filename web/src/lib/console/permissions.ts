@@ -1,4 +1,4 @@
-import type { AccountFactors, JobState, Role, SessionInfo } from '#lib/api/types.ts';
+import type { AccountFactors, AlertState, JobState, Role, SessionInfo } from '#lib/api/types.ts';
 
 /**
  * UI control gating derived from the permission table (docs/spec/multi-tenancy.md, section 10,
@@ -43,6 +43,28 @@ export function effectiveTenantRole(
 
 export function canSeeDevices(session: SessionInfo | null, tenantId: string | null): boolean {
 	return effectiveTenantRole(session, tenantId) !== null;
+}
+
+/** AL-20, MT-134: every role in a tenant may view incidents and site-offline members (Action::SeeDevices). */
+export function canSeeAlerts(session: SessionInfo | null, tenantId: string | null): boolean {
+	return effectiveTenantRole(session, tenantId) !== null;
+}
+
+/**
+ * AL-9, AL-20, MT-134: Action::AcknowledgeAlert allows super_admin, tenant_admin, and technician on
+ * an active tenant (never auditor, never archived). When `state` is supplied, only `open` incidents
+ * can be acknowledged.
+ */
+export function canAcknowledgeAlert(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false,
+	state?: AlertState | null
+): boolean {
+	if (archived) return false;
+	if (state !== undefined && state !== null && state !== 'open') return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
 }
 
 export function canManageTenantRoles(

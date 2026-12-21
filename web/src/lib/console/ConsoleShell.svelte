@@ -21,6 +21,7 @@
 	type NavRoute =
 		| '/'
 		| '/devices'
+		| '/alerts'
 		| '/compliance'
 		| '/policies'
 		| '/software'
@@ -123,6 +124,13 @@
 						aria-current={current === '/devices' ? 'page' : undefined}
 					>
 						Devices
+					</a>
+					<a
+						href={resolve('/alerts')}
+						class="nav-link"
+						aria-current={current === '/alerts' ? 'page' : undefined}
+					>
+						Alerts
 					</a>
 					<a
 						href={resolve('/compliance')}

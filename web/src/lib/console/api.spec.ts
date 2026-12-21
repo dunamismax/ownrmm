@@ -414,4 +414,94 @@ describe('ApiClient invariants (P1.8b)', () => {
 		]);
 		expect(onStepUpRequired).toHaveBeenCalledTimes(3);
 	});
+
+	it('formats fleet/tenant alert queries, member pagination, and acknowledge payloads (P2.6c, AL-19, AL-20)', async () => {
+		const calls: Array<{ url: string; method: string; body: string | null }> = [];
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const body = typeof init?.body === 'string' ? init.body : null;
+			calls.push({ url, method, body });
+			if (url.endsWith('/acknowledge')) {
+				return jsonResponse(200, { alert: { id: 'a1', state: 'acknowledged' }, event: { seq: 2 } });
+			}
+			if (url.includes('/members')) {
+				return jsonResponse(200, { members: [], next_cursor: null });
+			}
+			if (url.endsWith('/alerts/a1')) {
+				return jsonResponse(200, {
+					alert: { id: 'a1' },
+					detail: {},
+					acknowledged_note: null,
+					events: [],
+					events_truncated: false,
+					offline_members: [],
+					offline_members_truncated: false
+				});
+			}
+			return jsonResponse(200, {
+				alerts: [],
+				next_cursor: null,
+				totals: { open: 0, acknowledged: 0, suppressed: 0, resolved: 0 }
+			});
+		});
+		const client = new ApiClient({ fetchFn });
+
+		await client.listFleetAlerts({
+			tenantId: 't1',
+			siteId: 's1',
+			status: 'suppressed',
+			severity: 'high',
+			kind: 'device_offline',
+			after: '1800000000000:a1',
+			limit: 50
+		});
+		await client.listTenantAlerts('t1', {
+			siteId: 's1',
+			deviceId: 'd1',
+			state: 'open',
+			limit: 25
+		});
+		await client.getAlertDetail('t1', 'a1');
+		await client.listSiteOfflineMembers('t1', 'a1', {
+			activeOnly: true,
+			after: '0:1800000000000:d1',
+			limit: 200
+		});
+		await client.acknowledgeAlert('t1', 'a1', { note: 'Investigating outage' });
+		await client.acknowledgeAlert('t1', 'a2');
+
+		expect(calls).toEqual([
+			{
+				method: 'GET',
+				url: '/api/v1/fleet/alerts?tenant_id=t1&site_id=s1&status=suppressed&severity=high&kind=device_offline&after=1800000000000%3Aa1&limit=50',
+				body: null
+			},
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/alerts?site_id=s1&device_id=d1&state=open&limit=25',
+				body: null
+			},
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/alerts/a1',
+				body: null
+			},
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/alerts/a1/members?active_only=true&after=0%3A1800000000000%3Ad1&limit=200',
+				body: null
+			},
+			{
+				method: 'POST',
+				url: '/api/v1/tenants/t1/alerts/a1/acknowledge',
+				body: JSON.stringify({ note: 'Investigating outage' })
+			},
+			{
+				method: 'POST',
+				url: '/api/v1/tenants/t1/alerts/a2/acknowledge',
+				body: JSON.stringify({})
+			}
+		]);
+	});
 });

@@ -1,5 +1,12 @@
 import type {
 	AccountFactors,
+	AcknowledgeAlertRequest,
+	AcknowledgeAlertResponse,
+	AlertDetailResponse,
+	AlertEffectiveStatus,
+	AlertListResponse,
+	AlertSeverity,
+	AlertState,
 	ApiError,
 	ArchivedTenant,
 	AssignPolicyRequest,
@@ -75,6 +82,7 @@ import type {
 	SetupRequest,
 	SignInRequest,
 	SiteInfo,
+	SiteOfflineMembersPage,
 	SoftwareSearchHit,
 	StepUpRequest,
 	TagInfo,
@@ -1597,6 +1605,127 @@ export class ApiClient {
 			authenticated: true,
 			tenantScoped: true,
 			signal
+		});
+	}
+
+	// ---- Incidents & alerts (P2.6c, AL-19, AL-20, MT-133, MT-134) ----
+
+	listFleetAlerts(
+		options: {
+			tenantId?: string;
+			siteId?: string;
+			deviceId?: string;
+			state?: AlertState;
+			status?: AlertEffectiveStatus;
+			severity?: AlertSeverity;
+			kind?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<AlertListResponse> {
+		const query = buildQuery({
+			tenant_id: options.tenantId,
+			site_id: options.siteId,
+			device_id: options.deviceId,
+			state: options.state,
+			status: options.status,
+			severity: options.severity,
+			kind: options.kind,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/fleet/alerts${query}`,
+			authenticated: true,
+			signal
+		});
+	}
+
+	listTenantAlerts(
+		tenantId: string,
+		options: {
+			siteId?: string;
+			deviceId?: string;
+			state?: AlertState;
+			status?: AlertEffectiveStatus;
+			severity?: AlertSeverity;
+			kind?: string;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<AlertListResponse> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			device_id: options.deviceId,
+			state: options.state,
+			status: options.status,
+			severity: options.severity,
+			kind: options.kind,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alerts${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	getAlertDetail(
+		tenantId: string,
+		alertId: string,
+		signal?: AbortSignal
+	): Promise<AlertDetailResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alerts/${encodeURIComponent(alertId)}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	listSiteOfflineMembers(
+		tenantId: string,
+		alertId: string,
+		options: {
+			activeOnly?: boolean;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<SiteOfflineMembersPage> {
+		const query = buildQuery({
+			active_only: options.activeOnly,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alerts/${encodeURIComponent(alertId)}/members${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	acknowledgeAlert(
+		tenantId: string,
+		alertId: string,
+		body: AcknowledgeAlertRequest = {}
+	): Promise<AcknowledgeAlertResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/alerts/${encodeURIComponent(alertId)}/acknowledge`,
+			body,
+			authenticated: true,
+			submissionKey: `acknowledge-alert:${tenantId}:${alertId}`,
+			tenantScoped: true
 		});
 	}
 }

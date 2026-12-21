@@ -3,6 +3,8 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import type {
 	AccountFactors,
+	AlertDetailResponse,
+	AlertListResponse,
 	AuditEvent,
 	DefenderComplianceMatrixResponse,
 	DeviceDefenderComplianceDetail,
@@ -26,6 +28,7 @@ import type {
 	ScriptVersionInfo,
 	SessionInfo,
 	SiteInfo,
+	SiteOfflineMembersPage,
 	SoftwareSearchHit,
 	TagInfo,
 	TenantInfo,
@@ -56,6 +59,7 @@ const DEV_A1 = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
 const SCRIPT_ID = '55555555-5555-4555-8555-555555555551';
 const VERSION_ID = '66666666-6666-4666-8666-666666666661';
 const JOB_ID = '77777777-7777-4777-8777-777777777771';
+const ALERT_ID = '88888888-8888-4888-8888-888888888881';
 const COLLECTED_MS = Date.UTC(2026, 11, 15, 10, 0, 0);
 const RECEIVED_MS = Date.UTC(2026, 11, 15, 10, 0, 2);
 
@@ -1089,6 +1093,132 @@ async function mountConsoleFixtures(page: Page) {
 			} satisfies DeviceDefenderComplianceDetail)
 		})
 	);
+
+	const alertListFixture: AlertListResponse = {
+		alerts: [
+			{
+				id: ALERT_ID,
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				site_id: SITE_A1,
+				site_name: 'Main Clinic',
+				device_id: null,
+				device_hostname: null,
+				kind: 'device_offline',
+				severity: 'high',
+				state: 'open',
+				effective_status: 'open',
+				flapping: false,
+				flapping_since_ms: null,
+				observation_stale: false,
+				observation_stale_ms: null,
+				title: '1 device lost connectivity at site',
+				occurrences: 1,
+				reopen_count: 0,
+				opened_ms: RECEIVED_MS - 300_000,
+				last_seen_ms: RECEIVED_MS - 60_000,
+				acknowledged_by: null,
+				acknowledged_ms: null,
+				resolved_ms: null,
+				resolved_reason: null,
+				last_event_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01',
+				last_event_seq: 1,
+				version: 1,
+				offline_member_count: 1
+			}
+		],
+		next_cursor: null,
+		totals: { open: 1, acknowledged: 0, suppressed: 0, resolved: 0 }
+	};
+	await page.route('**/api/v1/fleet/alerts**', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(alertListFixture)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts?**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(alertListFixture)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(alertListFixture)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts/${ALERT_ID}/members**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				members: [
+					{
+						device_id: DEV_A1,
+						hostname: 'LAB-WIN11-01',
+						site_id: SITE_A1,
+						offline_since_ms: RECEIVED_MS - 300_000,
+						last_seen_ms: RECEIVED_MS - 480_000,
+						recovered_ms: null,
+						drop_count: 1
+					}
+				],
+				next_cursor: null
+			} satisfies SiteOfflineMembersPage)
+		})
+	);
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts/${ALERT_ID}`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				alert: alertListFixture.alerts[0]!,
+				detail: {
+					observation: 'loss_of_connectivity',
+					site_id: SITE_A1,
+					offline_device_count: 1,
+					monitored_device_count: 2,
+					threshold_ms: 180_000,
+					sample_device_ids: [DEV_A1]
+				},
+				acknowledged_note: null,
+				events: [
+					{
+						id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01',
+						alert_id: ALERT_ID,
+						seq: 1,
+						event_kind: 'opened',
+						state_after: 'open',
+						severity: 'high',
+						flapping: false,
+						suppressed: false,
+						actor_kind: 'system',
+						actor_id: null,
+						detail: { observation: 'loss_of_connectivity', offline_device_count: 1 },
+						occurred_ms: RECEIVED_MS - 300_000,
+						notify_eligible: true
+					}
+				],
+				events_truncated: false,
+				offline_members: [
+					{
+						device_id: DEV_A1,
+						hostname: 'LAB-WIN11-01',
+						site_id: SITE_A1,
+						offline_since_ms: RECEIVED_MS - 300_000,
+						last_seen_ms: RECEIVED_MS - 480_000,
+						recovered_ms: null,
+						drop_count: 1
+					}
+				],
+				offline_members_truncated: false
+			} satisfies AlertDetailResponse)
+		})
+	);
 }
 
 async function expectAccessibleNoOverflow(page: Page, label: string) {
@@ -1266,6 +1396,15 @@ test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive
 			await expectAccessibleNoOverflow(page, `/compliance (${scheme})`);
 			await page.getByRole('button', { name: /Show 1 diff/ }).click();
 			await expectAccessibleNoOverflow(page, `/compliance expanded diffs (${scheme})`);
+
+			await page.goto('/alerts', { waitUntil: 'networkidle' });
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Alerts & incidents' })
+			).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/alerts (${scheme})`);
+			await page.locator(`[data-inspect-alert="${ALERT_ID}"]`).click();
+			await expect(page.locator('[data-alert-detail-panel="true"]')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/alerts detail (${scheme})`);
 		}
 
 		expect(seen.errors).toEqual([]);
@@ -1454,6 +1593,8 @@ test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/
 				'/setup',
 				'/devices',
 				`/devices/${TENANT_A}/${DEV_A1}`,
+				'/alerts',
+				`/alerts?tenant_id=${TENANT_A}&alert_id=${ALERT_ID}`,
 				'/compliance',
 				'/policies',
 				'/software',
