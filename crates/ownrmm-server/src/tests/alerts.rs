@@ -4,10 +4,11 @@
 //! (`docs/spec/alerting.md`, `AL-1` to `AL-20`; `docs/spec/multi-tenancy.md`, `MT-65`, `MT-72`, `MT-94`,
 //! `MT-95`, `MT-131` to `MT-134`; `docs/security.md`, sections 6 and 14).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ownrmm_db::cross_tenant::{self, Presence};
 use ownrmm_db::testing::waiting_for_a_lock;
 use ownrmm_db::{AlertEventWrite, AlertTransitionWrite, Hold, Role, SiteOfflineMemberUpsert, TenantScope};
 use ownrmm_policy::DefenderBuiltins;
@@ -17,17 +18,20 @@ use ownrmm_proto::alert::{
     alert_event_id, alert_incident_id,
 };
 use ownrmm_proto::api::{
-    AcknowledgeAlertResponse, AlertDetailResponse, AlertListResponse, SiteInfo, SiteOfflineMembersPage,
+    AcknowledgeAlertResponse, AlertDetailResponse, AlertListResponse, CreatedEnrollmentToken, SiteInfo,
+    SiteOfflineMembersPage,
 };
 use ownrmm_proto::channel::{AgentFrame, Bye, ByeReason, SUBPROTOCOL_V1, ServerFrame, close};
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Arch, Id, OsFamily, Version};
+use ownrmm_proto::enroll::{EnrollFacts, EnrollResponse, EnrollmentToken, build_enroll_request};
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::json::Value;
+use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use serde_json::json as sjson;
 use tokio::sync::{Notify, oneshot};
 
 use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_heartbeat, sample_hello};
-use super::client::PATIENCE;
+use super::client::{PATIENCE, Payload};
 use super::world::{World, actions, detail_of};
 use super::*;
 use crate::entropy::new_id;
@@ -1403,6 +1407,695 @@ fn pr_51_pr_160_al_18_al_20_duplicate_identity_alert_through_agent_channel_and_h
         assert!(audit.iter().any(|e| e.entry.action == "alert.acknowledge"));
 
         drop(c2);
+        owned.stop().await;
+    });
+}
+
+async fn enroll_devices_in_site(
+    world: &World,
+    cookie: &str,
+    tenant: &Id,
+    site_id: &Id,
+    count: usize,
+    seed_base: u8,
+) -> Vec<(Id, SigningKey)> {
+    let tok_reply = world
+        .call(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/enrollment-tokens"),
+            Some(cookie),
+            Some(&sjson!({ "site_id": site_id.as_str(), "lifetime_s": 3600, "max_uses": count }).to_string()),
+        )
+        .await;
+    assert_eq!(tok_reply.status, 201, "create multi-use token: {}", tok_reply.text());
+    let created: CreatedEnrollmentToken = serde_json::from_slice(&tok_reply.body).expect("CreatedEnrollmentToken");
+    let token = EnrollmentToken::parse(&created.token).expect("valid token");
+
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut seed = [seed_base; 32];
+        seed[0] = seed_base.wrapping_add(u8::try_from(idx).expect("idx fits u8"));
+        seed[31] = u8::try_from(idx).expect("idx fits u8");
+        let key = SigningKey::from_seed(KeyFamily::Device, &seed);
+        let facts = EnrollFacts {
+            audience: AGENT_ORIGIN.to_owned(),
+            hostname: format!("site-node-{seed_base:02x}-{idx:02}"),
+            os_family: OsFamily::Windows,
+            arch: Arch::X86_64,
+            agent_version: Version::parse("0.1.0").expect("v"),
+            time_ms: world.now_ms(),
+        };
+        let body = build_enroll_request(&key, &token, facts).expect("enroll body");
+        let req = request("POST", "/v1/agent/enroll")
+            .mark(AGENT_MARK)
+            .from(CLIENT)
+            .header("content-type", "application/json")
+            .payload(Payload::Sized(body));
+        let reply = world.server.send(Listener::Agent, &req).await;
+        assert_eq!(reply.status, 200, "enroll #{idx}: {}", reply.text());
+        let enrolled = EnrollResponse::decode(&reply.body).expect("EnrollResponse");
+        out.push((enrolled.device_id, key));
+    }
+    out
+}
+
+async fn flush_presence_rows(world: &World, rows: &[Presence]) {
+    let epoch = world.state().0.presence.epoch().expect("active server holds presence epoch");
+    let updated = cross_tenant::presence_flush(&world.db, epoch, rows).await.expect("presence_flush");
+    assert_eq!(updated, u64::try_from(rows.len()).expect("len fits u64"));
+}
+
+async fn trigger_site_offline_sweep(world: &World) {
+    let before = world.state().0.site_offline.sweeps_completed();
+    world.state().0.site_offline.request_sweep();
+    until("site offline sweep completed", || world.state().0.site_offline.sweeps_completed() > before).await;
+}
+
+fn assert_observation_only_wording(title: &str, detail: &serde_json::Value) {
+    assert!(
+        title.contains("lost connectivity"),
+        "device_offline title must describe observed loss of connectivity (AL-17.4): {title}"
+    );
+    assert_eq!(detail["observation"], "loss_of_connectivity");
+    let combined = format!("{} {}", title.to_ascii_lowercase(), detail.to_string().to_ascii_lowercase());
+    for forbidden in [
+        "power",
+        "isp",
+        "internet",
+        "router",
+        "switch",
+        "network",
+        "outage",
+        "crash",
+        "reboot",
+        "unplugged",
+        "hardware",
+        "firewall",
+        "modem",
+    ] {
+        assert!(
+            !combined.contains(forbidden),
+            "AL-17.4 violation: site-offline wording must never speculate ({forbidden:?}) in {combined}"
+        );
+    }
+}
+
+#[test]
+fn al_17_p2_6c_site_grouped_device_offline_ten_drop_nine_restore_tenth_restore_and_observation_wording() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        // Start wall clock 120 s behind real time so the 2 sign-ins (+30 s each) stay <= real PG `now()`,
+        // allowing us to align `t0` with real PG `now()` monotonically before driving `x_due_offline_sites`.
+        world.wall().set_ms(crate::entropy::Clock::unix_ms().saturating_sub(120_000));
+
+        let admin = world.operator("site-off-sa", true).await;
+        let tech = world.operator("site-off-tech", false).await;
+        let sa_s = world.session(&admin).await;
+        let tenant = world.tenant(&sa_s, "Clinic North").await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let site = create_site(world, &sa_s, &tenant, "Main Office").await;
+        let tech_s = world.session(&tech).await;
+
+        // Enroll 11 devices in one site: 10 monitored devices + 1 never-connected device (`last_seen_at IS NULL`,
+        // which AL-17.1 must exclude from both monitored_device_count and offline drops).
+        let devices = enroll_devices_in_site(world, &sa_s, &tenant, &site.id, 11, 0x40).await;
+        let monitored = &devices[0..10];
+        let never_connected_id = &devices[10].0;
+
+        // Align stopped server wall clock with real time and wait 5 ms so PostgreSQL `now() >= t0`.
+        let t0 = crate::entropy::Clock::unix_ms();
+        world.wall().set_ms(t0);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // Step 1: Drop 1 of 10 monitored devices past 180 s while 9 remain freshly seen.
+        let mut initial_presence = Vec::with_capacity(10);
+        initial_presence.push(Presence {
+            tenant: tenant.clone(),
+            device: monitored[0].0.clone(),
+            seen_ms: t0.saturating_sub(200_000),
+            connected: false,
+        });
+        for (dev_id, _) in &monitored[1..10] {
+            initial_presence.push(Presence {
+                tenant: tenant.clone(),
+                device: dev_id.clone(),
+                seen_ms: t0.saturating_sub(10_000),
+                connected: true,
+            });
+        }
+        flush_presence_rows(world, &initial_presence).await;
+        trigger_site_offline_sweep(world).await;
+
+        let expected_dedup = format!("device_offline:site:{}", site.id);
+        let expected_alert_id = alert_incident_id(&tenant, &expected_dedup, 1);
+
+        let list_1_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts?kind=device_offline"), Some(&tech_s), None)
+            .await;
+        assert_eq!(list_1_r.status, 200, "{}", list_1_r.text());
+        let list_1: AlertListResponse = serde_json::from_slice(&list_1_r.body).expect("list_1");
+        assert_eq!(list_1.alerts.len(), 1);
+        assert_eq!(list_1.alerts[0].id, expected_alert_id);
+        assert_eq!(list_1.alerts[0].state, AlertState::Open);
+        assert_eq!(list_1.alerts[0].severity, AlertSeverity::Warning);
+        assert_eq!(list_1.alerts[0].title, "1 device lost connectivity at site");
+        assert_eq!(list_1.alerts[0].site_id, Some(site.id.clone()));
+        assert_eq!(list_1.alerts[0].device_id, None);
+        assert_eq!(list_1.alerts[0].offline_member_count, 1);
+
+        // Coalescing hold window (60 s): `notify_due_at = t0 + 60_000` is in the future, so `x_due_alert_delivery`
+        // must NOT fire yet (`AL-17.2`).
+        let due_early = cross_tenant::due_alert_delivery(&world.db, 10).await.expect("due_alert_delivery early");
+        assert!(!due_early.iter().any(|c| c.id == expected_alert_id), "coalescing window must hold first notice 60 s");
+
+        // Step 2: 20 seconds later (still inside the 60 s coalescing window), the other 9 monitored devices also drop!
+        // All 10 must group into the SAME site incident with ONE notify_eligible event and all 10 inspectable.
+        world.wall().advance_ms(20_000);
+        let drop_rest: Vec<Presence> = monitored[1..10]
+            .iter()
+            .map(|(dev_id, _)| Presence {
+                tenant: tenant.clone(),
+                device: dev_id.clone(),
+                seen_ms: t0.saturating_sub(190_000),
+                connected: false,
+            })
+            .collect();
+        flush_presence_rows(world, &drop_rest).await;
+        trigger_site_offline_sweep(world).await;
+
+        let list_10_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts?kind=device_offline"), Some(&tech_s), None)
+            .await;
+        assert_eq!(list_10_r.status, 200);
+        let list_10: AlertListResponse = serde_json::from_slice(&list_10_r.body).expect("list_10");
+        assert_eq!(list_10.alerts.len(), 1, "10 dropped devices in one site must produce exactly 1 site incident");
+        assert_eq!(list_10.alerts[0].id, expected_alert_id);
+        assert_eq!(list_10.alerts[0].severity, AlertSeverity::High);
+        assert_eq!(list_10.alerts[0].title, "10 devices lost connectivity at site");
+        assert_eq!(list_10.alerts[0].offline_member_count, 10);
+
+        let det_10_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}"), Some(&tech_s), None)
+            .await;
+        assert_eq!(det_10_r.status, 200, "{}", det_10_r.text());
+        let det_10: AlertDetailResponse = serde_json::from_slice(&det_10_r.body).expect("det_10");
+        assert_observation_only_wording(&det_10.alert.title, &det_10.detail);
+        assert_eq!(det_10.detail["monitored_device_count"], 10, "never-connected 11th device must not be counted");
+        assert_eq!(det_10.detail["offline_device_count"], 10);
+        assert_eq!(det_10.detail["first_offline_at_ms"], sjson!(t0));
+        assert_eq!(det_10.detail["threshold_ms"], 180_000);
+        assert_eq!(det_10.detail["site_id"], site.id.as_str());
+        assert_eq!(det_10.events.len(), 2);
+        assert_eq!(det_10.events[0].seq, 2);
+        assert_eq!(det_10.events[0].event_kind, AlertEventKind::SiteGroupUpdated);
+        assert!(!det_10.events[0].notify_eligible, "group update inside coalescing window must not duplicate notice");
+        assert_eq!(det_10.events[1].seq, 1);
+        assert_eq!(det_10.events[1].event_kind, AlertEventKind::Opened);
+        assert!(det_10.events[1].notify_eligible);
+        assert_eq!(det_10.events.iter().filter(|e| e.notify_eligible).count(), 1);
+
+        // Walk paginated `/members` (limit=4 with `%3A` cursor) and confirm all 10 monitored devices are inspectable
+        // while the never-connected 11th device is absent.
+        let mut seen_member_ids = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0u32;
+        loop {
+            let url = match &cursor {
+                None => format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}/members?limit=4&active_only=true"),
+                Some(c) => format!(
+                    "/api/v1/tenants/{tenant}/alerts/{expected_alert_id}/members?limit=4&active_only=true&after={}",
+                    c.replace(':', "%3A")
+                ),
+            };
+            let r = world.call("GET", &url, Some(&tech_s), None).await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            let page: SiteOfflineMembersPage = serde_json::from_slice(&r.body).expect("members page");
+            pages += 1;
+            for m in &page.members {
+                assert_eq!(m.site_id, site.id);
+                assert_eq!(m.recovered_ms, None);
+                assert_eq!(m.drop_count, 1);
+                assert!(m.hostname.as_deref().is_some_and(|h| h.starts_with("site-node-")));
+                assert!(seen_member_ids.insert(m.device_id.clone()));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        let expected_10_ids: BTreeSet<Id> = monitored.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(seen_member_ids, expected_10_ids);
+        assert!(!seen_member_ids.contains(never_connected_id));
+
+        // Step 3: Advance past the 60 s coalescing window (`t2 = t0 + 70_000`) and restore 9 of the 10 devices.
+        // The incident must stay OPEN with the remaining 1 offline device visibly inspectable!
+        world.wall().advance_ms(50_000);
+        let t2 = world.now_ms();
+        let remaining_id = monitored[9].0.clone();
+        let restore_9: Vec<Presence> = monitored[0..9]
+            .iter()
+            .map(|(dev_id, _)| Presence {
+                tenant: tenant.clone(),
+                device: dev_id.clone(),
+                seen_ms: t2,
+                connected: true,
+            })
+            .collect();
+        flush_presence_rows(world, &restore_9).await;
+        trigger_site_offline_sweep(world).await;
+
+        let det_1_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}"), Some(&tech_s), None)
+            .await;
+        assert_eq!(det_1_r.status, 200, "{}", det_1_r.text());
+        let det_1: AlertDetailResponse = serde_json::from_slice(&det_1_r.body).expect("det_1");
+        assert_eq!(det_1.alert.state, AlertState::Open, "restoring 9 of 10 must keep the site incident open");
+        assert_eq!(det_1.alert.resolved_ms, None);
+        assert_eq!(det_1.alert.severity, AlertSeverity::Warning);
+        assert_eq!(det_1.alert.title, "1 device lost connectivity at site");
+        assert_eq!(det_1.alert.offline_member_count, 1);
+        assert_eq!(det_1.detail["offline_device_count"], 1);
+        assert_eq!(det_1.detail["sample_device_ids"], sjson!([remaining_id.as_str()]));
+        assert_observation_only_wording(&det_1.alert.title, &det_1.detail);
+        assert_eq!(det_1.events[0].seq, 3);
+        assert_eq!(det_1.events[0].event_kind, AlertEventKind::SiteGroupUpdated);
+        assert!(!det_1.events[0].notify_eligible);
+
+        let active_1_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}/members?active_only=true"),
+                Some(&tech_s),
+                None,
+            )
+            .await;
+        assert_eq!(active_1_r.status, 200);
+        let active_1: SiteOfflineMembersPage = serde_json::from_slice(&active_1_r.body).expect("active_1");
+        assert_eq!(active_1.members.len(), 1);
+        assert_eq!(active_1.members[0].device_id, remaining_id);
+        assert_eq!(active_1.members[0].recovered_ms, None);
+
+        let all_10_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}/members"), Some(&tech_s), None)
+            .await;
+        assert_eq!(all_10_r.status, 200);
+        let all_10: SiteOfflineMembersPage = serde_json::from_slice(&all_10_r.body).expect("all_10");
+        assert_eq!(all_10.members.len(), 10);
+        assert_eq!(all_10.members[0].device_id, remaining_id, "active member sorts first");
+        assert_eq!(all_10.members[0].recovered_ms, None);
+        assert!(all_10.members[1..].iter().all(|m| m.recovered_ms == Some(t2)));
+
+        // Step 4: Simultaneous drop + recovery in the same sweep tick (monitored[1] re-drops while monitored[9]
+        // recovers) exercises the two-step `Place::SiteOfflineMember` split and `ON CONFLICT` `drop_count` bump.
+        world.wall().advance_ms(5_000);
+        let t3 = world.now_ms();
+        let (redrop_id, redrop_key) = (&monitored[1].0, &monitored[1].1);
+        flush_presence_rows(
+            world,
+            &[
+                Presence {
+                    tenant: tenant.clone(),
+                    device: redrop_id.clone(),
+                    seen_ms: t0.saturating_sub(200_000),
+                    connected: false,
+                },
+                Presence { tenant: tenant.clone(), device: remaining_id.clone(), seen_ms: t3, connected: true },
+            ],
+        )
+        .await;
+        trigger_site_offline_sweep(world).await;
+
+        let active_swap_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}/members?active_only=true"),
+                Some(&tech_s),
+                None,
+            )
+            .await;
+        assert_eq!(active_swap_r.status, 200);
+        let active_swap: SiteOfflineMembersPage = serde_json::from_slice(&active_swap_r.body).expect("active_swap");
+        assert_eq!(active_swap.members.len(), 1);
+        assert_eq!(active_swap.members[0].device_id, *redrop_id);
+        assert_eq!(active_swap.members[0].drop_count, 2, "re-drop inside open incident increments drop_count");
+        assert_eq!(active_swap.members[0].recovered_ms, None);
+
+        // Step 5: Restore the 10th (last remaining) offline device via a REAL agent WebSocket reconnect +
+        // Heartbeat -> PresenceTracker::flush -> SiteOfflineSweeper -> incident resolves cleanly!
+        world.wall().advance_ms(5_000);
+        let t4 = world.now_ms();
+        let mut ws = TestWsClient::connect(world.server.running.agent, CLIENT, SUBPROTOCOL_V1).await;
+        let _welcome = ws.authenticate(redrop_id, redrop_key, t4).await;
+        ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
+        ws.send_agent_frame(2, None, AgentFrame::Heartbeat(sample_heartbeat(t4))).await;
+        assert!(matches!(ws.recv_server_frame().await.frame, ServerFrame::HeartbeatAck(_)));
+        let flush_rep = world
+            .state()
+            .0
+            .presence
+            .flush_once(&world.db, world.state().0.clock.monotonic_ms())
+            .await
+            .expect("presence flush after reconnect");
+        assert!(flush_rep.updated >= 1);
+
+        trigger_site_offline_sweep(world).await;
+
+        let det_res_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}"), Some(&tech_s), None)
+            .await;
+        assert_eq!(det_res_r.status, 200, "{}", det_res_r.text());
+        let det_res: AlertDetailResponse = serde_json::from_slice(&det_res_r.body).expect("det_res");
+        assert_eq!(det_res.alert.state, AlertState::Resolved, "restoring 10th device must resolve the site incident");
+        assert_eq!(det_res.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+        assert_eq!(det_res.alert.offline_member_count, 0);
+        assert_eq!(det_res.events[0].event_kind, AlertEventKind::Recovered);
+        assert!(det_res.events[0].notify_eligible, "recovery past 60 s coalescing window schedules recovery notice");
+
+        let active_0_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}/members?active_only=true"),
+                Some(&tech_s),
+                None,
+            )
+            .await;
+        assert_eq!(active_0_r.status, 200);
+        let active_0: SiteOfflineMembersPage = serde_json::from_slice(&active_0_r.body).expect("active_0");
+        assert!(active_0.members.is_empty());
+
+        let all_final_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{expected_alert_id}/members"), Some(&tech_s), None)
+            .await;
+        assert_eq!(all_final_r.status, 200);
+        let all_final: SiteOfflineMembersPage = serde_json::from_slice(&all_final_r.body).expect("all_final");
+        assert_eq!(all_final.members.len(), 10);
+        assert!(all_final.members.iter().all(|m| m.recovered_ms.is_some()));
+
+        // Verify `AL-17.3`: `device_offline` monitor_states keeps `stale_due_at = NULL` (never marked stale).
+        {
+            let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock");
+            let rec = tx.lock_monitor_state_by_key(&expected_dedup).await.expect("lock ms").expect("ms");
+            assert_eq!(rec.phase, MonitorPhase::Healthy);
+            assert_eq!(rec.stale_due_at_ms, None);
+            let _ = tx.rollback().await;
+        }
+
+        drop(ws);
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn al_17_mt_132_site_offline_exact_threshold_boundaries_coalesced_away_multi_tenant_revoke_move_and_candidate_isolation()
+ {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        // Start wall clock 180 s behind real time so the 4 sign-ins (+30 s each = +120 s) stay <= real PG `now()`,
+        // allowing us to align `t_now` monotonically with real PG `now()` while keeping `sa_fresh` step-up < 5 min.
+        world.wall().set_ms(crate::entropy::Clock::unix_ms().saturating_sub(180_000));
+
+        let admin = world.operator("so-bound-sa", true).await;
+        let ta_x = world.operator("so-bound-tax", false).await;
+        let ta_y = world.operator("so-bound-tay", false).await;
+        let sa_s = world.session(&admin).await;
+
+        let tenant_x = world.tenant(&sa_s, "Boundary Tenant X").await;
+        let tenant_y = world.tenant(&sa_s, "Boundary Tenant Y").await;
+        let tenant_arch = world.tenant(&sa_s, "Archived Offline Tenant").await;
+        world.give(&tenant_x, &admin, &ta_x, Role::TenantAdmin).await;
+        world.give(&tenant_y, &admin, &ta_y, Role::TenantAdmin).await;
+
+        let site_below = create_site(world, &sa_s, &tenant_x, "Site 179999ms").await;
+        let site_exact = create_site(world, &sa_s, &tenant_x, "Site 180000ms").await;
+        let site_above = create_site(world, &sa_s, &tenant_x, "Site 180001ms").await;
+        let site_revoke = create_site(world, &sa_s, &tenant_x, "Site Revoke").await;
+        let site_move_from = create_site(world, &sa_s, &tenant_x, "Site Move From").await;
+        let site_move_to = create_site(world, &sa_s, &tenant_x, "Site Move To").await;
+        let site_y = create_site(world, &sa_s, &tenant_y, "Tenant Y HQ").await;
+        let site_arch = create_site(world, &sa_s, &tenant_arch, "Archived Site").await;
+
+        let dev_below =
+            enroll_devices_in_site(world, &sa_s, &tenant_x, &site_below.id, 1, 0x80).await.pop().expect("d").0;
+        let dev_exact =
+            enroll_devices_in_site(world, &sa_s, &tenant_x, &site_exact.id, 1, 0x81).await.pop().expect("d").0;
+        let dev_above =
+            enroll_devices_in_site(world, &sa_s, &tenant_x, &site_above.id, 1, 0x82).await.pop().expect("d").0;
+        let dev_revoke =
+            enroll_devices_in_site(world, &sa_s, &tenant_x, &site_revoke.id, 1, 0x83).await.pop().expect("d").0;
+        let dev_move =
+            enroll_devices_in_site(world, &sa_s, &tenant_x, &site_move_from.id, 1, 0x84).await.pop().expect("d").0;
+        let dev_y = enroll_devices_in_site(world, &sa_s, &tenant_y, &site_y.id, 1, 0x85).await.pop().expect("d").0;
+        let dev_arch =
+            enroll_devices_in_site(world, &sa_s, &tenant_arch, &site_arch.id, 1, 0x86).await.pop().expect("d").0;
+
+        let ta_x_s = world.session(&ta_x).await;
+        let ta_y_s = world.session(&ta_y).await;
+        let sa_fresh = world.session(&admin).await;
+
+        // Align stopped server wall clock with real time and wait 5 ms so PostgreSQL `now() >= t_now`.
+        let t_now = crate::entropy::Clock::unix_ms();
+        world.wall().set_ms(t_now);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        flush_presence_rows(
+            world,
+            &[
+                Presence {
+                    tenant: tenant_x.clone(),
+                    device: dev_below.clone(),
+                    seen_ms: t_now.saturating_sub(179_999),
+                    connected: false,
+                },
+                Presence {
+                    tenant: tenant_x.clone(),
+                    device: dev_exact.clone(),
+                    seen_ms: t_now.saturating_sub(180_000),
+                    connected: false,
+                },
+                Presence {
+                    tenant: tenant_x.clone(),
+                    device: dev_above.clone(),
+                    seen_ms: t_now.saturating_sub(180_001),
+                    connected: false,
+                },
+                Presence {
+                    tenant: tenant_x.clone(),
+                    device: dev_revoke.clone(),
+                    seen_ms: t_now.saturating_sub(200_000),
+                    connected: false,
+                },
+                Presence {
+                    tenant: tenant_x.clone(),
+                    device: dev_move.clone(),
+                    seen_ms: t_now.saturating_sub(200_000),
+                    connected: false,
+                },
+                Presence {
+                    tenant: tenant_y.clone(),
+                    device: dev_y.clone(),
+                    seen_ms: t_now.saturating_sub(180_000),
+                    connected: false,
+                },
+                Presence {
+                    tenant: tenant_arch.clone(),
+                    device: dev_arch.clone(),
+                    seen_ms: t_now.saturating_sub(200_000),
+                    connected: false,
+                },
+            ],
+        )
+        .await;
+
+        let arch_r =
+            world.call("POST", &format!("/api/v1/tenants/{tenant_arch}/archive"), Some(&sa_fresh), Some("{}")).await;
+        assert_eq!(arch_r.status, 200, "archive tenant_arch: {}", arch_r.text());
+
+        // 1. Exact threshold ±1 ms (`179_999` online, `180_000` offline, `180_001` offline) + multi-tenant isolation.
+        trigger_site_offline_sweep(world).await;
+
+        let x_below_r = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant_x}/alerts?site_id={}&kind=device_offline", site_below.id),
+                Some(&ta_x_s),
+                None,
+            )
+            .await;
+        assert_eq!(x_below_r.status, 200);
+        let x_below: AlertListResponse = serde_json::from_slice(&x_below_r.body).expect("x_below");
+        assert!(x_below.alerts.is_empty(), "179_999 ms elapsed must remain online (0 alerts)");
+
+        let alert_exact_id = alert_incident_id(&tenant_x, &format!("device_offline:site:{}", site_exact.id), 1);
+        let alert_above_id = alert_incident_id(&tenant_x, &format!("device_offline:site:{}", site_above.id), 1);
+        let alert_revoke_id = alert_incident_id(&tenant_x, &format!("device_offline:site:{}", site_revoke.id), 1);
+        let alert_move_id = alert_incident_id(&tenant_x, &format!("device_offline:site:{}", site_move_from.id), 1);
+        let alert_y_id = alert_incident_id(&tenant_y, &format!("device_offline:site:{}", site_y.id), 1);
+
+        for (label, tid, aid, cookie) in [
+            ("180_000 ms exact", &tenant_x, &alert_exact_id, &ta_x_s),
+            ("180_001 ms above", &tenant_x, &alert_above_id, &ta_x_s),
+            ("revoke site", &tenant_x, &alert_revoke_id, &ta_x_s),
+            ("move site", &tenant_x, &alert_move_id, &ta_x_s),
+            ("tenant Y simultaneous", &tenant_y, &alert_y_id, &ta_y_s),
+        ] {
+            let r = world.call("GET", &format!("/api/v1/tenants/{tid}/alerts/{aid}"), Some(cookie), None).await;
+            assert_eq!(r.status, 200, "{label}: {}", r.text());
+            let det: AlertDetailResponse = serde_json::from_slice(&r.body).expect("det");
+            assert_eq!(det.alert.state, AlertState::Open, "{label}");
+            assert_eq!(det.alert.offline_member_count, 1, "{label}");
+            assert_observation_only_wording(&det.alert.title, &det.detail);
+        }
+
+        // Archived tenant must have ZERO alerts created by the sweep.
+        let arch_list_r =
+            world.call("GET", &format!("/api/v1/tenants/{tenant_arch}/alerts"), Some(&sa_fresh), None).await;
+        assert_eq!(arch_list_r.status, 200);
+        let arch_list: AlertListResponse = serde_json::from_slice(&arch_list_r.body).expect("arch_list");
+        assert!(arch_list.alerts.is_empty(), "archived tenant must not receive device_offline alerts");
+
+        // Multi-tenant isolation: Tenant X and Tenant Y received strictly distinct incidents and cannot see each other.
+        assert_ne!(alert_exact_id, alert_y_id);
+        let x_fleet_r = world.call("GET", "/api/v1/fleet/alerts?kind=device_offline", Some(&ta_x_s), None).await;
+        assert_eq!(x_fleet_r.status, 200);
+        let x_fleet: AlertListResponse = serde_json::from_slice(&x_fleet_r.body).expect("x_fleet");
+        assert_eq!(x_fleet.alerts.len(), 4);
+        assert!(x_fleet.alerts.iter().all(|a| a.tenant_id == tenant_x));
+
+        let y_fleet_r = world.call("GET", "/api/v1/fleet/alerts?kind=device_offline", Some(&ta_y_s), None).await;
+        assert_eq!(y_fleet_r.status, 200);
+        let y_fleet: AlertListResponse = serde_json::from_slice(&y_fleet_r.body).expect("y_fleet");
+        assert_eq!(y_fleet.alerts.len(), 1);
+        assert_eq!(y_fleet.alerts[0].id, alert_y_id);
+        assert_eq!(y_fleet.alerts[0].tenant_id, tenant_y);
+
+        let x_reads_y = world
+            .call("GET", &format!("/api/v1/tenants/{tenant_y}/alerts/{alert_y_id}/members"), Some(&ta_x_s), None)
+            .await;
+        assert_eq!((x_reads_y.status, error_code(&x_reads_y).as_str()), (404, "not_found"));
+        let y_reads_x = world
+            .call("GET", &format!("/api/v1/tenants/{tenant_x}/alerts/{alert_exact_id}/members"), Some(&ta_y_s), None)
+            .await;
+        assert_eq!((y_reads_x.status, error_code(&y_reads_x).as_str()), (404, "not_found"));
+
+        // 2. Exact 60 s coalescing window ±1 ms (`59_999 ms` coalesced-away vs `60_000 ms` notified, `AL-17.2`).
+        world.wall().advance_ms(59_999);
+        let t_59999 = world.now_ms();
+        flush_presence_rows(
+            world,
+            &[Presence { tenant: tenant_x.clone(), device: dev_exact.clone(), seen_ms: t_59999, connected: true }],
+        )
+        .await;
+        trigger_site_offline_sweep(world).await;
+
+        let det_coalesced_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant_x}/alerts/{alert_exact_id}"), Some(&ta_x_s), None)
+            .await;
+        assert_eq!(det_coalesced_r.status, 200);
+        let det_coalesced: AlertDetailResponse = serde_json::from_slice(&det_coalesced_r.body).expect("det_coalesced");
+        assert_eq!(det_coalesced.alert.state, AlertState::Resolved);
+        assert_eq!(det_coalesced.events[0].event_kind, AlertEventKind::Recovered);
+        assert!(
+            !det_coalesced.events[0].notify_eligible && det_coalesced.events[0].suppressed,
+            "recovery at 59_999 ms (inside 60 s hold) must be coalesced away"
+        );
+        // Verify `x_due_alert_delivery` never claims the coalesced-away alert.
+        let due_after_coalesce = cross_tenant::due_alert_delivery(&world.db, 10).await.expect("due_alert_delivery");
+        assert!(!due_after_coalesce.iter().any(|c| c.id == alert_exact_id));
+
+        // 1 ms later (exact `t_now + 60_000`): recovery is NOT coalesced away (`notify_eligible = true`).
+        world.wall().advance_ms(1);
+        let t_60000 = world.now_ms();
+        flush_presence_rows(
+            world,
+            &[Presence { tenant: tenant_x.clone(), device: dev_above.clone(), seen_ms: t_60000, connected: true }],
+        )
+        .await;
+        trigger_site_offline_sweep(world).await;
+
+        let det_notified_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant_x}/alerts/{alert_above_id}"), Some(&ta_x_s), None)
+            .await;
+        assert_eq!(det_notified_r.status, 200);
+        let det_notified: AlertDetailResponse = serde_json::from_slice(&det_notified_r.body).expect("det_notified");
+        assert_eq!(det_notified.alert.state, AlertState::Resolved);
+        assert_eq!(det_notified.events[0].event_kind, AlertEventKind::Recovered);
+        assert!(
+            det_notified.events[0].notify_eligible && !det_notified.events[0].suppressed,
+            "recovery at exact 60_000 ms must schedule recovery notice"
+        );
+
+        // 3. Revoking or moving the last offline device at a site automatically wakes `SiteOfflineSweeper` and
+        //    resolves the site incident (`AL-17.2`, `MT-131.4`).
+        let sweeps_before_revoke = world.state().0.site_offline.sweeps_completed();
+        let rev_r = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant_x}/devices/{dev_revoke}/revoke"),
+                Some(&sa_fresh),
+                Some("{}"),
+            )
+            .await;
+        assert_eq!(rev_r.status, 200, "revoke dev_revoke: {}", rev_r.text());
+        until("post-revoke site offline sweep", || {
+            world.state().0.site_offline.sweeps_completed() > sweeps_before_revoke
+        })
+        .await;
+        let det_rev_r = world
+            .call("GET", &format!("/api/v1/tenants/{tenant_x}/alerts/{alert_revoke_id}"), Some(&ta_x_s), None)
+            .await;
+        assert_eq!(det_rev_r.status, 200);
+        let det_rev: AlertDetailResponse = serde_json::from_slice(&det_rev_r.body).expect("det_rev");
+        assert_eq!(
+            det_rev.alert.state,
+            AlertState::Resolved,
+            "revoking last offline device must resolve site incident"
+        );
+
+        let sweeps_before_move = world.state().0.site_offline.sweeps_completed();
+        let move_r = world
+            .call(
+                "PUT",
+                &format!("/api/v1/tenants/{tenant_x}/devices/{dev_move}/placement"),
+                Some(&sa_fresh),
+                Some(
+                    &sjson!({
+                        "site_id": site_move_to.id.as_str(),
+                        "ring": "standard",
+                        "tag_ids": [],
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(move_r.status, 200, "move dev_move: {}", move_r.text());
+        until("post-move site offline sweep", || world.state().0.site_offline.sweeps_completed() > sweeps_before_move)
+            .await;
+        let det_move_r =
+            world.call("GET", &format!("/api/v1/tenants/{tenant_x}/alerts/{alert_move_id}"), Some(&ta_x_s), None).await;
+        assert_eq!(det_move_r.status, 200);
+        let det_move: AlertDetailResponse = serde_json::from_slice(&det_move_r.body).expect("det_move");
+        assert_eq!(
+            det_move.alert.state,
+            AlertState::Resolved,
+            "moving last offline device must resolve old site incident"
+        );
+
+        // 4. Candidate mode (`ServerMode::Candidate`, `TM-56`) NEVER runs `SiteOfflineSweeper`.
+        let cand_cfg = config(&world.database.web_url(), 1);
+        let (cand_log, _) = Log::captured();
+        let cand_bounds = Bounds { site_offline_sweep_interval: Duration::from_millis(20), ..quick_bounds() };
+        let cand = start_candidate(&cand_cfg, cand_bounds, cand_log).await.expect("candidate starts");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(cand.state.0.site_offline.sweeps_completed(), 0, "candidate mode must not run site offline sweep");
+        assert!(cand.stop().await);
+
         owned.stop().await;
     });
 }

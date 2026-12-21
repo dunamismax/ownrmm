@@ -1,6 +1,6 @@
-//! Shared monitor evaluation helper and cross-tenant stale-monitor expiry worker (`P2.6c`;
-//! `docs/spec/alerting.md`, `AL-1` to `AL-9`, `AL-18`; `docs/spec/multi-tenancy.md`, `MT-41`, `MT-93`,
-//! `MT-95`, `MT-130` to `MT-132`).
+//! Shared monitor evaluation helper and cross-tenant background alert workers (`P2.6c`;
+//! `docs/spec/alerting.md`, `AL-1` to `AL-9`, `AL-17`, `AL-18`; `docs/spec/multi-tenancy.md`, `MT-41`,
+//! `MT-93`, `MT-95`, `MT-130` to `MT-132`).
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
 //!   and `ownrmm_db` inside strict `MT-131` lock order (`Tenant (8, S) -> [Device (11)] -> MonitorState (13, E) -> Alert (13, E)`).
@@ -8,8 +8,13 @@
 //!   `TM-56`), draining `app.x_due_stale_monitors(limit)` on one pool connection at a time (`MT-23`, `Q-15`)
 //!   so stale partial debounces reset to `healthy` and silent active incidents are marked `observation_stale = true`
 //!   without ever falsely resolving (`AL-8`, `Q-50`).
+//! - [`SiteOfflineSweeper`] runs sequentially in `ServerMode::Active` only (never in `ServerMode::Candidate`,
+//!   `TM-56`), draining `app.x_due_offline_sites(limit)` on one pool connection at a time (`MT-23`, `Q-15`)
+//!   under `MT-131.3` lock order (`Tenant (8, S) -> Site (13, E, FOR NO KEY UPDATE) -> MonitorState (13, E) -> Alert (13, E) -> SiteOfflineMember (13, E)`)
+//!   to group simultaneous device-offline drops per `(tenant_id, site_id)` with a 60-second coalescing hold
+//!   window and strictly observation-only wording (`AL-17`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(test)]
 use std::future::Future;
@@ -21,11 +26,13 @@ use std::time::Duration;
 
 use ownrmm_db::cross_tenant::{self, Claimed};
 use ownrmm_db::{
-    AlertEventWrite, AlertTransitionWrite, Hold, MonitorStateRecord, MonitorStateWrite, TenantScope, TenantTx,
+    AlertEventWrite, AlertTransitionWrite, Hold, MonitorStateRecord, MonitorStateWrite, SiteOfflineMemberUpsert,
+    TenantScope, TenantTx,
 };
 use ownrmm_policy::monitor::{
     AlertMutation, EvalOutcome, MonitorConfigError, MonitorEval, MonitorObservation, MonitorPolicyConfig,
-    MonitorSnapshot, PlannedAlertEvent, evaluate_monitor, expire_stale_monitor,
+    MonitorSnapshot, PlannedAlertEvent, SiteOfflineConfig, SiteOfflineDeviceInput, evaluate_monitor,
+    evaluate_site_offline, expire_stale_monitor,
 };
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
 use ownrmm_proto::encoding::Id;
@@ -49,6 +56,15 @@ pub const DEFAULT_STALE_MONITOR_BATCH_LIMIT: u32 = 100;
 
 /// Default maximum `app.x_due_stale_monitors` batches drained per pass before yielding (`Q-106`: 25).
 pub const DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS: usize = 25;
+
+/// Default periodic sweep cadence for `app.x_due_offline_sites` (`AL-17`, `MT-132.2`, `Q-107`: 15 seconds).
+pub const DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default batch size claimed per `app.x_due_offline_sites` call (`MT-132.2`, `Q-107`: 100, clamped `1..=500`).
+pub const DEFAULT_SITE_OFFLINE_BATCH_LIMIT: u32 = 100;
+
+/// Default maximum `app.x_due_offline_sites` batches drained per pass before yielding (`Q-107`: 25).
+pub const DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS: usize = 25;
 
 /// Test-only async hook invoked inside [`evaluate_and_commit_monitor`] right before `tx.commit().await`
 /// so real-socket tests can deterministically hold `Place::Alert` while racing `POST .../acknowledge` (`AL-9`).
@@ -849,5 +865,578 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
                 backoff = backoff.saturating_mul(2).min(max_backoff);
             }
         }
+    }
+}
+
+// =========================================================================================================
+// Site-grouped `device_offline` worker (`AL-17`, `MT-131.3`, `MT-132.2`, `Q-107`)
+// =========================================================================================================
+
+/// Summary of one [`run_site_offline_sweep_once`] pass (`AL-17`, `MT-132.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SiteOfflineSweepReport {
+    /// Total `(tenant_id, site_id)` rows claimed from `app.x_due_offline_sites`.
+    pub claimed: u64,
+    /// Sites whose incident or offline membership state transitioned.
+    pub updated: u64,
+    /// Subset of `updated` where a site incident opened or reopened.
+    pub opened: u64,
+    /// Subset of `updated` where a site incident resolved.
+    pub resolved: u64,
+    /// Sites claimed by PostgreSQL `now()` where Rust `wall` saw no state change (5 s clock-skew backoff).
+    pub not_due: u64,
+    /// Sites skipped because the tenant was archived or the site vanished before locking.
+    pub skipped_inactive: u64,
+    /// Per-site database, entropy, or encoding errors.
+    pub errors: u64,
+    /// `true` if shutdown was signaled before the pass drained every batch.
+    pub stopped: bool,
+    /// `true` if the pass stopped at `Bounds::site_offline_max_batches_per_pass` with a full last batch.
+    pub truncated: bool,
+}
+
+/// Process-wide coordinator for the `app.x_due_offline_sites` background worker (`AL-17`, `MT-132.2`).
+pub struct SiteOfflineSweeper {
+    sweep_notify: Notify,
+    sweeps_completed: AtomicU64,
+}
+
+impl fmt::Debug for SiteOfflineSweeper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SiteOfflineSweeper")
+            .field("sweeps_completed", &self.sweeps_completed.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SiteOfflineSweeper {
+    /// Creates initial site-offline sweeper coordination state.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { sweep_notify: Notify::new(), sweeps_completed: AtomicU64::new(0) })
+    }
+
+    /// Requests an immediate site-offline sweep pass. Non-blocking and non-losing.
+    pub fn request_sweep(&self) {
+        self.sweep_notify.notify_one();
+    }
+
+    /// Number of completed site-offline sweep passes since process start.
+    #[must_use]
+    pub fn sweeps_completed(&self) -> u64 {
+        self.sweeps_completed.load(Ordering::Acquire)
+    }
+}
+
+enum SiteOfflineStep {
+    Updated { opened: bool, resolved: bool },
+    NotDue,
+    SkippedInactive,
+    Error,
+}
+
+enum SiteOfflineAttempt {
+    Done(SiteOfflineStep),
+    NeedsSecondPassAfterRecovery,
+}
+
+/// Reads the canonical `"first_offline_at_ms"` integer field from `monitor_states.last_detail` so active
+/// site-offline incidents preserve their initial outage timestamp across membership updates (`AL-17.4`).
+fn extract_first_offline_at_ms(last_detail_json: &str) -> Option<u64> {
+    let parsed = json::parse(last_detail_json.as_bytes(), 262_144).ok()?;
+    let Value::Object(map) = parsed else {
+        return None;
+    };
+    let Value::Int(ts) = map.get("first_offline_at_ms")? else {
+        return None;
+    };
+    u64::try_from(*ts).ok()
+}
+
+fn detail_json_for_site_offline(mutation: &AlertMutation, fallback: &str) -> Result<String, MonitorWorkerError> {
+    match mutation {
+        AlertMutation::Open { detail, .. }
+        | AlertMutation::Reopen { detail, .. }
+        | AlertMutation::UpdateActive { detail: Some(detail), .. } => canonical_object_json(detail),
+        AlertMutation::None | AlertMutation::UpdateActive { detail: None, .. } | AlertMutation::Resolve { .. } => {
+            Ok(fallback.to_owned())
+        }
+    }
+}
+
+/// Executes one site-offline reconciliation transaction obeying `MT-131.3` lock order:
+/// `Tenant (8, S) -> Site (13, E, FOR NO KEY UPDATE) -> MonitorState (13, E) -> Alert (13, E) -> SiteOfflineMember (13, E)`.
+///
+/// When both newly offline and newly recovered devices appear in the same tick, commits recovery membership
+/// closure in a first short transaction (holding a 5 s temporary site lease) and returns
+/// [`SiteOfflineAttempt::NeedsSecondPassAfterRecovery`] so the caller immediately runs a second transaction
+/// for the upsert and alert transition without taking `Place::SiteOfflineMember` batch locks twice in one tx.
+#[expect(clippy::too_many_lines, reason = "single MT-131.3 lock-ordered reconciliation transaction")]
+async fn reconcile_one_offline_site_once(
+    state: &Shared,
+    claimed: &Claimed,
+    config: &SiteOfflineConfig,
+) -> SiteOfflineAttempt {
+    let Ok(scope) = TenantScope::for_claimed(claimed) else {
+        return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+    };
+    let Ok(mut tx) = scope.begin(&state.db).await else {
+        state.log.warn("site_offline_sweep_failed", &[("stage", Logged::Text("begin"))]);
+        return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+    };
+
+    // Place 8 (Tenant, Hold::Shared): skip archived or deleted tenants (`MT-7`, `MT-131.3`).
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true) | None) => {
+            let _ = tx.rollback().await;
+            return SiteOfflineAttempt::Done(SiteOfflineStep::SkippedInactive);
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    }
+
+    // Place 13 (Site, Hold::Exclusive, FOR NO KEY UPDATE): clear `site_offline_lease_until = NULL` so the
+    // 60 s coalescing window stays responsive; if Rust `wall` sees no work or flapping-with-zero-members
+    // keeps SQL Condition 3a true, we set a 5 s backoff before commit without strengthening the lock (`MT-131.3`).
+    match tx.lock_site_for_offline_check(&claimed.id, None).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.rollback().await;
+            return SiteOfflineAttempt::Done(SiteOfflineStep::SkippedInactive);
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    }
+
+    let (device_rows, active_member_vec) = match tx.list_site_devices_for_offline(&claimed.id).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    };
+    let device_inputs: Vec<SiteOfflineDeviceInput> = device_rows
+        .into_iter()
+        .map(|row| SiteOfflineDeviceInput {
+            device_id: row.device_id,
+            last_seen_at_ms: row.last_seen_ms,
+            revoked: row.revoked,
+            // P2.6f adds `agent_removed` as its own separate incident kind (`AL-17.1`, `AL-21`).
+            agent_removed: false,
+        })
+        .collect();
+    let active_members: BTreeSet<Id> = active_member_vec.into_iter().collect();
+
+    let dedup_key = format!("device_offline:site:{}", claimed.id);
+    // Place 13 (MonitorState, Hold::Exclusive, FOR NO KEY UPDATE).
+    let existing_record = match tx.lock_monitor_state_by_key(&dedup_key).await {
+        Ok(row) => row,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    };
+
+    let snapshot = existing_record.as_ref().map_or_else(MonitorSnapshot::new, snapshot_from_record);
+    let first_offline_at_ms = if snapshot.alert_id.is_some() {
+        existing_record.as_ref().and_then(|r| extract_first_offline_at_ms(&r.last_detail_json))
+    } else {
+        None
+    };
+    let now_ms = state.wall.now_ms();
+
+    let site_eval = match evaluate_site_offline(
+        scope.tenant(),
+        &claimed.id,
+        config,
+        &snapshot,
+        &device_inputs,
+        &active_members,
+        first_offline_at_ms,
+        now_ms,
+    ) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("stage", Logged::Text("config"))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    };
+
+    let membership_changed = !site_eval.newly_offline.is_empty() || !site_eval.newly_recovered.is_empty();
+    let state_changed = site_eval.eval.next.phase != snapshot.phase
+        || site_eval.eval.next.flapping != snapshot.flapping
+        || site_eval.eval.next.alert_id != snapshot.alert_id
+        || site_eval.eval.next.flap_stable_since_ms != snapshot.flap_stable_since_ms
+        || !site_eval.eval.events.is_empty();
+    let has_work = site_eval.eval.outcome == EvalOutcome::Applied && (membership_changed || state_changed);
+
+    if !has_work {
+        // PostgreSQL `now()` was ahead of Rust `wall`, or a flapping-healthy site is waiting for `flap_clear_ms`;
+        // apply a 5 s backoff lease on the already-locked `Site` row so the sweeper does not tight-loop (`MT-131.3`).
+        let backoff_until = now_ms.saturating_add(CLOCK_SKEW_LEASE_BACKOFF_MS);
+        if let Err(error) = tx.lock_site_for_offline_check(&claimed.id, Some(backoff_until)).await {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+        if let Err(error) = tx.commit().await {
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+        return SiteOfflineAttempt::Done(SiteOfflineStep::NotDue);
+    }
+
+    // Simultaneous drop + recovery in the same tick: close recovered members in tx 1 under a short 5 s lease
+    // (taking `Place::SiteOfflineMember` batch once), then immediately run tx 2 for the upsert + alert transition.
+    if !site_eval.newly_offline.is_empty()
+        && !site_eval.newly_recovered.is_empty()
+        && let Some(target_alert) = snapshot.alert_id.as_ref().or(snapshot.last_resolved_alert_id.as_ref())
+    {
+        let temp_lease = now_ms.saturating_add(CLOCK_SKEW_LEASE_BACKOFF_MS);
+        if let Err(error) = tx.lock_site_for_offline_check(&claimed.id, Some(temp_lease)).await {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+        if let Err(error) =
+            tx.mark_site_offline_members_recovered(target_alert, &site_eval.newly_recovered, now_ms).await
+        {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+        if let Err(error) = tx.commit().await {
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+        return SiteOfflineAttempt::NeedsSecondPassAfterRecovery;
+    }
+
+    // Ensure `MonitorState` row exists and is locked at Place 13 strictly before `Place::Alert` (`MT-131.3`).
+    let record = match existing_record {
+        Some(row) => row,
+        None => {
+            let Ok(seed_id) = new_id() else {
+                let _ = tx.rollback().await;
+                state.log.warn("site_offline_sweep_failed", &[("stage", Logged::Text("entropy"))]);
+                return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+            };
+            match tx
+                .ensure_and_lock_monitor_state(
+                    &seed_id,
+                    None,
+                    Some(&claimed.id),
+                    MonitorKind::DeviceOffline.as_str(),
+                    &dedup_key,
+                    now_ms,
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    state
+                        .log
+                        .warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+                    return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+                }
+            }
+        }
+    };
+
+    let event_writes = match event_writes_from_planned(&site_eval.eval.events, &MonitorEventActor::System) {
+        Ok(events) => events,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("stage", Logged::Text("encode_events"))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    };
+
+    let opened = matches!(site_eval.eval.alert_mutation, AlertMutation::Open { .. } | AlertMutation::Reopen { .. });
+    let resolved = matches!(site_eval.eval.alert_mutation, AlertMutation::Resolve { .. });
+
+    // Place 13 (Alert, Hold::Exclusive, FOR NO KEY UPDATE).
+    let transition = match transition_from_mutation(
+        &site_eval.eval.alert_mutation,
+        None,
+        Some(&claimed.id),
+        MonitorKind::DeviceOffline.as_str(),
+        &dedup_key,
+    ) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("stage", Logged::Text("encode_transition"))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    };
+    if let Some(transition) = transition
+        && let Err(error) = tx.apply_alert_transition(&transition, &event_writes, now_ms).await
+    {
+        let _ = tx.rollback().await;
+        state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+        return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+    }
+
+    // Place 13 (SiteOfflineMember, Hold::Exclusive batch — strictly after Alert, at most one batch call per tx).
+    if !site_eval.newly_offline.is_empty()
+        && let Some(alert_id) = site_eval.eval.next.alert_id.as_ref()
+    {
+        let mut upserts = Vec::with_capacity(site_eval.newly_offline.len());
+        for (device_id, last_seen_ms) in &site_eval.newly_offline {
+            let Ok(row_id) = new_id() else {
+                let _ = tx.rollback().await;
+                state.log.warn("site_offline_sweep_failed", &[("stage", Logged::Text("entropy"))]);
+                return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+            };
+            upserts.push(SiteOfflineMemberUpsert { row_id, device_id: device_id.clone(), last_seen_ms: *last_seen_ms });
+        }
+        if let Err(error) = tx.upsert_site_offline_members(alert_id, &claimed.id, &upserts, now_ms).await {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    } else if !site_eval.newly_recovered.is_empty()
+        && let Some(target_alert) = site_eval
+            .eval
+            .next
+            .alert_id
+            .as_ref()
+            .or(record.alert_id.as_ref())
+            .or(record.last_resolved_alert_id.as_ref())
+        && let Err(error) =
+            tx.mark_site_offline_members_recovered(target_alert, &site_eval.newly_recovered, now_ms).await
+    {
+        let _ = tx.rollback().await;
+        state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+        return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+    }
+
+    // Persist already-locked `monitor_states` row with `stale_due_at_ms = None` (`AL-17.3`: `device_offline` is
+    // server-driven via `x_due_offline_sites` and is never marked observation-stale by `x_due_stale_monitors`).
+    let mut next_snapshot = site_eval.eval.next;
+    next_snapshot.stale_due_at_ms = None;
+    let last_detail_json = match detail_json_for_site_offline(&site_eval.eval.alert_mutation, &record.last_detail_json)
+    {
+        Ok(raw) => raw,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("stage", Logged::Text("encode_detail"))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    };
+    let state_write =
+        write_from_snapshot(&record, &next_snapshot, None, Some(claimed.id.clone()), last_detail_json, None, now_ms);
+    if let Err(error) = tx.save_monitor_state(&state_write, true).await {
+        let _ = tx.rollback().await;
+        state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+        return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+    }
+
+    // If the site is flapping with 0 active members, SQL Condition 3a (`a.state <> 'resolved' AND NOT EXISTS
+    // active members`) remains true until `flap_clear_ms`; set a 5 s backoff lease so the same sweep pass does
+    // not immediately re-claim this site in the next batch while keeping periodic checks responsive.
+    if next_snapshot.flapping && site_eval.offline_devices.is_empty() {
+        let backoff_until = now_ms.saturating_add(CLOCK_SKEW_LEASE_BACKOFF_MS);
+        if let Err(error) = tx.lock_site_for_offline_check(&claimed.id, Some(backoff_until)).await {
+            let _ = tx.rollback().await;
+            state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+        }
+    }
+
+    if let Err(error) = tx.commit().await {
+        state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+        return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+    }
+
+    SiteOfflineAttempt::Done(SiteOfflineStep::Updated { opened, resolved })
+}
+
+async fn reconcile_one_offline_site(state: &Shared, claimed: &Claimed) -> SiteOfflineStep {
+    let config = SiteOfflineConfig::default();
+    for _ in 0..2 {
+        match reconcile_one_offline_site_once(state, claimed, &config).await {
+            SiteOfflineAttempt::Done(step) => return step,
+            SiteOfflineAttempt::NeedsSecondPassAfterRecovery => {}
+        }
+    }
+    SiteOfflineStep::Updated { opened: false, resolved: false }
+}
+
+/// Runs one bounded cross-tenant site-offline sweep pass over `app.x_due_offline_sites` (`AL-17`, `MT-132.2`).
+///
+/// # Errors
+///
+/// A database error from `app.x_due_offline_sites`. Per-site errors are logged, counted in
+/// [`SiteOfflineSweepReport::errors`], and skipped so one failing site never stalls others.
+pub(crate) async fn run_site_offline_sweep_once(
+    state: &Shared,
+    stop: &watch::Receiver<bool>,
+) -> Result<SiteOfflineSweepReport, ownrmm_db::Error> {
+    let mut report = SiteOfflineSweepReport::default();
+
+    let batch_limit = state.bounds.site_offline_batch_limit.clamp(1, 500);
+    let batch_cap = usize::try_from(batch_limit).unwrap_or(100);
+    let max_batches = state.bounds.site_offline_max_batches_per_pass.max(1);
+
+    for batch_idx in 0..max_batches {
+        if *stop.borrow() {
+            report.stopped = true;
+            break;
+        }
+        let due = cross_tenant::due_offline_sites(&state.db, batch_limit).await?;
+        let batch_len = due.len();
+        report.claimed = report.claimed.saturating_add(u64::try_from(batch_len).unwrap_or(u64::MAX));
+
+        for claimed in &due {
+            if *stop.borrow() {
+                report.stopped = true;
+                break;
+            }
+            match reconcile_one_offline_site(state, claimed).await {
+                SiteOfflineStep::Updated { opened, resolved } => {
+                    report.updated = report.updated.saturating_add(1);
+                    if opened {
+                        report.opened = report.opened.saturating_add(1);
+                    }
+                    if resolved {
+                        report.resolved = report.resolved.saturating_add(1);
+                    }
+                }
+                SiteOfflineStep::NotDue => {
+                    report.not_due = report.not_due.saturating_add(1);
+                }
+                SiteOfflineStep::SkippedInactive => {
+                    report.skipped_inactive = report.skipped_inactive.saturating_add(1);
+                }
+                SiteOfflineStep::Error => {
+                    report.errors = report.errors.saturating_add(1);
+                }
+            }
+        }
+
+        if report.stopped {
+            break;
+        }
+        if batch_len < batch_cap {
+            break;
+        }
+        if batch_idx + 1 == max_batches {
+            report.truncated = true;
+        }
+    }
+
+    if report.updated > 0 || report.errors > 0 {
+        state.log.info(
+            "site_offline_sweep",
+            &[
+                ("claimed", Logged::Number(report.claimed)),
+                ("updated", Logged::Number(report.updated)),
+                ("opened", Logged::Number(report.opened)),
+                ("resolved", Logged::Number(report.resolved)),
+                ("errors", Logged::Number(report.errors)),
+            ],
+        );
+    }
+
+    if !report.stopped {
+        state.site_offline.sweeps_completed.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(report)
+}
+
+/// Runs the active server's sequential site-grouped `device_offline` loop until `stop` becomes `true`
+/// (`AL-17`, `MT-132.2`, `TM-56`).
+pub(crate) async fn run_site_offline_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
+    let shared = &state.0;
+    let initial_backoff = shared.bounds.job_listen_reconnect_initial;
+    let max_backoff = shared.bounds.site_offline_sweep_interval.max(initial_backoff);
+    let mut backoff = initial_backoff;
+    let mut next_tick = Instant::now() + shared.bounds.site_offline_sweep_interval;
+
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let sleep = tokio::time::sleep_until(next_tick);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+                continue;
+            }
+            () = shared.site_offline.sweep_notify.notified() => {}
+            () = &mut sleep => {}
+        }
+
+        if *stop.borrow() {
+            return;
+        }
+
+        let stop_for_pass = stop.clone();
+        let result = tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = run_site_offline_sweep_once(shared, &stop_for_pass) => res,
+        };
+
+        match result {
+            Ok(report) => {
+                if report.stopped || *stop.borrow() {
+                    return;
+                }
+                backoff = initial_backoff;
+                if report.truncated && report.updated > 0 && report.errors == 0 {
+                    tokio::task::yield_now().await;
+                    next_tick = Instant::now();
+                } else {
+                    next_tick = Instant::now() + shared.bounds.site_offline_sweep_interval;
+                }
+            }
+            Err(error) => {
+                shared.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+                next_tick = Instant::now() + backoff;
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn al_17_extract_first_offline_at_ms_parses_canonical_detail_and_rejects_malformed() {
+        assert_eq!(
+            extract_first_offline_at_ms(r#"{"first_offline_at_ms":1700000000000,"offline_device_count":3}"#),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(extract_first_offline_at_ms(r#"{"first_offline_at_ms":0}"#), Some(0));
+        assert_eq!(extract_first_offline_at_ms(r#"{"first_offline_at_ms":-1}"#), None);
+        assert_eq!(extract_first_offline_at_ms(r#"{"first_offline_at_ms":"123"}"#), None);
+        assert_eq!(extract_first_offline_at_ms(r#"{}"#), None);
+        assert_eq!(extract_first_offline_at_ms("not json"), None);
+        assert_eq!(extract_first_offline_at_ms("[]"), None);
     }
 }

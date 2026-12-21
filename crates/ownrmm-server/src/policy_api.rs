@@ -2015,10 +2015,15 @@ async fn try_update_device_placement(
         None => (None, None),
     };
 
+    let site_changed = placement.site_id != req.site_id;
     let channels = state.channels.clone();
+    let site_offline = state.site_offline.clone();
     change
         .commit_then(state, move || {
             wake_devices(&channels, &changed_ids);
+            if site_changed {
+                site_offline.request_sweep();
+            }
         })
         .await?;
     Ok(respond::body(

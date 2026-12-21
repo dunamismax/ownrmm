@@ -36,8 +36,9 @@ use crate::log::Log;
 use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGEST_QUEUE_MAX, MetricIngester};
 use crate::metrics_maintenance::MetricsMaintenance;
 use crate::monitor_worker::{
+    DEFAULT_SITE_OFFLINE_BATCH_LIMIT, DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS, DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL,
     DEFAULT_STALE_MONITOR_BATCH_LIMIT, DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
-    DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, StaleMonitorSweeper,
+    DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, SiteOfflineSweeper, StaleMonitorSweeper,
 };
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
@@ -416,6 +417,13 @@ pub struct Bounds {
     pub stale_monitor_batch_limit: u32,
     /// Maximum `app.x_due_stale_monitors` batches drained per pass before yielding (`Q-106`: 25).
     pub stale_monitor_max_batches_per_pass: usize,
+    /// Periodic background sweep cadence for `app.x_due_offline_sites` (`AL-17`, `MT-132.2`, `Q-107`: 15 seconds).
+    pub site_offline_sweep_interval: Duration,
+    /// Maximum `app.sites` rows claimed per `app.x_due_offline_sites` call (`MT-132.2`, `Q-107`: 100,
+    /// clamped `1..=500`).
+    pub site_offline_batch_limit: u32,
+    /// Maximum `app.x_due_offline_sites` batches drained per pass before yielding (`Q-107`: 25).
+    pub site_offline_max_batches_per_pass: usize,
 }
 
 impl Bounds {
@@ -590,6 +598,9 @@ impl Default for Bounds {
             stale_monitor_sweep_interval: DEFAULT_STALE_MONITOR_SWEEP_INTERVAL,
             stale_monitor_batch_limit: DEFAULT_STALE_MONITOR_BATCH_LIMIT,
             stale_monitor_max_batches_per_pass: DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS,
+            site_offline_sweep_interval: DEFAULT_SITE_OFFLINE_SWEEP_INTERVAL,
+            site_offline_batch_limit: DEFAULT_SITE_OFFLINE_BATCH_LIMIT,
+            site_offline_max_batches_per_pass: DEFAULT_SITE_OFFLINE_MAX_BATCHES_PER_PASS,
         }
     }
 }
@@ -670,6 +681,8 @@ pub(crate) struct Shared {
     pub(crate) metrics_ingest: Arc<MetricIngester>,
     /// Cross-tenant stale-monitor expiry sweep coordinator (`P2.6c`, `AL-8`, `MT-132.3`).
     pub(crate) stale_monitors: Arc<StaleMonitorSweeper>,
+    /// Cross-tenant site-grouped `device_offline` sweep coordinator (`P2.6c`, `AL-17`, `MT-132.2`).
+    pub(crate) site_offline: Arc<SiteOfflineSweeper>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -895,6 +908,7 @@ impl AppState {
             metrics_maintenance: MetricsMaintenance::new(),
             metrics_ingest: MetricIngester::new(bounds.metric_ingest_queue_max, bounds.metric_sample_batch_max),
             stale_monitors: StaleMonitorSweeper::new(),
+            site_offline: SiteOfflineSweeper::new(),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -1152,6 +1166,11 @@ mod tests {
         assert_eq!(bounds.stale_monitor_max_batches_per_pass, 25);
         assert!((1..=500).contains(&bounds.stale_monitor_batch_limit));
         assert!(bounds.stale_monitor_max_batches_per_pass >= 1);
+        assert_eq!(bounds.site_offline_sweep_interval, Duration::from_secs(15));
+        assert_eq!(bounds.site_offline_batch_limit, 100);
+        assert_eq!(bounds.site_offline_max_batches_per_pass, 25);
+        assert!((1..=500).contains(&bounds.site_offline_batch_limit));
+        assert!(bounds.site_offline_max_batches_per_pass >= 1);
     }
 
     #[test]

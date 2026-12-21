@@ -855,7 +855,7 @@ async fn start_with_routes_and_builtins(
     };
 
     let (scheduler_stop, scheduler_stop_seen) = watch::channel(false);
-    let mut scheduler_tasks = Vec::with_capacity(5);
+    let mut scheduler_tasks = Vec::with_capacity(6);
 
     if db_ready_at_start {
         // PR-146, PR-157: record any jobs that expired while the server was stopped BEFORE dispatching.
@@ -910,7 +910,8 @@ async fn start_with_routes_and_builtins(
     scheduler_tasks.push(tokio::spawn(scheduler::run_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(recompiler::run_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(metrics_maintenance::run_periodic(state.clone(), scheduler_stop_seen.clone())));
-    scheduler_tasks.push(tokio::spawn(monitor_worker::run_periodic(state.clone(), scheduler_stop_seen)));
+    scheduler_tasks.push(tokio::spawn(monitor_worker::run_periodic(state.clone(), scheduler_stop_seen.clone())));
+    scheduler_tasks.push(tokio::spawn(monitor_worker::run_site_offline_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
     let presence_flusher = Some(tokio::spawn(presence::run_flusher(state.clone(), presence_stop_seen.clone())));

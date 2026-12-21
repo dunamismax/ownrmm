@@ -228,8 +228,10 @@ async fn try_revoke(
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut change = cleared.tenant_change(state, Hold::Shared).await?;
     let now_ms = change.now_ms;
+    let mut newly_revoked = false;
     let detail = match change.tx.revoke_device(&device_id, now_ms).await.map_err(failed)? {
         RevokedDevice::Revoked { device, jobs_revoked } => {
+            newly_revoked = true;
             change.tx.audit(AuditRecord {
                 time_ms: now_ms,
                 actor: AuditActor::Operator(actor),
@@ -247,6 +249,7 @@ async fn try_revoke(
     };
     let channels = state.channels.clone();
     let output_hub = state.output_hub.clone();
+    let site_offline = state.site_offline.clone();
     let close_tenant = tenant_id.clone();
     let close_device = detail.summary.id.clone();
     // Run channel closure inside the commit task immediately on COMMIT so an operator disconnect mid-commit
@@ -255,6 +258,9 @@ async fn try_revoke(
         .commit_then(state, move || {
             let _ = channels.revoke_device(&close_tenant, &close_device);
             output_hub.notify_device_jobs_ended(&close_tenant, &close_device);
+            if newly_revoked {
+                site_offline.request_sweep();
+            }
         })
         .await?;
     let info = device_info(detail)?;
