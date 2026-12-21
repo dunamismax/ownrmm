@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alert_deliveries\n                     SET status = 'delivered',\n                         attempt_count = $3,\n                         next_attempt_at = NULL,\n                         lease_until = NULL,\n                         last_http_status = $4,\n                         last_error_code = NULL,\n                         last_error_summary = NULL,\n                         updated_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond',\n                         completed_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int2",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d6c9a2d05c4c648ad0a161923dfeab5f6b8a506d3a68ea0145e8c37fe5d6b5f4"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n                     SET delivery_permanent_failures = LEAST(delivery_permanent_failures::bigint + 1, 2147483647)::integer\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3bf2ea138e18b0a2f4b0557a278ec75b882acc1a10472609c0ed684bc2996da0"
+}

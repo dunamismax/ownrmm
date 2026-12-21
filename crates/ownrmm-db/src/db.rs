@@ -220,6 +220,29 @@ impl Db {
                 AND to_regprocedure('app.x_due_stale_monitors(integer)') IS NOT NULL
                 AND to_regprocedure('app.x_sa_alerts(uuid,uuid,uuid,uuid,text,text,text,text,timestamptz,uuid,integer)') IS NOT NULL
                 AND to_regprocedure('app.x_sa_alert_totals(uuid,uuid,uuid,uuid,text,text)') IS NOT NULL
+                AND to_regclass('app.alert_deliveries') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'alert_routes'
+                      AND a.attname = 'last_delivery_status' AND NOT a.attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'alert_routes'
+                      AND a.attname = 'permanent_failure_count' AND NOT a.attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'alerts'
+                      AND a.attname = 'delivery_permanent_failures' AND NOT a.attisdropped
+                )
+                AND to_regprocedure('app.x_due_alert_delivery_attempts(integer)') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

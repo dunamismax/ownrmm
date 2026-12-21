@@ -19,6 +19,12 @@ const EVENT_ID_TAG: &[u8] = b"ownrmm.v1.alert_event\0";
 /// Domain separation prefix for bounded `dedup_key` discriminator hashes (`AL-3`).
 const DEDUP_KEY_TAG: &[u8] = b"ownrmm.v1.alert_key\0";
 
+/// Domain separation prefix for deterministic alert delivery identifiers (`AL-29`).
+const DELIVERY_ID_TAG: &[u8] = b"ownrmm.v1.alert_delivery\0";
+
+/// Domain separation prefix for deterministic alert delivery retry jitter (`AL-29.4`).
+const DELIVERY_JITTER_TAG: &[u8] = b"ownrmm.v1.delivery_jitter\0";
+
 /// Maximum UTF-8 byte length of an operator acknowledgement note (`AL-9`, `MT-130`).
 pub const ACK_NOTE_MAX_BYTES: usize = 512;
 
@@ -71,6 +77,121 @@ impl AlertSeverity {
             "critical" => Some(Self::Critical),
             _ => None,
         }
+    }
+
+    /// Explicit integer severity rank (`info = 0 < warning = 1 < high = 2 < critical = 3`, `AL-29.2`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Info => 0,
+            Self::Warning => 1,
+            Self::High => 2,
+            Self::Critical => 3,
+        }
+    }
+}
+
+/// Alert notification channel kind (`app.alert_routes.channel`, `D-20`, `AL-30`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AlertChannel {
+    /// SMTP email delivery (`P2.6e`).
+    Smtp,
+    /// HTTPS JSON webhook delivery (`P2.6d`, `P2.6e`).
+    Webhook,
+    /// Discord webhook (`P2.6e`).
+    Discord,
+    /// Slack webhook (`P2.6e`).
+    Slack,
+    /// ntfy push notification (`P2.6e`).
+    Ntfy,
+    /// Pushover push notification (`P2.6e`).
+    Pushover,
+}
+
+impl AlertChannel {
+    /// Wire and database string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smtp => "smtp",
+            Self::Webhook => "webhook",
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+            Self::Ntfy => "ntfy",
+            Self::Pushover => "pushover",
+        }
+    }
+
+    /// Parses a wire or database channel string.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "smtp" => Some(Self::Smtp),
+            "webhook" => Some(Self::Webhook),
+            "discord" => Some(Self::Discord),
+            "slack" => Some(Self::Slack),
+            "ntfy" => Some(Self::Ntfy),
+            "pushover" => Some(Self::Pushover),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of a persisted per-route delivery attempt (`app.alert_deliveries.status`, `AL-29`, `MT-135`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AlertDeliveryStatus {
+    /// Queued for initial delivery.
+    Pending,
+    /// Scheduled for retry or rate-limit deferral.
+    Retrying,
+    /// Successfully delivered to the remote endpoint.
+    Delivered,
+    /// Terminal failure (non-retryable error, queue overflow, rate-limit exhaustion, or retry budget exhausted).
+    PermanentFailure,
+    /// Cancelled before delivery (disabled route or archived tenant).
+    Cancelled,
+}
+
+impl AlertDeliveryStatus {
+    /// Wire and database string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Retrying => "retrying",
+            Self::Delivered => "delivered",
+            Self::PermanentFailure => "permanent_failure",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a wire or database delivery status string.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "retrying" => Some(Self::Retrying),
+            "delivered" => Some(Self::Delivered),
+            "permanent_failure" => Some(Self::PermanentFailure),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Whether the delivery is still active in the retry/dispatch queue.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Pending | Self::Retrying)
+    }
+
+    /// Whether the delivery has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        !self.is_active()
     }
 }
 
@@ -505,6 +626,59 @@ pub fn alert_event_id(tenant_id: &Id, alert_id: &Id, seq: u64) -> Id {
     Id::from_bytes(bytes)
 }
 
+/// Computes the deterministic, idempotent delivery identifier for `(tenant_id, alert_event_id, alert_route_id)`
+/// (`AL-29.2`, `MT-135`).
+///
+/// First 16 bytes of `SHA-256("ownrmm.v1.alert_delivery\0" || tenant_id || alert_event_id || alert_route_id)`.
+#[must_use]
+pub fn alert_delivery_id(tenant_id: &Id, alert_event_id: &Id, alert_route_id: &Id) -> Id {
+    let mut hasher = Sha256::new();
+    hasher.update(DELIVERY_ID_TAG);
+    hasher.update(tenant_id.to_bytes());
+    hasher.update(alert_event_id.to_bytes());
+    hasher.update(alert_route_id.to_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Id::from_bytes(bytes)
+}
+
+/// Computes deterministic bounded exponential backoff with `0..=25%` integer jitter (`AL-29.4`).
+///
+/// For failure `attempt_count >= 1`, computes `base_delay_ms * 3^(attempt_count - 1)` clamped to
+/// `max_delay_ms`, adds deterministic jitter in `[0, base / 4]` derived from
+/// `SHA-256("ownrmm.v1.delivery_jitter\0" || delivery_id || attempt_count_u32_be)`, clamps to `max_delay_ms`,
+/// and if an HTTP `429` `Retry-After` hint is provided clamps it to `[computed, max_delay_ms]`.
+#[must_use]
+pub fn delivery_backoff_ms(
+    delivery_id: &Id,
+    attempt_count: u32,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+    retry_after_ms: Option<u64>,
+) -> u64 {
+    let ceiling = max_delay_ms.max(base_delay_ms);
+    let exponent = attempt_count.saturating_sub(1).min(20);
+    let mut scaled = base_delay_ms;
+    for _ in 0..exponent {
+        scaled = scaled.saturating_mul(3).min(ceiling);
+    }
+    let jitter_span = (scaled / 4).saturating_add(1);
+    let mut hasher = Sha256::new();
+    hasher.update(DELIVERY_JITTER_TAG);
+    hasher.update(delivery_id.to_bytes());
+    hasher.update(attempt_count.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut seed = [0u8; 8];
+    seed.copy_from_slice(&digest[..8]);
+    let jitter = u64::from_be_bytes(seed) % jitter_span;
+    let computed = scaled.saturating_add(jitter).min(ceiling);
+    match retry_after_ms {
+        Some(hint) => hint.max(computed).min(ceiling),
+        None => computed,
+    }
+}
+
 /// Validated composite keyset cursor `<opened_ms>:<alert_id>` for alert listings (`AL-19`, `MT-133`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertCursor {
@@ -781,5 +955,67 @@ mod tests {
             assert_eq!(serde_json::from_str::<MonitorPhase>(&encoded).expect("deserialize phase"), phase);
             assert_eq!(MonitorPhase::parse(phase.as_str()), Some(phase));
         }
+        for channel in [
+            AlertChannel::Smtp,
+            AlertChannel::Webhook,
+            AlertChannel::Discord,
+            AlertChannel::Slack,
+            AlertChannel::Ntfy,
+            AlertChannel::Pushover,
+        ] {
+            let encoded = serde_json::to_string(&channel).expect("serialize channel");
+            assert_eq!(encoded, format!("\"{}\"", channel.as_str()));
+            assert_eq!(serde_json::from_str::<AlertChannel>(&encoded).expect("deserialize channel"), channel);
+            assert_eq!(AlertChannel::parse(channel.as_str()), Some(channel));
+        }
+        for status in [
+            AlertDeliveryStatus::Pending,
+            AlertDeliveryStatus::Retrying,
+            AlertDeliveryStatus::Delivered,
+            AlertDeliveryStatus::PermanentFailure,
+            AlertDeliveryStatus::Cancelled,
+        ] {
+            let encoded = serde_json::to_string(&status).expect("serialize delivery status");
+            assert_eq!(encoded, format!("\"{}\"", status.as_str()));
+            assert_eq!(serde_json::from_str::<AlertDeliveryStatus>(&encoded).expect("deserialize status"), status);
+            assert_eq!(AlertDeliveryStatus::parse(status.as_str()), Some(status));
+        }
+    }
+
+    #[test]
+    fn al_29_delivery_id_severity_rank_and_deterministic_backoff() {
+        assert_eq!(AlertSeverity::Info.rank(), 0);
+        assert_eq!(AlertSeverity::Warning.rank(), 1);
+        assert_eq!(AlertSeverity::High.rank(), 2);
+        assert_eq!(AlertSeverity::Critical.rank(), 3);
+
+        let tenant_a = Id::parse("00000001-0000-4000-8000-000000000001").expect("id");
+        let tenant_b = Id::parse("00000002-0000-4000-8000-000000000001").expect("id");
+        let event = Id::parse("00000001-0000-4000-8000-000000000010").expect("id");
+        let route_1 = Id::parse("00000001-0000-4000-8000-000000000020").expect("id");
+        let route_2 = Id::parse("00000001-0000-4000-8000-000000000021").expect("id");
+
+        let d1 = alert_delivery_id(&tenant_a, &event, &route_1);
+        assert_eq!(d1, alert_delivery_id(&tenant_a, &event, &route_1));
+        assert_ne!(d1, alert_delivery_id(&tenant_b, &event, &route_1));
+        assert_ne!(d1, alert_delivery_id(&tenant_a, &event, &route_2));
+
+        let base = 10_000;
+        let max = 300_000;
+        let b1 = delivery_backoff_ms(&d1, 1, base, max, None);
+        let b2 = delivery_backoff_ms(&d1, 2, base, max, None);
+        let b3 = delivery_backoff_ms(&d1, 3, base, max, None);
+        let b4 = delivery_backoff_ms(&d1, 4, base, max, None);
+        assert!((10_000..=12_500).contains(&b1), "b1={b1}");
+        assert!((30_000..=37_500).contains(&b2), "b2={b2}");
+        assert!((90_000..=112_500).contains(&b3), "b3={b3}");
+        assert!((270_000..=300_000).contains(&b4), "b4={b4}");
+        assert_eq!(b1, delivery_backoff_ms(&d1, 1, base, max, None));
+        // Retry-After lower than computed keeps computed; higher clamps at max.
+        assert_eq!(delivery_backoff_ms(&d1, 1, base, max, Some(1_000)), b1);
+        assert_eq!(delivery_backoff_ms(&d1, 1, base, max, Some(60_000)), 60_000);
+        assert_eq!(delivery_backoff_ms(&d1, 1, base, max, Some(9_999_999)), max);
+        // Huge attempt_count never overflows.
+        assert_eq!(delivery_backoff_ms(&d1, u32::MAX, base, max, None), max);
     }
 }

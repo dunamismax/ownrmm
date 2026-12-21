@@ -9,6 +9,7 @@ mod audit_chain;
 mod authority;
 mod catalog;
 mod ceremonies;
+mod deliveries;
 mod incidents;
 mod inventory;
 mod isolation;
@@ -32,6 +33,7 @@ use crate::testing::TestDatabase;
 /// Every tenant-owned table of the schema (MT-9). `catalog::mt_74` fails if a relation of schema `app` is in
 /// neither this list nor [`PLATFORM_TABLES`], so a table added later is covered or the tests fail.
 pub(crate) const TENANT_TABLES: &[&str] = &[
+    "alert_deliveries",
     "alert_events",
     "alert_routes",
     "alerts",
@@ -93,6 +95,7 @@ pub(crate) const PLATFORM_TABLES: &[&str] = &[
 pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_device_tenant",
     "x_due_alert_delivery",
+    "x_due_alert_delivery_attempts",
     "x_due_job_expiry",
     "x_due_offline_sites",
     "x_due_recompile",
@@ -347,6 +350,11 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
              VALUES ('{offline_member}', '{tenant}', '{alert}', '{site}', '{device}', now(), now(), 1);
          INSERT INTO app.alert_routes (id, tenant_id, name, channel, updated_at)
              VALUES ('{route}', '{tenant}', 'ops', 'ntfy', now());
+         INSERT INTO app.alert_deliveries
+                 (id, tenant_id, alert_id, alert_event_id, alert_route_id, status, attempt_count, max_attempts,
+                  next_attempt_at, created_at, updated_at)
+             VALUES ('{alert_delivery}', '{tenant}', '{alert}', '{alert_event}', '{route}', 'pending', 0, 5,
+                     now(), now(), now());
          INSERT INTO app.audit_events
                  (id, tenant_id, seq, time_ms, actor_kind, action, detail, prev_hash, entry_hash)
              VALUES (encode(decode(repeat('{n}f', 16), 'hex'), 'hex')::uuid, '{tenant}', 1, 1, 'system', 'fixture',
@@ -381,6 +389,7 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         alert_event = t(0x1c),
         monitor_state = t(0x1d),
         offline_member = t(0x1f),
+        alert_delivery = t(0x20),
     );
     must(admin, &sql).await;
 }

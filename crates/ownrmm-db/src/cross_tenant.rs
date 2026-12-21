@@ -232,7 +232,8 @@ pub async fn due_job_expiry(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> 
     Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
 }
 
-/// MT-41: claims up to `limit` alerts that are waiting to be sent (`P2.6` builds the sender).
+/// MT-41: claims up to `limit` alerts that are waiting to be sent (`P2.6d` fans them out into
+/// `app.alert_deliveries`).
 ///
 /// # Errors
 ///
@@ -240,6 +241,22 @@ pub async fn due_job_expiry(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> 
 pub async fn due_alert_delivery(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
     let rows = sqlx::query!(
         r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_alert_delivery($1)"#,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
+/// MT-41, MT-137: claims up to `limit` (clamped `0..=500`) non-archived `app.alert_deliveries` rows ready for
+/// outbound dispatch or retry.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_alert_delivery_attempts(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_alert_delivery_attempts($1)"#,
         sweep_limit(limit)
     )
     .fetch_all(&db.pool)

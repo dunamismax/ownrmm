@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alert_deliveries\n                     SET status = 'retrying',\n                         rate_limit_deferrals = LEAST(rate_limit_deferrals::bigint + 1, 2147483647)::integer,\n                         next_attempt_at = GREATEST(\n                             now() + ($3::bigint * interval '1 millisecond'),\n                             'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n                         ),\n                         lease_until = NULL,\n                         updated_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6842e3a4c8dbfe1ce29e0a9d2c890d81a3f786f25c201ffec484b6ab1c7a1f62"
+}

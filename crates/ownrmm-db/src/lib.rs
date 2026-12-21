@@ -19,6 +19,7 @@ mod convert;
 pub mod credentials;
 pub mod cross_tenant;
 mod db;
+mod deliveries;
 mod devices;
 mod enrollment;
 mod error;
@@ -56,6 +57,11 @@ pub use compliance::{
     StoredReportRollupMetrics,
 };
 pub use db::{Db, RolledBack};
+pub use deliveries::{
+    ALERT_DELIVERIES_PAGE_MAX, AlertDeliveryRecord, AlertDeliverySnapshot, AlertDeliveryTransition, AlertFanoutOutcome,
+    AlertRouteHealth, CommitAlertDeliveryInput, CommitAlertDeliveryOutcome, DELIVERY_FANOUT_EVENTS_PER_PASS,
+    NewAlertRoute, QUEUE_OVERFLOW_ERROR_CODE, QUEUE_OVERFLOW_ERROR_SUMMARY,
+};
 pub use devices::{
     DEVICES_PAGE, DUPLICATE_IDENTITY_AUDIT_COOLDOWN_MS, Device, DeviceDetail, DeviceSummaryRow, DuplicateIdentityEvent,
     DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, LockedRunDevice,

@@ -88,18 +88,16 @@ subtle = { version = "=2.6.1", default-features = false }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 rsa = { version = "=0.10.0", default-features = false, features = ["pkcs1v15"] }
 
-# The agent's TLS (P1.5a, D-10), in ownrmm-agent-core alone. rustls is taken
-# without its default features: no `tls12`, so the agent cannot speak anything
-# older than TLS 1.3 (PR-2), and no `logging`. `aws_lc_rs` is the crypto
-# provider: aws-lc-rs, which is AWS-LC's C and assembly behind a Rust interface.
-# The owner chose it over ring on 2026-12-13, from CI builds of both on every
-# target (licenses/agent-dependencies.md has the measurements). The feature
-# also turns on aws-lc-rs's `prebuilt-nasm`; .cargo/config.toml refuses the
-# objects that would allow, and the search for an installed AWS-LC.
+# TLS (P1.5a, D-10, P2.6d, AL-27). Root [workspace.dependencies] keeps rustls
+# without `tls12` so `ownrmm-agent` compiles TLS 1.3 alone (PR-2); `ownrmm-server`
+# opts into `features = ["tls12"]` in its own manifest for outbound TLS 1.2+1.3
+# webhooks/SMTP/OIDC (`AL-27.1`). `aws_lc_rs` is the crypto provider chosen over
+# ring on 2026-12-13 (D-28; licenses/agent-dependencies.md has the measurements).
+# .cargo/config.toml sets AWS_LC_SYS_PREBUILT_NASM=0 and AWS_LC_SYS_USE_SYSTEM=0.
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
-# Mozilla's CA root certificates compiled into the agent (P1.5b, PR-3, D-10), in
-# ownrmm-agent-core alone. Adds only rustls-pki-types (already in the agent's
-# tree) and zero C code. License is CDLA-Permissive-2.0.
+# Mozilla's CA root certificates compiled in (`PR-3`, `D-10`, `AL-27`), used by
+# `ownrmm-agent-core` and `ownrmm-server`. Adds only rustls-pki-types and zero C
+# code. License is CDLA-Permissive-2.0.
 webpki-roots = "=1.0.12"
 # Windows operating-system bindings for the Windows agent service, ACL/custody
 # verification, DPAPI device-key protection, Session 0 Job Object process/pipe

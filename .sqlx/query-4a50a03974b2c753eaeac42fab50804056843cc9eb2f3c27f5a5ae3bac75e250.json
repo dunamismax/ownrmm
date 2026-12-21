@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alerts\n                 SET notify_due_at = NULL, lease_until = NULL\n                 WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a50a03974b2c753eaeac42fab50804056843cc9eb2f3c27f5a5ae3bac75e250"
+}

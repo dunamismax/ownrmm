@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\n                   FROM app.alert_deliveries\n                   WHERE tenant_id = $1 AND status IN ('pending', 'retrying')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1908d9bc8e9c3374c985758aa5270935b4b58eac3fb239492e74befc86ada95f"
+}

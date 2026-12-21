@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.delivery_watermark_seq,\n                      (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS \"notify_due_at_ms?\"\n               FROM app.alerts AS a\n               WHERE a.tenant_id = $1 AND a.id = $2\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "delivery_watermark_seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "delivery_watermark_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "notify_due_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "f87423e5ad8851929191a30f7806104103ca9221b38858ffffe80c7b162cbde7"
+}

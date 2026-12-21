@@ -1,0 +1,304 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id AS delivery_id,\n                      d.tenant_id,\n                      d.alert_id,\n                      d.alert_event_id,\n                      d.alert_route_id,\n                      d.status,\n                      d.attempt_count,\n                      d.max_attempts,\n                      d.rate_limit_deferrals,\n                      (extract(epoch FROM d.next_attempt_at) * 1000)::bigint AS \"next_attempt_at_ms?\",\n                      e.seq AS event_seq,\n                      e.event_kind,\n                      e.state_after AS event_state_after,\n                      e.severity AS event_severity,\n                      e.flapping AS event_flapping,\n                      e.detail::text AS \"event_detail_json!\",\n                      (extract(epoch FROM e.occurred_at) * 1000)::bigint AS \"event_occurred_ms!\",\n                      a.kind AS alert_kind,\n                      a.title AS alert_title,\n                      a.severity AS alert_severity,\n                      a.detail::text AS \"alert_detail_json!\",\n                      r.channel AS route_channel,\n                      r.enabled AS route_enabled,\n                      r.config::text AS \"route_config_json!\",\n                      r.secret_sealed AS route_secret_sealed,\n                      r.secret_key_version AS route_secret_key_version\n               FROM app.alert_deliveries AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               JOIN app.alert_events AS e\n                 ON e.tenant_id = d.tenant_id AND e.alert_id = d.alert_id AND e.id = d.alert_event_id\n               JOIN app.alerts AS a\n                 ON a.tenant_id = d.tenant_id AND a.id = d.alert_id\n               JOIN app.alert_routes AS r\n                 ON r.tenant_id = d.tenant_id AND r.id = d.alert_route_id\n               WHERE d.tenant_id = $1\n                 AND d.id = $2\n                 AND t.archived_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "delivery_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "alert_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "alert_event_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "alert_route_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_route_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "attempt_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "attempt_count"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "max_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "rate_limit_deferrals",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "rate_limit_deferrals"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "next_attempt_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "event_seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "event_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "event_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "event_state_after",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "state_after"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "event_severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "severity"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "event_flapping",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "flapping"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "event_detail_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "event_occurred_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "alert_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "alert_title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "alert_severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "severity"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "alert_detail_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "route_channel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "route_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "route_config_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "route_secret_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "secret_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "route_secret_key_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "secret_key_version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "01ba040876aa9152e6ef58355452780c8480b173a6b769388358a38846ea166a"
+}

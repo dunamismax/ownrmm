@@ -714,6 +714,18 @@ fn proxy_one_connection(
         }
 
         if upstream_eof && !conn.wants_write() {
+            // Half-close write side and drain any unread client bytes briefly so dropping `client_tcp`
+            // does not send a BSD/macOS TCP RST that wipes out a buffered TLS `4403` Close frame.
+            let _ = client_tcp.shutdown(std::net::Shutdown::Write);
+            let drain_deadline = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < drain_deadline {
+                match client_tcp.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
             break;
         }
         if client_eof && to_upstream_pos >= to_upstream.len() && upstream_eof {
@@ -3303,12 +3315,28 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
     };
 
     // 1. Initial online sessions: both receive `policy.set`, observe third-party AV `on` -> 0 writes, seq 1 uploaded!
-    let (agent1, mut driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 seq 1", &|| {
+    let (mut agent1, mut driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 seq 1", &|| {
         query_report(&harness, &did1).is_some_and(|(seq, _, _)| seq >= 1)
     });
-    let (agent2, mut driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 seq 1", &|| {
+    let ack_deadline = Instant::now() + Duration::from_secs(5);
+    while agent1.store().policy_store().queued_len() > 0 {
+        assert!(Instant::now() < ack_deadline, "dev1 seq 1 ack did not arrive before cut");
+        let start = Instant::now();
+        (agent1, driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 seq 1 ack", &|| {
+            start.elapsed() >= Duration::from_millis(50)
+        });
+    }
+    let (mut agent2, mut driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 seq 1", &|| {
         query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq >= 1)
     });
+    let ack_deadline = Instant::now() + Duration::from_secs(5);
+    while agent2.store().policy_store().queued_len() > 0 {
+        assert!(Instant::now() < ack_deadline, "dev2 seq 1 ack did not arrive before cut");
+        let start = Instant::now();
+        (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 seq 1 ack", &|| {
+            start.elapsed() >= Duration::from_millis(50)
+        });
+    }
     let sha1 = agent1.store().policy_sha256().expect("dev1 policy cached");
     let sha2 = agent2.store().policy_sha256().expect("dev2 policy cached");
     assert_eq!(

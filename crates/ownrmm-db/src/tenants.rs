@@ -548,6 +548,31 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?;
 
+        // MT-136.3: cancel pending/retrying outbound deliveries for the archived tenant so no worker ever
+        // dispatches notifications after archiving.
+        self.held.take_batch(Place::AlertDelivery, Hold::Exclusive)?;
+        sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT d.id
+                 FROM app.alert_deliveries AS d
+                 WHERE d.tenant_id = $1 AND d.status IN ('pending', 'retrying')
+                 ORDER BY d.id
+                 FOR NO KEY UPDATE OF d
+             )
+             UPDATE app.alert_deliveries AS d
+             SET status = 'cancelled',
+                 next_attempt_at = NULL,
+                 lease_until = NULL,
+                 completed_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 updated_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             FROM targets
+             WHERE d.tenant_id = $1 AND d.id = targets.id",
+            self.tenant,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
         let record = AuditRecord {
             time_ms: now_ms,
             actor: AuditActor::Operator(actor.clone()),

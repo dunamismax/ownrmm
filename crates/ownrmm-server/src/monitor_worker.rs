@@ -722,6 +722,9 @@ pub async fn evaluate_and_commit_monitor_detailed(
     }
 
     tx.commit().await?;
+    if matches!(&result, MonitorCommitResult::Evaluated { event_ids, .. } if !event_ids.is_empty()) {
+        shared.delivery.request_fanout();
+    }
     Ok((result, true))
 }
 

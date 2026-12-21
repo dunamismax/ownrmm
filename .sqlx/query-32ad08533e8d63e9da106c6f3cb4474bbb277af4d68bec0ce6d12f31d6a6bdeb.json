@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alert_routes\n                     SET last_delivery_status = 'delivered',\n                         last_delivery_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                         consecutive_failures = 0,\n                         last_error_code = NULL,\n                         last_error_summary = NULL,\n                         updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "32ad08533e8d63e9da106c6f3cb4474bbb277af4d68bec0ce6d12f31d6a6bdeb"
+}

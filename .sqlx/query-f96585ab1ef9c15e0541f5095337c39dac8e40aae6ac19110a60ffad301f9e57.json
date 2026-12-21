@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.alert_routes (\n                 id, tenant_id, name, channel, min_severity, enabled, config,\n                 secret_sealed, secret_key_version, updated_at\n             ) VALUES (\n                 $1, $2, $3, $4, $5, $6, $7::text::jsonb,\n                 $8, $9, 'epoch'::timestamptz + $10::bigint * interval '1 millisecond'\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Bytea",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f96585ab1ef9c15e0541f5095337c39dac8e40aae6ac19110a60ffad301f9e57"
+}

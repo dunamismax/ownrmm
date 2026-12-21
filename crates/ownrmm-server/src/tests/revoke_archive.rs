@@ -613,6 +613,8 @@ fn mt_97_mt_7_mt_39_tm_6_archive_tenant_end_to_end_channels_tokens_jobs_alerts_r
         let mut ws_b = connect_and_hello(world, &dev_b, &key_b, "198.51.100.41").await;
 
         // Seed 5 unfinished + 1 finished jobs on dev_a_online, plus a pending alert delivery in tenant A.
+        // Hold the active delivery worker paused while this test manually tests `x_due_alert_delivery` leases.
+        world.server.running.state.0.delivery.set_paused(true);
         let jobs_a1 = seed_jobs_in_all_states(world, &tenant_a, &dev_a_online, &admin.id).await;
         {
             let scope_a =

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alert_routes\n                     SET last_delivery_status = 'permanent_failure',\n                         last_permanent_failure_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                         consecutive_failures = LEAST(consecutive_failures::bigint + $4::bigint, 2147483647)::integer,\n                         permanent_failure_count = LEAST(permanent_failure_count::bigint + $4::bigint, 2147483647)::integer,\n                         last_error_code = $5,\n                         last_error_summary = $6,\n                         updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "25ef56d7406e58ef4733a4eed7be4629fbd8016968a0e7efe9115cd9341ecf4c"
+}

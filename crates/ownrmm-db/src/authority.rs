@@ -109,6 +109,10 @@ pub(crate) enum Place {
     Alert,
     /// 13: a site-grouped offline device membership row (`site_offline_members`, MT-95, MT-131; after `Alert`).
     SiteOfflineMember,
+    /// 13: a tenant alert route (`alert_routes`, MT-95, MT-136; after `SiteOfflineMember`).
+    AlertRoute,
+    /// 13: a per-route alert delivery row (`alert_deliveries`, MT-95, MT-136; after `AlertRoute`).
+    AlertDelivery,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
     /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
@@ -173,6 +177,8 @@ impl Held {
             | Place::MonitorState
             | Place::Alert
             | Place::SiteOfflineMember
+            | Place::AlertRoute
+            | Place::AlertDelivery
             | Place::TenantScript
             | Place::TenantScriptVersion
             | Place::DeviceInventory

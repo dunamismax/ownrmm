@@ -32,6 +32,14 @@ use ownrmm_proto::sign::PublicKey;
 use crate::alerts::ALERTS_PAGE_DEFAULT;
 use crate::client::{ProxyMark, Salt};
 use crate::config::Config;
+use crate::delivery::{
+    AlertDeliveryCoordinator, DEFAULT_DELIVERY_DISPATCH_BATCH_LIMIT, DEFAULT_DELIVERY_FANOUT_BATCH_LIMIT,
+    DEFAULT_DELIVERY_FANOUT_MAX_BATCHES_PER_PASS, DEFAULT_DELIVERY_GLOBAL_RATE, DEFAULT_DELIVERY_IN_FLIGHT_QUEUE_MAX,
+    DEFAULT_DELIVERY_MAX_ATTEMPTS, DEFAULT_DELIVERY_MAX_CONCURRENCY, DEFAULT_DELIVERY_MAX_CONCURRENCY_PER_TENANT,
+    DEFAULT_DELIVERY_MAX_RATE_DEFERRALS, DEFAULT_DELIVERY_QUEUE_PER_TENANT, DEFAULT_DELIVERY_RETRY_BASE_BACKOFF,
+    DEFAULT_DELIVERY_RETRY_MAX_BACKOFF, DEFAULT_DELIVERY_SWEEP_INTERVAL, DEFAULT_DELIVERY_TENANT_RATE,
+    DEFAULT_OUTBOUND_TEST_SEND_CONCURRENCY, DEFAULT_OUTBOUND_TEST_SEND_RATE,
+};
 use crate::entropy::{Clock, Wall};
 use crate::log::Log;
 use crate::metrics_ingest::{DEFAULT_METRIC_INGEST_INTERVAL, DEFAULT_METRIC_INGEST_QUEUE_MAX, MetricIngester};
@@ -43,6 +51,7 @@ use crate::monitor_worker::{
     DEFAULT_STALE_MONITOR_MAX_BATCHES_PER_PASS, DEFAULT_STALE_MONITOR_SWEEP_INTERVAL, HeartbeatMonitorIngester,
     SiteOfflineSweeper, StaleMonitorSweeper, StaticLocalAdminAllowlist, StaticServiceWatchRule,
 };
+use crate::outbound::{OutboundBounds, OutboundClient};
 use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::recompiler::PolicyRecompiler;
@@ -440,6 +449,40 @@ pub struct Bounds {
     pub local_admin_allowlist: StaticLocalAdminAllowlist,
     /// Built-in Windows Event Log watch rules evaluated on `event_log.report` frames (`AL-12`, `PR-178`, `PR-179`, `Q-110`).
     pub event_log_rules: &'static [StaticEventLogWatchSpec],
+    /// Constrained outbound HTTP/TLS transport timeouts, payload ceilings, and allowed HTTPS ports (`AL-23`–`AL-27`, `TM-38`).
+    pub outbound: OutboundBounds,
+    /// Periodic sweep cadence for Stage 1 and Stage 2 outbound alert delivery (`AL-29.2`: 5 seconds).
+    pub delivery_sweep_interval: Duration,
+    /// Maximum alerts claimed per `app.x_due_alert_delivery` fan-out batch (`AL-29.2`: 100, clamped `1..=500`).
+    pub delivery_fanout_batch_limit: u32,
+    /// Maximum Stage 1 fan-out batches drained per pass before yielding (`AL-29.2`: 25).
+    pub delivery_fanout_max_batches_per_pass: usize,
+    /// Durable pending/retrying delivery queue cap per tenant (`AL-29.2`: 1,000).
+    pub delivery_queue_per_tenant: usize,
+    /// Maximum `app.alert_deliveries` rows claimed per `app.x_due_alert_delivery_attempts` batch (`AL-29.2`: 64).
+    pub delivery_dispatch_batch_limit: u32,
+    /// Bounded in-memory dispatch queue cap (`AL-29.2`: 256).
+    pub delivery_in_flight_queue_max: usize,
+    /// Maximum global concurrent outbound alert deliveries (`AL-29.2`: 8).
+    pub delivery_max_concurrency: usize,
+    /// Maximum concurrent outbound alert deliveries per tenant (`AL-29.2`: 2).
+    pub delivery_max_concurrency_per_tenant: usize,
+    /// Global outbound alert send rate (`AL-29.3`: 60 per 60 s).
+    pub delivery_global_rate: Rule,
+    /// Per-tenant outbound alert send rate (`AL-29.3`: 20 per 60 s).
+    pub delivery_tenant_rate: Rule,
+    /// Maximum rate-limit deferrals before `rate_limit_exhausted` permanent failure (`AL-29.3`: 20).
+    pub delivery_max_rate_deferrals: u32,
+    /// Maximum total delivery attempts (`1` initial + retries, `AL-29.4`: 5, clamped `1..=10`).
+    pub delivery_max_attempts: u32,
+    /// Base retry backoff after first transient failure (`AL-29.4`: 10 s).
+    pub delivery_retry_base_backoff: Duration,
+    /// Maximum retry backoff cap (`AL-29.4`: 300 s).
+    pub delivery_retry_max_backoff: Duration,
+    /// Per-tenant synchronous outbound test-send rate (`AL-29.6`: 10 per 60 s).
+    pub outbound_test_send_rate: Rule,
+    /// Global concurrent synchronous outbound test-send cap (`AL-29.6`: 4).
+    pub outbound_test_send_concurrency: usize,
 }
 
 impl Bounds {
@@ -623,6 +666,23 @@ impl Default for Bounds {
             service_watch_rules: DEFAULT_SERVICE_WATCH_RULES,
             local_admin_allowlist: DEFAULT_LOCAL_ADMIN_ALLOWLIST,
             event_log_rules: DEFAULT_EVENT_LOG_WATCH_SPECS,
+            outbound: OutboundBounds::default(),
+            delivery_sweep_interval: DEFAULT_DELIVERY_SWEEP_INTERVAL,
+            delivery_fanout_batch_limit: DEFAULT_DELIVERY_FANOUT_BATCH_LIMIT,
+            delivery_fanout_max_batches_per_pass: DEFAULT_DELIVERY_FANOUT_MAX_BATCHES_PER_PASS,
+            delivery_queue_per_tenant: DEFAULT_DELIVERY_QUEUE_PER_TENANT,
+            delivery_dispatch_batch_limit: DEFAULT_DELIVERY_DISPATCH_BATCH_LIMIT,
+            delivery_in_flight_queue_max: DEFAULT_DELIVERY_IN_FLIGHT_QUEUE_MAX,
+            delivery_max_concurrency: DEFAULT_DELIVERY_MAX_CONCURRENCY,
+            delivery_max_concurrency_per_tenant: DEFAULT_DELIVERY_MAX_CONCURRENCY_PER_TENANT,
+            delivery_global_rate: DEFAULT_DELIVERY_GLOBAL_RATE,
+            delivery_tenant_rate: DEFAULT_DELIVERY_TENANT_RATE,
+            delivery_max_rate_deferrals: DEFAULT_DELIVERY_MAX_RATE_DEFERRALS,
+            delivery_max_attempts: DEFAULT_DELIVERY_MAX_ATTEMPTS,
+            delivery_retry_base_backoff: DEFAULT_DELIVERY_RETRY_BASE_BACKOFF,
+            delivery_retry_max_backoff: DEFAULT_DELIVERY_RETRY_MAX_BACKOFF,
+            outbound_test_send_rate: DEFAULT_OUTBOUND_TEST_SEND_RATE,
+            outbound_test_send_concurrency: DEFAULT_OUTBOUND_TEST_SEND_CONCURRENCY,
         }
     }
 }
@@ -707,6 +767,8 @@ pub(crate) struct Shared {
     pub(crate) site_offline: Arc<SiteOfflineSweeper>,
     /// Bounded asynchronous heartbeat monitor evaluator (`P2.6c`, `AL-10` `disk_space`, `Q-108`).
     pub(crate) heartbeat_monitors: Arc<HeartbeatMonitorIngester>,
+    /// Constrained outbound alert delivery coordinator and shared SSRF-hardened client (`P2.6d`, `AL-22`, `AL-29`).
+    pub(crate) delivery: Arc<AlertDeliveryCoordinator>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -879,6 +941,16 @@ impl AppState {
             );
         }
         let clock = Clock::start();
+        let wall = Wall::default();
+        let outbound = Arc::new(OutboundClient::production(bounds.outbound, wall.clone()));
+        let delivery = AlertDeliveryCoordinator::new(
+            outbound,
+            bounds.delivery_global_rate,
+            bounds.delivery_tenant_rate,
+            bounds.limiter_keys,
+            bounds.outbound_test_send_rate,
+            bounds.outbound_test_send_concurrency,
+        );
         let pair = |stage, agent, operator| Pair {
             agent: Room::new(stage, Listener::Agent, agent, log.clone(), clock.clone()),
             operator: Room::new(stage, Listener::Operator, operator, log.clone(), clock.clone()),
@@ -937,6 +1009,7 @@ impl AppState {
                 bounds.heartbeat_monitor_queue_max,
                 bounds.heartbeat_monitor_batch_max,
             ),
+            delivery,
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -960,7 +1033,7 @@ impl AppState {
             inventory_assemblies: Arc::new(tokio::sync::Semaphore::new(bounds.inventory_assemblies_in_flight)),
             enroll_refusals_unaudited: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             enroll_refusals_logged_ms: AtomicU64::new(0),
-            wall: Wall::default(),
+            wall,
             sealing_keys: config.sealing_keys.clone(),
             sign_in_client: Limiter::new(bounds.sign_in_client, bounds.limiter_keys),
             sign_in_ceremonies: Limiter::new(bounds.sign_in_ceremonies, bounds.limiter_keys),

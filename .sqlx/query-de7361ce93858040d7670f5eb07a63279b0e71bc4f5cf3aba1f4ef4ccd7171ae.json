@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.alert_deliveries (\n                             id, tenant_id, alert_id, alert_event_id, alert_route_id,\n                             status, attempt_count, max_attempts, rate_limit_deferrals,\n                             next_attempt_at, lease_until, last_http_status,\n                             last_error_code, last_error_summary,\n                             created_at, updated_at, completed_at\n                         ) VALUES (\n                             $1, $2, $3, $4, $5,\n                             'pending', 0, $6, 0,\n                             LEAST(now(), 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'),\n                             NULL, NULL,\n                             NULL, NULL,\n                             'epoch'::timestamptz + $7::bigint * interval '1 millisecond',\n                             'epoch'::timestamptz + $7::bigint * interval '1 millisecond',\n                             NULL\n                         )\n                         ON CONFLICT (tenant_id, alert_event_id, alert_route_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de7361ce93858040d7670f5eb07a63279b0e71bc4f5cf3aba1f4ef4ccd7171ae"
+}

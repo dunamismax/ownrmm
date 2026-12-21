@@ -31,7 +31,11 @@ pub const MAX_PINS: usize = 4;
 const PROBE_NAME: &str = "agent.invalid";
 
 pub(crate) fn provider() -> CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    // Defense in depth for PR-2: strip any TLS 1.2 cipher suites even when Cargo workspace
+    // feature unification enables `rustls/tls12` for another workspace member (`ownrmm-server`).
+    let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
+    crypto.cipher_suites.retain(|suite| suite.tls13().is_some());
+    crypto
 }
 
 /// Why the `P1.5a` probe could not produce its first bytes. It names the stage and carries nothing else.

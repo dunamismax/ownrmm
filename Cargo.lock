@@ -1243,16 +1243,21 @@ name = "ownrmm-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "ed25519-dalek",
  "getrandom 0.4.4",
+ "hmac",
  "hyper",
  "hyper-util",
  "ownrmm-db",
  "ownrmm-policy",
  "ownrmm-proto",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "tokio",
+ "webpki-roots",
 ]
 
 [[package]]

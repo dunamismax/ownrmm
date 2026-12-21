@@ -1,0 +1,190 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id,\n                      tenant_id,\n                      alert_id,\n                      alert_event_id,\n                      alert_route_id,\n                      status,\n                      attempt_count,\n                      max_attempts,\n                      rate_limit_deferrals,\n                      (extract(epoch FROM next_attempt_at) * 1000)::bigint AS \"next_attempt_at_ms?\",\n                      last_http_status,\n                      last_error_code,\n                      last_error_summary,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\",\n                      (extract(epoch FROM completed_at) * 1000)::bigint AS \"completed_ms?\"\n               FROM app.alert_deliveries\n               WHERE tenant_id = $1 AND alert_id = $2\n               ORDER BY created_at DESC, id DESC\n               LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "alert_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "alert_event_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "alert_route_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_route_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "attempt_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "attempt_count"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "max_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "rate_limit_deferrals",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "rate_limit_deferrals"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "next_attempt_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "last_http_status",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "last_http_status"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "last_error_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "last_error_code"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "last_error_summary",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "last_error_summary"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "created_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "updated_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "completed_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "31a1b26650e4e1996be859bbc23cf7ce6b779a3308e424a242e0e4f695b4fc3a"
+}
