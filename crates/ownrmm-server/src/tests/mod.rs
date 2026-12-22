@@ -50,6 +50,7 @@ mod service_alerts;
 mod signin;
 mod sites_tokens;
 mod turns;
+mod uninstall;
 mod upgrade;
 pub(crate) mod world;
 

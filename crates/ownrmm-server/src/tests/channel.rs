@@ -26,6 +26,7 @@ use ownrmm_proto::job::{
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::sign::{Envelope, KeyFamily, Purpose, SigningKey};
+use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
 use serde_json::json as sjson;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -563,6 +564,7 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
                 INVENTORY_FEATURE.to_owned(),
                 POLICY_REPORT_FEATURE.to_owned(),
                 EVENT_LOG_FEATURE.to_owned(),
+                UNINSTALL_FEATURE.to_owned(),
             ]
         );
         until("upgrade stage released after welcome", || {
@@ -1277,6 +1279,7 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
                 INVENTORY_FEATURE.to_owned(),
                 POLICY_REPORT_FEATURE.to_owned(),
                 EVENT_LOG_FEATURE.to_owned(),
+                UNINSTALL_FEATURE.to_owned(),
             ]
         );
 

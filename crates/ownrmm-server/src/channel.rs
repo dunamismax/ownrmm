@@ -19,10 +19,10 @@ use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
     CommitInventoryInput, CommitInventoryOutcome, CommitPolicyReportInput, CommitPolicyReportOutcome,
-    DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState, DuplicateIdentityEvent, DuplicateTrigger,
-    HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, JobAckOutcome,
-    JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
-    RecordPolicyAckOutcome, SectionCheck, StartGrantOutcome, TenantScope,
+    ConfirmUninstallInput, ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState,
+    DuplicateIdentityEvent, DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
+    HandshakeFailureReason, Hold, JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome,
+    JournalIdOutcome, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, SectionCheck, StartGrantOutcome, TenantScope,
 };
 use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::JobOutputPiece;
@@ -48,6 +48,10 @@ use ownrmm_proto::policy_report::{
     PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason, policy_hello_fingerprint,
 };
 use ownrmm_proto::sign::{KeyFamily, PublicKey};
+use ownrmm_proto::uninstall::{
+    AgentUninstall, AgentUninstallAck, AgentUninstallReport, UNINSTALL_FEATURE, UninstallAckStatus,
+    UninstallRejectReason,
+};
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
@@ -350,6 +354,9 @@ struct AuthenticatedCtx {
     device_id: Id,
     session_id: Id,
     generation: u64,
+    /// `true` once `devices.agent_removed_at IS NOT NULL`: restricts the channel to `hello` +
+    /// `agent.uninstall_report` lost-ack retries only (`PR-186.3`).
+    agent_removed: bool,
     outbound_rx: mpsc::Receiver<QueuedFrame>,
     signal: Arc<ChannelSignal>,
     job_wake: Arc<Notify>,
@@ -629,7 +636,7 @@ async fn run_handshake(
     #[cfg(test)]
     fire_hook(state, HandshakeHookPoint::AfterRegisterBeforeRecheck, &device.id).await;
 
-    // PR-134: re-read the device's revocation / archive state AFTER registering and BEFORE sending `welcome`.
+    // PR-134: re-read the device's revocation / archive / removal state AFTER registering and BEFORE sending `welcome`.
     let rechecked = match recheck_device_active(state, &scope, &device.id).await {
         Ok(active) => active,
         Err(()) => {
@@ -637,7 +644,15 @@ async fn run_handshake(
             return None;
         }
     };
-    if !rechecked || signal.is_revoked() {
+    let Some(agent_removed) = rechecked else {
+        // PR-160: close both this connection and any displaced C1 in its 5-second ping window with `4403`.
+        state.channels.revoke_device(&tenant_id, &device.id);
+        state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
+        audit_handshake_failure(state, &scope, &device, HandshakeFailureReason::Revoked, client).await;
+        close_with(ws, close::REVOKED, "revoked").await;
+        return None;
+    };
+    if signal.is_revoked() {
         // PR-160: close both this connection and any displaced C1 in its 5-second ping window with `4403`.
         state.channels.revoke_device(&tenant_id, &device.id);
         state.handshake_failures.record_failure(client, state.clock.monotonic_ms());
@@ -646,8 +661,9 @@ async fn run_handshake(
         return None;
     }
 
-    // PR-149, MT-105: persist `last_protocol_version` only when it changed.
-    if device.last_protocol_version != Some(protocol_version) {
+    // PR-149, MT-105, PR-186.3: persist `last_protocol_version` only when it changed and the agent is not
+    // already confirmed removed.
+    if !agent_removed && device.last_protocol_version != Some(protocol_version) {
         match record_protocol_version_db(state, &scope, &device.id, protocol_version).await {
             ProtocolVersionUpdate::Updated => {}
             ProtocolVersionUpdate::TenantArchived => {
@@ -736,6 +752,7 @@ async fn run_handshake(
         device_id: device.id,
         session_id,
         generation: registered.generation,
+        agent_removed,
         outbound_rx,
         signal,
         job_wake,
@@ -782,15 +799,15 @@ async fn lookup_handshake_device(
     Some((Some(scope), device))
 }
 
-async fn recheck_device_active(state: &Shared, scope: &TenantScope, device_id: &Id) -> Result<bool, ()> {
+async fn recheck_device_active(state: &Shared, scope: &TenantScope, device_id: &Id) -> Result<Option<bool>, ()> {
     let mut tx = scope.begin_read(&state.db).await.map_err(|err| {
         state.log.error("handshake_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
     })?;
     let res = tx.device_for_handshake(device_id).await;
     let _ = tx.rollback().await;
     match res {
-        Ok(Some(dev)) => Ok(!dev.revoked && !dev.tenant_archived),
-        Ok(None) => Ok(false),
+        Ok(Some(dev)) if !dev.revoked && !dev.tenant_archived => Ok(Some(dev.agent_removed)),
+        Ok(_) => Ok(None),
         Err(err) => {
             state.log.error("handshake_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
             Err(())
@@ -982,7 +999,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     // MT-40: record connected presence only if this connection has not already been displaced or revoked during
     // handshake, and declare `_presence` inside `run_established` so it drops strictly BEFORE `ctx._registration`
     // (`note_disconnected` always completes before `channels.unregister`).
-    let _presence = if ctx.signal.current().is_none() {
+    let _presence = if ctx.signal.current().is_none() && !ctx.agent_removed {
         state.presence.note_connected(
             ctx.scope.tenant().clone(),
             ctx.device_id.clone(),
@@ -1032,18 +1049,19 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     loop {
         let now_inst = Instant::now();
         let base_deadline = if hello_received { silence_deadline } else { hello_deadline.min(silence_deadline) };
-        let backoff_deadline = if hello_received && negotiated_features.contains(START_GRANT_FEATURE) {
-            match state.channels.poll_job_backoff(&ctx.device_id, &ctx.session_id, now_inst) {
-                BackoffStatus::None => None,
-                BackoffStatus::Pending(deadline) => Some(deadline),
-                BackoffStatus::ExpiredNow => {
-                    ctx.job_wake.notify_one();
-                    None
+        let backoff_deadline =
+            if !ctx.agent_removed && hello_received && negotiated_features.contains(START_GRANT_FEATURE) {
+                match state.channels.poll_job_backoff(&ctx.device_id, &ctx.session_id, now_inst) {
+                    BackoffStatus::None => None,
+                    BackoffStatus::Pending(deadline) => Some(deadline),
+                    BackoffStatus::ExpiredNow => {
+                        ctx.job_wake.notify_one();
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let mut active_deadline = match assembly_deadline {
             Some(ad) => base_deadline.min(ad),
             None => base_deadline,
@@ -1117,8 +1135,12 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         .is_none_or(|feature| negotiated_features.contains(feature))
                         && (!matches!(queued.frame, ServerFrame::JobOffer(JobOffer::Full(_)))
                             || negotiated_features.contains(START_GRANT_FEATURE));
-                    if feature_ok
-                        && send_server_frame(
+                    if !ctx.agent_removed && feature_ok {
+                        let uninstall_req_id = match &queued.frame {
+                            ServerFrame::AgentUninstall(cmd) => Some(cmd.request_id.clone()),
+                            _ => None,
+                        };
+                        if send_server_frame(
                             ws,
                             &ctx.effective_limits,
                             &mut send_seq,
@@ -1128,12 +1150,22 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         )
                         .await
                         .is_err()
-                    {
-                        return;
+                        {
+                            return;
+                        }
+                        if let Some(req_id) = uninstall_req_id {
+                            mark_uninstall_request_dispatched_best_effort(
+                                state,
+                                &ctx.scope,
+                                &ctx.device_id,
+                                &req_id,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
-            () = ctx.job_wake.notified(), if hello_received && negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() => {
+            () = ctx.job_wake.notified(), if !ctx.agent_removed && hello_received && negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() => {
                 match dispatch_device_jobs(state, &ctx, ws, pending, &mut send_seq).await {
                     JobStep::Continue => {}
                     JobStep::CloseRevoked => {
@@ -1147,7 +1179,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     JobStep::Closed => return,
                 }
             }
-            () = ctx.policy_wake.notified(), if hello_received => {
+            () = ctx.policy_wake.notified(), if !ctx.agent_removed && hello_received => {
                 match deliver_policy_if_due(
                     state,
                     &ctx,
@@ -1197,7 +1229,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                 // PR-95, PR-175: deferred `policy.set` rate-limit retry timer elapsed; wake policy delivery.
                 if policy_retry_deadline.is_some_and(|pd| now_inst >= pd) {
                     policy_retry_deadline = None;
-                    if hello_received {
+                    if !ctx.agent_removed && hello_received {
                         ctx.policy_wake.notify_one();
                     }
                 }
@@ -1307,7 +1339,9 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
 
                     let now_wall = state.wall.now_ms();
                     state.channels.touch_seen(&ctx.device_id, &ctx.session_id, now_wall);
-                    state.presence.note_seen(&ctx.device_id, &ctx.session_id, now_wall);
+                    if !ctx.agent_removed {
+                        state.presence.note_seen(&ctx.device_id, &ctx.session_id, now_wall);
+                    }
 
                     // PR-117: an `error` frame is never answered with an `error` frame.
                     if matches!(framed.frame, AgentFrame::Error(_)) {
@@ -1319,7 +1353,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         if let AgentFrame::Hello(hello) = framed.frame {
                             match handle_hello(
                                 state,
-                                &ctx,
+                                &mut ctx,
                                 ws,
                                 pending,
                                 &mut send_seq,
@@ -1393,6 +1427,31 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         continue;
                     }
 
+                    // PR-186.3: while `devices.agent_removed_at IS NOT NULL`, only `hello` and
+                    // `agent.uninstall_report` (lost-ack retries) are permitted; every other frame answers
+                    // `error` `not_allowed` without mutating DB, metrics, inventory, or monitor state.
+                    if ctx.agent_removed
+                        && !matches!(framed.frame, AgentFrame::Hello(_) | AgentFrame::AgentUninstallReport(_))
+                    {
+                        if !send_error_bounded(
+                            ws,
+                            &ctx.effective_limits,
+                            &mut send_seq,
+                            &mut errors_sent,
+                            max_errors_per_minute,
+                            now_mono,
+                            framed.seq,
+                            ErrorFrame::NOT_ALLOWED,
+                            "agent already removed",
+                            state.bounds.channel_write_timeout,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+
                     match framed.frame {
                         AgentFrame::Hello(hello) => {
                             // PR-69: subsequent `hello` frames allowed at most once per minute.
@@ -1418,7 +1477,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                             } else {
                                 match handle_hello(
                                     state,
-                                    &ctx,
+                                    &mut ctx,
                                     ws,
                                     pending,
                                     &mut send_seq,
@@ -1798,8 +1857,50 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
-                        // PR-116 / P2.6f Session 2 wires AgentUninstallReport handling.
-                        AgentFrame::UpdateStatus(_) | AgentFrame::AgentUninstallReport(_) => {
+                        AgentFrame::AgentUninstallReport(report) => {
+                            match handle_uninstall_report(state, &mut ctx, &report).await {
+                                UninstallReportStep::ReplyAndCloseNormal(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::AgentUninstallAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        close_with(ws, close::NORMAL, "normal closure").await;
+                                    }
+                                    return;
+                                }
+                                UninstallReportStep::ReplyAndKeepOpen(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::AgentUninstallAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                UninstallReportStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                UninstallReportStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            }
+                        }
+                        AgentFrame::UpdateStatus(_) => {
                             // PR-116: valid frame type not permitted for this connection yet (no update held).
                             if !send_error_bounded(
                                 ws,
@@ -2178,7 +2279,7 @@ enum JobStep {
 #[expect(clippy::too_many_arguments, reason = "keeps per-connection hello, policy and replay state explicit")]
 async fn handle_hello(
     state: &Arc<Shared>,
-    ctx: &AuthenticatedCtx,
+    ctx: &mut AuthenticatedCtx,
     ws: &mut ServerWs<Stream>,
     pending: &Pending,
     send_seq: &mut u64,
@@ -2208,6 +2309,32 @@ async fn handle_hello(
     match tx.lock_tenant(Hold::Shared).await {
         Ok(Some(false)) => {}
         Ok(Some(true)) | Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    }
+
+    // PR-186.3: check whether the device is already confirmed `agent_removed` before mutating anything on
+    // `app.devices`, `app.jobs`, or `app.compiled_policies`.
+    match tx.device_for_handshake(&ctx.device_id).await {
+        Ok(Some(dev)) if dev.revoked || dev.tenant_archived => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Ok(Some(dev)) if dev.agent_removed => {
+            let _ = tx.rollback().await;
+            ctx.agent_removed = true;
+            *negotiated_features = intersect_features(state.bounds.channel_features, &hello.features);
+            state.channels.mark_hello(&ctx.device_id, &ctx.session_id, negotiated_features.clone(), now_wall);
+            return JobStep::Continue;
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {
             let _ = tx.rollback().await;
             return JobStep::CloseRevoked;
         }
@@ -2406,12 +2533,269 @@ async fn handle_hello(
         return pstep;
     }
 
+    // PR-183: if this device has a pending remote uninstall request and negotiated `uninstall.v1`, dispatch
+    // `agent.uninstall` on reconnect whenever the server is not in restore quarantine (`TM-53`).
+    if negotiated_features.contains(UNINSTALL_FEATURE) && !state.scheduler.is_quarantined() {
+        let ustep = dispatch_pending_uninstall_if_any(state, ctx, ws, send_seq).await;
+        if !matches!(ustep, JobStep::Continue) {
+            return ustep;
+        }
+    }
+
     // Wake queued-job dispatch after reconnect replay so newly eligible queued jobs arrive strictly after
     // owed cancels, reminders, and `sent` offers.
     if negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() {
         ctx.job_wake.notify_one();
     }
     JobStep::Continue
+}
+
+/// Best-effort recording of the first `agent.uninstall` dispatch timestamp (`MT-140.2`, `PR-183`).
+async fn mark_uninstall_request_dispatched_best_effort(
+    state: &Shared,
+    scope: &TenantScope,
+    device_id: &Id,
+    request_id: &Id,
+) {
+    if scope.is_read_only() {
+        return;
+    }
+    let Ok(mut tx) = scope.begin(&state.db).await else {
+        return;
+    };
+    let marked = match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => tx
+            .mark_uninstall_request_dispatched(device_id, request_id, state.wall.now_ms())
+            .await
+            .ok()
+            .filter(|&updated| updated),
+        _ => None,
+    };
+    if marked.is_some() {
+        let _ = tx.commit().await;
+    } else {
+        let _ = tx.rollback().await;
+    }
+}
+
+/// Dispatches any `pending` remote uninstall request on `hello` completion for a `uninstall.v1`-capable
+/// device (`PR-183`, `TM-53`).
+async fn dispatch_pending_uninstall_if_any(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    ws: &mut ServerWs<Stream>,
+    send_seq: &mut u64,
+) -> JobStep {
+    let mut tx = match ctx.scope.begin_read(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    let device = match tx.device_for_handshake(&ctx.device_id).await {
+        Ok(Some(dev)) => dev,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return JobStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    if device.revoked || device.tenant_archived {
+        let _ = tx.rollback().await;
+        return JobStep::CloseRevoked;
+    }
+    if device.agent_removed {
+        let _ = tx.rollback().await;
+        return JobStep::Continue;
+    }
+    let pending_req = match tx.pending_uninstall_request(&ctx.device_id).await {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return JobStep::CloseGoingAway;
+        }
+    };
+    let _ = tx.rollback().await;
+
+    let Some(req) = pending_req else {
+        return JobStep::Continue;
+    };
+    if send_server_frame(
+        ws,
+        &ctx.effective_limits,
+        send_seq,
+        None,
+        ServerFrame::AgentUninstall(AgentUninstall {
+            request_id: req.id.clone(),
+            requested_at_ms: req.requested_at_ms,
+        }),
+        state.bounds.channel_write_timeout,
+    )
+    .await
+    .is_err()
+    {
+        return JobStep::Closed;
+    }
+    mark_uninstall_request_dispatched_best_effort(state, &ctx.scope, &ctx.device_id, &req.id).await;
+    JobStep::Continue
+}
+
+/// Outcome of processing one authenticated `agent.uninstall_report` frame (`PR-184`, `PR-185`, `AL-42`).
+enum UninstallReportStep {
+    /// Flush `agent.uninstall_ack`, then close cleanly with `1000` Normal Closure (`accepted`, `duplicate`,
+    /// `already_removed`).
+    ReplyAndCloseNormal(AgentUninstallAck),
+    /// Flush `agent.uninstall_ack` (`rejected`) and keep the channel open.
+    ReplyAndKeepOpen(AgentUninstallAck),
+    /// Device is revoked or missing: close with `4403` and write nothing.
+    CloseRevoked,
+    /// Transient database error: close with `1001` without sending a false receipt so the agent may retry.
+    CloseGoingAway,
+}
+
+/// Processes an authenticated `agent.uninstall_report` inside one tenant-scoped transaction (`PR-184`,
+/// `PR-185`, `AL-17`, `AL-42`, `TM-50`, `MT-139`, `MT-140`).
+async fn handle_uninstall_report(
+    state: &Arc<Shared>,
+    ctx: &mut AuthenticatedCtx,
+    report: &AgentUninstallReport,
+) -> UninstallReportStep {
+    if ctx.scope.is_read_only() {
+        return UninstallReportStep::ReplyAndKeepOpen(AgentUninstallAck {
+            report_id: report.report_id.clone(),
+            status: UninstallAckStatus::Rejected,
+            confirmed_at_ms: None,
+            reason: Some(UninstallRejectReason::ArchivedTenant),
+        });
+    }
+    let Ok(history_id) = new_id() else {
+        return UninstallReportStep::CloseGoingAway;
+    };
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return UninstallReportStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) => {
+            let _ = tx.rollback().await;
+            return UninstallReportStep::ReplyAndKeepOpen(AgentUninstallAck {
+                report_id: report.report_id.clone(),
+                status: UninstallAckStatus::Rejected,
+                confirmed_at_ms: None,
+                reason: Some(UninstallRejectReason::ArchivedTenant),
+            });
+        }
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return UninstallReportStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return UninstallReportStep::CloseGoingAway;
+        }
+    }
+
+    let now_ms = state.wall.now_ms();
+    let outcome = match tx
+        .confirm_device_uninstall(&ConfirmUninstallInput {
+            history_id,
+            device_id: ctx.device_id.clone(),
+            report: report.clone(),
+            now_ms,
+        })
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return UninstallReportStep::CloseGoingAway;
+        }
+    };
+
+    match outcome {
+        ConfirmUninstallOutcome::Confirmed { record, alert_id: _, alert_severity: _, jobs_interrupted } => {
+            if let Err(err) = tx.commit().await {
+                state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return UninstallReportStep::CloseGoingAway;
+            }
+            ctx.agent_removed = true;
+            if jobs_interrupted > 0 {
+                state.output_hub.notify_device_jobs_ended(ctx.scope.tenant(), &ctx.device_id);
+            }
+            state.site_offline.request_sweep();
+            state.delivery.request_fanout();
+            // Zero endpoint text (`actor_name`, `actor_sid`, `hostname`) in server logs (`AL-2`, `PR-185.6`).
+            state.log.info(
+                "agent_uninstall_confirmed",
+                &[
+                    ("source", Logged::Text(record.source.as_str())),
+                    ("mechanism", Logged::Text(record.mechanism.as_str())),
+                    ("actor_kind", Logged::Text(record.actor.kind.as_str())),
+                    ("jobs_interrupted", Logged::Number(jobs_interrupted)),
+                ],
+            );
+            UninstallReportStep::ReplyAndCloseNormal(AgentUninstallAck {
+                report_id: report.report_id.clone(),
+                status: UninstallAckStatus::Accepted,
+                confirmed_at_ms: Some(record.confirmed_at_ms),
+                reason: None,
+            })
+        }
+        ConfirmUninstallOutcome::Duplicate { confirmed_at_ms } => {
+            let _ = tx.rollback().await;
+            ctx.agent_removed = true;
+            UninstallReportStep::ReplyAndCloseNormal(AgentUninstallAck {
+                report_id: report.report_id.clone(),
+                status: UninstallAckStatus::Duplicate,
+                confirmed_at_ms: Some(confirmed_at_ms),
+                reason: None,
+            })
+        }
+        ConfirmUninstallOutcome::AlreadyRemoved { confirmed_at_ms } => {
+            let _ = tx.rollback().await;
+            ctx.agent_removed = true;
+            UninstallReportStep::ReplyAndCloseNormal(AgentUninstallAck {
+                report_id: report.report_id.clone(),
+                status: UninstallAckStatus::AlreadyRemoved,
+                confirmed_at_ms: Some(confirmed_at_ms),
+                reason: None,
+            })
+        }
+        ConfirmUninstallOutcome::UnknownRequest => {
+            let _ = tx.rollback().await;
+            UninstallReportStep::ReplyAndKeepOpen(AgentUninstallAck {
+                report_id: report.report_id.clone(),
+                status: UninstallAckStatus::Rejected,
+                confirmed_at_ms: None,
+                reason: Some(UninstallRejectReason::UnknownRequest),
+            })
+        }
+        ConfirmUninstallOutcome::TenantArchived => {
+            let _ = tx.rollback().await;
+            UninstallReportStep::ReplyAndKeepOpen(AgentUninstallAck {
+                report_id: report.report_id.clone(),
+                status: UninstallAckStatus::Rejected,
+                confirmed_at_ms: None,
+                reason: Some(UninstallRejectReason::ArchivedTenant),
+            })
+        }
+        ConfirmUninstallOutcome::DeviceRevokedOrMissing => {
+            let _ = tx.rollback().await;
+            UninstallReportStep::CloseRevoked
+        }
+    }
 }
 
 /// Evaluates delivery of `policy.set` from an already-loaded [`DevicePolicyDeliveryState`] (`PR-95`,

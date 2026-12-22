@@ -58,6 +58,12 @@ pub enum Refusal {
     AlertAlreadyAcknowledged,
     /// The alert was already resolved (`AL-9`).
     AlertAlreadyResolved,
+    /// The device is already revoked (`MT-141.1`).
+    DeviceRevoked,
+    /// The device's agent has already been confirmed removed (`MT-141.1`).
+    DeviceAlreadyRemoved,
+    /// A job cannot target a device whose agent has been confirmed removed (`MT-140.3`).
+    DeviceAgentRemoved,
     /// Something the server depends on did not answer.
     Unavailable,
     /// The server failed. The log says how; the answer does not.
@@ -76,7 +82,12 @@ impl Refusal {
             | Self::StepUpFailed
             | Self::EnrollmentRefused => StatusCode::FORBIDDEN,
             Self::Unauthenticated | Self::SignInFailed | Self::SetupRefused => StatusCode::UNAUTHORIZED,
-            Self::Conflict | Self::AlertAlreadyAcknowledged | Self::AlertAlreadyResolved => StatusCode::CONFLICT,
+            Self::Conflict
+            | Self::AlertAlreadyAcknowledged
+            | Self::AlertAlreadyResolved
+            | Self::DeviceRevoked
+            | Self::DeviceAlreadyRemoved
+            | Self::DeviceAgentRemoved => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest | Self::PasskeyRefused => StatusCode::BAD_REQUEST,
@@ -111,6 +122,9 @@ impl Refusal {
             Self::Conflict => "conflict",
             Self::AlertAlreadyAcknowledged => "alert_already_acknowledged",
             Self::AlertAlreadyResolved => "alert_already_resolved",
+            Self::DeviceRevoked => "device_revoked",
+            Self::DeviceAlreadyRemoved => "device_already_removed",
+            Self::DeviceAgentRemoved => "device_agent_removed",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
@@ -137,6 +151,9 @@ impl Refusal {
             Self::Conflict => "This cannot be done as things stand.",
             Self::AlertAlreadyAcknowledged => "This alert is already acknowledged.",
             Self::AlertAlreadyResolved => "This alert is already resolved.",
+            Self::DeviceRevoked => "This device has been revoked.",
+            Self::DeviceAlreadyRemoved => "This device's agent has already been removed.",
+            Self::DeviceAgentRemoved => "This device's agent has been removed.",
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
         }
@@ -196,7 +213,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 21] = [
+    const ALL: [Refusal; 24] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
@@ -216,6 +233,9 @@ mod tests {
         Refusal::Conflict,
         Refusal::AlertAlreadyAcknowledged,
         Refusal::AlertAlreadyResolved,
+        Refusal::DeviceRevoked,
+        Refusal::DeviceAlreadyRemoved,
+        Refusal::DeviceAgentRemoved,
         Refusal::Unavailable,
         Refusal::Internal,
     ];

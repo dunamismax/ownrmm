@@ -396,7 +396,13 @@ async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -
     if locked_devices.len() != request.device_ids.len() {
         return Err(Refusal::NotFound);
     }
-    if locked_devices.iter().any(|dev| dev.revoked) || version.script_archived_ms.is_some() {
+    if locked_devices.iter().any(|dev| dev.revoked) {
+        return Err(Refusal::Conflict);
+    }
+    if locked_devices.iter().any(|dev| dev.agent_removed) {
+        return Err(Refusal::DeviceAgentRemoved);
+    }
+    if version.script_archived_ms.is_some() {
         return Err(Refusal::Conflict);
     }
 
@@ -670,6 +676,9 @@ async fn try_run_ad_hoc(state: &Shared, granted: Granted, request_body: Body) ->
     }
     if locked_devices.iter().any(|dev| dev.revoked) {
         return Err(Refusal::Conflict);
+    }
+    if locked_devices.iter().any(|dev| dev.agent_removed) {
+        return Err(Refusal::DeviceAgentRemoved);
     }
     for dev in &locked_devices {
         let Some(os) = dev.os_family else {

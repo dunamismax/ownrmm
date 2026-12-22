@@ -14,7 +14,7 @@ use ownrmm_db::{
     ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
     JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE,
     SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE,
-    TAGS_PER_TENANT,
+    TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE, UNINSTALL_HISTORY_PAGE_MAX,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -29,6 +29,7 @@ use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYT
 use ownrmm_proto::metrics::METRIC_SAMPLE_BATCH_MAX;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::sign::PublicKey;
+use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
 
 use crate::alerts::ALERTS_PAGE_DEFAULT;
 use crate::client::{ProxyMark, Salt};
@@ -492,6 +493,10 @@ pub struct Bounds {
     pub alert_deliveries_page: u32,
     /// Maximum alert deliveries per page (`AL-35`: 200).
     pub alert_deliveries_page_max: u32,
+    /// Default confirmed uninstall history page size (`MT-141.2`: 100).
+    pub uninstall_history_page: u32,
+    /// Maximum confirmed uninstall history page size (`MT-141.2`: 200).
+    pub uninstall_history_page_max: u32,
 }
 
 impl Bounds {
@@ -561,7 +566,13 @@ impl Default for Bounds {
             channel_frame_bytes_to_agent: FRAME_BYTES_TO_AGENT,
             policy_set_min_interval: Duration::from_secs(60),
             policy_set_tracker_entries: 65_536,
-            channel_features: &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE, EVENT_LOG_FEATURE],
+            channel_features: &[
+                START_GRANT_FEATURE,
+                INVENTORY_FEATURE,
+                POLICY_REPORT_FEATURE,
+                EVENT_LOG_FEATURE,
+                UNINSTALL_FEATURE,
+            ],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
@@ -696,6 +707,8 @@ impl Default for Bounds {
             alert_routes_page: ALERT_ROUTES_PAGE,
             alert_deliveries_page: ALERT_DELIVERIES_PAGE,
             alert_deliveries_page_max: ALERT_DELIVERIES_PAGE_MAX,
+            uninstall_history_page: UNINSTALL_HISTORY_PAGE,
+            uninstall_history_page_max: UNINSTALL_HISTORY_PAGE_MAX,
         }
     }
 }
@@ -1153,7 +1166,7 @@ mod tests {
         );
         assert_eq!(
             bounds.channel_features,
-            &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE, EVENT_LOG_FEATURE]
+            &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE, EVENT_LOG_FEATURE, UNINSTALL_FEATURE]
         );
         assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));
         assert_eq!(bounds.policy_set_tracker_entries, 65_536);
@@ -1316,6 +1329,8 @@ mod tests {
         assert_eq!(bounds.event_log_rules, DEFAULT_EVENT_LOG_WATCH_SPECS);
         assert!(!bounds.event_log_rules.is_empty());
         assert!(bounds.channel_features.contains(&EVENT_LOG_FEATURE));
+        assert!(bounds.channel_features.contains(&UNINSTALL_FEATURE));
+        assert_eq!((bounds.uninstall_history_page, bounds.uninstall_history_page_max), (100, 200));
     }
 
     #[test]

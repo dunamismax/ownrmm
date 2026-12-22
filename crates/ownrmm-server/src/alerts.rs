@@ -74,7 +74,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 /// Strictly percent-decodes a composite cursor query value (`:` may arrive raw or as `%3A` from
 /// `URLSearchParams`), rejecting malformed escapes, control bytes, non-UTF-8, or oversized strings (`AL-2`).
-fn decode_cursor_param(raw: &str) -> Result<String, Refusal> {
+pub(crate) fn decode_cursor_param(raw: &str) -> Result<String, Refusal> {
     let bytes = raw.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len().min(MAX_CURSOR_BYTES + 1));
     let mut idx = 0;
@@ -106,7 +106,7 @@ fn decode_cursor_param(raw: &str) -> Result<String, Refusal> {
 }
 
 /// Strict `PR-17` positive integer parser for `limit` (`[1-9][0-9]*` in `1..=max_limit`).
-fn parse_limit(raw: &str, max_limit: u32) -> Result<u32, Refusal> {
+pub(crate) fn parse_limit(raw: &str, max_limit: u32) -> Result<u32, Refusal> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
         return Err(Refusal::BadRequest);

@@ -217,6 +217,18 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::RevokeDevice),
             devices::revoke,
         ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall",
+            action(Action::UninstallAgent),
+            devices::uninstall,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/uninstall-history",
+            action(Action::SeeDevices),
+            devices::uninstall_history,
+        ),
         // Policies, assignments, preview, tags and device placement (MT-63, MT-116 to MT-120).
         route(
             Verb::Get,

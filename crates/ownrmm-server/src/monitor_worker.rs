@@ -678,7 +678,7 @@ pub async fn evaluate_and_commit_monitor_detailed(
                 return Err(err.into());
             }
         };
-        if !locked.first().is_some_and(|dev| !dev.revoked) {
+        if !locked.first().is_some_and(|dev| !dev.revoked && !dev.agent_removed) {
             let _ = tx.rollback().await;
             return Ok((MonitorCommitResult::SkippedInactive, false));
         }
@@ -1050,7 +1050,7 @@ async fn evaluate_and_commit_defender_signature_age(
             return Err(err.into());
         }
     };
-    if !locked.first().is_some_and(|dev| !dev.revoked) {
+    if !locked.first().is_some_and(|dev| !dev.revoked && !dev.agent_removed) {
         let _ = tx.rollback().await;
         return Ok(MonitorCommitResult::SkippedInactive);
     }
@@ -2317,7 +2317,7 @@ async fn evaluate_and_commit_pending_reboot(
             return Err(err.into());
         }
     };
-    if !locked.first().is_some_and(|dev| !dev.revoked) {
+    if !locked.first().is_some_and(|dev| !dev.revoked && !dev.agent_removed) {
         let _ = tx.rollback().await;
         return Ok(MonitorCommitResult::SkippedInactive);
     }

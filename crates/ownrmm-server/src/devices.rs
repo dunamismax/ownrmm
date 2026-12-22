@@ -9,22 +9,32 @@
 //! at once with `4403` (PR-110, PR-160).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Extension;
 use axum::body::Body;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use ownrmm_db::{AuditRecord, DeviceDetail, DeviceSummaryRow, Hold, RevokedDevice};
-use ownrmm_proto::api::{DeviceInfo, DeviceRing, DeviceSummary, EmptyRequest, Page, SMALL_REQUEST_BYTES};
+use ownrmm_db::cross_tenant::Claimed;
+use ownrmm_db::{
+    AuditRecord, DeviceDetail, DeviceSummaryRow, Hold, RequestUninstallOutcome, RevokedDevice, TenantScope,
+    UninstallHistoryFilter,
+};
+use ownrmm_proto::api::{
+    DeviceInfo, DeviceRing, DeviceSummary, DeviceUninstallRequestResponse, EmptyRequest, Page, SMALL_REQUEST_BYTES,
+};
 use ownrmm_proto::audit::AuditActor;
-use ownrmm_proto::channel::Capability;
+use ownrmm_proto::channel::{Capability, ServerFrame};
 use ownrmm_proto::encoding::{Id, hex_encode};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::FRAME_BYTES_TO_SERVER;
+use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE, UninstallHistoryCursor, UninstallSource};
 
 use crate::access::Granted;
+use crate::alerts::{decode_cursor_param, parse_limit};
 use crate::authz::Facts;
+use crate::entropy::new_id;
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
@@ -271,6 +281,220 @@ async fn try_revoke(
     Ok(respond::body(StatusCode::OK, &info))
 }
 
+/// `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall`: requests remote agent uninstall behind
+/// `Action::UninstallAgent` (`super_admin` and `tenant_admin`, step-up always, `D-14`, `PR-182` to `PR-185`,
+/// `MT-139` to `MT-141`).
+///
+/// Creates one `pending` row in `app.device_uninstall_requests` and writes one `device.uninstall_request`
+/// audit entry (or returns an existing `pending` row idempotently with `already_pending: true` and `0` audit
+/// entries). Never marks `devices.agent_removed_at` or opens an `agent_removed` alert until the agent returns
+/// a durable authenticated `agent.uninstall_report`. Immediately after PostgreSQL commits (`commit_then`),
+/// pushes `agent.uninstall` onto the live channel if the device is connected post-`hello` with `uninstall.v1`
+/// negotiated and the server is not in restore quarantine (`TM-53`), and records `dispatched_at` best-effort.
+pub async fn uninstall(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request: Request,
+) -> Response {
+    let query = request.uri().query().map(str::to_owned);
+    answer(try_uninstall(&state.0, granted, &parameters, query.as_deref(), request.into_body()).await)
+}
+
+async fn try_uninstall(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    query: Option<&str>,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    if query.is_some_and(|q| !q.is_empty()) {
+        return Err(Refusal::BadRequest);
+    }
+    let device_id = named(parameters)?;
+    let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+
+    let request_id = new_id().map_err(|_| Refusal::Internal)?;
+    let actor = cleared.operator().id.clone();
+    let tenant_id = cleared.scope()?.tenant().clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let mut change = cleared.tenant_change(state, Hold::Shared).await?;
+    let now_ms = change.now_ms;
+    let (mut info, already_pending) =
+        match change.tx.request_device_uninstall(&request_id, &device_id, &actor, now_ms).await.map_err(failed)? {
+            RequestUninstallOutcome::Created(info) => (info, false),
+            RequestUninstallOutcome::AlreadyPending(info) => (info, true),
+            RequestUninstallOutcome::DeviceRevoked => return Err(Refusal::DeviceRevoked),
+            RequestUninstallOutcome::DeviceAlreadyRemoved => return Err(Refusal::DeviceAlreadyRemoved),
+            RequestUninstallOutcome::NotFound => return Err(Refusal::NotFound),
+        };
+
+    let channels = state.channels.clone();
+    let scheduler = state.scheduler.clone();
+    let push_tenant = tenant_id.clone();
+    let push_device = device_id.clone();
+    let push_req_id = info.id.clone();
+    let push_req_ms = info.requested_at_ms;
+    let dispatch_outcome = Arc::new(Mutex::new((false, None, false)));
+    let dispatch_outcome_hook = dispatch_outcome.clone();
+
+    change
+        .commit_then(state, move || {
+            let result = match channels.connection_info(&push_device) {
+                Some(conn) if conn.tenant_id == push_tenant => {
+                    if conn.hello_received {
+                        let supports = conn.negotiated_features.contains(UNINSTALL_FEATURE);
+                        let dispatched = if supports && !scheduler.is_quarantined() {
+                            channels
+                                .send_frame(
+                                    &push_device,
+                                    ServerFrame::AgentUninstall(AgentUninstall {
+                                        request_id: push_req_id,
+                                        requested_at_ms: push_req_ms,
+                                    }),
+                                )
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        (true, Some(supports), dispatched)
+                    } else {
+                        (true, None, false)
+                    }
+                }
+                _ => (false, None, false),
+            };
+            *dispatch_outcome_hook.lock().unwrap_or_else(PoisonError::into_inner) = result;
+        })
+        .await?;
+
+    let (device_connected, agent_supports_uninstall, dispatched) =
+        *dispatch_outcome.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // Best-effort `dispatched_at` update after the operator transaction and turn have released (`MT-95`,
+    // `MT-140.2`, `MT-141.1`). The channel task also records `dispatched_at` when flushing the frame.
+    if dispatched && info.dispatched_at_ms.is_none() {
+        let dispatch_ms = state.wall.now_ms();
+        if let Ok(scope) = TenantScope::for_claimed(&Claimed { tenant: tenant_id, id: device_id.clone() })
+            && let Ok(mut tx) = scope.begin(&state.db).await
+        {
+            let marked = match tx.lock_tenant(Hold::Shared).await {
+                Ok(Some(false)) => tx
+                    .mark_uninstall_request_dispatched(&device_id, &info.id, dispatch_ms)
+                    .await
+                    .ok()
+                    .filter(|&updated| updated),
+                _ => None,
+            };
+            if marked.is_some() {
+                if tx.commit().await.is_ok() {
+                    info.dispatched_at_ms = Some(dispatch_ms);
+                }
+            } else {
+                let _ = tx.rollback().await;
+            }
+        }
+    }
+
+    Ok(respond::body(
+        StatusCode::OK,
+        &DeviceUninstallRequestResponse {
+            request: info,
+            already_pending,
+            dispatched,
+            device_connected,
+            agent_supports_uninstall,
+        },
+    ))
+}
+
+/// Strict query parser for `GET /api/v1/tenants/{tenant_id}/uninstall-history` (`MT-141.2`).
+fn parse_uninstall_history_query(
+    query: Option<&str>,
+    default_limit: u32,
+    max_limit: u32,
+) -> Result<UninstallHistoryFilter, Refusal> {
+    let mut parsed = UninstallHistoryFilter {
+        site_id: None,
+        device_id: None,
+        source: None,
+        after: None,
+        limit: default_limit.clamp(1, max_limit),
+    };
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok(parsed);
+    };
+    let mut saw_limit = false;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').ok_or(Refusal::BadRequest)?;
+        if value.is_empty() {
+            return Err(Refusal::BadRequest);
+        }
+        match key {
+            "site_id" => {
+                if parsed.site_id.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                parsed.site_id = Some(Id::parse(value).map_err(|_| Refusal::BadRequest)?);
+            }
+            "device_id" => {
+                if parsed.device_id.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                parsed.device_id = Some(Id::parse(value).map_err(|_| Refusal::BadRequest)?);
+            }
+            "source" => {
+                if parsed.source.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                parsed.source = Some(UninstallSource::parse(value).ok_or(Refusal::BadRequest)?);
+            }
+            "after" => {
+                if parsed.after.is_some() {
+                    return Err(Refusal::BadRequest);
+                }
+                let decoded = decode_cursor_param(value)?;
+                parsed.after = Some(UninstallHistoryCursor::parse(&decoded).map_err(|_| Refusal::BadRequest)?);
+            }
+            "limit" => {
+                if saw_limit {
+                    return Err(Refusal::BadRequest);
+                }
+                saw_limit = true;
+                parsed.limit = parse_limit(value, max_limit)?;
+            }
+            _ => return Err(Refusal::BadRequest),
+        }
+    }
+    Ok(parsed)
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/uninstall-history`: paginated read of immutable confirmed agent removals
+/// ordered by `(confirmed_at DESC, id DESC)` (`MT-139.3`, `MT-141.2`). Reads on one `REPEATABLE READ, READ
+/// ONLY` snapshot and never renews the session (`Q-45`).
+pub async fn uninstall_history(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request: Request,
+) -> Response {
+    answer(try_uninstall_history(&state.0, granted, request.uri().query()).await)
+}
+
+async fn try_uninstall_history(state: &Shared, granted: Granted, query: Option<&str>) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let filter = parse_uninstall_history_query(
+        query,
+        state.bounds.uninstall_history_page,
+        state.bounds.uninstall_history_page_max,
+    )?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut reading = cleared.tenant_read(state).await?;
+    let page = reading.tx.list_uninstall_history(&filter).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    Ok(respond::body(StatusCode::OK, &page))
+}
+
 #[cfg(test)]
 mod tests {
     use ownrmm_db::DeviceSummaryRow;
@@ -377,6 +601,72 @@ mod tests {
             "bare".to_owned(),
         ] {
             assert_eq!(parse_list_query(Some(&bad)), Err(Refusal::BadRequest), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mt_141_uninstall_history_query_validates_filters_encoded_cursor_and_strict_limit() {
+        let site = "0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9";
+        let device = "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f0";
+        let rec = "2a3b4c5d-6e7f-4071-8293-a4b5c6d7e8f1";
+        let site_id = Id::parse(site).expect("site id");
+        let device_id = Id::parse(device).expect("device id");
+        let rec_id = Id::parse(rec).expect("record id");
+
+        assert_eq!(
+            parse_uninstall_history_query(None, 100, 200),
+            Ok(UninstallHistoryFilter { site_id: None, device_id: None, source: None, after: None, limit: 100 })
+        );
+        assert_eq!(
+            parse_uninstall_history_query(
+                Some(&format!("site_id={site}&device_id={device}&source=local&after=1700000000000%3A{rec}&limit=25")),
+                100,
+                200,
+            ),
+            Ok(UninstallHistoryFilter {
+                site_id: Some(site_id.clone()),
+                device_id: Some(device_id.clone()),
+                source: Some(UninstallSource::Local),
+                after: Some(UninstallHistoryCursor { confirmed_ms: 1_700_000_000_000, id: rec_id.clone() }),
+                limit: 25,
+            })
+        );
+        assert_eq!(
+            parse_uninstall_history_query(
+                Some(&format!("source=remote_operator&after=1700000000000:{rec}&limit=200")),
+                100,
+                200,
+            ),
+            Ok(UninstallHistoryFilter {
+                site_id: None,
+                device_id: None,
+                source: Some(UninstallSource::RemoteOperator),
+                after: Some(UninstallHistoryCursor { confirmed_ms: 1_700_000_000_000, id: rec_id }),
+                limit: 200,
+            })
+        );
+
+        for bad in [
+            "site_id=".to_owned(),
+            "device_id=".to_owned(),
+            "source=".to_owned(),
+            "source=operator".to_owned(),
+            "after=".to_owned(),
+            "after=bad".to_owned(),
+            format!("after=01:{rec}"),
+            format!("after=1700000000000%3G{rec}"),
+            "limit=0".to_owned(),
+            "limit=01".to_owned(),
+            "limit=201".to_owned(),
+            "limit=-1".to_owned(),
+            format!("site_id={site}&site_id={site}"),
+            format!("device_id={device}&device_id={device}"),
+            "source=local&source=remote_operator".to_owned(),
+            "limit=10&limit=20".to_owned(),
+            "extra=1".to_owned(),
+            "bare".to_owned(),
+        ] {
+            assert_eq!(parse_uninstall_history_query(Some(&bad), 100, 200), Err(Refusal::BadRequest), "{bad}");
         }
     }
 }

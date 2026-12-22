@@ -2005,7 +2005,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 101] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 103] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2042,6 +2042,8 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/revoke"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/uninstall-history"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/policies"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/policies"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/policies/preview"),
@@ -4097,6 +4099,11 @@ mod integration {
                         "/api/v1/tenants/{tenant_id}/inventory/software",
                         format!("/api/v1/tenants/{}/inventory/software", cast.tenant_a),
                     ),
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/uninstall-history",
+                        format!("/api/v1/tenants/{}/uninstall-history", cast.tenant_a),
+                    ),
                 ] {
                     let raccess = access_of(rverb, rtmpl);
                     walked_seen.insert((rverb, rtmpl));
@@ -4684,6 +4691,111 @@ mod integration {
                                 // Repeat revoke -> 200, 0 audit (MT-72, MT-102).
                                 let repeat = world.call("POST", &path, Some(&s), Some("{}")).await;
                                 assert_eq!(repeat.status, 200);
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(p2.is_empty() && t2.is_empty());
+                            }
+                            other => {
+                                assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                                assert!(t.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Route: POST /api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall ---
+            {
+                let (verb, tmpl) = (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall");
+                let access = access_of(verb, tmpl);
+                walked_seen.insert((verb, tmpl));
+
+                let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
+                    .await
+                    .expect("lookup")
+                    .expect("scope");
+                let mut uninstall_devices = Vec::new();
+                for seed in 0..5_u8 {
+                    let dev_id = new_id().expect("uninstall walk device id");
+                    let mut tx = scope.begin(&world.db).await.expect("tx");
+                    tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+                    assert!(
+                        tx.insert_device(&NewDevice {
+                            id: dev_id.clone(),
+                            site: primary_site.id.clone(),
+                            public_key: [0x90 + seed; 32],
+                            enrollment_token: Some(primary_token_id.clone()),
+                            enrolled_ms: world.now_ms(),
+                            hostname: Some(format!("walk-uninstall-dev-{seed}")),
+                            os_family: None,
+                            os_version: None,
+                            arch: None,
+                            agent_version: None,
+                        })
+                        .await
+                        .expect("insert uninstall walk device")
+                    );
+                    tx.commit().await.expect("commit uninstall walk device");
+                    uninstall_devices.push(dev_id);
+                }
+                let fallback_uninstall_dev = uninstall_devices.pop().expect("fallback uninstall device");
+                let fallback_path =
+                    format!("/api/v1/tenants/{}/devices/{}/uninstall", cast.tenant_a, fallback_uninstall_dev);
+                assert_unauth(&world.call("POST", &fallback_path, None, Some("{}")).await, verb, tmpl);
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let admin_fresh = world.session(&admin_account).await;
+                audit.sync(world, &cast.tenant_a, &admin_account).await;
+                for bad_id in ["not-a-uuid", "00000000-0000-4000-8000-000000000000"] {
+                    let r = world
+                        .call(
+                            "POST",
+                            &format!("/api/v1/tenants/{}/devices/{bad_id}/uninstall", cast.tenant_a),
+                            Some(&admin_fresh),
+                            Some("{}"),
+                        )
+                        .await;
+                    assert_eq!((r.status, error_code(&r).as_str()), (404, "not_found"), "{bad_id}");
+                }
+                let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                assert!(p.is_empty() && t.is_empty());
+
+                let mut next_uninstall = uninstall_devices.into_iter();
+                for m in &mut members {
+                    for proof in all_proofs {
+                        let (s, _) =
+                            session_in_proof(world, m, proof, &mut audit, &cast.tenant_a, &admin_account).await;
+                        let expect = gate_expect(access, m, proof);
+                        let target_id = if expect == GateExpect::Allow {
+                            next_uninstall.next().expect("a fresh uninstall walk device")
+                        } else {
+                            fallback_uninstall_dev.clone()
+                        };
+                        let path = format!("/api/v1/tenants/{}/devices/{}/uninstall", cast.tenant_a, target_id);
+                        let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                        assert!(p.is_empty());
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                                let resp: ownrmm_proto::api::DeviceUninstallRequestResponse =
+                                    serde_json::from_slice(&r.body).expect("DeviceUninstallRequestResponse");
+                                assert_eq!(resp.request.device_id, target_id);
+                                assert!(!resp.already_pending);
+                                assert!(!resp.dispatched);
+                                assert!(!resp.device_connected);
+                                assert_eq!(resp.agent_supports_uninstall, None);
+                                assert_eq!(actions(&t), ["device.uninstall_request"]);
+                                assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                                assert_eq!(t[0].entry.target, Some(("device".to_owned(), Some(target_id.clone()))));
+                                assert_eq!(detail_str(&t[0], "request_id"), Some(resp.request.id.as_str()));
+                                // Repeat request on pending device -> 200 `already_pending: true`, 0 audit (`MT-72`).
+                                let repeat = world.call("POST", &path, Some(&s), Some("{}")).await;
+                                assert_eq!(repeat.status, 200);
+                                let repeat_resp: ownrmm_proto::api::DeviceUninstallRequestResponse =
+                                    serde_json::from_slice(&repeat.body).expect("repeat response");
+                                assert!(repeat_resp.already_pending);
+                                assert_eq!(repeat_resp.request.id, resp.request.id);
                                 let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
                                 assert!(p2.is_empty() && t2.is_empty());
                             }
