@@ -11,15 +11,15 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
-| **Next step** | `P3.1b · Scan and report` (Tracks P, S and A). `P4.2a`, `P4.2b`, `P4.3a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too. |
+| **Next step** | `P3.1c · Download and install` (Track A). `P3.2c`, `P4.2a`, `P4.2b`, `P4.3a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too. |
 | **In progress** | None (no active session, no lab VM reserved). |
 | **Background run** | None. CI passed on `6a775dd` (run `51150619156`), which covers `P1.12`, and on `f3e1603` (`51095327322`). `d12e103` (`51136864310`) had failed on a rules test that broke every afternoon in New York; `6a775dd` fixes the test. `24115f0` (`51137329639`) was cancelled at 45 minutes, after installing the browsers took 27. The scheduled macOS run of 2026-12-22 (`51102059667`, on `f3e1603`) is marked failed but ran no test: GitHub never assigned it a runner. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design) and `Q-54` before `P15.2`. |
 | **Live site** | `ownrmm-server` `6a775dd`, deployed 2026-12-22 with migration `0019`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
-| **`main`** | Level with the live server at `6a775dd`, apart from documents, and with the live site at `4feb88b`. `P3.1a` added types that nothing sends yet. |
-| **Last updated** | 2026-12-22. `ownrmm-server` `6a775dd` is live with `P1.11` to `P1.13` and migration `0019`. See the [handoff](#handoff-log). |
+| **`main`** | Ahead of the live server by `P3.1b`: the `patch.v1` feature and migration `0020`, which is additive and not deployed. Level with the live site at `4feb88b`. |
+| **Last updated** | 2026-12-22. The agent scans for updates and reports them, and the server keeps the reports (`P3.1b`). Not deployed. See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -122,6 +122,7 @@ All **123 settled `Q-n` decisions** (every one from `Q-1` to `Q-124` except `Q-5
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
+| Q-125 | **Which target applies to a security update that Microsoft did not rate?** The targets are 14 days for critical and 30 for important (WU-106). The lab found that the monthly cumulative update of Windows carries no severity on any version, so with the rule as it stands the most important update of each month would have no target and no part in the share. | *Default:* an update of the class `security_updates` or `critical_updates` without a severity takes the tenant's target for critical, and the report still shows it as "not rated". A yes costs: the share of updates on time can only get stricter, and a tenant who wants more time for the monthly update sets the critical target higher. | P3.3 |
 | Q-54 | **May a device key held in a TPM use another algorithm than Ed25519?** D-11 makes every device identity an Ed25519 key, and PR-20 to PR-26 verify only that family. Most TPM 2.0 chips make ECDSA P-256 and RSA keys, and few or none make Ed25519, so `P15.2`'s non-exportable TPM key cannot meet D-11 on most hardware. The choices are a second key family (P-256) for TPM-held keys, which changes D-11 and the protocol, or keeping Ed25519 with the TPM only protecting the key at rest, which gives up non-exportability. | **Default, not yet decided:** device keys stay software Ed25519 keys under D-11, and `P15.2` does not start until the owner decides. Nothing before 2.0 depends on it. Asked on 2026-12-13: the owner decides before `P15.2`, and the default stands until then. Confirmed on 2026-12-22. | P15.2 |
 
 ## Phase overview
@@ -272,16 +273,11 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 ## Phase 3 · Windows Update
 
-- [ ] **P3.1b · Scan and report** · Track A · Depends on: P3.1a (closed)
-  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: os/windows WUA scan.
-  - [ ] The agent reports each update's KB number, title, categories, severity, size and state, and whether a reboot is pending. It reports where updates come from (Microsoft Update or WSUS) and does not fight a WSUS or Group Policy configuration.
-  - [ ] Tests exercise a machine that is offline, WSUS unavailable, updates managed externally, an empty scan and a changed revision. The agent keeps the last successful scan separate from a failed attempt. It never changes the configured source.
-  - Note (from `P3.1a`): the step that first sends `patch.report` adds `AgentFrame::PatchReport(Box<PatchReport>)` and `ServerFrame::PatchReportAck(PatchReportAck)` to `crates/ownrmm-proto/src/channel.rs`, with their arms in `ownrmm-server` (`channel.rs`, `registry.rs`) and `ownrmm-agent-core` (`agent.rs`), in one commit across Tracks P, S and A: both sides match on these lists without a default arm. *Install now* and *Restart* (`WU-92`, `WU-93`) need a new job kind and a feature of their own (`PR-191`, item 4). Answer the `P3.1b` items of section 16 of `patching.md` in the lab before the code that depends on them.
-
-- [ ] **P3.1c · Download and install** · Track A · Depends on: P3.1b
+- [ ] **P3.1c · Download and install** · Track A · Depends on: P3.1b (closed)
   - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: os/windows WUA worker.
   - [ ] The agent searches, downloads and installs through the Windows Update Agent (WUA) COM interfaces (`IUpdateSession`, `IUpdateSearcher`, `IUpdateDownloader`, `IUpdateInstaller`) on a dedicated COM thread, with timeouts and cancellation, never blocking the agent's loop (R-8).
   - [ ] Tests cover a result code (HRESULT) for each item, partial success, a busy Windows Update Agent, a pending reboot, declined licence terms, an update that needs attention, low disk space, a pause on a metered connection, cancellation and a late callback. The agent stores its intent before it starts. Operations that change the machine never overlap. After a completion whose outcome is uncertain, the agent scans again before any retry.
+  - Note (from `P3.1b`): the scan runs in `crates/ownrmm-agent-core/src/patch.rs` (everything that decides) over `crates/ownrmm-agent/src/os/windows/wua.rs` (one COM thread, by `IDispatch`). The states of `WU-28` are `ownrmm_proto::patch::Worker`, already used for scans. The server already stores outcomes (`MT-158`). A machine that waits for a restart never has a complete scan, so `WU-41` and `WU-74` changed: read them again. `ownrmm-agent observe-updates` scans once and prints the report. Seen in passing, for section 16, item 5: an update that a restart finished was found by `IsInstalled=1` under the same identity.
 
 - [ ] **P3.1 · The Windows Update Agent driver** · Track A · Depends on: P3.1c
   - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: Windows update integration.
@@ -318,7 +314,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 - [ ] **P3.3a · Store scan evidence** · Track P, D, S · Depends on: P3.2
   - Spec: TM-24, TM-35, TM-36; PR-149; MT-80, MT-95, `docs/spec/patching.md` (P3.1a). Touches: patch history, scope queries, servicing data.
   - [ ] Verify the Microsoft lifecycle sources, each versioned and dated, by edition, build, entitlement and time. For a full rolling year, store each update's revision, its release evidence, its install, and each exception's actor and reason. Anything whose date is unknown stays outside the verified targets and remains visible.
-  - Note (from `P3.1a`): this needs the answer to section 16, item 3 of `patching.md` (how to recognise a feature update), which `P3.1b` finds in the lab. Until then a machine that is offered one reads as `unverified` (`WU-103`).
+  - Note (from `P3.1b`): a feature update is recognised by the classification `upgrades` (`WU-8`). None was on offer in the lab, so the first machine that is offered one confirms it. The history can start from `device_patch_reports` and `device_patch_outcomes` (`MT-158`); `patch_status` is still empty. The cumulative update of Windows never names the one it replaces (`WU-51`, `WU-112`), so this step decides how a skipped month ends.
 
 - [ ] **P3.3b · Browse compliance** · Track S, W · Depends on: P3.3a
   - Spec: TM-24, TM-35, TM-36; PR-149; MT-80, MT-95, `docs/spec/patching.md` (P3.1a). Touches: patch dashboard, API.
@@ -631,6 +627,8 @@ Ideas that are not decisions. Each becomes a step only if the owner adds it. Eve
 
 - **A database test that depends on the machine's locale** (found in `P3.1a`). `mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order` expects a rule named `~ the last` to come last and compares names byte by byte. PostgreSQL sorts them by the database's locale, so the test passes in CI and fails on a Mac whose cluster uses `en_US.UTF-8`. Give the fixture a name that is last everywhere, and compare the pages with the whole list.
 
+- **Native tests over SSH need somebody signed in** (found in `P3.1b`). Since `P1.15` the build VM restarts to its sign-in screen, and seven DPAPI tests of `lab-windows.sh test` then fail with `PermissionDenied`, because an SSH logon with a key has no DPAPI key of its own. Running the test executable as `SYSTEM` through a one-shot task passes them, and fails two others that make a standard user from their own token. The script could run both ways and join the results. CI's runner passes them all.
+
 - **The lab script still trusts GitHub's filtered list of runs** (found in `P1.14`). `scripts/lab-windows.sh:216` picks the agent build to download from the runs GitHub filters by `status`, the list that once named an older run (`Q-80`). A stale list could fetch an older build; `--run <id>` avoids it. `scripts/ci-filter.sh --last-pass` shows how to read the unfiltered list.
 
 The four that were here on 2026-12-22 are now `P1.11`, `P1.13` and `P10.6` (Q-118).
@@ -642,6 +640,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 ## Handoff log
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
+
+**2026-12-22 · Track P, D, S, A · Closed `P3.1b · Scan and report`.**
+
+- The agent scans for updates on a thread of its own and reports them; the server stores a report before it confirms it. It only looks: nothing is downloaded, installed or restarted, and the update settings of every lab machine were the same before and after each scan.
+- The lab answered items 2, 3, 4, 10, 13 and 14 of section 16 and changed rules before the code. The two that matter most: one dead source of two ends as "succeeded with errors" and no update, which would have emptied the last good list, and a machine whose user paused updates in Settings would have read as fully patched (new item 16).
+- The server keeps two tables (`MT-158`): the latest report as a document, with the first receipt of its list, and each outcome once. The second is there from the start because an agent forgets what the server confirms. The history stays `P3.3a`'s.
+- Gate: 1,121 Rust tests passed, clippy, the workspace rules, `sqlx-prepare.sh --check`, `check-windows-agent.sh`, the web gate, and five lab VMs ([the lab matrix](docs/windows-lab-matrix.md), section 8). A fresh-context reader found 1 critical and 13 major problems in the rules, all corrected; the corrections were not read again. Not seen in the lab: a feature update, an update in two revisions, a real MDM enrolment, Configuration Manager.
+- Opened `Q-125` with a default. Not deployed (`Deploy: N/A`): migration `0020` is additive and goes first. **Next:** `P3.1c`.
 
 **2026-12-22 · Track O, S, W · Deployed `ownrmm-server` `6a775dd` with migration `0019`.**
 
@@ -656,11 +662,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The four disposable VMs have a new clean checkpoint with the setting. Each was restored, passed `check-clean`, was restarted once more from it and restored again. The old checkpoints are kept. The build VM kept its tools, cache and recovery checkpoint, and that recovery checkpoint does not have the setting.
 - The Windows 10 Pro VM was off the tailnet with this same fault. Turning the setting on through the Hyper-V host brought it back without a Windows sign-in. The two Windows 11 VMs do not accept SSH on the host's network, so that way in does not exist for them.
 - Not tested: a restart of the Hyper-V host, and an update of Tailscale. Only documents changed, so no suite ran. Not deployed (`Deploy: N/A`). **Next:** `P3.1b`.
-
-**2026-12-22 · Track P, D, S · Closed `P1.12 · Cancel waiting jobs, and outlast a slow change`.**
-
-- Withdrawing a script version's approval also cancels every job made from it that has no start grant yet, in the same transaction and in the name of whoever withdrew (`MT-99`, `Q-88`). For the global library it does so in every tenant, with an entry in each tenant's chain. A job with its grant runs on. Jobs from versions withdrawn before the deploy still wait.
-- The wait for an operator's turn is 35 seconds (`Q-82`). Nothing in Caddy or the service unit had to change.
-- Migration `0019` adds two indexes on `jobs` and one read-only function. Building the indexes locks `jobs` against writes for that time; the live table is small.
-- A test about turns failed under load, and did so before this step too (29 of 414 runs of the old code, none of 376 now). It counted waiting connections in `pg_stat_activity`, which misses one for an instant after a second, and it asserted an order that `MT-95` does not promise. Both are in the database manual or the spec.
-- Gate: `cargo test --workspace --locked` on a cluster with the locale `C` gave 1,090 passed, 0 failed, 7 ignored. Clippy, formatting, the workspace rules and `sqlx-prepare.sh --check` pass. The web gate passes with 177 unit tests and 71 Chromium tests, and the pages about scripts passed in Chromium against a real server. Not deployed (`Deploy: N/A`): the live server is still on `9476869`. **Next:** `P1.15` and `P3.1b`.

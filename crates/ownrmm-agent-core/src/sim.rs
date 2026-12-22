@@ -47,6 +47,7 @@ use crate::os::{
     ProcessExit, ProcessHandle, ProcessRunner, ProcessSpec, Storage, StorageError, TempWriteHandle,
     validate_relative_dir, validate_relative_path,
 };
+use crate::patch::{PatchBackend, PatchEvent, RawEnvironment, RawScan, RawSearch};
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::transport::{EnrollResult, TransportError};
@@ -1044,6 +1045,9 @@ pub struct SimulatedDriver {
     pub remote_uninstall_requests: Arc<Mutex<Vec<Id>>>,
     /// Outcome returned by [`AgentDriver::begin_remote_uninstall`] (`PR-183`).
     pub remote_uninstall_action: LocalUninstallAction,
+    /// Simulated update interface, shared so that a test can change the machine while the loop runs. `None` where
+    /// a system has none (`WU-1`).
+    pub patch: Option<Box<dyn PatchBackend + Send>>,
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1146,6 +1150,7 @@ impl SimulatedDriver {
             local_uninstall_request: Arc::new(Mutex::new(None)),
             remote_uninstall_requests: Arc::new(Mutex::new(Vec::new())),
             remote_uninstall_action: LocalUninstallAction::Initiated,
+            patch: None,
         }
     }
 
@@ -1262,6 +1267,73 @@ impl SimulatedDriver {
     #[must_use]
     pub fn last_enforced_policy_sha256(&self) -> Option<Sha256Hex> {
         self.enforced_policies.last().map(|r| r.policy_sha256)
+    }
+}
+
+/// What a [`SimulatedPatchBackend`] answers and what it was asked.
+#[derive(Debug, Clone, Default)]
+pub struct SimulatedPatchMachine {
+    /// What surrounds a search now.
+    pub environment: RawEnvironment,
+    /// What the next searches answer.
+    pub search: Option<Result<RawSearch, Option<u32>>>,
+    /// Whether searches hang until a test ends them with [`SimulatedPatchBackend::end_scan`].
+    pub hangs: bool,
+    /// The operations that were started.
+    pub started: Vec<u64>,
+    /// The operations that were asked to stop.
+    pub aborted: Vec<u64>,
+    /// How many looks were started.
+    pub looks: u64,
+    events: VecDeque<PatchEvent>,
+}
+
+/// An update interface without Windows (`WU-26`).
+#[derive(Debug, Clone, Default)]
+pub struct SimulatedPatchBackend(pub Arc<Mutex<SimulatedPatchMachine>>);
+
+impl SimulatedPatchBackend {
+    fn with<T: Default>(&self, act: impl FnOnce(&mut SimulatedPatchMachine) -> T) -> T {
+        self.0.lock().map(|mut machine| act(&mut machine)).unwrap_or_default()
+    }
+
+    /// Ends operation `number` with what the machine answers now, however late.
+    pub fn end_scan(&self, number: u64) {
+        self.with(|machine| {
+            let environment = machine.environment.clone();
+            let search = machine.search.clone().unwrap_or(Err(None));
+            let raw = RawScan { number, before: environment.clone(), after: environment, search };
+            machine.events.push_back(PatchEvent::Scan(Box::new(raw)));
+        });
+    }
+}
+
+impl PatchBackend for SimulatedPatchBackend {
+    fn start_scan(&mut self, number: u64) -> bool {
+        let hangs = self.with(|machine| {
+            machine.started.push(number);
+            machine.hangs
+        });
+        if !hangs {
+            self.end_scan(number);
+        }
+        true
+    }
+
+    fn request_abort(&mut self, number: u64) {
+        self.with(|machine| machine.aborted.push(number));
+    }
+
+    fn start_look(&mut self) -> bool {
+        self.with(|machine| {
+            machine.looks += 1;
+            machine.events.push_back(PatchEvent::Look(Box::new(machine.environment.clone())));
+        });
+        true
+    }
+
+    fn poll(&mut self) -> Option<PatchEvent> {
+        self.with(|machine| machine.events.pop_front())
     }
 }
 
@@ -1453,6 +1525,10 @@ impl AgentDriver for SimulatedDriver {
 
     fn uninstall_actor(&self) -> UninstallActorReport {
         self.uninstall_actor.clone()
+    }
+
+    fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
+        self.patch.as_mut().map(|backend| &mut **backend as &mut dyn PatchBackend)
     }
 
     fn observe_running_processes(&self) -> ObservedProcesses {

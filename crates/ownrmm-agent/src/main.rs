@@ -139,6 +139,8 @@ enum Command {
         count: u32,
         interval_ms: u64,
     },
+    /// Scan for updates once, read only, and print the report (`P3.1b`).
+    ObserveUpdates,
     ObserveDefender {
         policy_json: Option<PathBuf>,
     },
@@ -315,6 +317,10 @@ where
         "collect-inventory" => parse_collect_inventory_args(iter),
         "observe-heartbeat" => parse_observe_heartbeat_args(iter),
         "observe-defender" => parse_observe_defender_args(iter),
+        "observe-updates" => match iter.next() {
+            None => Ok(Command::ObserveUpdates),
+            Some(other) => Err(format!("unknown `observe-updates` option: {other}")),
+        },
         "verify-defender-family1" => parse_verify_defender_family_args("verify-defender-family1", iter)
             .map(|(policy_json, state_file)| Command::VerifyDefenderFamily1 { policy_json, state_file }),
         "verify-defender-family2" => parse_verify_defender_family_args("verify-defender-family2", iter)
@@ -947,6 +953,9 @@ where
     Ok(Command::ObserveHeartbeat { count, interval_ms })
 }
 
+/// How long `observe-updates` waits. The service itself allows a search an hour (`WU-27`).
+const OBSERVE_UPDATES_LIMIT_S: u64 = 600;
+
 fn parse_observe_defender_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -1177,6 +1186,21 @@ impl EventLog for StderrEventLog {
                 eprintln!(
                     "{{\"event\":\"policy_report_delivered\",\"family\":\"{family}\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}"
                 );
+            }
+            LogEvent::PatchScanFinished { trigger, result, source, hresult } => {
+                let hresult = hresult.map_or_else(|| "null".to_owned(), |code| format!("\"0x{code:08x}\""));
+                eprintln!(
+                    "{{\"event\":\"patch_scan_finished\",\"trigger\":\"{trigger}\",\"result\":\"{result}\",\"source\":\"{source}\",\"hresult\":{hresult}}}"
+                );
+            }
+            LogEvent::PatchScanStuck => {
+                eprintln!("{{\"event\":\"patch_scan_stuck\"}}");
+            }
+            LogEvent::PatchReportDelivered { sequence, duplicate } => {
+                eprintln!("{{\"event\":\"patch_report_delivered\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}");
+            }
+            LogEvent::PatchReportRejected { reason } => {
+                eprintln!("{{\"event\":\"patch_report_rejected\",\"reason\":\"{reason}\"}}");
             }
             LogEvent::PolicyReportStale { family, accepted_sequence } => {
                 eprintln!(
@@ -1740,6 +1764,7 @@ fn print_usage() {
          \townrmm-agent collect-inventory [--section hardware|os|network|accounts|software|services|readiness|all]\n\
          \townrmm-agent observe-heartbeat [--count <1..=10>] [--interval-ms <100..=65000>]\n\
          \townrmm-agent observe-defender\n\
+         \townrmm-agent observe-updates\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
 }
@@ -2023,6 +2048,16 @@ fn main() -> ExitCode {
 
                 let canonical = ownrmm_proto::json::to_canonical(&ownrmm_proto::json::Value::Object(obj));
                 println!("{}", String::from_utf8_lossy(&canonical));
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::ObserveUpdates) => match os::observe_updates(OBSERVE_UPDATES_LIMIT_S) {
+            Ok(report) => {
+                println!("{report}");
                 ExitCode::SUCCESS
             }
             Err(message) => {
@@ -2401,6 +2436,8 @@ mod tests {
         assert!(parse_args(vec!["reset-identity".to_owned(), "--token".to_owned(), "secret".to_owned()]).is_err());
 
         // P2.2b / P2.3a: read-only Defender observation subcommand (with optional read-only `--policy-json`).
+        assert_eq!(parse_args(vec!["observe-updates".to_owned()]), Ok(Command::ObserveUpdates));
+        assert!(parse_args(vec!["observe-updates".to_owned(), "--install".to_owned()]).is_err());
         assert_eq!(parse_args(vec!["observe-defender".to_owned()]), Ok(Command::ObserveDefender { policy_json: None }));
         assert_eq!(
             parse_args(vec![

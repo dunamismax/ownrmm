@@ -23,6 +23,7 @@ use ownrmm_agent_core::os::{
     AgentDriver, DefenderBackend, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, PolicyCacheCustody,
     ProcessRunner, Storage,
 };
+use ownrmm_agent_core::patch::PatchBackend;
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::VerifiedPolicy;
 use ownrmm_agent_core::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
@@ -452,6 +453,19 @@ impl EventLog for ServiceFileEventLog {
             LogEvent::PolicyReportDelivered { family, sequence, duplicate } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"policy_report_delivered\",\"family\":\"{family}\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}\n"
             ),
+            LogEvent::PatchScanFinished { trigger, result, source, hresult } => {
+                let hresult = hresult.map_or_else(|| "null".to_owned(), |code| format!("\"0x{code:08x}\""));
+                format!(
+                    "{{\"ts_ms\":{ts},\"event\":\"patch_scan_finished\",\"trigger\":\"{trigger}\",\"result\":\"{result}\",\"source\":\"{source}\",\"hresult\":{hresult}}}\n"
+                )
+            }
+            LogEvent::PatchScanStuck => format!("{{\"ts_ms\":{ts},\"event\":\"patch_scan_stuck\"}}\n"),
+            LogEvent::PatchReportDelivered { sequence, duplicate } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"patch_report_delivered\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}\n"
+            ),
+            LogEvent::PatchReportRejected { reason } => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"patch_report_rejected\",\"reason\":\"{reason}\"}}\n")
+            }
             LogEvent::PolicyReportStale { family, accepted_sequence } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"policy_report_stale\",\"family\":\"{family}\",\"accepted_sequence\":{accepted_sequence}}}\n"
             ),
@@ -595,6 +609,7 @@ pub struct WindowsAgentDriver {
     cpu_sampler: Mutex<CpuUsageSampler>,
     inventory_worker: Option<InventoryWorker>,
     defender: super::defender::WindowsDefenderBackend,
+    updates: super::wua::WuaBackend,
     service_name: Option<String>,
     exe_path: Option<PathBuf>,
 }
@@ -645,6 +660,7 @@ impl WindowsAgentDriver {
             cpu_sampler: Mutex::new(cpu_sampler),
             inventory_worker: None,
             defender: super::defender::WindowsDefenderBackend,
+            updates: super::wua::WuaBackend::default(),
             service_name: None,
             exe_path: None,
         }
@@ -1065,6 +1081,10 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
         Some(&mut self.defender)
+    }
+
+    fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
+        Some(&mut self.updates)
     }
 
     fn poll_event_log_matches(

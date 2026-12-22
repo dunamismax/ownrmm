@@ -22,6 +22,7 @@ pub mod storage;
 pub mod uninstall;
 pub mod verify_inventory;
 pub mod wmi;
+pub mod wua;
 
 #[cfg(test)]
 mod tests;

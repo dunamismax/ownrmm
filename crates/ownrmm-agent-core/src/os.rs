@@ -26,6 +26,7 @@ use ownrmm_proto::uninstall::{
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
 use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
+use crate::patch::PatchBackend;
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
@@ -735,6 +736,31 @@ pub enum LogEvent {
         /// Structured rejection reason.
         reason: PolicyReportRejectReason,
     },
+    /// A scan for updates ended (`WU-20`). Names no update.
+    PatchScanFinished {
+        /// Why it started (`WU-18`).
+        trigger: &'static str,
+        /// How it ended.
+        result: &'static str,
+        /// What kind of source was asked (`WU-13`).
+        source: &'static str,
+        /// The error or the warning, as Windows gave it.
+        hresult: Option<u32>,
+    },
+    /// A scan neither ended nor stopped when it was cancelled (`WU-28`).
+    PatchScanStuck,
+    /// The server confirmed a `patch.report` (`PR-193`).
+    PatchReportDelivered {
+        /// The report's sequence.
+        sequence: u64,
+        /// Whether the server had it already.
+        duplicate: bool,
+    },
+    /// The server refused a `patch.report` (`PR-193`).
+    PatchReportRejected {
+        /// The reason's name.
+        reason: &'static str,
+    },
     /// An `agent.uninstall_report` frame was transmitted to the server (`PR-184`, secret-free).
     UninstallReportSent {
         /// Unique identifier for this uninstall attempt.
@@ -948,6 +974,12 @@ pub trait AgentDriver: fmt::Debug {
     /// Defaults to [`ObservedRustDeskState::unavailable`] on platforms without a RustDesk config observer.
     fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
         ObservedRustDeskState::unavailable()
+    }
+
+    /// The operating system's update interface (`P3.1b`). `None` where there is none, and then nothing is
+    /// scanned and nothing reported (`WU-1`).
+    fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
+        None
     }
 
     /// Returns the endpoint actor identity for the currently running agent process (`PR-184`).

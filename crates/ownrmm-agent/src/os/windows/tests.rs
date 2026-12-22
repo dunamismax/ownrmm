@@ -3200,3 +3200,88 @@ fn p2_6_pr_188_windows_toolhelp_running_processes_contains_current_exe_and_no_ha
         "Toolhelp snapshot leaked handles: before={handles_before}, after={handles_after}"
     );
 }
+
+/// Waits for the update thread's next answer, at most `limit`.
+fn update_event(
+    backend: &mut super::wua::WuaBackend,
+    limit: std::time::Duration,
+) -> Option<ownrmm_agent_core::patch::PatchEvent> {
+    use ownrmm_agent_core::patch::PatchBackend;
+    let end = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < end {
+        if let Some(event) = backend.poll() {
+            return Some(event);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+#[test]
+fn wu_13_wu_14_a_look_reads_the_services_the_policy_and_the_restart_and_never_blocks() {
+    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
+    let _shared = handle_activity_shared();
+    let mut backend = super::wua::WuaBackend::default();
+    assert_eq!(backend.poll(), None, "nothing was asked");
+    let begun = std::time::Instant::now();
+    assert!(backend.start_look());
+    assert!(begun.elapsed() < std::time::Duration::from_secs(2), "the caller does not wait for COM");
+    let Some(PatchEvent::Look(env)) = update_event(&mut backend, std::time::Duration::from_secs(60)) else {
+        panic!("a look ends with a look");
+    };
+    let services = env.services.expect("the registered services are readable");
+    assert!(services.iter().all(|service| service.service_id.len() == 36), "{services:?}");
+    assert!(env.policy.is_some(), "no policy is an empty list, and not a failed read");
+    // Windows refuses this one to a network logon, such as an SSH session, also an administrator's. The service is SYSTEM.
+    let system = super::acl::is_current_process_local_system().unwrap_or(false);
+    assert!(env.restart_required.is_some() || !system);
+    assert!(env.mdm_policy.is_some() && env.configuration_manager.is_some());
+    // The thread takes the next command.
+    assert!(backend.start_look());
+    assert!(update_event(&mut backend, std::time::Duration::from_secs(60)).is_some());
+}
+
+/// A real online search. It needs the network and can take minutes, so it runs only when asked for.
+#[test]
+#[ignore = "a real online search for updates; set OWNRMM_TEST_WUA_SCAN=1 on a lab machine"]
+fn wu_19_a_real_scan_ends_and_answers_for_its_own_number() {
+    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
+    if std::env::var("OWNRMM_TEST_WUA_SCAN").as_deref() != Ok("1") {
+        println!("SKIPPED: OWNRMM_TEST_WUA_SCAN is not 1");
+        return;
+    }
+    let _shared = handle_activity_shared();
+    let mut backend = super::wua::WuaBackend::default();
+    assert!(backend.start_scan(7));
+    let Some(PatchEvent::Scan(raw)) = update_event(&mut backend, std::time::Duration::from_secs(600)) else {
+        panic!("a scan ends with a scan");
+    };
+    assert_eq!(raw.number, 7);
+    let search = raw.search.expect("a machine with a network can search");
+    assert_eq!(usize::try_from(search.returned).ok(), Some(search.updates.len()));
+    assert!(search.warnings.is_some());
+    assert!(search.updates.iter().all(|update| update.update_id.is_some() && update.deployment_action.is_some()));
+}
+
+/// A cancellation is a request (`WU-28`). Whether Windows honours it or not, the search ends, the thread is free
+/// again and the next scan answers for its own number.
+#[test]
+#[ignore = "a real online search for updates; set OWNRMM_TEST_WUA_SCAN=1 on a lab machine"]
+fn wu_28_a_cancelled_search_ends_and_the_next_one_works() {
+    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
+    if std::env::var("OWNRMM_TEST_WUA_SCAN").as_deref() != Ok("1") {
+        println!("SKIPPED: OWNRMM_TEST_WUA_SCAN is not 1");
+        return;
+    }
+    let _shared = handle_activity_shared();
+    let mut backend = super::wua::WuaBackend::default();
+    let limit = std::time::Duration::from_secs(300);
+    assert!(backend.start_scan(1));
+    backend.request_abort(1);
+    let Some(PatchEvent::Scan(cancelled)) = update_event(&mut backend, limit) else { panic!("it ends") };
+    println!("cancelled: {:x?}", cancelled.search.as_ref().map(|search| (search.code, search.returned)));
+    assert_eq!(cancelled.number, 1);
+    assert!(backend.start_scan(2));
+    let Some(PatchEvent::Scan(next)) = update_event(&mut backend, limit) else { panic!("the next one ends") };
+    assert_eq!((next.number, next.search.expect("a good search").code), (2, 2));
+}

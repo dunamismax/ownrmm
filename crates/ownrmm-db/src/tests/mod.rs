@@ -17,6 +17,7 @@ mod job_transitions;
 mod metrics;
 mod operators;
 mod output_retention;
+mod patch;
 mod paths;
 mod platform;
 mod policy;
@@ -49,6 +50,8 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_inventory_current",
     "device_inventory_history",
     "device_keys",
+    "device_patch_outcomes",
+    "device_patch_reports",
     "device_policy_reports",
     "device_remote_access_observations",
     "device_tags",
@@ -382,6 +385,15 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                   rustdesk_status, collected_at, time_source, received_at)
              VALUES ('{remote_access_obs}', '{tenant}', '{device}', '{remote_access_report_id}', 1,
                      'ok', ARRAY['svchost.exe'], 'not_installed', now(), 'server_estimate', now());
+         INSERT INTO app.device_patch_reports
+                 (id, tenant_id, device_id, report_id, sequence, collected_at, time_source, received_at, report)
+             VALUES ('{patch_report}', '{tenant}', '{device}', '{patch_report_id}', 1, now(), 'server_estimate',
+                     now(), '{{}}');
+         INSERT INTO app.device_patch_outcomes
+                 (id, tenant_id, device_id, outcome_id, operation, update_id, revision, state, started_at,
+                  started_source, changed_at, changed_source, licence_accepted, first_received_at, last_received_at)
+             VALUES ('{patch_outcome}', '{tenant}', '{device}', '{patch_outcome_id}', 'install', '{patch_update}',
+                     200, 'unknown', now(), 'server_estimate', now(), 'server_estimate', false, now(), now());
          INSERT INTO app.rules
                  (id, tenant_id, name, tenant_script_version_id, trigger, weekdays, local_minute, time_zone, level,
                   site_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s, enabled, created_by, created_at,
@@ -451,6 +463,11 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         rule_tag = t(0x27),
         rule_device = t(0x28),
         occurrence = t(0x29),
+        patch_report = t(0x2a),
+        patch_report_id = t(0x2b),
+        patch_outcome = t(0x2c),
+        patch_outcome_id = t(0x2d),
+        patch_update = t(0x2f),
     );
     must(admin, &sql).await;
 }

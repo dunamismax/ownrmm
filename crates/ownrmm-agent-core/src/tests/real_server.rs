@@ -1364,6 +1364,9 @@ impl AgentDriver for RealFsSimDriver {
             thread::sleep(Duration::from_millis(duration_ms.min(50)));
         }
     }
+    fn patch_backend(&mut self) -> Option<&mut dyn crate::patch::PatchBackend> {
+        self.inner.patch_backend()
+    }
     fn start_inventory_collection(&mut self, sections: &[ownrmm_proto::inventory::InventorySection]) -> bool {
         self.inner.start_inventory_collection(sections)
     }
@@ -3604,5 +3607,100 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
     assert_eq!(
         evaluate_handover_cohort(&[(did2, Some(&dev2_report_seq4), &profile2, &settings2)], sha2),
         HandoverCohortGate::Proceed
+    );
+}
+
+#[test]
+fn pr_191_to_pr_193_a_real_server_confirms_what_a_scan_found_and_a_restarted_agent_goes_on() {
+    use crate::patch::{RawEnvironment, RawSearch, RawUpdate, RawUpdateService};
+    use ownrmm_proto::patch::ScanResult;
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("P31b Patch Reports");
+    let site = harness.create_site(&tenant.id, "Lab Site");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+    let state_dir = TempDir::new("ownrmm-p31b-real");
+    let machine = crate::sim::SimulatedPatchBackend::default();
+    {
+        let mut inside = machine.0.lock().expect("machine");
+        inside.environment = RawEnvironment {
+            services: Some(vec![RawUpdateService {
+                service_id: "9482f4b4-e343-43b6-b170-9a65bc822c77".to_owned(),
+                managed: false,
+                default_au: true,
+            }]),
+            policy: Some(BTreeMap::new()),
+            mdm_registered: Some(false),
+            mdm_policy: Some(false),
+            configuration_manager: Some(false),
+            restart_required: Some(true),
+            ..RawEnvironment::default()
+        };
+        let update = RawUpdate {
+            update_id: Some("CB4F8361-64FB-4E79-B0FA-A54BD6BCA17B".to_owned()),
+            revision: Some(1),
+            title: "2025-11 Cumulative Update \"é\"".to_owned(),
+            ..RawUpdate::default()
+        };
+        inside.search = Some(Ok(RawSearch { code: 2, warnings: Some(vec![]), updates: vec![update], returned: 1 }));
+    }
+
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.poll_slice_ms = 20;
+    cfg.patch.start_spread_ms = 0;
+    cfg.patch.report_interval_ms = 0;
+    let open_driver = || {
+        let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "p31b-agent");
+        driver.inner.patch = Some(Box::new(machine.clone()));
+        driver
+    };
+    let mut driver = open_driver();
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("valid enrollment token"));
+    let mut transport = harness.agent_transport();
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open real agent");
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::Enrolled(_)));
+
+    // One connection each time, until the server has confirmed a report that was made after a scan. The report of the
+    // first look can be replaced before it is confirmed, so counting them would prove nothing.
+    let run = |mut agent: AgentLoop, mut driver: RealFsSimDriver| {
+        let log = driver.inner.log.clone();
+        let stop = Arc::clone(&driver.inner.shutdown_requested);
+        let mut transport = harness.agent_transport();
+        let running = thread::spawn(move || {
+            agent.run(&mut driver, &mut transport);
+            agent
+        });
+        let delivered = || {
+            let events = log.events();
+            let scanned = events.iter().position(|event| matches!(event, LogEvent::PatchScanFinished { .. }));
+            let after = events.iter().skip(scanned.unwrap_or(events.len()));
+            after.filter(|event| matches!(event, LogEvent::PatchReportDelivered { duplicate: false, .. })).count() > 0
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !delivered() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let agent = running.join().expect("the agent's thread");
+        assert!(delivered(), "the server confirmed what the scan found");
+        agent
+    };
+    let agent = run(agent, driver);
+    let sent = agent.patch_engine().report().expect("a report").clone();
+    assert!(agent.patch_engine().is_confirmed());
+    assert_eq!(sent.attempt.as_ref().expect("an attempt").result, ScanResult::Succeeded);
+    assert_eq!(sent.snapshot.as_ref().expect("a list").updates.len(), 1);
+
+    // A new process reads its record, scans again, and its next sequence is newer to the server.
+    let driver = open_driver();
+    let agent = run(AgentLoop::open(cfg, &driver).expect("open again"), driver);
+    let next = agent.patch_engine().report().expect("a report");
+    assert!(
+        agent.patch_engine().is_confirmed() && next.sequence > sent.sequence,
+        "{} {}",
+        next.sequence,
+        sent.sequence
     );
 }

@@ -30,6 +30,7 @@ mod listen;
 pub mod maintenance;
 mod metrics;
 mod migrate;
+mod patch;
 pub mod platform;
 mod policy;
 mod policy_authoring;
@@ -105,6 +106,9 @@ pub use migrate::migrate_up_to;
 pub use migrate::{
     DEFAULT_MIGRATE_LOCK_TIMEOUT, MIGRATE_LOCK_TIMEOUT_MAX_MS, MIGRATE_LOCK_TIMEOUT_MIN_MS, migrate,
     migrate_with_lock_timeout, migration_versions,
+};
+pub use patch::{
+    CommitPatchReportInput, CommitPatchReportOutcome, PATCH_OUTCOMES_PER_DEVICE, StoredPatchOutcome, StoredPatchReport,
 };
 pub use platform::PlatformTx;
 pub use policy::{

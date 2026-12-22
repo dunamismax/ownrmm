@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.device_patch_outcomes\n             WHERE tenant_id = $1 AND device_id = $2 AND outcome_id IN (\n                 SELECT outcome_id\n                 FROM app.device_patch_outcomes\n                 WHERE tenant_id = $1 AND device_id = $2\n                 ORDER BY first_received_at DESC, outcome_id DESC\n                 OFFSET $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e9af096329100e4927b4a0b51b16eff3668305b351d8234faa60a9cce1c2a0b8"
+}

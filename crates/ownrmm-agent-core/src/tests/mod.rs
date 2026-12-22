@@ -14,6 +14,7 @@ mod event_log_delivery;
 mod inventory_delivery;
 mod journal_and_grant;
 mod offline_policy;
+mod patch;
 mod pki;
 mod real_server;
 mod remote_access_delivery;

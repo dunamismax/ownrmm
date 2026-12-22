@@ -930,7 +930,7 @@ const fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
-const fn days_in_month(year: i32, month: u32) -> u32 {
+pub(crate) const fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -946,7 +946,7 @@ const fn days_in_month(year: i32, month: u32) -> u32 {
 }
 
 /// Converts a Gregorian `(year, month, day)` date to days since `1970-01-01` (Howard Hinnant's algorithm).
-const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+pub(crate) const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let y = (year as i64) - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;

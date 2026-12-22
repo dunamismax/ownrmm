@@ -893,7 +893,8 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::PolicyReportAck(_)
         | ServerFrame::EventLogReportAck(_)
         | ServerFrame::AgentUninstallAck(_)
-        | ServerFrame::RemoteAccessReportAck(_) => true,
+        | ServerFrame::RemoteAccessReportAck(_)
+        | ServerFrame::PatchReportAck(_) => true,
         ServerFrame::JobOffer(_)
         | ServerFrame::JobOutputAck(_)
         | ServerFrame::JobResultAck(_)

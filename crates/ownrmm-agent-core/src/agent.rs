@@ -30,6 +30,7 @@ use ownrmm_proto::job::{
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::manifest::{trusted_release_keys, verify_manifest};
+use ownrmm_proto::patch::{PATCH_FEATURE, patch_negotiated};
 use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiated};
 use ownrmm_proto::remote_access::{
     DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS, REMOTE_ACCESS_FEATURE, remote_access_negotiated,
@@ -49,6 +50,7 @@ use crate::inventory::{
 };
 use crate::jobs::JobEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
+use crate::patch::{PatchEngine, PatchSessionCtx, PatchTiming};
 use crate::policy_engine::{
     DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS, PolicyEnforcementEngine, PolicySessionCtx,
 };
@@ -632,6 +634,8 @@ pub struct AgentLoopConfig {
     pub remote_access_change_check_interval_ms: u64,
     /// Timeout waiting for `remote_access.report_ack` before retransmitting (default `30_000` = 30 s, `PR-189`).
     pub remote_access_ack_timeout_ms: u64,
+    /// How often the agent scans for updates, and how it sends what it found (`WU-18`, `WU-98`).
+    pub patch: PatchTiming,
     /// Maximum receive poll slice in milliseconds before checking timers and shutdown.
     pub poll_slice_ms: u64,
     /// Bounded wait for `agent.uninstall_ack` after sending `agent.uninstall_report` (`PR-185.7`, default 10 s).
@@ -663,6 +667,7 @@ impl AgentLoopConfig {
             remote_access_poll_interval_ms: DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS,
             remote_access_change_check_interval_ms: DEFAULT_REMOTE_ACCESS_CHANGE_CHECK_INTERVAL_MS,
             remote_access_ack_timeout_ms: DEFAULT_REMOTE_ACCESS_ACK_TIMEOUT_MS,
+            patch: PatchTiming::default(),
             poll_slice_ms: DEFAULT_POLL_SLICE_MS,
             uninstall_receipt_timeout_ms: DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS,
             features: vec![
@@ -672,6 +677,7 @@ impl AgentLoopConfig {
                 EVENT_LOG_FEATURE.to_owned(),
                 UNINSTALL_FEATURE.to_owned(),
                 REMOTE_ACCESS_FEATURE.to_owned(),
+                PATCH_FEATURE.to_owned(),
             ],
             probation_mode: false,
         }
@@ -729,6 +735,7 @@ pub struct AgentLoop<H = JobEngine> {
     policy_engine: PolicyEnforcementEngine,
     event_log_engine: EventLogEngine,
     remote_access_engine: RemoteAccessEngine,
+    patch_engine: PatchEngine,
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
     next_connection_id: u64,
 }
@@ -805,6 +812,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             policy_engine,
             event_log_engine: EventLogEngine::new(),
             remote_access_engine: RemoteAccessEngine::new(),
+            patch_engine: PatchEngine::open(driver),
             pending_remote_uninstall: None,
             next_connection_id: 1,
         })
@@ -878,6 +886,20 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         &mut self.remote_access_engine
     }
 
+    /// Borrow the engine that scans for updates (`WU-18` to `WU-29`).
+    #[must_use]
+    pub const fn patch_engine(&self) -> &PatchEngine {
+        &self.patch_engine
+    }
+
+    /// Lets the update scanner work, if this agent is enrolled (`WU-26`). Never waits.
+    fn tick_patch(&mut self, driver: &mut dyn AgentDriver) {
+        if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. }) {
+            let now = driver.mono_clock().now_ms();
+            self.patch_engine.tick(driver, &self.time_estimator, &self.config.patch, now);
+        }
+    }
+
     /// Executes one local policy enforcement tick (offline) without opening a network channel (`P2.4b`).
     pub fn tick_policy_offline(&mut self, driver: &mut dyn AgentDriver) {
         self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, false);
@@ -944,6 +966,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.policy_engine.reset(mono_now);
         self.event_log_engine.reset();
         self.remote_access_engine.reset();
+        self.patch_engine.reset(driver.storage());
         self.pending_remote_uninstall = None;
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
@@ -1162,6 +1185,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.job_handler.on_offline_tick(driver, &mut self.store);
             self.poll_inventory_offline(driver);
             self.maybe_enforce_policy(driver, false);
+            self.tick_patch(driver);
             let now = driver.mono_clock().now_ms();
             if now >= target {
                 return;
@@ -1189,6 +1213,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             {
                 let until_inv = inv_wake.saturating_sub(now).max(1);
                 slice = slice.min(until_inv);
+            }
+            if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. })
+                && driver.patch_backend().is_some()
+            {
+                let wake = self.patch_engine.next_wake_mono_ms(now, false, &self.config.patch);
+                slice = slice.min(wake.saturating_sub(now).max(1));
             }
             driver.wait_ms(slice.max(1));
         }
@@ -1283,6 +1313,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     self.policy_engine.reset(mono_now);
                     self.event_log_engine.reset();
                     self.remote_access_engine.reset();
+                    self.patch_engine.reset(driver.storage());
                     self.pending_remote_uninstall = None;
                 }
                 driver.erase_enrollment_token();
@@ -1458,6 +1489,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.inventory_engine.on_session_ended();
         self.event_log_engine.on_session_ended();
         self.remote_access_engine.on_session_ended();
+        self.patch_engine.on_session_ended();
         let ending = match outcome {
             SessionOutcome::RemoteUninstalled { request_id, report_id } => {
                 driver.processes().kill_all();
@@ -1526,6 +1558,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.policy_engine.on_session_start();
         self.event_log_engine.on_session_start();
         self.remote_access_engine.on_session_start();
+        let has_patch = patch_negotiated(&self.config.features, &opened.welcome.features);
+        self.patch_engine.on_session_start();
 
         // PR-58: first frame after `welcome` MUST be `hello`.
         let mut last_hello = self.build_hello(driver);
@@ -1819,6 +1853,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
             }
 
+            // Scan for updates on schedule and send what changed (`WU-18`, `WU-98`, `PR-191` to `PR-193`).
+            self.tick_patch(driver);
+            {
+                let mut patch_ctx = PatchSessionCtx {
+                    driver,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                    has_patch,
+                    timing: self.config.patch,
+                };
+                if let Err(err) = self.patch_engine.flush(&mut patch_ctx, mono_now) {
+                    return SessionOutcome::Ended(err.to_connection_ending());
+                }
+            }
+
             // PR-69: check whether machine facts changed and resend `hello` at most once per minute.
             // Advance `last_hello_mono_ms` even when unchanged so OS capability probes never spin on every
             // 500 ms poll slice (`TM-41`, discovered during `P1.6h` Windows 11 idle baseline measurement).
@@ -1896,6 +1947,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.config.remote_access_ack_timeout_ms,
             ) {
                 next_wake = next_wake.min(ra_wake);
+            }
+            if driver.patch_backend().is_some() {
+                next_wake = next_wake.min(self.patch_engine.next_wake_mono_ms(mono_now, has_patch, &self.config.patch));
             }
             let wait_ms = next_wake.saturating_sub(mono_now).clamp(1, self.config.poll_slice_ms.max(1));
 
@@ -2532,6 +2586,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.policy_engine.on_server_error(driver, &mut self.store, &code, framed.re);
                 self.event_log_engine.on_server_error(&code, framed.re);
                 self.remote_access_engine.on_server_error(&code, framed.re);
+                self.patch_engine.on_server_error(driver, &code, framed.re);
                 {
                     let mut ctx = JobSessionCtx {
                         driver,
@@ -2594,6 +2649,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             ServerFrame::RemoteAccessReportAck(ack) => {
                 self.remote_access_engine.on_report_ack(&ack, framed.re);
+                None
+            }
+            ServerFrame::PatchReportAck(ack) => {
+                self.patch_engine.on_report_ack(driver, &self.time_estimator, &ack, frame_mono_ms);
                 None
             }
             // `AgentUninstall` is handled directly in `run_authenticated_session` above.

@@ -28,6 +28,7 @@ use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
 use ownrmm_proto::metrics::METRIC_SAMPLE_BATCH_MAX;
+use ownrmm_proto::patch::PATCH_FEATURE;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::remote_access::REMOTE_ACCESS_FEATURE;
 use ownrmm_proto::sign::PublicKey;
@@ -599,6 +600,7 @@ impl Default for Bounds {
                 EVENT_LOG_FEATURE,
                 UNINSTALL_FEATURE,
                 REMOTE_ACCESS_FEATURE,
+                PATCH_FEATURE,
             ],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
@@ -1213,6 +1215,7 @@ mod tests {
                 EVENT_LOG_FEATURE,
                 UNINSTALL_FEATURE,
                 REMOTE_ACCESS_FEATURE,
+                PATCH_FEATURE,
             ]
         );
         assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));

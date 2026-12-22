@@ -1,0 +1,350 @@
+//! What the server keeps of a `patch.report` (`docs/spec/multi-tenancy.md`, `MT-158`; `docs/spec/protocol.md`,
+//! `PR-193`; `docs/spec/patching.md`, `WU-25`, `WU-35`).
+
+use ownrmm_proto::encoding::Id;
+use ownrmm_proto::inventory::InventoryTimeSource;
+use ownrmm_proto::patch::*;
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+
+use super::{T0, fixture_id, id, new_id, sqlstate, two_tenants, web};
+use crate::cross_tenant::Claimed;
+use crate::testing::{TestDatabase, run};
+use crate::{
+    CommitPatchReportInput, CommitPatchReportOutcome, Db, ErrorKind, Hold, PATCH_OUTCOMES_PER_DEVICE,
+    StoredPatchOutcome, StoredPatchReport, TenantScope,
+};
+
+const ACCEPTED: CommitPatchReportOutcome = CommitPatchReportOutcome::Accepted { passed_over: 0 };
+
+fn at(at_ms: u64) -> Moment {
+    Moment { at_ms, time_source: InventoryTimeSource::ServerEstimate }
+}
+
+fn source() -> PatchSource {
+    PatchSource { kind: SourceKind::WindowsUpdate, service_id: Some(new_id(77)) }
+}
+
+fn list(observed: u64) -> PatchSnapshot {
+    PatchSnapshot {
+        observed: at(observed),
+        source: source(),
+        incomplete: Vec::new(),
+        offered: 1,
+        last_complete: Some(at(observed)),
+        updates: vec![OfferedUpdate {
+            identity: UpdateIdentity::new(new_id(500), 200).expect("valid"),
+            kbs: KbNumbers { numbers: vec![5_071_959], truncated: false },
+            title: "2025-11 Cumulative Update \"é\" for Windows".to_owned(),
+            classification: Classification::SecurityUpdates,
+            severity: None,
+            optional: false,
+            beta: false,
+            hidden: false,
+            downloaded: true,
+            max_download_bytes: Some((1 << 53) - 1),
+            evidence: Some(ReleaseEvidence { kind: EvidenceKind::Published, at_ms: T0 }),
+            evidence_changed: false,
+            supersedes: Vec::new(),
+            decision: PatchDecision::AwaitingApproval,
+            eligible_at_ms: None,
+            attention: None,
+        }],
+    }
+}
+
+fn report(n: u32, sequence: u64) -> PatchReport {
+    PatchReport {
+        report_id: new_id(n),
+        sequence,
+        collected: at(T0),
+        policy_sha256: None,
+        control: PatchControl::Observe,
+        manager: UpdateManager::None,
+        source: source(),
+        automatic_updates: AutomaticUpdates::Left,
+        blocked: None,
+        unknown_settings: Vec::new(),
+        attempt: None,
+        snapshot: Some(list(T0 - 5_000)),
+        outcomes: Vec::new(),
+        restart: RestartReport::Unknown,
+        next_window: None,
+        missed_window: None,
+    }
+}
+
+fn outcome(n: u32, state: OutcomeState) -> PatchOutcome {
+    PatchOutcome {
+        outcome_id: new_id(n),
+        operation: OutcomeOperation::Install,
+        identity: UpdateIdentity::new(new_id(500), 200).expect("valid"),
+        state,
+        started: at(T0),
+        changed: at(T0 + 1),
+        licence_accepted: false,
+        hresult: Some(u32::MAX),
+    }
+}
+
+/// Tenant 1, whose device has no patch rows yet.
+struct World {
+    database: TestDatabase,
+    admin: PgConnection,
+    db: Db,
+    scope: TenantScope,
+    device: Id,
+    rows: u32,
+}
+
+impl World {
+    async fn start() -> Option<Self> {
+        let (database, mut admin) = two_tenants().await?;
+        let tenant = id(&fixture_id(1, 1));
+        for table in ["device_patch_reports", "device_patch_outcomes"] {
+            super::must(&mut admin, &format!("DELETE FROM app.{table} WHERE tenant_id = '{}'", tenant.as_str())).await;
+        }
+        let db = database.connect(3).await;
+        let scope = TenantScope::for_claimed(&Claimed { tenant: tenant.clone(), id: tenant }).expect("scope");
+        Some(Self { database, admin, db, scope, device: id(&fixture_id(1, 6)), rows: 10_000 })
+    }
+
+    async fn try_send(
+        &mut self,
+        report: &PatchReport,
+        received_at_ms: u64,
+    ) -> Result<CommitPatchReportOutcome, crate::Error> {
+        let mut row = || {
+            self.rows += 1;
+            new_id(self.rows)
+        };
+        let row_id = row();
+        let outcome_row_ids: Vec<Id> = report.outcomes.iter().map(|_| row()).collect();
+        let mut tx = self.scope.begin(&self.db).await.expect("begin");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        let input = CommitPatchReportInput {
+            row_id: &row_id,
+            outcome_row_ids: &outcome_row_ids,
+            device_id: &self.device,
+            report,
+            received_at_ms,
+        };
+        let outcome = tx.commit_patch_report(&input).await?;
+        if matches!(outcome, CommitPatchReportOutcome::Accepted { .. }) {
+            tx.commit().await.expect("commit");
+        } else {
+            let _ = tx.rollback().await;
+        }
+        Ok(outcome)
+    }
+
+    async fn send(&mut self, report: &PatchReport, received_at_ms: u64) -> CommitPatchReportOutcome {
+        self.try_send(report, received_at_ms).await.expect("no error")
+    }
+
+    async fn stored(&self) -> Option<StoredPatchReport> {
+        let mut tx = self.scope.begin(&self.db).await.expect("begin");
+        tx.device_patch_report(&self.device).await.expect("read")
+    }
+
+    async fn outcomes(&self) -> Vec<StoredPatchOutcome> {
+        let mut tx = self.scope.begin(&self.db).await.expect("begin");
+        tx.device_patch_outcomes(&self.device, 0, PATCH_OUTCOMES_PER_DEVICE).await.expect("read")
+    }
+
+    async fn stop(self) {
+        self.db.close().await;
+        let _ = self.admin.close().await;
+        self.database.destroy().await;
+    }
+}
+
+#[test]
+fn mt_158_a_report_is_kept_as_it_came_and_the_order_is_its_sequence() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        assert_eq!(world.stored().await, None, "a device that never reported has no row");
+        let first = report(1, 7);
+        assert_eq!(world.send(&first, T0 + 100).await, ACCEPTED);
+        let stored = world.stored().await.expect("stored");
+        assert_eq!(stored.report, first);
+        assert_eq!((stored.received_at_ms, stored.snapshot_received_at_ms), (T0 + 100, Some(T0 + 100)));
+
+        // PR-174: a duplicate, an older one, and the same sequence under another identifier.
+        assert_eq!(world.send(&first, T0 + 200).await, CommitPatchReportOutcome::Duplicate);
+        let stale = CommitPatchReportOutcome::Stale { accepted_sequence: 7, accepted_report_id: new_id(1) };
+        assert_eq!(world.send(&report(2, 6), T0 + 200).await, stale);
+        assert_eq!(world.send(&report(3, 7), T0 + 200).await, stale);
+        assert_eq!(world.stored().await, Some(stored), "and none of them wrote anything");
+
+        // PR-176: times order nothing. A clock that went back does not hide the news.
+        let earlier = PatchReport { collected: at(5), restart: RestartReport::None, ..report(4, 8) };
+        assert_eq!(world.send(&earlier, T0 + 300).await, ACCEPTED);
+        assert_eq!(world.stored().await.expect("stored").report, earlier);
+        world.stop().await;
+    });
+}
+
+#[test]
+fn wu_25_a_repeated_snapshot_never_becomes_younger() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        world.send(&report(1, 1), T0 + 100).await;
+        let receipt = async |world: &World| world.stored().await.expect("stored").snapshot_received_at_ms;
+
+        // The same scan with a newer decision, after a failed attempt.
+        let mut again = report(2, 2);
+        let update = again.snapshot.as_mut().and_then(|list| list.updates.first_mut()).expect("an update");
+        update.decision = PatchDecision::Held;
+        world.send(&again, T0 + 999_000).await;
+        assert_eq!(receipt(&world).await, Some(T0 + 100), "its receipt is the first one");
+        assert_eq!(world.stored().await.expect("stored").report, again, "and what it says is the newest");
+
+        // Another source, or another time, is another scan.
+        let mut moved = report(3, 3);
+        moved.snapshot.as_mut().expect("a list").source.kind = SourceKind::Wsus;
+        world.send(&moved, T0 + 1_000_000).await;
+        assert_eq!(receipt(&world).await, Some(T0 + 1_000_000));
+        let newer = PatchReport { snapshot: Some(list(T0)), ..report(4, 4) };
+        world.send(&newer, T0 + 2_000_000).await;
+        assert_eq!(receipt(&world).await, Some(T0 + 2_000_000));
+
+        // An agent that lost its memory no longer stands behind a list.
+        world.send(&PatchReport { snapshot: None, ..report(5, 5) }, T0 + 3_000_000).await;
+        assert_eq!(receipt(&world).await, None);
+        world.send(&PatchReport { snapshot: Some(list(T0)), ..report(6, 6) }, T0 + 4_000_000).await;
+        assert_eq!(receipt(&world).await, Some(T0 + 4_000_000));
+        world.stop().await;
+    });
+}
+
+#[test]
+fn mt_158_pr_193_an_outcome_is_kept_once_and_a_verified_one_stays_verified() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        let with = |n: u32, sequence: u64, outcomes: Vec<PatchOutcome>| PatchReport { outcomes, ..report(n, sequence) };
+        let first = with(1, 1, vec![outcome(1, OutcomeState::RestartPending), outcome(2, OutcomeState::Failed)]);
+        assert_eq!(world.send(&first, T0 + 1).await, ACCEPTED);
+        assert!(world.stored().await.expect("stored").report.outcomes.is_empty(), "they have rows of their own");
+        let kept: Vec<_> = world.outcomes().await.into_iter().map(|kept| kept.outcome).collect();
+        assert_eq!(kept, first.outcomes);
+
+        let verified = PatchOutcome { hresult: None, licence_accepted: true, ..outcome(1, OutcomeState::Verified) };
+        world.send(&with(2, 2, vec![verified.clone()]), T0 + 2).await;
+        world.send(&with(3, 3, vec![outcome(1, OutcomeState::Failed)]), T0 + 3).await;
+        let rows = world.outcomes().await;
+        assert_eq!(rows.len(), 2);
+        let row = rows.first().expect("a row");
+        assert_eq!((&row.outcome, row.first_received_at_ms, row.last_received_at_ms), (&verified, T0 + 1, T0 + 3));
+
+        // One that names another update is passed over. The rest of its report is kept, or it would block every later one.
+        let other = PatchOutcome {
+            identity: UpdateIdentity::new(new_id(500), 201).expect("valid"),
+            ..outcome(2, OutcomeState::Verified)
+        };
+        let mixed = with(4, 4, vec![other, outcome(3, OutcomeState::Unknown)]);
+        assert_eq!(world.send(&mixed, T0 + 4).await, CommitPatchReportOutcome::Accepted { passed_over: 1 });
+        let states: Vec<_> = world.outcomes().await.iter().map(|row| row.outcome.state).collect();
+        assert_eq!(states, [OutcomeState::Verified, OutcomeState::Failed, OutcomeState::Unknown]);
+        assert_eq!(world.stored().await.expect("stored").report.sequence, 4);
+
+        // Nothing of a report that is not accepted is kept.
+        world.send(&with(5, 2, vec![outcome(9, OutcomeState::Failed)]), T0 + 5).await;
+        assert_eq!(world.outcomes().await.len(), 3);
+        world.stop().await;
+    });
+}
+
+#[test]
+fn mt_158_a_device_pushes_out_only_its_own_oldest_outcomes() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        let device = world.device.as_str().to_owned();
+        let tenant = world.scope.tenant().as_str().to_owned();
+        let fill = format!(
+            "INSERT INTO app.device_patch_outcomes
+                 (id, tenant_id, device_id, outcome_id, operation, update_id, revision, state, started_at,
+                  started_source, changed_at, changed_source, licence_accepted, first_received_at, last_received_at)
+             SELECT gen_random_uuid(), '{tenant}', '{device}', gen_random_uuid(), 'download', gen_random_uuid(), 1,
+                    'downloaded', now(), 'server_estimate', now(), 'server_estimate', false,
+                    'epoch'::timestamptz + n * interval '1 second', 'epoch'::timestamptz + n * interval '1 second'
+             FROM generate_series(1, {PATCH_OUTCOMES_PER_DEVICE}) AS n"
+        );
+        super::must(&mut world.admin, &fill).await;
+        let outcomes = vec![outcome(1, OutcomeState::Failed), outcome(2, OutcomeState::Unknown)];
+        assert_eq!(world.send(&PatchReport { outcomes, ..report(1, 1) }, T0).await, ACCEPTED);
+        let rows = world.outcomes().await;
+        assert_eq!(rows.len(), PATCH_OUTCOMES_PER_DEVICE as usize);
+        assert_eq!(rows.first().expect("a row").first_received_at_ms, 3_000, "the two oldest made room");
+        assert_eq!(rows.last().expect("a row").first_received_at_ms, T0);
+        let other: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.device_patch_outcomes WHERE tenant_id <> $1::uuid")
+                .bind(&tenant)
+                .fetch_one(&mut world.admin)
+                .await
+                .expect("count");
+        assert_eq!(other, 1, "another tenant's stays");
+        world.stop().await;
+    });
+}
+
+#[test]
+fn mt_158_the_guards_the_locks_and_the_constraints() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        // MT-95: nothing without the tenant's row, and nothing of place 11 after a row of place 13.
+        let first = report(1, 1);
+        let row_id = new_id(1);
+        let input = CommitPatchReportInput {
+            row_id: &row_id,
+            outcome_row_ids: &[],
+            device_id: &world.device,
+            report: &first,
+            received_at_ms: T0,
+        };
+        let mut tx = world.scope.begin(&world.db).await.expect("begin");
+        assert_eq!(tx.commit_patch_report(&input).await.expect_err("no tenant").kind(), ErrorKind::LockOrder);
+        drop(tx);
+        // A count that does not match, and a report that its own writer refuses.
+        let mut tx = world.scope.begin(&world.db).await.expect("begin");
+        let short = PatchReport { outcomes: vec![outcome(1, OutcomeState::Failed)], ..report(1, 1) };
+        let bad = CommitPatchReportInput { report: &short, ..input };
+        assert_eq!(tx.commit_patch_report(&bad).await.expect_err("no row for it").kind(), ErrorKind::Invalid);
+        drop(tx);
+        assert_eq!(world.try_send(&report(1, 0), T0).await.expect_err("sequence 0").kind(), ErrorKind::Invalid);
+        assert_eq!(world.stored().await, None);
+
+        // The database holds the shape by itself.
+        let (t1, d1) = (world.scope.tenant().as_str().to_owned(), world.device.as_str().to_owned());
+        assert_eq!(world.send(&first, T0).await, ACCEPTED);
+        let mut conn = web(&world.database).await;
+        for sql in [
+            "UPDATE app.device_patch_reports SET snapshot_received_at = NULL",
+            "UPDATE app.device_patch_reports SET report = report - 'snapshot'",
+            "UPDATE app.device_patch_reports SET report = '[]'",
+            "UPDATE app.device_patch_reports SET report = report || '{\"outcomes\": []}'",
+            "UPDATE app.device_patch_reports SET sequence = 0",
+        ] {
+            let sql = format!("{sql} WHERE tenant_id = '{t1}' AND device_id = '{d1}'");
+            let err = super::in_tenant(&mut conn, Some(&t1), &sql).await.expect_err(&sql);
+            assert_eq!(sqlstate(&err), "23514", "{sql}");
+        }
+        let _ = conn.close().await;
+
+        // Revoked, removed and unknown devices store nothing.
+        super::must(&mut world.admin, &format!("UPDATE app.devices SET agent_removed_at = now() WHERE id = '{d1}'"))
+            .await;
+        assert_eq!(world.send(&report(2, 2), T0).await, CommitPatchReportOutcome::DeviceAgentRemoved);
+        super::must(&mut world.admin, &format!("UPDATE app.devices SET revoked_at = now() WHERE id = '{d1}'")).await;
+        assert_eq!(world.send(&report(2, 2), T0).await, CommitPatchReportOutcome::DeviceRevoked);
+        assert_eq!(world.stored().await.expect("kept").report.sequence, 1, "what it said before stays readable");
+        world.device = id(&fixture_id(2, 6));
+        assert_eq!(
+            world.send(&report(2, 2), T0).await,
+            CommitPatchReportOutcome::DeviceRevoked,
+            "another tenant's device does not exist here"
+        );
+        assert_eq!(world.stored().await, None);
+        world.stop().await;
+    });
+}

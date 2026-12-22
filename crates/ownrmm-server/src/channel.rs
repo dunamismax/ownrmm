@@ -18,12 +18,13 @@ use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
-    CommitInventoryInput, CommitInventoryOutcome, CommitPolicyReportInput, CommitPolicyReportOutcome,
-    ConfirmUninstallInput, ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState,
-    DuplicateIdentityEvent, DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
-    HandshakeFailureReason, Hold, JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome,
-    JournalIdOutcome, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, RecordRemoteAccessObservationInput,
-    RecordRemoteAccessObservationOutcome, SectionCheck, StartGrantOutcome, TenantScope,
+    CommitInventoryInput, CommitInventoryOutcome, CommitPatchReportInput, CommitPatchReportOutcome,
+    CommitPolicyReportInput, CommitPolicyReportOutcome, ConfirmUninstallInput, ConfirmUninstallOutcome,
+    DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState, DuplicateIdentityEvent, DuplicateTrigger,
+    HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, JobAckOutcome,
+    JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
+    RecordPolicyAckOutcome, RecordRemoteAccessObservationInput, RecordRemoteAccessObservationOutcome, SectionCheck,
+    StartGrantOutcome, TenantScope,
 };
 use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::JobOutputPiece;
@@ -44,6 +45,7 @@ use ownrmm_proto::job::{
     StartRequest,
 };
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
+use ownrmm_proto::patch::{PatchAckStatus, PatchRejectReason, PatchReport, PatchReportAck};
 use ownrmm_proto::policy::DEFENDER_FAMILY;
 use ownrmm_proto::policy_report::{
     PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason, policy_hello_fingerprint,
@@ -1958,6 +1960,51 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
+                        AgentFrame::PatchReport(report) => {
+                            match handle_patch_report(state, &mut ctx, &report).await {
+                                PatchReportStep::Reply(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::PatchReportAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                PatchReportStep::ErrorNotAllowed => {
+                                    if !send_error_bounded(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        &mut errors_sent,
+                                        max_errors_per_minute,
+                                        now_mono,
+                                        framed.seq,
+                                        ErrorFrame::NOT_ALLOWED,
+                                        "agent already removed",
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                }
+                                PatchReportStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                PatchReportStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            }
+                        }
                         AgentFrame::UpdateStatus(_) => {
                             // PR-116: valid frame type not permitted for this connection yet (no update held).
                             if !send_error_bounded(
@@ -3366,6 +3413,96 @@ async fn handle_remote_access_report(
         status: RemoteAccessReportAckStatus::Accepted,
         reason: None,
     })
+}
+
+/// Outcome of processing one `patch.report` frame (`PR-192`, `PR-193`, `MT-158`).
+enum PatchReportStep {
+    Reply(PatchReportAck),
+    ErrorNotAllowed,
+    CloseRevoked,
+    CloseGoingAway,
+}
+
+/// Stores a `patch.report` and answers it. `accepted` leaves only after everything the report says is committed.
+async fn handle_patch_report(state: &Arc<Shared>, ctx: &mut AuthenticatedCtx, report: &PatchReport) -> PatchReportStep {
+    let answer = |status, accepted: Option<(u64, Id)>, reason| {
+        PatchReportStep::Reply(PatchReportAck {
+            report_id: report.report_id.clone(),
+            sequence: report.sequence,
+            status,
+            accepted,
+            reason,
+        })
+    };
+    let rejected = |reason| answer(PatchAckStatus::Rejected, None, Some(reason));
+    let failed = |err: &ownrmm_db::Error| {
+        state.log.error("patch_report_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        match err.kind() {
+            // What the report holds is refused, and would be refused every time (`PR-193`, item 5).
+            ownrmm_db::ErrorKind::Check | ownrmm_db::ErrorKind::Invalid => rejected(PatchRejectReason::InvalidReport),
+            _ => PatchReportStep::CloseGoingAway,
+        }
+    };
+    if ctx.scope.is_read_only() {
+        return rejected(PatchRejectReason::ArchivedTenant);
+    }
+    let Ok(row_id) = new_id() else { return PatchReportStep::CloseGoingAway };
+    let Ok(outcome_row_ids) = report.outcomes.iter().map(|_| new_id()).collect::<Result<Vec<_>, _>>() else {
+        return PatchReportStep::CloseGoingAway;
+    };
+
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => return failed(&err),
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true) | None) => {
+            let _ = tx.rollback().await;
+            return rejected(PatchRejectReason::ArchivedTenant);
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return failed(&err);
+        }
+    }
+    let outcome = tx
+        .commit_patch_report(&CommitPatchReportInput {
+            row_id: &row_id,
+            outcome_row_ids: &outcome_row_ids,
+            device_id: &ctx.device_id,
+            report,
+            received_at_ms: state.wall.now_ms(),
+        })
+        .await;
+    let passed_over = match outcome {
+        Ok(CommitPatchReportOutcome::Accepted { passed_over }) => passed_over,
+        other => {
+            let _ = tx.rollback().await;
+            return match other {
+                Ok(CommitPatchReportOutcome::Stale { accepted_sequence, accepted_report_id }) => {
+                    answer(PatchAckStatus::Stale, Some((accepted_sequence, accepted_report_id)), None)
+                }
+                Ok(CommitPatchReportOutcome::DeviceRevoked) => PatchReportStep::CloseRevoked,
+                Ok(CommitPatchReportOutcome::DeviceAgentRemoved) => {
+                    ctx.agent_removed = true;
+                    PatchReportStep::ErrorNotAllowed
+                }
+                Ok(CommitPatchReportOutcome::Duplicate | CommitPatchReportOutcome::Accepted { .. }) => {
+                    answer(PatchAckStatus::Duplicate, Some((report.sequence, report.report_id.clone())), None)
+                }
+                Err(err) => failed(&err),
+            };
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        return failed(&err);
+    }
+    if passed_over > 0 {
+        let count = u64::try_from(passed_over).unwrap_or(u64::MAX);
+        state.log.warn("patch_outcomes_passed_over", &[("count", Logged::Number(count))]);
+    }
+    answer(PatchAckStatus::Accepted, Some((report.sequence, report.report_id.clone())), None)
 }
 
 async fn handle_event_log_report(

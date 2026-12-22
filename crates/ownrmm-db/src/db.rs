@@ -280,6 +280,8 @@ impl Db {
                       AND a.attname = 'rustdesk_relay_public_key' AND NOT a.attisdropped
                 )
                 AND to_regclass('app.device_remote_access_observations') IS NOT NULL
+                AND to_regclass('app.device_patch_reports') IS NOT NULL
+                AND to_regclass('app.device_patch_outcomes') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

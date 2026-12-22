@@ -218,14 +218,17 @@ names! {
         UpdateRollups = "update_rollups",
         /// Updates.
         Updates = "updates",
+        /// Feature updates, which OwnRMM never installs (`WU-2`).
+        Upgrades = "upgrades",
         /// None of the published identifiers, or more than one.
         Unknown = "unknown",
     }
 }
 
 /// Microsoft's classification identifiers (`ff357803`, dated 2016-10-19, read 2026-12-22), compared with the
-/// page by script.
-const CLASSIFICATION_IDS: [(&str, Classification); 12] = [
+/// page by script. The last is not on the page: Windows itself lists it, as `Upgrades`, among the root
+/// categories of a search (`patching.md`, section 16, item 3).
+const CLASSIFICATION_IDS: [(&str, Classification); 13] = [
     ("5c9376ab-8ce6-464a-b136-22113dd69801", Classification::Application),
     ("434de588-ed14-48f5-8eed-a15e09a991f6", Classification::Connectors),
     ("e6cf1350-c01b-414d-a61f-263d14d133b4", Classification::CriticalUpdates),
@@ -238,6 +241,7 @@ const CLASSIFICATION_IDS: [(&str, Classification); 12] = [
     ("b4832bd8-e735-4761-8daf-37f882276dab", Classification::Tools),
     ("28bc880e-0592-4cbf-8f95-c79b17911d5f", Classification::UpdateRollups),
     ("cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83", Classification::Updates),
+    ("3689bdc8-b205-4af4-8d4a-a63924c5e9d5", Classification::Upgrades),
 ];
 
 impl Classification {
@@ -318,6 +322,21 @@ impl OperationResultCode {
     }
 }
 
+/// The warning of a search on a machine that waits for a restart, `WU_S_REBOOT_REQUIRED` (`WU-20`).
+pub const WARNING_RESTART_REQUIRED: u32 = 0x0024_0005;
+
+/// Whether an HRESULT is an error: its highest bit is set.
+const fn is_error(hresult: u32) -> bool {
+    hresult & 0x8000_0000 != 0
+}
+
+/// The warning that a report names for a search that carried some: the first that is an error, or else the
+/// first (`WU-20`).
+#[must_use]
+pub fn telling_warning(warnings: &[u32]) -> Option<u32> {
+    warnings.iter().find(|warning| is_error(**warning)).or_else(|| warnings.first()).copied()
+}
+
 names! {
     /// How one scan attempt ended (`WU-20`).
     ScanResult {
@@ -335,12 +354,16 @@ names! {
 }
 
 impl ScanResult {
-    /// The result of a search that completed inside its limit (`WU-20`).
+    /// The result of a search that completed inside its limit (`WU-20`): its code, the HRESULTs of its
+    /// warnings, and whether it returned any update. A search that returned nothing because a source did not
+    /// answer has failed, so that it cannot replace the last good list with an empty one.
     #[must_use]
-    pub const fn of_search(code: i32, has_warnings: bool) -> Self {
+    pub fn of_search(code: i32, warnings: &[u32], returned_any: bool) -> Self {
+        let source_failed = warnings.iter().any(|warning| is_error(*warning));
         match OperationResultCode::from_code(code) {
-            Some(OperationResultCode::Succeeded) if !has_warnings => Self::Succeeded,
-            Some(OperationResultCode::Succeeded | OperationResultCode::SucceededWithErrors) => Self::Incomplete,
+            Some(OperationResultCode::Succeeded) if warnings.is_empty() => Self::Succeeded,
+            Some(OperationResultCode::Succeeded) if returned_any || !source_failed => Self::Incomplete,
+            Some(OperationResultCode::SucceededWithErrors) if returned_any => Self::Incomplete,
             Some(OperationResultCode::Aborted) => Self::Aborted,
             _ => Self::Failed,
         }
@@ -616,6 +639,15 @@ impl Worker {
         }
     }
 
+    /// The number of the operation that has not ended, if there is one.
+    #[must_use]
+    pub const fn current_number(&self) -> Option<u64> {
+        match self.current {
+            Some(current) => Some(current.number),
+            None => None,
+        }
+    }
+
     /// Starts an operation and gives it its number.
     ///
     /// # Errors
@@ -748,6 +780,22 @@ names! {
 }
 
 names! {
+    /// Why something can be missing from a snapshot (`WU-22`).
+    IncompleteReason {
+        /// More updates were returned than fit.
+        Cut = "cut",
+        /// Somebody paused updates in Settings, and a search then leaves some out.
+        Paused = "paused",
+        /// The machine waits for a restart, and a search may then be wrong.
+        Restart = "restart",
+        /// A source did not answer, or the search carried another warning.
+        Source = "source",
+        /// An update, or a property that matters, could not be read.
+        Unreadable = "unreadable",
+    }
+}
+
+names! {
     /// Why a scan started (`WU-18`).
     ScanTrigger {
         /// Its time came.
@@ -858,6 +906,8 @@ names! {
     RestartState {
         /// None is needed.
         None = "none",
+        /// Whether one is needed could not be read (`WU-37`).
+        Unknown = "unknown",
         /// One is needed.
         Pending = "pending",
         /// People are being shown the notice.
@@ -996,8 +1046,10 @@ pub struct PatchSnapshot {
     pub observed: Moment,
     /// Where it came from.
     pub source: PatchSource,
-    /// Whether nothing can be missing from it.
-    pub complete: bool,
+    /// Why something can be missing from it, ascending. Empty for a complete one.
+    pub incomplete: Vec<IncompleteReason>,
+    /// How many different updates the search returned. More than are listed if the list was cut.
+    pub offered: u32,
     /// When the last complete one was made.
     pub last_complete: Option<Moment>,
     /// The updates, ascending by identity, none twice.
@@ -1025,10 +1077,21 @@ pub struct PatchOutcome {
     pub hresult: Option<u32>,
 }
 
+/// What a report says about a restart (`PR-192`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartReport {
+    /// None is needed.
+    None,
+    /// It could not be read. Never taken for "none" (`WU-37`).
+    Unknown,
+    /// One is needed or on its way.
+    Needed(PatchRestart),
+}
+
 /// A restart that is needed or on its way (`WU-75`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PatchRestart {
-    /// Where it stands. Never [`RestartState::None`], which is the absence of this value.
+    /// Where it stands. Never [`RestartState::None`] or [`RestartState::Unknown`], which [`RestartReport`] says.
     pub state: RestartState,
     /// Who needs it.
     pub cause: RestartCause,
@@ -1066,6 +1129,8 @@ pub struct PatchReport {
     pub control: PatchControl,
     /// Who else manages updates.
     pub manager: UpdateManager,
+    /// Where updates come from now, whether or not a scan has asked it yet (`WU-98`).
+    pub source: PatchSource,
     /// Whether the hold of `WU-16` is in place.
     pub automatic_updates: AutomaticUpdates,
     /// What stops the next eligible update.
@@ -1079,7 +1144,7 @@ pub struct PatchReport {
     /// Outcomes the server has not confirmed, ascending by identifier, none twice.
     pub outcomes: Vec<PatchOutcome>,
     /// The restart, if one is needed.
-    pub restart: Option<PatchRestart>,
+    pub restart: RestartReport,
     /// The next window, or the one that is open.
     pub next_window: Option<PatchWindow>,
     /// The latest window that passed unused while an update was eligible (`WU-70`).
@@ -1160,6 +1225,12 @@ impl OfferedUpdate {
 }
 
 impl PatchSnapshot {
+    /// Whether nothing can be missing from it (`WU-22`).
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.incomplete.is_empty()
+    }
+
     /// Checks the bounds of `PR-192`.
     ///
     /// # Errors
@@ -1168,8 +1239,10 @@ impl PatchSnapshot {
     pub fn validate(&self) -> Result<(), DecodeError> {
         time_in_range(self.observed.at_ms)?;
         time_in_range(self.last_complete.map_or(0, |moment| moment.at_ms))?;
-        require(!self.complete || self.last_complete == Some(self.observed))?;
+        require(ascending(&self.incomplete))?;
+        require(!self.is_complete() || self.last_complete == Some(self.observed))?;
         require(self.updates.len() <= MAX_PATCH_UPDATES)?;
+        require(usize::try_from(self.offered).is_ok_and(|offered| offered >= self.updates.len()))?;
         let ordered = self.updates.windows(2).all(|pair| matches!(pair, [a, b] if a.identity < b.identity));
         require(ordered)?;
         self.updates.iter().try_for_each(OfferedUpdate::validate)
@@ -1198,10 +1271,11 @@ impl PatchReport {
             time_in_range(outcome.started.at_ms)?;
             time_in_range(outcome.changed.at_ms)?;
         }
-        if let Some(restart) = &self.restart {
+        if let RestartReport::Needed(restart) = &self.restart {
             time_in_range(restart.since.at_ms)?;
             time_in_range(restart.until_ms.unwrap_or(0))?;
-            require(restart.state != RestartState::None && restart.snoozes_used <= MAX_SNOOZES)?;
+            require(!matches!(restart.state, RestartState::None | RestartState::Unknown))?;
+            require(restart.snoozes_used <= MAX_SNOOZES)?;
             require(restart.cause != RestartCause::Other || restart.state == RestartState::Pending)?;
             let timed = matches!(restart.state, RestartState::Noticing | RestartState::Snoozed);
             require(timed || restart.until_ms.is_none())?;
@@ -1232,6 +1306,7 @@ impl PatchReport {
             policy_sha256: members.optional("policy_sha256", |value| Sha256Hex::parse(&text(value)?))?,
             control: read_control(members.take("control")?)?,
             manager: members.name("manager", UpdateManager::parse)?,
+            source: read_source(members.take("source")?)?,
             automatic_updates: members.name("automatic_updates", AutomaticUpdates::parse)?,
             blocked: members.optional_name("blocked", BlockedReason::parse)?,
             unknown_settings: members.list("unknown_settings", MAX_UNKNOWN_SETTINGS, text)?,
@@ -1272,6 +1347,7 @@ impl PatchReport {
         }
         out.put("control", control.done());
         out.str("manager", self.manager.as_str());
+        out.put("source", write_source(&self.source));
         out.str("automatic_updates", self.automatic_updates.as_str());
         if let Some(blocked) = self.blocked {
             out.str("blocked", blocked.as_str());
@@ -1284,7 +1360,7 @@ impl PatchReport {
             out.put("snapshot", write_snapshot(snapshot)?);
         }
         out.list("outcomes", &self.outcomes, write_outcome)?;
-        out.put("restart", write_restart(self.restart.as_ref())?);
+        out.put("restart", write_restart(&self.restart)?);
         if let Some(window) = &self.next_window {
             out.put("next_window", write_window(window)?);
         }
@@ -1443,7 +1519,10 @@ fn read_snapshot(value: Value) -> Result<PatchSnapshot, DecodeError> {
     Ok(PatchSnapshot {
         observed: read_moment(members.take("observed")?)?,
         source: read_source(members.take("source")?)?,
-        complete: members.flag("complete")?,
+        incomplete: members.list("incomplete", IncompleteReason::ALL.len(), |value| {
+            IncompleteReason::parse(&text(value)?).ok_or(DecodeError::Invalid)
+        })?,
+        offered: uint32(members.take("offered")?)?,
         last_complete: members.optional("last_complete", read_moment)?,
         updates: members.list("updates", MAX_PATCH_UPDATES, read_update)?,
     })
@@ -1453,7 +1532,8 @@ fn write_snapshot(snapshot: &PatchSnapshot) -> Result<Value, DecodeError> {
     let mut out = Writer::default();
     out.put("observed", write_moment(&snapshot.observed)?);
     out.put("source", write_source(&snapshot.source));
-    out.put("complete", Value::Bool(snapshot.complete));
+    out.list("incomplete", &snapshot.incomplete, |reason| Ok(Value::Str(reason.as_str().to_owned())))?;
+    out.uint("offered", u64::from(snapshot.offered))?;
     if let Some(moment) = &snapshot.last_complete {
         out.put("last_complete", write_moment(moment)?);
     }
@@ -1555,15 +1635,15 @@ fn write_outcome(outcome: &PatchOutcome) -> Result<Value, DecodeError> {
     Ok(out.done())
 }
 
-fn read_restart(value: Value) -> Result<Option<PatchRestart>, DecodeError> {
+fn read_restart(value: Value) -> Result<RestartReport, DecodeError> {
     let mut members = Members::read(value)?;
     let state = members.name("state", RestartState::parse)?;
-    if state == RestartState::None {
+    if matches!(state, RestartState::None | RestartState::Unknown) {
         let known = ["cause", "since", "until_ms", "snoozes_used", "problem"];
         require(known.iter().all(|key| !members.0.contains_key(*key)))?;
-        return Ok(None);
+        return Ok(if state == RestartState::None { RestartReport::None } else { RestartReport::Unknown });
     }
-    Ok(Some(PatchRestart {
+    Ok(RestartReport::Needed(PatchRestart {
         state,
         cause: members.name("cause", RestartCause::parse)?,
         since: read_moment(members.take("since")?)?,
@@ -1577,11 +1657,15 @@ fn read_restart(value: Value) -> Result<Option<PatchRestart>, DecodeError> {
     }))
 }
 
-fn write_restart(restart: Option<&PatchRestart>) -> Result<Value, DecodeError> {
+fn write_restart(restart: &RestartReport) -> Result<Value, DecodeError> {
     let mut out = Writer::default();
-    let Some(restart) = restart else {
-        out.str("state", RestartState::None.as_str());
-        return Ok(out.done());
+    let restart = match restart {
+        RestartReport::Needed(restart) => restart,
+        RestartReport::None | RestartReport::Unknown => {
+            let state = if *restart == RestartReport::None { RestartState::None } else { RestartState::Unknown };
+            out.str("state", state.as_str());
+            return Ok(out.done());
+        }
     };
     out.str("state", restart.state.as_str());
     out.str("cause", restart.cause.as_str());

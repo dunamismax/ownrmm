@@ -10,6 +10,7 @@ pub mod inventory_parse;
 pub mod inventory_readiness_parse;
 pub mod inventory_software_services_parse;
 pub mod metrics_parse;
+pub mod patch_parse;
 pub mod process_env;
 pub mod remote_access_parse;
 pub mod service_path;
@@ -709,6 +710,48 @@ pub fn observe_defender_with_policy(policy_json_path: Option<&Path>) -> Result<D
 #[cfg(not(windows))]
 pub fn observe_defender_with_policy(_policy_json_path: Option<&Path>) -> Result<DefenderObserveOutput, String> {
     Err("`observe-defender` is supported only on Windows".to_owned())
+}
+
+/// Scans for updates once, exactly as the service does, and returns the report it would send (`P3.1b`). Read only:
+/// nothing is downloaded, installed or changed, and nothing is sent or stored.
+///
+/// # Errors
+///
+/// A message if the scan gives no answer inside `limit_s`, or if the report cannot be written.
+#[cfg(windows)]
+pub fn observe_updates(limit_s: u64) -> Result<String, String> {
+    use ownrmm_agent_core::clock::{ServerTimeEstimator, SystemWallClock, WallClock};
+    use ownrmm_agent_core::patch::{PatchEngine, PatchTiming};
+    use ownrmm_agent_core::sim::SimulatedDriver;
+
+    // The engine keeps its record in this driver's memory. Only the update interface under it is real.
+    let mut driver = SimulatedDriver::new(1);
+    driver.clock.set_wall_ms(SystemWallClock.unix_ms());
+    driver.patch = Some(Box::new(windows::wua::WuaBackend::default()));
+    let mut engine = PatchEngine::open(&driver);
+    let timing = PatchTiming { start_spread_ms: 0, ..PatchTiming::default() };
+    let step = std::time::Duration::from_millis(200);
+    for _ in 0..limit_s.saturating_mul(5) {
+        let now = driver.clock.advance_mono_ms(200);
+        engine.tick(&mut driver, &ServerTimeEstimator::new(), &timing, now);
+        if let Some(report) = engine.report().filter(|report| report.attempt.is_some()) {
+            let value = report.to_value().map_err(|_| "the report breaks a rule of PR-192".to_owned())?;
+            return String::from_utf8(ownrmm_proto::json::to_canonical(&value)).map_err(|error| error.to_string());
+        }
+        driver.clock.set_wall_ms(SystemWallClock.unix_ms());
+        std::thread::sleep(step);
+    }
+    Err(format!("the scan gave no answer in {limit_s} seconds"))
+}
+
+/// Scans for updates once (Windows only).
+///
+/// # Errors
+///
+/// Always: there is no Windows Update Agent here.
+#[cfg(not(windows))]
+pub fn observe_updates(_limit_s: u64) -> Result<String, String> {
+    Err("`observe-updates` is supported only on Windows".to_owned())
 }
 
 /// Output of one lab-only Defender enforcement verification pass (`P2.2c`, `verify-defender-family1` / `family2`).

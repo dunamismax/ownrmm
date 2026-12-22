@@ -348,6 +348,30 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Makes the last statement of a `patch.report`'s transaction fail with `code`, a SQLSTATE, or work again
+    /// (`MT-158`, item 6). The outcomes are already written when it fails.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails.
+    pub async fn refuse_patch_reports(&self, code: Option<&str>) {
+        let mut admin = self.connect_as_superuser(true).await;
+        let sql = match code {
+            Some(code) => format!(
+                "CREATE OR REPLACE FUNCTION app.test_refuse() RETURNS trigger LANGUAGE plpgsql AS
+                     $$ BEGIN RAISE EXCEPTION 'refused by a test' USING ERRCODE = '{code}'; END $$;
+                 CREATE OR REPLACE TRIGGER test_refuse BEFORE INSERT OR UPDATE ON app.device_patch_reports
+                     FOR EACH ROW EXECUTE FUNCTION app.test_refuse();"
+            ),
+            None => "DROP TRIGGER IF EXISTS test_refuse ON app.device_patch_reports;".to_owned(),
+        };
+        sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&mut admin)
+            .await
+            .unwrap_or_else(|error| panic!("the trigger is not set: {error}"));
+        let _ = admin.close().await;
+    }
+
     /// Leaves a script version's parameters as nothing the server ever stored, so that whoever reads them
     /// fails each time: a run that cannot work (MT-148, item 6).
     ///

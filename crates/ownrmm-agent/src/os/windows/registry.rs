@@ -108,7 +108,7 @@ pub fn hklm_key_exists(subkey: &str) -> Result<bool, RegReadError> {
     Ok(open_hklm_readonly(subkey)?.is_some())
 }
 
-fn query_raw_value(
+pub(super) fn query_raw_value(
     hkey: &OwnedHkey,
     value_name: &str,
     max_bytes: u32,

@@ -106,6 +106,9 @@ pub(crate) enum Place {
     /// 13: a device's remote-access observation row (`device_remote_access_observations`), always taken
     /// after `Device` at place 11 and before `MonitorState`/`Alert` (MT-95, MT-144).
     DeviceRemoteAccessObservation,
+    /// 13: a device's patch rows (`device_patch_reports`, `device_patch_outcomes`), always taken after
+    /// `Device` at place 11 (MT-95, MT-158).
+    DevicePatch,
     /// 13: a tenant policy (`policies`, MT-95, MT-114).
     Policy,
     /// 13: a tenant policy assignment (`policy_assignments`, MT-95, MT-114).
@@ -202,6 +205,7 @@ impl Held {
             | Place::TenantScriptVersion
             | Place::DeviceInventory
             | Place::DeviceRemoteAccessObservation
+            | Place::DevicePatch
             | Place::Policy
             | Place::PolicyAssignment
             | Place::CompiledPolicy
@@ -725,6 +729,7 @@ mod tests {
             Place::GlobalScriptVersion,
             Place::DeviceInventory,
             Place::DeviceRemoteAccessObservation,
+            Place::DevicePatch,
             Place::Policy,
             Place::PolicyAssignment,
             Place::CompiledPolicy,
@@ -956,6 +961,7 @@ mod tests {
             Place::Site,
             Place::TenantSettings,
             Place::DeviceRemoteAccessObservation,
+            Place::DevicePatch,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,
@@ -978,6 +984,7 @@ mod tests {
             Place::Site,
             Place::TenantSettings,
             Place::DeviceRemoteAccessObservation,
+            Place::DevicePatch,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,

@@ -38,6 +38,7 @@ mod operators;
 mod outbound_delivery;
 mod output_stream;
 mod passkeys;
+mod patch_reports;
 mod pending_reboot_alerts;
 mod permissions;
 pub(crate) mod pki;

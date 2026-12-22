@@ -15,6 +15,27 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P3.1b`)
+
+- [x] **P3.1b · Scan and report** · Track A · Depends on: P3.1a (closed)
+  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: os/windows WUA scan.
+  - [x] The agent reports each update's KB number, title, categories, severity, size and state, and whether a reboot is pending. It reports where updates come from (Microsoft Update or WSUS) and does not fight a WSUS or Group Policy configuration.
+    Evidence: 2026-12-22, on five lab VMs (Windows 10 Pro 22H2 and LTSC 21H2, Windows 11 Pro 26H2 and LTSC 24H2, Server 2019) and through the service into a real server's database, with Windows Update, Microsoft Update and a real WSUS server as sources and a pending restart before and after it. The update settings were compared before and after each scan and never changed ([the lab matrix](windows-lab-matrix.md), section 8).
+  - [x] Tests exercise a machine that is offline, WSUS unavailable, updates managed externally, an empty scan and a changed revision. The agent keeps the last successful scan separate from a failed attempt. It never changes the configured source.
+    Evidence: each case ran in the lab except the changed revision, which no machine was offered and which `wu_6_and_wu_48_a_changed_revision_is_another_update_with_its_own_evidence` covers. 18 tests of the engine, 5 of the database, 3 on real sockets and 1 of the real agent against a real server; `mt_158_pr_193_what_the_database_does_not_keep_is_never_confirmed` breaks the database in the middle of a report.
+  - Note (from `P3.1a`): the step that first sends `patch.report` adds `AgentFrame::PatchReport(Box<PatchReport>)` and `ServerFrame::PatchReportAck(PatchReportAck)` to `crates/ownrmm-proto/src/channel.rs`, with their arms in `ownrmm-server` (`channel.rs`, `registry.rs`) and `ownrmm-agent-core` (`agent.rs`), in one commit across Tracks P, S and A: both sides match on these lists without a default arm. *Install now* and *Restart* (`WU-92`, `WU-93`) need a new job kind and a feature of their own (`PR-191`, item 4). Answer the `P3.1b` items of section 16 of `patching.md` in the lab before the code that depends on them.
+  - Not deployed.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P1.12`)
+
+**2026-12-22 · Track P, D, S · Closed `P1.12 · Cancel waiting jobs, and outlast a slow change`.**
+
+- Withdrawing a script version's approval also cancels every job made from it that has no start grant yet, in the same transaction and in the name of whoever withdrew (`MT-99`, `Q-88`). For the global library it does so in every tenant, with an entry in each tenant's chain. A job with its grant runs on. Jobs from versions withdrawn before the deploy still wait.
+- The wait for an operator's turn is 35 seconds (`Q-82`). Nothing in Caddy or the service unit had to change.
+- Migration `0019` adds two indexes on `jobs` and one read-only function. Building the indexes locks `jobs` against writes for that time; the live table is small.
+- A test about turns failed under load, and did so before this step too (29 of 414 runs of the old code, none of 376 now). It counted waiting connections in `pg_stat_activity`, which misses one for an instant after a second, and it asserted an order that `MT-95` does not promise. Both are in the database manual or the spec.
+- Gate: `cargo test --workspace --locked` on a cluster with the locale `C` gave 1,090 passed, 0 failed, 7 ignored. Clippy, formatting, the workspace rules and `sqlx-prepare.sh --check` pass. The web gate passes with 177 unit tests and 71 Chromium tests, and the pages about scripts passed in Chromium against a real server. Not deployed (`Deploy: N/A`): the live server is still on `9476869`. **Next:** `P1.15` and `P3.1b`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P1.13`)
 
 **2026-12-22 · Track W, S · Fixed the CI failure of `51078794859`, and closed `P1.13 · Open a device link in any tenant`.**

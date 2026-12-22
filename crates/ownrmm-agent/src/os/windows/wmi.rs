@@ -308,10 +308,10 @@ impl WmiRow {
 // ---------------------------------------------------------------------------------------------------------
 
 #[repr(C)]
-struct IUnknownVtbl {
-    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
+pub(super) struct IUnknownVtbl {
+    pub(super) query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub(super) add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub(super) release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
 #[repr(C)]
@@ -404,10 +404,10 @@ struct IWbemClassObjectVtbl {
 // RAII COM guards
 // ---------------------------------------------------------------------------------------------------------
 
-struct ComApartmentGuard;
+pub(super) struct ComApartmentGuard;
 
 impl ComApartmentGuard {
-    fn init_mta() -> Result<Self, WmiError> {
+    pub(super) fn init_mta() -> Result<Self, WmiError> {
         // SAFETY: initializes COM multithreaded apartment on this dedicated worker thread.
         let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) };
         if hr < 0 {
@@ -449,14 +449,14 @@ impl Drop for ComApartmentGuard {
     }
 }
 
-struct ComPtr(*mut c_void);
+pub(super) struct ComPtr(*mut c_void);
 
 impl ComPtr {
-    fn new(raw: *mut c_void) -> Option<Self> {
+    pub(super) fn new(raw: *mut c_void) -> Option<Self> {
         if raw.is_null() { None } else { Some(Self(raw)) }
     }
 
-    fn as_ptr(&self) -> *mut c_void {
+    pub(super) fn as_ptr(&self) -> *mut c_void {
         self.0
     }
 }
@@ -553,10 +553,12 @@ impl Drop for OwnedBstr {
     }
 }
 
-struct OwnedVariant(VARIANT);
+/// A VARIANT that clears itself. Transparent, so that a slice of these is an array of VARIANTs.
+#[repr(transparent)]
+pub(super) struct OwnedVariant(VARIANT);
 
 impl OwnedVariant {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // SAFETY: `VARIANT` is a C union zero-initialized via `VariantInit`.
         let mut v: VARIANT = unsafe { std::mem::zeroed() };
         unsafe {
@@ -565,15 +567,15 @@ impl OwnedVariant {
         Self(v)
     }
 
-    fn as_mut_ptr(&mut self) -> *mut VARIANT {
+    pub(super) fn as_mut_ptr(&mut self) -> *mut VARIANT {
         &mut self.0
     }
 
-    fn as_ptr(&self) -> *const VARIANT {
+    pub(super) fn as_ptr(&self) -> *const VARIANT {
         &self.0
     }
 
-    fn from_bool(val: bool) -> Self {
+    pub(super) fn from_bool(val: bool) -> Self {
         let mut owned = Self::new();
         owned.0.Anonymous.Anonymous.vt = VT_BOOL;
         owned.0.Anonymous.Anonymous.Anonymous.boolVal = if val { VARIANT_TRUE } else { VARIANT_FALSE };
@@ -594,14 +596,14 @@ impl OwnedVariant {
         owned
     }
 
-    fn from_i32(val: i32) -> Self {
+    pub(super) fn from_i32(val: i32) -> Self {
         let mut owned = Self::new();
         owned.0.Anonymous.Anonymous.vt = VT_I4;
         owned.0.Anonymous.Anonymous.Anonymous.lVal = val;
         owned
     }
 
-    fn from_string(val: &str) -> Result<Self, WmiError> {
+    pub(super) fn from_string(val: &str) -> Result<Self, WmiError> {
         let bstr = OwnedBstr::from_str(val)?;
         let mut owned = Self::new();
         owned.0.Anonymous.Anonymous.vt = VT_BSTR;
@@ -687,7 +689,7 @@ impl OwnedVariant {
         Ok(owned)
     }
 
-    fn extract(&self) -> WmiValue {
+    pub(super) fn extract(&self) -> WmiValue {
         // SAFETY: reading the discriminant `vt` and the active union arm matching `vt`.
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;

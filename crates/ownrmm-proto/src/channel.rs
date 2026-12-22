@@ -14,6 +14,7 @@ use crate::job::{
 };
 use crate::json::{self, MAX_INT, Value};
 use crate::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES, Limits, POLICY_BYTES};
+use crate::patch::{PATCH_FEATURE, PatchReport, PatchReportAck};
 use crate::policy_report::{POLICY_REPORT_FEATURE, PolicyReport, PolicyReportAck};
 use crate::remote_access::{REMOTE_ACCESS_FEATURE, RemoteAccessReport, RemoteAccessReportAck};
 use crate::sign::{Envelope, PublicKey, Purpose, SignatureError, SigningKey};
@@ -603,6 +604,8 @@ pub enum AgentFrame {
     AgentUninstallReport(Box<AgentUninstallReport>),
     /// `remote_access.report`, of the feature `remote-access.v1` (PR-188).
     RemoteAccessReport(Box<RemoteAccessReport>),
+    /// `patch.report`, of the feature `patch.v1` (PR-192).
+    PatchReport(Box<PatchReport>),
     /// `update.status`.
     UpdateStatus(UpdateStatus),
     /// `error`.
@@ -640,6 +643,8 @@ pub enum ServerFrame {
     AgentUninstallAck(AgentUninstallAck),
     /// `remote_access.report_ack`, of the feature `remote-access.v1` (PR-189).
     RemoteAccessReportAck(RemoteAccessReportAck),
+    /// `patch.report_ack`, of the feature `patch.v1` (PR-193).
+    PatchReportAck(PatchReportAck),
     /// `update.offer`.
     UpdateOffer(UpdateOffer),
     /// `bye`.
@@ -710,6 +715,7 @@ impl AgentFrame {
             Self::EventLogReport(_) => "event_log.report",
             Self::AgentUninstallReport(_) => "agent.uninstall_report",
             Self::RemoteAccessReport(_) => "remote_access.report",
+            Self::PatchReport(_) => "patch.report",
             Self::UpdateStatus(_) => "update.status",
             Self::Error(_) => "error",
         }
@@ -727,6 +733,7 @@ impl AgentFrame {
             Self::EventLogReport(_) => Some(EVENT_LOG_FEATURE),
             Self::AgentUninstallReport(_) => Some(UNINSTALL_FEATURE),
             Self::RemoteAccessReport(_) => Some(REMOTE_ACCESS_FEATURE),
+            Self::PatchReport(_) => Some(PATCH_FEATURE),
             _ => None,
         }
     }
@@ -745,6 +752,7 @@ impl AgentFrame {
             Self::EventLogReport(report) => report.validate(),
             Self::AgentUninstallReport(report) => report.validate(),
             Self::RemoteAccessReport(report) => report.validate(),
+            Self::PatchReport(report) => report.validate(),
             Self::UpdateStatus(status) => text_within(status.reason.as_deref().unwrap_or_default(), 64),
             Self::Error(error) => error.validate(),
         }
@@ -765,6 +773,7 @@ impl AgentFrame {
             Self::EventLogReport(report) => report.to_json(),
             Self::AgentUninstallReport(report) => report.to_json(),
             Self::RemoteAccessReport(report) => report.to_json(),
+            Self::PatchReport(report) => report.to_value().map(Into::into),
             Self::UpdateStatus(status) => to_object(status),
             Self::Error(error) => to_object(error),
         }
@@ -799,6 +808,7 @@ impl AgentFrame {
             "remote_access.report" => {
                 RemoteAccessReport::from_value(value).map(|r| Self::RemoteAccessReport(Box::new(r)))
             }
+            "patch.report" => PatchReport::from_value(value).map(|r| Self::PatchReport(Box::new(r))),
             "update.status" => json::from_value(value).map(Self::UpdateStatus),
             "error" => json::from_value(value).map(Self::Error),
             _ => return None,
@@ -825,6 +835,7 @@ impl ServerFrame {
             Self::AgentUninstall(_) => "agent.uninstall",
             Self::AgentUninstallAck(_) => "agent.uninstall_ack",
             Self::RemoteAccessReportAck(_) => "remote_access.report_ack",
+            Self::PatchReportAck(_) => "patch.report_ack",
             Self::UpdateOffer(_) => "update.offer",
             Self::Bye(_) => "bye",
             Self::Error(_) => "error",
@@ -842,6 +853,7 @@ impl ServerFrame {
             Self::EventLogReportAck(_) => Some(EVENT_LOG_FEATURE),
             Self::AgentUninstall(_) | Self::AgentUninstallAck(_) => Some(UNINSTALL_FEATURE),
             Self::RemoteAccessReportAck(_) => Some(REMOTE_ACCESS_FEATURE),
+            Self::PatchReportAck(_) => Some(PATCH_FEATURE),
             _ => None,
         }
     }
@@ -860,6 +872,7 @@ impl ServerFrame {
                 | Self::EventLogReportAck(_)
                 | Self::AgentUninstallAck(_)
                 | Self::RemoteAccessReportAck(_)
+                | Self::PatchReportAck(_)
         )
     }
 
@@ -873,6 +886,7 @@ impl ServerFrame {
             Self::AgentUninstall(cmd) => cmd.validate(),
             Self::AgentUninstallAck(ack) => ack.validate(),
             Self::RemoteAccessReportAck(ack) => ack.validate(),
+            Self::PatchReportAck(ack) => ack.validate(),
             Self::Bye(bye) => require(bye.retry_after_s <= 3600),
             Self::Error(error) => error.validate(),
             Self::HeartbeatAck(_)
@@ -900,6 +914,7 @@ impl ServerFrame {
             Self::AgentUninstall(cmd) => cmd.to_json(),
             Self::AgentUninstallAck(ack) => ack.to_json(),
             Self::RemoteAccessReportAck(ack) => ack.to_json(),
+            Self::PatchReportAck(ack) => ack.to_value().map(Into::into),
             Self::UpdateOffer(offer) => to_object(offer),
             Self::Bye(bye) => to_object(bye),
             Self::Error(error) => to_object(error),
@@ -997,6 +1012,7 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "remote_access.report_ack" => {
             RemoteAccessReportAck::from_value(head.value).map(ServerFrame::RemoteAccessReportAck)
         }
+        "patch.report_ack" => PatchReportAck::from_value(head.value).map(ServerFrame::PatchReportAck),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),
         "bye" => json::from_value(head.value).map(ServerFrame::Bye),
         "error" => json::from_value(head.value).map(ServerFrame::Error),

@@ -162,3 +162,40 @@ Recorded 2026-12-22. Tailscale's unattended mode was turned on with `tailscale s
 - **The fault, seen before the change:** the Windows 10 Pro VM had restarted on 21 December and stood at its sign-in screen. Its Tailscale service was running, but in the state `NoState`, and the VM was off the tailnet. Turning the setting on through the Hyper-V host brought it back with no sign-in.
 - **Tailscale's state in a restored checkpoint:** every restore of a checkpoint from 15 December, and of the new ones, came back on the tailnet with the same address and no new sign-in. Key expiry is off for all five machines, so the restored key had not expired. A key that is replaced or revoked after a checkpoint was taken was not tested.
 - **Not tested:** a restart of the Hyper-V host, and whether the setting survives an update of Tailscale (automatic updates are on).
+
+---
+
+## 8. Scanning for updates and reporting them (`P3.1b`)
+
+Recorded 2026-12-22. What the machines answered about Windows Update itself is in [patching.md, section 16](spec/patching.md#16-what-microsofts-documentation-does-not-settle). This is what the agent did.
+
+- **Builds.** Two `x86_64-pc-windows-msvc` release builds with `--features dev-ca`, made on the build VM from the sources of this step. The second differs in four numbers of `PatchTiming::default` only, so that a run takes minutes and not a day: a scan every 3 minutes, a look every 20 seconds, a first wait of at most 15 seconds and a report every 5 seconds at most. No such build is in the repository.
+- **One scan with `ownrmm-agent observe-updates`, as `SYSTEM`,** on all five VMs, with the settings of Windows Update read before and after each scan. They were identical every time.
+
+| Case | Machine | Attempt | Source, manager | Snapshot |
+| --- | --- | --- | --- | --- |
+| Nothing special | Windows 10 LTSC `21H2`, Windows 11 LTSC `24H2` | `succeeded` in 4.6 and 6.6 s | `windows_update`, `none` | Complete, 1 update |
+| Opted in to Microsoft Update (by hand) | Windows 11 Pro `26H2` | `succeeded` | `microsoft_update`, `none` | Complete, 1 update |
+| Unmanaged server | Windows Server 2019 | `succeeded` | `windows_update`, `source_only` (`AUOptions` 3, as installed) | Complete, 1 update |
+| A restart is pending | Windows 10 Pro `22H2` | `incomplete`, `0x00240005` | `windows_update`, `none` | `restart`; 2 updates, one of them `KB5071959`, downloaded |
+| WSUS policy written, not yet read by Windows | Windows 10 LTSC | `succeeded` | `unknown`, `elsewhere` | Complete, no release evidence |
+| WSUS server unreachable | Windows 10 LTSC | `failed`, `0x80240438` | `wsus`, `elsewhere` | None |
+| One dead source of two | Windows 11 Pro | `failed`, `0x80240438` | `other`, `elsewhere` | None |
+| A deferral policy | Windows 11 Pro | `succeeded` | `microsoft_update`, `elsewhere` | Complete |
+| Paused in Settings, then not | Windows 10 Pro | `incomplete` | `windows_update`, `none` | `paused` and `restart`, then `restart` |
+| Update service disabled | Windows Server 2019 | `failed`, `0x80070422` | `unknown`, `source_only` | None; `control` is `held`, `wua_unavailable` |
+
+- **The service against a real server.** The second build was installed with `install.ps1` on the four disposable VMs and reported to an `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. Each row of `device_patch_reports` was read from the database.
+
+| Machine | What was done to it | What the server held afterwards |
+| --- | --- | --- |
+| Windows 10 LTSC | After a good scan, a policy that names a WSUS server which does not exist | `source` was `wsus` after the next look. The next scan `failed` with `0x80240438`. The good list and its first receipt stayed, through three more reports |
+| Windows 11 Pro | After a good scan, its network adapter was disconnected at the Hyper-V host for four minutes | Nothing while it was offline. After it came back, the attempt that had `failed` meanwhile, with its own time, and the old list with its first receipt. The next scan succeeded and replaced both |
+| Windows 10 Pro | It waited for a restart and was restarted by hand | Before: `restart` `pending`, list incomplete. Afterwards: `none`, a complete list, and `KB5071959` no longer offered, because Windows had installed it |
+| Windows Server 2019 | WSUS was installed on it, with nothing approved, and it was made its own client | `succeeded`, source `wsus`, a complete list with no update: an empty scan |
+
+- **Footprint** while scanning every 3 minutes: 15.4 and 18.9 MB of working set, 0.3 and 0.4 s of processor time after about four minutes.
+- **Cancelling** a running search on the build VM ended it with result code 5, and the next search worked.
+- **The native test suite** was run as `SYSTEM`: 94 passed and 2 failed, because both make a "standard user" from their own token, which cannot be done from `SYSTEM`. Over SSH seven others fail instead, because nobody is signed in and DPAPI has no key for the logon. CI's runner has neither limit.
+- **Not seen:** a feature update on offer, one update in two revisions, a real MDM enrolment, and the Configuration Manager client.
+- The four disposable VMs were restored to their newest clean checkpoint and passed `check-clean`.

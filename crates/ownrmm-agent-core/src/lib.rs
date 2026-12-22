@@ -11,6 +11,7 @@ pub mod inventory;
 pub mod jobs;
 pub mod journal;
 pub mod os;
+pub mod patch;
 pub mod policy_engine;
 pub mod remote_access;
 pub mod retry;

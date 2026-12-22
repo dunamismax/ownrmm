@@ -2,6 +2,7 @@
 //! (`docs/spec/patching.md`; `docs/spec/protocol.md`, `PR-191` to `PR-193`).
 #![expect(clippy::expect_used, reason = "helpers build fixed, valid values")]
 
+use ownrmm_proto::channel::{AgentFrame, FrameError, Framed, ServerFrame, decode_agent_frame, decode_server_frame};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
@@ -56,6 +57,7 @@ fn report() -> PatchReport {
         policy_sha256: Some(Sha256Hex::of(b"policy")),
         control: PatchControl::Held(HeldReason::ManagedElsewhere),
         manager: UpdateManager::Elsewhere,
+        source: PatchSource { kind: SourceKind::Wsus, service_id: Some(id(0x3d)) },
         automatic_updates: AutomaticUpdates::Held,
         blocked: Some(BlockedReason::NoWindow),
         unknown_settings: vec!["a_new_setting".to_owned(), "b2".to_owned()],
@@ -70,7 +72,8 @@ fn report() -> PatchReport {
         snapshot: Some(PatchSnapshot {
             observed: at(NOW - 900),
             source: source(),
-            complete: true,
+            incomplete: Vec::new(),
+            offered: 3,
             last_complete: Some(at(NOW - 900)),
             updates: vec![update(3, 200), update(3, 201), update(4, 1)],
         }),
@@ -84,7 +87,7 @@ fn report() -> PatchReport {
             licence_accepted: true,
             hresult: None,
         }],
-        restart: Some(PatchRestart {
+        restart: RestartReport::Needed(PatchRestart {
             state: RestartState::Snoozed,
             cause: RestartCause::Ownrmm,
             since: at(NOW - 700),
@@ -108,7 +111,7 @@ fn smallest() -> PatchReport {
         attempt: None,
         snapshot: None,
         outcomes: Vec::new(),
-        restart: None,
+        restart: RestartReport::None,
         next_window: None,
         missed_window: None,
         ..report()
@@ -180,6 +183,8 @@ fn wu_8_a_classification_comes_from_one_published_identifier() {
         ("b4832bd8-e735-4761-8daf-37f882276dab", "tools"),
         ("28bc880e-0592-4cbf-8f95-c79b17911d5f", "update_rollups"),
         ("cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83", "updates"),
+        // Not on the page: read from Windows' own root categories on the lab machines, 2026-12-22.
+        ("3689bdc8-b205-4af4-8d4a-a63924c5e9d5", "upgrades"),
     ];
     for (category, name) in published {
         assert_eq!(Classification::from_category_ids([category]).as_str(), name);
@@ -207,23 +212,38 @@ fn wu_9_and_wu_11_an_absent_severity_stays_absent_and_a_title_is_cleaned() {
 
 #[test]
 fn wu_20_and_wu_21_only_a_clean_search_is_complete_and_a_failed_one_makes_no_snapshot() {
-    let cases = [
-        (2, false, ScanResult::Succeeded, true),
-        (2, true, ScanResult::Incomplete, true),
-        (3, false, ScanResult::Incomplete, true),
-        (3, true, ScanResult::Incomplete, true),
-        (4, false, ScanResult::Failed, false),
-        (5, false, ScanResult::Aborted, false),
-        (0, false, ScanResult::Failed, false),
-        (1, false, ScanResult::Failed, false),
-        (6, false, ScanResult::Failed, false),
-        (-1, false, ScanResult::Failed, false),
+    const DEAD: u32 = 0x8024_0438;
+    const RESTART: u32 = WARNING_RESTART_REQUIRED;
+    let cases: [(i32, &[u32], bool, ScanResult, bool); 18] = [
+        (2, &[], true, ScanResult::Succeeded, true),
+        // WU-23: an empty scan is a good answer.
+        (2, &[], false, ScanResult::Succeeded, true),
+        (2, &[RESTART, RESTART], true, ScanResult::Incomplete, true),
+        (2, &[RESTART], false, ScanResult::Incomplete, true),
+        (2, &[DEAD], true, ScanResult::Incomplete, true),
+        (3, &[], true, ScanResult::Incomplete, true),
+        (3, &[DEAD], true, ScanResult::Incomplete, true),
+        // As the lab showed it: one source is dead and nothing came back. It must not empty the list.
+        (3, &[DEAD], false, ScanResult::Failed, false),
+        (3, &[], false, ScanResult::Failed, false),
+        (3, &[RESTART], false, ScanResult::Failed, false),
+        (2, &[RESTART, DEAD], false, ScanResult::Failed, false),
+        (4, &[], true, ScanResult::Failed, false),
+        (5, &[], true, ScanResult::Aborted, false),
+        (0, &[], true, ScanResult::Failed, false),
+        (1, &[], true, ScanResult::Failed, false),
+        (6, &[], true, ScanResult::Failed, false),
+        (-1, &[], true, ScanResult::Failed, false),
+        (4, &[RESTART], false, ScanResult::Failed, false),
     ];
-    for (code, warnings, result, snapshot) in cases {
-        assert_eq!(ScanResult::of_search(code, warnings), result, "code {code}, warnings {warnings}");
+    for (code, warnings, any, result, snapshot) in cases {
+        assert_eq!(ScanResult::of_search(code, warnings, any), result, "code {code}, {warnings:x?}, any {any}");
         assert_eq!(result.makes_snapshot(), snapshot, "code {code}");
     }
     assert!(!ScanResult::TimedOut.makes_snapshot());
+    assert_eq!(telling_warning(&[RESTART, DEAD, 0x8024_0001]), Some(DEAD), "an error tells more than a note");
+    assert_eq!(telling_warning(&[RESTART]), Some(RESTART));
+    assert_eq!(telling_warning(&[]), None);
 }
 
 #[test]
@@ -446,8 +466,9 @@ fn pr_192_every_known_member_is_required_or_refuses_null() {
         "snoozes_used",
         "problem",
     ];
-    let paths: [&[&str]; 15] = [
+    let paths: [&[&str]; 16] = [
         &[],
+        &["source"],
         &["control"],
         &["attempt"],
         &["attempt", "started"],
@@ -493,9 +514,10 @@ fn pr_192_bounds_hold_in_both_directions() {
         report.snapshot.as_mut().expect("a snapshot")
     }
     fn restart(report: &mut PatchReport) -> &mut PatchRestart {
-        report.restart.as_mut().expect("a restart")
+        let RestartReport::Needed(restart) = &mut report.restart else { unreachable!("a restart") };
+        restart
     }
-    let breaks: [(&str, Break); 26] = [
+    let breaks: [(&str, Break); 30] = [
         ("sequence 0", |r| r.sequence = 0),
         ("sequence over 2^53 - 1", |r| r.sequence = 1 << 53),
         ("a time over 2^53 - 1", |r| r.collected.at_ms = 1 << 53),
@@ -503,7 +525,13 @@ fn pr_192_bounds_hold_in_both_directions() {
         ("one update twice", |r| snapshot(r).updates.insert(0, update(3, 200))),
         ("a complete snapshot that is not the last one", |r| snapshot(r).last_complete = Some(at(NOW - 901))),
         ("a complete snapshot without its time", |r| snapshot(r).last_complete = None),
-        ("too many updates", |r| snapshot(r).updates = (0..129).map(|n| update(3, n)).collect()),
+        ("too many updates", |r| {
+            snapshot(r).offered = 129;
+            snapshot(r).updates = (0..129).map(|n| update(3, n)).collect();
+        }),
+        ("more updates than were offered", |r| snapshot(r).offered = 2),
+        ("one reason twice", |r| snapshot(r).incomplete = vec![IncompleteReason::Cut, IncompleteReason::Cut]),
+        ("reasons out of order", |r| snapshot(r).incomplete = vec![IncompleteReason::Restart, IncompleteReason::Cut]),
         ("17 KB numbers", |r| first(r).kbs.numbers = (1..=17).collect()),
         ("KB 0", |r| first(r).kbs.numbers = vec![0]),
         ("KB numbers out of order", |r| first(r).kbs.numbers = vec![2, 1]),
@@ -513,6 +541,7 @@ fn pr_192_bounds_hold_in_both_directions() {
         ("an end of a wait that is over", |r| first(r).decision = PatchDecision::Eligible),
         ("one outcome twice", |r| r.outcomes = [r.outcomes.clone(), r.outcomes.clone()].concat()),
         ("a restart that is none", |r| restart(r).state = RestartState::None),
+        ("a restart that is unknown", |r| restart(r).state = RestartState::Unknown),
         ("a notice for somebody else's restart", |r| restart(r).cause = RestartCause::Other),
         ("21 snoozes", |r| restart(r).snoozes_used = 21),
         ("an end for a restart that only waits", |r| restart(r).state = RestartState::Pending),
@@ -544,6 +573,19 @@ fn pr_192_bounds_hold_in_both_directions() {
     assert_eq!(other.validate(), Ok(()));
     other.missed_window = Some(PatchWindow { start_ms: 5, end_ms: 4 });
     assert!(other.validate().is_err(), "a missed window is a window too");
+    // WU-22: an incomplete snapshot says why, and may name an older complete one or none.
+    let mut partial = report();
+    snapshot(&mut partial).incomplete = IncompleteReason::ALL.to_vec();
+    snapshot(&mut partial).last_complete = None;
+    assert_eq!(partial.validate(), Ok(()));
+    assert!(!snapshot(&mut partial).is_complete());
+    // WU-37: a restart that could not be read is not "none", and says nothing else.
+    let unread = PatchReport { restart: RestartReport::Unknown, ..report() };
+    let value = unread.to_value().expect("a valid report");
+    assert_eq!(PatchReport::from_value(value.clone()), Ok(unread));
+    let mut chatty = value;
+    member(&mut chatty, &["restart"]).insert("snoozes_used".to_owned(), Value::Int(1));
+    assert!(PatchReport::from_value(chatty).is_err());
     // The reader checks what the writer checks.
     let mut value = report().to_value().expect("a valid report");
     member(&mut value, &["restart"]).insert("state".to_owned(), Value::Str("none".to_owned()));
@@ -573,7 +615,10 @@ fn pr_192_the_largest_report_fits_one_frame() {
         attention: Some(AttentionReason::RepeatedFailure),
         ..update(3, 0)
     };
-    report.snapshot.as_mut().expect("a snapshot").updates = (0..128).map(largest).collect();
+    let snapshot = report.snapshot.as_mut().expect("a snapshot");
+    snapshot.updates = (0..128).map(largest).collect();
+    snapshot.offered = u32::MAX;
+    snapshot.incomplete = IncompleteReason::ALL.to_vec();
     let outcome = PatchOutcome {
         state: OutcomeState::InstalledUnverified,
         identity: UpdateIdentity::new(id(3), 2_147_483_000).expect("a valid revision"),
@@ -645,4 +690,42 @@ fn pr_192_pr_193_committed_fuzz_seeds_decode_and_round_trip() {
     let value = json::parse(ack_seed, ack_seed.len()).expect("the seed parses");
     let read = PatchReportAck::from_value(value).expect("the seed is a valid acknowledgment");
     assert_eq!(json::to_canonical(&read.to_value().expect("a valid acknowledgment")), ack_seed);
+}
+
+#[test]
+fn pr_191_pr_192_pr_193_the_two_frames_belong_to_the_feature_and_round_trip() {
+    let limits = EffectiveLimits::BUILT_IN;
+    let framed = Framed { seq: 4, re: None, frame: AgentFrame::PatchReport(Box::new(report())) };
+    assert_eq!((framed.frame.type_name(), framed.frame.feature()), ("patch.report", Some(PATCH_FEATURE)));
+    let bytes = framed.encode(&limits).expect("the frame encodes");
+    assert_eq!(decode_agent_frame(&bytes, &limits), Ok(framed));
+
+    let ack = PatchReportAck {
+        report_id: id(1),
+        sequence: 7,
+        status: PatchAckStatus::Accepted,
+        accepted: Some((7, id(1))),
+        reason: None,
+    };
+    let framed = Framed { seq: 9, re: Some(4), frame: ServerFrame::PatchReportAck(ack.clone()) };
+    assert_eq!((framed.frame.type_name(), framed.frame.feature()), ("patch.report_ack", Some(PATCH_FEATURE)));
+    let bytes = framed.encode(&limits).expect("the frame encodes");
+    assert_eq!(decode_server_frame(&bytes, &limits), Ok(framed));
+
+    // An answer that names no frame is neither written nor read.
+    assert!(Framed { seq: 9, re: None, frame: ServerFrame::PatchReportAck(ack) }.encode(&limits).is_err());
+    let text = String::from_utf8(bytes).expect("JSON is text").replace("\"re\":4,", "");
+    assert_eq!(decode_server_frame(text.as_bytes(), &limits), Err(FrameError::Invalid { seq: 9 }));
+    // A bad member costs the frame and not the connection.
+    let broken = br#"{"t":"patch.report","seq":5,"sequence":0}"#;
+    assert_eq!(decode_agent_frame(broken, &limits), Err(FrameError::Invalid { seq: 5 }));
+}
+
+/// Prints the seed anew after a change of the wire form: `cargo test -p ownrmm-proto --test patch -- --ignored
+/// --nocapture`. The line goes to `fuzz/seeds/patch-report.json` without a line feed.
+#[test]
+#[ignore = "prints the seed"]
+fn print_the_patch_report_seed() {
+    let bytes = json::to_canonical(&report().to_value().expect("a valid report"));
+    println!("{}", String::from_utf8_lossy(&bytes));
 }
