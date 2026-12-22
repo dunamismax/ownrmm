@@ -10,16 +10,16 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and the fixes `P1.12`, `P1.13` and `P1.15`. |
-| **Next step** | `P1.12 · Cancel waiting jobs, and outlast a slow change` (Track P, D, S), `P1.13` (Track W) and `P1.15` (Track O), which can run side by side. `P3.1b · Scan and report` follows `P1.12`, because it needs Tracks P, S and A. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and the fixes `P1.12` and `P1.15`. |
+| **Next step** | `P1.12 · Cancel waiting jobs, and outlast a slow change` (Track P, D, S) and `P1.15` (Track O), which can run side by side. `P3.1b · Scan and report` follows `P1.12`, because it needs Tracks P, S and A. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
 | **In progress** | None (no active session, no lab VM reserved). |
-| **Background run** | None. CI passed on `9476869` (run `51014888506`), including `Rust gate (Windows)`, the web gate and the console against a real server. `Scripts and workflows` was skipped, since nothing it covers changed. |
+| **Background run** | None. CI passed on `0e0e769` (run `51088324459`), `266bbf6` (`51081442591`) and `e643329` (`51080891921`). `4cf1436` (`51078794859`) had failed in the console against a real server; `0e0e769` fixes the cause, which was older than that commit. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design) and `Q-54` before `P15.2`. |
 | **Live site** | `ownrmm-server` `9476869`, deployed 2026-12-22 with migration `0018`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
-| **`main`** | Ahead of the live server, which is still on `9476869`: `P1.11` changes how the server closes an agent's channel and how the agent reconnects, and is not deployed. `P3.1a` added types that nothing sends yet. Level with the live site at `4feb88b`. |
-| **Last updated** | 2026-12-22. CI's path filter finds the last passing run without GitHub's status filter (`P1.14`, `Q-80`). See the [handoff](#handoff-log). |
+| **`main`** | Ahead of the live server, which is still on `9476869`. Not deployed: `P1.11` (how the server closes an agent's channel and how the agent reconnects), the wake-up of alert delivery (`0e0e769`) and `P1.13` (the console). `P3.1a` added types that nothing sends yet. Level with the live site at `4feb88b`. |
+| **Last updated** | 2026-12-22. An address that names a tenant opens in that tenant (`P1.13`), and every new alert wakes the delivery worker (`AL-29.2`). See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -127,7 +127,7 @@ All **123 settled `Q-n` decisions** (every one from `Q-1` to `Q-124` except `Q-5
 ## Phase overview
 
 - [x] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site, live at https://ownrmm.com (`P0.7`). Closed on 2026-12-11; its completed steps are in `docs/build-history.md`.
-- [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11`, done, to `P1.15`). **`P1.9` meets the first usable milestone.**
+- [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11`, `P1.13` and `P1.14`, done, `P1.12` and `P1.15`). **`P1.9` meets the first usable milestone.**
 - [x] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`). Closed on 2026-12-22; its completed steps are in `docs/build-history.md`.
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
 - [ ] **Phase 4 · Remote support, backups and signed distribution.** The RustDesk bridge (`P4.1`), backup monitors (`P4.2`), the interactive shell (`P4.3`), the installer and code signing (`P4.4`), signed self-update (`P4.5`) and signed-script mode (`P4.6`).
@@ -275,11 +275,6 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] MT-99 says, before the code, that withdrawing a version's approval also cancels every job made from it that has no start grant yet, those a rule made included. It happens in the withdrawal's own transaction, in MT-95's lock order, with the withdrawing operator recorded as the one who asked. A job that already has its grant is not touched.
   - [ ] Tests cover an offline device's waiting job, a job granted at the same moment, more waiting jobs than one batch, a script of the global library used in several tenants, and a failed audit write that leaves both the approval and the jobs as they were.
   - [ ] The wait for an operator's turn is 35 seconds, longer than the statement limit of 30. The Q-82 measurement is run again: behind one slow change, a sign-out asked in the same moment succeeds.
-
-- [ ] **P1.13 · Open a device link in any tenant** · Track W · Depends on: none
-  - Spec: MT-44, MT-49; [design](docs/design.md). Touches: `web/src/lib/console/store.svelte.ts`, the device route.
-  - [ ] Opening or reloading `/devices/<tenant>/<device>` while the console has another tenant selected shows that device. A failing browser test comes first. A tenant the operator cannot see still shows what it shows today and reveals nothing.
-  - [ ] The same check covers the console's other pages that carry a tenant in their address.
 
 - [ ] **P1.15 · Keep lab VMs reachable after a reboot** · Track O · Depends on: none
   - Spec: [Q-117](docs/decisions.md). Touches: the Windows lab VMs, `crates/ownrmm-agent/AGENTS.md`.
@@ -659,6 +654,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-22 · Track W, S · Fixed the CI failure of `51078794859`, and closed `P1.13 · Open a device link in any tenant`.**
+
+- The CI failure was a server fault, not a slow browser. The four alerts the server opens directly never woke the delivery worker (`AL-29.2`), so a new one waited up to 5 seconds for the sweep. A route made in that gap got a delivery for an older alert, and deleting it answered `409`. With the test's timing shifted, 4 of 10 runs failed before `0e0e769` and none after it. `4cf1436` did not cause it.
+- Run `50979620805` (`remote-access-flows.e2e.ts:182`) is a different matter: a test without a server that ran out of time in WebKit, on a commit older than `29441a7`, which made that page faster. That this fixed it is read from the log and the dates, not measured again.
+- A link to a device or a job in another tenant opens there, for every kind of operator and past the first 100 tenants. Three faults beside it had the same cause or stood in the way, and are fixed: the tenant picker on those two pages went back to the old tenant, an alert address in the tenant's view showed the selected tenant, and a fresh load dropped the address's `alert_id`.
+- For a tenant that does not exist, a super administrator now reads "Device not found in this tenant." and is no longer sent to `/devices`.
+- Gate for the fix: `cargo test --workspace --locked` on a cluster with the locale `C`, clippy, formatting, the workspace rules, the web gate, 62 Chromium tests, and the failed test in all five projects; CI passed on it. Gate for `P1.13`: the web gate with 177 unit tests, and every browser test in five projects against a real server (415 passed, 5 skipped); after a last small edit, the 14 files that open the changed pages once more (260 passed). Not deployed (`Deploy: N/A`). **Next:** `P1.12` and `P1.15`, then `P3.1b`.
+
 **2026-12-22 · Track O · Closed `P1.14 · Find the last passing run reliably`.**
 
 - The path filter reads GitHub's unfiltered list of `ci.yml` runs and picks the newest passing run on `main` itself (`scripts/ci-filter.sh --last-pass`, `Q-80`). An out-of-date list can only name an older commit, which starts more jobs, never fewer.
@@ -673,11 +676,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - `P6.1` measures the cost: more attempts in an outage, and the limit of 600 a minute for one address, which about 450 agents that all run a script would reach. The limit is unchanged.
 - `tm_56` counts only its own database's locks, so it passes beside another server on the cluster.
 - Gate: `cargo test --workspace --locked` on a cluster with the locale `C` gave 1,078 passed, 0 failed, 7 ignored. Clippy, formatting, the workspace rules, `sqlx-prepare.sh --check` and `check-windows-agent.sh` pass. It ran with the uncommitted work of `P1.14` in the tree, which changes no Rust. Nothing ran on a Windows lab machine. Not deployed (`Deploy: N/A`): the live server is still on `9476869`. **Next:** `P1.14`, then `P1.12` and `P3.1b`.
-
-**2026-12-22 · Track P · Closed `P3.1a · Write patch rules first`.**
-
-- [docs/spec/patching.md](docs/spec/patching.md) has `WU-1` to `WU-114`. The report, its answer and the compiled policy are `PR-191` to `PR-194`; the types and the worker's state machine are in `ownrmm_proto::patch`. No frame is sent yet, and `types.ts` did not change.
-- An independent reader read it twice and found 5 critical and 36 major problems. Among the worst: the notice could not have read its pipe handle, a machine that its user had restarted would have been restarted again, and somebody who signed in at the last second would have had no notice. The second round of corrections was not read again.
-- 15 facts that Microsoft's pages leave open wait for the lab (section 16). The first is whether Windows restarts by itself after an install through this interface.
-- `Q-119` to `Q-123` were raised and settled the same day: the owner keeps all five defaults ([docs/decisions.md](docs/decisions.md)).
-- Gate, run with the uncommitted work of `P1.11` and `P1.14` in the tree: `cargo test --workspace --locked` gave 1,076 passed, 1 failed, 7 ignored. The failure, `mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order`, is older than this work: `675357a` fails it too on this Mac's PostgreSQL, whose locale sorts `~` before letters, and all 196 database tests pass on a cluster with the locale `C`. It is listed under [Ideas not yet scheduled](#ideas-not-yet-scheduled). Clippy, formatting, the workspace rules, the contracts gate (191 passed), 330,283 fuzz runs and the web gate with 62 Chromium tests pass. Not deployed (`Deploy: N/A`). **Next:** `P1.11` and `P1.14`, then `P3.1b`, which also adds the two frames to both peers in one commit.

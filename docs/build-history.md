@@ -15,6 +15,26 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.13`)
+
+- [x] **P1.13 · Open a device link in any tenant** · Track W · Depends on: none
+  - Spec: MT-44, MT-49; [design](design.md). Touches: `web/src/lib/console/store.svelte.ts`, the device route.
+  - [x] Opening or reloading `/devices/<tenant>/<device>` while the console has another tenant selected shows that device. A failing browser test comes first. A tenant the operator cannot see still shows what it shows today and reveals nothing.
+    Evidence: a super administrator's tenants arrive after the page, and the console's own first selection was taken for a choice of another tenant. The page now looks the address's tenant up first (`AddressedTenant`), also when the first 100 tenants leave it out. `tenant-links-server.e2e.ts` failed on the old console and passes in all five projects against a real server, with a technician of another tenant who sees only "Device not found in this tenant."
+  - [x] The same check covers the console's other pages that carry a tenant in their address.
+    Evidence: the same test opens and reloads a job, an alert (in the tenant's view and across the fleet) and the compliance matrix. `tenant-links-flows.e2e.ts` covers four kinds of operator, a late tenant list and the tenant picker: 6 of its first 7 cases failed before the change, and all 9 pass in five projects.
+  - Not deployed.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P3.1a`)
+
+**2026-12-22 · Track P · Closed `P3.1a · Write patch rules first`.**
+
+- [docs/spec/patching.md](spec/patching.md) has `WU-1` to `WU-114`. The report, its answer and the compiled policy are `PR-191` to `PR-194`; the types and the worker's state machine are in `ownrmm_proto::patch`. No frame is sent yet, and `types.ts` did not change.
+- An independent reader read it twice and found 5 critical and 36 major problems. Among the worst: the notice could not have read its pipe handle, a machine that its user had restarted would have been restarted again, and somebody who signed in at the last second would have had no notice. The second round of corrections was not read again.
+- 15 facts that Microsoft's pages leave open wait for the lab (section 16). The first is whether Windows restarts by itself after an install through this interface.
+- `Q-119` to `Q-123` were raised and settled the same day: the owner keeps all five defaults ([docs/decisions.md](decisions.md)).
+- Gate, run with the uncommitted work of `P1.11` and `P1.14` in the tree: `cargo test --workspace --locked` gave 1,076 passed, 1 failed, 7 ignored. The failure, `mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order`, is older than this work: `675357a` fails it too on this Mac's PostgreSQL, whose locale sorts `~` before letters, and all 196 database tests pass on a cluster with the locale `C`. It is listed under [Ideas not yet scheduled](../BUILD.md#ideas-not-yet-scheduled). Clippy, formatting, the workspace rules, the contracts gate (191 passed), 330,283 fuzz runs and the web gate with 62 Chromium tests pass. Not deployed (`Deploy: N/A`). **Next:** `P1.11` and `P1.14`, then `P3.1b`, which also adds the two frames to both peers in one commit.
+
 ## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.14`)
 
 - [x] **P1.14 · Find the last passing run reliably** · Track O · Depends on: none

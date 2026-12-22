@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import { AddressedTenant } from '#lib/console/addressed-tenant.svelte.ts';
 	import type {
 		Capability,
 		DeviceDefenderComplianceDetail,
@@ -172,7 +173,7 @@
 	let loadSeq = 0;
 	let historySeq = 0;
 	let policySeq = 0;
-	let syncedRouteTenantId: string | null = null;
+	const addressedTenant = new AddressedTenant();
 
 	const routeTenantId = $derived(page.params.tenantId ?? '');
 	const routeDeviceId = $derived(page.params.deviceId ?? '');
@@ -314,23 +315,16 @@
 	// /devices immediately so no previous-tenant device stays on screen.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in') return;
-		const currentSelected = consoleStore.selectedTenantId;
-		if (
-			syncedRouteTenantId === routeTenantId &&
-			currentSelected !== null &&
-			currentSelected !== routeTenantId
-		) {
-			void goto(resolve('/devices'));
-		}
+		if (addressedTenant.left(routeTenantId)) void goto(resolve('/devices'));
 	});
 
-	// Load device metadata, inventory, tenant info, and sites when route parameters change.
+	// Load device metadata, inventory, tenant info, and sites when route parameters change, in the
+	// tenant the address names.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in') {
 			loadSeq += 1;
 			historySeq += 1;
 			policySeq += 1;
-			syncedRouteTenantId = null;
 			tenantInfo = null;
 			sites = [];
 			device = null;
@@ -349,14 +343,6 @@
 		const deviceId = routeDeviceId;
 		if (tenantId === '' || deviceId === '') return;
 
-		if (
-			consoleStore.selectedTenantId !== tenantId &&
-			consoleStore.tenants.some((t) => t.tenant_id === tenantId)
-		) {
-			consoleStore.switchTenant(tenantId);
-		}
-		syncedRouteTenantId = tenantId;
-
 		tenantInfo = null;
 		sites = [];
 		device = null;
@@ -368,7 +354,13 @@
 		historyEntries = [];
 		historyNextCursor = null;
 		clearPolicyState();
-		void loadDeviceAndInventory(tenantId, deviceId, false);
+		// A load for the previous address may still be under way.
+		loadSeq += 1;
+		loading = true;
+		void addressedTenant.open(tenantId).then((load) => {
+			if (load) void loadDeviceAndInventory(tenantId, deviceId, false);
+		});
+		return () => addressedTenant.forget();
 	});
 
 	// Lazily load device effective policy & placement only when the Policy tab is opened.
@@ -377,6 +369,7 @@
 		const tenantId = routeTenantId;
 		const deviceId = routeDeviceId;
 		if (tenantId === '' || deviceId === '') return;
+		if (!addressedTenant.ready(tenantId)) return;
 		const key = `${tenantId}:${deviceId}`;
 		if (policyLoadedFor === key || loadingPolicy) return;
 		void loadDevicePolicyData(tenantId, deviceId);

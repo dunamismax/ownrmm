@@ -58,6 +58,7 @@ node site/scripts/smoke.js https://ownrmm.com --public --revision <commit>   # f
 - **The site says only what is true today.** Its status paragraph is updated in the commit that changes what is built, as the README is.
 - **SvelteKit 3 and Svelte 5 as the owner's other repositories use them:** SvelteKit's options live in `vite.config.ts`, components use runes only (`{const x = $derived(...)}` in markup, never `{@const}` or `class:`; `pnpm check` fails on any warning), and Tailwind CSS 4 is configured in CSS with theme tokens. Look the current API up before writing against it (`AGENTS.md`, section 15).
 - **pnpm only, and packages at their latest release,** recorded as exact versions (`AGENTS.md`, section 14). `pnpm outdated` lists what is behind. No `npm`, `npx`, `yarn` or `bun` anywhere.
+- **A page whose address names a tenant opens it through `AddressedTenant`** (`P1.13`, `web/src/lib/console/addressed-tenant.svelte.ts`), and loads only once that is done. The tenants the console knows may leave the address's one out: a super administrator's list arrives later and holds the first 100. An effect that switches the tenant never reads the selected one, or it undoes the operator's next choice.
 - **Accessible by construction.** Every control is reachable and operable by keyboard, contrast is verified in tests in both themes, and motion respects `prefers-reduced-motion`. Counts, times and versions use tabular numerals so columns do not jitter.
 - **Never edit generated files by hand.** Change the generator (`crates/ownrmm-proto`) and commit both.
 

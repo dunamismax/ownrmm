@@ -6,7 +6,12 @@ import type {
 	TenantSummary
 } from '#lib/api/types.ts';
 import { ActivityTracker } from './activity.ts';
-import { ApiClient, ConsoleApiError, type StepUpPromptContext } from './api.ts';
+import {
+	ApiClient,
+	ConsoleApiError,
+	RequestCancelledError,
+	type StepUpPromptContext
+} from './api.ts';
 
 const SESSION_HINT_KEY = 'ownrmm.session';
 
@@ -280,6 +285,26 @@ class ConsoleStore {
 			...page.items.filter((item) => !seen.has(item.id))
 		];
 		this.superAdminTenantsNextCursor = page.next_cursor;
+	}
+
+	/**
+	 * Finds out whether the operator can see a tenant that an address names. The tenants already known
+	 * may leave it out: a super administrator's arrive later, one page at a time. The server decides,
+	 * and answers a tenant this operator cannot see as it answers one that does not exist.
+	 * `superseded` means the operator switched tenants before the answer came.
+	 */
+	async findTenant(tenantId: string): Promise<'visible' | 'not_visible' | 'superseded'> {
+		if (this.tenants.some((item) => item.tenant_id === tenantId)) return 'visible';
+		try {
+			const tenant = await this.api.getTenant(tenantId);
+			this.extraTenants = [
+				...this.extraTenants.filter((item) => item.tenant_id !== tenant.id),
+				{ tenant_id: tenant.id, name: tenant.name, role: tenant.role, archived: tenant.archived }
+			];
+			return 'visible';
+		} catch (error) {
+			return error instanceof RequestCancelledError ? 'superseded' : 'not_visible';
+		}
 	}
 
 	switchTenant(tenantId: string | null): void {

@@ -4,6 +4,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { DeviceInfo, JobInfo, TenantInfo } from '#lib/api/types.ts';
+	import { AddressedTenant } from '#lib/console/addressed-tenant.svelte.ts';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -46,7 +47,7 @@
 	let activeStreamKey: string | null = null;
 
 	let loadSeq = 0;
-	let syncedRouteTenantId: string | null = null;
+	const addressedTenant = new AddressedTenant();
 	let destroyed = false;
 
 	const routeTenantId = $derived(page.params.tenantId ?? '');
@@ -106,12 +107,7 @@
 	// WebSocket stream immediately and navigate back to /jobs so no prior-tenant job stays visible.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in') return;
-		const currentSelected = consoleStore.selectedTenantId;
-		if (
-			syncedRouteTenantId === routeTenantId &&
-			currentSelected !== null &&
-			currentSelected !== routeTenantId
-		) {
+		if (addressedTenant.left(routeTenantId)) {
 			stopStream();
 			void goto(resolve('/jobs'));
 		}
@@ -121,7 +117,6 @@
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in') {
 			loadSeq += 1;
-			syncedRouteTenantId = null;
 			stopStream();
 			streamSnap = null;
 			tenantInfo = null;
@@ -137,18 +132,17 @@
 		const jobId = routeJobId;
 		if (!tenantId || !jobId) return;
 
-		if (
-			consoleStore.selectedTenantId !== tenantId &&
-			consoleStore.tenants.some((t) => t.tenant_id === tenantId)
-		) {
-			consoleStore.switchTenant(tenantId);
-		}
-		syncedRouteTenantId = tenantId;
 		stopStream();
 		streamSnap = null;
 		cancelNotice = null;
 		cancelError = null;
-		void loadJob(tenantId, jobId);
+		// A load for the previous address may still be under way.
+		loadSeq += 1;
+		loading = true;
+		void addressedTenant.open(tenantId).then((load) => {
+			if (load) void loadJob(tenantId, jobId);
+		});
+		return () => addressedTenant.forget();
 	});
 
 	// Open the read-only `ownrmm.operator.v1` live output stream whenever the operator is permitted

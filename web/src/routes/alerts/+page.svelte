@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { resolve } from '$app/paths';
+	import { AddressedTenant } from '#lib/console/addressed-tenant.svelte.ts';
 	import type {
 		AlertDetailResponse,
 		AlertEffectiveStatus,
@@ -59,6 +60,10 @@
 	const MEMBERS_PAGE_LIMIT = 50;
 
 	let ready = $state(false);
+	// The tenant the address names, until it is the selected one. Every view but the fleet's shows the
+	// selected tenant, so nothing is loaded before that.
+	let addressTenantId = $state<string | null>(null);
+	const addressedTenant = new AddressedTenant();
 	let scope = $state<'fleet' | 'tenant' | 'routes' | 'remote_access'>('fleet');
 	let tenantFilter = $state<string>('');
 	let siteFilter = $state<string>('');
@@ -268,6 +273,7 @@
 		const urlAlertId = params.get('alert_id') ?? '';
 
 		if (urlTenant !== '') tenantFilter = urlTenant;
+		if (urlTenant !== '' && scope !== 'fleet') addressTenantId = urlTenant;
 		if (urlSite !== '') siteFilter = urlSite;
 		if (urlDevice !== '') deviceFilter = urlDevice;
 		if (ALERT_EFFECTIVE_STATUSES.some((s) => s.status === urlStatus)) {
@@ -293,6 +299,14 @@
 		};
 	});
 
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in' || addressTenantId === null) return;
+		void addressedTenant.open(addressTenantId).then(() => {
+			if (consoleStore.status === 'signed_in') addressTenantId = null;
+		});
+		return () => addressedTenant.forget();
+	});
+
 	// Populate site options whenever the scoped tenant changes.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in') {
@@ -301,7 +315,7 @@
 			return;
 		}
 		const tid = activeSiteTenantId;
-		if (!tid) {
+		if (!tid || addressTenantId !== null) {
 			tenantSites = [];
 			sitesSeq += 1;
 			return;
@@ -338,7 +352,8 @@
 			loadingMore = false;
 			errorMessage = null;
 			fleetLimitConflict = false;
-			selectedAlertKey = null;
+			// While the session is still being checked, the incident the address names is kept.
+			if (consoleStore.status === 'signed_out') selectedAlertKey = null;
 			detail = null;
 			detailError = null;
 			members = [];
@@ -347,6 +362,7 @@
 			return;
 		}
 
+		if (addressTenantId !== null) return;
 		const activeScope = effectiveScope;
 		if (activeScope === 'routes' || activeScope === 'remote_access') {
 			return;
@@ -385,7 +401,7 @@
 
 	// Load incident detail whenever selectedAlertKey is set while signed in.
 	$effect(() => {
-		if (consoleStore.status !== 'signed_in') return;
+		if (consoleStore.status !== 'signed_in' || addressTenantId !== null) return;
 		const key = selectedAlertKey;
 		if (!key) return;
 		void loadAlertDetail(key.tenantId, key.alertId, { resetAckUi: true });
@@ -925,7 +941,9 @@
 			{/if}
 		</div>
 
-		{#if effectiveScope === 'routes' && selectedTenantId !== null && canSeeRoutes}
+		{#if addressTenantId !== null}
+			<p class="text-muted" role="status">Loading…</p>
+		{:else if effectiveScope === 'routes' && selectedTenantId !== null && canSeeRoutes}
 			<AlertRoutesPanel
 				tenantId={selectedTenantId}
 				tenantName={selectedTenantRecord?.name ?? shortId(selectedTenantId)}
