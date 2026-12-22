@@ -42,6 +42,19 @@ function clockAgo(minutes: number): string {
 	return minuteToTime(part('hour') * 60 + part('minute'));
 }
 
+/** A time of day as the browser under test writes it: `13:26` may read `01:26 PM`. */
+function shownTime(page: Page, time: string): Promise<string> {
+	return page.evaluate(
+		(moment) =>
+			new Intl.DateTimeFormat(undefined, {
+				timeZone: 'UTC',
+				hour: '2-digit',
+				minute: '2-digit'
+			}).format(Date.parse(moment)),
+		`2027-01-05T${time}:00Z`
+	);
+}
+
 type Trigger =
 	| { kind: 'schedule'; time: string; device: string }
 	| { kind: 'enrollment' }
@@ -177,7 +190,7 @@ test.describe(
 					time,
 					device: first.deviceId!
 				});
-				await expect(page.getByTestId('rule-next-run')).toContainText(time);
+				await expect(page.getByTestId('rule-next-run')).toContainText(await shownTime(page, time));
 				await expect(page.getByTestId('rule-next-run')).toContainText(`(${ZONE})`);
 				await createRule(page, 'Onboard', { kind: 'enrollment' });
 				await createRule(page, 'Clean up', { kind: 'alert', alert: 'unapproved_remote_access' });
