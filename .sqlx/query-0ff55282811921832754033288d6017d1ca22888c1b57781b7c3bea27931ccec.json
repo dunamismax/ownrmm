@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id,\n                      coalesce(tv.script_id, gv.script_id) AS \"script!\",\n                      coalesce(ts.name, gs.name) AS \"script_name!\",\n                      coalesce(tv.version, gv.version) AS \"script_version!\",\n                      coalesce(s.name, t.name, d.hostname) AS \"target?\"\n               FROM app.rules AS r\n               LEFT JOIN app.tenant_script_versions AS tv\n                   ON tv.tenant_id = r.tenant_id AND tv.id = r.tenant_script_version_id\n               LEFT JOIN app.tenant_scripts AS ts ON ts.tenant_id = tv.tenant_id AND ts.id = tv.script_id\n               LEFT JOIN app.global_script_versions AS gv ON gv.id = r.global_script_version_id\n               LEFT JOIN app.global_scripts AS gs ON gs.id = gv.script_id\n               LEFT JOIN app.sites AS s ON s.tenant_id = r.tenant_id AND s.id = r.site_id\n               LEFT JOIN app.tags AS t ON t.tenant_id = r.tenant_id AND t.id = r.tag_id\n               LEFT JOIN app.devices AS d ON d.tenant_id = r.tenant_id AND d.id = r.device_id\n               WHERE r.tenant_id = $1 AND r.id = ANY($2) AND r.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "rules",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "script!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "script_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "script_version!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "target?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "0ff55282811921832754033288d6017d1ca22888c1b57781b7c3bea27931ccec"
+}

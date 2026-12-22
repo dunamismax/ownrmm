@@ -457,6 +457,8 @@ pub struct JobRecord {
     pub global_script_version: Option<Id>,
     /// Request idempotency key, if any (PR-158).
     pub request_id: Option<Id>,
+    /// The rule that made it, if one did (`MT-155`, item 9).
+    pub rule: Option<Id>,
     /// Current state.
     pub state: JobState,
     /// Interpreter.
@@ -753,6 +755,7 @@ struct JobRecordRow {
     tenant_script_version_id: Option<Uuid>,
     global_script_version_id: Option<Uuid>,
     request_id: Option<Uuid>,
+    rule_id: Option<Uuid>,
     state: String,
     interpreter: String,
     body_sha256: Vec<u8>,
@@ -792,6 +795,7 @@ fn build_job_record(r: JobRecordRow) -> Result<JobRecord, Error> {
         tenant_script_version: r.tenant_script_version_id.map(convert::id),
         global_script_version: r.global_script_version_id.map(convert::id),
         request_id: r.request_id.map(convert::id),
+        rule: r.rule_id.map(convert::id),
         state: JobState::parse(&r.state)?,
         interpreter: parse_interpreter(&r.interpreter)?,
         body_sha256: bytes32_req(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
@@ -3041,7 +3045,7 @@ impl TenantTx {
         let row = sqlx::query_as!(
             JobRecordRow,
             r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                      request_id, state, interpreter, body_sha256, secret_env,
+                      request_id, rule_id, state, interpreter, body_sha256, secret_env,
                       secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                       secret_key_version,
                       timeout_s, output_cap_bytes,
@@ -3084,7 +3088,7 @@ impl TenantTx {
         let rows = sqlx::query_as!(
             JobRecordRow,
             r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                      request_id, state, interpreter, body_sha256, secret_env,
+                      request_id, rule_id, state, interpreter, body_sha256, secret_env,
                       secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                       secret_key_version,
                       timeout_s, output_cap_bytes,
@@ -3135,7 +3139,7 @@ impl TenantTx {
                 sqlx::query_as!(
                     JobRecordRow,
                     r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                              request_id, state, interpreter, body_sha256, secret_env,
+                              request_id, rule_id, state, interpreter, body_sha256, secret_env,
                               secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                               secret_key_version,
                               timeout_s, output_cap_bytes,
@@ -3183,7 +3187,7 @@ impl TenantTx {
                 sqlx::query_as!(
                     JobRecordRow,
                     r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                              request_id, state, interpreter, body_sha256, secret_env,
+                              request_id, rule_id, state, interpreter, body_sha256, secret_env,
                               secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                               secret_key_version,
                               timeout_s, output_cap_bytes,

@@ -190,6 +190,22 @@ export function canSeeJobs(session: SessionInfo | null, tenantId: string | null)
 	return effectiveTenantRole(session, tenantId) !== null;
 }
 
+/** MT-155.1: whoever may see that a job ran may see the rules that make such jobs (Action::SeeJobs). */
+export function canSeeRules(session: SessionInfo | null, tenantId: string | null): boolean {
+	return canSeeJobs(session, tenantId);
+}
+
+/** MT-71, MT-155.2: rules are changed by super_admin and tenant_admin on an active tenant (Action::EditSchedule). */
+export function canManageRules(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
 /** MT-70, MT-88: auditors cannot read script text; super_admin, tenant_admin and technician can. */
 export function canReadScriptLibrary(
 	session: SessionInfo | null,

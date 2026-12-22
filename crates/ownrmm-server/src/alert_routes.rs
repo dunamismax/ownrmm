@@ -70,7 +70,7 @@ fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
         .ok_or(Refusal::NotFound)
 }
 
-fn reject_non_empty_query(query: Option<&str>) -> Result<(), Refusal> {
+pub(crate) fn reject_non_empty_query(query: Option<&str>) -> Result<(), Refusal> {
     if query.is_some_and(|q| !q.is_empty()) { Err(Refusal::BadRequest) } else { Ok(()) }
 }
 
@@ -104,12 +104,12 @@ fn decode_name_cursor(cursor: &str) -> Result<String, Refusal> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ListQuery {
-    after: Option<String>,
-    limit: u32,
+pub(crate) struct ListQuery {
+    pub(crate) after: Option<String>,
+    pub(crate) limit: u32,
 }
 
-fn parse_list_query(query: Option<&str>, default_limit: u32, max_limit: u32) -> Result<ListQuery, Refusal> {
+pub(crate) fn parse_list_query(query: Option<&str>, default_limit: u32, max_limit: u32) -> Result<ListQuery, Refusal> {
     let mut parsed = ListQuery { after: None, limit: default_limit.clamp(1, max_limit) };
     let Some(query) = query.filter(|q| !q.is_empty()) else {
         return Ok(parsed);

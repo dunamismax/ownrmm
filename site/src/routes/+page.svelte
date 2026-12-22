@@ -47,6 +47,10 @@
 			text: 'Run PowerShell or CMD from a versioned library with typed parameters and a timeout, and watch the output arrive live.'
 		},
 		{
+			name: 'Rules',
+			text: 'Run an approved script at set times, when a machine enrolls or when an alert opens. A cooldown and a cutoff keep a repair from looping.'
+		},
+		{
 			name: 'Alerts',
 			text: 'Hear about low disk space, stopped services, new local administrators, unapproved remote-access tools or an unapproved Defender exclusion through Discord, Slack, ntfy, Pushover or your own webhook.'
 		},
@@ -281,9 +285,8 @@
 			<section id="status">
 				<h2>Project status</h2>
 				<p>
-					<strong>There is nothing to install yet.</strong> Inventory, scripts and Defender
-					enforcement <a href="#today">work in the lab</a>. Alert delivery is being finished, and
-					Windows Update comes next.
+					<strong>There is nothing to install yet.</strong> Inventory, scripts, alerts and Defender
+					enforcement <a href="#today">work in the lab</a>. Windows Update comes next.
 				</p>
 			</section>
 			<section id="does">
@@ -293,7 +296,7 @@
 						Windows updates in staged rings, with approvals, maintenance windows, reboot notices and
 						patch timing reports.
 					</li>
-					<li>Scheduled scripts and an interactive shell, both audited.</li>
+					<li>An interactive shell, recorded in the audit log.</li>
 					<li>RustDesk launch and backup job monitoring.</li>
 					<li>A signed Windows installer and signed agent updates.</li>
 					<li>A Docker Compose kit, single sign-on and documentation for self-hosters.</li>

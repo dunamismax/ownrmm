@@ -1874,7 +1874,7 @@ Read independently by a fresh-context reader (`Q-87`) across `docs/spec/remote-a
 
 ## Rules and their occurrences · 2026-12-22 (`P2.7a`)
 
-A **rule** makes jobs without a person pressing a button: at set times (a schedule), when a device enrolls (an onboarding script), or when an alert opens (a triggered remediation). MT-89 says with whose authority it runs. These rules say how it is stored and how it makes each job once. `P2.7a` built the tables, the two sweeps and the statements of `ownrmm-db` (MT-146 to MT-151). `P2.7b` built what records an event, the audit entries, the alert of MT-89 and the worker (MT-152 to MT-154; AL-45). `P2.7` builds the routes: until then no rule can be created, and the worker finds nothing.
+A **rule** makes jobs without a person pressing a button: at set times (a schedule), when a device enrolls (an onboarding script), or when an alert opens (a triggered remediation). MT-89 says with whose authority it runs. These rules say how it is stored and how it makes each job once. `P2.7a` built the tables, the two sweeps and the statements of `ownrmm-db` (MT-146 to MT-151). `P2.7b` built what records an event, the audit entries, the alert of MT-89 and the worker (MT-152 to MT-154; AL-45). `P2.7` built the routes and the console's pages (MT-155), and says what a tenant in signed-script mode gets (MT-156).
 
 Section 10's table is unchanged: its row for a schedule or a triggered remediation already names both.
 
@@ -1945,7 +1945,7 @@ Section 10's table is unchanged: its row for a schedule or a triggered remediati
   1. a version that does not exist in this tenant or the global library, is not approved, or whose script is archived;
   2. **a version that declares a secret parameter**, required or not, given a value or not. The job's row is the second barrier: a job with a `rule_id` has an empty `secret_env` and no sealed value, by a `CHECK`;
   3. parameters that the version does not declare, that miss a required one, or that break its type or its bounds. They are resolved as for a run by an operator, for Windows too when the version supports it, and are held to the same bound for the audit entry (MT-91). The bound of an offer's frame (PR-70) is the server's to check, as it is for an operator's run: `P2.7` checks it at the save and `P2.7b` before each run;
-  4. a target, a time zone or a limit that these rules do not allow, and a name that is taken.
+  4. a target, a time zone or a limit that these rules do not allow, and a name that is taken. A device that is revoked or whose agent was removed is no target any more (`P2.7`): such a rule would never make a job, and nobody would be told.
 
   A version never changes once written (MT-70), so what was checked at the save holds when the rule runs. Making the jobs resolves the parameters again all the same, and a failure there stops the rule with `parameters_refused`.
 
@@ -1978,6 +1978,47 @@ Section 10's table is unchanged: its row for a schedule or a triggered remediati
   6. **A withdrawal between the claim and the making of jobs** is seen, because the claim decides nothing: everything is read again under the locks of MT-149. The withdrawal and the batch hold a row in common (the author's, the tenant's with the role, or the version's or the script's), so one of them is wholly first. What a batch made before the withdrawal stays, as MT-99 says for an operator's run (Q-88).
   7. **An error** with one pair is logged without the pair's content, counted, and ends that transaction; the pass goes on with the next. If the database could not be reached or ended a wait, or reported what it has no name for, the pair is tried again when its lease ends. Any other error would come again, so the rule is stopped (MT-148, item 6) in a new transaction that takes only the tenant's row and the rule's, places 8 and 13. If that fails too, it is logged at each try. An error of the claim itself ends the pass.
   8. The time each transaction judges with is the server's clock, read once for that pair: for a schedule after the tenant's row is locked, for an occurrence before its locks, whose waits the database ends (MT-23). One time for the whole batch keeps the judgement of the deadline and a job's expiry from disagreeing.
+
+- **MT-155.** *The routes of a rule (MT-64, MT-65, MT-67, MT-72, MT-89, MT-95, MT-146, MT-151; Q-39).* All are under `/api/v1/tenants/{tenant_id}/rules`.
+
+  | Route | Row of section 10 | Tenant's row | Answer |
+  | --- | --- | --- | --- |
+  | `GET /rules` | *See that a job ran* | none, a snapshot | `200`, a page of rules by name |
+  | `POST /rules` | *Create, edit or delete a schedule or a triggered remediation* | exclusive | `201`, the rule |
+  | `GET /rules/{rule_id}` | *See that a job ran* | none, a snapshot | `200`, the rule |
+  | `PUT /rules/{rule_id}` | *Create, edit or delete ...* | exclusive | `200`, the rule |
+  | `DELETE /rules/{rule_id}` | *Create, edit or delete ...* | shared | `204` |
+  | `POST /rules/{rule_id}/enable` | *Create, edit or delete ...* | exclusive | `200`, the rule |
+  | `POST /rules/{rule_id}/disable` | *Create, edit or delete ...* | shared | `200`, the rule |
+  | `GET /rules/{rule_id}/runs` | *See that a job ran* | none, a snapshot | `200`, a page of its occurrences, newest first |
+
+  1. **Who may read, and what.** Whoever may see that a job ran may see the rule that makes such jobs, what set it off and what came of it: all four roles. A rule answers with its name; its script's name, version and library; the names of its parameters; its trigger; its target, with the name of the site or tag or the device's hostname; its limits; whether it is enabled, or why and when it was stopped; when it is due next; its revision; and who created it and who is its author, and when. **The values of its parameters** are declared to be no secret (MT-151), but nothing stops an author from typing one. They go only to a role that may read the tenant's audit log, which has them too (item 7): for a technician they are `null`, and the list leaves them out for everybody. The script's text is not there: MT-88 and MT-70 decide who reads that.
+  2. **Who may change.** `super_admin` and `tenant_admin`, each time with a fresh proof (MT-71), disabling included: the table has one cell for the row. No route takes the author from the request. The operator of the session is the author of what they save or enable.
+  3. **A save is of the whole rule**, and names the `revision` that was read. Another revision by now is answered `409 rule_changed` and nothing is written: two people who edit one rule do not overwrite each other, and an edit made from an old page does not start a rule that the server has stopped since. Nothing in the body of `POST` or `PUT` is optional or filled in by the server, `enabled` included. A save always takes away the reason of a stop and resolves its alert (AL-45), also one that leaves the rule disabled.
+  4. **Enabling is a save** of the definition that is stored, with `enabled` set, by whoever enables it (MT-146). It names the `revision` too, and everything of MT-151 is checked again. **Disabling names no revision**, because a rule that must stop must stop whatever became of it meanwhile, and neither does `DELETE`, for the same reason; both ignore an edit made since. The answer to a disabling is the rule as it is afterwards. A rule that is disabled already is answered as it stands and nothing is written. Disabling leaves a stop's reason and its alert, because nobody has repaired anything (AL-45).
+  5. **Each refusal of MT-151 has its own code**, so that the console can say what to change. `400`: `rule_name`, `rule_limits`, `rule_schedule`, `rule_alert_kind`, `rule_target`, `rule_parameters`, `rule_secret_parameter`, `rule_version_not_found`, `rule_offer_too_large`. `409`: `rule_version_not_approved`, `rule_script_archived`, `rule_name_taken`, `rule_limit_reached`, `rule_changed`, `rule_signed_scripts`. A version, a site, a tag or a device of another tenant is answered exactly as one that does not exist. A rule of another tenant, one that is deleted and an identifier that is malformed are `404`. A body that is no such request is `400 bad_request`.
+  6. **The offer's frame** (PR-70) is measured before the commit, from the version whose row is locked and the environment the parameters give, as MT-154, item 5, measures it before each run. A rule whose offer would not fit is not saved.
+  7. **Audit.** `rule.create`, `rule.save`, `rule.enable`, `rule.disable` and `rule.delete`, by the operator, each in the change's transaction. The first three carry the whole definition, parameters included; a save or an enabling that takes the rule from another author names them (`previous_author_operator_id`), and every one that takes away a stop's reason gives it (`cleared_stop_reason`), whether or not it enables the rule. The last two carry the name. All five carry the `revision` that the change made. A definition is refused as `rule_parameters` if an entry with all of this would be too large for the log (MT-91): it is measured with every optional member present, so a rule that could be created can also be enabled by somebody else.
+  8. **Bounds.** A body of at most 64 KiB (`RULE_REQUEST_BYTES`), 16 KiB for the two that hold a revision or nothing; at most 100 rules on a page (`rules_page`), and 50 runs, or up to 200 if asked (`rule_runs_page`, `rule_runs_page_max`). A page of rules goes on after a name and a page of runs after the moment and the identifier of its last one.
+  9. **A job says which rule made it:** `rule_id` in the job's summary (PR-155), null for one that an operator started. Its author there is the operator with whose authority the rule ran, who pressed nothing.
+
+- **MT-156.** *A tenant in signed-script mode has no rules yet (D-13; PR-143; TM-17, TM-18, TM-50).* In that mode every script needs an operator's signature over exactly what runs, and nobody is there to sign when a rule is set off. `P4.6` builds the mode and decides what a rule needs in it. Until it does, a tenant whose `tenant_settings.signed_script_mode` is set gets nothing from rules:
+  1. creating, saving and enabling a rule are refused with `rule_signed_scripts`; disabling and deleting one work;
+  2. a rule that is enabled when the mode is set makes no job: its next run stops it with `refused_by_server`, before anything else but MT-89 is judged. `ownrmm-db` judges it itself, so that no caller can leave it out.
+  3. Both read the setting under the tenant's row, which the first holds exclusively and the second shared. So whoever writes the setting must hold that row exclusively. Nothing writes it today; the column exists since migration `0002`.
+
+  This stops the making of jobs, and nothing else. A job that a rule or an operator made before the mode was set is still queued and can still be offered; what becomes of those is `P4.6`'s to decide. It protects a tenant from a surprise and not from a server that has been taken over: only the agent can do that (PR-143).
+
+### Independent reading · 2026-12-22 (`P2.7`)
+
+MT-155 and MT-156 were read before the routes were written, by a reader who had the rules, the code and fifteen cases, and not the author's reasoning. What changed:
+
+- **A technician would have read values that nothing else shows them.** The first draft gave a rule's parameter values to everybody who sees that a job ran, "because a job's audit entry has them already"; a technician may not read the audit log. The values now follow that row, and the fields of the answer are listed (MT-155, item 1).
+- **A stop could be cleared without a word.** Saving a stopped rule that stays disabled clears the reason and resolves the alert, and the entry was only to name it when the rule was started. Every save names it (items 3 and 7).
+- **A rule for a revoked device** was saved, and then made no job and no alert. It is refused as `rule_target` (MT-151, item 4).
+- **MT-156 claimed more than it does:** jobs already queued are untouched. It says so, and `P4.6` has to decide about them.
+- **A rule could be created and then not be enabled,** because the entry of an enabling can be longer. The longest is measured (item 7).
+- **Disabling and deleting** did not say which revision they record, what they answer, or that they name none (items 4 and 7).
 
 ### Independent reading · 2026-12-22 (`P2.7b`)
 

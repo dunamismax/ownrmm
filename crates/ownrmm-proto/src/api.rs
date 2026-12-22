@@ -72,6 +72,8 @@ pub const ENROLLMENT_TOKEN_USES_DEFAULT: u32 = 1;
 pub const ENROLLMENT_TOKEN_USES_MAX: u32 = 10_000;
 /// Largest request body for creating a script or script version (PR-71: body up to 256 KiB plus parameters).
 pub const SCRIPT_REQUEST_BYTES: usize = 512 * KIB;
+/// Largest request body for creating or saving a rule (`MT-155`: 64 KiB).
+pub const RULE_REQUEST_BYTES: usize = 64 * KIB;
 /// Largest request body for creating or updating a tenant alert route (`AL-35`, `MT-138`: 16 KiB).
 pub const ALERT_ROUTE_REQUEST_BYTES: usize = 16 * KIB;
 /// Largest request body for policy authoring and preview routes (`MT-118`: 64 KiB).
@@ -2117,7 +2119,7 @@ pub struct JobSummary {
     /// Target device identifier.
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
     pub device_id: Id,
-    /// Operator who created the job.
+    /// Operator who created the job, or with whose authority a rule did (`MT-89`).
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
     pub author_operator_id: Id,
     /// Pinned tenant script version, or `null`.
@@ -2129,6 +2131,9 @@ pub struct JobSummary {
     /// Operator request idempotency key, or `null`.
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
     pub request_id: Option<Id>,
+    /// The rule that made the job, or `null` for one that an operator started (`MT-155`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub rule_id: Option<Id>,
     /// Current job state (`PR-155`).
     pub state: JobState,
     /// Interpreter.
@@ -2313,6 +2318,308 @@ pub enum JobOutputStreamFrame {
     /// The job has reached a final state and all remaining stored chunks have been delivered;
     /// followed by RFC 6455 Close `1000`.
     End(JobStreamEnd),
+}
+
+// ------------------------------------------------ rules: schedules, enrollment scripts, remediations (MT-155)
+
+/// A day of the week in the time zone of a schedule (`MT-147`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuleWeekday {
+    /// Monday.
+    Monday,
+    /// Tuesday.
+    Tuesday,
+    /// Wednesday.
+    Wednesday,
+    /// Thursday.
+    Thursday,
+    /// Friday.
+    Friday,
+    /// Saturday.
+    Saturday,
+    /// Sunday.
+    Sunday,
+}
+
+impl RuleWeekday {
+    /// Every day, in the order of a schedule's stored mask, whose lowest bit is Monday (`MT-146`).
+    pub const ALL: [Self; 7] =
+        [Self::Monday, Self::Tuesday, Self::Wednesday, Self::Thursday, Self::Friday, Self::Saturday, Self::Sunday];
+}
+
+/// What sets a rule off (`MT-146`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuleTriggerInfo {
+    /// Set times: on these days, at this minute of the local day.
+    Schedule {
+        /// The days, each at most once.
+        weekdays: Vec<RuleWeekday>,
+        /// The minute of the local day: 0 to 1439.
+        local_minute: u16,
+        /// `UTC`, or a name of the IANA time-zone database with a `/`.
+        time_zone: String,
+    },
+    /// A device of the target enrolls.
+    Enrollment {},
+    /// An alert of this kind opens for a device of the target.
+    Alert {
+        /// The kind.
+        alert_kind: AlertKind,
+    },
+}
+
+/// Everything an operator chooses about a rule: what `POST /api/v1/tenants/{tenant_id}/rules` takes, and what
+/// a save replaces (`MT-155`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RuleInput {
+    /// Its name, unique among the tenant's rules.
+    pub name: String,
+    /// Whether `script_version_id` names a version of the tenant's library or of the global one.
+    pub library: ScriptLibrary,
+    /// The version of the script it runs, which must be approved for technicians.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub script_version_id: Id,
+    /// The values of the script's declared parameters, by name. None may be secret (`MT-151`).
+    pub parameters: BTreeMap<String, String>,
+    /// What sets it off.
+    pub trigger: RuleTriggerInfo,
+    /// The devices it runs on, or answers for.
+    pub target: ApiPolicyTarget,
+    /// How long a device is left alone after a job of this rule, in seconds (`MT-150`).
+    pub cooldown_s: u32,
+    /// How many jobs for one device in 24 hours stop the rule when one more is due (`MT-150`).
+    pub cutoff_runs: u32,
+    /// How late it may still start, in seconds (`MT-147`).
+    pub late_limit_s: u32,
+    /// How long a job waits for a device that is offline, in seconds (`PR-84`).
+    pub job_life_s: u32,
+    /// Whether it can be set off.
+    pub enabled: bool,
+}
+
+impl fmt::Debug for RuleInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleInput")
+            .field("name", &self.name)
+            .field("library", &self.library)
+            .field("script_version_id", &self.script_version_id)
+            .field("parameter_names", &self.parameters.keys().collect::<Vec<_>>())
+            .field("trigger", &self.trigger)
+            .field("target", &self.target)
+            .field("cooldown_s", &self.cooldown_s)
+            .field("cutoff_runs", &self.cutoff_runs)
+            .field("late_limit_s", &self.late_limit_s)
+            .field("job_life_s", &self.job_life_s)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+/// What `PUT /api/v1/tenants/{tenant_id}/rules/{rule_id}` takes (`MT-155`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SaveRuleRequest {
+    /// The revision that was read. Another one by now is answered `409 rule_changed`.
+    pub revision: u64,
+    /// The whole rule as it is to be.
+    pub rule: RuleInput,
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/rules/{rule_id}/enable` takes (`MT-155`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct EnableRuleRequest {
+    /// The revision that was read. Another one by now is answered `409 rule_changed`.
+    pub revision: u64,
+}
+
+/// Why the server stopped a rule (`MT-89`, `MT-148`, `MT-150`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuleStopCause {
+    /// Its author is disabled.
+    AuthorDisabled,
+    /// Its author holds no role in the tenant that may start the script.
+    AuthorNotPermitted,
+    /// The script's version is no longer approved for technicians.
+    VersionNotApproved,
+    /// The script is archived.
+    ScriptArchived,
+    /// It was set off once more for a device it had run on too often.
+    LoopCutoff,
+    /// The server no longer knows its time zone.
+    TimeZoneUnknown,
+    /// Its parameters no longer fit the script.
+    ParametersRefused,
+    /// The server refused to run it, or failed each time it tried.
+    RefusedByServer,
+}
+
+/// That the server stopped a rule, why and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RuleStop {
+    /// Why.
+    pub reason: RuleStopCause,
+    /// When.
+    pub stopped_ms: u64,
+}
+
+/// A rule in a list: all of it but the values of its parameters (`MT-155`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RuleSummary {
+    /// Its identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Its name.
+    pub name: String,
+    /// The library of its script.
+    pub library: ScriptLibrary,
+    /// Its script.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub script_id: Id,
+    /// The script's name.
+    pub script_name: String,
+    /// The version it runs.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub script_version_id: Id,
+    /// That version's number.
+    pub script_version: u32,
+    /// The names of the parameters it gives the script.
+    pub parameter_names: Vec<String>,
+    /// What sets it off.
+    pub trigger: RuleTriggerInfo,
+    /// The devices it runs on, or answers for.
+    pub target: ApiPolicyTarget,
+    /// The name of the target's site or tag, or the hostname of its device, which is an endpoint's text.
+    /// `null` for the other levels, and for a device that never gave a hostname.
+    pub target_name: Option<String>,
+    /// How long a device is left alone after a job of this rule, in seconds.
+    pub cooldown_s: u32,
+    /// How many jobs for one device in 24 hours stop the rule when one more is due.
+    pub cutoff_runs: u32,
+    /// How late it may still start, in seconds.
+    pub late_limit_s: u32,
+    /// How long a job waits for a device that is offline, in seconds.
+    pub job_life_s: u32,
+    /// Whether it can be set off.
+    pub enabled: bool,
+    /// Why the server stopped it, or `null`.
+    pub stop: Option<RuleStop>,
+    /// When a schedule is due next, or `null`: it is no schedule, or is not enabled.
+    pub next_due_ms: Option<u64>,
+    /// Grows with every change. A save and an enabling name it.
+    pub revision: u64,
+    /// Who created it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub created_by: Id,
+    /// When.
+    pub created_ms: u64,
+    /// The operator with whose authority it runs: the last who saved or enabled it (`MT-89`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub author_operator_id: Id,
+    /// When it last changed.
+    pub updated_ms: u64,
+}
+
+/// A rule with the values of its parameters (`MT-155`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RuleInfo {
+    /// What a list says of it.
+    #[serde(flatten)]
+    pub summary: RuleSummary,
+    /// The values of its parameters, by name, or `null` for a role that may not read the audit log.
+    pub parameters: Option<BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for RuleInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleInfo").field("summary", &self.summary).finish_non_exhaustive()
+    }
+}
+
+/// What set a rule off, once (`MT-146`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleRunTrigger {
+    /// A time of the schedule.
+    Schedule {
+        /// The time.
+        scheduled_ms: u64,
+        /// The earliest time it stands for, when earlier ones passed without a run; `null` otherwise.
+        first_missed_ms: Option<u64>,
+    },
+    /// A device that enrolled.
+    Enrollment {
+        /// The device.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        device_id: Id,
+    },
+    /// An alert that opened, or opened again.
+    Alert {
+        /// The device it is about.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        device_id: Id,
+        /// The alert.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        alert_id: Id,
+    },
+}
+
+/// Where a run stands (`MT-146`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuleRunState {
+    /// It waits, or has devices left.
+    Pending,
+    /// Every device was considered.
+    Dispatched,
+    /// It could not start in time and made no more jobs.
+    Missed,
+    /// It stopped the rule.
+    Stopped,
+    /// The rule changed, or the alert resolved, before it was done.
+    Cancelled,
+}
+
+/// One time a rule was set off, and what came of it (`GET .../rules/{rule_id}/runs`, `MT-155`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RuleRunInfo {
+    /// Its identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// The revision of the rule that was set off.
+    pub rule_revision: u64,
+    /// What set it off.
+    pub trigger: RuleRunTrigger,
+    /// Where it stands.
+    pub state: RuleRunState,
+    /// When it was recorded.
+    pub created_ms: u64,
+    /// When it ended, or `null`.
+    pub closed_ms: Option<u64>,
+    /// How many devices it considered.
+    pub devices_considered: u32,
+    /// How many jobs it made.
+    pub jobs_made: u32,
+    /// How many devices had run the rule too recently (`MT-150`).
+    pub skipped_cooldown: u32,
+    /// How many devices could not run the script, or had left the target (`MT-148`).
+    pub skipped_ineligible: u32,
 }
 
 // ------------------------------------------------ policy authoring, preview, tags & placement (MT-116..120)
@@ -4291,6 +4598,18 @@ pub fn typescript() -> String {
         JobOutputStreamFrame::decl(&config),
         PolicyRefusal::decl(&config),
         ApiPolicyTarget::decl(&config),
+        RuleWeekday::decl(&config),
+        RuleTriggerInfo::decl(&config),
+        RuleInput::decl(&config),
+        SaveRuleRequest::decl(&config),
+        EnableRuleRequest::decl(&config),
+        RuleStopCause::decl(&config),
+        RuleStop::decl(&config),
+        RuleSummary::decl(&config),
+        RuleInfo::decl(&config),
+        RuleRunTrigger::decl(&config),
+        RuleRunState::decl(&config),
+        RuleRunInfo::decl(&config),
         PolicyWeakeningPass::decl(&config),
         PolicyWeakeningKind::decl(&config),
         PolicyCompileErrorKind::decl(&config),
@@ -4415,6 +4734,31 @@ mod tests {
             "web/src/lib/api/types.ts is stale. Regenerate it:\n\
              cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts"
         );
+    }
+
+    #[test]
+    fn mt_155_a_rule_request_names_every_member_and_nothing_else() {
+        let body = r#"{"name":"Nightly","library":"tenant","script_version_id":"0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9","parameters":{"DAYS":"hush"},"trigger":{"kind":"schedule","weekdays":["monday","sunday"],"local_minute":120,"time_zone":"Europe/Paris"},"target":{"level":"tenant"},"cooldown_s":3600,"cutoff_runs":5,"late_limit_s":3600,"job_life_s":86400,"enabled":true}"#;
+        let read = |text: &str| crate::json::decode::<RuleInput>(text.as_bytes(), RULE_REQUEST_BYTES);
+        let rule = read(body).expect("a rule");
+        assert_eq!(serde_json::to_string(&rule).expect("json"), body);
+        assert!(!format!("{rule:?}").contains("hush"), "Debug names a parameter and hides its value");
+        let Ok(serde_json::Value::Object(whole)) = serde_json::from_str(body) else { panic!("an object") };
+        for name in whole.keys() {
+            let mut less = whole.clone();
+            less.remove(name);
+            assert!(read(&serde_json::to_string(&less).expect("json")).is_err(), "{name} may not be left out");
+        }
+        for (from, to) in [
+            (r#""enabled":true"#, r#""enabled":true,"author_operator_id":"x""#),
+            (r#""time_zone":"Europe/Paris""#, r#""time_zone":"Europe/Paris","alert_kind":"disk_space""#),
+            (r#""local_minute":120"#, r#""local_minute":-1"#),
+            (r#""cutoff_runs":5"#, r#""cutoff_runs":5.5"#),
+            ("sunday", "someday"),
+        ] {
+            assert!(read(&body.replace(from, to)).is_err(), "{to}");
+        }
+        assert_eq!(RuleWeekday::ALL.map(|day| day as u8), [0, 1, 2, 3, 4, 5, 6], "Monday is the lowest bit");
     }
 
     #[test]

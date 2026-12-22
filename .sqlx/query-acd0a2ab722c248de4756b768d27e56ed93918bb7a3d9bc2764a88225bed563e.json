@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, tenant_script_version_id, global_script_version_id,\n                      parameters::text AS \"parameters_json!\", trigger, weekdays, local_minute, time_zone, alert_kind,\n                      level, site_id, ring, tag_id, device_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s,\n                      enabled, stop_reason,\n                      (extract(epoch FROM stopped_at) * 1000)::bigint AS \"stopped_ms?\",\n                      (extract(epoch FROM next_due_at) * 1000)::bigint AS \"next_due_ms?\",\n                      revision, created_by,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      author_operator_id,\n                      (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.rules\n               WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL ",
+  "query": "SELECT id, name, tenant_script_version_id, global_script_version_id,\n                      parameters::text AS \"parameters_json!\", trigger, weekdays, local_minute, time_zone, alert_kind,\n                      level, site_id, ring, tag_id, device_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s,\n                      enabled, stop_reason,\n                      (extract(epoch FROM stopped_at) * 1000)::bigint AS \"stopped_ms?\",\n                      (extract(epoch FROM next_due_at) * 1000)::bigint AS \"next_due_ms?\",\n                      revision, created_by,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      author_operator_id,\n                      (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.rules\n               WHERE tenant_id = $1 AND deleted_at IS NULL AND id = $2",
   "describe": {
     "columns": [
       {
@@ -324,5 +324,5 @@
       null
     ]
   },
-  "hash": "b385dbc3c9932ca6beeacebf753edd06f587eef03cbf3587883a4e4c18123b7a"
+  "hash": "acd0a2ab722c248de4756b768d27e56ed93918bb7a3d9bc2764a88225bed563e"
 }

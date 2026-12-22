@@ -39,6 +39,15 @@ use crate::scope::{Role, TenantTx};
 /// Rules one tenant may have, deleted ones not counted (`MT-146`).
 pub const RULES_PER_TENANT: u32 = 200;
 
+/// The most rules in one page of [`TenantTx::list_rules`] (`MT-155`).
+pub const RULES_PAGE: u32 = 100;
+
+/// Occurrences in one page of [`TenantTx::list_rule_runs`] when nobody asks for a number (`MT-155`).
+pub const RULE_RUNS_PAGE: u32 = 50;
+
+/// The most occurrences in one page of [`TenantTx::list_rule_runs`] (`MT-155`).
+pub const RULE_RUNS_PAGE_MAX: u32 = 200;
+
 /// Devices one transaction makes jobs for (`MT-148`).
 pub const RULE_BATCH_DEVICES: u32 = 100;
 
@@ -242,7 +251,7 @@ pub enum RuleRefusal {
     SecretParameter,
     /// The parameters are not what the version declares.
     Parameters,
-    /// The target does not exist in this tenant, or this trigger does not allow it.
+    /// The target does not exist in this tenant, is a device that is gone, or is not one for this trigger.
     Target,
     /// No schedule can be made of these weekdays, this minute and this time zone.
     Schedule,
@@ -252,13 +261,127 @@ pub enum RuleRefusal {
     Limit,
     /// The name is empty, too long, padded or holds a control character.
     Name,
+    /// The tenant is in signed-script mode, for which rules are not built yet (`MT-156`).
+    SignedScripts,
+}
+
+/// What every job of a rule that was saved would offer, for the server to measure the frame with (`MT-155`,
+/// item 6).
+///
+/// `Debug` shows the names of the environment and not its values.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RuleOffer {
+    /// The version it runs, whose row this transaction holds.
+    pub version: ScriptVersionRecord,
+    /// The environment its parameters give.
+    pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for RuleOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuleOffer")
+            .field("version", &self.version)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// What the script and the target of a rule are called, for a person who reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleNames {
+    /// The script whose version the rule runs.
+    pub script: Id,
+    /// Its name.
+    pub script_name: String,
+    /// The version's number.
+    pub script_version: u32,
+    /// The name of the site or the tag, or the hostname of the device, that the rule is for. `None` for the
+    /// other levels, and for a device that never gave one. A hostname is an endpoint's text.
+    pub target: Option<String>,
+}
+
+/// What set an occurrence off (`MT-146`, item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleRunCause {
+    /// A slot of the schedule.
+    Schedule {
+        /// The slot.
+        scheduled_ms: u64,
+        /// The earliest slot it stands for, when that is another one (`MT-147`, item 5).
+        first_missed_ms: Option<u64>,
+    },
+    /// A device that enrolled.
+    Enrollment {
+        /// The device.
+        device: Id,
+    },
+    /// An alert that opened, or opened again.
+    Alert {
+        /// The device it is about.
+        device: Id,
+        /// The alert.
+        alert: Id,
+    },
+}
+
+/// Where an occurrence stands (`MT-146`, item 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleRunStatus {
+    /// It waits for a worker, or has devices left.
+    Pending,
+    /// Every device was considered.
+    Dispatched,
+    /// Its deadline came first.
+    Missed,
+    /// It stopped its rule.
+    Stopped,
+    /// The rule changed, its alert resolved, or the tenant was archived.
+    Cancelled,
+}
+
+impl RuleRunStatus {
+    fn parse(text: &str) -> Result<Self, Error> {
+        Ok(match text {
+            "pending" => Self::Pending,
+            "dispatched" => Self::Dispatched,
+            "missed" => Self::Missed,
+            "stopped" => Self::Stopped,
+            "cancelled" => Self::Cancelled,
+            _ => return Err(stored("a stored occurrence status is not known")),
+        })
+    }
+}
+
+/// One occurrence of a rule, as its page lists it (`MT-155`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRunRecord {
+    /// Its identifier.
+    pub id: Id,
+    /// The revision of the rule that was set off.
+    pub rule_revision: u64,
+    /// What set it off.
+    pub cause: RuleRunCause,
+    /// Where it stands.
+    pub status: RuleRunStatus,
+    /// When it was recorded.
+    pub created_ms: u64,
+    /// When it ended, if it did.
+    pub closed_ms: Option<u64>,
+    /// How many devices it considered.
+    pub devices_considered: u32,
+    /// How many jobs it made.
+    pub jobs_made: u32,
+    /// How many devices were in their cooldown (`MT-150`).
+    pub skipped_cooldown: u32,
+    /// How many devices could not run the script, or had left the target (`MT-148`, item 5).
+    pub skipped_ineligible: u32,
 }
 
 /// What came of creating or saving a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveRuleOutcome {
-    /// It is stored as this.
-    Saved(Box<RuleRecord>),
+    /// It is stored as this, and each of its jobs will offer that.
+    Saved(Box<RuleRecord>, Box<RuleOffer>),
     /// `MT-151` refuses it.
     Refused(RuleRefusal),
     /// Another rule of the tenant has the name.
@@ -350,6 +473,8 @@ pub struct LockedRuleRun {
     author: Operator,
     role: Option<Role>,
     version: ScriptVersionRecord,
+    /// Whether the tenant is in signed-script mode, read under its row (`MT-156`).
+    signed_scripts: bool,
     /// The devices of the batch, and whether each may have a job for all but `MT-150`.
     devices: Vec<(LockedRunDevice, bool)>,
     /// How many devices this batch considers, and the last that was picked.
@@ -391,7 +516,7 @@ impl LockedRuleRun {
         self.devices.iter().filter(|(_, eligible)| *eligible).count()
     }
 
-    /// The reason of `MT-148`, item 4, for which this rule must stop, if there is one. No job is made while
+    /// The reason of `MT-148`, item 4, or of `MT-156`, for which this rule must stop, if there is one. No job is made while
     /// this is not `None`, whatever the caller decides.
     #[must_use]
     pub fn must_stop(&self) -> Option<RuleStopReason> {
@@ -405,6 +530,8 @@ impl LockedRuleRun {
             Some(RuleStopReason::VersionNotApproved)
         } else if self.version.script_archived_ms.is_some() {
             Some(RuleStopReason::ScriptArchived)
+        } else if self.signed_scripts {
+            Some(RuleStopReason::RefusedByServer)
         } else {
             None
         }
@@ -539,9 +666,10 @@ impl RuleRow {
     }
 }
 
-/// Reads one rule of a tenant that is not deleted, `$2`, with a locking clause or without one.
-macro_rules! read_rule {
-    ($tx:expr, $lock:literal) => {
+/// Reads rules of the tenant `$1` that are not deleted. `$tail` goes on after `WHERE`'s first two conditions,
+/// with the arguments from `$2`.
+macro_rules! read_rules {
+    ($tail:literal, $($argument:expr),+) => {
         sqlx::query_as!(
             RuleRow,
             r#"SELECT id, name, tenant_script_version_id, global_script_version_id,
@@ -555,18 +683,11 @@ macro_rules! read_rule {
                       author_operator_id,
                       (extract(epoch FROM updated_at) * 1000)::bigint AS "updated_ms!"
                FROM app.rules
-               WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL "#
-                + $lock,
-            $tx.tenant,
-            $tx.rule,
+               WHERE tenant_id = $1 AND deleted_at IS NULL "#
+                + $tail,
+            $($argument),+
         )
     };
-}
-
-/// The two arguments of `read_rule!`.
-struct RuleKey {
-    tenant: Uuid,
-    rule: Uuid,
 }
 
 /// The target's five columns.
@@ -796,13 +917,18 @@ impl TenantTx {
         Ok(known)
     }
 
-    /// Whether a rule's target exists in this tenant.
+    /// Whether a rule's target exists in this tenant. A device that is revoked or whose agent was removed is
+    /// none: whoever revokes one holds the tenant's row too.
     async fn has_target(&mut self, target: &TargetColumns) -> Result<bool, Error> {
         let found = sqlx::query_scalar!(
             r#"SELECT CASE $2::text
                           WHEN 'site' THEN EXISTS (SELECT 1 FROM app.sites WHERE tenant_id = $1 AND id = $3::uuid)
                           WHEN 'tag' THEN EXISTS (SELECT 1 FROM app.tags WHERE tenant_id = $1 AND id = $4::uuid)
-                          WHEN 'device' THEN EXISTS (SELECT 1 FROM app.devices WHERE tenant_id = $1 AND id = $5::uuid)
+                          WHEN 'device' THEN EXISTS (
+                              SELECT 1 FROM app.devices
+                              WHERE tenant_id = $1 AND id = $5::uuid
+                                AND revoked_at IS NULL AND agent_removed_at IS NULL
+                          )
                           ELSE true
                       END AS "found!""#,
             self.tenant,
@@ -860,36 +986,51 @@ impl TenantTx {
         }
     }
 
-    /// `MT-151`, with the version's row locked. `None` when nothing speaks against the rule.
-    async fn refuse_rule(&mut self, definition: &RuleDefinition) -> Result<Option<RuleRefusal>, Error> {
+    /// Whether the tenant is in signed-script mode (`MT-156`). Its row is held, and whoever writes the setting
+    /// holds it exclusively.
+    async fn signed_script_mode(&mut self) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let mode =
+            sqlx::query_scalar!("SELECT signed_script_mode FROM app.tenant_settings WHERE tenant_id = $1", self.tenant)
+                .fetch_optional(&mut *self.tx)
+                .await?;
+        // A tenant without settings is one that nothing can be said about.
+        Ok(mode.unwrap_or(true))
+    }
+
+    /// `MT-151`, with the version's row locked: what speaks against the rule, or else what its jobs will offer.
+    async fn judge_rule(&mut self, definition: &RuleDefinition) -> Result<Result<RuleOffer, RuleRefusal>, Error> {
+        if self.signed_script_mode().await? {
+            return Ok(Err(RuleRefusal::SignedScripts));
+        }
         if let Some(refusal) = refuse_shape(definition) {
-            return Ok(Some(refusal));
+            return Ok(Err(refusal));
         }
         let Some(version) = self.lock_rule_version(&definition.script).await? else {
-            return Ok(Some(RuleRefusal::VersionNotFound));
+            return Ok(Err(RuleRefusal::VersionNotFound));
         };
         if version.script_archived_ms.is_some() {
-            return Ok(Some(RuleRefusal::ScriptArchived));
+            return Ok(Err(RuleRefusal::ScriptArchived));
         }
         if !version.approved_for_technicians {
-            return Ok(Some(RuleRefusal::VersionNotApproved));
+            return Ok(Err(RuleRefusal::VersionNotApproved));
         }
         let declared = declared_parameters(&version)?;
         if declared.iter().any(|parameter| parameter.secret) {
-            return Ok(Some(RuleRefusal::SecretParameter));
+            return Ok(Err(RuleRefusal::SecretParameter));
         }
-        if environment(&self.tenant_id, &version, &declared, definition).is_none() {
-            return Ok(Some(RuleRefusal::Parameters));
-        }
+        let Some(env) = environment(&self.tenant_id, &version, &declared, definition) else {
+            return Ok(Err(RuleRefusal::Parameters));
+        };
         if let RuleTrigger::Schedule(schedule) = &definition.trigger
             && !self.knows_time_zone(&schedule.time_zone).await?
         {
-            return Ok(Some(RuleRefusal::Schedule));
+            return Ok(Err(RuleRefusal::Schedule));
         }
         if !self.has_target(&TargetColumns::of(&definition.target)?).await? {
-            return Ok(Some(RuleRefusal::Target));
+            return Ok(Err(RuleRefusal::Target));
         }
-        Ok(None)
+        Ok(Ok(RuleOffer { version, env }))
     }
 
     async fn rule_name_taken(&mut self, name: &str, but: Uuid) -> Result<bool, Error> {
@@ -940,9 +1081,10 @@ impl TenantTx {
         self.held.require_exclusive(Place::Tenant, self.tenant)?;
         self.held.check_unknown_key(Place::Rule)?;
         let now = convert::ms(now_ms)?;
-        if let Some(refusal) = self.refuse_rule(definition).await? {
-            return Ok(SaveRuleOutcome::Refused(refusal));
-        }
+        let offer = match self.judge_rule(definition).await? {
+            Ok(offer) => offer,
+            Err(refusal) => return Ok(SaveRuleOutcome::Refused(refusal)),
+        };
         let rules = sqlx::query_scalar!(
             r#"SELECT count(*) AS "rules!" FROM app.rules WHERE tenant_id = $1 AND deleted_at IS NULL"#,
             self.tenant
@@ -997,7 +1139,7 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
-        self.saved_rule(id).await
+        self.saved_rule(id, offer).await
     }
 
     /// Saves a rule anew, and enables or disables it by the way (`MT-146`, `MT-151`). `author` becomes the
@@ -1023,16 +1165,17 @@ impl TenantTx {
         self.held.require_exclusive(Place::Tenant, self.tenant)?;
         let now = convert::ms(now_ms)?;
         // The version comes before the rule in MT-95's order, so it is judged first and answered second.
-        let refused = self.refuse_rule(definition).await?;
+        let judged = self.judge_rule(definition).await?;
         let Some(before) = self.lock_rule(rule).await? else {
             return Ok(SaveRuleOutcome::NotFound);
         };
         if before.revision != revision {
             return Ok(SaveRuleOutcome::Changed);
         }
-        if let Some(refusal) = refused {
-            return Ok(SaveRuleOutcome::Refused(refusal));
-        }
+        let offer = match judged {
+            Ok(offer) => offer,
+            Err(refusal) => return Ok(SaveRuleOutcome::Refused(refusal)),
+        };
         if self.rule_name_taken(&definition.name, rule).await? {
             return Ok(SaveRuleOutcome::DuplicateName);
         }
@@ -1081,12 +1224,12 @@ impl TenantTx {
         if before.stopped.is_some() {
             self.resolve_direct_alert(&stopped_alert_key(id), now_ms).await?;
         }
-        self.saved_rule(id).await
+        self.saved_rule(id, offer).await
     }
 
-    async fn saved_rule(&mut self, id: &Id) -> Result<SaveRuleOutcome, Error> {
+    async fn saved_rule(&mut self, id: &Id, offer: RuleOffer) -> Result<SaveRuleOutcome, Error> {
         let saved = self.rule(id).await?.ok_or_else(|| stored("a rule that was saved is not there"))?;
-        Ok(SaveRuleOutcome::Saved(Box::new(saved)))
+        Ok(SaveRuleOutcome::Saved(Box::new(saved), Box::new(offer)))
     }
 
     /// Disables a rule. Its author stays, and so does a reason the server stopped it for. Returns the rule as
@@ -1154,15 +1297,165 @@ impl TenantTx {
     ///
     /// A database error.
     pub async fn rule(&mut self, id: &Id) -> Result<Option<RuleRecord>, Error> {
-        let key = RuleKey { tenant: self.tenant, rule: convert::uuid(id)? };
-        read_rule!(key, "").fetch_optional(&mut *self.tx).await?.map(RuleRow::record).transpose()
+        let rule = convert::uuid(id)?;
+        read_rules!("AND id = $2", self.tenant, rule)
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(RuleRow::record)
+            .transpose()
+    }
+
+    /// The tenant's rules by name, from the first name after `after`, at most `limit` and never more than
+    /// [`RULES_PAGE`], and whether there are more (`MT-155`).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn list_rules(&mut self, after: Option<&str>, limit: u32) -> Result<(Vec<RuleRecord>, bool), Error> {
+        let page = limit.clamp(1, RULES_PAGE);
+        let mut rows = read_rules!(
+            "AND ($2::text IS NULL OR name > $2) ORDER BY name LIMIT $3",
+            self.tenant,
+            after,
+            i64::from(page) + 1
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let page = usize::try_from(page).unwrap_or(usize::MAX);
+        let more = rows.len() > page;
+        rows.truncate(page);
+        let rules = rows.into_iter().map(RuleRow::record).collect::<Result<Vec<_>, _>>()?;
+        Ok((rules, more))
+    }
+
+    /// What the scripts and the targets of these rules are called. A rule that is not there has no entry.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn rule_names(&mut self, rules: &[Id]) -> Result<BTreeMap<Id, RuleNames>, Error> {
+        let ids = rules.iter().map(convert::uuid).collect::<Result<Vec<_>, _>>()?;
+        let rows = sqlx::query!(
+            r#"SELECT r.id,
+                      coalesce(tv.script_id, gv.script_id) AS "script!",
+                      coalesce(ts.name, gs.name) AS "script_name!",
+                      coalesce(tv.version, gv.version) AS "script_version!",
+                      coalesce(s.name, t.name, d.hostname) AS "target?"
+               FROM app.rules AS r
+               LEFT JOIN app.tenant_script_versions AS tv
+                   ON tv.tenant_id = r.tenant_id AND tv.id = r.tenant_script_version_id
+               LEFT JOIN app.tenant_scripts AS ts ON ts.tenant_id = tv.tenant_id AND ts.id = tv.script_id
+               LEFT JOIN app.global_script_versions AS gv ON gv.id = r.global_script_version_id
+               LEFT JOIN app.global_scripts AS gs ON gs.id = gv.script_id
+               LEFT JOIN app.sites AS s ON s.tenant_id = r.tenant_id AND s.id = r.site_id
+               LEFT JOIN app.tags AS t ON t.tenant_id = r.tenant_id AND t.id = r.tag_id
+               LEFT JOIN app.devices AS d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
+               WHERE r.tenant_id = $1 AND r.id = ANY($2) AND r.deleted_at IS NULL"#,
+            self.tenant,
+            &ids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let names = RuleNames {
+                    script: convert::id(row.script),
+                    script_name: row.script_name,
+                    script_version: u32::try_from(row.script_version)
+                        .map_err(|_| stored("a stored script version is negative"))?,
+                    target: row.target,
+                };
+                Ok((convert::id(row.id), names))
+            })
+            .collect()
+    }
+
+    /// A rule's occurrences, newest first, from the first after `after` (when it was recorded, and its
+    /// identifier), at most `limit` and never more than [`RULE_RUNS_PAGE_MAX`], and whether there are more
+    /// (`MT-155`). `None` when there is no such rule.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn list_rule_runs(
+        &mut self,
+        rule: &Id,
+        after: Option<(u64, &Id)>,
+        limit: u32,
+    ) -> Result<Option<(Vec<RuleRunRecord>, bool)>, Error> {
+        if self.rule(rule).await?.is_none() {
+            return Ok(None);
+        }
+        let page = limit.clamp(1, RULE_RUNS_PAGE_MAX);
+        let (after_ms, after_id) = match after {
+            Some((at, id)) => (Some(convert::ms(at)?), Some(convert::uuid(id)?)),
+            None => (None, None),
+        };
+        let rows = sqlx::query!(
+            r#"SELECT id, rule_revision, status,
+                      (extract(epoch FROM scheduled_for) * 1000)::bigint AS "scheduled_ms?",
+                      (extract(epoch FROM first_missed_for) * 1000)::bigint AS "first_missed_ms?",
+                      device_id, alert_id,
+                      (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM closed_at) * 1000)::bigint AS "closed_ms?",
+                      devices_considered, jobs_made, skipped_cooldown, skipped_ineligible
+               FROM app.rule_occurrences
+               WHERE tenant_id = $1 AND rule_id = $2
+                 AND ($3::bigint IS NULL
+                      OR (created_at, id) < ('epoch'::timestamptz + $3::bigint * interval '1 millisecond', $4::uuid))
+               ORDER BY created_at DESC, id DESC
+               LIMIT $5"#,
+            self.tenant,
+            convert::uuid(rule)?,
+            after_ms,
+            after_id,
+            i64::from(page) + 1,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let page = usize::try_from(page).unwrap_or(usize::MAX);
+        let more = rows.len() > page;
+        let number = |value: i32| u32::try_from(value).map_err(|_| stored("a stored count is negative"));
+        let runs = rows
+            .into_iter()
+            .take(page)
+            .map(|row| {
+                let cause = match (row.scheduled_ms, row.device_id, row.alert_id) {
+                    (Some(at), None, None) => RuleRunCause::Schedule {
+                        scheduled_ms: convert::unsigned(at)?,
+                        first_missed_ms: row.first_missed_ms.map(convert::unsigned).transpose()?,
+                    },
+                    (None, Some(device), None) => RuleRunCause::Enrollment { device: convert::id(device) },
+                    (None, Some(device), Some(alert)) => {
+                        RuleRunCause::Alert { device: convert::id(device), alert: convert::id(alert) }
+                    }
+                    _ => return Err(stored("an occurrence's cause is not one of its shapes")),
+                };
+                Ok(RuleRunRecord {
+                    id: convert::id(row.id),
+                    rule_revision: convert::unsigned(row.rule_revision)?,
+                    cause,
+                    status: RuleRunStatus::parse(&row.status)?,
+                    created_ms: convert::unsigned(row.created_ms)?,
+                    closed_ms: row.closed_ms.map(convert::unsigned).transpose()?,
+                    devices_considered: number(row.devices_considered)?,
+                    jobs_made: number(row.jobs_made)?,
+                    skipped_cooldown: number(row.skipped_cooldown)?,
+                    skipped_ineligible: number(row.skipped_ineligible)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(Some((runs, more)))
     }
 
     /// Locks a rule's row exclusively (place 13) and reads it.
     async fn lock_rule(&mut self, rule: Uuid) -> Result<Option<RuleRecord>, Error> {
         self.held.take(Place::Rule, rule, Hold::Exclusive)?;
-        let key = RuleKey { tenant: self.tenant, rule };
-        read_rule!(key, "FOR NO KEY UPDATE").fetch_optional(&mut *self.tx).await?.map(RuleRow::record).transpose()
+        read_rules!("AND id = $2 FOR NO KEY UPDATE", self.tenant, rule)
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(RuleRow::record)
+            .transpose()
     }
 
     /// Handles one pair of `app.x_due_schedules` (`MT-147`, items 4 and 5): records the occurrence of the
@@ -1473,6 +1766,7 @@ impl TenantTx {
         if self.lock_tenant(Hold::Shared).await? != Some(false) {
             return Ok(RuleRunStep::Archived);
         }
+        let signed_scripts = self.signed_script_mode().await?;
         let role = if author.is_super_admin { None } else { self.lock_role(&author.id).await? };
 
         // Place 11: the batch.
@@ -1552,6 +1846,7 @@ impl TenantTx {
             author,
             role,
             version,
+            signed_scripts,
             devices,
             // The one device of an enrollment or an alert is considered also when it has left the target.
             considered: if seen.device.is_some() { 1 } else { picked.len() },

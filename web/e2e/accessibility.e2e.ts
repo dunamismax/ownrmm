@@ -26,6 +26,8 @@ import type {
 	PolicyAssignmentInfo,
 	PolicyInfo,
 	PolicySummary,
+	RuleInfo,
+	RuleRunInfo,
 	ScriptInfo,
 	ScriptVersionInfo,
 	SessionInfo,
@@ -61,6 +63,7 @@ const DEV_A1 = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
 const SCRIPT_ID = '55555555-5555-4555-8555-555555555551';
 const VERSION_ID = '66666666-6666-4666-8666-666666666661';
 const JOB_ID = '77777777-7777-4777-8777-777777777771';
+const RULE_ID = '99999999-9999-4999-8999-999999999991';
 const ALERT_ID = '88888888-8888-4888-8888-888888888881';
 const COLLECTED_MS = Date.UTC(2026, 11, 15, 10, 0, 0);
 const RECEIVED_MS = Date.UTC(2026, 11, 15, 10, 0, 2);
@@ -555,10 +558,68 @@ async function mountConsoleFixtures(page: Page) {
 		})
 	);
 
+	const stoppedRule: RuleInfo = {
+		id: RULE_ID,
+		name: 'Nightly service check',
+		library: 'tenant',
+		script_id: SCRIPT_ID,
+		script_name: sampleScript.name,
+		script_version_id: VERSION_ID,
+		script_version: 1,
+		parameter_names: [],
+		parameters: {},
+		trigger: {
+			kind: 'schedule',
+			weekdays: ['monday', 'wednesday'],
+			local_minute: 150,
+			time_zone: 'America/New_York'
+		},
+		target: { level: 'site', site_id: SITE_A1 },
+		target_name: 'Harbour North',
+		cooldown_s: 3_600,
+		cutoff_runs: 5,
+		late_limit_s: 3_600,
+		job_life_s: 86_400,
+		enabled: false,
+		stop: { reason: 'version_not_approved', stopped_ms: RECEIVED_MS },
+		next_due_ms: null,
+		revision: 2,
+		created_by: ADMIN_SESSION.operator.id,
+		created_ms: COLLECTED_MS,
+		author_operator_id: ADMIN_SESSION.operator.id,
+		updated_ms: RECEIVED_MS
+	};
+	const ruleRun: RuleRunInfo = {
+		id: '12121212-1212-4212-8212-121212121212',
+		rule_revision: 2,
+		trigger: { kind: 'schedule', scheduled_ms: COLLECTED_MS, first_missed_ms: null },
+		state: 'dispatched',
+		created_ms: COLLECTED_MS,
+		closed_ms: COLLECTED_MS,
+		devices_considered: 2,
+		jobs_made: 1,
+		skipped_cooldown: 1,
+		skipped_ineligible: 0
+	};
+	for (const [path, body] of [
+		['rules', { items: [stoppedRule], next_cursor: null }],
+		[`rules/${RULE_ID}`, stoppedRule],
+		[`rules/${RULE_ID}/runs`, { items: [ruleRun], next_cursor: null }]
+	] as const) {
+		await page.route(`**/api/v1/tenants/${TENANT_A}/${path}`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(body)
+			})
+		);
+	}
+
 	const finishedJob: JobInfo = {
 		id: JOB_ID,
 		device_id: DEV_A1,
 		author_operator_id: ADMIN_SESSION.operator.id,
+		rule_id: null,
 		tenant_script_version_id: VERSION_ID,
 		global_script_version_id: null,
 		request_id: '88888888-8888-4888-8888-888888888881',
@@ -1375,6 +1436,14 @@ test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive
 			await page.getByRole('tab', { name: 'Global library' }).click();
 			await expectAccessibleNoOverflow(page, `/scripts global (${scheme})`);
 
+			// 5b. Rules (/rules — list, a stopped rule, and the form)
+			await page.goto(`/rules?rule=${RULE_ID}`, { waitUntil: 'networkidle' });
+			await expect(page.getByTestId('rule-stop')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/rules stopped (${scheme})`);
+			await page.getByRole('button', { name: 'Edit rule' }).click();
+			await expect(page.getByTestId('rule-editor')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/rules editor (${scheme})`);
+
 			// 6. Jobs (/jobs — with ad-hoc runner open)
 			await page.goto('/jobs', { waitUntil: 'networkidle' });
 			await expect(page.getByRole('heading', { level: 1, name: 'Jobs' })).toBeVisible();
@@ -1672,6 +1741,8 @@ test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/
 				'/policies',
 				'/software',
 				'/scripts',
+				'/rules',
+				`/rules?rule=${RULE_ID}`,
 				'/jobs',
 				`/jobs/${TENANT_A}/${JOB_ID}`,
 				'/sites',

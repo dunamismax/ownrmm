@@ -14,6 +14,7 @@ import {
 	canManageOperators,
 	canManagePolicies,
 	canManageRemoteAccessPolicy,
+	canManageRules,
 	canManageSites,
 	canManageTags,
 	canManageTenantRoles,
@@ -38,6 +39,7 @@ import {
 	canSeeOperators,
 	canSeePolicies,
 	canSeeRemoteAccessPolicy,
+	canSeeRules,
 	canUninstallAgent,
 	effectiveTenantRole,
 	MAX_PASSKEYS,
@@ -423,5 +425,30 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canSeeRemoteAccessPolicy(sa, 't-admin')).toBe(true);
 		expect(canManageRemoteAccessPolicy(sa, 't-admin', true)).toBe(false);
 		expect(canManageRemoteAccessPolicy(multi, 't-admin', true)).toBe(false);
+	});
+
+	it('lets every role see rules, and only administrators of an active tenant change them (MT-155)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+		expect(canSeeRules(sa, 't-admin')).toBe(true);
+		for (const tenant of ['t-admin', 't-tech', 't-audit']) {
+			expect(canSeeRules(multi, tenant), tenant).toBe(true);
+			expect(canManageRules(multi, tenant, false), tenant).toBe(tenant === 't-admin');
+		}
+		for (const [session, tenant] of [
+			[multi, 't-foreign'],
+			[null, 't-admin'],
+			[sa, null]
+		] as const) {
+			expect(canSeeRules(session, tenant)).toBe(false);
+			expect(canManageRules(session, tenant, false)).toBe(false);
+		}
+		expect(canManageRules(sa, 't-admin', false)).toBe(true);
+		expect(canManageRules(sa, 't-admin', true)).toBe(false);
+		expect(canManageRules(multi, 't-admin', true)).toBe(false);
 	});
 });

@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT CASE $2::text\n                          WHEN 'site' THEN EXISTS (SELECT 1 FROM app.sites WHERE tenant_id = $1 AND id = $3::uuid)\n                          WHEN 'tag' THEN EXISTS (SELECT 1 FROM app.tags WHERE tenant_id = $1 AND id = $4::uuid)\n                          WHEN 'device' THEN EXISTS (\n                              SELECT 1 FROM app.devices\n                              WHERE tenant_id = $1 AND id = $5::uuid\n                                AND revoked_at IS NULL AND agent_removed_at IS NULL\n                          )\n                          ELSE true\n                      END AS \"found!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "found!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "852433f63721d35a6c1000134f230ddaed61da9e00c5308e3cce6dc6b20ddc56"
+}

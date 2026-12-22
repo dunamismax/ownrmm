@@ -14,6 +14,103 @@ use ownrmm_proto::enroll::ErrorBody;
 
 use crate::state::Listener;
 
+/// Why a rule was not saved (`MT-155`, item 5): each reason has its own code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleProblem {
+    /// `rule_name`.
+    Name,
+    /// `rule_limits`.
+    Limits,
+    /// `rule_schedule`.
+    Schedule,
+    /// `rule_alert_kind`.
+    AlertKind,
+    /// `rule_target`.
+    Target,
+    /// `rule_parameters`.
+    Parameters,
+    /// `rule_secret_parameter`.
+    SecretParameter,
+    /// `rule_version_not_found`.
+    VersionNotFound,
+    /// `rule_offer_too_large`.
+    OfferTooLarge,
+    /// `rule_version_not_approved`.
+    VersionNotApproved,
+    /// `rule_script_archived`.
+    ScriptArchived,
+    /// `rule_name_taken`.
+    NameTaken,
+    /// `rule_limit_reached`.
+    LimitReached,
+    /// `rule_changed`.
+    Changed,
+    /// `rule_signed_scripts`.
+    SignedScripts,
+}
+
+impl RuleProblem {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::Name
+            | Self::Limits
+            | Self::Schedule
+            | Self::AlertKind
+            | Self::Target
+            | Self::Parameters
+            | Self::SecretParameter
+            | Self::VersionNotFound
+            | Self::OfferTooLarge => StatusCode::BAD_REQUEST,
+            Self::VersionNotApproved
+            | Self::ScriptArchived
+            | Self::NameTaken
+            | Self::LimitReached
+            | Self::Changed
+            | Self::SignedScripts => StatusCode::CONFLICT,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Name => "rule_name",
+            Self::Limits => "rule_limits",
+            Self::Schedule => "rule_schedule",
+            Self::AlertKind => "rule_alert_kind",
+            Self::Target => "rule_target",
+            Self::Parameters => "rule_parameters",
+            Self::SecretParameter => "rule_secret_parameter",
+            Self::VersionNotFound => "rule_version_not_found",
+            Self::OfferTooLarge => "rule_offer_too_large",
+            Self::VersionNotApproved => "rule_version_not_approved",
+            Self::ScriptArchived => "rule_script_archived",
+            Self::NameTaken => "rule_name_taken",
+            Self::LimitReached => "rule_limit_reached",
+            Self::Changed => "rule_changed",
+            Self::SignedScripts => "rule_signed_scripts",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Name => "Give the rule a name of at most 128 bytes, without spaces around it.",
+            Self::Limits => "One of the rule's limits is out of its range.",
+            Self::Schedule => "Choose at least one day, a time of day and a time zone the server knows.",
+            Self::AlertKind => "A rule cannot answer alerts of this kind.",
+            Self::Target => "That target does not exist here, has been removed, or does not go with this trigger.",
+            Self::Parameters => "The parameters are not what the script declares, or are too large.",
+            Self::SecretParameter => "This script takes a secret, and a rule cannot keep one.",
+            Self::VersionNotFound => "There is no such version of a script here.",
+            Self::OfferTooLarge => "The script and its parameters are too large to send to a device.",
+            Self::VersionNotApproved => "This version of the script is not approved for technicians.",
+            Self::ScriptArchived => "This script is archived.",
+            Self::NameTaken => "Another rule has this name.",
+            Self::LimitReached => "This tenant has as many rules as it may have.",
+            Self::Changed => "This rule was changed since you opened it.",
+            Self::SignedScripts => "This tenant runs signed scripts only, and rules cannot be used with those yet.",
+        }
+    }
+}
+
 /// A refusal the server itself makes, before or instead of a handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -64,6 +161,8 @@ pub enum Refusal {
     DeviceAlreadyRemoved,
     /// A job cannot target a device whose agent has been confirmed removed (`MT-140.3`).
     DeviceAgentRemoved,
+    /// A rule was not saved (`MT-155`).
+    Rule(RuleProblem),
     /// Something the server depends on did not answer.
     Unavailable,
     /// The server failed. The log says how; the answer does not.
@@ -88,6 +187,7 @@ impl Refusal {
             | Self::DeviceRevoked
             | Self::DeviceAlreadyRemoved
             | Self::DeviceAgentRemoved => StatusCode::CONFLICT,
+            Self::Rule(problem) => problem.status(),
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest | Self::PasskeyRefused => StatusCode::BAD_REQUEST,
@@ -125,6 +225,7 @@ impl Refusal {
             Self::DeviceRevoked => "device_revoked",
             Self::DeviceAlreadyRemoved => "device_already_removed",
             Self::DeviceAgentRemoved => "device_agent_removed",
+            Self::Rule(problem) => problem.code(),
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
@@ -154,6 +255,7 @@ impl Refusal {
             Self::DeviceRevoked => "This device has been revoked.",
             Self::DeviceAlreadyRemoved => "This device's agent has already been removed.",
             Self::DeviceAgentRemoved => "This device's agent has been removed.",
+            Self::Rule(problem) => problem.message(),
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
         }
@@ -213,7 +315,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 24] = [
+    const ALL: [Refusal; 39] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
@@ -236,6 +338,21 @@ mod tests {
         Refusal::DeviceRevoked,
         Refusal::DeviceAlreadyRemoved,
         Refusal::DeviceAgentRemoved,
+        Refusal::Rule(RuleProblem::Name),
+        Refusal::Rule(RuleProblem::Limits),
+        Refusal::Rule(RuleProblem::Schedule),
+        Refusal::Rule(RuleProblem::AlertKind),
+        Refusal::Rule(RuleProblem::Target),
+        Refusal::Rule(RuleProblem::Parameters),
+        Refusal::Rule(RuleProblem::SecretParameter),
+        Refusal::Rule(RuleProblem::VersionNotFound),
+        Refusal::Rule(RuleProblem::OfferTooLarge),
+        Refusal::Rule(RuleProblem::VersionNotApproved),
+        Refusal::Rule(RuleProblem::ScriptArchived),
+        Refusal::Rule(RuleProblem::NameTaken),
+        Refusal::Rule(RuleProblem::LimitReached),
+        Refusal::Rule(RuleProblem::Changed),
+        Refusal::Rule(RuleProblem::SignedScripts),
         Refusal::Unavailable,
         Refusal::Internal,
     ];

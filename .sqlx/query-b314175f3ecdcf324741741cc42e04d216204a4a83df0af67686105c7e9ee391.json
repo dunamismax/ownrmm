@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT signed_script_mode FROM app.tenant_settings WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "signed_script_mode",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "signed_script_mode"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b314175f3ecdcf324741741cc42e04d216204a4a83df0af67686105c7e9ee391"
+}

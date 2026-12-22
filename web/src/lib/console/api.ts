@@ -43,6 +43,7 @@ import type {
 	DeviceSummary,
 	DeviceUninstallHistoryResponse,
 	DeviceUninstallRequestResponse,
+	EnableRuleRequest,
 	EnrollmentTokenInfo,
 	FleetDeviceInfo,
 	GlobalPolicyInfo,
@@ -73,8 +74,13 @@ import type {
 	PolicyUpdateResponse,
 	PreviewGlobalPolicyRequest,
 	RenameSiteRequest,
+	RuleInfo,
+	RuleInput,
+	RuleRunInfo,
+	RuleSummary,
 	RunAdHocScriptRequest,
 	RunLibraryScriptRequest,
+	SaveRuleRequest,
 	ScriptInfo,
 	ScriptVersionInfo,
 	SessionInfo,
@@ -1875,6 +1881,100 @@ export class ApiClient {
 			authenticated: true,
 			tenantScoped: true,
 			signal
+		});
+	}
+
+	// ---- Rules: schedules, onboarding and triggered remediations (P2.7, MT-155) ----
+
+	listRules(tenantId: string, after?: string): Promise<Page<RuleSummary>> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules${buildQuery({ after })}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	getRule(tenantId: string, ruleId: string): Promise<RuleInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	listRuleRuns(tenantId: string, ruleId: string, after?: string): Promise<Page<RuleRunInfo>> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}/runs${buildQuery({ after })}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createRule(tenantId: string, body: RuleInput): Promise<RuleInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'create a rule',
+			submissionKey: `create-rule:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	saveRule(tenantId: string, ruleId: string, body: SaveRuleRequest): Promise<RuleInfo> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'save this rule',
+			submissionKey: `change-rule:${tenantId}:${ruleId}`,
+			tenantScoped: true
+		});
+	}
+
+	enableRule(tenantId: string, ruleId: string, body: EnableRuleRequest): Promise<RuleInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}/enable`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'enable this rule',
+			submissionKey: `change-rule:${tenantId}:${ruleId}`,
+			tenantScoped: true
+		});
+	}
+
+	disableRule(tenantId: string, ruleId: string): Promise<RuleInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}/disable`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'disable this rule',
+			submissionKey: `change-rule:${tenantId}:${ruleId}`,
+			tenantScoped: true
+		});
+	}
+
+	deleteRule(tenantId: string, ruleId: string): Promise<void> {
+		return this.#send({
+			method: 'DELETE',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}`,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'delete this rule',
+			submissionKey: `change-rule:${tenantId}:${ruleId}`,
+			tenantScoped: true,
+			expectEmpty: true
 		});
 	}
 

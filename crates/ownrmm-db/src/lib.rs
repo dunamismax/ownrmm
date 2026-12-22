@@ -123,8 +123,9 @@ pub use remote_access::{
 };
 pub use rules::{
     DueScheduleOutcome, LockedRuleRun, RULE_BATCH_DEVICES, RULE_COOLDOWN_DEFAULT_S, RULE_CUTOFF_DEFAULT_RUNS,
-    RULE_LATE_LIMIT_DEFAULT_S, RULE_LATE_LIMIT_ENROLLMENT_DEFAULT_S, RULES_PER_TENANT, RuleDefinition, RuleRecord,
-    RuleRefusal, RuleRunOutcome, RuleRunStep, RuleSchedule, RuleScript, RuleStopReason, RuleTrigger, SaveRuleOutcome,
+    RULE_LATE_LIMIT_DEFAULT_S, RULE_LATE_LIMIT_ENROLLMENT_DEFAULT_S, RULE_RUNS_PAGE, RULE_RUNS_PAGE_MAX, RULES_PAGE,
+    RULES_PER_TENANT, RuleDefinition, RuleNames, RuleOffer, RuleRecord, RuleRefusal, RuleRunCause, RuleRunOutcome,
+    RuleRunRecord, RuleRunStatus, RuleRunStep, RuleSchedule, RuleScript, RuleStopReason, RuleTrigger, SaveRuleOutcome,
 };
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use tenants::{

@@ -20,7 +20,7 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    inventory, jobs, library, operators, policy_api, remote_access, setup, signin, sites, stream, tenants,
+    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signin, sites, stream, tenants,
 };
 
 /// The methods a route may take.
@@ -431,6 +431,25 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::EditGlobalLibraryAndPolicy),
             library::global_archive,
         ),
+        // Rules: schedules, enrollment scripts and triggered remediations (MT-155).
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/rules", action(Action::SeeJobs), rules::list),
+        route(Verb::Post, "/api/v1/tenants/{tenant_id}/rules", action(Action::EditSchedule), rules::create),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/rules/{rule_id}", action(Action::SeeJobs), rules::show),
+        route(Verb::Put, "/api/v1/tenants/{tenant_id}/rules/{rule_id}", action(Action::EditSchedule), rules::save),
+        route(Verb::Delete, "/api/v1/tenants/{tenant_id}/rules/{rule_id}", action(Action::EditSchedule), rules::delete),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/rules/{rule_id}/enable",
+            action(Action::EditSchedule),
+            rules::enable,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/rules/{rule_id}/disable",
+            action(Action::EditSchedule),
+            rules::disable,
+        ),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/runs", action(Action::SeeJobs), rules::runs),
         // Tenant jobs (MT-70, MT-71, MT-91, MT-99, PR-69 to PR-90, PR-135, PR-144, PR-150, PR-153 to PR-158).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/jobs", action(Action::SeeJobs), jobs::list),
         route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs", action(Action::RunApprovedScript), jobs::run_library),

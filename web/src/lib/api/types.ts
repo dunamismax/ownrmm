@@ -2200,7 +2200,7 @@ id: string,
  */
 device_id: string, 
 /**
- * Operator who created the job.
+ * Operator who created the job, or with whose authority a rule did (`MT-89`).
  */
 author_operator_id: string, 
 /**
@@ -2215,6 +2215,10 @@ global_script_version_id: string | null,
  * Operator request idempotency key, or `null`.
  */
 request_id: string | null, 
+/**
+ * The rule that made the job, or `null` for one that an operator started (`MT-155`).
+ */
+rule_id: string | null, 
 /**
  * Current job state (`PR-155`).
  */
@@ -2326,7 +2330,7 @@ id: string,
  */
 device_id: string, 
 /**
- * Operator who created the job.
+ * Operator who created the job, or with whose authority a rule did (`MT-89`).
  */
 author_operator_id: string, 
 /**
@@ -2341,6 +2345,10 @@ global_script_version_id: string | null,
  * Operator request idempotency key, or `null`.
  */
 request_id: string | null, 
+/**
+ * The rule that made the job, or `null` for one that an operator started (`MT-155`).
+ */
+rule_id: string | null, 
 /**
  * Current job state (`PR-155`).
  */
@@ -2523,6 +2531,360 @@ tag_id: string, } | { "level": "device",
  * Device identifier.
  */
 device_id: string, };
+
+export type RuleWeekday = "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+
+export type RuleTriggerInfo = { "kind": "schedule", 
+/**
+ * The days, each at most once.
+ */
+weekdays: Array<RuleWeekday>, 
+/**
+ * The minute of the local day: 0 to 1439.
+ */
+local_minute: number, 
+/**
+ * `UTC`, or a name of the IANA time-zone database with a `/`.
+ */
+time_zone: string, } | { "kind": "enrollment", } | { "kind": "alert", 
+/**
+ * The kind.
+ */
+alert_kind: AlertKind, };
+
+export type RuleInput = { 
+/**
+ * Its name, unique among the tenant's rules.
+ */
+name: string, 
+/**
+ * Whether `script_version_id` names a version of the tenant's library or of the global one.
+ */
+library: ScriptLibrary, 
+/**
+ * The version of the script it runs, which must be approved for technicians.
+ */
+script_version_id: string, 
+/**
+ * The values of the script's declared parameters, by name. None may be secret (`MT-151`).
+ */
+parameters: { [key in string]: string }, 
+/**
+ * What sets it off.
+ */
+trigger: RuleTriggerInfo, 
+/**
+ * The devices it runs on, or answers for.
+ */
+target: ApiPolicyTarget, 
+/**
+ * How long a device is left alone after a job of this rule, in seconds (`MT-150`).
+ */
+cooldown_s: number, 
+/**
+ * How many jobs for one device in 24 hours stop the rule when one more is due (`MT-150`).
+ */
+cutoff_runs: number, 
+/**
+ * How late it may still start, in seconds (`MT-147`).
+ */
+late_limit_s: number, 
+/**
+ * How long a job waits for a device that is offline, in seconds (`PR-84`).
+ */
+job_life_s: number, 
+/**
+ * Whether it can be set off.
+ */
+enabled: boolean, };
+
+export type SaveRuleRequest = { 
+/**
+ * The revision that was read. Another one by now is answered `409 rule_changed`.
+ */
+revision: number, 
+/**
+ * The whole rule as it is to be.
+ */
+rule: RuleInput, };
+
+export type EnableRuleRequest = { 
+/**
+ * The revision that was read. Another one by now is answered `409 rule_changed`.
+ */
+revision: number, };
+
+export type RuleStopCause = "author_disabled" | "author_not_permitted" | "version_not_approved" | "script_archived" | "loop_cutoff" | "time_zone_unknown" | "parameters_refused" | "refused_by_server";
+
+export type RuleStop = { 
+/**
+ * Why.
+ */
+reason: RuleStopCause, 
+/**
+ * When.
+ */
+stopped_ms: number, };
+
+export type RuleSummary = { 
+/**
+ * Its identifier.
+ */
+id: string, 
+/**
+ * Its name.
+ */
+name: string, 
+/**
+ * The library of its script.
+ */
+library: ScriptLibrary, 
+/**
+ * Its script.
+ */
+script_id: string, 
+/**
+ * The script's name.
+ */
+script_name: string, 
+/**
+ * The version it runs.
+ */
+script_version_id: string, 
+/**
+ * That version's number.
+ */
+script_version: number, 
+/**
+ * The names of the parameters it gives the script.
+ */
+parameter_names: Array<string>, 
+/**
+ * What sets it off.
+ */
+trigger: RuleTriggerInfo, 
+/**
+ * The devices it runs on, or answers for.
+ */
+target: ApiPolicyTarget, 
+/**
+ * The name of the target's site or tag, or the hostname of its device, which is an endpoint's text.
+ * `null` for the other levels, and for a device that never gave a hostname.
+ */
+target_name: string | null, 
+/**
+ * How long a device is left alone after a job of this rule, in seconds.
+ */
+cooldown_s: number, 
+/**
+ * How many jobs for one device in 24 hours stop the rule when one more is due.
+ */
+cutoff_runs: number, 
+/**
+ * How late it may still start, in seconds.
+ */
+late_limit_s: number, 
+/**
+ * How long a job waits for a device that is offline, in seconds.
+ */
+job_life_s: number, 
+/**
+ * Whether it can be set off.
+ */
+enabled: boolean, 
+/**
+ * Why the server stopped it, or `null`.
+ */
+stop: RuleStop | null, 
+/**
+ * When a schedule is due next, or `null`: it is no schedule, or is not enabled.
+ */
+next_due_ms: number | null, 
+/**
+ * Grows with every change. A save and an enabling name it.
+ */
+revision: number, 
+/**
+ * Who created it.
+ */
+created_by: string, 
+/**
+ * When.
+ */
+created_ms: number, 
+/**
+ * The operator with whose authority it runs: the last who saved or enabled it (`MT-89`).
+ */
+author_operator_id: string, 
+/**
+ * When it last changed.
+ */
+updated_ms: number, };
+
+export type RuleInfo = { 
+/**
+ * The values of its parameters, by name, or `null` for a role that may not read the audit log.
+ */
+parameters: { [key in string]: string } | null, 
+/**
+ * Its identifier.
+ */
+id: string, 
+/**
+ * Its name.
+ */
+name: string, 
+/**
+ * The library of its script.
+ */
+library: ScriptLibrary, 
+/**
+ * Its script.
+ */
+script_id: string, 
+/**
+ * The script's name.
+ */
+script_name: string, 
+/**
+ * The version it runs.
+ */
+script_version_id: string, 
+/**
+ * That version's number.
+ */
+script_version: number, 
+/**
+ * The names of the parameters it gives the script.
+ */
+parameter_names: Array<string>, 
+/**
+ * What sets it off.
+ */
+trigger: RuleTriggerInfo, 
+/**
+ * The devices it runs on, or answers for.
+ */
+target: ApiPolicyTarget, 
+/**
+ * The name of the target's site or tag, or the hostname of its device, which is an endpoint's text.
+ * `null` for the other levels, and for a device that never gave a hostname.
+ */
+target_name: string | null, 
+/**
+ * How long a device is left alone after a job of this rule, in seconds.
+ */
+cooldown_s: number, 
+/**
+ * How many jobs for one device in 24 hours stop the rule when one more is due.
+ */
+cutoff_runs: number, 
+/**
+ * How late it may still start, in seconds.
+ */
+late_limit_s: number, 
+/**
+ * How long a job waits for a device that is offline, in seconds.
+ */
+job_life_s: number, 
+/**
+ * Whether it can be set off.
+ */
+enabled: boolean, 
+/**
+ * Why the server stopped it, or `null`.
+ */
+stop: RuleStop | null, 
+/**
+ * When a schedule is due next, or `null`: it is no schedule, or is not enabled.
+ */
+next_due_ms: number | null, 
+/**
+ * Grows with every change. A save and an enabling name it.
+ */
+revision: number, 
+/**
+ * Who created it.
+ */
+created_by: string, 
+/**
+ * When.
+ */
+created_ms: number, 
+/**
+ * The operator with whose authority it runs: the last who saved or enabled it (`MT-89`).
+ */
+author_operator_id: string, 
+/**
+ * When it last changed.
+ */
+updated_ms: number, };
+
+export type RuleRunTrigger = { "kind": "schedule", 
+/**
+ * The time.
+ */
+scheduled_ms: number, 
+/**
+ * The earliest time it stands for, when earlier ones passed without a run; `null` otherwise.
+ */
+first_missed_ms: number | null, } | { "kind": "enrollment", 
+/**
+ * The device.
+ */
+device_id: string, } | { "kind": "alert", 
+/**
+ * The device it is about.
+ */
+device_id: string, 
+/**
+ * The alert.
+ */
+alert_id: string, };
+
+export type RuleRunState = "pending" | "dispatched" | "missed" | "stopped" | "cancelled";
+
+export type RuleRunInfo = { 
+/**
+ * Its identifier.
+ */
+id: string, 
+/**
+ * The revision of the rule that was set off.
+ */
+rule_revision: number, 
+/**
+ * What set it off.
+ */
+trigger: RuleRunTrigger, 
+/**
+ * Where it stands.
+ */
+state: RuleRunState, 
+/**
+ * When it was recorded.
+ */
+created_ms: number, 
+/**
+ * When it ended, or `null`.
+ */
+closed_ms: number | null, 
+/**
+ * How many devices it considered.
+ */
+devices_considered: number, 
+/**
+ * How many jobs it made.
+ */
+jobs_made: number, 
+/**
+ * How many devices had run the rule too recently (`MT-150`).
+ */
+skipped_cooldown: number, 
+/**
+ * How many devices could not run the script, or had left the target (`MT-148`).
+ */
+skipped_ineligible: number, };
 
 export type PolicyWeakeningPass = "effective" | "locks_ignored" | "global_document";
 

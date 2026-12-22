@@ -188,6 +188,7 @@ function makeJobInfo(overrides: Partial<JobInfo> = {}): JobInfo {
 		id: JOB_LIVE,
 		device_id: DEV_ONLINE,
 		author_operator_id: '00000000-0000-4000-8000-000000000001',
+		rule_id: null,
 		tenant_script_version_id: VERSION_ID,
 		global_script_version_id: null,
 		request_id: '88888888-8888-4888-8888-888888888881',

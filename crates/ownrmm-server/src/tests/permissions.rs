@@ -237,6 +237,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let fixture_assignment = new_id().expect("an assignment id");
         let fixture_alert = new_id().expect("an alert id");
         let fixture_alert_route = new_id().expect("an alert route id");
+        // Disabled, so `POST .../disable` changes nothing and writes no audit entry.
+        let fixture_rule = new_id().expect("a rule id");
         {
             let scope = TenantScope::for_operator(&world.db, &cast.admin.id, &cast.tenant_a)
                 .await
@@ -416,6 +418,36 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             .expect("fixture alert route");
             tx.commit().await.expect("commit fixture alert route");
 
+            // Its version is one of its own, so that the walk's other fixture stays unapproved.
+            let (rule_script, rule_version) = (new_id().expect("a script id"), new_id().expect("a version id"));
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            tx.create_tenant_script(
+                &NewScript {
+                    id: rule_script,
+                    name: "Walk Fixture Rule Script".to_owned(),
+                    description: String::new(),
+                    created_by: cast.admin.id.clone(),
+                    created_ms: now_ms,
+                },
+                &NewScriptVersion {
+                    id: rule_version.clone(),
+                    interpreter: Interpreter::Bash,
+                    body: "echo rule".to_owned(),
+                    parameters: Vec::new(),
+                    os_families: vec![OsFamily::Linux],
+                    timeout_s: 60,
+                    output_cap_bytes: 262_144,
+                    created_by: cast.admin.id.clone(),
+                    created_ms: now_ms,
+                },
+            )
+            .await
+            .expect("fixture rule script");
+            tx.commit().await.expect("commit fixture rule script");
+            world.database.approve_script_version(&rule_version, &cast.admin.id).await;
+            world.database.insert_disabled_rule(&cast.tenant_a, &fixture_rule, &rule_version, &cast.admin.id).await;
+
             let mut ptx = PlatformTx::begin(&world.db).await.expect("ptx");
             ptx.create_global_script(
                 &NewScript {
@@ -456,6 +488,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let family = format!("{{{}}}", crate::policy_api::FAMILY_PARAMETER);
         let alert = format!("{{{}}}", crate::alerts::ALERT_PARAMETER);
         let alert_route = format!("{{{}}}", crate::alert_routes::ROUTE_PARAMETER);
+        let rule = format!("{{{}}}", crate::rules::RULE_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -480,7 +513,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&tag, fixture_tag.as_str())
                     .replace(&family, "defender")
                     .replace(&alert, fixture_alert.as_str())
-                    .replace(&alert_route, fixture_alert_route.as_str());
+                    .replace(&alert_route, fixture_alert_route.as_str())
+                    .replace(&rule, fixture_rule.as_str());
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -496,7 +530,9 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
             // `/policy-assignments/` or `/tags/` carries an unexpected query parameter so the query parser
             // returns `400` after the gate instead of deleting fixtures mid-walk).
             let path = if method == "DELETE"
-                && (path.contains("/policy-assignments/") || path.contains("/tags/") || path.contains("/alert-routes/"))
+                && ["/policy-assignments/", "/tags/", "/alert-routes/", "/rules/"]
+                    .iter()
+                    .any(|part| path.contains(part))
             {
                 format!("{path}?unexpected=1")
             } else {
@@ -2005,7 +2041,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 105] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 113] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2084,6 +2120,14 @@ mod integration {
                 (Verb::Get, "/api/v1/scripts/{script_id}/versions/{version_id}"),
                 (Verb::Put, "/api/v1/scripts/{script_id}/versions/{version_id}/approval"),
                 (Verb::Post, "/api/v1/scripts/{script_id}/archive"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/rules"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/rules"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/rules/{rule_id}"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/rules/{rule_id}"),
+                (Verb::Delete, "/api/v1/tenants/{tenant_id}/rules/{rule_id}"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/enable"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/disable"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/runs"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/ad-hoc"),
@@ -4961,7 +5005,7 @@ mod integration {
             ))
             .await;
 
-            // Assert we actually executed every single one of the 101 non-open routes.
+            // Assert we actually executed every single one of the non-open routes.
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).
@@ -5019,6 +5063,9 @@ mod integration {
         let (unapproved_version, approved_version) =
             Box::pin(walk_script_library_routes(world, cast, admin_account, members, audit, routes, walked_seen)).await;
 
+        Box::pin(walk_rule_routes(world, cast, admin_account, members, &approved_version, audit, routes, walked_seen))
+            .await;
+
         Box::pin(walk_job_routes(
             world,
             cast,
@@ -5032,6 +5079,100 @@ mod integration {
             walked_seen,
         ))
         .await;
+    }
+
+    /// The eight routes of MT-155 with a rule that exists, for every member and every state of the proof.
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_rule_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        version: &Id,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        const ROUTES: [(Verb, &str, &str, Option<&str>); 8] = [
+            (Verb::Get, "GET", "/api/v1/tenants/{tenant_id}/rules", None),
+            (Verb::Post, "POST", "/api/v1/tenants/{tenant_id}/rules", Some("rule.create")),
+            (Verb::Get, "GET", "/api/v1/tenants/{tenant_id}/rules/{rule_id}", None),
+            (Verb::Put, "PUT", "/api/v1/tenants/{tenant_id}/rules/{rule_id}", Some("rule.save")),
+            (Verb::Post, "POST", "/api/v1/tenants/{tenant_id}/rules/{rule_id}/enable", Some("rule.enable")),
+            (Verb::Post, "POST", "/api/v1/tenants/{tenant_id}/rules/{rule_id}/disable", Some("rule.disable")),
+            (Verb::Get, "GET", "/api/v1/tenants/{tenant_id}/rules/{rule_id}/runs", None),
+            (Verb::Delete, "DELETE", "/api/v1/tenants/{tenant_id}/rules/{rule_id}", Some("rule.delete")),
+        ];
+        let rule_body = |name: &str| {
+            serde_json::json!({
+                "name": name, "library": "tenant", "script_version_id": version.as_str(), "parameters": {},
+                "trigger": { "kind": "enrollment" }, "target": { "level": "tenant" }, "cooldown_s": 3_600,
+                "cutoff_runs": 5, "late_limit_s": 86_400, "job_life_s": 86_400, "enabled": true,
+            })
+        };
+        let base = format!("/api/v1/tenants/{}/rules", cast.tenant_a);
+        let (mut made, mut names) = (None::<ownrmm_proto::api::RuleInfo>, 0_u32);
+        for (verb, method, template, action) in ROUTES {
+            let access = routes
+                .iter()
+                .find(|route| route.verb == verb && route.path == template)
+                .unwrap_or_else(|| panic!("missing route {verb:?} {template}"))
+                .access;
+            walked_seen.insert((verb, template));
+            for m in members.iter_mut() {
+                for proof in [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey] {
+                    // A rule that is there for this request, enabled, and its revision.
+                    if made.is_none() {
+                        let admin = world.session(admin_account).await;
+                        names += 1;
+                        let body = rule_body(&format!("walk {names}")).to_string();
+                        let reply = world.call("POST", &base, Some(&admin), Some(&body)).await;
+                        assert_eq!(reply.status, 201, "{}", reply.text());
+                        made = Some(serde_json::from_slice(&reply.body).expect("a rule"));
+                    }
+                    let rule = made.clone().expect("a rule").summary;
+                    let path =
+                        template.replace("{tenant_id}", cast.tenant_a.as_str()).replace("{rule_id}", rule.id.as_str());
+                    let body = match (method, action) {
+                        ("POST", Some("rule.create")) => {
+                            names += 1;
+                            Some(rule_body(&format!("walk {names}")))
+                        }
+                        ("PUT", _) => {
+                            Some(serde_json::json!({ "revision": rule.revision, "rule": rule_body(&rule.name) }))
+                        }
+                        ("POST", Some("rule.enable")) => Some(serde_json::json!({ "revision": rule.revision })),
+                        ("POST", _) => Some(serde_json::json!({})),
+                        _ => None,
+                    }
+                    .map(|body| body.to_string());
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    audit.sync(world, &cast.tenant_a, admin_account).await;
+                    let label = format!("{method} {template} {} {proof:?}", m.account.email);
+                    let nobody = world.call(method, &path, None, body.as_deref()).await;
+                    assert_eq!((nobody.status, error_code(&nobody).as_str()), (401, "unauthenticated"), "{label}");
+                    let reply = world.call(method, &path, Some(&s), body.as_deref()).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty(), "{label}");
+                    match (gate_expect(access, m, proof), action) {
+                        (GateExpect::Allow, None) => {
+                            assert_eq!(reply.status, 200, "{label}: {}", reply.text());
+                            assert!(t.is_empty(), "{label}");
+                        }
+                        (GateExpect::Allow, Some(action)) => {
+                            assert!((200..=204).contains(&reply.status), "{label}: {}", reply.text());
+                            assert_eq!(actions(&t), [action], "{label}");
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()), "{label}");
+                            made = None;
+                        }
+                        (other, _) => {
+                            assert_gate_refusal(&reply, other, &label);
+                            assert!(t.is_empty(), "{label}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn walk_script_library_routes(

@@ -482,8 +482,20 @@
 						<dd class="kv-value">{formatDateTime(job.finished_ms)}</dd>
 					</div>
 					<div class="kv-item">
-						<dt class="kv-label">Author operator</dt>
+						<dt class="kv-label">{job.rule_id ? 'Runs as operator' : 'Author operator'}</dt>
 						<dd class="kv-value"><code>{job.author_operator_id}</code></dd>
+					</div>
+					<div class="kv-item">
+						<dt class="kv-label">Started by</dt>
+						<dd class="kv-value" data-testid="job-origin">
+							{#if job.rule_id}
+								<a href="{resolve('/rules')}?rule={encodeURIComponent(job.rule_id)}">
+									Rule {shortId(job.rule_id)}
+								</a>, by itself
+							{:else}
+								An operator
+							{/if}
+						</dd>
 					</div>
 					<div class="kv-item">
 						<dt class="kv-label">Timeout</dt>

@@ -127,7 +127,7 @@ fn encode_policy_cursor(family: &str, name: &str) -> String {
     b64_encode(format!("{family}:{name}").as_bytes())
 }
 
-fn to_api_target(target: &PolicyTarget) -> ApiPolicyTarget {
+pub(crate) fn to_api_target(target: &PolicyTarget) -> ApiPolicyTarget {
     match target {
         PolicyTarget::Tenant => ApiPolicyTarget::Tenant {},
         PolicyTarget::Site(site_id) => ApiPolicyTarget::Site { site_id: site_id.clone() },
@@ -137,7 +137,7 @@ fn to_api_target(target: &PolicyTarget) -> ApiPolicyTarget {
     }
 }
 
-fn from_api_target(target: &ApiPolicyTarget) -> PolicyTarget {
+pub(crate) fn from_api_target(target: &ApiPolicyTarget) -> PolicyTarget {
     match target {
         ApiPolicyTarget::Tenant {} => PolicyTarget::Tenant,
         ApiPolicyTarget::Site { site_id } => PolicyTarget::Site(site_id.clone()),
@@ -155,7 +155,7 @@ fn ring_str(ring: DeviceRing) -> &'static str {
     }
 }
 
-fn audit_target_fields(target: &PolicyTarget) -> (&'static str, Value) {
+pub(crate) fn audit_target_fields(target: &PolicyTarget) -> (&'static str, Value) {
     match target {
         PolicyTarget::Tenant => ("tenant", Value::Null),
         PolicyTarget::Site(id) => ("site", Value::Str(id.as_str().to_owned())),

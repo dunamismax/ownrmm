@@ -107,6 +107,7 @@ fn job_summary(rec: &JobRecord) -> JobSummary {
         tenant_script_version_id: rec.tenant_script_version.clone(),
         global_script_version_id: rec.global_script_version.clone(),
         request_id: rec.request_id.clone(),
+        rule_id: rec.rule.clone(),
         state: map_job_state(rec.state),
         interpreter: rec.interpreter,
         body_sha256: hex_encode(&rec.body_sha256),

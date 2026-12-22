@@ -116,6 +116,12 @@ export type IsolatedStack = {
 	agentOrigin: string;
 	operator: { email: string; name: string; password: string; totpSecret: string };
 	totp: TotpSequence;
+	/**
+	 * Moves a rule's next slot back by a day, as if the rule had been saved the day before, so that the
+	 * worker finds the slot of the last 24 hours due. It changes the row from outside the server, as the
+	 * database's administrator: the server has no such route, and its clock stays the real one.
+	 */
+	makeScheduleDue: (ruleId: string) => void;
 	stop: () => Promise<void>;
 };
 
@@ -343,6 +349,28 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 			agentOrigin,
 			operator: { ...operator, password, totpSecret },
 			totp: new TotpSequence(totpSecret),
+			makeScheduleDue: (ruleId) => {
+				if (!/^[0-9a-f-]{36}$/.test(ruleId)) throw new Error('not the id of a rule');
+				const moved = spawnSync(
+					'psql',
+					[
+						'-qAt',
+						'-v',
+						'ON_ERROR_STOP=1',
+						'-c',
+						`UPDATE app.rules SET next_due_at = next_due_at - interval '1 day'
+						 WHERE id = '${ruleId}' AND trigger = 'schedule' AND enabled RETURNING id`
+					],
+					{
+						env: cleanEnv({ ...psqlEnv(admin), PGDATABASE: database }),
+						stdio: ['ignore', 'pipe', 'pipe'],
+						encoding: 'utf8'
+					}
+				);
+				if (moved.status !== 0 || moved.stdout.trim() !== ruleId) {
+					throw new Error(`could not make the schedule due: ${moved.stderr}`);
+				}
+			},
 			stop: cleanup
 		};
 	} catch (error) {

@@ -86,6 +86,7 @@ pub mod respond;
 pub mod room;
 pub mod routes;
 pub mod rule_worker;
+pub mod rules;
 pub mod scheduler;
 pub mod serve;
 pub mod session;

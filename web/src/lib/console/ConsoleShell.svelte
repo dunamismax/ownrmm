@@ -26,6 +26,7 @@
 		| '/policies'
 		| '/software'
 		| '/scripts'
+		| '/rules'
 		| '/jobs'
 		| '/sites'
 		| '/operators'
@@ -164,6 +165,13 @@
 							Scripts
 						</a>
 					{/if}
+					<a
+						href={resolve('/rules')}
+						class="nav-link"
+						aria-current={current === '/rules' ? 'page' : undefined}
+					>
+						Rules
+					</a>
 					<a
 						href={resolve('/jobs')}
 						class="nav-link"

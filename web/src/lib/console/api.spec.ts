@@ -802,4 +802,50 @@ describe('ApiClient invariants (P1.8b)', () => {
 		releasePut(jsonResponse(200, samplePolicy));
 		await expect(first).rejects.toBeInstanceOf(RequestCancelledError);
 	});
+
+	it('reads rules and their runs by page, and replays each change of a rule after step-up (MT-155)', async () => {
+		const calls: string[] = [];
+		const refused = new Set<string>();
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const method = init?.method ?? 'GET';
+			const call = `${method} ${String(input)}`;
+			calls.push(typeof init?.body === 'string' ? `${call} ${init.body}` : call);
+			if (method !== 'GET' && !refused.has(call)) {
+				refused.add(call);
+				return jsonResponse(403, { error: 'step_up_required', message: 'Step-up required.' });
+			}
+			return method === 'DELETE'
+				? new Response(null, { status: 204 })
+				: jsonResponse(200, { items: [], next_cursor: null });
+		});
+		const onStepUpRequired = vi.fn(async () => true);
+		const client = new ApiClient({ fetchFn, onStepUpRequired });
+		const rule = { name: 'n' } as Parameters<typeof client.createRule>[1];
+
+		await client.listRules('t1');
+		await client.listRules('t1', 'r1');
+		await client.getRule('t1', 'r1');
+		await client.listRuleRuns('t1', 'r1', '17:o1');
+		expect(onStepUpRequired).not.toHaveBeenCalled();
+		await client.createRule('t1', rule);
+		await client.saveRule('t1', 'r1', { revision: 2, rule });
+		await client.enableRule('t1', 'r1', { revision: 3 });
+		await client.disableRule('t1', 'r1');
+		await client.deleteRule('t1', 'r1');
+		expect(onStepUpRequired).toHaveBeenCalledTimes(5);
+
+		const base = '/api/v1/tenants/t1/rules';
+		const twice = (call: string) => [call, call];
+		expect(calls.map((call) => call.replace(/ \{\}$/, ''))).toEqual([
+			`GET ${base}`,
+			`GET ${base}?after=r1`,
+			`GET ${base}/r1`,
+			`GET ${base}/r1/runs?after=17%3Ao1`,
+			...twice(`POST ${base} {"name":"n"}`),
+			...twice(`PUT ${base}/r1 {"revision":2,"rule":{"name":"n"}}`),
+			...twice(`POST ${base}/r1/enable {"revision":3}`),
+			...twice(`POST ${base}/r1/disable`),
+			...twice(`DELETE ${base}/r1`)
+		]);
+	});
 });

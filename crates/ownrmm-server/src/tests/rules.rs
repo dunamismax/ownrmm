@@ -1,7 +1,8 @@
 //! Rules at work, through the real server (`P2.7b`): TM-15, TM-23, TM-50, TM-53; PR-35, PR-70, PR-139, PR-144,
 //! PR-145; MT-89, MT-95, MT-97, MT-146 to MT-154; AL-45.
 //!
-//! The routes of rules are `P2.7`'s, so a rule is made through `ownrmm_db`, as its author. Everything that
+//! A rule is made through `ownrmm_db`, as its author and at a time of the test's choice; the routes have their
+//! own tests in `rule_routes`. Everything that
 //! takes authority away goes through the routes that exist, and devices speak over real sockets.
 
 use std::collections::BTreeMap;
@@ -38,7 +39,7 @@ const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// The server's own worker does not run within the test, which runs its passes by hand.
-fn by_hand() -> Bounds {
+pub(super) fn by_hand() -> Bounds {
     Bounds {
         rule_sweep_interval: Duration::from_secs(3_600),
         operator_requests: crate::ratelimit::Rule { limit: 100_000, window_ms: 60_000 },
@@ -48,17 +49,17 @@ fn by_hand() -> Bounds {
 }
 
 /// A tenant with a super admin, and an operator who is the author of its rules.
-struct Bench {
-    world: World,
-    admin: Account,
-    admin_s: String,
-    tenant: Id,
-    author: Account,
-    author_s: String,
+pub(super) struct Bench {
+    pub(super) world: World,
+    pub(super) admin: Account,
+    pub(super) admin_s: String,
+    pub(super) tenant: Id,
+    pub(super) author: Account,
+    pub(super) author_s: String,
 }
 
 impl Bench {
-    async fn new(bounds: Bounds) -> Option<Self> {
+    pub(super) async fn new(bounds: Bounds) -> Option<Self> {
         let world = World::start(bounds).await?;
         let admin = world.operator("admin", true).await;
         let admin_s = world.session(&admin).await;
@@ -67,14 +68,14 @@ impl Bench {
         Some(Self { world, admin, admin_s, tenant, author, author_s })
     }
 
-    async fn step_up(&self) {
+    pub(super) async fn step_up(&self) {
         let body = json!({ "totp": self.world.next_code(&self.admin) }).to_string();
         let reply = self.world.call("POST", "/api/v1/session/step-up", Some(&self.admin_s), Some(&body)).await;
         assert_eq!(reply.status, 200, "{}", reply.text());
     }
 
     /// Calls a route as the super admin, who has just confirmed it is them.
-    async fn admin(&self, method: &str, path: &str, body: &serde_json::Value, status: u16) -> Reply {
+    pub(super) async fn admin(&self, method: &str, path: &str, body: &serde_json::Value, status: u16) -> Reply {
         self.step_up().await;
         let reply = self.world.call(method, path, Some(&self.admin_s), Some(&body.to_string())).await;
         assert_eq!(reply.status, status, "{method} {path}: {}", reply.text());
@@ -82,7 +83,7 @@ impl Bench {
     }
 
     /// A script of the tenant's library whose first version is approved for technicians.
-    async fn script(&self, tenant: &Id, name: &str, body: &str) -> CreatedScript {
+    pub(super) async fn script(&self, tenant: &Id, name: &str, body: &str) -> CreatedScript {
         let request = json!({
             "name": name, "description": "", "interpreter": "powershell", "body": body,
             "parameters": [{ "name": "NOTE", "type": "string", "required": false, "secret": false }],
@@ -94,7 +95,7 @@ impl Bench {
         made
     }
 
-    async fn approve(&self, tenant: &Id, script: &CreatedScript, approved: bool) {
+    pub(super) async fn approve(&self, tenant: &Id, script: &CreatedScript, approved: bool) {
         let path =
             format!("/api/v1/tenants/{tenant}/scripts/{}/versions/{}/approval", script.script.id, script.version.id);
         let reply = self
@@ -104,7 +105,7 @@ impl Bench {
         assert!((200..300).contains(&reply.status), "{path}: {} {}", reply.status, reply.text());
     }
 
-    /// Makes an enabled rule of `tenant` as `by`, in the transaction its route will use.
+    /// Makes an enabled rule of `tenant` as `by`, in the transaction its route uses.
     async fn rule(&self, tenant: &Id, by: (&Account, &str), definition: &RuleDefinition, now_ms: u64) -> RuleRecord {
         let token = Token::parse(by.1.split_once('=').expect("a cookie").1).expect("a token");
         let db = &self.world.db;
@@ -118,7 +119,7 @@ impl Bench {
         let outcome = tx.create_rule(&id, definition, true, &by.0.id, now_ms).await.expect("a rule is judged");
         tx.commit().await.expect("commit");
         match outcome {
-            SaveRuleOutcome::Saved(rule) => *rule,
+            SaveRuleOutcome::Saved(rule, _) => *rule,
             other => panic!("the rule was not saved: {other:?}"),
         }
     }
@@ -145,7 +146,7 @@ impl Bench {
         list.alerts.into_iter().filter(|alert| alert.kind == AlertKind::RuleStopped.as_str()).collect()
     }
 
-    async fn jobs(&self, tenant: &Id) -> usize {
+    pub(super) async fn jobs(&self, tenant: &Id) -> usize {
         let path = format!("/api/v1/tenants/{tenant}/jobs");
         let reply = self.world.call("GET", &path, Some(&self.admin_s), None).await;
         assert_eq!(reply.status, 200, "{}", reply.text());
@@ -153,7 +154,7 @@ impl Bench {
         page["items"].as_array().expect("a list").len()
     }
 
-    async fn pass(&self) -> RulePassReport {
+    pub(super) async fn pass(&self) -> RulePassReport {
         run_rule_pass(&self.world.state().0).await
     }
 
@@ -169,7 +170,7 @@ impl Bench {
     }
 }
 
-async fn author(world: &World, admin: &Account, tenant: &Id, name: &str) -> (Account, String) {
+pub(super) async fn author(world: &World, admin: &Account, tenant: &Id, name: &str) -> (Account, String) {
     let account = world.operator(name, false).await;
     world.give(tenant, admin, &account, Role::TenantAdmin).await;
     let session = world.session(&account).await;

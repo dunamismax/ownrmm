@@ -217,7 +217,7 @@ pub(crate) fn validate_version_input(
     serialize_parameters(parameters)
 }
 
-fn check_tenant_audit_fits(tenant_id: &Id, record: &AuditRecord) -> Result<(), Refusal> {
+pub(crate) fn check_tenant_audit_fits(tenant_id: &Id, record: &AuditRecord) -> Result<(), Refusal> {
     let entry = AuditEntry {
         chain: AuditChain::Tenant(tenant_id.clone()),
         seq: u64::try_from(MAX_INT).unwrap_or(u64::MAX),

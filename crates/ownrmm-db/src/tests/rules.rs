@@ -1,5 +1,5 @@
 //! Rules and their occurrences (`P2.7a`, `P2.7b`): TM-15, TM-23, TM-50; PR-81, PR-139, PR-144; MT-89, MT-95, MT-97,
-//! MT-146 to MT-153; AL-45.
+//! MT-146 to MT-156; AL-45.
 //!
 //! Every time a worker judges with is passed in. The sweeps alone read the database's clock, so the fixtures
 //! lie in the past, where whatever is due is due on any day the tests run.
@@ -209,7 +209,7 @@ impl Bench {
 
 fn saved(outcome: SaveRuleOutcome) -> RuleRecord {
     match outcome {
-        SaveRuleOutcome::Saved(rule) => *rule,
+        SaveRuleOutcome::Saved(rule, _) => *rule,
         other => panic!("the rule was not saved: {other:?}"),
     }
 }
@@ -1745,6 +1745,120 @@ fn mt_153_a_cancelled_run_names_no_author_and_a_device_that_left_is_counted() {
         let empty = find("dispatched");
         assert_eq!(string(empty, "devices_considered").as_deref(), Some("1"));
         assert_eq!(string(empty, "skipped_ineligible").as_deref(), Some("1"));
+        bench.end().await;
+    });
+}
+
+/// Whoever writes the setting holds the tenant's row alone, so a run reads it under its own hold (MT-156).
+#[test]
+fn mt_156_signed_script_mode_refuses_a_rule_and_stops_one_that_is_due() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        let rule = bench.create(1, &nightly(), MONDAY).await;
+        bench.record(&rule.id, 100, MONDAY + 2 * HOUR).await;
+        // A tenant without settings is one that nothing can be said about: it is treated as the stricter one.
+        let settings = [
+            "UPDATE app.tenant_settings SET signed_script_mode = true",
+            "UPDATE app.tenant_settings SET signed_script_mode = false",
+            "DELETE FROM app.tenant_settings",
+        ];
+        for (n, statement) in (2..).zip(settings) {
+            must(&mut bench.admin, statement).await;
+            let mut other = nightly();
+            other.name = format!("rule {n}");
+            let outcome = bench.try_create(n, &other, MONDAY).await;
+            if statement.contains("false") {
+                assert!(matches!(outcome, SaveRuleOutcome::Saved(..)), "{outcome:?}");
+            } else {
+                assert_eq!(outcome, SaveRuleOutcome::Refused(RuleRefusal::SignedScripts), "{statement}");
+            }
+        }
+        let dispatched = bench.dispatch(100, 1_000, MONDAY + 2 * HOUR).await;
+        assert_eq!(dispatched, Dispatched::Stopped(RuleStopReason::RefusedByServer));
+        assert_eq!(bench.jobs_of(&rule.id).await, 0);
+        let mut tx = bench.change(&id(ADMIN)).await;
+        let stopped = tx.rule(&rule.id).await.expect("read").expect("the rule");
+        let again = tx
+            .save_rule(&rule.id, stopped.revision, &rule.definition, true, &id(ADMIN), MONDAY + 3 * HOUR)
+            .await
+            .expect("judged");
+        assert_eq!(again, SaveRuleOutcome::Refused(RuleRefusal::SignedScripts));
+        assert!(tx.delete_rule(&rule.id, MONDAY + 3 * HOUR).await.expect("deleted").is_some());
+        tx.commit().await.expect("commit");
+        bench.end().await;
+    });
+}
+
+/// A device that is gone gets no jobs, so a rule for it alone would look right and never run (MT-151, item 4).
+#[test]
+fn mt_151_a_device_that_was_revoked_or_uninstalled_is_no_target() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        let mut one = nightly();
+        one.target = PolicyTarget::Device(bench.device.clone());
+        let made = bench.create(1, &one, MONDAY).await;
+        for column in ["revoked_at", "agent_removed_at"] {
+            must(&mut bench.admin, &format!("UPDATE app.devices SET {column} = now()")).await;
+            let mut tx = bench.change(&id(ADMIN)).await;
+            let refused = tx.save_rule(&made.id, 1, &one, true, &id(ADMIN), MONDAY).await.expect("judged");
+            assert_eq!(refused, SaveRuleOutcome::Refused(RuleRefusal::Target), "{column}");
+            tx.rollback().await;
+            must(&mut bench.admin, &format!("UPDATE app.devices SET {column} = NULL")).await;
+        }
+        bench.save(&made, true, &id(ADMIN), MONDAY).await;
+        bench.end().await;
+    });
+}
+
+/// MT-155: pages end where the next begins, and nothing of another tenant is in them.
+#[test]
+fn mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order() {
+    run(async {
+        let Some(bench) = Bench::new().await else { return };
+        let mut tx = bench.tx().await;
+        let (before, _) = tx.list_rules(None, 100).await.expect("a page");
+        tx.rollback().await;
+        let mut weekly = nightly();
+        weekly.name = "~ the last".to_owned();
+        let rule = bench.create(1, &weekly, MONDAY).await;
+        for day in 0..3 {
+            let slot = MONDAY + u64::from(day) * DAY + 2 * HOUR;
+            bench.record(&rule.id, 100 + day, slot).await;
+        }
+
+        let mut tx = bench.tx().await;
+        let (mut all, mut after) = (Vec::new(), None::<String>);
+        loop {
+            let (page, more) = tx.list_rules(after.as_deref(), 1).await.expect("a page");
+            after = page.last().map(|rule| rule.definition.name.clone());
+            all.extend(page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(all.len(), before.len() + 1);
+        assert_eq!(all.last(), Some(&bench.rule(&rule.id).await));
+        assert!(all.windows(2).all(|pair| pair[0].definition.name < pair[1].definition.name));
+        let ids: Vec<Id> = all.iter().map(|rule| rule.id.clone()).collect();
+        let names = tx.rule_names(&ids).await.expect("names");
+        assert_eq!(names.keys().cloned().collect::<std::collections::BTreeSet<_>>(), ids.into_iter().collect());
+
+        let (first, more) = tx.list_rule_runs(&rule.id, None, 2).await.expect("a page").expect("the rule");
+        assert_eq!((first.len(), more), (2, true));
+        let last = first.last().expect("a run");
+        let (second, more) =
+            tx.list_rule_runs(&rule.id, Some((last.created_ms, &last.id)), 2).await.expect("a page").expect("the rule");
+        assert_eq!((second.len(), more), (1, false));
+        let runs: Vec<Id> = first.iter().chain(&second).map(|run| run.id.clone()).collect();
+        assert_eq!(runs, [new_id(102), new_id(101), new_id(100)]);
+        tx.rollback().await;
+
+        let mut tx = begin(&bench.db, &id(&fixture_id(2, 1))).await;
+        assert!(tx.list_rule_runs(&rule.id, None, 2).await.expect("a page").is_none());
+        assert!(tx.rule_names(std::slice::from_ref(&rule.id)).await.expect("names").is_empty());
+        let (theirs, _) = tx.list_rules(None, 100).await.expect("a page");
+        assert!(theirs.iter().all(|theirs| theirs.id != rule.id && all.iter().all(|ours| ours.id != theirs.id)));
+        tx.rollback().await;
         bench.end().await;
     });
 }

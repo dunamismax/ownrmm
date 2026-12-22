@@ -610,7 +610,13 @@
 										</a>
 									</th>
 									<td>{deviceNameOf(job.device_id)}</td>
-									<td>{jobSourceLabel(job)}</td>
+									<td>
+										{jobSourceLabel(job)}
+										{#if job.rule_id}
+											·
+											<a href="{resolve('/rules')}?rule={encodeURIComponent(job.rule_id)}">Rule</a>
+										{/if}
+									</td>
 									<td>{interpreterLabel(job.interpreter)}</td>
 									<td><span class={badgeClass(st.tone)}>{st.label}</span></td>
 									<td class="numeric">{job.exit_code ?? '—'}</td>

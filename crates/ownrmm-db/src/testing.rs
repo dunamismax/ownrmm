@@ -360,6 +360,77 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Approves a tenant's script version for technicians without the route, and so without an audit entry.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn approve_script_version(
+        &self,
+        version: &ownrmm_proto::encoding::Id,
+        operator: &ownrmm_proto::encoding::Id,
+    ) {
+        let statement = format!(
+            "UPDATE app.tenant_script_versions
+                 SET approved_for_technicians = true, approved_by = '{}', approved_at = now() WHERE id = '{}'",
+            operator.as_str(),
+            version.as_str()
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Makes a disabled rule for enrollments of the whole tenant without the route, and so without an audit
+    /// entry.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn insert_disabled_rule(
+        &self,
+        tenant: &ownrmm_proto::encoding::Id,
+        rule: &ownrmm_proto::encoding::Id,
+        version: &ownrmm_proto::encoding::Id,
+        operator: &ownrmm_proto::encoding::Id,
+    ) {
+        let statement = format!(
+            "INSERT INTO app.rules
+                 (id, tenant_id, name, tenant_script_version_id, trigger, level, cooldown_s, cutoff_runs, late_limit_s,
+                  job_life_s, enabled, created_by, created_at, author_operator_id, updated_at)
+             VALUES ('{rule}', '{tenant}', 'fixture', '{version}', 'enrollment', 'tenant', 3600, 5, 86400, 3600, false,
+                     '{operator}', now(), '{operator}', now())",
+            rule = rule.as_str(),
+            tenant = tenant.as_str(),
+            version = version.as_str(),
+            operator = operator.as_str(),
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Moves a daily schedule's next slot back by a day, as if it had been saved the day before: the worker
+    /// finds the slot of the last 24 hours due.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn make_schedule_due(&self, rule: &ownrmm_proto::encoding::Id) {
+        let statement = format!(
+            "UPDATE app.rules SET next_due_at = next_due_at - interval '1 day' WHERE id = '{}' AND trigger = 'schedule'",
+            rule.as_str()
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Puts a tenant in signed-script mode, which nothing in the program does before `P4.6` (MT-156).
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn sign_scripts_only(&self, tenant: &ownrmm_proto::encoding::Id) {
+        let statement =
+            format!("UPDATE app.tenant_settings SET signed_script_mode = true WHERE tenant_id = '{}'", tenant.as_str());
+        self.change_one_row(statement).await;
+    }
+
     /// Takes `super_admin` from an operator and leaves their sessions as they are: one `UPDATE` of the
     /// operator's row, which waits for whoever holds it. The route of OA-22 never leaves an operator so:
     /// it ends their sessions in the same transaction, and a request of theirs that is in flight is then

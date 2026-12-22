@@ -12,9 +12,10 @@ use ownrmm_db::{
     ALERT_DELIVERIES_PAGE, ALERT_DELIVERIES_PAGE_MAX, ALERT_ROUTES_PAGE, ALERT_ROUTES_PER_TENANT, ALERTS_PAGE_MAX,
     COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
     ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
-    JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, SCRIPT_VERSIONS_PAGE,
-    SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE,
-    TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE, UNINSTALL_HISTORY_PAGE_MAX,
+    JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE,
+    RULE_RUNS_PAGE_MAX, RULES_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE,
+    SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE,
+    UNINSTALL_HISTORY_PAGE_MAX,
 };
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_proto::api::{
@@ -498,6 +499,12 @@ pub struct Bounds {
     pub alert_routes_per_tenant: u32,
     /// Default and maximum alert routes per page of `GET /api/v1/tenants/{tenant_id}/alert-routes` (`AL-35`: 100).
     pub alert_routes_page: u32,
+    /// Default and maximum rules per page of `GET /api/v1/tenants/{tenant_id}/rules` (`MT-155`: 100).
+    pub rules_page: u32,
+    /// Default occurrences per page of `GET /api/v1/tenants/{tenant_id}/rules/{rule_id}/runs` (`MT-155`: 50).
+    pub rule_runs_page: u32,
+    /// Maximum occurrences per page of the same (`MT-155`: 200).
+    pub rule_runs_page_max: u32,
     /// Default alert deliveries per page of `GET /api/v1/tenants/{tenant_id}/alerts/{alert_id}/deliveries` (`AL-35`: 50).
     pub alert_deliveries_page: u32,
     /// Maximum alert deliveries per page (`AL-35`: 200).
@@ -723,6 +730,9 @@ impl Default for Bounds {
             outbound_test_send_concurrency: DEFAULT_OUTBOUND_TEST_SEND_CONCURRENCY,
             alert_routes_per_tenant: ALERT_ROUTES_PER_TENANT,
             alert_routes_page: ALERT_ROUTES_PAGE,
+            rules_page: RULES_PAGE,
+            rule_runs_page: RULE_RUNS_PAGE,
+            rule_runs_page_max: RULE_RUNS_PAGE_MAX,
             alert_deliveries_page: ALERT_DELIVERIES_PAGE,
             alert_deliveries_page_max: ALERT_DELIVERIES_PAGE_MAX,
             uninstall_history_page: UNINSTALL_HISTORY_PAGE,
@@ -1331,6 +1341,7 @@ mod tests {
             ),
             (100, 100, 50, 200)
         );
+        assert_eq!((bounds.rules_page, bounds.rule_runs_page, bounds.rule_runs_page_max), (100, 50, 200));
         assert_eq!(bounds.stale_monitor_sweep_interval, Duration::from_secs(30));
         assert_eq!(bounds.stale_monitor_batch_limit, 100);
         assert_eq!(bounds.stale_monitor_max_batches_per_pass, 25);
