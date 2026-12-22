@@ -170,7 +170,7 @@ impl Held {
     }
 
     /// Whether multiple rows at `place` must be locked in ascending order of identifier (MT-95, "Rows of
-    /// one kind"). Operators, platform rows at place 7, devices, and global library rows at place 13 are
+    /// one kind"). Operators, platform rows at place 7, tenants, devices, and global library rows at place 13 are
     /// always ordered — devices because `x_presence_flush` holds no tenant row, and global library rows
     /// because no tenant's row serializes them. Tenant-owned places 10, 12 and 13 are ordered unless the
     /// tenant's row is held exclusively.
@@ -179,6 +179,7 @@ impl Held {
             Place::Operator
             | Place::SaViewUse
             | Place::GlobalPolicy
+            | Place::Tenant
             | Place::Device
             | Place::GlobalScript
             | Place::GlobalScriptVersion => true,
@@ -350,6 +351,17 @@ impl Held {
             return Err(out_of_order("an insert cannot follow a lock on an audit chain head"));
         }
         Ok(())
+    }
+
+    /// Where the record stands, for a transaction that sets a savepoint.
+    pub(crate) fn mark(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Takes back the notes of the locks taken since [`Held::mark`]: the transaction went back to its
+    /// savepoint, which gave them up (MT-99).
+    pub(crate) fn rewind(&mut self, mark: usize) {
+        self.rows.truncate(mark);
     }
 
     /// Takes back the note of a lock that the statement did not get: one that asked without waiting and

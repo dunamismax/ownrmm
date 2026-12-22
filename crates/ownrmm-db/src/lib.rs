@@ -40,6 +40,7 @@ mod rules;
 mod scope;
 mod tenants;
 mod uninstall;
+mod withdrawal;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
@@ -136,6 +137,7 @@ pub use uninstall::{
     ConfirmUninstallInput, ConfirmUninstallOutcome, RequestUninstallOutcome, UNINSTALL_HISTORY_PAGE,
     UNINSTALL_HISTORY_PAGE_MAX, UninstallHistoryFilter,
 };
+pub use withdrawal::{OwedCancel, WithdrawnJobs};
 
 /// The most connections the server's pool may hold: the host gives the web role 12, and the server keeps one
 /// more outside the pool to `LISTEN` (MT-23, Q-15).

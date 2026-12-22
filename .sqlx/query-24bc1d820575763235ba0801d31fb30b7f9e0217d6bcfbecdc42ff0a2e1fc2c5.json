@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT true AS \"of_script!\" FROM app.tenant_script_versions\n                   WHERE tenant_id = $1 AND script_id = $2 AND id = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "of_script!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "24bc1d820575763235ba0801d31fb30b7f9e0217d6bcfbecdc42ff0a2e1fc2c5"
+}

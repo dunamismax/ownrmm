@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH waiting AS MATERIALIZED (\n                   SELECT j.id, j.state,\n                          greatest(j.created_at, 'epoch'::timestamptz + $5::bigint * interval '1 millisecond') AS at\n                   FROM app.jobs AS j\n                   WHERE j.tenant_id = $1 AND j.global_script_version_id = $2 AND j.device_id = ANY($3)\n                     AND j.state IN ('queued', 'sent', 'acknowledged') AND j.start_nonce_sha256 IS NULL\n                     AND j.started_at IS NULL AND j.cancelled_at IS NULL AND j.result_received_at IS NULL\n                     AND j.output_kept_bytes = 0\n                   ORDER BY j.id\n                   LIMIT $6\n                   FOR NO KEY UPDATE OF j SKIP LOCKED\n               )\n               UPDATE app.jobs AS j\n               SET state = 'cancelled', cancelled_by = $4, cancelled_at = waiting.at, finished_at = waiting.at,\n                   cancel_resolved_at = CASE WHEN waiting.state = 'queued' THEN waiting.at END,\n                   secret_env_sealed = NULL, secret_key_version = NULL, lease_until = NULL\n               FROM waiting\n               WHERE j.tenant_id = $1 AND j.id = waiting.id\n               RETURNING j.id, j.device_id, waiting.state <> 'queued' AS \"offered!\",\n                         (extract(epoch FROM j.expires_at) * 1000)::bigint AS \"expires_ms!\",\n                         j.output_kept_bytes AS received",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "offered!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "received",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_kept_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "63b992d017cd102e01e09df9736adc74aaa3abf9f53b0753280fb9d252857e37"
+}

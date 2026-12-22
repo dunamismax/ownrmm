@@ -23,8 +23,8 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
-    AuditRecord, ErrorKind, Hold, NewScript, NewScriptVersion, PlatformTx, Role, ScriptApprovalResult, ScriptRecord,
-    ScriptVersionRecord,
+    ApprovalChange, AuditRecord, ErrorKind, Hold, NewScript, NewScriptVersion, OwedCancel, PlatformTx, Role,
+    ScriptApprovalResult, ScriptRecord, ScriptVersionRecord,
 };
 use ownrmm_proto::api::{
     CreateScriptRequest, CreateScriptVersionRequest, CreatedScript, EmptyRequest, Interpreter, OsFamily, Page,
@@ -34,7 +34,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::channel::{Framed, ServerFrame};
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode, hex_encode};
-use ownrmm_proto::job::{FullOffer, JobOffer, Script};
+use ownrmm_proto::job::{FullOffer, JobOffer, JobRef, Reminder, Script};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES};
 
@@ -248,19 +248,54 @@ fn approval_audit_record(
     target_kind: &str,
     actor: Id,
     now_ms: u64,
-    version: &ScriptVersionRecord,
-) -> AuditRecord {
-    AuditRecord {
+    change: &ApprovalChange,
+) -> Result<AuditRecord, Refusal> {
+    let version = &change.version;
+    let mut detail = BTreeMap::from([
+        ("approved_for_technicians".to_owned(), Value::Bool(version.approved_for_technicians)),
+        ("body_sha256".to_owned(), Value::Str(hex_encode(&version.body_sha256))),
+        ("script_id".to_owned(), Value::Str(version.script_id.as_str().to_owned())),
+        ("version".to_owned(), Value::Int(i64::from(version.version))),
+    ]);
+    if !version.approved_for_technicians {
+        // MT-99, item 11: the withdrawal's one entry stands for every cancel it made.
+        let cancelled = i64::try_from(change.jobs.cancelled).map_err(|_| Refusal::Internal)?;
+        detail.insert("jobs_cancelled".to_owned(), Value::Int(cancelled));
+    }
+    Ok(AuditRecord {
         time_ms: now_ms,
         actor: AuditActor::Operator(actor),
         action: action.to_owned(),
         target: Some((target_kind.to_owned(), Some(version.id.clone()))),
-        detail: BTreeMap::from([
-            ("approved_for_technicians".to_owned(), Value::Bool(version.approved_for_technicians)),
-            ("body_sha256".to_owned(), Value::Str(hex_encode(&version.body_sha256))),
-            ("script_id".to_owned(), Value::Str(version.script_id.as_str().to_owned())),
-            ("version".to_owned(), Value::Int(i64::from(version.version))),
-        ]),
+        detail,
+    })
+}
+
+/// What follows once a withdrawal has committed, for the commit's own task: it waits for nothing.
+///
+/// A technician may no longer read the output of the version's jobs (MT-88, MT-112). Every other stream of
+/// one looks again, since its job may have ended. A device that had been offered a cancelled job is told, if it
+/// is connected, with the job's reminder after it (PR-156, item 4), and has a free slot (PR-145).
+fn after_withdrawal(state: &Shared, library: ScriptLibrary, change: &ApprovalChange) -> impl FnOnce() + Send + use<> {
+    let withdrawn = change.changed && !change.version.approved_for_technicians;
+    let (output_hub, channels) = (state.output_hub.clone(), state.channels.clone());
+    let (version, owed) = (change.version.id.clone(), change.jobs.owed.clone());
+    move || {
+        if !withdrawn {
+            return;
+        }
+        output_hub.revoke_script_version_technicians(library, &version, StreamRevocation::PermissionDenied);
+        output_hub.notify_script_version_jobs_ended(library, &version);
+        for device in owed.chunk_by(|one, next| one.device == next.device) {
+            for OwedCancel { device, job, expires_ms, received } in device {
+                let _ = channels.send_frame(device, ServerFrame::JobCancel(JobRef { job_id: job.clone() }));
+                let reminder = Reminder { job_id: job.clone(), expires_ms: *expires_ms, received: *received };
+                let _ = channels.send_frame(device, ServerFrame::JobOffer(JobOffer::Reminder(reminder)));
+            }
+            if let Some(owed) = device.first() {
+                let _ = channels.wake_device(&owed.device);
+            }
+        }
     }
 }
 
@@ -638,8 +673,8 @@ async fn try_archive(
 ///
 /// Approving a version of an archived script is refused with `409 conflict`, while withdrawing approval
 /// remains allowed so admins can cut off technician read/output access on historical versions. Repeating the
-/// existing approval state returns `200` with zero audit entries (MT-72). Withdrawing approval does not
-/// cancel jobs already created (Q-88).
+/// existing approval state returns `200` with zero audit entries (MT-72). Withdrawing approval also cancels
+/// every job made from the version that has no start grant yet, in the same transaction (MT-99, Q-88).
 pub async fn set_approval(
     State(state): State<AppState>,
     Extension(granted): Extension<Granted>,
@@ -685,22 +720,9 @@ async fn try_set_approval(
         } else {
             "tenant_script_version.unapprove"
         };
-        change.tx.audit(approval_audit_record(action, "tenant_script_version", actor, now_ms, &approval.version));
+        change.tx.audit(approval_audit_record(action, "tenant_script_version", actor, now_ms, &approval)?);
     }
-    let withdraw_tech = approval.changed && !request.approved_for_technicians;
-    let output_hub = state.output_hub.clone();
-    let version_for_streams = approval.version.id.clone();
-    change
-        .commit_then(state, move || {
-            if withdraw_tech {
-                output_hub.revoke_script_version_technicians(
-                    ScriptLibrary::Tenant,
-                    &version_for_streams,
-                    StreamRevocation::PermissionDenied,
-                );
-            }
-        })
-        .await?;
+    change.commit_then(state, after_withdrawal(state, ScriptLibrary::Tenant, &approval)).await?;
     let info = script_version_info(ScriptLibrary::Tenant, approval.version)?;
     Ok(respond::body(StatusCode::OK, &info))
 }
@@ -1050,7 +1072,8 @@ async fn try_global_show_version(
 
 /// `PUT /api/v1/scripts/{script_id}/versions/{version_id}/approval`: approves or withdraws technician
 /// approval on a version of the global library (`Action::EditGlobalLibraryAndPolicy`, `super_admin` alone,
-/// step-up always, MT-45, MT-70, MT-71, MT-72, MT-95, MT-99).
+/// step-up always, MT-45, MT-70, MT-71, MT-72, MT-95, MT-99). Withdrawing it also cancels every job made from
+/// the version that has no start grant yet, in every tenant and in the same transaction (MT-99, item 10).
 pub async fn global_set_approval(
     State(state): State<AppState>,
     Extension(granted): Extension<Granted>,
@@ -1096,22 +1119,9 @@ async fn try_global_set_approval(
         } else {
             "global_script_version.unapprove"
         };
-        change.tx.audit(approval_audit_record(action, "global_script_version", actor, now_ms, &approval.version));
+        change.tx.audit(approval_audit_record(action, "global_script_version", actor, now_ms, &approval)?);
     }
-    let withdraw_tech = approval.changed && !request.approved_for_technicians;
-    let output_hub = state.output_hub.clone();
-    let version_for_streams = approval.version.id.clone();
-    change
-        .commit_then(state, move || {
-            if withdraw_tech {
-                output_hub.revoke_script_version_technicians(
-                    ScriptLibrary::Global,
-                    &version_for_streams,
-                    StreamRevocation::PermissionDenied,
-                );
-            }
-        })
-        .await?;
+    change.commit_then(state, after_withdrawal(state, ScriptLibrary::Global, &approval)).await?;
     let info = script_version_info(ScriptLibrary::Global, approval.version)?;
     Ok(respond::body(StatusCode::OK, &info))
 }

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                           SELECT 1\n                           FROM app.jobs AS j\n                           WHERE j.tenant_id = $1 AND j.tenant_script_version_id = $2\n                             AND j.state IN ('queued', 'sent', 'acknowledged') AND j.start_nonce_sha256 IS NULL\n                             AND j.started_at IS NULL AND j.cancelled_at IS NULL AND j.result_received_at IS NULL\n                             AND j.output_kept_bytes = 0\n                       ) AS \"waits!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "waits!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8a75994095c664902d63ce7a6f87b3e36cd7e3398f1f828fd7d96183b39bda12"
+}

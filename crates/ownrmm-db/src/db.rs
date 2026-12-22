@@ -264,6 +264,7 @@ impl Db {
                 AND to_regclass('app.rule_occurrences') IS NOT NULL
                 AND to_regprocedure('app.x_due_schedules(integer)') IS NOT NULL
                 AND to_regprocedure('app.x_due_rule_occurrences(integer)') IS NOT NULL
+                AND to_regprocedure('app.x_waiting_job_tenants(uuid)') IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute a
                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid

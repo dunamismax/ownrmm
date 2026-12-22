@@ -252,8 +252,8 @@ pub struct Bounds {
     /// How many password hashes are computed at once. Each takes `password_params.memory_kib` of memory.
     pub password_checks_at_once: usize,
     /// How long a request waits for its operator's turn before it is answered `503` (MT-95, "A turn before
-    /// a connection"). It is the host's limit on a statement, which is what the same wait was given at the
-    /// operator's row before there were turns.
+    /// a connection"). It is the host's limit on a statement and five seconds more, so that a change ahead
+    /// that is slow in one statement is ended before this wait runs out (Q-82).
     pub turn_wait: Duration,
     /// The most requests that wait for one operator's turn, not counting the one that holds it. One more
     /// is answered `429`.
@@ -615,7 +615,7 @@ impl Default for Bounds {
             step_up_window: Duration::from_secs(5 * 60),
             password_params: PASSWORD_PARAMS,
             password_checks_at_once: 2,
-            turn_wait: Duration::from_secs(30),
+            turn_wait: Duration::from_secs(35),
             // More than twice the sign-ins that may name one account in a window: a limit's window allows
             // its number at the end of one window and again at the start of the next.
             turn_waiting_per_operator: 24,
@@ -1420,7 +1420,15 @@ mod tests {
     fn mt_95_the_bounds_of_a_turn_are_the_documented_ones_and_stand_in_their_relations() {
         let bounds = Bounds::default();
         // `docs/security.md`, section 6; MT-95, "Bounded, and what is answered at each bound".
-        assert_eq!(bounds.turn_wait, Duration::from_secs(30));
+        assert_eq!(bounds.turn_wait, Duration::from_secs(35));
+        // Longer than the limit the host puts on a statement, by more than the database is late in ending one
+        // (0.15 seconds, measured): one slow change ahead never costs a request its turn (Q-82).
+        let limit = include_str!("../../ownrmm-db/provision/cluster.sql")
+            .lines()
+            .find_map(|line| line.split_once("SET statement_timeout = '")?.1.strip_suffix("s';")?.parse().ok())
+            .map(Duration::from_secs)
+            .expect("the web role's statement limit");
+        assert!(bounds.turn_wait >= limit + Duration::from_secs(5), "{:?} against {limit:?}", bounds.turn_wait);
         assert_eq!((bounds.turn_waiting_per_operator, bounds.turn_waiting), (24, 128));
         // A limit's window allows its number at the end of one window and again at the start of the next,
         // so twice the account's limit can name one operator within seconds. They must not fill that

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "RELEASE SAVEPOINT withdrawal",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "85a85c182eb44fbeb9dc697eb3c7853fb4493fe0ad54bbfa372fbd4b68129b60"
+}

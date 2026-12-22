@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.12`)
+
+- [x] **P1.12 · Cancel waiting jobs, and outlast a slow change** · Track P, D, S · Depends on: P1.11 (closed)
+  - Spec: MT-95, MT-99; PR-156; [Q-82 and Q-88](decisions.md). Touches: the script withdrawal, `Bounds::turn_wait`, `docs/security.md`.
+  - [x] MT-99 says, before the code, that withdrawing a version's approval also cancels every job made from it that has no start grant yet, those a rule made included. It happens in the withdrawal's own transaction, in MT-95's lock order, with the withdrawing operator recorded as the one who asked. A job that already has its grant is not touched.
+    Evidence: MT-99 (11 items), MT-157 and PR-156, item 10, were written first and read by a fresh-context reader (`Q-87`), whose corrections are logged in the tenancy spec. The main one: the draft gave up while a rule was still making jobs. Built in `crates/ownrmm-db/src/withdrawal.rs`, with migration `0019`.
+  - [x] Tests cover an offline device's waiting job, a job granted at the same moment, more waiting jobs than one batch, a script of the global library used in several tenants, and a failed audit write that leaves both the approval and the jobs as they were.
+    Evidence: eleven tests in `crates/ownrmm-db/src/tests/withdrawal.rs`, and `mt_99_pr_156_a_withdrawn_approval_cancels_an_offered_job_on_the_wire_and_leaves_a_granted_one` on real sockets with a connected agent, for both libraries. 3,603 jobs on 1,201 devices were cancelled in 76 to 226 ms (Mac, debug build). With the second look taken out, four of the tests fail.
+  - [x] The wait for an operator's turn is 35 seconds, longer than the statement limit of 30. The Q-82 measurement is run again: behind one slow change, a sign-out asked in the same moment succeeds.
+    Evidence: at a tenth of the host's limits, a sign-out asked in the same moment as a slow change was answered `204` after 3.00 s, where it had been `503`. A test holds the 35 seconds to the statement limit in `provision/cluster.sql` and five more.
+  - Not deployed.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P1.11`)
+
+**2026-12-22 · Track S, A, D · Closed `P1.11 · Tell a revoked agent every time`.**
+
+- The race was an agent bug, not a lost frame. macOS refuses a socket timeout on a connection that is closed both ways, and the agent reported a network error with `4403` unread. It now reads what has arrived first. The server also waits up to 5 seconds for the agent's answer before it drops the socket. The final code passed 100 of 100 runs under load, where the old code failed 27 of 60.
+- While a script runs, the agent's own wait before it reconnects is at most 60 seconds (`PR-195`, `Q-124`), so a revoked agent whose `4403` was lost stops its script sooner. The independent reader's main finding: shortened waits would have doubled the normal ones sooner, so they no longer move the ceiling. `4401` and `unsupported_protocol` keep their longer waits, as documented exceptions.
+- `P6.1` measures the cost: more attempts in an outage, and the limit of 600 a minute for one address, which about 450 agents that all run a script would reach. The limit is unchanged.
+- `tm_56` counts only its own database's locks, so it passes beside another server on the cluster.
+- Gate: `cargo test --workspace --locked` on a cluster with the locale `C` gave 1,078 passed, 0 failed, 7 ignored. Clippy, formatting, the workspace rules, `sqlx-prepare.sh --check` and `check-windows-agent.sh` pass. It ran with the uncommitted work of `P1.14` in the tree, which changes no Rust. Nothing ran on a Windows lab machine. Not deployed (`Deploy: N/A`): the live server is still on `9476869`. **Next:** `P1.14`, then `P1.12` and `P3.1b`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.13`)
 
 - [x] **P1.13 · Open a device link in any tenant** · Track W · Depends on: none

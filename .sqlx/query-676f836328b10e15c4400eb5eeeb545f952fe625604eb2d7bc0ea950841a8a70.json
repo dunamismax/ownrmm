@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT approved_for_technicians FROM app.global_script_versions WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approved_for_technicians",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "global_script_versions",
+            "name": "approved_for_technicians"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "676f836328b10e15c4400eb5eeeb545f952fe625604eb2d7bc0ea950841a8a70"
+}

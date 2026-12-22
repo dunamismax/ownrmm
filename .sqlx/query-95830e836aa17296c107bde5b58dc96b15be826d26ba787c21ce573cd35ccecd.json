@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.tenant_script_versions\n                     SET approved_for_technicians = false, approved_by = NULL, approved_at = NULL\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "95830e836aa17296c107bde5b58dc96b15be826d26ba787c21ce573cd35ccecd"
+}

@@ -34,6 +34,8 @@ pub use recovery::{
 };
 pub use setup::{NewSetupToken, SetupRefusal, SetupToken, judge_setup_token, setup_token_by_hash};
 
+use std::collections::BTreeMap;
+
 use ownrmm_proto::audit::{AuditChain, StoredEntry};
 use ownrmm_proto::encoding::Id;
 use sqlx::types::Uuid;
@@ -45,6 +47,7 @@ use crate::convert;
 use crate::credentials::{PasswordHash, Sealed};
 use crate::db::{Db, RolledBack};
 use crate::error::{Error, ErrorKind};
+use crate::withdrawal::set_tenant;
 
 /// A person who signs in (MT-5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +303,8 @@ pub fn bootstrap_blocking(url: &str, first: &FirstOperator) -> Result<bool, Erro
 pub struct PlatformTx {
     pub(crate) tx: Transaction<'static, Postgres>,
     audit: Vec<AuditRecord>,
+    /// The entries for the chains of tenants, from the one change that works in several (MT-99, item 10).
+    tenant_audit: BTreeMap<Uuid, Vec<AuditRecord>>,
     /// The row locks this transaction holds, in the order of MT-95.
     pub(crate) held: Held,
 }
@@ -315,13 +320,17 @@ fn operator_from(id: Uuid, email: String, display_name: String, is_super_admin: 
 }
 
 impl PlatformTx {
+    fn of(tx: Transaction<'static, Postgres>) -> Self {
+        Self { tx, audit: Vec::new(), tenant_audit: BTreeMap::new(), held: Held::default() }
+    }
+
     /// Begins a transaction that sets no tenant: it sees no row of any tenant-owned table (MT-28).
     ///
     /// # Errors
     ///
     /// A database error.
     pub async fn begin(db: &Db) -> Result<Self, Error> {
-        Ok(Self { tx: db.pool.begin().await?, audit: Vec::new(), held: Held::default() })
+        Ok(Self::of(db.pool.begin().await?))
     }
 
     /// Begins a transaction that only reads, on one snapshot (`REPEATABLE READ`, read only): everything it
@@ -333,7 +342,7 @@ impl PlatformTx {
     /// A database error.
     pub async fn begin_read(db: &Db) -> Result<Self, Error> {
         let tx = db.pool.begin_with(authority::BEGIN_READ).await?;
-        Ok(Self { tx, audit: Vec::new(), held: Held::default() })
+        Ok(Self::of(tx))
     }
 
     /// Locks the rows of whoever is acting, the operator's and then the session's, and reads both under
@@ -473,14 +482,22 @@ impl PlatformTx {
         audit::lock_platform_head(&mut self.tx).await.map(|_| ())
     }
 
-    /// Locks the platform's audit chain head only if this transaction has at least one audit entry queued,
-    /// matching [`crate::TenantTx::lock_audit_chains`] (MT-95, MT-105). A transaction with nothing to record
+    /// Locks the heads of the audit chains this transaction will append to, the tenants' in ascending order
+    /// before the platform's (MT-47), matching [`crate::TenantTx::lock_audit_chains`] (MT-95, MT-105). A transaction with nothing to record
     /// locks nothing.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] when a lock below place 15 is already held, or a database error.
     pub async fn lock_pending_audit_chain(&mut self) -> Result<(), Error> {
+        if !self.tenant_audit.is_empty() {
+            self.held.take(Place::TenantHead, ONE, Hold::Exclusive)?;
+            for tenant in self.tenant_audit.keys() {
+                set_tenant(&mut self.tx, Some(*tenant)).await?;
+                audit::lock_tenant_head(&mut self.tx, *tenant).await?;
+            }
+            set_tenant(&mut self.tx, None).await?;
+        }
         if self.audit.is_empty() {
             return Ok(());
         }
@@ -501,6 +518,11 @@ impl PlatformTx {
         self.audit.push(record);
     }
 
+    /// Records an event in one tenant's chain, for the one change that works in several (MT-46, MT-99).
+    pub(crate) fn audit_in_tenant(&mut self, tenant: Uuid, record: AuditRecord) {
+        self.tenant_audit.entry(tenant).or_default().push(record);
+    }
+
     /// Writes the audit entries and commits. Appending is the last step before the commit (MT-47).
     ///
     /// # Errors
@@ -508,6 +530,14 @@ impl PlatformTx {
     /// [`ErrorKind::Audit`] when an entry has no canonical form, or a database error. In every case nothing
     /// of the transaction is kept.
     pub async fn commit(mut self) -> Result<(), Error> {
+        if !self.tenant_audit.is_empty() {
+            self.held.take(Place::TenantHead, ONE, Hold::Exclusive)?;
+            for (tenant, records) in &self.tenant_audit {
+                set_tenant(&mut self.tx, Some(*tenant)).await?;
+                audit::append_tenant(&mut self.tx, *tenant, &convert::id(*tenant), records).await?;
+            }
+            set_tenant(&mut self.tx, None).await?;
+        }
         if !self.audit.is_empty() {
             self.held.take(Place::PlatformHead, ONE, Hold::Exclusive)?;
         }

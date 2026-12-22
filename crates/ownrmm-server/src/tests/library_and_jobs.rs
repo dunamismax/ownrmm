@@ -863,8 +863,8 @@ fn p14d_mt_70_mt_71_mt_99_approval_pinning_global_library_and_race_against_withd
         assert_eq!((g_reply.status, error_code(&g_reply).as_str()), (403, "step_up_required"), "{}", g_reply.text());
         assert_eq!(
             world.tenant_audit(&tenant, &admin).await.len(),
-            before_audit_g,
-            "refused global race writes 0 audit"
+            before_audit_g + 1,
+            "the withdrawal's own entry, for the job it cancelled here (MT-99), and none for the refused run"
         );
 
         // 4. Place-11 device lock race against revoke_device (multi-device unsorted order [dev_b, dev_a]).
@@ -1816,11 +1816,12 @@ fn p14d_review_regressions_cancel_race_versions_pagination_jsonb_roundtrip_and_s
             before_cancel_audit,
             "rolled-back cancel writes 0 audit"
         );
-        let still_queued: JobInfo = serde_json::from_slice(
+        // The cancel was refused, and the withdrawal it lost to had cancelled the job itself (MT-99, Q-88).
+        let withdrawn: JobInfo = serde_json::from_slice(
             &world.call("GET", &format!("{jobs_url}/{target_job}"), Some(&admin_s), None).await.body,
         )
         .expect("JobInfo");
-        assert_eq!(still_queued.summary.state, JobState::Queued, "job must remain queued after rolled-back cancel");
+        assert_eq!((withdrawn.summary.state, withdrawn.cancelled_by), (JobState::Cancelled, Some(admin.id.clone())));
 
         // 5. Test gap #3: `Change::rejudge` re-checks step-up expiry at `Change::commit` after waiting on Place 14
         //    (`TenantHead`) when a fresh proof crosses the 5-minute boundary while waiting!
@@ -2261,7 +2262,7 @@ fn p14l_both_libraries_lifecycle_approval_withdrawal_and_q_88() {
         assert_eq!(run_g_ok.status, 201, "{}", run_g_ok.text());
         let g_job = serde_json::from_slice::<CreatedJobs>(&run_g_ok.body).expect("CreatedJobs").jobs[0].id.clone();
 
-        // 4. Withdraw approval on v1 in BOTH libraries -> existing queued jobs stay queued (Q-88),
+        // 4. Withdraw approval on v1 in BOTH libraries -> the jobs that wait are cancelled (Q-88),
         //    later runs and reads by technician are blocked (403), and admin needs fresh step-up.
         let t_unapp =
             world.call("PUT", &t_app_url, Some(&tadmin_s), Some(r#"{"approved_for_technicians":false}"#)).await;
@@ -2279,13 +2280,16 @@ fn p14l_both_libraries_lifecycle_approval_withdrawal_and_q_88() {
         assert!(g_unapp_info.approved_by.is_none());
         assert!(g_unapp_info.approved_ms.is_none());
 
-        // Q-88: previously queued jobs stay queued (not cancelled by approval withdrawal).
-        for jid in [&t_job, &g_job] {
+        // Q-88: the job made before each withdrawal waited for its start grant. The withdrawal cancelled it, in
+        // the name of whoever withdrew.
+        for (jid, by) in [(&t_job, &tadmin), (&g_job, &admin)] {
             let info: JobInfo = serde_json::from_slice(
                 &world.call("GET", &format!("{jobs_url}/{jid}"), Some(&admin_s), None).await.body,
             )
             .expect("JobInfo");
-            assert_eq!(info.summary.state, JobState::Queued, "Q-88: withdrawal must not cancel existing jobs");
+            assert_eq!(info.summary.state, JobState::Cancelled, "Q-88: a withdrawal cancels a waiting job");
+            assert_eq!(info.cancelled_by.as_ref(), Some(&by.id));
+            assert!(info.summary.cancelled_ms.is_some());
         }
 
         // Later reads and runs by technician are immediately blocked in both libraries.

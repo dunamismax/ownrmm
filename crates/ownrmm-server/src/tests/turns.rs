@@ -360,7 +360,7 @@ fn timed(flight: tokio::task::JoinHandle<Reply>, from: Instant) -> tokio::task::
 /// turn. It takes about half a minute and asserts nothing, so it is opt-in:
 /// `OWNRMM_MEASURE_Q82=1 cargo test -p ownrmm-server --locked --lib q_82 -- --ignored --nocapture`.
 ///
-/// The host's statement limit and the wait for a turn are both 30 seconds. Here both are 3, a tenth, so
+/// The host's statement limit is 30 seconds and the wait for a turn 35. Here they are 3 and 3.5, a tenth, so
 /// the numbers it prints are a tenth of what the same order of events costs on the host. A slow change is
 /// one that waits for the platform's head, which the test holds past the limit: slow in one statement.
 /// Every time is counted from when that statement was seen waiting.
@@ -372,13 +372,14 @@ fn q_82_how_long_a_withdrawal_waits_behind_slow_changes() {
     }
     ownrmm_db::testing::run(async {
         let limit = Duration::from_secs(3);
-        let bounds = Bounds { turn_wait: limit, ..roomy_bounds() };
+        let wait = Bounds::default().turn_wait / 10;
+        let bounds = Bounds { turn_wait: wait, ..roomy_bounds() };
         let Some(owned) = World::start_limited(bounds, 4, Some(3_000)).await else { return };
         let world = &owned;
         let turns = &world.state().0.turns;
         let locks = world.database.connect(3).await;
         let ada = world.operator("ada", true).await;
-        println!("statement limit {limit:?}, wait for a turn {limit:?}: a tenth of the host's");
+        println!("statement limit {limit:?}, wait for a turn {wait:?}: a tenth of the host's");
 
         for later in [Duration::ZERO, Duration::from_secs(1)] {
             // (a) A disabling from outside the server's turns, behind one slow change. It takes the

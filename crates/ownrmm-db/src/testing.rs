@@ -1051,6 +1051,10 @@ impl TestDatabase {
 /// a lock or idle. A statement that is its own transaction is not counted. A test counts with it how many
 /// connections one operator's queue holds (MT-95, "A turn before a connection").
 ///
+/// The statements of the server's own workers are left out by name. PostgreSQL dates a transaction of one
+/// statement when its parameters arrive, and the statement when it then runs, some microseconds later: a long
+/// one, as `x_roll_partitions` is when a server starts, would pass for a transaction that was begun as one.
+///
 /// # Panics
 ///
 /// If the database cannot be asked.
@@ -1059,7 +1063,8 @@ pub async fn in_a_transaction(db: &Db) -> u64 {
         "SELECT count(*) FROM pg_catalog.pg_stat_activity \
          WHERE datname = current_database() AND usename = current_user AND pid <> pg_backend_pid() \
            AND xact_start IS NOT NULL \
-           AND (state LIKE 'idle in transaction%' OR xact_start < query_start)",
+           AND (state LIKE 'idle in transaction%' OR xact_start < query_start) \
+           AND query !~ 'app[.]x_(due|purge|presence|roll|rollup)_'",
     )
     .fetch_one(&db.pool)
     .await;
@@ -1072,13 +1077,22 @@ pub async fn in_a_transaction(db: &Db) -> u64 {
 /// How many of the web role's connections to this database are waiting for a lock at this moment. A test that
 /// holds a lock asks this until the request it sent is waiting, and so never has to guess with a sleep.
 ///
+/// It asks the lock table who has yet to be granted a lock. `pg_stat_activity` does not serve: after a wait of
+/// `deadlock_timeout`, a second, a waiting connection looks for a deadlock and for that instant is not shown as
+/// waiting (measured on 18.7, `P1.12`), so a count at the wrong moment was one short.
+///
+/// `x_roll_partitions` is left out: a server that starts calls it twice, and the second call waits for the first
+/// (MT-126), which is no request at a row.
+///
 /// # Panics
 ///
 /// If the database cannot be asked.
 pub async fn waiting_for_a_lock(db: &Db) -> u64 {
     let waiting: Result<i64, sqlx::Error> = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
-         WHERE datname = current_database() AND usename = current_user AND wait_event_type = 'Lock'",
+        "SELECT count(DISTINCT a.pid) \
+         FROM pg_catalog.pg_locks AS l JOIN pg_catalog.pg_stat_activity AS a ON a.pid = l.pid \
+         WHERE NOT l.granted AND a.datname = current_database() AND a.usename = current_user \
+           AND a.query NOT LIKE '%app.x_roll_partitions()%'",
     )
     .fetch_one(&db.pool)
     .await;

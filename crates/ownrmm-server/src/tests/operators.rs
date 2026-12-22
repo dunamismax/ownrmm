@@ -1469,22 +1469,30 @@ fn mt_95_a_disabling_meets_one_change_at_the_row_while_its_operators_queue_is_fu
         // Reads are answered throughout, the disabled-to-be operator's own included.
         assert_eq!(status_of(world, "GET", SESSION_PATH, &toms).await, 200);
 
-        // The held change ends. It commits: it asked before the disabling. The disabling is next at the
-        // row, and every change that waited for the operator's turn comes to the row behind it and is
-        // answered as the gate would answer it now.
+        // The held change ends. It commits: it asked before the disabling, which is next at the row. The
+        // changes that waited for the operator's turn come to the row one at a time. One that arrives in the
+        // instant the row changes hands may still pass the disabling (MT-95, "The order of the wait"), and then
+        // it was made while its operator stood. From the disabling on, each is answered as the gate would
+        // answer it now, and none of them is made.
         drop(head);
         assert_eq!(landed(held).await.status, 201);
         assert_eq!(landed(disabling).await.status, 200);
         let mut answers = Vec::new();
         for flight in queued {
-            answers.push(refusal(&landed(flight).await));
+            answers.push(landed(flight).await);
         }
-        assert_eq!(answers, vec![refused(401, "unauthenticated"); 3]);
+        let passed = answers.iter().take_while(|answer| answer.status == 201).count();
+        for answer in answers.iter().skip(passed) {
+            assert_eq!(refusal(answer), refused(401, "unauthenticated"));
+        }
         assert_eq!(landed(second).await.status, 200);
+        let mut expected = vec!["tenant.create Held".to_owned()];
+        expected.extend((0..passed).map(|sent| format!("tenant.create Queued {sent}")));
+        expected.extend(["operator.change".to_owned(), "operator.change".to_owned()]);
         assert_eq!(
             chain_since(world, before).await,
-            ["tenant.create Held", "operator.change", "operator.change"],
-            "the held change, and the two disablings in the order they took the platform's row"
+            expected,
+            "the held change, what passed, and the two disablings in the order they took the platform's row"
         );
         assert_eq!(status_of(world, "GET", SESSION_PATH, &toms).await, 401);
         assert_eq!(status_of(world, "GET", SESSION_PATH, &dans).await, 401);

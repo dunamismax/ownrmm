@@ -539,6 +539,16 @@ pub async fn pending_metric_rollup_hours(db: &Db) -> Result<u64, Error> {
     convert::unsigned(count)
 }
 
+/// MT-157: the tenants in which a job made from one version of the global library waits, in ascending order.
+/// Its one caller is the withdrawal of that version's approval, inside its transaction (MT-99).
+pub(crate) async fn waiting_job_tenants_on(connection: &mut PgConnection, version: Uuid) -> Result<Vec<Uuid>, Error> {
+    let tenants =
+        sqlx::query_scalar!(r#"SELECT tenant_id AS "tenant_id!" FROM app.x_waiting_job_tenants($1)"#, version)
+            .fetch_all(connection)
+            .await?;
+    Ok(tenants)
+}
+
 /// MT-97, MT-111: deletes up to `limit` (at most [`OUTPUT_PURGE_BATCH`]) expired `job_output` rows across all
 /// tenants — active and archived alike — honoring each tenant's `output_retention_days` (default 90 days,
 /// Q-11) on the database's clock. Preserves `jobs` (including `output_sha256`) and both audit chains.

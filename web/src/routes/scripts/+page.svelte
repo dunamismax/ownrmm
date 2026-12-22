@@ -623,7 +623,7 @@
 			versions = versions.map((item) => (item.id === updated.id ? updated : item));
 			actionNotice = nextApproved
 				? `Version v${updated.version} is now approved for technicians.`
-				: `Technician approval withdrawn for version v${updated.version}. Already-queued jobs stay queued unless cancelled (Q-88).`;
+				: `Technician approval withdrawn for version v${updated.version}. Jobs from it that had not started yet were cancelled.`;
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;

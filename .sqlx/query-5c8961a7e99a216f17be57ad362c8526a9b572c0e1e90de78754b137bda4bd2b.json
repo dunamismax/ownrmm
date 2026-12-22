@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT approved_for_technicians FROM app.tenant_script_versions WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approved_for_technicians",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tenant_script_versions",
+            "name": "approved_for_technicians"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5c8961a7e99a216f17be57ad362c8526a9b572c0e1e90de78754b137bda4bd2b"
+}

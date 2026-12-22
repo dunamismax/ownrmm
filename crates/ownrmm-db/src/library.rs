@@ -7,14 +7,16 @@ use ownrmm_proto::encoding::{Id, OsFamily, sha256};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::{OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES};
+use sqlx::postgres::PgConnection;
 use sqlx::types::Uuid;
 
-use crate::authority::{Hold, Place};
+use crate::authority::{Held, Hold, Place};
 use crate::convert;
 use crate::error::{Error, ErrorKind};
 use crate::jobs::{interpreter_name, parse_interpreter};
 use crate::platform::PlatformTx;
 use crate::scope::TenantTx;
+use crate::withdrawal::{TRIES, WithdrawnJobs};
 
 /// Default page size for listing library scripts.
 pub const SCRIPTS_PAGE: u32 = 100;
@@ -150,6 +152,8 @@ pub struct ApprovalChange {
     pub version: ScriptVersionRecord,
     /// `true` if `approved_for_technicians` actually changed (MT-72: no-op writes no audit entry).
     pub changed: bool,
+    /// What a withdrawal did to the jobs that waited (MT-99). An approval cancels none.
+    pub jobs: WithdrawnJobs,
 }
 
 /// Outcome of [`PlatformTx::set_global_script_version_approval_for_script`] and
@@ -296,6 +300,62 @@ fn build_version_record(row: VersionRow) -> Result<ScriptVersionRecord, Error> {
 }
 
 // --------------------------------------------------------------------------------------------- Global library
+
+/// Locks one version of a tenant's library exclusively at place 13 and reads it (MT-95, MT-99).
+pub(crate) async fn lock_tenant_version(
+    connection: &mut PgConnection,
+    held: &mut Held,
+    tenant: Uuid,
+    version: Uuid,
+) -> Result<Option<ScriptVersionRecord>, Error> {
+    held.take(Place::TenantScriptVersion, version, Hold::Exclusive)?;
+    let row = sqlx::query_as!(
+        VersionRow,
+        r#"SELECT v.id, v.script_id, v.version, v.interpreter, v.body, v.body_sha256,
+                  v.parameters::text AS "parameters_json!", v.os_families,
+                  v.timeout_s, v.output_cap_bytes, v.approved_for_technicians, v.approved_by,
+                  (extract(epoch FROM v.approved_at) * 1000)::bigint AS "approved_ms?",
+                  v.created_by,
+                  (extract(epoch FROM v.created_at) * 1000)::bigint AS "created_ms!",
+                  (extract(epoch FROM s.archived_at) * 1000)::bigint AS "script_archived_ms?"
+           FROM app.tenant_script_versions AS v
+           JOIN app.tenant_scripts AS s ON s.tenant_id = v.tenant_id AND s.id = v.script_id
+           WHERE v.tenant_id = $1 AND v.id = $2
+           FOR NO KEY UPDATE OF v"#,
+        tenant,
+        version,
+    )
+    .fetch_optional(connection)
+    .await?;
+    row.map(build_version_record).transpose()
+}
+
+/// Locks one version of the global library exclusively at place 13 and reads it (MT-95, MT-99).
+pub(crate) async fn lock_global_version(
+    connection: &mut PgConnection,
+    held: &mut Held,
+    version: Uuid,
+) -> Result<Option<ScriptVersionRecord>, Error> {
+    held.take(Place::GlobalScriptVersion, version, Hold::Exclusive)?;
+    let row = sqlx::query_as!(
+        VersionRow,
+        r#"SELECT v.id, v.script_id, v.version, v.interpreter, v.body, v.body_sha256,
+                  v.parameters::text AS "parameters_json!", v.os_families,
+                  v.timeout_s, v.output_cap_bytes, v.approved_for_technicians, v.approved_by,
+                  (extract(epoch FROM v.approved_at) * 1000)::bigint AS "approved_ms?",
+                  v.created_by,
+                  (extract(epoch FROM v.created_at) * 1000)::bigint AS "created_ms!",
+                  (extract(epoch FROM s.archived_at) * 1000)::bigint AS "script_archived_ms?"
+           FROM app.global_script_versions AS v
+           JOIN app.global_scripts AS s ON s.id = v.script_id
+           WHERE v.id = $1
+           FOR NO KEY UPDATE OF v"#,
+        version,
+    )
+    .fetch_optional(connection)
+    .await?;
+    row.map(build_version_record).transpose()
+}
 
 impl PlatformTx {
     /// Creates a new global script and its unapproved version 1 (MT-70, MT-95 place 13).
@@ -480,6 +540,9 @@ impl PlatformTx {
         actor: &Id,
         now_ms: u64,
     ) -> Result<Option<ApprovalChange>, Error> {
+        if !approved {
+            return self.withdraw_global_script_version(version_id, actor, now_ms, TRIES).await;
+        }
         let version_uuid = convert::uuid(version_id)?;
         let actor_uuid = convert::uuid(actor)?;
         self.held.take(Place::GlobalScriptVersion, version_uuid, Hold::Exclusive)?;
@@ -507,7 +570,7 @@ impl PlatformTx {
 
         let mut rec = build_version_record(row)?;
         if rec.approved_for_technicians == approved {
-            return Ok(Some(ApprovalChange { version: rec, changed: false }));
+            return Ok(Some(ApprovalChange { version: rec, changed: false, jobs: WithdrawnJobs::default() }));
         }
 
         let (new_by, new_at) = if approved { (Some(actor_uuid), Some(convert::ms(now_ms)?)) } else { (None, None) };
@@ -528,7 +591,7 @@ impl PlatformTx {
         rec.approved_for_technicians = approved;
         rec.approved_by = approved.then(|| actor.clone());
         rec.approved_ms = approved.then_some(now_ms);
-        Ok(Some(ApprovalChange { version: rec, changed: true }))
+        Ok(Some(ApprovalChange { version: rec, changed: true, jobs: WithdrawnJobs::default() }))
     }
 
     /// Approves or withdraws technician approval on a global script version scoped to `script_id`
@@ -552,24 +615,35 @@ impl PlatformTx {
         let script_uuid = convert::uuid(script_id)?;
         let version_uuid = convert::uuid(version_id)?;
         let actor_uuid = convert::uuid(actor)?;
-
-        let parent_archived = if approved {
-            self.held.take(Place::GlobalScript, script_uuid, Hold::Exclusive)?;
-            let parent = sqlx::query!(
-                r#"SELECT archived_at IS NOT NULL AS "archived!"
-                   FROM app.global_scripts
-                   WHERE id = $1
-                   FOR NO KEY UPDATE"#,
+        if !approved {
+            let of_script = sqlx::query_scalar!(
+                r#"SELECT true AS "of_script!" FROM app.global_script_versions WHERE script_id = $1 AND id = $2"#,
                 script_uuid,
+                version_uuid,
             )
             .fetch_optional(&mut *self.tx)
             .await?;
-            let Some(parent) = parent else {
+            if of_script.is_none() {
                 return Ok(ScriptApprovalResult::NotFound);
-            };
-            parent.archived
-        } else {
-            false
+            }
+            let change = self.withdraw_global_script_version(version_id, actor, now_ms, TRIES).await?;
+            return Ok(
+                change.map_or(ScriptApprovalResult::NotFound, |change| ScriptApprovalResult::Applied(Box::new(change)))
+            );
+        }
+
+        self.held.take(Place::GlobalScript, script_uuid, Hold::Exclusive)?;
+        let parent = sqlx::query!(
+            r#"SELECT archived_at IS NOT NULL AS "archived!"
+               FROM app.global_scripts
+               WHERE id = $1
+               FOR NO KEY UPDATE"#,
+            script_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(parent) = parent else {
+            return Ok(ScriptApprovalResult::NotFound);
         };
 
         self.held.take(Place::GlobalScriptVersion, version_uuid, Hold::Exclusive)?;
@@ -594,13 +668,17 @@ impl PlatformTx {
         let Some(row) = row else {
             return Ok(ScriptApprovalResult::NotFound);
         };
-        if approved && parent_archived {
+        if parent.archived {
             return Ok(ScriptApprovalResult::ScriptArchived);
         }
 
         let mut rec = build_version_record(row)?;
         if rec.approved_for_technicians == approved {
-            return Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange { version: rec, changed: false })));
+            return Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange {
+                version: rec,
+                changed: false,
+                jobs: WithdrawnJobs::default(),
+            })));
         }
 
         let (new_by, new_at) = if approved { (Some(actor_uuid), Some(convert::ms(now_ms)?)) } else { (None, None) };
@@ -622,7 +700,11 @@ impl PlatformTx {
         rec.approved_for_technicians = approved;
         rec.approved_by = approved.then(|| actor.clone());
         rec.approved_ms = approved.then_some(now_ms);
-        Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange { version: rec, changed: true })))
+        Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange {
+            version: rec,
+            changed: true,
+            jobs: WithdrawnJobs::default(),
+        })))
     }
 
     /// Archives a global script (`archived_at = now_ms`). Returns `None` if missing, `Some(true)` if newly
@@ -1018,6 +1100,9 @@ impl TenantTx {
         now_ms: u64,
     ) -> Result<Option<ApprovalChange>, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        if !approved {
+            return self.withdraw_tenant_script_version(version_id, actor, now_ms, TRIES).await;
+        }
         let version_uuid = convert::uuid(version_id)?;
         let actor_uuid = convert::uuid(actor)?;
         self.held.take(Place::TenantScriptVersion, version_uuid, Hold::Exclusive)?;
@@ -1046,7 +1131,7 @@ impl TenantTx {
 
         let mut rec = build_version_record(row)?;
         if rec.approved_for_technicians == approved {
-            return Ok(Some(ApprovalChange { version: rec, changed: false }));
+            return Ok(Some(ApprovalChange { version: rec, changed: false, jobs: WithdrawnJobs::default() }));
         }
 
         let (new_by, new_at) = if approved { (Some(actor_uuid), Some(convert::ms(now_ms)?)) } else { (None, None) };
@@ -1068,7 +1153,7 @@ impl TenantTx {
         rec.approved_for_technicians = approved;
         rec.approved_by = approved.then(|| actor.clone());
         rec.approved_ms = approved.then_some(now_ms);
-        Ok(Some(ApprovalChange { version: rec, changed: true }))
+        Ok(Some(ApprovalChange { version: rec, changed: true, jobs: WithdrawnJobs::default() }))
     }
 
     /// Approves or withdraws technician approval on a version of this tenant's library scoped to `script_id`
@@ -1093,25 +1178,38 @@ impl TenantTx {
         let script_uuid = convert::uuid(script_id)?;
         let version_uuid = convert::uuid(version_id)?;
         let actor_uuid = convert::uuid(actor)?;
-
-        let parent_archived = if approved {
-            self.held.take(Place::TenantScript, script_uuid, Hold::Exclusive)?;
-            let parent = sqlx::query!(
-                r#"SELECT archived_at IS NOT NULL AS "archived!"
-                   FROM app.tenant_scripts
-                   WHERE tenant_id = $1 AND id = $2
-                   FOR NO KEY UPDATE"#,
+        if !approved {
+            let of_script = sqlx::query_scalar!(
+                r#"SELECT true AS "of_script!" FROM app.tenant_script_versions
+                   WHERE tenant_id = $1 AND script_id = $2 AND id = $3"#,
                 self.tenant,
                 script_uuid,
+                version_uuid,
             )
             .fetch_optional(&mut *self.tx)
             .await?;
-            let Some(parent) = parent else {
+            if of_script.is_none() {
                 return Ok(ScriptApprovalResult::NotFound);
-            };
-            parent.archived
-        } else {
-            false
+            }
+            let change = self.withdraw_tenant_script_version(version_id, actor, now_ms, TRIES).await?;
+            return Ok(
+                change.map_or(ScriptApprovalResult::NotFound, |change| ScriptApprovalResult::Applied(Box::new(change)))
+            );
+        }
+
+        self.held.take(Place::TenantScript, script_uuid, Hold::Exclusive)?;
+        let parent = sqlx::query!(
+            r#"SELECT archived_at IS NOT NULL AS "archived!"
+               FROM app.tenant_scripts
+               WHERE tenant_id = $1 AND id = $2
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            script_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(parent) = parent else {
+            return Ok(ScriptApprovalResult::NotFound);
         };
 
         self.held.take(Place::TenantScriptVersion, version_uuid, Hold::Exclusive)?;
@@ -1137,13 +1235,17 @@ impl TenantTx {
         let Some(row) = row else {
             return Ok(ScriptApprovalResult::NotFound);
         };
-        if approved && parent_archived {
+        if parent.archived {
             return Ok(ScriptApprovalResult::ScriptArchived);
         }
 
         let mut rec = build_version_record(row)?;
         if rec.approved_for_technicians == approved {
-            return Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange { version: rec, changed: false })));
+            return Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange {
+                version: rec,
+                changed: false,
+                jobs: WithdrawnJobs::default(),
+            })));
         }
 
         let (new_by, new_at) = if approved { (Some(actor_uuid), Some(convert::ms(now_ms)?)) } else { (None, None) };
@@ -1166,7 +1268,11 @@ impl TenantTx {
         rec.approved_for_technicians = approved;
         rec.approved_by = approved.then(|| actor.clone());
         rec.approved_ms = approved.then_some(now_ms);
-        Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange { version: rec, changed: true })))
+        Ok(ScriptApprovalResult::Applied(Box::new(ApprovalChange {
+            version: rec,
+            changed: true,
+            jobs: WithdrawnJobs::default(),
+        })))
     }
 
     /// Locks one version of this tenant's library exclusively at place 13 (`FOR NO KEY UPDATE`) and returns it
@@ -1177,28 +1283,7 @@ impl TenantTx {
     /// [`ErrorKind::LockOrder`], or a database error.
     pub async fn lock_tenant_script_version(&mut self, version_id: &Id) -> Result<Option<ScriptVersionRecord>, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
-        let version_uuid = convert::uuid(version_id)?;
-        self.held.take(Place::TenantScriptVersion, version_uuid, Hold::Exclusive)?;
-
-        let row = sqlx::query_as!(
-            VersionRow,
-            r#"SELECT v.id, v.script_id, v.version, v.interpreter, v.body, v.body_sha256,
-                      v.parameters::text AS "parameters_json!", v.os_families,
-                      v.timeout_s, v.output_cap_bytes, v.approved_for_technicians, v.approved_by,
-                      (extract(epoch FROM v.approved_at) * 1000)::bigint AS "approved_ms?",
-                      v.created_by,
-                      (extract(epoch FROM v.created_at) * 1000)::bigint AS "created_ms!",
-                      (extract(epoch FROM s.archived_at) * 1000)::bigint AS "script_archived_ms?"
-               FROM app.tenant_script_versions AS v
-               JOIN app.tenant_scripts AS s ON s.tenant_id = v.tenant_id AND s.id = v.script_id
-               WHERE v.tenant_id = $1 AND v.id = $2
-               FOR NO KEY UPDATE OF v"#,
-            self.tenant,
-            version_uuid,
-        )
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        row.map(build_version_record).transpose()
+        lock_tenant_version(&mut self.tx, &mut self.held, self.tenant, convert::uuid(version_id)?).await
     }
 
     /// Locks one version of the global library exclusively at place 13 (`FOR NO KEY UPDATE`) inside a tenant
@@ -1210,27 +1295,7 @@ impl TenantTx {
     /// [`ErrorKind::LockOrder`], or a database error.
     pub async fn lock_global_script_version(&mut self, version_id: &Id) -> Result<Option<ScriptVersionRecord>, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
-        let version_uuid = convert::uuid(version_id)?;
-        self.held.take(Place::GlobalScriptVersion, version_uuid, Hold::Exclusive)?;
-
-        let row = sqlx::query_as!(
-            VersionRow,
-            r#"SELECT v.id, v.script_id, v.version, v.interpreter, v.body, v.body_sha256,
-                      v.parameters::text AS "parameters_json!", v.os_families,
-                      v.timeout_s, v.output_cap_bytes, v.approved_for_technicians, v.approved_by,
-                      (extract(epoch FROM v.approved_at) * 1000)::bigint AS "approved_ms?",
-                      v.created_by,
-                      (extract(epoch FROM v.created_at) * 1000)::bigint AS "created_ms!",
-                      (extract(epoch FROM s.archived_at) * 1000)::bigint AS "script_archived_ms?"
-               FROM app.global_script_versions AS v
-               JOIN app.global_scripts AS s ON s.id = v.script_id
-               WHERE v.id = $1
-               FOR NO KEY UPDATE OF v"#,
-            version_uuid,
-        )
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        row.map(build_version_record).transpose()
+        lock_global_version(&mut self.tx, &mut self.held, convert::uuid(version_id)?).await
     }
 
     /// Archives a script in this tenant's library. Returns `None` if missing, `Some(true)` if newly archived,

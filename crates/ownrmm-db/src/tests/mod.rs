@@ -26,6 +26,7 @@ mod remote_access;
 mod rules;
 mod uninstall;
 mod upgrade;
+mod withdrawal;
 
 use ownrmm_proto::encoding::Id;
 use sqlx::postgres::PgConnection;
@@ -125,6 +126,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_sa_devices",
     "x_sa_fleet_devices",
     "x_sa_tenants",
+    "x_waiting_job_tenants",
 ];
 
 /// A fixed time for fixtures: 2027-01-15T08:00:00Z.

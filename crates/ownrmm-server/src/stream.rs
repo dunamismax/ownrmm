@@ -420,6 +420,22 @@ impl OutputHub {
         }
     }
 
+    /// Wakes every live subscriber watching a job pinned to `(library, version_id)`, so that it looks at its
+    /// job again: a withdrawn approval may have cancelled it (`MT-99`, `MT-112`).
+    pub(crate) fn notify_script_version_jobs_ended(&self, library: ScriptLibrary, version_id: &Id) {
+        let targets: Vec<(Arc<Mutex<SubscriberQueue>>, Arc<Notify>)> = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(ids) = inner.by_script_version.get(&(library_key(library), version_id.clone())) else {
+                return;
+            };
+            ids.iter().filter_map(|id| inner.entries.get(id).map(|e| (e.queue.clone(), e.wake.clone()))).collect()
+        };
+        for (queue, wake) in targets {
+            queue.lock().unwrap_or_else(PoisonError::into_inner).refresh_needed = true;
+            wake.notify_one();
+        }
+    }
+
     /// Closes every open `technician` stream watching a job pinned to `(library, version_id)` when
     /// technician approval is withdrawn (`MT-88`, `MT-112`).
     pub(crate) fn revoke_script_version_technicians(

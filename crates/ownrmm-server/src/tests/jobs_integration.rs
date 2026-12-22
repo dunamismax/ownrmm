@@ -3446,3 +3446,131 @@ fn p14_c4_tm_50_secret_custody_and_erasure_before_and_after_delivery_cancel_expi
         owned.stop().await;
     });
 }
+
+/// Withdrawing a version's approval through the API, with an agent connected (`MT-99`, `PR-156`, items 4 and 10;
+/// `Q-88`): the offered job is cancelled on the wire, one that was granted runs on, one that was never offered
+/// is ended, and each chain says how many. For both libraries.
+#[test]
+fn mt_99_pr_156_a_withdrawn_approval_cancels_an_offered_job_on_the_wire_and_leaves_a_granted_one() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_limited(p14_bounds(), 8, None).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Withdrawal").await;
+        let other = world.tenant(&cookie, "Elsewhere").await;
+        let (device, key) = enroll_device_os(world, &cookie, &tenant, "Here", OsFamily::Windows, 0x31).await;
+        let (offline, _) = enroll_device_os(world, &cookie, &tenant, "Away", OsFamily::Windows, 0x32).await;
+        let (elsewhere, _) = enroll_device_os(world, &cookie, &other, "There", OsFamily::Windows, 0x33).await;
+        let journal = new_id().expect("a journal");
+        let mut ws = connect_and_hello_os(
+            world.server.running.agent,
+            &device,
+            &key,
+            world.now_ms(),
+            journal,
+            OsFamily::Windows,
+            &[START_GRANT_FEATURE],
+        )
+        .await;
+        let mut seq = 1;
+
+        for library in ["tenant", "global"] {
+            let scripts = match library {
+                "tenant" => format!("/api/v1/tenants/{tenant}/scripts"),
+                _ => "/api/v1/scripts".to_owned(),
+            };
+            let script = sjson!({
+                "name": format!("Withdrawn {library}"), "description": "", "interpreter": "powershell",
+                "body": "Get-Date", "parameters": [], "os_families": ["windows"], "timeout_s": 60,
+                "output_cap_bytes": 4_096,
+            });
+            let made = world.call("POST", &scripts, Some(&cookie), Some(&script.to_string())).await;
+            assert_eq!(made.status, 201, "{}", made.text());
+            let made: CreatedScript = serde_json::from_slice(&made.body).expect("CreatedScript");
+            let version = made.version.id;
+            let approval = format!("{scripts}/{}/versions/{version}/approval", made.script.id);
+            let approved = r#"{"approved_for_technicians":true}"#;
+            assert_eq!(world.call("PUT", &approval, Some(&cookie), Some(approved)).await.status, 200);
+
+            let mut run = Vec::new();
+            for (at, on) in [(&tenant, &device), (&tenant, &device), (&tenant, &offline), (&other, &elsewhere)] {
+                if library == "tenant" && at == &other {
+                    continue;
+                }
+                let body = sjson!({
+                    "request_id": new_id().expect("id").as_str(), "library": library,
+                    "script_version_id": version.as_str(), "device_ids": [on.as_str()], "parameters": {},
+                    "timeout_s": null, "output_cap_bytes": null, "expires_in_s": null,
+                });
+                let jobs = format!("/api/v1/tenants/{at}/jobs");
+                let reply = world.call("POST", &jobs, Some(&cookie), Some(&body.to_string())).await;
+                assert_eq!(reply.status, 201, "{}", reply.text());
+                let created: CreatedJobs = serde_json::from_slice(&reply.body).expect("CreatedJobs");
+                run.push((at.clone(), created.jobs[0].id.clone()));
+            }
+            let (granted, offered) = (run[0].1.clone(), run[1].1.clone());
+            for _ in 0..2 {
+                let offer = ws.recv_server_frame().await.frame;
+                let ServerFrame::JobOffer(JobOffer::Full(offer)) = offer else { panic!("no offer: {offer:?}") };
+                seq += 1;
+                ws.send_agent_frame(seq, None, AgentFrame::JobAck(JobAck::Accepted { job_id: offer.job_id })).await;
+            }
+            seq += 1;
+            let start = StartRequest { job_id: granted.clone(), nonce: StartNonce(FixedBytes([0x41; 32])) };
+            ws.send_agent_frame(seq, None, AgentFrame::JobStartRequest(start)).await;
+            assert!(matches!(ws.recv_server_frame().await.frame, ServerFrame::JobStartGrant(_)));
+
+            let withdrawn = r#"{"approved_for_technicians":false}"#;
+            let reply = world.call("PUT", &approval, Some(&cookie), Some(withdrawn)).await;
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            // `job.cancel` for the offered job, then its reminder, and nothing for the one that was granted.
+            assert!(matches!(
+                ws.recv_server_frame().await.frame, ServerFrame::JobCancel(ref cancel) if cancel.job_id == offered
+            ));
+            assert!(matches!(
+                ws.recv_server_frame().await.frame,
+                ServerFrame::JobOffer(JobOffer::Reminder(ref reminder)) if reminder.job_id == offered
+            ));
+            assert_eq!(get_job(world, &cookie, &tenant, &granted).await.summary.state, JobState::Granted);
+            for (at, job) in &run[1..] {
+                let job = get_job(world, &cookie, at, job).await;
+                assert_eq!((job.summary.state, job.cancelled_by), (JobState::Cancelled, Some(admin.id.clone())));
+            }
+
+            // The agent's result ends each, so that the next library starts with free slots.
+            for (job_id, state) in [(offered, AgentJobState::Cancelled), (granted, AgentJobState::FailedToStart)] {
+                seq += 1;
+                let result = JobResult {
+                    job_id,
+                    state,
+                    exit_code: None,
+                    started_ms: None,
+                    finished_ms: world.now_ms(),
+                    output_bytes: 0,
+                    output_kept_bytes: 0,
+                    output_sha256: Sha256Hex::of(b""),
+                };
+                ws.send_agent_frame(seq, None, AgentFrame::JobResult(result)).await;
+                assert!(matches!(ws.recv_server_frame().await.frame, ServerFrame::JobResultAck(_)));
+            }
+        }
+
+        // One entry for each withdrawal in each chain it concerns, with that chain's own count.
+        let said = |entries: Vec<ownrmm_proto::audit::StoredEntry>, action: &str| -> Vec<Option<i64>> {
+            let of_action = entries.into_iter().filter(|stored| stored.entry.action == action);
+            of_action
+                .map(|stored| match stored.entry.detail.get("jobs_cancelled") {
+                    Some(ownrmm_proto::json::Value::Int(count)) => Some(*count),
+                    _ => None,
+                })
+                .collect()
+        };
+        let here = world.tenant_audit(&tenant, &admin).await;
+        assert_eq!(said(here.clone(), "tenant_script_version.unapprove"), [Some(2)]);
+        assert_eq!(said(here, "global_script_version.unapprove"), [Some(2)]);
+        assert_eq!(said(world.tenant_audit(&other, &admin).await, "global_script_version.unapprove"), [Some(1)]);
+        assert_eq!(said(world.platform_audit().await, "global_script_version.unapprove"), [Some(3)]);
+        owned.stop().await;
+    });
+}
