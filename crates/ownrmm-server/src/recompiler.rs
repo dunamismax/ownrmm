@@ -317,18 +317,26 @@ async fn recompile_one_device(state: &Shared, claimed: &ownrmm_db::cross_tenant:
             };
             // MT-55, MT-123.1: keep any existing compiled_policies row untouched and keep policy_lease_until
             // set so the 5-minute lease prevents tight-loop retries; upsert deduplicated alert in Place::Alert.
-            if let Err(error) = tx.record_policy_compile_limit_alert(&alert_id, &claimed.id, &detail, now_ms).await {
-                let _ = tx.rollback().await;
-                state
-                    .log
-                    .warn("policy_recompile_alert_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
-                return DeviceStep::Error;
-            }
+            let opened = match tx.record_policy_compile_limit_alert(&alert_id, &claimed.id, &detail, now_ms).await {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    state.log.warn(
+                        "policy_recompile_alert_failed",
+                        &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
+                    );
+                    return DeviceStep::Error;
+                }
+            };
             if let Err(error) = tx.commit().await {
                 state
                     .log
                     .warn("policy_recompile_alert_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
                 return DeviceStep::Error;
+            }
+            // AL-29.2: a new alert does not wait for the delivery sweep.
+            if opened {
+                state.delivery.request_fanout();
             }
             DeviceStep::LimitOverflowed
         }

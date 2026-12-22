@@ -479,6 +479,8 @@ fn p14e_pr_76_pr_81_pr_145_busy_and_journal_full_backoff_five_minute_retry_and_a
             job_reconcile_interval: Duration::from_millis(80),
             job_busy_retry_interval: Duration::from_millis(350),
             job_journal_full_retry_interval: Duration::from_millis(400),
+            // AL-29.2: only the alert's own wake-up can reach the delivery worker in this test.
+            delivery_sweep_interval: Duration::from_secs(3600),
             ..p14e_bounds()
         };
         let Some(owned) = World::start_with_pool(bounds, 6).await else { return };
@@ -591,6 +593,7 @@ fn p14e_pr_76_pr_81_pr_145_busy_and_journal_full_backoff_five_minute_retry_and_a
         let f3 = ws.recv_server_frame().await;
         assert!(matches!(f3.frame, ServerFrame::JobOffer(JobOffer::Full(ref f)) if f.job_id == j3));
 
+        let passes = world.delivery_passes();
         let jf_sent_at = Instant::now();
         ws.send_agent_frame(
             seq,
@@ -606,6 +609,7 @@ fn p14e_pr_76_pr_81_pr_145_busy_and_journal_full_backoff_five_minute_retry_and_a
         .await;
         let alerts = world.database.alerts_of_kind(&tenant, &dev, "device_journal_full").await;
         assert_eq!(alerts[0].1, "high");
+        world.until_delivery_woken(passes, "device_journal_full").await;
 
         // Completing j2 while `journal_full` is active must NOT clear `journal_full` backoff early!
         ws.send_agent_frame(
@@ -1457,7 +1461,12 @@ fn p14e_pr_145_listener_reconnect_reconciles_queued_work_immediately_without_wai
 #[test]
 fn p14e_pr_148_pr_69_pr_154_tm_50_unreadable_secret_second_hello_drop_revoked_start_and_secret_custody() {
     ownrmm_db::testing::run(async {
-        let bounds = Bounds { channel_hello_min_interval: Duration::from_millis(50), ..p14e_bounds() };
+        let bounds = Bounds {
+            channel_hello_min_interval: Duration::from_millis(50),
+            // AL-29.2: only the alert's own wake-up can reach the delivery worker in this test.
+            delivery_sweep_interval: Duration::from_secs(3600),
+            ..p14e_bounds()
+        };
         let Some(owned) = World::start_with_pool(bounds, 6).await else { return };
         let world = &owned;
         let admin = world.operator("admin", true).await;
@@ -1537,6 +1546,7 @@ fn p14e_pr_148_pr_69_pr_154_tm_50_unreadable_secret_second_hello_drop_revoked_st
         let j_bad =
             create_ad_hoc_job(world, &cookie, &tenant, &dev, "Write-Output bad", Some("unreadable-val"), None).await;
         world.database.set_job_secret_key_version(&tenant, &j_bad, 99).await;
+        let passes = world.delivery_passes();
         let j_good = create_ad_hoc_job(world, &cookie, &tenant, &dev, "Write-Output good", None, None).await;
 
         let mut ws = connect_and_hello(
@@ -1558,6 +1568,7 @@ fn p14e_pr_148_pr_69_pr_154_tm_50_unreadable_secret_second_hello_drop_revoked_st
             world.database.alerts_of_kind(&tenant, &dev, "job_secret_unreadable").await.len() == 1
         })
         .await;
+        world.until_delivery_woken(passes, "job_secret_unreadable").await;
         // Re-triggering dispatch must keep the alert deduplicated at 1.
         ws.send_agent_frame(2, None, AgentFrame::JobAck(JobAck::Accepted { job_id: j_good.clone() })).await;
         ws.send_agent_frame(3, None, AgentFrame::Heartbeat(sample_heartbeat(world.now_ms()))).await;

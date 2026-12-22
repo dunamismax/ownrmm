@@ -4,6 +4,8 @@
 //! a sealed TOTP seed. Everything else a test does goes through the server's sockets, as the reverse proxy
 //! would send it.
 
+use std::time::Instant;
+
 use ownrmm_db::credentials::{PasswordHash, PasswordParams, SealedPlace, SealingKeys, TotpSeed};
 use ownrmm_db::platform::{NewOperator, PlatformTx};
 use ownrmm_db::testing::TestDatabase;
@@ -70,6 +72,22 @@ impl World {
         let server = TestServer::start_sized(bounds, &url, pool_size, Vec::new(), Vec::new()).await;
         let db = database.connect(2).await;
         Some(Self { database, server, db })
+    }
+
+    /// How many passes the delivery worker has finished: what [`World::until_delivery_woken`] counts from.
+    pub(crate) fn delivery_passes(&self) -> u64 {
+        self.state().0.delivery.sweeps_completed()
+    }
+
+    /// Waits until the delivery worker has made a pass since `before` (`AL-29.2`). A test that calls it gives
+    /// `delivery_sweep_interval` an hour, so that only a wake-up causes one. It counts passes and does not look
+    /// at the alert: a sign-in moves this server's clock ahead of PostgreSQL's, by which the alert is not due yet.
+    pub(crate) async fn until_delivery_woken(&self, before: u64, kind: &str) {
+        let started = Instant::now();
+        while self.delivery_passes() == before {
+            assert!(started.elapsed() < Duration::from_secs(5), "AL-29.2: a new {kind} alert woke no delivery pass");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// [`World::start`], with a console at another origin than [`ORIGIN`].

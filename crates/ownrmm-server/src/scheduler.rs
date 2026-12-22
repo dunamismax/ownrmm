@@ -450,9 +450,13 @@ pub(crate) async fn record_unreadable_alerts(state: &Shared, scope: &TenantScope
             let _ = tx.rollback().await;
             continue;
         }
-        if tx.record_unreadable_secret_alert(&alert_id, device_id, job_id, state.wall.now_ms()).await.is_ok() {
+        if let Ok(opened) = tx.record_unreadable_secret_alert(&alert_id, device_id, job_id, state.wall.now_ms()).await {
             if tx.commit().await.is_ok() {
                 state.scheduler.mark_unreadable_alerted(job_id);
+                // AL-29.2: a new alert does not wait for the delivery sweep.
+                if opened {
+                    state.delivery.request_fanout();
+                }
             }
         } else {
             let _ = tx.rollback().await;

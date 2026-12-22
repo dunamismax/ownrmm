@@ -791,6 +791,8 @@ fn mt_55_mt_123_global_overflow_preserves_existing_policy_alerts_deduplicated_an
         let bounds = Bounds {
             policy_set_min_interval: Duration::from_millis(1),
             policy_recompile_sweep_interval: Duration::from_secs(60),
+            // AL-29.2: only an alert's own wake-up can reach the delivery worker in this test.
+            delivery_sweep_interval: Duration::from_secs(3600),
             ..roomy_bounds()
         };
         let Some(owned) = World::start(bounds).await else { return };
@@ -817,6 +819,7 @@ fn mt_55_mt_123_global_overflow_preserves_existing_policy_alerts_deduplicated_an
         ack_policy_set(&mut dev_a1.ws, &mut dev_a1.seq, &set_a_before).await;
         dev_a1.current_set = set_a_before.clone();
 
+        let passes = world.delivery_passes();
         // Global policy adds 30 exclusion_paths -> Tenant B (30 <= 64) succeeds; Tenant A (40 + 30 = 70 > 64) overflows!
         let g_r = world
             .call(
@@ -843,6 +846,7 @@ fn mt_55_mt_123_global_overflow_preserves_existing_policy_alerts_deduplicated_an
         })
         .await;
         assert!(alerted, "expected open policy_compile_limit alert for Tenant A device");
+        world.until_delivery_woken(passes, "policy_compile_limit").await;
 
         // Tenant A's device received NO bogus policy.set and KEPT its prior compiled policy intact (`MT-55`).
         assert_no_pending_server_frame(&mut dev_a1.ws).await;
@@ -914,6 +918,19 @@ fn mt_55_mt_123_global_overflow_preserves_existing_policy_alerts_deduplicated_an
         assert_eq!(alerts_after_back.len(), 1);
         assert_eq!(alerts_after_back[0].state, "open");
         assert_eq!(alerts_after_back[0].occurrences, 2);
+
+        // A device whose first `hello` overflows gets its alert from the channel, not from the recompiler: that
+        // write wakes the fan-out too (`AL-29.2`).
+        let (first_id, first_key) = enroll_device(world, &admin_cookie, &tenant_a, "SA2", 33).await;
+        let mut ws_first = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
+        let passes = world.delivery_passes();
+        let _ = ws_first.authenticate(&first_id, &first_key, world.now_ms()).await;
+        ws_first
+            .send_agent_frame(1, None, AgentFrame::Hello(Box::new(defender_hello(defender_v1_schemas(), None))))
+            .await;
+        assert_no_pending_server_frame(&mut ws_first).await;
+        world.until_delivery_woken(passes, "policy_compile_limit").await;
+        drop(ws_first);
 
         // Recovery: Tenant A admin trims exclusions from 40 -> 20 (20 + 30 = 50 <= 64) with fresh step-up ->
         // live device receives the combined 50-exclusion policy AND the alert transitions to `resolved`!

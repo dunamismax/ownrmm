@@ -190,10 +190,15 @@ test.describe(
 				// Delete the unreferenced route (`DELETE` -> 204).
 				await routeRow.locator('[data-delete-route]').click();
 				await expect(page.getByRole('dialog')).toBeVisible();
+				// A route that a delivery refers to cannot be deleted (`AL-30`). The incident of step 3 went out
+				// before this route existed (`AL-29.2`), so it has none. The notice is found whatever its tone: a
+				// refusal then shows its own words in the failure.
 				await page.locator('[data-confirm-delete-route="true"]').click();
-				await expect(page.locator('[data-routes-status-notice="ok"]')).toContainText(
+				const routeNotice = page.locator('[data-routes-status-notice]');
+				await expect(routeNotice).toHaveText(
 					'Notification route "Lab Ticketing Hook (Disabled)" deleted.'
 				);
+				await expect(routeNotice).toHaveAttribute('data-routes-status-notice', 'ok');
 				await expect(page.locator('[data-alert-route-row]')).toHaveCount(0);
 
 				// 8. Confirm `alert.acknowledge` and `alert_route.*` landed in the tenant audit chain.

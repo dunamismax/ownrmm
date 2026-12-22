@@ -1322,7 +1322,12 @@ fn al_4_al_6_al_8_mt_132_reopen_restart_replay_stable_event_ids_and_stale_monito
 #[test]
 fn pr_51_pr_160_al_18_al_20_duplicate_identity_alert_through_agent_channel_and_http_api() {
     ownrmm_db::testing::run(async {
-        let bounds = Bounds { channel_duplicate_ping_timeout: Duration::from_millis(250), ..roomy_bounds() };
+        let bounds = Bounds {
+            channel_duplicate_ping_timeout: Duration::from_millis(250),
+            // AL-29.2: long enough that only the alert's own wake-up can reach the delivery worker.
+            delivery_sweep_interval: Duration::from_secs(3600),
+            ..roomy_bounds()
+        };
         let Some(owned) = World::start(bounds).await else { return };
         let world = &owned;
         world.wall().stop();
@@ -1355,12 +1360,17 @@ fn pr_51_pr_160_al_18_al_20_duplicate_identity_alert_through_agent_channel_and_h
             ClientWsEvent::Ping(p) => p,
             other => panic!("expected Ping on C1, got {other:?}"),
         };
+        let passes = world.delivery_passes();
         c1.send_pong(&ping_payload).await;
         let bye = c1.recv_server_frame().await;
         assert_eq!(bye.frame, ServerFrame::Bye(Bye { reason: ByeReason::Replaced, retry_after_s: 0 }));
         assert_eq!(c1.expect_close(close::REPLACED).await, "replaced");
         drop(c1);
         until("C1 teardown finished", || world.state().0.channels.superseded_count() == 0).await;
+
+        // AL-29.2: the write wakes the fan-out. It does not wait for the sweep, during which a route made after
+        // the alert would still have been sent it.
+        world.until_delivery_woken(passes, "duplicate_identity").await;
 
         // Verify the duplicate_identity alert via fleet alerts, tenant alerts, and alert detail HTTP APIs!
         let fleet_r = world.call("GET", "/api/v1/fleet/alerts?kind=duplicate_identity", Some(&sa_s), None).await;

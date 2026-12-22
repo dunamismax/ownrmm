@@ -951,8 +951,11 @@ async fn persist_duplicate_identity(
         now_ms: state.wall.now_ms(),
     };
     match tx.record_duplicate_identity(&event).await {
-        Ok(Some(_)) => {
-            let _ = tx.commit().await;
+        Ok(Some(recorded)) => {
+            // AL-29.2: a new alert does not wait for the delivery sweep.
+            if tx.commit().await.is_ok() && recorded.opened {
+                state.delivery.request_fanout();
+            }
         }
         Ok(None) | Err(_) => {
             let _ = tx.rollback().await;
@@ -2509,6 +2512,8 @@ async fn handle_hello(
     };
 
     let mut journal_changed = false;
+    // AL-29.2: an alert this transaction opened wakes the delivery worker once it has committed.
+    let mut limit_alert_opened = false;
     if last_journal_id.as_ref() != Some(&hello.journal_id) {
         let outcome = match tx.record_journal_id(&ctx.device_id, &hello.journal_id, state.wall.now_ms()).await {
             Ok(outcome) => outcome,
@@ -2606,15 +2611,16 @@ async fn handle_hello(
                             );
                             return JobStep::CloseGoingAway;
                         }
-                        if let Err(db_err) =
-                            tx.record_policy_compile_limit_alert(&alert_id, &ctx.device_id, &detail, now_ms).await
-                        {
-                            let _ = tx.rollback().await;
-                            state.log.error(
-                                "policy_database_error",
-                                &[("kind", Logged::Text(&format!("{:?}", db_err.kind())))],
-                            );
-                            return JobStep::CloseGoingAway;
+                        match tx.record_policy_compile_limit_alert(&alert_id, &ctx.device_id, &detail, now_ms).await {
+                            Ok(opened) => limit_alert_opened = opened,
+                            Err(db_err) => {
+                                let _ = tx.rollback().await;
+                                state.log.error(
+                                    "policy_database_error",
+                                    &[("kind", Logged::Text(&format!("{:?}", db_err.kind())))],
+                                );
+                                return JobStep::CloseGoingAway;
+                            }
                         }
                     }
                 }
@@ -2652,6 +2658,9 @@ async fn handle_hello(
     if let Err(err) = tx.commit().await {
         state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
         return JobStep::CloseGoingAway;
+    }
+    if limit_alert_opened {
+        state.delivery.request_fanout();
     }
     if journal_changed {
         state.output_hub.notify_device_jobs_ended(ctx.scope.tenant(), &ctx.device_id);
@@ -3953,17 +3962,25 @@ async fn handle_job_ack(
         }
         JobAckOutcome::Requeued => {
             // PR-81: raise a deduplicated high-severity alert on `journal_full` in the same tx (Place 12 -> 13).
+            let mut alert_opened = false;
             if let JobAck::Refused { job_id, reason: AckReason::JournalFull } = ack
                 && let Ok(alert_id) = new_id()
-                && let Err(err) = tx.record_journal_full_alert(&alert_id, &ctx.device_id, job_id, now_ms).await
             {
-                let _ = tx.rollback().await;
-                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-                return JobStep::CloseGoingAway;
+                match tx.record_journal_full_alert(&alert_id, &ctx.device_id, job_id, now_ms).await {
+                    Ok(opened) => alert_opened = opened,
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                        return JobStep::CloseGoingAway;
+                    }
+                }
             }
             if let Err(err) = tx.commit().await {
                 state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return JobStep::CloseGoingAway;
+            }
+            if alert_opened {
+                state.delivery.request_fanout();
             }
             match ack {
                 JobAck::Refused { reason: AckReason::Busy, .. } => {
