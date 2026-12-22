@@ -28,6 +28,8 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 
 **Q-124 came out of `P1.11` on 2026-12-22, and the owner decided it the same day.**
 
+**Q-125 came out of the lab in `P3.1b` on 2026-12-22, and the owner decided it the same day.** Asked whether unrated security updates should get the critical 14-day target or 30 days, the owner answered: "Yes, 14 days".
+
 
 ## Decided questions
 
@@ -156,6 +158,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-122 | **May a technician record why an update is late?** Recording an exception has no row in the permission table (`WU-94`). | **Decided (2026-12-22): the default stands.** Yes, with the row "Approve, decline or hold an update". The cost: a technician can add a reason to a compliance report. It never improves the numbers. | P3.2b |
 | Q-123 | **Does switching a device between observing and patching need step-up?** No settled rule asks, but one stolen administrator session could switch a whole fleet (`WU-58`). | **Decided (2026-12-22): the default stands.** Yes, in either direction, as for Defender (`DF-64`). The cost: one more passkey or code when `enforcement_mode` changes, and a new entry in the permission table. | P3.2b |
 | Q-124 | **How soon does an agent that lost its connection try again while a script runs?** A revoked agent whose `4403` was lost stops its script only at its next handshake, and PR-104 could put that up to 15 minutes away. | **Decided (2026-12-22): sooner.** While a script runs, the agent's own wait is at most 60 seconds (`PR-195`). With no script running nothing changes, and a wait the server states is kept. `4401` and `unsupported_protocol` keep their longer waits; `PR-195` documents them as exceptions, and the owner was told but not asked about them separately. The cost: more attempts in an outage, about 3,300 a minute instead of about 230 when 2,500 devices all run a script (simulated). `P6.1` measures it, and whether 600 attempts a minute for one address is enough. | P1.11, P6.1 |
+| Q-125 | **Which target applies to a security update that Microsoft did not rate?** The targets are 14 days for critical and 30 for important (WU-106). The lab found that the monthly cumulative update of Windows carries no severity on any version, so the most important update of each month would have had no target and no part in the share. | **Decided (2026-12-22): the default stands.** An update of the class `security_updates` or `critical_updates` without a severity takes the tenant's target for critical, 14 days unless the tenant sets another, and the report still shows it as "not rated". The cost: the share of updates on time can only get stricter, and a tenant who wants more time for the monthly update sets a longer critical target. | P3.3 |
 
 **Q-21 update (owner, 2026-12-15).** The Windows 11 Enterprise LTSC VM is the persistent Rust build and test machine. Keep its compiler and build cache between runs. The other four VMs remain compiler-free and return to their clean checkpoints after each session. Native development tests supplement the clean Windows matrix and CI.
 
