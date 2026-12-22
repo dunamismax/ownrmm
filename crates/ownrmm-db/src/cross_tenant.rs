@@ -296,6 +296,38 @@ pub async fn due_stale_monitors(db: &Db, limit: u32) -> Result<Vec<Claimed>, Err
     Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
 }
 
+/// MT-41, MT-147: claims up to `limit` (clamped `0..=500`) schedule rules that are due, for
+/// [`crate::TenantTx::record_due_schedule`].
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_schedules(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_schedules($1)"#,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
+/// MT-41, MT-148: claims up to `limit` (clamped `0..=500`) occurrences of rules that wait for their jobs, for
+/// [`crate::TenantTx::begin_rule_run`].
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_rule_occurrences(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_rule_occurrences($1)"#,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
 /// MT-41, MT-86: claims up to `limit` devices whose compiled policy is missing, or older than the global
 /// policy or the built-in defaults (`P2.1` builds the compiler).
 ///

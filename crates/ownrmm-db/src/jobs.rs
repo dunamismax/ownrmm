@@ -420,6 +420,13 @@ impl std::fmt::Debug for NewJob {
     }
 }
 
+/// The rule a job comes from, and the time it was set off (MT-146).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RuleOrigin {
+    pub(crate) rule: Uuid,
+    pub(crate) occurrence: Uuid,
+}
+
 /// A job, as far as the queue is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
@@ -1135,6 +1142,11 @@ impl TenantTx {
     /// `(tenant_id, author_operator_id, request_id, device_id)` collides, [`ErrorKind::Invalid`] when a
     /// parameter breaks PR-71/PR-72/PR-144 or MT-91 audit headroom, or another database error.
     pub async fn enqueue_job(&mut self, job: &NewJob) -> Result<(), Error> {
+        self.insert_job(job, None).await
+    }
+
+    /// [`TenantTx::enqueue_job`], and the rule and the occurrence the job comes from, if it does (MT-146).
+    pub(crate) async fn insert_job(&mut self, job: &NewJob, origin: Option<RuleOrigin>) -> Result<(), Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         self.held.check_before_heads()?;
         let ValidatedNewJob { args, env, secret_key_version, secret_env_sealed } =
@@ -1144,12 +1156,12 @@ impl TenantTx {
                  (id, tenant_id, device_id, tenant_script_version_id, global_script_version_id, author_operator_id,
                   interpreter, body, body_sha256, args, env, stdin, secret_env, secret_env_sealed,
                   secret_key_version, timeout_s, output_cap_bytes, created_at, expires_at,
-                  request_id, request_fingerprint)
+                  request_id, request_fingerprint, rule_id, rule_occurrence_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11::text::jsonb, $12, $13, $14, $15,
                      $16, $17,
                      'epoch'::timestamptz + $18::bigint * interval '1 millisecond',
                      'epoch'::timestamptz + $19::bigint * interval '1 millisecond',
-                     $20, $21)",
+                     $20, $21, $22, $23)",
             convert::uuid(&job.id)?,
             self.tenant,
             convert::uuid(&job.device)?,
@@ -1172,6 +1184,8 @@ impl TenantTx {
             convert::ms(job.expires_ms)?,
             job.request_id.as_ref().map(convert::uuid).transpose()?,
             job.request_fingerprint.as_ref().map(|fp| &fp[..]),
+            origin.map(|origin| origin.rule),
+            origin.map(|origin| origin.occurrence),
         )
         .execute(&mut *self.tx)
         .await?;

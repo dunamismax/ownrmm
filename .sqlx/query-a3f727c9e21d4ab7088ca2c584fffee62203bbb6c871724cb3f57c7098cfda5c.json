@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules\n             SET name = $3, tenant_script_version_id = $4, global_script_version_id = $5,\n                 parameters = $6::text::jsonb, trigger = $7, weekdays = $8, local_minute = $9, time_zone = $10,\n                 alert_kind = $11, level = $12, site_id = $13, ring = $14, tag_id = $15, device_id = $16,\n                 cooldown_s = $17, cutoff_runs = $18, late_limit_s = $19, job_life_s = $20, enabled = $21,\n                 stop_reason = NULL, stopped_at = NULL,\n                 next_due_at = 'epoch'::timestamptz + $23::bigint * interval '1 millisecond',\n                 lease_until = NULL, revision = revision + 1, author_operator_id = $24,\n                 updated_at = 'epoch'::timestamptz + $22::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int2",
+        "Int2",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a3f727c9e21d4ab7088ca2c584fffee62203bbb6c871724cb3f57c7098cfda5c"
+}

@@ -10,8 +10,9 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
-    ActiveDevicePolicyInput, AuditRecord, CreatedPolicy, CreatedTag, GlobalPolicySnapshot, Hold, PolicyAssignmentRow,
-    PolicyRow, PolicyTarget, SaveCompiledPolicyInput, TagRow, TenantDefenderState, UpdatedPolicy, UpdatedTag,
+    ActiveDevicePolicyInput, AuditRecord, CreatedPolicy, CreatedTag, ErrorKind, GlobalPolicySnapshot, Hold,
+    PolicyAssignmentRow, PolicyRow, PolicyTarget, SaveCompiledPolicyInput, TagRow, TenantDefenderState, UpdatedPolicy,
+    UpdatedTag,
 };
 use ownrmm_policy::{
     CompileError, CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, IMAGINED_DEVICE_ID_BYTES,
@@ -2372,8 +2373,12 @@ async fn try_delete_tag(
     };
     change.rejudge(Action::ManageTenantObjects, facts, state)?;
 
-    let (deleted, devices_untagged, assignments_removed) =
-        change.tx.delete_tag_cascade(&tag_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let (deleted, devices_untagged, assignments_removed) = match change.tx.delete_tag_cascade(&tag_id).await {
+        Ok(found) => found.ok_or(Refusal::NotFound)?,
+        // MT-146: a rule still targets the tag.
+        Err(error) if error.kind() == ErrorKind::ForeignKey => return Err(Refusal::Conflict),
+        Err(error) => return Err(failed(error)),
+    };
     let _ = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
     let (compiled_devices, changed_ids, _) =
         persist_delivery_compiles(&mut change.tx, &eval.delivery_compiles, &global, now_ms, state).await?;

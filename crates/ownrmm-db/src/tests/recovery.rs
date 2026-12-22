@@ -191,12 +191,17 @@ fn q_48_tm_34_verify_sealed_columns_checks_every_sealed_column_and_catches_wrong
                 b"{\"TOKEN\":\"s3cr3t\"}",
             )
             .expect("seal");
-        sqlx::query("UPDATE app.jobs SET secret_env_sealed = $1, secret_key_version = 1 WHERE id = $2")
-            .bind(&actual_job_sealed.bytes)
-            .bind(actual_job_id)
-            .execute(&mut admin)
-            .await
-            .expect("update job");
+        // The fixture's job is a rule's, and a rule's job carries no secret (MT-151).
+        sqlx::query(
+            "UPDATE app.jobs
+             SET secret_env_sealed = $1, secret_key_version = 1, rule_id = NULL, rule_occurrence_id = NULL
+             WHERE id = $2",
+        )
+        .bind(&actual_job_sealed.bytes)
+        .bind(actual_job_id)
+        .execute(&mut admin)
+        .await
+        .expect("update job");
 
         let actual_route_id: Uuid = sqlx::query_scalar("SELECT id FROM app.alert_routes WHERE tenant_id = $1 LIMIT 1")
             .bind(tenant_uuid)

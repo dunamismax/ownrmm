@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.jobs\n                 (id, tenant_id, device_id, tenant_script_version_id, global_script_version_id, author_operator_id,\n                  interpreter, body, body_sha256, args, env, stdin, secret_env, secret_env_sealed,\n                  secret_key_version, timeout_s, output_cap_bytes, created_at, expires_at,\n                  request_id, request_fingerprint, rule_id, rule_occurrence_id)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11::text::jsonb, $12, $13, $14, $15,\n                     $16, $17,\n                     'epoch'::timestamptz + $18::bigint * interval '1 millisecond',\n                     'epoch'::timestamptz + $19::bigint * interval '1 millisecond',\n                     $20, $21, $22, $23)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea",
+        "Text",
+        "Text",
+        "Bytea",
+        "TextArray",
+        "Bytea",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Bytea",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6081f6787f5217a92764f7bff14fb5b1994bc31d230ed1df1941f8506b802931"
+}

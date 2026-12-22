@@ -23,6 +23,7 @@ mod policy;
 mod queue;
 mod recovery;
 mod remote_access;
+mod rules;
 mod uninstall;
 mod upgrade;
 
@@ -63,6 +64,8 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "patch_status",
     "policies",
     "policy_assignments",
+    "rule_occurrences",
+    "rules",
     "site_offline_members",
     "sites",
     "tags",
@@ -104,6 +107,8 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_due_job_expiry",
     "x_due_offline_sites",
     "x_due_recompile",
+    "x_due_rule_occurrences",
+    "x_due_schedules",
     "x_due_stale_monitors",
     "x_enrollment_token_tenant",
     "x_insert_metric_samples",
@@ -375,6 +380,31 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                   rustdesk_status, collected_at, time_source, received_at)
              VALUES ('{remote_access_obs}', '{tenant}', '{device}', '{remote_access_report_id}', 1,
                      'ok', ARRAY['svchost.exe'], 'not_installed', now(), 'server_estimate', now());
+         INSERT INTO app.rules
+                 (id, tenant_id, name, tenant_script_version_id, trigger, weekdays, local_minute, time_zone, level,
+                  site_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s, enabled, created_by, created_at,
+                  author_operator_id, updated_at)
+             VALUES ('{rule_site}', '{tenant}', 'nightly', '{version}', 'schedule', 127, 120, 'UTC', 'site',
+                     '{site}', 3600, 5, 3600, 86400, false, '{ADMIN}', now(), '{ADMIN}', now());
+         INSERT INTO app.rules
+                 (id, tenant_id, name, tenant_script_version_id, trigger, alert_kind, level, tag_id, cooldown_s,
+                  cutoff_runs, late_limit_s, job_life_s, enabled, created_by, created_at, author_operator_id,
+                  updated_at)
+             VALUES ('{rule_tag}', '{tenant}', 'tagged', '{version}', 'alert', 'disk_space', 'tag', '{tag}', 3600,
+                     5, 3600, 86400, false, '{ADMIN}', now(), '{ADMIN}', now());
+         INSERT INTO app.rules
+                 (id, tenant_id, name, tenant_script_version_id, trigger, alert_kind, level, device_id, cooldown_s,
+                  cutoff_runs, late_limit_s, job_life_s, enabled, created_by, created_at, author_operator_id,
+                  updated_at)
+             VALUES ('{rule_device}', '{tenant}', 'one device', '{version}', 'alert', 'disk_space', 'device',
+                     '{device}', 3600, 5, 3600, 86400, false, '{ADMIN}', now(), '{ADMIN}', now());
+         INSERT INTO app.rule_occurrences
+                 (id, tenant_id, rule_id, rule_revision, trigger, device_id, alert_id, alert_event_id, created_at,
+                  deadline_at, status, devices_considered, jobs_made, closed_at)
+             VALUES ('{occurrence}', '{tenant}', '{rule_device}', 1, 'alert', '{device}', '{alert}',
+                     '{alert_event}', now(), now() + interval '1 hour', 'dispatched', 1, 1, now());
+         UPDATE app.jobs SET rule_id = '{rule_device}', rule_occurrence_id = '{occurrence}'
+             WHERE tenant_id = '{tenant}' AND id = '{job}';
          INSERT INTO app.audit_events
                  (id, tenant_id, seq, time_ms, actor_kind, action, detail, prev_hash, entry_hash)
              VALUES (encode(decode(repeat('{n}f', 16), 'hex'), 'hex')::uuid, '{tenant}', 1, 1, 'system', 'fixture',
@@ -415,6 +445,10 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         uninstall_report_id = t(0x23),
         remote_access_obs = t(0x24),
         remote_access_report_id = t(0x25),
+        rule_site = t(0x26),
+        rule_tag = t(0x27),
+        rule_device = t(0x28),
+        occurrence = t(0x29),
     );
     must(admin, &sql).await;
 }

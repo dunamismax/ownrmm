@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT script_id FROM app.tenant_script_versions WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "script_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tenant_script_versions",
+            "name": "script_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8528ef8a804fb8d13743b77af788b41066baaa384232fe598296b1ef14337411"
+}

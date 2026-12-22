@@ -272,7 +272,7 @@ impl TenantTx {
     }
 
     /// Deletes a site under the tenant's exclusive lock (MT-16, MT-95, MT-102, MT-105). Refuses with
-    /// [`DeletedSite::InUse`] when any device, enrollment token or policy assignment references the site.
+    /// [`DeletedSite::InUse`] when any device, enrollment token, policy assignment or rule references the site.
     ///
     /// # Errors
     ///
@@ -304,6 +304,7 @@ impl TenantTx {
                    OR EXISTS (SELECT 1 FROM app.monitor_states WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.site_offline_members WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.device_uninstall_history WHERE tenant_id = $1 AND site_id = $2)
+                   OR EXISTS (SELECT 1 FROM app.rules WHERE tenant_id = $1 AND site_id = $2)
                ) AS "in_use!""#,
             self.tenant,
             site_uuid,
@@ -589,6 +590,19 @@ impl TenantTx {
                  updated_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
              FROM targets
              WHERE d.tenant_id = $1 AND d.id = targets.id",
+            self.tenant,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
+        // MT-97, MT-148: no sweep returns an archived tenant's occurrences, so what waits ends here.
+        self.held.take_batch(Place::RuleOccurrence, Hold::Exclusive)?;
+        sqlx::query!(
+            "UPDATE app.rule_occurrences
+             SET status = 'cancelled', lease_until = NULL,
+                 closed_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             WHERE tenant_id = $1 AND status = 'pending'",
             self.tenant,
             now,
         )

@@ -40,7 +40,7 @@ pub enum PolicyTarget {
 }
 
 impl PolicyTarget {
-    const fn level_str(&self) -> &'static str {
+    pub(crate) const fn level_str(&self) -> &'static str {
         match self {
             Self::Tenant => "tenant",
             Self::Site(_) => "site",

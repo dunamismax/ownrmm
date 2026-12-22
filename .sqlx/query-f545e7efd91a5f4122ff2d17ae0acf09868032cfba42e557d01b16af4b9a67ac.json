@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules\n             SET enabled = false, next_due_at = NULL, lease_until = NULL, revision = revision + 1,\n                 site_id = NULL, tag_id = NULL, device_id = NULL,\n                 deleted_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f545e7efd91a5f4122ff2d17ae0acf09868032cfba42e557d01b16af4b9a67ac"
+}

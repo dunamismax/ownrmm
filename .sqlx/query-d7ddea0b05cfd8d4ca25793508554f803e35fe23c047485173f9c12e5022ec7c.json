@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT script_id FROM app.global_script_versions WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "script_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_script_versions",
+            "name": "script_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d7ddea0b05cfd8d4ca25793508554f803e35fe23c047485173f9c12e5022ec7c"
+}

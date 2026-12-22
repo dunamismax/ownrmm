@@ -484,6 +484,16 @@ fn mt_116_mt_118_policy_tag_assignment_crud_pagination_noops_and_validation() {
         assert_eq!(a_page.items.len(), 1);
         assert_eq!(a_page.items[0].id, assign_tag_resp.assignment.id);
 
+        // MT-146: a tag that a rule targets is in use, and the refusal changes and records nothing.
+        let audit_before_refusal = tenant_audit_count(world, &tenant_a, &admin).await;
+        world.database.rule_on_tag(&tag_1.id).await;
+        let in_use = world
+            .call("DELETE", &format!("/api/v1/tenants/{tenant_a}/tags/{}", tag_1.id), Some(&ta_cookie), None)
+            .await;
+        assert_eq!((in_use.status, error_code(&in_use).as_str()), (409, "conflict"));
+        assert_eq!(tenant_audit_count(world, &tenant_a, &admin).await, audit_before_refusal);
+        world.database.delete_rule_on_tag(&tag_1.id).await;
+
         // Delete tag_1 (carries strict pol_2 and is attached to both dev_active and dev_revoked):
         // requires step-up, deletes both active+revoked device_tags (`devices_untagged == 2`) and assignment (`1`).
         let del_tag = world

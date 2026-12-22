@@ -31,6 +31,8 @@ const NO_DELETE: &[&str] = &[
     "job_output",
     "metric_rollups",
     "metric_samples",
+    "rule_occurrences",
+    "rules",
     "tenant_script_versions",
     "tenant_settings",
     "tenants",

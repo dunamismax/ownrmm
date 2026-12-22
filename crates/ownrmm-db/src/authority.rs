@@ -98,6 +98,8 @@ pub(crate) enum Place {
     GlobalScript,
     /// 13: a version of a global library script (MT-95, MT-99).
     GlobalScriptVersion,
+    /// 13: a rule (`rules`, MT-95, MT-149; after the scripts and their versions, before `MonitorState` and `Alert`).
+    Rule,
     /// 13: a device's inventory rows (`device_inventory_current`, `device_inventory_history`,
     /// `device_installed_software`), always taken after `Device` at place 11 (MT-95, MT-109).
     DeviceInventory,
@@ -122,6 +124,8 @@ pub(crate) enum Place {
     AlertRoute,
     /// 13: a per-route alert delivery row (`alert_deliveries`, MT-95, MT-136; after `AlertRoute`).
     AlertDelivery,
+    /// 13: one time a rule was set off (`rule_occurrences`, MT-95, MT-149; the last of place 13).
+    RuleOccurrence,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
     /// index, for another transaction that holds the same address and has not committed. Its turn is after
     /// every row of places 2 to 13 and before the heads (MT-95, "An insert that can meet another").
@@ -191,6 +195,8 @@ impl Held {
             | Place::SiteOfflineMember
             | Place::AlertRoute
             | Place::AlertDelivery
+            | Place::Rule
+            | Place::RuleOccurrence
             | Place::TenantScript
             | Place::TenantScriptVersion
             | Place::DeviceInventory

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules\n             SET next_due_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 lease_until = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1bf026ba6af5582ee9500ebb446ab24790222f430f0af7d98ccdd32d553431a3"
+}

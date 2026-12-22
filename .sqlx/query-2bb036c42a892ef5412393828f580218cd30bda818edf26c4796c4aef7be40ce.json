@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.rule_occurrences\n                 (id, tenant_id, rule_id, rule_revision, trigger, scheduled_for, first_missed_for, superseded_at,\n                  created_at, deadline_at, status, closed_at)\n             SELECT $1, $2, $3, $4, 'schedule',\n                    'epoch'::timestamptz + $5::bigint * interval '1 millisecond',\n                    'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                    'epoch'::timestamptz + $10::bigint * interval '1 millisecond',\n                    at.now,\n                    'epoch'::timestamptz + $8::bigint * interval '1 millisecond',\n                    CASE WHEN $9 THEN 'missed' ELSE 'pending' END,\n                    CASE WHEN $9 THEN at.now END\n             FROM (SELECT 'epoch'::timestamptz + $7::bigint * interval '1 millisecond' AS now) AS at\n             ON CONFLICT (tenant_id, rule_id, scheduled_for) WHERE trigger = 'schedule' DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2bb036c42a892ef5412393828f580218cd30bda818edf26c4796c4aef7be40ce"
+}

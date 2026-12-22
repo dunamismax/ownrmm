@@ -260,6 +260,17 @@ impl Db {
                     WHERE n.nspname = 'app' AND c.relname = 'tenant_settings'
                       AND a.attname = 'remote_access_allowed_products' AND NOT a.attisdropped
                 )
+                AND to_regclass('app.rules') IS NOT NULL
+                AND to_regclass('app.rule_occurrences') IS NOT NULL
+                AND to_regprocedure('app.x_due_schedules(integer)') IS NOT NULL
+                AND to_regprocedure('app.x_due_rule_occurrences(integer)') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'jobs'
+                      AND a.attname = 'rule_occurrence_id' AND NOT a.attisdropped
+                )
                 AND EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute a
                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid

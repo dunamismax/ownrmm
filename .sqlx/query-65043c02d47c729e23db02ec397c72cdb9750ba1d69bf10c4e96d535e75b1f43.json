@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.device_id,\n                      bool_or(j.created_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')\n                          AS \"cooling!\",\n                      count(*) FILTER (\n                          WHERE j.created_at > 'epoch'::timestamptz + $5::bigint * interval '1 millisecond'\n                            AND o.rule_revision = $6\n                      ) AS \"recent!\"\n               FROM app.jobs AS j\n               JOIN app.rule_occurrences AS o ON o.tenant_id = j.tenant_id AND o.id = j.rule_occurrence_id\n               WHERE j.tenant_id = $1 AND j.rule_id = $2 AND j.device_id = ANY($3)\n                 AND j.created_at > 'epoch'::timestamptz + least($4::bigint, $5::bigint) * interval '1 millisecond'\n               GROUP BY j.device_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cooling!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "recent!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "65043c02d47c729e23db02ec397c72cdb9750ba1d69bf10c4e96d535e75b1f43"
+}

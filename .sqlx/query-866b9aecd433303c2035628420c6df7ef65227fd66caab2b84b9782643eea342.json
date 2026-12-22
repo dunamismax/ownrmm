@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.revision, r.late_limit_s\n             FROM app.rules AS r\n             WHERE r.tenant_id = $1 AND r.id = $2 AND r.enabled AND r.trigger = $3\n               AND (r.trigger <> 'alert' OR EXISTS (\n                       SELECT 1\n                       FROM app.alerts AS a\n                       JOIN app.alert_events AS e ON e.tenant_id = a.tenant_id AND e.alert_id = a.id\n                       WHERE a.tenant_id = r.tenant_id AND a.id = $4 AND a.kind = r.alert_kind\n                         AND a.device_id = $5 AND e.id = $6 AND e.event_kind IN ('opened', 'reopened')\n                   ))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "rules",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "late_limit_s",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rules",
+            "name": "late_limit_s"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "866b9aecd433303c2035628420c6df7ef65227fd66caab2b84b9782643eea342"
+}

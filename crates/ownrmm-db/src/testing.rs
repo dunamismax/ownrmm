@@ -301,6 +301,53 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Gives a tenant a disabled rule that targets one of its tags, for a test of what deletes that tag
+    /// (MT-146): the routes of rules are `P2.7`'s.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn rule_on_tag(&self, tag: &ownrmm_proto::encoding::Id) {
+        let statement = format!(
+            "WITH target AS (
+                 SELECT g.tenant_id, g.id AS tag_id, (SELECT o.id FROM app.operators AS o LIMIT 1) AS author,
+                        gen_random_uuid() AS script_id, gen_random_uuid() AS version_id
+                 FROM app.tags AS g WHERE g.id = '{}'
+             ),
+             script AS (
+                 INSERT INTO app.tenant_scripts (id, tenant_id, name, created_by, created_at)
+                 SELECT script_id, tenant_id, 'rule on a tag', author, now() FROM target
+             ),
+             version AS (
+                 INSERT INTO app.tenant_script_versions
+                     (id, tenant_id, script_id, version, interpreter, body, body_sha256, timeout_s,
+                      output_cap_bytes, created_by, created_at)
+                 SELECT version_id, tenant_id, script_id, 1, 'sh', 'true', sha256('true'), 60, 0, author, now()
+                 FROM target
+             )
+             INSERT INTO app.rules
+                 (id, tenant_id, name, tenant_script_version_id, trigger, alert_kind, level, tag_id, cooldown_s,
+                  cutoff_runs, late_limit_s, job_life_s, enabled, created_by, created_at, author_operator_id,
+                  updated_at)
+             SELECT gen_random_uuid(), tenant_id, 'rule on a tag', version_id, 'alert', 'disk_space', 'tag', tag_id,
+                    3600, 5, 3600, 3600, false, author, now(), author, now()
+             FROM target",
+            tag.as_str()
+        );
+        self.change_one_row(statement).await;
+    }
+
+    /// Marks the rules that target a tag as deleted, which lets go of the tag (MT-146).
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn delete_rule_on_tag(&self, tag: &ownrmm_proto::encoding::Id) {
+        let statement =
+            format!("UPDATE app.rules SET deleted_at = now(), tag_id = NULL WHERE tag_id = '{}'", tag.as_str());
+        self.change_one_row(statement).await;
+    }
+
     /// Takes `super_admin` from an operator and leaves their sessions as they are: one `UPDATE` of the
     /// operator's row, which waits for whoever holds it. The route of OA-22 never leaves an operator so:
     /// it ends their sessions in the same transaction, and a request of theirs that is in flight is then

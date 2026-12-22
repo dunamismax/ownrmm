@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.rules\n                 (id, tenant_id, name, tenant_script_version_id, global_script_version_id, parameters, trigger,\n                  weekdays, local_minute, time_zone, alert_kind, level, site_id, ring, tag_id, device_id,\n                  cooldown_s, cutoff_runs, late_limit_s, job_life_s, enabled, next_due_at,\n                  created_by, created_at, author_operator_id, updated_at)\n             SELECT $1, $2, $3, $4, $5, $6::text::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,\n                    $17, $18, $19, $20, $21, 'epoch'::timestamptz + $23::bigint * interval '1 millisecond',\n                    $24, at.now, $24, at.now\n             FROM (SELECT 'epoch'::timestamptz + $22::bigint * interval '1 millisecond' AS now) AS at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int2",
+        "Int2",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Int8",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "55c62717cb80d9025a6999fd217b40edc41d2047eb2b71c12d85721502d782cf"
+}
