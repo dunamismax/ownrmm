@@ -286,7 +286,7 @@ Every monitor below is evaluated by a pure, deterministic function in `ownrmm_po
   - `P2.6d` / `P2.6e` outbound delivery attaches per-route delivery attempts to `(tenant_id, alert_event_id)` referencing `app.alert_events (tenant_id, id)` for events with `seq > delivery_watermark_seq AND notify_eligible = true`, and emits a versioned webhook payload carrying `tenant_id`, `incident_id` (`alert_id`), `event_id` (`alert_events.id`), `event_seq`, `event_kind`, `state`, `flapping`, `severity`, `kind`, `title`, and `detail`.
   - `P2.6f` adds `kind = "agent_removed"` as a distinct per-device incident and marks removed devices so `AL-17` never groups them into `device_offline`.
   - `P2.6` adds `kind = "unapproved_remote_access"` using the exact same `monitor_states` / `alerts` / `alert_events` pipeline.
-  - `P2.7` uses `AlertActorKind::Rule` for rule-triggered events.
+  - `P2.7b` uses `AlertActorKind::Rule` for the alert of a rule that was stopped (`AL-45`), and every opener of an alert sets rules off (`MT-152`).
   - `P3.2` maintenance silencing suppresses `notify_eligible` / `notify_due_at` for availability alerts during an active maintenance window while still recording every `app.alert_events` transition verbatim.
 
 ---
@@ -872,7 +872,7 @@ Built clean-room (`D-1`) from primary IETF specifications: **RFC 5321** (Simple 
 Paired with [protocol.md](protocol.md#agent-uninstall--2026-12-21-p26f) (`PR-182` to `PR-186`) and [multi-tenancy.md](multi-tenancy.md#agent-uninstall-reporting-and-history--2026-12-21-p26f) (`MT-139` to `MT-142`).
 
 - **AL-42.** *Dedicated `agent_removed` alert kind (`AlertKind::AgentRemoved`, `kind = "agent_removed"`, `P2.6f`).*
-  1. **Typed alert-kind catalog (`ownrmm_proto::alert::AlertKind`):** `AlertKind` enumerates every canonical built-in `app.alerts.kind` value (the 13 `MonitorKind` kinds of `AL-10`–`AL-17` and `AL-43` with `#[serde(rename = "secure_boot_2023_missing")]` on `SecureBoot2023Missing`, the 4 direct alerts of `AL-18`, and `AlertKind::AgentRemoved` = `"agent_removed"`), exported to TypeScript (`web/src/lib/api/types.ts`). `AlertSummary.kind` remains an open validated string (`^[a-z][a-z0-9_.]{0,63}$`) for forward compatibility, and `"agent_removed"` and `"unapproved_remote_access"` satisfy `is_safe_alert_kind` across all six notification adapters (`AL-36`–`AL-41`).
+  1. **Typed alert-kind catalog (`ownrmm_proto::alert::AlertKind`):** `AlertKind` enumerates every canonical built-in `app.alerts.kind` value (the 13 `MonitorKind` kinds of `AL-10`–`AL-17` and `AL-43` with `#[serde(rename = "secure_boot_2023_missing")]` on `SecureBoot2023Missing`, the 4 direct alerts of `AL-18`, `AlertKind::AgentRemoved` = `"agent_removed"`, and `AlertKind::RuleStopped` = `"rule_stopped"` of `AL-45`), exported to TypeScript (`web/src/lib/api/types.ts`). `AlertSummary.kind` remains an open validated string (`^[a-z][a-z0-9_.]{0,63}$`) for forward compatibility, and `"agent_removed"` and `"unapproved_remote_access"` satisfy `is_safe_alert_kind` across all six notification adapters (`AL-36`–`AL-41`).
   2. **Trigger precondition (confirmed receipt only):** An `agent_removed` incident opens **only** when the server durably commits a valid, authenticated `agent.uninstall_report` inside `confirm_device_uninstall` (`PR-184`, `PR-185`, `MT-139`). Pending remote uninstall requests without a confirmed agent report, sudden power loss, network loss, unauthenticated removal reports, and rejected reports (`archived_tenant`, `unknown_request`) **never** open an `agent_removed` alert — silent devices stay `offline` under `AL-17`.
   3. **Dedup key, severity, and canonical wording (`AL-2`, `AL-3`, `AL-4`, `TM-26`, `TM-37`):**
      - **Dedup key:** `agent_removed:<device_id>` (`site_id` populated from the device's site, `device_id = Some(device_id)`).
@@ -965,12 +965,32 @@ Paired with [remote-access-catalog.md](remote-access-catalog.md), [protocol.md](
 
 ---
 
+## 14. Stopped rule alert (`AL-45`, `P2.7b`)
+
+Paired with [multi-tenancy.md](multi-tenancy.md#rules-and-their-occurrences--2026-12-22-p27a) (`MT-89`, `MT-146` to `MT-154`).
+
+- **AL-45.** *Direct `rule_stopped` alert (`AlertKind::RuleStopped`, `kind = "rule_stopped"`, `MT-89`, `MT-148`).*
+  1. **When.** It opens in the transaction in which the server stops a rule, for any of the reasons of `MT-148`, item 6. An operator who disables a rule opens none.
+  2. **What it is about.** A rule and the tenant: `device_id` and `site_id` are `NULL`, also when one device's loop stopped the rule. A filter by site or device does not find it, and moving or revoking a device does not touch it. No rule may be set off by it (`MT-146`), so a stop cannot start a rule.
+  3. **Identity.** Dedup key `rule_stopped:<rule_id>`. `alert_id = alert_incident_id(tenant_id, dedup_key, revision)` with the rule's revision after the stop (`rule_revision` in the detail is the one before it), which no other stop of that rule has. It is open exactly while the rule is stopped by the server and not deleted, so a second one never meets an open one.
+  4. **Content.** Severity `high`; title `"Automation rule stopped"`. Canonical `detail`: `reason` (one of the eight of `MT-148`), `rule_id`, `rule_name` (an operator's text, at most 128 bytes, rendered as plain text like every other, `AL-2`), `rule_revision`, `trigger`, `author_operator_id`, `stopped_at_ms`; `created_by` when it is not the author; `occurrence_id` when an occurrence met the stop; `device_id` for `loop_cutoff`. No parameter, script text or operator's address.
+  5. **Event and delivery.** `opened`, `seq = 1`, `actor_kind = "rule"` with the rule's identifier, the same `detail`, `notify_eligible = true`, and `notify_due_at` at once. An operator may acknowledge it (`AL-9`); that does not start the rule.
+  6. **End.** Saving the rule (which enabling it is) or deleting it resolves the alert in the same transaction, with the reason `recovered`, an event whose actor is `system`, and no notification, as `MT-123` does for a policy that compiles again: the operator who did it knows. Disabling a rule that is already stopped changes nothing, and the alert stays. An archive leaves it as it is and sends no more notifications, as for the tenant's others (`MT-131`).
+
+---
+
 ## Independent reading · 2026-12-22 (`P2.6` Session 1)
 
 Done inside the authoring session's run by a fresh-context reader (`Q-87`) across `docs/spec/remote-access-catalog.md`, `docs/spec/alerting.md` (`AL-42.1`, `AL-43`–`AL-44`), `docs/spec/protocol.md` (`PR-56`, `PR-122`, `PR-186.3`, `PR-187`–`PR-190`), and `docs/spec/multi-tenancy.md` (`MT-9`, `MT-95`, §10, `MT-143`–`MT-145`) against `BUILD.md`, `threat-model.md`, migrations `0002`/`0009`/`0014`/`0016`, `ownrmm-proto`, `ownrmm-policy`, `ownrmm-db`, `ownrmm-server`, and `ownrmm-agent-core` without author reasoning. Section 10's permission table was verified unchanged. All findings affecting alerting and the catalog were incorporated before coding:
 
 - **Closed two-step false-clear and stale-source re-matching holes (`AL-43.3`, `AL-43.5`):** added sticky `tracked_sources` retention in `monitor_states.last_detail` (read strictly when `alert_id.is_some()`) so a triggering source that becomes `AccessDenied`/`Partial`/stale cannot be dropped across two evaluations; applied per-source freshness filtering (`190_080_000` ms for inventory, `660_000` ms for `running_processes`/`rustdesk`) strictly **before** matching using server `received_at_ms`; and added `policy_sha16` to `ra:policy:<updated_ms>:<policy_sha16>` to prevent same-ms `AL-6.1` key collisions.
 - **Tightened catalog precision, detail depth, and flat verdict serialization (`remote-access-catalog.md`, `AL-43.1`, `AL-43.4`, `AL-44`):** removed generic/cross-VNC executables and services (`agentmon.exe`, `simpleservice.exe`, `ssuservice*`, `srservice/srserver/srapp.exe`, `zaservice.exe`, `winvnc.exe`, `vncviewer.exe`), narrowed `parsec` software matchers, added `splashtopsos.exe`, pinned raw ASCII `starts_with` for service prefixes and exact `executable_path` basename extraction, flattened `detail.products[].evidence` to depth-3 strings (avoiding `DETAIL_MAX_DEPTH = 4` adapter truncation), and added flat `RustDeskRelayVerdictCode`.
+
+---
+
+## Independent reading · 2026-12-22 (`P2.7b`)
+
+`AL-45` was read with `MT-152` to `MT-154` (`Q-87`); the log is in [multi-tenancy.md](multi-tenancy.md#independent-reading--2026-12-22-p27b). Two points were about this file, and both are in the rule: which revision the alert names and which its identifier is made from, and who the actor of the event that resolves it is. An alert with neither a device nor a site was checked against the readers of alerts and held.
 
 ---
 

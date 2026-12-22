@@ -209,7 +209,7 @@ fn pr_184_actor_validation_and_sanitization_bounds() {
 }
 
 #[test]
-fn al_42_alert_kind_catalog_roundtrips_and_covers_agent_removed() {
+fn al_42_al_45_alert_kind_catalog_roundtrips_and_covers_the_direct_alerts() {
     let all = [
         AlertKind::DiskSpace,
         AlertKind::ServiceState,
@@ -228,6 +228,8 @@ fn al_42_alert_kind_catalog_roundtrips_and_covers_agent_removed() {
         AlertKind::DeviceJournalFull,
         AlertKind::JobSecretUnreadable,
         AlertKind::AgentRemoved,
+        AlertKind::UnapprovedRemoteAccess,
+        AlertKind::RuleStopped,
     ];
     for kind in all {
         assert!(is_valid_alert_kind(kind.as_str()), "valid kind: {}", kind.as_str());
@@ -238,6 +240,7 @@ fn al_42_alert_kind_catalog_roundtrips_and_covers_agent_removed() {
         assert_eq!(AlertKind::parse(kind.as_str()), Some(kind));
     }
     assert_eq!(AlertKind::AgentRemoved.as_str(), "agent_removed");
+    assert_eq!(AlertKind::RuleStopped.as_str(), "rule_stopped");
     assert_eq!(AlertKind::from(MonitorKind::DeviceOffline), AlertKind::DeviceOffline);
     assert_eq!(
         serde_json::to_string(&AlertKind::SecureBoot2023Missing).expect("serialize"),

@@ -400,9 +400,9 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                      '{device}', 3600, 5, 3600, 86400, false, '{ADMIN}', now(), '{ADMIN}', now());
          INSERT INTO app.rule_occurrences
                  (id, tenant_id, rule_id, rule_revision, trigger, device_id, alert_id, alert_event_id, created_at,
-                  deadline_at, status, devices_considered, jobs_made, closed_at)
+                  waiting_since, deadline_at, status, devices_considered, jobs_made, closed_at)
              VALUES ('{occurrence}', '{tenant}', '{rule_device}', 1, 'alert', '{device}', '{alert}',
-                     '{alert_event}', now(), now() + interval '1 hour', 'dispatched', 1, 1, now());
+                     '{alert_event}', now(), now(), now() + interval '1 hour', 'dispatched', 1, 1, now());
          UPDATE app.jobs SET rule_id = '{rule_device}', rule_occurrence_id = '{occurrence}'
              WHERE tenant_id = '{tenant}' AND id = '{job}';
          INSERT INTO app.audit_events

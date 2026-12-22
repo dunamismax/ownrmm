@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ownrmm_proto::alert::alert_event_id;
+use ownrmm_proto::alert::{AlertKind, alert_event_id};
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, hex_encode, sha256};
 use ownrmm_proto::job::{
@@ -1569,6 +1569,7 @@ impl TenantTx {
             )
             .execute(&mut *self.tx)
             .await?;
+            self.note_opened_alert(AlertKind::JobSecretUnreadable, Some(device), row.id, open_event_id, now_ms);
         }
         Ok(row.opened)
     }
@@ -1652,6 +1653,7 @@ impl TenantTx {
             )
             .execute(&mut *self.tx)
             .await?;
+            self.note_opened_alert(AlertKind::DeviceJournalFull, Some(device), row.id, open_event_id, now_ms);
         }
         Ok(row.opened)
     }

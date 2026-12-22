@@ -598,7 +598,7 @@ impl TenantTx {
 
         // MT-97, MT-148: no sweep returns an archived tenant's occurrences, so what waits ends here.
         self.held.take_batch(Place::RuleOccurrence, Hold::Exclusive)?;
-        sqlx::query!(
+        let occurrences_cancelled = sqlx::query!(
             "UPDATE app.rule_occurrences
              SET status = 'cancelled', lease_until = NULL,
                  closed_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
@@ -607,7 +607,8 @@ impl TenantTx {
             now,
         )
         .execute(&mut *self.tx)
-        .await?;
+        .await?
+        .rows_affected();
 
         let record = AuditRecord {
             time_ms: now_ms,
@@ -617,6 +618,7 @@ impl TenantTx {
             detail: BTreeMap::from([
                 ("devices_revoked".to_owned(), Value::Int(convert::ms(devices_revoked)?)),
                 ("jobs_revoked".to_owned(), Value::Int(convert::ms(jobs_revoked)?)),
+                ("rule_occurrences_cancelled".to_owned(), Value::Int(convert::ms(occurrences_cancelled)?)),
                 ("tokens_revoked".to_owned(), Value::Int(convert::ms(tokens_revoked)?)),
             ]),
         };

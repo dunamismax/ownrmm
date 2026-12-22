@@ -85,6 +85,7 @@ pub mod remote_access;
 pub mod respond;
 pub mod room;
 pub mod routes;
+pub mod rule_worker;
 pub mod scheduler;
 pub mod serve;
 pub mod session;

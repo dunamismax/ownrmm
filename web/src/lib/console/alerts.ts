@@ -106,10 +106,11 @@ export type AlertKindOption = {
 	label: string;
 };
 
-/** Built-in monitor kinds, direct kinds, agent removal, and unapproved remote-access detection. */
+/** Built-in monitor kinds, direct kinds, agent removal, unapproved remote access and stopped rules. */
 export const ALERT_KINDS: readonly AlertKindOption[] = [
 	{ kind: 'agent_removed', label: 'Agent removed' },
 	{ kind: 'unapproved_remote_access', label: 'Unapproved remote access' },
+	{ kind: 'rule_stopped', label: 'Automation rule stopped' },
 	{ kind: 'device_offline', label: 'Device offline (site)' },
 	{ kind: 'disk_space', label: 'Disk space' },
 	{ kind: 'service_state', label: 'Service state' },
@@ -341,8 +342,30 @@ const DETAIL_LABELS: Record<string, string> = {
 	unapproved_product_count: 'Unapproved products',
 	products: 'Detected products',
 	rustdesk_relay_verdict: 'RustDesk relay status',
-	rustdesk_observation_status: 'RustDesk configuration status'
+	rustdesk_observation_status: 'RustDesk configuration status',
+	reason: 'Reason',
+	rule_id: 'Rule ID',
+	rule_name: 'Rule',
+	rule_revision: 'Rule revision',
+	trigger: 'Trigger',
+	author_operator_id: 'Runs as operator ID',
+	created_by: 'Created by operator ID',
+	occurrence_id: 'Occurrence ID',
+	stopped_at_ms: 'Stopped at',
+	device_id: 'Device ID'
 };
+
+/** Why the server stopped a rule. A reason this console does not know is shown as it came. */
+const RULE_STOP_REASONS: ReadonlyMap<string, string> = new Map([
+	['author_disabled', 'The operator it runs as is disabled'],
+	['author_not_permitted', 'The operator it runs as may no longer run scripts here'],
+	['version_not_approved', 'The script version is no longer approved for technicians'],
+	['script_archived', 'The script is archived'],
+	['loop_cutoff', 'It ran too often for one device'],
+	['time_zone_unknown', 'Its time zone is no longer known'],
+	['parameters_refused', 'Its parameters no longer fit the script'],
+	['refused_by_server', 'The server refused the job']
+]);
 
 const MONOSPACE_KEYS = new Set([
 	'site_id',
@@ -359,7 +382,11 @@ const MONOSPACE_KEYS = new Set([
 	'operator_id',
 	'uninstall_request_id',
 	'report_id',
-	'catalog_version'
+	'catalog_version',
+	'rule_id',
+	'author_operator_id',
+	'created_by',
+	'occurrence_id'
 ]);
 
 export function formatDurationMs(ms: number): string {
@@ -409,6 +436,10 @@ export function formatDetailValue(key: string, value: unknown): string {
 			if (value === 'unix_user') return 'Unix user';
 			if (value === 'system') return 'System';
 			if (value === 'unknown') return 'Unknown';
+		}
+		if (key === 'reason') {
+			const reason = RULE_STOP_REASONS.get(value);
+			if (reason) return reason;
 		}
 		if (key === 'time_source') {
 			if (value === 'server_estimate') return 'Server-estimated time';

@@ -22,8 +22,8 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
     AuditRecord, CancelJobOutcome, EnqueueRequestOutcome, ErrorKind, Hold, JobOutputChunk, JobRecord,
-    JobState as DbJobState, NewJob, Role, TenantTx, seal_job_secret_env, secret_env_fits_sealed_bound,
-    worst_case_result_audit_bytes,
+    JobState as DbJobState, NewJob, Role, ScriptVersionRecord, TenantTx, seal_job_secret_env,
+    secret_env_fits_sealed_bound, worst_case_result_audit_bytes,
 };
 use ownrmm_proto::api::{
     CancelJobResponse, CreatedJobs, EmptyRequest, Interpreter, JOB_REQUEST_BYTES, JobInfo, JobOutputPage,
@@ -256,6 +256,32 @@ fn verify_offer_wire_bounds(
     let mut encoded = framed.encode(&limits).map_err(|_| Refusal::BadRequest)?;
     encoded.fill(0);
     Ok(())
+}
+
+/// Whether the offer of a rule's job fits a frame to the agent (`PR-70`; `MT-148`, item 4). A rule's job has
+/// no argument, no secret and no standard input (`MT-151`), and lives for `life_s` at most.
+pub(crate) fn rule_offer_fits(
+    version: &ScriptVersionRecord,
+    env: &BTreeMap<String, String>,
+    now_ms: u64,
+    life_s: u32,
+    frame_limit_bytes: usize,
+) -> bool {
+    verify_offer_wire_bounds(
+        now_ms,
+        now_ms.saturating_add(u64::from(life_s) * 1_000),
+        version.timeout_s,
+        version.output_cap_bytes,
+        version.interpreter,
+        &version.body,
+        &[],
+        env,
+        &BTreeMap::new(),
+        &[],
+        None,
+        frame_limit_bytes,
+    )
+    .is_ok()
 }
 
 fn opt_u64_value(value: Option<u64>) -> Result<Value, Refusal> {

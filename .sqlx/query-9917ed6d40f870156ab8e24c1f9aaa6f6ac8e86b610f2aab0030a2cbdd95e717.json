@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules\n             SET enabled = false, next_due_at = NULL, lease_until = NULL, revision = revision + 1, stop_reason = $3,\n                 stopped_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',\n                 updated_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2\n             RETURNING revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "rules",
+            "name": "revision"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9917ed6d40f870156ab8e24c1f9aaa6f6ac8e86b610f2aab0030a2cbdd95e717"
+}

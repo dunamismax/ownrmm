@@ -32,11 +32,17 @@ fn facts_for(audience: &str, hostname: &str, now_ms: u64) -> EnrollFacts {
     }
 }
 
-fn enroll_body(key: &SigningKey, token: &EnrollmentToken, audience: &str, hostname: &str, now_ms: u64) -> Vec<u8> {
+pub(super) fn enroll_body(
+    key: &SigningKey,
+    token: &EnrollmentToken,
+    audience: &str,
+    hostname: &str,
+    now_ms: u64,
+) -> Vec<u8> {
     build_enroll_request(key, token, facts_for(audience, hostname, now_ms)).expect("enroll body")
 }
 
-async fn post_enroll(world: &World, from: &str, body: Vec<u8>) -> Reply {
+pub(super) async fn post_enroll(world: &World, from: &str, body: Vec<u8>) -> Reply {
     let req = request("POST", "/v1/agent/enroll")
         .mark(AGENT_MARK)
         .from(from)

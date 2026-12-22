@@ -15,6 +15,7 @@ use crate::authority::{Hold, Place};
 use crate::convert;
 use crate::devices::{NewDevice, arch_name, os_family_name};
 use crate::error::{Error, ErrorKind};
+use crate::rules::RuleEvent;
 use crate::scope::TenantTx;
 
 /// Default maximum enrollment tokens (active, spent, expired and revoked together) per tenant (MT-104, Q-96).
@@ -688,6 +689,8 @@ impl TenantTx {
                 ("site_id".to_owned(), Value::Str(token.record.site.as_str().to_owned())),
             ]),
         });
+        // MT-152: only an admission sets rules off. A repeat (PR-35) returned above.
+        self.rule_events.push((RuleEvent::Enrollment { device: admission.device_id.clone() }, admission.now_ms));
 
         Ok(AdmissionOutcome::Admitted {
             device_id: admission.device_id.clone(),

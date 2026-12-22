@@ -348,6 +348,18 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Leaves a script version's parameters as nothing the server ever stored, so that whoever reads them
+    /// fails each time: a run that cannot work (MT-148, item 6).
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn break_script_parameters(&self, version: &ownrmm_proto::encoding::Id) {
+        let statement =
+            format!("UPDATE app.tenant_script_versions SET parameters = '[1]' WHERE id = '{}'", version.as_str());
+        self.change_one_row(statement).await;
+    }
+
     /// Takes `super_admin` from an operator and leaves their sessions as they are: one `UPDATE` of the
     /// operator's row, which waits for whoever holds it. The route of OA-22 never leaves an operator so:
     /// it ends their sessions in the same transaction, and a request of theirs that is in flight is then

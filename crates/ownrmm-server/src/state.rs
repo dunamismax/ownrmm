@@ -398,6 +398,10 @@ pub struct Bounds {
     pub policy_recompile_batch_limit: u32,
     /// Maximum batches drained in one pass before yielding (`MT-122`: 25).
     pub policy_recompile_max_batches_per_pass: usize,
+    /// How often the worker looks for due schedules and waiting occurrences of rules (`MT-154`: 10 seconds).
+    pub rule_sweep_interval: Duration,
+    /// The most schedules, and the most batches of occurrences, that one pass of it handles (`MT-154`: 200).
+    pub rule_pass_limit: u32,
     /// Periodic daily cadence for `app.x_roll_partitions()` and full rollup-before-drop passes (`MT-84`,
     /// `MT-126`: 24 hours).
     pub partition_roll_interval: Duration,
@@ -673,6 +677,8 @@ impl Default for Bounds {
             policy_recompile_sweep_interval: Duration::from_secs(60),
             policy_recompile_batch_limit: 100,
             policy_recompile_max_batches_per_pass: 25,
+            rule_sweep_interval: Duration::from_secs(10),
+            rule_pass_limit: 200,
             partition_roll_interval: Duration::from_secs(24 * 60 * 60),
             metric_rollup_interval: Duration::from_secs(15 * 60),
             metric_rollup_hours_per_call: 4,

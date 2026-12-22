@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.alerts\n                 (id, tenant_id, kind, severity, dedup_key, state, title, detail, occurrences, opened_at,\n                  last_seen_at, notify_due_at, last_event_seq, last_event_id)\n             SELECT $1, $2, 'rule_stopped', 'high', $3, 'open', 'Automation rule stopped', $4::text::jsonb, 1,\n                    at.now, at.now, at.now, 1, $5\n             FROM (SELECT 'epoch'::timestamptz + $6::bigint * interval '1 millisecond' AS now) AS at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "222bd7af4b34f3be2ecec9a2f9b83b67a59dc335cddf4c2e0615184c8f2eee40"
+}

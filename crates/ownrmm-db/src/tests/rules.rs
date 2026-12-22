@@ -1,5 +1,5 @@
-//! Rules and their occurrences (`P2.7a`): TM-15, TM-23, TM-50; PR-81, PR-139, PR-144; MT-89, MT-95, MT-97,
-//! MT-146 to MT-151.
+//! Rules and their occurrences (`P2.7a`, `P2.7b`): TM-15, TM-23, TM-50; PR-81, PR-139, PR-144; MT-89, MT-95, MT-97,
+//! MT-146 to MT-153; AL-45.
 //!
 //! Every time a worker judges with is passed in. The sweeps alone read the database's clock, so the fixtures
 //! lie in the past, where whatever is due is due on any day the tests run.
@@ -7,8 +7,10 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use ownrmm_proto::alert::AlertKind;
+use ownrmm_proto::alert::{AlertActorKind, AlertEventKind, AlertKind, AlertSeverity, AlertState, alert_event_id};
+use ownrmm_proto::audit::{AuditActor, AuditEntry};
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::json::Value;
 use sqlx::postgres::PgConnection;
 use sqlx::{Connection, Row};
 
@@ -18,11 +20,12 @@ use super::{
 };
 use crate::authority;
 use crate::platform::PlatformTx;
+use crate::rules::{RuleEvent, RuleEventOutcome};
 use crate::testing::{TestDatabase, run, waiting_for_a_lock};
 use crate::{
-    Db, DeletedSite, DueScheduleOutcome, ErrorKind, Hold, LockedRuleRun, PolicyTarget, RuleDefinition, RuleEvent,
-    RuleEventOutcome, RuleRecord, RuleRefusal, RuleRunOutcome, RuleRunStep, RuleSchedule, RuleScript, RuleStopReason,
-    RuleTrigger, SaveRuleOutcome, TenantScope, TenantTx, cross_tenant,
+    AlertEventWrite, AlertTransitionWrite, AuditRecord, Db, DeletedSite, DueScheduleOutcome, ErrorKind, Hold,
+    LockedRuleRun, PolicyTarget, RuleDefinition, RuleRecord, RuleRefusal, RuleRunOutcome, RuleRunStep, RuleSchedule,
+    RuleScript, RuleStopReason, RuleTrigger, SaveRuleOutcome, TenantScope, TenantTx, cross_tenant,
 };
 
 const MINUTE: u64 = 60_000;
@@ -58,6 +61,8 @@ impl Bench {
             ),
         )
         .await;
+        // The fixture writes an entry past its chain's head. These tests read the chain that the rules write.
+        must(&mut admin, "DELETE FROM app.audit_events").await;
         let db = database.connect(10).await;
         Some(Self { database, admin, db, tenant: id(&fixture_id(1, 1)), device: id(&fixture_id(1, 6)) })
     }
@@ -165,7 +170,7 @@ impl Bench {
             ),
         )
         .await;
-        RuleEvent::Alert { device: self.device.clone(), alert, event }
+        RuleEvent::Alert { kind, device: self.device.clone(), alert, event }
     }
 
     async fn jobs_of(&mut self, rule: &Id) -> i64 {
@@ -252,14 +257,13 @@ async fn dispatch(db: &Db, tenant: &Id, occurrence: &Id, first_job: u32, now_ms:
         }
     };
     let outcome = match run.must_stop() {
-        Some(reason) => RuleRunOutcome::MustStop(reason),
+        Some(reason) => RuleRunOutcome::MustStop { reason, device: None },
         None => tx.make_rule_jobs(&run, &job_ids(first_job, &run), now_ms).await.expect("a batch is made"),
     };
     let done = match outcome {
         RuleRunOutcome::Made { jobs, closed } => Dispatched::Made { jobs: jobs.len(), closed },
-        RuleRunOutcome::MustStop(reason) => {
-            tx.stop_rule(&run, reason, now_ms).await.expect("the rule stops");
-            tx.end_stopped_run(&run, now_ms).await.expect("the occurrence ends");
+        RuleRunOutcome::MustStop { reason, device } => {
+            tx.stop_rule(&run, reason, device.as_ref(), now_ms).await.expect("the rule stops");
             Dispatched::Stopped(reason)
         }
     };
@@ -451,8 +455,8 @@ fn mt_146_another_tenants_rules_are_out_of_reach_of_the_web_role() {
         let occurrence = format!(
             "INSERT INTO app.rule_occurrences
                      (id, tenant_id, rule_id, rule_revision, trigger, scheduled_for, superseded_at, created_at,
-                      deadline_at)
-                 VALUES (gen_random_uuid(), '{}', '{}', 1, 'schedule', now(), now() + interval '1 day', now(),
+                      waiting_since, deadline_at)
+                 VALUES (gen_random_uuid(), '{}', '{}', 1, 'schedule', now(), now() + interval '1 day', now(), now(),
                          now() + interval '1 hour')",
             other.as_str(),
             rule.id.as_str()
@@ -708,9 +712,11 @@ fn mt_147_a_due_time_from_a_clock_that_ran_ahead_is_found_and_corrected() {
         let due = bench.rule(&rule.id).await.next_due_ms;
         assert_eq!(due, Some(MONDAY + 2 * HOUR), "it was {ahead}");
         assert_eq!(bench.occurrences_of(&rule.id).await, 0);
-        // The lease is short and not gone, for a worker whose clock is behind the database's.
-        let lease = "SELECT (extract(epoch FROM lease_until) * 1000)::bigint FROM app.rules WHERE enabled";
-        assert_eq!(count(&mut bench.admin, lease).await, i64::try_from(MONDAY + 10_000).expect("ms"));
+        // The lease is short and not gone, by the database's clock: a worker whose own is far behind would
+        // otherwise claim the same schedule again at once, for as long as it is behind (MT-147, MT-154).
+        let lease = "SELECT count(*) FROM app.rules
+                     WHERE enabled AND lease_until BETWEEN now() + interval '5 seconds' AND now() + interval '10 seconds'";
+        assert_eq!(count(&mut bench.admin, lease).await, 1);
 
         // One that is due within nine days, but not yet, is left alone.
         must(&mut bench.admin, "UPDATE app.rules SET next_due_at = now() + interval '8 days' WHERE enabled").await;
@@ -1399,10 +1405,10 @@ fn mt_93_the_sweeps_of_rules_claim_in_order_within_their_limit_and_by_an_index()
                      FROM generate_series(1, 3000) AS n;
                  INSERT INTO app.rule_occurrences
                          (id, tenant_id, rule_id, rule_revision, trigger, scheduled_for, superseded_at, created_at,
-                          deadline_at, status, closed_at)
+                          waiting_since, deadline_at, status, closed_at)
                      SELECT ('cccccccc-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, '{bench_tenant}',
                             ('cccccccc-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, 1, 'schedule', now(),
-                            now() + interval '1 day', now() - n * interval '1 minute', now() + interval '1 hour',
+                            now() + interval '1 day', now(), now() - n * interval '1 minute', now() + interval '1 hour',
                             CASE WHEN n <= 20 THEN 'pending' ELSE 'dispatched' END,
                             CASE WHEN n > 20 THEN now() END
                      FROM generate_series(1, 3000) AS n;
@@ -1423,7 +1429,7 @@ fn mt_93_the_sweeps_of_rules_claim_in_order_within_their_limit_and_by_an_index()
                 "SELECT o.id FROM app.rule_occurrences AS o JOIN app.tenants AS t ON t.id = o.tenant_id
                  WHERE t.archived_at IS NULL AND o.status = 'pending'
                    AND (o.lease_until IS NULL OR o.lease_until <= now())
-                 ORDER BY o.created_at, o.id LIMIT 500 FOR NO KEY UPDATE OF o SKIP LOCKED",
+                 ORDER BY o.waiting_since, o.id LIMIT 500 FOR NO KEY UPDATE OF o SKIP LOCKED",
             ),
         ] {
             let plan = texts(&mut bench.admin, &format!("EXPLAIN (COSTS OFF) {statement}")).await.join("\n");
@@ -1453,9 +1459,292 @@ fn mt_93_the_sweeps_of_rules_claim_in_order_within_their_limit_and_by_an_index()
             numbered(cross_tenant::due_rule_occurrences(&bench.db, 500).await.expect("a sweep")),
             (1..=15).collect::<Vec<_>>()
         );
-        let leases = "SELECT count(*) FROM app.rules WHERE lease_until BETWEEN now() + interval '4 minutes'
-                      AND now() + interval '5 minutes'";
+        let leases = "SELECT count(*) FROM app.rules WHERE lease_until BETWEEN now() + interval '30 seconds'
+                      AND now() + interval '1 minute'";
         assert_eq!(count(&mut bench.admin, leases).await, 20);
+        bench.end().await;
+    });
+}
+
+impl Bench {
+    /// The tenant's audit entries of `action`, oldest first, each with who did it and what it names.
+    async fn audited(&self, action: &str) -> Vec<AuditEntry> {
+        let entries = self.tx().await.audit_entries(0, 500).await.expect("the chain");
+        entries.into_iter().map(|stored| stored.entry).filter(|entry| entry.action == action).collect()
+    }
+
+    /// The alerts that a rule was stopped: `state/occurrences/device/site/what resolved it`, oldest first.
+    async fn stopped_alerts(&mut self) -> Vec<String> {
+        texts(
+            &mut self.admin,
+            "SELECT concat_ws('/', state, occurrences, coalesce(device_id::text, '-'), coalesce(site_id::text, '-'),
+                              resolved_reason)
+             FROM app.alerts WHERE kind = 'rule_stopped' ORDER BY opened_at, id",
+        )
+        .await
+    }
+
+    /// Opens alerts about tenant 1's device in one transaction, through the statement the server uses.
+    async fn open_alerts(&self, alerts: &[(u32, AlertKind)], now_ms: u64) {
+        let mut tx = self.tx().await;
+        tx.lock_tenant(Hold::Shared).await.expect("the tenant's row");
+        for (n, kind) in alerts {
+            let alert = new_id(*n);
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Open {
+                    alert_id: alert.clone(),
+                    device_id: Some(self.device.clone()),
+                    site_id: Some(id(&fixture_id(1, 2))),
+                    kind: kind.as_str().to_owned(),
+                    dedup_key: format!("{}:{n}", kind.as_str()),
+                    severity: AlertSeverity::Warning,
+                    title: "x".to_owned(),
+                    detail_json: "{}".to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: None,
+                },
+                &[alert_event(&self.tenant, &alert, 1, AlertEventKind::Opened, now_ms)],
+                now_ms,
+            )
+            .await
+            .expect("the alert opens");
+        }
+        tx.commit().await.expect("commit");
+    }
+}
+
+fn alert_event(tenant: &Id, alert: &Id, seq: u64, kind: AlertEventKind, now_ms: u64) -> AlertEventWrite {
+    AlertEventWrite {
+        id: alert_event_id(tenant, alert, seq),
+        alert_id: alert.clone(),
+        seq,
+        event_kind: kind,
+        state_after: AlertState::Open,
+        severity: AlertSeverity::Warning,
+        flapping: false,
+        suppressed: false,
+        actor_kind: AlertActorKind::System,
+        actor_id: None,
+        detail_json: "{}".to_owned(),
+        occurred_ms: now_ms,
+        notify_eligible: true,
+    }
+}
+
+fn string(entry: &AuditEntry, name: &str) -> Option<String> {
+    match entry.detail.get(name) {
+        Some(Value::Str(text)) => Some(text.clone()),
+        Some(Value::Int(number)) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+#[test]
+fn mt_152_every_alert_of_a_transaction_sets_off_every_rule_of_its_kind_as_it_commits() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        let disk = RuleTrigger::Alert(AlertKind::DiskSpace);
+        let first = bench.create(1, &definition("first", disk.clone()), MONDAY).await;
+        let second = bench.create(2, &definition("second", disk.clone()), MONDAY).await;
+        let service =
+            bench.create(3, &definition("service", RuleTrigger::Alert(AlertKind::ServiceState)), MONDAY).await;
+        let off = bench.create(4, &definition("off", disk), MONDAY).await;
+        bench.save(&off, false, &id(ADMIN), MONDAY).await;
+
+        // Three alerts and three rules in one transaction: the place of the occurrences is taken once.
+        let opened = [(5_000, AlertKind::DiskSpace), (5_001, AlertKind::ServiceState), (5_002, AlertKind::DiskSpace)];
+        bench.open_alerts(&opened, MONDAY).await;
+        for (rule, occurrences) in [(&first, 2), (&second, 2), (&service, 1), (&off, 0)] {
+            assert_eq!(bench.occurrences_of(&rule.id).await, occurrences, "{}", rule.definition.name);
+        }
+
+        // It resolves and opens again: another event, another occurrence. A transaction that fails leaves none.
+        must(
+            &mut bench.admin,
+            &format!(
+                "UPDATE app.alerts SET state = 'resolved', resolved_at = now(), resolved_reason = 'recovered'
+                 WHERE id = '{}'",
+                new_id(5_001).as_str()
+            ),
+        )
+        .await;
+        for commits in [false, true] {
+            let mut tx = bench.tx().await;
+            tx.lock_tenant(Hold::Shared).await.expect("the tenant's row");
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Reopen {
+                    alert_id: new_id(5_001),
+                    severity: AlertSeverity::Warning,
+                    title: "x".to_owned(),
+                    detail_json: "{}".to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: None,
+                },
+                &[alert_event(&bench.tenant, &new_id(5_001), 2, AlertEventKind::Reopened, MONDAY + 1)],
+                MONDAY + 1,
+            )
+            .await
+            .expect("the alert opens again");
+            if commits {
+                tx.commit().await.expect("commit");
+            }
+            assert_eq!(bench.occurrences_of(&service.id).await, if commits { 2 } else { 1 });
+        }
+
+        // Another tenant's rules of the same kind heard nothing.
+        let elsewhere = "SELECT count(*) FROM app.rule_occurrences AS o JOIN app.alerts AS a ON a.id = o.alert_id
+                         WHERE a.tenant_id <> o.tenant_id";
+        assert_eq!(count(&mut bench.admin, elsewhere).await, 0);
+        bench.end().await;
+    });
+}
+
+#[test]
+fn mt_152_no_event_can_be_noted_once_the_heads_are_held() {
+    run(async {
+        let Some(bench) = Bench::new().await else { return };
+        let mut tx = bench.tx().await;
+        tx.lock_tenant(Hold::Shared).await.expect("the tenant's row");
+        tx.audit(AuditRecord {
+            time_ms: MONDAY,
+            actor: AuditActor::System,
+            action: "device.enroll".to_owned(),
+            target: None,
+            detail: BTreeMap::new(),
+        });
+        tx.lock_audit_chains().await.expect("the heads");
+        tx.rule_events.push((RuleEvent::Enrollment { device: bench.device.clone() }, MONDAY));
+        let refused = tx.commit().await.expect_err("an event noted after the heads were taken");
+        assert_eq!(refused.kind(), ErrorKind::LockOrder);
+        bench.end().await;
+    });
+}
+
+#[test]
+fn al_45_mt_153_a_stop_raises_one_alert_and_names_who_answers_for_the_rule() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        // Created by one super admin and saved by another: the second answers for it.
+        let other = new_id(900);
+        must(
+            &mut bench.admin,
+            &format!(
+                "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
+                     VALUES ('{}', 'other@example.test', 'Other', true, now())",
+                other.as_str()
+            ),
+        )
+        .await;
+        let made = bench.create(1, &nightly(), MONDAY).await;
+        let rule = bench.save(&made, true, &other, MONDAY + 1).await;
+        let now = MONDAY + 2 * HOUR;
+        bench.record(&rule.id, 100, now).await;
+        assert_eq!(bench.dispatch(100, 1_000, now).await, Dispatched::Made { jobs: 1, closed: true });
+
+        // A run that went well: one entry for its job and one for the occurrence, both the rule's.
+        for (action, target) in [("job.create", new_id(1_000)), ("rule.occurrence", rule.id.clone())] {
+            let entries = bench.audited(action).await;
+            let [entry] = entries.as_slice() else { panic!("{action}: {entries:?}") };
+            assert_eq!(entry.actor, AuditActor::Rule(rule.id.clone()), "{action}");
+            assert_eq!(entry.target.as_ref().and_then(|(_, id)| id.clone()), Some(target), "{action}");
+            for (name, value) in [
+                ("author_operator_id", other.as_str()),
+                ("created_by", ADMIN),
+                ("occurrence_id", new_id(100).as_str()),
+                ("rule_revision", "2"),
+                ("trigger", "schedule"),
+            ] {
+                assert_eq!(string(entry, name).as_deref(), Some(value), "{action}: {name}");
+            }
+        }
+        let ended = bench.audited("rule.occurrence").await;
+        assert_eq!(string(&ended[0], "status").as_deref(), Some("dispatched"));
+        assert_eq!(string(&ended[0], "jobs_made").as_deref(), Some("1"));
+        assert_eq!(string(&ended[0], "scheduled_ms"), Some(now.to_string()));
+
+        // The author is disabled: the next run stops the rule and raises the alert, about no device.
+        must(
+            &mut bench.admin,
+            &format!("UPDATE app.operators SET disabled_at = now() WHERE id = '{}'", other.as_str()),
+        )
+        .await;
+        bench.record(&rule.id, 101, now + DAY).await;
+        let stopped = bench.dispatch(101, 1_010, now + DAY).await;
+        assert_eq!(stopped, Dispatched::Stopped(RuleStopReason::AuthorDisabled));
+        assert_eq!(bench.stopped_alerts().await, ["open/1/-/-"]);
+        let entries = bench.audited("rule.stop").await;
+        let [entry] = entries.as_slice() else { panic!("{entries:?}") };
+        assert_eq!(entry.actor, AuditActor::Rule(rule.id.clone()));
+        for (name, value) in [
+            ("reason", "author_disabled"),
+            ("author_operator_id", other.as_str()),
+            ("created_by", ADMIN),
+            ("rule_revision", "2"),
+            ("jobs_made", "0"),
+        ] {
+            assert_eq!(string(entry, name).as_deref(), Some(value), "{name}");
+        }
+        assert_eq!(bench.jobs_of(&rule.id).await, 1);
+
+        // Disabling a stopped rule leaves the alert, enabling it again resolves it, and a second stop opens another.
+        let mut tx = bench.change(&id(ADMIN)).await;
+        let current = tx.rule(&rule.id).await.expect("read").expect("the rule");
+        assert_eq!(current.stopped, Some((RuleStopReason::AuthorDisabled, now + DAY)));
+        drop(tx);
+        let again = bench.save(&rule, true, &id(ADMIN), now + DAY + 1).await;
+        assert_eq!(again.stopped, None);
+        assert_eq!(bench.stopped_alerts().await, ["resolved/1/-/-/recovered"]);
+        must(
+            &mut bench.admin,
+            &format!("UPDATE app.operators SET disabled_at = now(), is_super_admin = false WHERE id = '{ADMIN}'"),
+        )
+        .await;
+        bench.record(&rule.id, 102, now + 2 * DAY).await;
+        bench.dispatch(102, 1_020, now + 2 * DAY).await;
+        assert_eq!(bench.stopped_alerts().await, ["resolved/1/-/-/recovered", "open/1/-/-"]);
+
+        // Deleting it resolves that one too.
+        let mut tx = bench.change(&other).await;
+        tx.delete_rule(&rule.id, now + 2 * DAY + 1).await.expect("deleted").expect("the rule");
+        tx.commit().await.expect("commit");
+        assert_eq!(bench.stopped_alerts().await, ["resolved/1/-/-/recovered", "resolved/1/-/-/recovered"]);
+        bench.end().await;
+    });
+}
+
+#[test]
+fn mt_153_a_cancelled_run_names_no_author_and_a_device_that_left_is_counted() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        let rule = bench.create(1, &definition("remedy", RuleTrigger::Alert(AlertKind::DiskSpace)), MONDAY).await;
+        // The rule is saved while an occurrence of its first revision waits.
+        bench.open_alerts(&[(5_000, AlertKind::DiskSpace)], MONDAY).await;
+        bench.save(&rule, true, &id(ADMIN), MONDAY + 1).await;
+        bench.open_alerts(&[(5_001, AlertKind::DiskSpace)], MONDAY + 2).await;
+        must(&mut bench.admin, "UPDATE app.devices SET revoked_at = now()").await;
+        let mut outcomes = Vec::new();
+        for claimed in cross_tenant::due_rule_occurrences(&bench.db, 500).await.expect("a sweep") {
+            outcomes.push(dispatch(&bench.db, &claimed.tenant, &claimed.id, 1_000, MONDAY + 3).await);
+        }
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.contains(&Dispatched::Cancelled), "{outcomes:?}");
+        assert!(outcomes.contains(&Dispatched::Made { jobs: 0, closed: true }), "{outcomes:?}");
+
+        let entries = bench.audited("rule.occurrence").await;
+        let find = |status: &str| {
+            entries.iter().find(|entry| string(entry, "status").as_deref() == Some(status)).expect("an entry")
+        };
+        let cancelled = find("cancelled");
+        assert_eq!(string(cancelled, "reason").as_deref(), Some("rule_changed"));
+        assert_eq!(string(cancelled, "rule_revision").as_deref(), Some("1"));
+        assert_eq!(string(cancelled, "author_operator_id"), None, "the first revision's author is not stored");
+        assert_eq!(string(cancelled, "alert_id").as_deref(), Some(new_id(5_000).as_str()));
+        // The one device was revoked: it was considered, and passed over.
+        let empty = find("dispatched");
+        assert_eq!(string(empty, "devices_considered").as_deref(), Some("1"));
+        assert_eq!(string(empty, "skipped_ineligible").as_deref(), Some("1"));
         bench.end().await;
     });
 }

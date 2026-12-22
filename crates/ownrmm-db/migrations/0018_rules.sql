@@ -145,6 +145,8 @@ CREATE TABLE app.rule_occurrences (
     skipped_cooldown integer NOT NULL DEFAULT 0,
     skipped_ineligible integer NOT NULL DEFAULT 0,
     closed_at timestamptz,
+    -- When it began to wait for its next batch: the sweep's order (MT-154).
+    waiting_since timestamptz NOT NULL,
     lease_until timestamptz,
     CONSTRAINT rule_occurrences_tenant_id_id_key UNIQUE (tenant_id, id),
     -- What a job references, so that its occurrence is one of its own rule.
@@ -193,7 +195,7 @@ CREATE UNIQUE INDEX rule_occurrences_one_per_enrollment
 CREATE UNIQUE INDEX rule_occurrences_one_per_alert_event
     ON app.rule_occurrences (tenant_id, rule_id, alert_event_id) WHERE trigger = 'alert';
 -- `x_due_rule_occurrences` reads across tenants, so this index does not lead with the tenant.
-CREATE INDEX rule_occurrences_waiting ON app.rule_occurrences (created_at, id) WHERE status = 'pending';
+CREATE INDEX rule_occurrences_waiting ON app.rule_occurrences (waiting_since, id) WHERE status = 'pending';
 -- A rule's occurrences, newest first, for its page.
 CREATE INDEX rule_occurrences_tenant_rule_created
     ON app.rule_occurrences (tenant_id, rule_id, created_at DESC, id DESC);
@@ -271,7 +273,7 @@ AS $fn$
         FOR NO KEY UPDATE OF r SKIP LOCKED
     )
     UPDATE app.rules AS r
-    SET lease_until = now() + interval '5 minutes'
+    SET lease_until = now() + interval '1 minute'
     FROM due
     WHERE r.tenant_id = due.tenant_id AND r.id = due.id
     RETURNING r.tenant_id, r.id
@@ -291,12 +293,12 @@ AS $fn$
         WHERE t.archived_at IS NULL
           AND o.status = 'pending'
           AND (o.lease_until IS NULL OR o.lease_until <= now())
-        ORDER BY o.created_at ASC, o.id ASC
+        ORDER BY o.waiting_since ASC, o.id ASC
         LIMIT least(greatest(coalesce(p_limit, 0), 0), 500)
         FOR NO KEY UPDATE OF o SKIP LOCKED
     )
     UPDATE app.rule_occurrences AS o
-    SET lease_until = now() + interval '5 minutes'
+    SET lease_until = now() + interval '1 minute'
     FROM due
     WHERE o.tenant_id = due.tenant_id AND o.id = due.id
     RETURNING o.tenant_id, o.id

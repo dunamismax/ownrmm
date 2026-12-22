@@ -202,7 +202,7 @@ pub async fn presence_flush(db: &Db, epoch: u64, batch: &[Presence]) -> Result<u
 }
 
 /// A row that a sweep claimed: the work is then done inside that tenant's own scope
-/// ([`crate::TenantScope::for_claimed`]). The claim is a lease of five minutes, not a lock: it can expire and
+/// ([`crate::TenantScope::for_claimed`]). The claim is a lease of five minutes (one for rules, MT-154), not a lock: it can expire and
 /// be claimed again, so handling a pair twice must be harmless (MT-41).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claimed {

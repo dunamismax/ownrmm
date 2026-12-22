@@ -3788,7 +3788,7 @@ export type AlertActorKind = "system" | "operator" | "device" | "rule";
 
 export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "unapproved_remote_access";
 
-export type AlertKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "duplicate_identity" | "policy_compile_limit" | "device_journal_full" | "job_secret_unreadable" | "agent_removed" | "unapproved_remote_access";
+export type AlertKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "duplicate_identity" | "policy_compile_limit" | "device_journal_full" | "job_secret_unreadable" | "agent_removed" | "unapproved_remote_access" | "rule_stopped";
 
 export type AlertStatusCounts = { 
 /**

@@ -11,6 +11,7 @@ use crate::cross_tenant::{self, Claimed};
 use crate::db::{Db, RolledBack};
 use crate::error::{Error, ErrorKind};
 use crate::platform::Session;
+use crate::rules::RuleEvent;
 
 /// What an operator is in one tenant (D-7, MT-5, MT-66).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -213,6 +214,7 @@ impl TenantScope {
             tenant_id: self.tenant_id.clone(),
             tenant_audit: Vec::new(),
             platform_audit: Vec::new(),
+            rule_events: Vec::new(),
             held: Held::default(),
         }
     }
@@ -228,6 +230,8 @@ pub struct TenantTx {
     pub(crate) tenant_id: Id,
     tenant_audit: Vec<AuditRecord>,
     platform_audit: Vec<AuditRecord>,
+    /// What this transaction did that can set rules off, and when: worked off as it commits (MT-152).
+    pub(crate) rule_events: Vec<(RuleEvent, u64)>,
     /// The row locks this transaction holds, in the order of MT-95.
     pub(crate) held: Held,
 }
@@ -259,14 +263,16 @@ impl TenantTx {
         self.platform_audit.push(record);
     }
 
-    /// Writes the audit entries and commits. Appending is the last step before the commit, so a chain's head
-    /// is locked for an instant; the tenant's head is locked before the platform's (MT-47).
+    /// Records what the transaction's enrollment or alerts set off (MT-152), writes the audit entries and
+    /// commits. Appending is the last step before the commit, so a chain's head is locked for an instant; the
+    /// tenant's head is locked before the platform's (MT-47).
     ///
     /// # Errors
     ///
     /// [`ErrorKind::Audit`] when an entry has no canonical form or the tenant has no chain, or a database
     /// error. In every case nothing of the transaction is kept.
     pub async fn commit(mut self) -> Result<(), Error> {
+        self.record_rule_events().await?;
         self.take_heads()?;
         audit::append_tenant(&mut self.tx, self.tenant, &self.tenant_id, &self.tenant_audit).await?;
         audit::append_platform(&mut self.tx, &self.platform_audit).await?;
@@ -299,6 +305,7 @@ impl TenantTx {
     ///
     /// [`ErrorKind::Audit`] when the tenant has no chain, or a database error.
     pub async fn lock_audit_chains(&mut self) -> Result<(), Error> {
+        self.record_rule_events().await?;
         self.take_heads()?;
         if !self.tenant_audit.is_empty() {
             audit::lock_tenant_head(&mut self.tx, self.tenant).await?;

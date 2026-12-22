@@ -59,7 +59,7 @@ fn make_heartbeat(time_ms: u64, pending_reboot: bool, disks: Vec<Disk>) -> Heart
     }
 }
 
-async fn send_heartbeat_and_wait(
+pub(super) async fn send_heartbeat_and_wait(
     world: &World,
     device_id: &Id,
     key: &SigningKey,

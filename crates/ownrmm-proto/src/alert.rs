@@ -568,7 +568,7 @@ impl MonitorKind {
 
 /// Complete catalog of built-in `app.alerts.kind` values: the 12 continuous polling monitors of
 /// [`MonitorKind`] (`AL-10`–`AL-17`), the 4 direct operational/security alerts of `AL-18`, and
-/// [`AlertKind::AgentRemoved`] (`AL-42`, `P2.6f`).
+/// [`AlertKind::AgentRemoved`] (`AL-42`, `P2.6f`) and [`AlertKind::RuleStopped`] (`AL-45`, `P2.7b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -610,6 +610,8 @@ pub enum AlertKind {
     AgentRemoved,
     /// Unapproved remote-access or RMM product detected (`AL-43`, `AL-44`, `P2.6`).
     UnapprovedRemoteAccess,
+    /// The server stopped a schedule or a triggered remediation (`AL-45`, `MT-89`, `P2.7b`).
+    RuleStopped,
 }
 
 impl AlertKind {
@@ -635,6 +637,7 @@ impl AlertKind {
             Self::JobSecretUnreadable => "job_secret_unreadable",
             Self::AgentRemoved => "agent_removed",
             Self::UnapprovedRemoteAccess => "unapproved_remote_access",
+            Self::RuleStopped => "rule_stopped",
         }
     }
 
@@ -660,6 +663,7 @@ impl AlertKind {
             "job_secret_unreadable" => Some(Self::JobSecretUnreadable),
             "agent_removed" => Some(Self::AgentRemoved),
             "unapproved_remote_access" => Some(Self::UnapprovedRemoteAccess),
+            "rule_stopped" => Some(Self::RuleStopped),
             _ => None,
         }
     }

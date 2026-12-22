@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ownrmm_proto::alert::alert_event_id;
+use ownrmm_proto::alert::{AlertKind, alert_event_id};
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{PolicyAck, PolicyRefusal};
 use ownrmm_proto::encoding::Id;
@@ -1244,6 +1244,7 @@ impl TenantTx {
             )
             .execute(&mut *self.tx)
             .await?;
+            self.note_opened_alert(AlertKind::PolicyCompileLimit, Some(device_id), row.id, open_event_id, now_ms);
         }
         Ok(row.opened)
     }
@@ -1255,69 +1256,7 @@ impl TenantTx {
     ///
     /// [`ErrorKind::LockOrder`] if the tenant row is not held or `Place::Alert` is out of order, or a database error.
     pub async fn resolve_policy_compile_limit_alert(&mut self, device_id: &Id, now_ms: u64) -> Result<bool, Error> {
-        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
-        self.held.check_unknown_key(Place::Alert)?;
-        let dedup_key = format!("policy_compile_limit:{device_id}");
-        let now = convert::ms(now_ms)?;
-        let row = sqlx::query!(
-            r#"SELECT id, severity, last_event_seq
-               FROM app.alerts
-               WHERE tenant_id = $1 AND dedup_key = $2 AND state <> 'resolved'
-               FOR NO KEY UPDATE"#,
-            self.tenant,
-            dedup_key,
-        )
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        let Some(row) = row else {
-            return Ok(false);
-        };
-        self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
-        let next_seq = convert::unsigned(row.last_event_seq)?.saturating_add(1);
-        let alert_id = convert::id(row.id);
-        let event_id = alert_event_id(&self.tenant_id, &alert_id, next_seq);
-        let event_uuid = convert::uuid(&event_id)?;
-        let next_seq_i64 = convert::ms(next_seq)?;
-        sqlx::query!(
-            "UPDATE app.alerts
-             SET state = 'resolved',
-                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
-                 resolved_reason = 'recovered',
-                 flapping = false,
-                 flapping_since = NULL,
-                 observation_stale = false,
-                 observation_stale_at = NULL,
-                 notify_due_at = NULL,
-                 lease_until = NULL,
-                 last_event_seq = $4,
-                 last_event_id = $5,
-                 version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END
-             WHERE tenant_id = $1 AND id = $2",
-            self.tenant,
-            row.id,
-            now,
-            next_seq_i64,
-            event_uuid,
-        )
-        .execute(&mut *self.tx)
-        .await?;
-        sqlx::query!(
-            "INSERT INTO app.alert_events
-                 (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
-                  actor_kind, actor_id, detail, occurred_at, notify_eligible)
-             VALUES ($1, $2, $3, $4, 'recovered', 'resolved', $5, false, false,
-                     'system', NULL, '{\"resolved_reason\":\"recovered\"}'::jsonb,
-                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond', false)",
-            event_uuid,
-            self.tenant,
-            row.id,
-            next_seq_i64,
-            row.severity,
-            now,
-        )
-        .execute(&mut *self.tx)
-        .await?;
-        Ok(true)
+        self.resolve_direct_alert(&format!("policy_compile_limit:{device_id}"), now_ms).await
     }
 
     /// Resolves open `policy_compile_limit` alerts for a batch of devices in one ascending-ID ordered

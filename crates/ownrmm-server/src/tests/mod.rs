@@ -46,6 +46,7 @@ mod policy_authoring;
 mod policy_recompile;
 mod remote_access_alerts;
 mod revoke_archive;
+mod rules;
 mod secure_boot_alerts;
 mod service_alerts;
 mod signin;

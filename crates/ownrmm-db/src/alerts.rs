@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use ownrmm_proto::alert::{
-    AlertActorKind, AlertCursor, AlertEffectiveStatus, AlertEventKind, AlertResolvedReason, AlertSeverity, AlertState,
-    MonitorPhase, SiteOfflineMemberCursor, alert_event_id, validate_ack_note,
+    AlertActorKind, AlertCursor, AlertEffectiveStatus, AlertEventKind, AlertKind, AlertResolvedReason, AlertSeverity,
+    AlertState, MonitorPhase, SiteOfflineMemberCursor, alert_event_id, validate_ack_note,
 };
 use ownrmm_proto::api::{
     AcknowledgeAlertResponse, AlertDetailResponse, AlertEventInfo, AlertListResponse, AlertStatusCounts, AlertSummary,
@@ -656,6 +656,78 @@ impl TenantTx {
         }))
     }
 
+    /// Resolves the open direct alert with this dedup key, if there is one, because what it was raised for is
+    /// over (`MT-123.2`, `AL-18`, `AL-45`): as `recovered`, by the system and without a notification. Says
+    /// whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the tenant row is not held or `Place::Alert` is out of order, or a database error.
+    pub(crate) async fn resolve_direct_alert(&mut self, dedup_key: &str, now_ms: u64) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.check_unknown_key(Place::Alert)?;
+        let now = convert::ms(now_ms)?;
+        let row = sqlx::query!(
+            r#"SELECT id, severity, last_event_seq
+               FROM app.alerts
+               WHERE tenant_id = $1 AND dedup_key = $2 AND state <> 'resolved'
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            dedup_key,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        self.held.take(Place::Alert, row.id, Hold::Exclusive)?;
+        let next_seq = convert::unsigned(row.last_event_seq)?.saturating_add(1);
+        let alert_id = convert::id(row.id);
+        let event_id = alert_event_id(&self.tenant_id, &alert_id, next_seq);
+        let event_uuid = convert::uuid(&event_id)?;
+        let next_seq_i64 = convert::ms(next_seq)?;
+        sqlx::query!(
+            "UPDATE app.alerts
+             SET state = 'resolved',
+                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 resolved_reason = 'recovered',
+                 flapping = false,
+                 flapping_since = NULL,
+                 observation_stale = false,
+                 observation_stale_at = NULL,
+                 notify_due_at = NULL,
+                 lease_until = NULL,
+                 last_event_seq = $4,
+                 last_event_id = $5,
+                 version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            row.id,
+            now,
+            next_seq_i64,
+            event_uuid,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        sqlx::query!(
+            "INSERT INTO app.alert_events
+                 (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                  actor_kind, actor_id, detail, occurred_at, notify_eligible)
+             VALUES ($1, $2, $3, $4, 'recovered', 'resolved', $5, false, false,
+                     'system', NULL, '{\"resolved_reason\":\"recovered\"}'::jsonb,
+                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond', false)",
+            event_uuid,
+            self.tenant,
+            row.id,
+            next_seq_i64,
+            row.severity,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(true)
+    }
+
     /// Applies an [`AlertTransitionWrite`] to `app.alerts` (`Place::Alert`, `FOR NO KEY UPDATE`) and appends
     /// every [`AlertEventWrite`] to `app.alert_events` atomically (`AL-1`, `AL-4`, `MT-131`).
     ///
@@ -682,7 +754,8 @@ impl TenantTx {
             None => (None, None),
         };
 
-        match transition {
+        // The kind and the device of an alert that opens or opens again, for the rules it sets off (MT-152).
+        let (opened_kind, opened_device) = match transition {
             AlertTransitionWrite::Open {
                 alert_id,
                 device_id,
@@ -734,6 +807,7 @@ impl TenantTx {
                 )
                 .execute(&mut *self.tx)
                 .await?;
+                (AlertKind::parse(kind), device_id.clone())
             }
             AlertTransitionWrite::Reopen {
                 alert_id,
@@ -749,16 +823,16 @@ impl TenantTx {
                 let flap_since = flapping_since_ms.map(convert::ms).transpose()?;
                 let notify_due = notify_due_at_ms.map(convert::ms).transpose()?;
                 // Lock FOR NO KEY UPDATE before updating (MT-131.2).
-                let locked = sqlx::query_scalar!(
-                    "SELECT id FROM app.alerts WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+                let locked = sqlx::query!(
+                    "SELECT kind, device_id FROM app.alerts WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
                     self.tenant,
                     alert_uuid,
                 )
                 .fetch_optional(&mut *self.tx)
                 .await?;
-                if locked.is_none() {
+                let Some(locked) = locked else {
                     return Err(Error::new(ErrorKind::Invalid, "alert to reopen does not exist"));
-                }
+                };
                 sqlx::query!(
                     "UPDATE app.alerts
                      SET state = 'open',
@@ -800,6 +874,7 @@ impl TenantTx {
                 )
                 .execute(&mut *self.tx)
                 .await?;
+                (AlertKind::parse(&locked.kind), locked.device_id.map(convert::id))
             }
             AlertTransitionWrite::UpdateActive {
                 alert_id,
@@ -875,6 +950,7 @@ impl TenantTx {
                 )
                 .execute(&mut *self.tx)
                 .await?;
+                (None, None)
             }
             AlertTransitionWrite::Resolve {
                 alert_id,
@@ -953,9 +1029,18 @@ impl TenantTx {
                 self.insert_alert_events(&adjusted_events).await?;
                 return Ok(());
             }
-        }
+        };
 
-        self.insert_alert_events(events).await
+        self.insert_alert_events(events).await?;
+        if let Some(kind) = opened_kind {
+            for event in events {
+                if matches!(event.event_kind, AlertEventKind::Opened | AlertEventKind::Reopened) {
+                    let alert = convert::uuid(&event.alert_id)?;
+                    self.note_opened_alert(kind, opened_device.as_ref(), alert, event.id.clone(), now_ms);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn insert_alert_events(&mut self, events: &[AlertEventWrite]) -> Result<(), Error> {

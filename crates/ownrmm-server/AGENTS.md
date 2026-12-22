@@ -90,6 +90,7 @@ OWNRMM_REVISION=$(git rev-parse HEAD) cargo build -p ownrmm-server --locked
 - **A ceremony's cookie and its options are `ceremony.rs`'s** (OA-17, OA-60). No handler writes a cookie's attributes, an RP ID or a list of algorithms itself; the RP ID is `RelyingParty::rp_id`, and a route that takes a passkey answers `404` when `state.relying_party` is `None` (OA-3).
 - **A secret that passes through an answer is in that one answer.** A setup token and a new TOTP seed are made, hashed or sealed, and returned in the response of the request that made them, and nothing can read either back. Their request and answer types show sizes alone in `Debug`, and an audit entry names a token by its identifier.
 - **A permit for blocking work goes into the worker.** A request's future is dropped when its client hangs up, and the blocking worker runs on. A permit that the async caller holds is then free while the work it bounds is still running (`password::Turns::take`).
+- **A periodic worker sleeps before its first pass and races each pass against the stop** (`P2.7b`; [docs/security.md](../../docs/security.md), section 6). One that asks the pool at once opens a connection at the start, and with the database down it holds every shutdown up for five seconds. Only the tests that run without a database show it (`tests::lifecycle`, `tests/program.rs`).
 
 ## Testing pitfalls
 

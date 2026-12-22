@@ -1,33 +1,36 @@
 //! Rules and their occurrences: schedules, enrollment scripts and triggered remediations (`MT-89`, `MT-146`
-//! to `MT-151`).
+//! to `MT-153`, `AL-45`).
 //!
 //! A rule makes jobs without an operator's request, and with its author's authority. Three transactions do
 //! it, and a crash between two of them loses nothing and repeats nothing:
 //!
 //! 1. A sweep leases a due schedule, and [`TenantTx::record_due_schedule`] records its occurrence and moves
-//!    the schedule on. An enrollment or an alert records its own with [`TenantTx::record_rule_event`].
+//!    the schedule on. An enrollment or an alert records its own as its transaction commits (`MT-152`).
 //! 2. A sweep leases a waiting occurrence, and [`TenantTx::begin_rule_run`] locks everything the run's
 //!    authority rests on and says what is to be done.
 //! 3. In that same transaction [`TenantTx::make_rule_jobs`] makes one batch of jobs, or
-//!    [`TenantTx::stop_rule`] stops the rule and [`TenantTx::end_stopped_run`] ends the occurrence.
+//!    [`TenantTx::stop_rule`] stops the rule, raises its alert and ends the occurrence.
 //!
-//! The caller passes in the time and every identifier, commits, and records its audit entries.
+//! The caller passes in the time and the identifiers of schedules' occurrences and of jobs, and commits. The
+//! audit entries and the alert are made here, so that no caller can leave one out (`MT-153`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ownrmm_proto::alert::AlertKind;
+use ownrmm_proto::alert::{AlertKind, alert_event_id, alert_incident_id};
 use ownrmm_proto::api::{ScriptParameter, resolve_library_parameters};
-use ownrmm_proto::encoding::{Id, OsFamily};
+use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
+use ownrmm_proto::encoding::{Id, OsFamily, hex_encode, sha256};
 use ownrmm_proto::job::interpreter_supports_os;
-use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::json::{self, MAX_INT, Value};
 use sqlx::Connection as _;
 use sqlx::types::Uuid;
 
-use crate::authority::{self, Hold, Place};
+use crate::audit::AuditRecord;
+use crate::authority::{self, ALL, Hold, Place};
 use crate::convert;
 use crate::devices::LockedRunDevice;
 use crate::error::{Error, ErrorKind};
-use crate::jobs::{NewJob, RuleOrigin, worst_case_result_audit_bytes};
+use crate::jobs::{NewJob, RuleOrigin, interpreter_name, worst_case_result_audit_bytes};
 use crate::library::ScriptVersionRecord;
 use crate::platform::Operator;
 use crate::policy::{PolicyTarget, parse_ring, ring_str};
@@ -51,15 +54,14 @@ pub const RULE_LATE_LIMIT_DEFAULT_S: u32 = 3_600;
 /// The same for an enrollment, which happens once (`MT-148`).
 pub const RULE_LATE_LIMIT_ENROLLMENT_DEFAULT_S: u32 = 86_400;
 
-/// How long a schedule that was claimed and is not due is left alone, for a worker whose clock is behind the
-/// database's (`MT-147`).
-const NOT_DUE_LEASE_MS: i64 = 10_000;
-
 /// The window in which the cutoff counts a rule's runs for one device (`MT-150`).
 const CUTOFF_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// `invalid_parameter_value`: what PostgreSQL answers to a time zone it does not know.
 const INVALID_PARAMETER: &str = "22023";
+
+/// Domain separation prefix of the identifier of an occurrence that an event set off (`MT-152`).
+const OCCURRENCE_ID_TAG: &[u8] = b"ownrmm.v1.rule_occurrence\0";
 
 /// The largest text `rules.parameters` may hold; the column's own constraint has the same number.
 const PARAMETERS_BYTES: usize = 131_072;
@@ -271,7 +273,7 @@ pub enum SaveRuleOutcome {
 
 /// What sets off a rule that is no schedule (`MT-146`, item 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuleEvent {
+pub(crate) enum RuleEvent {
     /// This device enrolled.
     Enrollment {
         /// The device.
@@ -279,6 +281,8 @@ pub enum RuleEvent {
     },
     /// This alert opened, or opened again.
     Alert {
+        /// The alert's kind.
+        kind: AlertKind,
         /// The device the alert is about.
         device: Id,
         /// The alert.
@@ -290,7 +294,7 @@ pub enum RuleEvent {
 
 /// What came of [`TenantTx::record_rule_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleEventOutcome {
+pub(crate) enum RuleEventOutcome {
     /// The occurrence waits for the sweep.
     Recorded,
     /// This event has set off this rule before.
@@ -315,7 +319,7 @@ pub enum DueScheduleOutcome {
     },
     /// The slot had its occurrence already; the schedule moved on.
     AlreadyRecorded,
-    /// The rule cannot go on and is stopped. The caller audits it and raises `MT-89`'s alert.
+    /// The rule cannot go on: it is stopped, and its alert is raised (`MT-89`).
     Stopped(RuleStopReason),
 }
 
@@ -348,8 +352,8 @@ pub struct LockedRuleRun {
     version: ScriptVersionRecord,
     /// The devices of the batch, and whether each may have a job for all but `MT-150`.
     devices: Vec<(LockedRunDevice, bool)>,
-    /// How many devices were picked, and the last of them.
-    picked: usize,
+    /// How many devices this batch considers, and the last that was picked.
+    considered: usize,
     last: Option<Uuid>,
     /// Whether these are the last devices of the occurrence.
     ends: bool,
@@ -417,9 +421,13 @@ pub enum RuleRunOutcome {
         /// Whether the occurrence is closed. If not, its next batch waits for the sweep.
         closed: bool,
     },
-    /// The rule must stop for this reason (`MT-150`). Nothing was changed: the caller goes on with
-    /// [`TenantTx::stop_rule`].
-    MustStop(RuleStopReason),
+    /// The rule must stop (`MT-150`). Nothing was changed: the caller goes on with [`TenantTx::stop_rule`].
+    MustStop {
+        /// Why.
+        reason: RuleStopReason,
+        /// The device it was set off for too often, for [`RuleStopReason::LoopCutoff`].
+        device: Option<Id>,
+    },
 }
 
 /// The columns of a rule as they are read.
@@ -615,8 +623,8 @@ impl<'a> TriggerColumns<'a> {
 /// that a new one cannot be added without an answer.
 const fn sets_off_rules(kind: AlertKind) -> bool {
     match kind {
-        // AL-17: one alert for a site. AL-42: the agent is gone.
-        AlertKind::DeviceOffline | AlertKind::AgentRemoved => false,
+        // AL-17: one alert for a site. AL-42: the agent is gone. AL-45: about a rule, and no device.
+        AlertKind::DeviceOffline | AlertKind::AgentRemoved | AlertKind::RuleStopped => false,
         AlertKind::DiskSpace
         | AlertKind::ServiceState
         | AlertKind::EventLogMatch
@@ -677,12 +685,16 @@ fn declared_parameters(version: &ScriptVersionRecord) -> Result<Vec<ScriptParame
 
 /// The public environment of a rule's jobs, or `None` when the parameters are not what the version declares.
 /// The caller has refused a version that declares a secret one.
+///
+/// The two largest audit entries that a job of the rule can lead to must fit (`MT-91`, `MT-153`): one that
+/// did not would fail every run of the rule.
 fn environment(
     tenant: &Id,
     version: &ScriptVersionRecord,
     declared: &[ScriptParameter],
-    parameters: &BTreeMap<String, String>,
+    definition: &RuleDefinition,
 ) -> Option<BTreeMap<String, String>> {
+    let parameters = &definition.parameters;
     let windows = version.os_families.contains(&OsFamily::Windows);
     let resolved = resolve_library_parameters(declared, parameters, windows).ok()?;
     if !resolved.secret_env.is_empty() {
@@ -690,6 +702,24 @@ fn environment(
     }
     // Every identifier has one length, so any of them measures the entry (MT-91).
     worst_case_result_audit_bytes(tenant, tenant, tenant, &[], &resolved.public_env, &[]).ok()?;
+    let largest = u64::try_from(MAX_INT).ok()?;
+    let named = Named {
+        author: Some(tenant),
+        created_by: Some(tenant),
+        revision: largest,
+        trigger: definition.trigger.as_str(),
+        occurrence: Some(tenant.clone()),
+    };
+    let entry = AuditEntry {
+        chain: AuditChain::Tenant(tenant.clone()),
+        seq: largest,
+        time_ms: largest,
+        actor: AuditActor::Rule(tenant.clone()),
+        action: JOB_CREATE.to_owned(),
+        target: Some(("job".to_owned(), Some(tenant.clone()))),
+        detail: job_detail(&named, tenant, version, &definition.script, &resolved.public_env, tenant, MAX_INT),
+    };
+    entry.canonical_bytes().ok()?;
     Some(resolved.public_env)
 }
 
@@ -848,7 +878,7 @@ impl TenantTx {
         if declared.iter().any(|parameter| parameter.secret) {
             return Ok(Some(RuleRefusal::SecretParameter));
         }
-        if environment(&self.tenant_id, &version, &declared, &definition.parameters).is_none() {
+        if environment(&self.tenant_id, &version, &declared, definition).is_none() {
             return Ok(Some(RuleRefusal::Parameters));
         }
         if let RuleTrigger::Schedule(schedule) = &definition.trigger
@@ -971,8 +1001,9 @@ impl TenantTx {
     }
 
     /// Saves a rule anew, and enables or disables it by the way (`MT-146`, `MT-151`). `author` becomes the
-    /// operator with whose authority it runs. The cutoff's count starts again with the new revision, and whatever occurrence of it
-    /// still waits is cancelled when a worker reaches it.
+    /// operator with whose authority it runs. The cutoff's count starts again with the new revision, and
+    /// whatever occurrence of it still waits is cancelled when a worker reaches it. If the server had stopped
+    /// the rule, the alert that says so is resolved (`AL-45`).
     ///
     /// # Errors
     ///
@@ -1047,6 +1078,9 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
+        if before.stopped.is_some() {
+            self.resolve_direct_alert(&stopped_alert_key(id), now_ms).await?;
+        }
         self.saved_rule(id).await
     }
 
@@ -1083,8 +1117,8 @@ impl TenantTx {
         Ok(Some(before))
     }
 
-    /// Deletes a rule: it is marked, disabled for good, and lets go of its target (`MT-146`, item 1). Returns
-    /// the rule as it was, or `None` when there is none.
+    /// Deletes a rule: it is marked, disabled for good, and lets go of its target (`MT-146`, item 1). An alert
+    /// that it was stopped is resolved (`AL-45`). Returns the rule as it was, or `None` when there is none.
     ///
     /// # Errors
     ///
@@ -1108,6 +1142,9 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
+        if before.stopped.is_some() {
+            self.resolve_direct_alert(&stopped_alert_key(id), now_ms).await?;
+        }
         Ok(Some(before))
     }
 
@@ -1153,11 +1190,11 @@ impl TenantTx {
             return Ok(DueScheduleOutcome::NotDue);
         };
         let Some((latest, next)) = self.slots(schedule, due, now).await? else {
-            self.stop_locked_rule(rule_uuid, RuleStopReason::TimeZoneUnknown, now).await?;
+            self.stop_locked_rule(&found, RuleStopReason::TimeZoneUnknown, None, None, now_ms).await?;
             return Ok(DueScheduleOutcome::Stopped(RuleStopReason::TimeZoneUnknown));
         };
         if due > now {
-            self.move_schedule(rule_uuid, next, Some(now.saturating_add(NOT_DUE_LEASE_MS))).await?;
+            self.move_schedule(rule_uuid, next, true).await?;
             return Ok(DueScheduleOutcome::NotDue);
         }
         // The stored slot is one of the schedule's own unless the time-zone data changed under it: it then
@@ -1170,12 +1207,12 @@ impl TenantTx {
         let recorded = sqlx::query!(
             "INSERT INTO app.rule_occurrences
                  (id, tenant_id, rule_id, rule_revision, trigger, scheduled_for, first_missed_for, superseded_at,
-                  created_at, deadline_at, status, closed_at)
+                  created_at, waiting_since, deadline_at, status, closed_at)
              SELECT $1, $2, $3, $4, 'schedule',
                     'epoch'::timestamptz + $5::bigint * interval '1 millisecond',
                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond',
                     'epoch'::timestamptz + $10::bigint * interval '1 millisecond',
-                    at.now,
+                    at.now, at.now,
                     'epoch'::timestamptz + $8::bigint * interval '1 millisecond',
                     CASE WHEN $9 THEN 'missed' ELSE 'pending' END,
                     CASE WHEN $9 THEN at.now END
@@ -1195,32 +1232,91 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?
         .rows_affected();
-        self.move_schedule(rule_uuid, next, None).await?;
+        self.move_schedule(rule_uuid, next, false).await?;
         if recorded == 0 {
             return Ok(DueScheduleOutcome::AlreadyRecorded);
         }
+        let first_missed = (due < slot).then_some(due);
+        if missed {
+            let ended = EndedOccurrence { scheduled: Some(slot), first_missed, ..EndedOccurrence::default() };
+            let named = Named::by(&found, Some(convert::uuid(occurrence)?));
+            self.audit_occurrence(rule, &named, "missed", None, &ended, now_ms);
+        }
         Ok(DueScheduleOutcome::Recorded {
             scheduled_ms: convert::unsigned(slot)?,
-            first_missed_ms: (due < slot).then(|| convert::unsigned(due)).transpose()?,
+            first_missed_ms: first_missed.map(convert::unsigned).transpose()?,
             missed,
         })
     }
 
-    /// Sets the next due time and the lease of an enabled schedule whose row is held.
-    async fn move_schedule(&mut self, rule: Uuid, next_due: i64, lease: Option<i64>) -> Result<(), Error> {
+    /// Sets the next due time of an enabled schedule whose row is held, and ends its lease. `early` leaves ten
+    /// seconds of it, for a schedule that was claimed and is not due by this worker's clock: by the database's
+    /// clock, like every lease (MT-93), or a worker that is far behind would claim it again at once.
+    async fn move_schedule(&mut self, rule: Uuid, next_due: i64, early: bool) -> Result<(), Error> {
         self.held.require_exclusive(Place::Rule, rule)?;
         sqlx::query!(
             "UPDATE app.rules
              SET next_due_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
-                 lease_until = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+                 lease_until = CASE WHEN $4 THEN now() + interval '10 seconds' END
              WHERE tenant_id = $1 AND id = $2",
             self.tenant,
             rule,
             next_due,
-            lease,
+            early,
         )
         .execute(&mut *self.tx)
         .await?;
+        Ok(())
+    }
+
+    /// Notes that an alert opened or opened again, for the rules it sets off (`MT-152`). One without a device,
+    /// or of a kind that no rule may name, sets off none.
+    pub(crate) fn note_opened_alert(
+        &mut self,
+        kind: AlertKind,
+        device: Option<&Id>,
+        alert: Uuid,
+        event: Id,
+        now_ms: u64,
+    ) {
+        if let Some(device) = device.filter(|_| sets_off_rules(kind)) {
+            let event = RuleEvent::Alert { kind, device: device.clone(), alert: convert::id(alert), event };
+            self.rule_events.push((event, now_ms));
+        }
+    }
+
+    /// Records what this transaction's enrollment and alerts set off (`MT-152`). It runs when the transaction
+    /// asks for the heads of the audit chains or commits: an occurrence is the last of place 13, and only then
+    /// is it certain that no other row of that place follows.
+    pub(crate) async fn record_rule_events(&mut self) -> Result<(), Error> {
+        if self.rule_events.is_empty() {
+            return Ok(());
+        }
+        // Whether or not a rule listens: an event noted after the heads were taken is a mistake of the caller.
+        self.held.check_unknown_key(Place::RuleOccurrence)?;
+        for (event, now_ms) in std::mem::take(&mut self.rule_events) {
+            let (trigger, kind) = match &event {
+                RuleEvent::Enrollment { .. } => ("enrollment", None),
+                RuleEvent::Alert { kind, .. } => ("alert", Some(kind.as_str())),
+            };
+            let rules = sqlx::query_scalar!(
+                "SELECT id
+                 FROM app.rules
+                 WHERE tenant_id = $1 AND enabled AND trigger = $2 AND ($3::text IS NULL OR alert_kind = $3)
+                 ORDER BY id
+                 LIMIT $4",
+                self.tenant,
+                trigger,
+                kind,
+                i64::from(RULES_PER_TENANT),
+            )
+            .fetch_all(&mut *self.tx)
+            .await?;
+            for rule in rules {
+                let occurrence = occurrence_id(&self.tenant_id, rule, &event);
+                self.record_rule_event(&convert::id(rule), &event, &occurrence, now_ms).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1232,7 +1328,7 @@ impl TenantTx {
     ///
     /// [`ErrorKind::LockOrder`], or a database error, which is what a device, an alert or an event that is not
     /// this tenant's gets.
-    pub async fn record_rule_event(
+    pub(crate) async fn record_rule_event(
         &mut self,
         rule: &Id,
         event: &RuleEvent,
@@ -1243,11 +1339,15 @@ impl TenantTx {
         let rule_uuid = convert::uuid(rule)?;
         let (trigger, device, alert, alert_event) = match event {
             RuleEvent::Enrollment { device } => ("enrollment", convert::uuid(device)?, None, None),
-            RuleEvent::Alert { device, alert, event } => {
+            RuleEvent::Alert { device, alert, event, .. } => {
                 ("alert", convert::uuid(device)?, Some(convert::uuid(alert)?), Some(convert::uuid(event)?))
             }
         };
-        self.held.take_batch(Place::RuleOccurrence, Hold::Exclusive)?;
+        // The place is taken once for every occurrence of this transaction. No other can hold the same keys:
+        // this one holds the row of the token or of the alert that the event came from.
+        if self.held.require_exclusive(Place::RuleOccurrence, ALL).is_err() {
+            self.held.take_batch(Place::RuleOccurrence, Hold::Exclusive)?;
+        }
         let covered = !self.rule_devices(rule_uuid, None, Some(device), &[]).await?.is_empty();
         let found = sqlx::query!(
             "SELECT r.revision, r.late_limit_s
@@ -1277,8 +1377,9 @@ impl TenantTx {
         let recorded = sqlx::query!(
             "INSERT INTO app.rule_occurrences
                  (id, tenant_id, rule_id, rule_revision, trigger, device_id, alert_id, alert_event_id, created_at,
-                  deadline_at)
+                  waiting_since, deadline_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                     'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
                      'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
                      'epoch'::timestamptz + $10::bigint * interval '1 millisecond')
              ON CONFLICT DO NOTHING",
@@ -1357,7 +1458,7 @@ impl TenantTx {
         let Some(seen) = self.waiting_occurrence(occurrence).await? else {
             return Ok(RuleRunStep::Nothing);
         };
-        let author_uuid = sqlx::query_scalar!(
+        let author = sqlx::query_scalar!(
             "SELECT author_operator_id FROM app.rules WHERE tenant_id = $1 AND id = $2",
             self.tenant,
             seen.rule
@@ -1366,7 +1467,7 @@ impl TenantTx {
         .await?;
 
         // Places 2, 8 and 9: the author's authority (MT-149).
-        let author = authority::lock_operator(&mut self.tx, &mut self.held, author_uuid)
+        let author = authority::lock_operator(&mut self.tx, &mut self.held, author)
             .await?
             .ok_or_else(|| stored("a rule's author is not there"))?;
         if self.lock_tenant(Hold::Shared).await? != Some(false) {
@@ -1413,7 +1514,7 @@ impl TenantTx {
         let Some(rule) = rule.filter(|rule| {
             rule.enabled && convert::ms(rule.revision).is_ok_and(|revision| revision == current.revision)
         }) else {
-            self.close_occurrence(occurrence, "cancelled", now).await?;
+            self.cancel_changed(occurrence, &current, now_ms).await?;
             return Ok(RuleRunStep::Cancelled);
         };
         if current.after != seen.after {
@@ -1421,7 +1522,9 @@ impl TenantTx {
         }
         // Read without its lock: an alert that resolves at this moment may still be answered once.
         if current.recovered {
-            self.close_occurrence(occurrence, "cancelled", now).await?;
+            let ended = self.close_occurrence(occurrence, "cancelled", now).await?;
+            let named = Named::by(&rule, Some(occurrence));
+            self.audit_occurrence(&rule.id, &named, "cancelled", Some("alert_resolved"), &ended, now_ms);
             return Ok(RuleRunStep::Cancelled);
         }
         if rule.author != author.id || rule.definition.script != script {
@@ -1450,12 +1553,15 @@ impl TenantTx {
             role,
             version,
             devices,
-            picked: picked.len(),
+            // The one device of an enrollment or an alert is considered also when it has left the target.
+            considered: if seen.device.is_some() { 1 } else { picked.len() },
             last: picked.last().copied(),
             ends: seen.device.is_some() || picked.len() < batch,
         };
         if run.must_stop().is_none() && now >= current.deadline {
-            self.close_occurrence(occurrence, "missed", now).await?;
+            let ended = self.close_occurrence(occurrence, "missed", now).await?;
+            let named = Named::by(&run.rule, Some(occurrence));
+            self.audit_occurrence(&run.rule.id, &named, "missed", None, &ended, now_ms);
             return Ok(RuleRunStep::Missed);
         }
         Ok(RuleRunStep::Ready(Box::new(run)))
@@ -1465,7 +1571,7 @@ impl TenantTx {
     async fn waiting_occurrence(&mut self, occurrence: Uuid) -> Result<Option<WaitingOccurrence>, Error> {
         Ok(sqlx::query_as!(
             WaitingOccurrence,
-            r#"SELECT o.rule_id AS rule, o.rule_revision AS revision, o.device_id AS device,
+            r#"SELECT o.rule_id AS rule, o.rule_revision AS revision, o.trigger, o.device_id AS device,
                       o.after_device_id AS after,
                       (extract(epoch FROM o.deadline_at) * 1000)::bigint AS "deadline!",
                       (extract(epoch FROM o.superseded_at) * 1000)::bigint AS "superseded?",
@@ -1481,22 +1587,52 @@ impl TenantTx {
     }
 
     /// Closes a waiting occurrence whose rule's row this transaction holds.
-    async fn close_occurrence(&mut self, occurrence: Uuid, status: &str, now: i64) -> Result<(), Error> {
+    async fn close_occurrence(&mut self, occurrence: Uuid, status: &str, now: i64) -> Result<EndedOccurrence, Error> {
         self.held.take(Place::RuleOccurrence, occurrence, Hold::Exclusive)?;
-        let closed = sqlx::query!(
-            "UPDATE app.rule_occurrences
+        sqlx::query_as!(
+            EndedOccurrence,
+            r#"UPDATE app.rule_occurrences
              SET status = $3, lease_until = NULL,
                  closed_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
-             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'",
+             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'
+             RETURNING (extract(epoch FROM scheduled_for) * 1000)::bigint AS "scheduled?",
+                       (extract(epoch FROM first_missed_for) * 1000)::bigint AS "first_missed?",
+                       device_id AS device, alert_id AS alert, alert_event_id AS alert_event,
+                       devices_considered AS considered, jobs_made AS made,
+                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible"#,
             self.tenant,
             occurrence,
             status,
             now,
         )
-        .execute(&mut *self.tx)
+        .fetch_optional(&mut *self.tx)
         .await?
-        .rows_affected();
-        if closed == 1 { Ok(()) } else { Err(stored("an occurrence closed under its rule's lock")) }
+        .ok_or_else(|| stored("an occurrence closed under its rule's lock"))
+    }
+
+    /// Queues the entry of an occurrence that ended in any way but a stop (`MT-153`, item 3).
+    fn audit_occurrence(
+        &mut self,
+        rule: &Id,
+        named: &Named<'_>,
+        status: &str,
+        reason: Option<&str>,
+        ended: &EndedOccurrence,
+        now_ms: u64,
+    ) {
+        let mut detail = named.detail();
+        ended.describe(&mut detail);
+        detail.insert("status".to_owned(), Value::Str(status.to_owned()));
+        if let Some(reason) = reason {
+            detail.insert("reason".to_owned(), Value::Str(reason.to_owned()));
+        }
+        self.audit(AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::Rule(rule.clone()),
+            action: "rule.occurrence".to_owned(),
+            target: Some(("rule".to_owned(), Some(rule.clone()))),
+            detail,
+        });
     }
 
     fn require_run(&self, run: &LockedRuleRun) -> Result<(), Error> {
@@ -1505,46 +1641,199 @@ impl TenantTx {
         self.held.require_exclusive(Place::Rule, run.rule_uuid)
     }
 
-    /// Stops the rule of a run (`MT-148`, item 6), which makes no job. The caller writes the audit entry,
-    /// raises `MT-89`'s alert (`P2.7b`), and then ends the occurrence with [`TenantTx::end_stopped_run`]: in
-    /// that order, because an alert's row comes before an occurrence's (MT-95).
+    /// Stops the rule of a run (`MT-148`, item 6), which makes no job: disables it, raises the alert of
+    /// `MT-89` (`AL-45`), ends the occurrence as `stopped`, and queues the audit entry (`MT-153`). `device` is
+    /// the one that was set off too often, for [`RuleStopReason::LoopCutoff`].
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] when `run` was not begun in this transaction, or a database error.
-    pub async fn stop_rule(&mut self, run: &LockedRuleRun, reason: RuleStopReason, now_ms: u64) -> Result<(), Error> {
+    pub async fn stop_rule(
+        &mut self,
+        run: &LockedRuleRun,
+        reason: RuleStopReason,
+        device: Option<&Id>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
         self.require_run(run)?;
-        self.stop_locked_rule(run.rule_uuid, reason, convert::ms(now_ms)?).await
+        self.stop_locked_rule(&run.rule, reason, Some(run.occurrence), device, now_ms).await
     }
 
-    /// Ends the occurrence of a run whose rule was stopped, as `stopped`. If a caller left it out, the next
-    /// claim would find the rule's new revision and cancel it: no job either way.
+    /// Stops a schedule that could not be recorded for a reason that will not pass (`MT-148`, item 6), in a
+    /// transaction of its own. The tenant's row is held shared. Returns whether the rule was enabled.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::LockOrder`] when `run` was not begun in this transaction, or a database error.
-    pub async fn end_stopped_run(&mut self, run: &LockedRuleRun, now_ms: u64) -> Result<(), Error> {
-        self.require_run(run)?;
-        self.close_occurrence(run.occurrence, "stopped", convert::ms(now_ms)?).await
+    /// [`ErrorKind::LockOrder`], or a database error.
+    pub async fn stop_failing_schedule(&mut self, rule: &Id, now_ms: u64) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let Some(rule) = self.lock_rule(convert::uuid(rule)?).await?.filter(|rule| rule.enabled) else {
+            return Ok(false);
+        };
+        self.stop_locked_rule(&rule, RuleStopReason::RefusedByServer, None, None, now_ms).await?;
+        Ok(true)
     }
 
-    /// Stops an enabled rule whose row is held.
-    async fn stop_locked_rule(&mut self, rule: Uuid, reason: RuleStopReason, now: i64) -> Result<(), Error> {
-        self.held.require_exclusive(Place::Rule, rule)?;
-        sqlx::query!(
+    /// Stops the rule of an occurrence whose run failed for a reason that will not pass, and ends the
+    /// occurrence, in a transaction of its own, as [`TenantTx::stop_failing_schedule`]. An occurrence of an
+    /// earlier revision ends as `cancelled` and stops nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], or a database error.
+    pub async fn stop_failing_run(&mut self, occurrence: &Id, now_ms: u64) -> Result<bool, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let occurrence = convert::uuid(occurrence)?;
+        let Some(seen) = self.waiting_occurrence(occurrence).await? else { return Ok(false) };
+        let rule = self.lock_rule(seen.rule).await?;
+        let Some(current) = self.waiting_occurrence(occurrence).await? else { return Ok(false) };
+        let revision = convert::unsigned(current.revision)?;
+        let Some(rule) = rule.filter(|rule| rule.enabled && rule.revision == revision) else {
+            self.cancel_changed(occurrence, &current, now_ms).await?;
+            return Ok(false);
+        };
+        self.stop_locked_rule(&rule, RuleStopReason::RefusedByServer, Some(occurrence), None, now_ms).await?;
+        Ok(true)
+    }
+
+    /// Ends an occurrence whose rule has another revision by now (`MT-148`, item 3). The entry names no
+    /// author: whose authority the old revision had is not stored (`MT-153`).
+    async fn cancel_changed(
+        &mut self,
+        occurrence: Uuid,
+        current: &WaitingOccurrence,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let ended = self.close_occurrence(occurrence, "cancelled", convert::ms(now_ms)?).await?;
+        let created_by = sqlx::query_scalar!(
+            "SELECT created_by FROM app.rules WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            current.rule
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        let created_by = convert::id(created_by);
+        let named = Named {
+            author: None,
+            created_by: Some(&created_by),
+            revision: convert::unsigned(current.revision)?,
+            trigger: &current.trigger,
+            occurrence: Some(convert::id(occurrence)),
+        };
+        self.audit_occurrence(&convert::id(current.rule), &named, "cancelled", Some("rule_changed"), &ended, now_ms);
+        Ok(())
+    }
+
+    /// The parameters as the environment that every job of a run gets (`MT-151`), for the server to measure
+    /// the offer with. `None` when the version no longer takes them, or they do not fit.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Invalid`] when the stored version declares what cannot be read.
+    pub fn run_environment(&self, run: &LockedRuleRun) -> Result<Option<BTreeMap<String, String>>, Error> {
+        let declared = declared_parameters(&run.version)?;
+        Ok(environment(&self.tenant_id, &run.version, &declared, &run.rule.definition))
+    }
+
+    /// Stops an enabled rule whose row is held, as it was read under that lock.
+    async fn stop_locked_rule(
+        &mut self,
+        rule: &RuleRecord,
+        reason: RuleStopReason,
+        occurrence: Option<Uuid>,
+        device: Option<&Id>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let rule_uuid = convert::uuid(&rule.id)?;
+        let now = convert::ms(now_ms)?;
+        self.held.require_exclusive(Place::Rule, rule_uuid)?;
+        let revision = sqlx::query_scalar!(
             "UPDATE app.rules
              SET enabled = false, next_due_at = NULL, lease_until = NULL, revision = revision + 1, stop_reason = $3,
                  stopped_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
                  updated_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
-             WHERE tenant_id = $1 AND id = $2",
+             WHERE tenant_id = $1 AND id = $2
+             RETURNING revision",
             self.tenant,
-            rule,
+            rule_uuid,
             reason.as_str(),
+            now,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+
+        let mut detail = Named::by(rule, occurrence).detail();
+        detail.insert("reason".to_owned(), Value::Str(reason.as_str().to_owned()));
+        if let Some(device) = device {
+            detail.insert("device_id".to_owned(), text(device));
+        }
+        let alert = self.open_stopped_alert(rule, convert::unsigned(revision)?, detail.clone(), now).await?;
+        if let Some(occurrence) = occurrence {
+            self.close_occurrence(occurrence, "stopped", now).await?.describe(&mut detail);
+        }
+        // Its own name: `alert_id` is the alert that set the occurrence off.
+        detail.insert("raised_alert_id".to_owned(), text(&alert));
+        self.audit(AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::Rule(rule.id.clone()),
+            action: "rule.stop".to_owned(),
+            target: Some(("rule".to_owned(), Some(rule.id.clone()))),
+            detail,
+        });
+        Ok(())
+    }
+
+    /// Opens the alert that the server stopped a rule (`AL-45`). The rule was enabled, so none is open: saving
+    /// it or deleting it resolved the last. `stopped_revision` is the one the stop gave it.
+    async fn open_stopped_alert(
+        &mut self,
+        rule: &RuleRecord,
+        stopped_revision: u64,
+        mut detail: BTreeMap<String, Value>,
+        now: i64,
+    ) -> Result<Id, Error> {
+        let dedup_key = stopped_alert_key(&rule.id);
+        let alert = alert_incident_id(&self.tenant_id, &dedup_key, stopped_revision);
+        let (alert_uuid, rule_uuid) = (convert::uuid(&alert)?, convert::uuid(&rule.id)?);
+        let event = convert::uuid(&alert_event_id(&self.tenant_id, &alert, 1))?;
+        detail.insert("rule_id".to_owned(), text(&rule.id));
+        detail.insert("rule_name".to_owned(), Value::Str(rule.definition.name.clone()));
+        detail.insert("stopped_at_ms".to_owned(), Value::Int(now));
+        let detail = String::from_utf8(json::to_canonical(&Value::Object(detail)))
+            .map_err(|_| stored("an alert detail is not text"))?;
+        self.held.take(Place::Alert, alert_uuid, Hold::Exclusive)?;
+        sqlx::query!(
+            "INSERT INTO app.alerts
+                 (id, tenant_id, kind, severity, dedup_key, state, title, detail, occurrences, opened_at,
+                  last_seen_at, notify_due_at, last_event_seq, last_event_id)
+             SELECT $1, $2, 'rule_stopped', 'high', $3, 'open', 'Automation rule stopped', $4::text::jsonb, 1,
+                    at.now, at.now, at.now, 1, $5
+             FROM (SELECT 'epoch'::timestamptz + $6::bigint * interval '1 millisecond' AS now) AS at",
+            alert_uuid,
+            self.tenant,
+            dedup_key,
+            detail,
+            event,
             now,
         )
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        sqlx::query!(
+            "INSERT INTO app.alert_events
+                 (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
+                  actor_kind, actor_id, detail, occurred_at, notify_eligible)
+             VALUES ($1, $2, $3, 1, 'opened', 'open', 'high', false, false, 'rule', $4, $5::text::jsonb,
+                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond', true)",
+            event,
+            self.tenant,
+            alert_uuid,
+            rule_uuid,
+            detail,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(alert)
     }
 
     /// Makes the jobs of one batch (`MT-148`, `MT-150`): one for each device that may have one and is not in
@@ -1567,9 +1856,8 @@ impl TenantTx {
         }
         let now = convert::ms(now_ms)?;
         let definition = &run.rule.definition;
-        let declared = declared_parameters(&run.version)?;
-        let Some(env) = environment(&self.tenant_id, &run.version, &declared, &definition.parameters) else {
-            return Ok(RuleRunOutcome::MustStop(RuleStopReason::ParametersRefused));
+        let Some(env) = self.run_environment(run)? else {
+            return Ok(RuleRunOutcome::MustStop { reason: RuleStopReason::ParametersRefused, device: None });
         };
 
         let eligible: Vec<&Id> =
@@ -1610,7 +1898,10 @@ impl TenantTx {
                 continue;
             }
             if recent >= i64::from(definition.cutoff_runs) {
-                return Ok(RuleRunOutcome::MustStop(RuleStopReason::LoopCutoff));
+                return Ok(RuleRunOutcome::MustStop {
+                    reason: RuleStopReason::LoopCutoff,
+                    device: Some((*device).clone()),
+                });
             }
             due.push(*device);
         }
@@ -1625,6 +1916,8 @@ impl TenantTx {
             RuleScript::Global(version) => (None, Some(version.clone())),
         };
         let origin = RuleOrigin { rule: run.rule_uuid, occurrence: run.occurrence };
+        let named = Named::by(&run.rule, Some(run.occurrence));
+        let expires = convert::ms(expires_ms)?;
         let mut jobs = Vec::with_capacity(due.len());
         for (device, id) in due.iter().zip(job_ids) {
             let job = NewJob {
@@ -1648,20 +1941,35 @@ impl TenantTx {
                 request_fingerprint: None,
             };
             self.insert_job(&job, Some(origin)).await?;
+            let detail = job_detail(&named, &run.rule.id, &run.version, &definition.script, &env, &job.device, expires);
+            self.audit(AuditRecord {
+                time_ms: now_ms,
+                actor: AuditActor::Rule(run.rule.id.clone()),
+                action: JOB_CREATE.to_owned(),
+                target: Some(("job".to_owned(), Some(job.id.clone()))),
+                detail,
+            });
             jobs.push((job.id, job.device));
         }
 
-        let considered = count(run.picked)?;
+        let considered = count(run.considered)?;
         let (made, cooling) = (count(jobs.len())?, count(eligible.len() - due.len())?);
         self.held.take(Place::RuleOccurrence, run.occurrence, Hold::Exclusive)?;
-        let moved = sqlx::query!(
-            "UPDATE app.rule_occurrences
+        let moved = sqlx::query_as!(
+            EndedOccurrence,
+            r#"UPDATE app.rule_occurrences
              SET after_device_id = coalesce($3, after_device_id),
                  devices_considered = devices_considered + $4, jobs_made = jobs_made + $5,
                  skipped_cooldown = skipped_cooldown + $6, skipped_ineligible = skipped_ineligible + $7,
                  lease_until = NULL, status = CASE WHEN $8 THEN 'dispatched' ELSE status END,
-                 closed_at = CASE WHEN $8 THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' END
-             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'",
+                 closed_at = CASE WHEN $8 THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' END,
+                 waiting_since = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'
+             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'
+             RETURNING (extract(epoch FROM scheduled_for) * 1000)::bigint AS "scheduled?",
+                       (extract(epoch FROM first_missed_for) * 1000)::bigint AS "first_missed?",
+                       device_id AS device, alert_id AS alert, alert_event_id AS alert_event,
+                       devices_considered AS considered, jobs_made AS made,
+                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible"#,
             self.tenant,
             run.occurrence,
             run.last,
@@ -1672,20 +1980,163 @@ impl TenantTx {
             run.ends,
             now,
         )
-        .execute(&mut *self.tx)
+        .fetch_optional(&mut *self.tx)
         .await?
-        .rows_affected();
-        if moved != 1 {
-            return Err(stored("an occurrence closed under its rule's lock"));
+        .ok_or_else(|| stored("an occurrence closed under its rule's lock"))?;
+        if run.ends {
+            self.audit_occurrence(&run.rule.id, &named, "dispatched", None, &moved, now_ms);
         }
         Ok(RuleRunOutcome::Made { jobs, closed: run.ends })
     }
+}
+
+/// The action of the entry for a job that was made, whoever made it.
+const JOB_CREATE: &str = "job.create";
+
+/// What each audit entry of a rule names (`MT-153`, item 1).
+struct Named<'a> {
+    /// The operator with whose authority the revision ran.
+    author: Option<&'a Id>,
+    /// The operator who created the rule, when that is another one.
+    created_by: Option<&'a Id>,
+    revision: u64,
+    trigger: &'a str,
+    occurrence: Option<Id>,
+}
+
+impl<'a> Named<'a> {
+    fn by(rule: &'a RuleRecord, occurrence: Option<Uuid>) -> Self {
+        Self {
+            author: Some(&rule.author),
+            created_by: Some(&rule.created_by).filter(|creator| **creator != rule.author),
+            revision: rule.revision,
+            trigger: rule.definition.trigger.as_str(),
+            occurrence: occurrence.map(convert::id),
+        }
+    }
+
+    fn detail(&self) -> BTreeMap<String, Value> {
+        let mut detail = BTreeMap::from([
+            // The column's own constraint keeps a revision within an exact integer.
+            ("rule_revision".to_owned(), Value::Int(i64::try_from(self.revision).unwrap_or(MAX_INT))),
+            ("trigger".to_owned(), Value::Str(self.trigger.to_owned())),
+        ]);
+        for (name, id) in [
+            ("author_operator_id", self.author),
+            ("created_by", self.created_by),
+            ("occurrence_id", self.occurrence.as_ref()),
+        ] {
+            if let Some(id) = id {
+                detail.insert(name.to_owned(), text(id));
+            }
+        }
+        detail
+    }
+}
+
+/// What set off an occurrence that has just been changed, and its counts.
+#[derive(Default)]
+struct EndedOccurrence {
+    scheduled: Option<i64>,
+    first_missed: Option<i64>,
+    device: Option<Uuid>,
+    alert: Option<Uuid>,
+    alert_event: Option<Uuid>,
+    considered: i32,
+    made: i32,
+    cooling: i32,
+    ineligible: i32,
+}
+
+impl EndedOccurrence {
+    /// Adds it to an entry's detail.
+    fn describe(&self, detail: &mut BTreeMap<String, Value>) {
+        for (name, time) in [("scheduled_ms", self.scheduled), ("first_missed_ms", self.first_missed)] {
+            if let Some(time) = time {
+                detail.insert(name.to_owned(), Value::Int(time));
+            }
+        }
+        for (name, id) in [("device_id", self.device), ("alert_id", self.alert), ("alert_event_id", self.alert_event)] {
+            if let Some(id) = id {
+                detail.insert(name.to_owned(), text(&convert::id(id)));
+            }
+        }
+        for (name, number) in [
+            ("devices_considered", self.considered),
+            ("jobs_made", self.made),
+            ("skipped_cooldown", self.cooling),
+            ("skipped_ineligible", self.ineligible),
+        ] {
+            detail.insert(name.to_owned(), Value::Int(i64::from(number)));
+        }
+    }
+}
+
+/// The detail of the entry for one job of a rule (`MT-153`, item 2): an operator's run has the same fields.
+fn job_detail(
+    named: &Named<'_>,
+    rule: &Id,
+    version: &ScriptVersionRecord,
+    script: &RuleScript,
+    env: &BTreeMap<String, String>,
+    device: &Id,
+    expires_ms: i64,
+) -> BTreeMap<String, Value> {
+    let library = match script {
+        RuleScript::Tenant(_) => "tenant",
+        RuleScript::Global(_) => "global",
+    };
+    let env = env.iter().map(|(name, value)| (name.clone(), Value::Str(value.clone()))).collect();
+    let mut detail = named.detail();
+    detail.extend([
+        ("args".to_owned(), Value::Array(Vec::new())),
+        ("body_sha256".to_owned(), Value::Str(hex_encode(&version.body_sha256))),
+        ("device_id".to_owned(), text(device)),
+        ("env".to_owned(), Value::Object(env)),
+        ("expires_ms".to_owned(), Value::Int(expires_ms)),
+        ("interpreter".to_owned(), Value::Str(interpreter_name(version.interpreter).to_owned())),
+        ("library".to_owned(), Value::Str(library.to_owned())),
+        ("output_cap_bytes".to_owned(), Value::Int(i64::from(version.output_cap_bytes))),
+        ("rule_id".to_owned(), text(rule)),
+        ("script_id".to_owned(), text(&version.script_id)),
+        ("script_version".to_owned(), Value::Int(i64::from(version.version))),
+        ("script_version_id".to_owned(), text(&version.id)),
+        ("secret_env".to_owned(), Value::Array(Vec::new())),
+        ("timeout_s".to_owned(), Value::Int(i64::from(version.timeout_s))),
+    ]);
+    detail
+}
+
+/// The dedup key of the alert that a rule was stopped (`AL-45`).
+fn stopped_alert_key(rule: &Id) -> String {
+    format!("{}:{rule}", AlertKind::RuleStopped.as_str())
+}
+
+/// The identifier of the occurrence that an event gives a rule (`MT-152`, item 4).
+fn occurrence_id(tenant: &Id, rule: Uuid, event: &RuleEvent) -> Id {
+    let key = match event {
+        RuleEvent::Enrollment { device } => device,
+        RuleEvent::Alert { event, .. } => event,
+    };
+    let mut bytes = OCCURRENCE_ID_TAG.to_vec();
+    bytes.extend_from_slice(&tenant.to_bytes());
+    bytes.extend_from_slice(rule.as_bytes());
+    bytes.extend_from_slice(&key.to_bytes());
+    let digest = sha256(&bytes);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Id::from_bytes(id)
+}
+
+fn text(id: &Id) -> Value {
+    Value::Str(id.as_str().to_owned())
 }
 
 /// An occurrence that still waits.
 struct WaitingOccurrence {
     rule: Uuid,
     revision: i64,
+    trigger: String,
     device: Option<Uuid>,
     after: Option<Uuid>,
     deadline: i64,

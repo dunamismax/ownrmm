@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ownrmm_proto::alert::alert_event_id;
+use ownrmm_proto::alert::{AlertKind, alert_event_id};
 use ownrmm_proto::api::{DeviceUninstallRecord, DeviceUninstallRequestInfo};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Arch, Id, OsFamily};
@@ -1185,6 +1185,13 @@ impl TenantTx {
             )
             .execute(&mut *self.tx)
             .await?;
+            self.note_opened_alert(
+                AlertKind::DuplicateIdentity,
+                Some(&event.device_id),
+                row.id,
+                open_event_id,
+                event.now_ms,
+            );
         }
 
         let stored_alert_id = convert::id(row.id);

@@ -21,6 +21,7 @@ import {
 	siteOfflineMemberCursor,
 	validateAcknowledgeNote
 } from './alerts.ts';
+import { formatDateTime } from './format.ts';
 
 function makeAlert(overrides: Partial<AlertSummary> = {}): AlertSummary {
 	return {
@@ -327,6 +328,60 @@ describe('alert formatting, filtering, and validation helpers (AL-1 to AL-20)', 
 			expect(entry.label).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
 			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
 		}
+	});
+
+	it('includes rule_stopped in ALERT_KINDS and formats AL-45 detail fields cleanly as plain text (P2.7b)', () => {
+		expect(ALERT_KINDS.some((k) => k.kind === 'rule_stopped')).toBe(true);
+		expect(alertKindLabel('rule_stopped')).toBe('Automation rule stopped');
+
+		const detail = {
+			reason: 'version_not_approved',
+			rule_id: '11111111-1111-4111-8111-111111111111',
+			rule_name: 'Nightly <script>alert(1)</script>',
+			rule_revision: 2,
+			trigger: 'schedule',
+			author_operator_id: '22222222-2222-4222-8222-222222222222',
+			created_by: '33333333-3333-4333-8333-333333333333',
+			occurrence_id: '44444444-4444-4444-8444-444444444444',
+			device_id: '55555555-5555-4555-8555-555555555555',
+			stopped_at_ms: 1_800_000_000_000
+		};
+		const entries = formatDetailEntries(detail);
+		const byKey = new Map(entries.map((entry) => [entry.key, entry]));
+		expect(byKey.size).toBe(Object.keys(detail).length);
+		expect(byKey.get('reason')?.value).toBe(
+			'The script version is no longer approved for technicians'
+		);
+		expect(byKey.get('rule_name')?.value).toBe('Nightly <script>alert(1)</script>');
+		expect(byKey.get('stopped_at_ms')?.value).toBe(formatDateTime(1_800_000_000_000));
+		for (const key of [
+			'rule_id',
+			'author_operator_id',
+			'created_by',
+			'occurrence_id',
+			'device_id'
+		]) {
+			expect(byKey.get(key)?.monospace, key).toBe(true);
+		}
+		for (const entry of entries) {
+			expect(entry.label, entry.key).not.toBe(entry.key);
+			expect(entry.label).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+		}
+
+		// Each reason the server can give reads as a sentence; an unknown one is shown as it came.
+		for (const reason of [
+			'author_disabled',
+			'author_not_permitted',
+			'version_not_approved',
+			'script_archived',
+			'loop_cutoff',
+			'time_zone_unknown',
+			'parameters_refused',
+			'refused_by_server'
+		]) {
+			expect(formatDetailValue('reason', reason)).not.toBe(reason);
+		}
+		expect(formatDetailValue('reason', 'constructor')).toBe('constructor');
 	});
 
 	it('includes unapproved_remote_access in ALERT_KINDS and formats AL-43/AL-44 detail fields cleanly as plain text (P2.6)', () => {

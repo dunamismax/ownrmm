@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT o.rule_id AS rule, o.rule_revision AS revision, o.device_id AS device,\n                      o.after_device_id AS after,\n                      (extract(epoch FROM o.deadline_at) * 1000)::bigint AS \"deadline!\",\n                      (extract(epoch FROM o.superseded_at) * 1000)::bigint AS \"superseded?\",\n                      coalesce(a.state = 'resolved', false) AS \"recovered!\"\n               FROM app.rule_occurrences AS o\n               LEFT JOIN app.alerts AS a ON a.tenant_id = o.tenant_id AND a.id = o.alert_id\n               WHERE o.tenant_id = $1 AND o.id = $2 AND o.status = 'pending'",
+  "query": "SELECT o.rule_id AS rule, o.rule_revision AS revision, o.trigger, o.device_id AS device,\n                      o.after_device_id AS after,\n                      (extract(epoch FROM o.deadline_at) * 1000)::bigint AS \"deadline!\",\n                      (extract(epoch FROM o.superseded_at) * 1000)::bigint AS \"superseded?\",\n                      coalesce(a.state = 'resolved', false) AS \"recovered!\"\n               FROM app.rule_occurrences AS o\n               LEFT JOIN app.alerts AS a ON a.tenant_id = o.tenant_id AND a.id = o.alert_id\n               WHERE o.tenant_id = $1 AND o.id = $2 AND o.status = 'pending'",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "trigger",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "trigger"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "device",
         "type_info": "Uuid",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "after",
         "type_info": "Uuid",
         "origin": {
@@ -48,19 +59,19 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "deadline!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "superseded?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "recovered!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -75,6 +86,7 @@
     "nullable": [
       false,
       false,
+      false,
       true,
       true,
       null,
@@ -82,5 +94,5 @@
       null
     ]
   },
-  "hash": "9de91afa1642efcbc2a50bcf7e78be01130b3b1b75d7ba5197f470ce696a0252"
+  "hash": "547bf0ccaab92430f8d7786e602a2f2199a6f741a4279dcde1d1f431e2be4b3a"
 }

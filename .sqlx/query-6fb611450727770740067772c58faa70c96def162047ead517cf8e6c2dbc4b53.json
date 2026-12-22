@@ -1,0 +1,117 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rule_occurrences\n             SET status = $3, lease_until = NULL,\n                 closed_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'\n             RETURNING (extract(epoch FROM scheduled_for) * 1000)::bigint AS \"scheduled?\",\n                       (extract(epoch FROM first_missed_for) * 1000)::bigint AS \"first_missed?\",\n                       device_id AS device, alert_id AS alert, alert_event_id AS alert_event,\n                       devices_considered AS considered, jobs_made AS made,\n                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scheduled?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "first_missed?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "device",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "alert",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "alert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "alert_event",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "alert_event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "considered",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "devices_considered"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "made",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "jobs_made"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "cooling",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "skipped_cooldown"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "ineligible",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "skipped_ineligible"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6fb611450727770740067772c58faa70c96def162047ead517cf8e6c2dbc4b53"
+}
