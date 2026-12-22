@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P1.13`)
+
+**2026-12-22 · Track W, S · Fixed the CI failure of `51078794859`, and closed `P1.13 · Open a device link in any tenant`.**
+
+- The CI failure was a server fault, not a slow browser. The four alerts the server opens directly never woke the delivery worker (`AL-29.2`), so a new one waited up to 5 seconds for the sweep. A route made in that gap got a delivery for an older alert, and deleting it answered `409`. With the test's timing shifted, 4 of 10 runs failed before `0e0e769` and none after it. `4cf1436` did not cause it.
+- Run `50979620805` (`remote-access-flows.e2e.ts:182`) is a different matter: a test without a server that ran out of time in WebKit, on a commit older than `29441a7`, which made that page faster. That this fixed it is read from the log and the dates, not measured again.
+- A link to a device or a job in another tenant opens there, for every kind of operator and past the first 100 tenants. Three faults beside it had the same cause or stood in the way, and are fixed: the tenant picker on those two pages went back to the old tenant, an alert address in the tenant's view showed the selected tenant, and a fresh load dropped the address's `alert_id`.
+- For a tenant that does not exist, a super administrator now reads "Device not found in this tenant." and is no longer sent to `/devices`.
+- Gate for the fix: `cargo test --workspace --locked` on a cluster with the locale `C`, clippy, formatting, the workspace rules, the web gate, 62 Chromium tests, and the failed test in all five projects; CI passed on it. Gate for `P1.13`: the web gate with 177 unit tests, and every browser test in five projects against a real server (415 passed, 5 skipped); after a last small edit, the 14 files that open the changed pages once more (260 passed). Not deployed (`Deploy: N/A`). **Next:** `P1.12` and `P1.15`, then `P3.1b`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.15`)
 
 - [x] **P1.15 · Keep lab VMs reachable after a reboot** · Track O · Depends on: none
