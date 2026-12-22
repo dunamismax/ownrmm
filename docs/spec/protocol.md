@@ -630,7 +630,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines six features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182) and `remote-access.v1` (PR-187).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines seven features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187) and `patch.v1` (PR-191).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -1370,3 +1370,78 @@ Done inside the authoring session's run by a fresh-context reader (`Q-87`) acros
 
 - **Closed fail-open multi-file merge, restart drop, and transaction-split holes (`PR-189`, `PR-190.5`):** restricted `merge_rustdesk_observations` to ignore strictly `NotInstalled` (so a 0-byte/unconfigured user profile `RustDesk2.toml` forces `Ambiguous` against a configured `LocalService` file) with deterministic status precedence; aligned `PR-189.5` + `MT-144.2` to persist `device_remote_access_observations` and evaluate `AL-43` inside one atomic transaction; removed the fragile `stale` sequence branch across restarts (matching `PR-179`); and documented `"invalid_report"` as reserved.
 - **Pinned `PR-190` host/IPv6/relay-port/TOML edge cases and wire canonicality (`PR-188`, `PR-190`):** checked `IpAddr::from_str` before trailing-dot stripping, rejected bracketed non-IPv6, always recorded `relay_host` when `relay-server` is set while validating explicit relay ports against `21117` or `server_port + 1`, enforced wire canonicality on `server_host`/`relay_host` and forbade `:` in `ObservedProcesses.executables`, and pinned TOML comment/quote/escape/section/duplicate rules.
+
+---
+
+## Patch reports · 2026-12-22 (`P3.1a`)
+
+Paired with [patching.md](patching.md) (`WU-1` to `WU-114`), which says what every value means and when it is sent. No frame of version 1 changes. The feature `patch.v1` adds one report and its acknowledgment. The types and their readers are in `ownrmm_proto::patch`. The two frames join `AgentFrame` and `ServerFrame` in the step that first sends one, because the server and the agent match on those lists without a default arm.
+
+- **PR-191.** *Feature `patch.v1` (`PR-122`, `PR-149`).*
+  1. Both peers announce `patch.v1` when they support it. It depends on no other feature.
+  2. Neither sends `patch.report` or `patch.report_ack` unless both announced it. A receiver that reads one when it is not in force, or before `hello` (`PR-58`), answers `error` with `not_allowed` and keeps the connection open.
+  3. An old agent never reports, and the server shows its patch state as never scanned (`WU-104`). A new agent beside an old server sends nothing and keeps its latest state for later.
+  4. An operator's request to install or restart (`WU-92`, `WU-93`) is not part of this feature. It is a new kind of job and needs a feature of its own, defined by the step that builds it. An agent without that feature is never sent one.
+
+- **PR-192.** *`patch.report` (agent to server, no `re`).* It is read by an explicit reader that ignores unknown members (`PR-12`, `PR-121`) and refuses `null` for a known one. Its size is bounded by `effective_limits.frame_bytes_to_server`. A **moment** is `{"at_ms", "time_source"}`: a time of 0 to 2^53 − 1 and the clock it came from, `server_estimate` (`PR-53`) or `device_wall_clock`. An optional member that has nothing to say is absent.
+
+  | Member | Value |
+  | --- | --- |
+  | `report_id` | `Id`, kept when the report is sent again |
+  | `sequence` | 1 to 2^53 − 1, kept through a restart of the agent and higher for every new report |
+  | `collected_at_ms`, `time_source` | when the report was made |
+  | `policy_sha256` | optional: the policy it acted on |
+  | `control` | `{"state", "held_reason"}`. The state is `observe`, `enforce` or `held`. The reason is present exactly when it is `held`: `managed_elsewhere`, `manager_unknown`, `wua_stuck` or `wua_unavailable` |
+  | `manager` | `none`, `source_only`, `elsewhere` or `unknown` (`WU-14`) |
+  | `automatic_updates` | `held` while the values of `WU-16` are in place, otherwise `left` |
+  | `blocked` | optional: the check of `WU-41` or `WU-45` that stops the next eligible update: `rescan_required`, `clock_uncertain`, `no_window`, `busy`, `restart_first` or `metered` |
+  | `unknown_settings` | at most 32 names of settings that `WU-54` treats as unknown, ascending, none twice, each a lowercase letter and then at most 63 lowercase letters, digits and underscores. The agent leaves out a name that does not fit and keeps the first 32, so that the report is never lost for it |
+  | `attempt` | optional: the latest scan attempt |
+  | `snapshot` | optional: the snapshot of `WU-21` |
+  | `outcomes` | at most 64, sorted by `outcome_id`, none twice. If more are unconfirmed, the 64 oldest |
+  | `restart` | the state of `WU-75` |
+  | `next_window` | optional: the next slot or the one that is open, `{"start_ms", "end_ms"}`, the start before the end |
+  | `missed_window` | optional: the slot of `WU-70`, in the same form |
+
+  *`attempt`:* `started` and `finished` (moments); `trigger`, one of `schedule`, `startup`, `request`, `window`, `verify` and `retry`; `result`, one of `succeeded`, `incomplete`, `failed`, `aborted` and `timed_out`; `source`; and optionally `hresult`, an unsigned 32-bit integer.
+
+  *`source`:* `{"kind", "service_id"}`, the kind as in `WU-13` and the optional identifier an `Id`.
+
+  *`snapshot`:* `observed` (a moment); `source`; `complete`; `last_complete`, an optional moment, which is required and equal to `observed` when `complete` is true; and `updates`, at most 128, sorted by `update_id` and `revision`, none twice. Each has:
+
+  | Member | Value |
+  | --- | --- |
+  | `update_id`, `revision` | the identity (`WU-5`) |
+  | `kbs` | at most 16 integers from 1 to 2^32 − 1, ascending, none twice |
+  | `kb_truncated` | whether numbers were left out |
+  | `title` | 0 to 200 bytes with no control character |
+  | `classification` | a name of `WU-8`, or `unknown` |
+  | `severity` | optional: `critical`, `important`, `moderate` or `low` |
+  | `optional`, `beta`, `hidden`, `downloaded` | booleans (`WU-10`, `WU-2`) |
+  | `max_download_bytes` | optional: 0 to 2^53 − 1 |
+  | `evidence` | optional: `{"kind", "at_ms"}`, the kind `published` or `server_deployed` (`WU-48`) |
+  | `evidence_changed` | whether a later scan gave another time |
+  | `supersedes` | at most 16 `Id`s, ascending, none twice, and not its own: identifiers it replaces that this machine was offered before |
+  | `decision` | a name in the last column of `WU-63` |
+  | `eligible_at_ms` | optional, and only with `waiting` |
+  | `attention` | optional: a reason of `WU-42` |
+
+  *Each outcome:* `outcome_id` (`Id`); `operation`, one of `download`, `install` and `observed`; `update_id`; `revision`; `state`, a name of `WU-33` or `WU-34`; `started` and `changed` (moments); `licence_accepted`, a boolean (`WU-43`); and optionally `hresult`.
+
+  *`restart`:* `state`, one of `none`, `pending`, `noticing`, `snoozed` and `restarting`; and, only when it is not `none`, a required `cause` (`ownrmm`, `operator` or `other`), a required `since` (a moment), an optional `until_ms` (the end of the notice or the snooze, and only while `noticing` or `snoozed`), `snoozes_used` (0 to 20, absent for 0) and an optional `problem` (`session_away`, `notice_failed`, `restart_not_observed`, `restart_refused` or `still_required`). With the cause `other` the state is `pending`.
+
+  *What is not checked.* No order is required between two moments. A device's wall clock can move back between them, and refusing the report would lose what it says.
+
+  *A snapshot that is sent again* has the same `observed` and `source`. The server then keeps its first receipt (`WU-25`) and takes the newer `decision`, `eligible_at_ms` and `attention` of each update.
+
+- **PR-193.** *`patch.report_ack` (server to agent, `re` required and set to the report's `seq`).* It has the members of `policy.report_ack` (`PR-174`) without `family`: `report_id`, `sequence`, `status`, `accepted_sequence`, `accepted_report_id` and `reason`, present under the same conditions. The reasons are `archived_tenant` and `invalid_report`.
+  1. The order of processing, inside one tenant's transaction, is that of `PR-174`: archived tenant, revoked device, new, duplicate, stale. Everything the report changes is stored in that transaction or not at all.
+  2. `accepted` or `duplicate` confirms every outcome in the report, and the agent may then drop the final ones from its journal. An outcome is stored once for each `outcome_id`. A later report may change its state. One that names another state for an outcome already stored as `verified` is still accepted, and that outcome is left as it is.
+  3. An agent treats `stale` and `rejected` as `PR-174`, items 5 and 6, say.
+  4. The server never orders reports by their times (`PR-176`).
+
+- **PR-194.** *The compiled family `windows_update`, schema `1.0` (`PR-168`, `PR-169`, `PR-171`).* The envelope does not change. The family's `settings` holds each setting of `WU-53` in the forms of `PR-169`, and two members that no policy sets:
+  1. `ring` is `{"value": "<ring>"}`, the device's ring (`MT-3`). It has no `source`, because it is the device's placement and not a policy's value.
+  2. `update_decisions` is a map from a key of `WU-60` to a scalar in the form of `PR-169` whose every source is a **decision source**: `{ "level", "target"?, "tag_priority"?, "decision_id", "decision_version" }`. It obeys the level rules of `PolicySource`, is never `builtin`, and names no entry of the top-level `sources`, because a decision is no policy. The rule of `PR-171`, item 6, that every source matches such an entry holds for every other setting of the family. The value is `{"decision"}`, one of `approve`, `hold` and `decline`, with `through_revision` for an approval of an `update:` key and `released_through_ms` for an approval of a `kb:` key (`WU-62`), and neither otherwise.
+  3. The reason, the author and the time of a decision stay on the server. `released_through_ms` is part of the decision, so equal inputs still compile to equal bytes (`PR-172`).
+  4. The reader of this family is written by `P3.2a`. Until an agent lists `windows_update` in `hello.policy_schemas`, the server leaves the family out (`PR-95`).

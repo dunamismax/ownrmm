@@ -34,6 +34,7 @@ pub mod json;
 pub mod limits;
 pub mod manifest;
 pub mod metrics;
+pub mod patch;
 pub mod policy;
 pub mod policy_report;
 pub mod remote_access;

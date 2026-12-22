@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and the fixes `P1.11` to `P1.15`. |
-| **Next step** | `P1.11 · Tell a revoked agent every time` (Track S, A) and `P3.1a · Write patch rules first` (Track P), which can run at the same time. Then `P1.12`; `P1.13`, `P1.14` and `P1.15` fit beside other tracks. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
+| **Next step** | `P1.11 · Tell a revoked agent every time` (Track S, A) and `P1.14` (Track O). Then `P1.12`, and `P3.1b · Scan and report` (Track A) once `P1.11` has left Track A; `P1.13` and `P1.15` fit beside other tracks. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
 | **In progress** | None (no active session, no lab VM reserved). |
 | **Background run** | None. CI passed on `9476869` (run `51014888506`), including `Rust gate (Windows)`, the web gate and the console against a real server. `Scripts and workflows` was skipped, since nothing it covers changed. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
@@ -19,7 +19,7 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | **Live site** | `ownrmm-server` `9476869`, deployed 2026-12-22 with migration `0018`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
 | **`main`** | Level with the live server at `9476869` and the live site at `4feb88b`, apart from documentation. |
-| **Last updated** | 2026-12-22. Recorded the owner's answers to every open question except `Q-54`, opened Phases 3 and 4, and added `P1.11` to `P1.15`. See the [handoff](#handoff-log). |
+| **Last updated** | 2026-12-22. Wrote the Windows Update rules (`P3.1a`), and recorded the owner's answers to `Q-119` to `Q-123`. See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -118,7 +118,7 @@ Each risk has a step that checks it and a fallback if the check fails.
 
 When a new design or operational question comes up, add a row with a sensible default, marked as a default, and keep moving unless it is an **Owner gate**. Use each default until the owner decides otherwise.
 
-All **117 settled `Q-n` decisions** (every one from `Q-1` to `Q-118` except `Q-54`) are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
+All **122 settled `Q-n` decisions** (every one from `Q-1` to `Q-123` except `Q-54`) are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -298,14 +298,11 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 ## Phase 3 · Windows Update
 
-- [ ] **P3.1a · Write patch rules first** · Track P · Depends on: P1.6 (open, waived by Q-114), P1.9 (open, waived by Q-114), P1.10 (open, waived by Q-114)
-  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Touches: docs/spec/patching.md, protocol, api.
-  - [ ] Write `docs/spec/patching.md` with numbered rules, and have it read a second time by someone who did not write it. It defines an update's identity as its UpdateID plus revision; updates with several KB (Microsoft Knowledge Base) numbers or none; the source; release evidence; supersedence; policy; approvals; and the notice and restart state machines. It covers [asynchronous completion](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/guidelines-for-asynchronous-wua-operations) and [partial results](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/ne-wuapi-operationresultcode), with tests.
-
-- [ ] **P3.1b · Scan and report** · Track A · Depends on: P3.1a
+- [ ] **P3.1b · Scan and report** · Track A · Depends on: P3.1a (closed)
   - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: os/windows WUA scan.
   - [ ] The agent reports each update's KB number, title, categories, severity, size and state, and whether a reboot is pending. It reports where updates come from (Microsoft Update or WSUS) and does not fight a WSUS or Group Policy configuration.
   - [ ] Tests exercise a machine that is offline, WSUS unavailable, updates managed externally, an empty scan and a changed revision. The agent keeps the last successful scan separate from a failed attempt. It never changes the configured source.
+  - Note (from `P3.1a`): the step that first sends `patch.report` adds `AgentFrame::PatchReport(Box<PatchReport>)` and `ServerFrame::PatchReportAck(PatchReportAck)` to `crates/ownrmm-proto/src/channel.rs`, with their arms in `ownrmm-server` (`channel.rs`, `registry.rs`) and `ownrmm-agent-core` (`agent.rs`), in one commit across Tracks P, S and A: both sides match on these lists without a default arm. *Install now* and *Restart* (`WU-92`, `WU-93`) need a new job kind and a feature of their own (`PR-191`, item 4). Answer the `P3.1b` items of section 16 of `patching.md` in the lab before the code that depends on them.
 
 - [ ] **P3.1c · Download and install** · Track A · Depends on: P3.1b
   - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: os/windows WUA worker.
@@ -327,7 +324,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-19, TM-23, TM-52, TM-54; PR-92 to PR-96, PR-146, PR-149; MT-63, MT-69, MT-95, `docs/spec/patching.md` (P3.1a). Touches: approval schema, policy API, web rings.
   - [ ] A test takes every approval, hold, exception and reboot action through its row of the permission table. After a concurrent change, the server requires a fresh preview. Verify that the intended device gets the effective version and that a foreign device gets none.
 
-- [ ] **P3.2c · Prove notice isolation** · Track P, A · Depends on: P3.1a
+- [ ] **P3.2c · Prove notice isolation** · Track P, A · Depends on: P3.1a (closed)
   - Spec: TM-19, TM-23, TM-52, TM-54; PR-92 to PR-96, PR-146, PR-149; MT-63, MT-69, MT-95, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: patching spec, os/windows notice.
   - [ ] The notice reaches each signed-in user. The service starts `ownrmm-agent` in notice mode in that user's session, handing it one pipe handle and nothing else, and it shows the policy's message with Snooze (up to the policy's limit) and Restart now. There is no port, no named pipe and no second executable (D-2). The notice process runs as the user, holds no key, and can do nothing but report the user's choice. The service treats what arrives on the pipe as untrusted input from that user: a fixed set of bounded messages, none of which can make the service start anything. This is tested with two users signed in, with a locked session, with no one signed in, and with a notice process replaced by one that sends malformed and oversized messages.
   - [ ] Prove the cross-session handoff before anything relies on it. Windows [forbids cross-session handle inheritance](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw). So the service must transfer one restricted handle after the notice process has started, and verify the transfer. No service handle is inherited, and there is no listener and no named pipe. Defer on failure.
@@ -347,6 +344,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 - [ ] **P3.3a · Store scan evidence** · Track P, D, S · Depends on: P3.2
   - Spec: TM-24, TM-35, TM-36; PR-149; MT-80, MT-95, `docs/spec/patching.md` (P3.1a). Touches: patch history, scope queries, servicing data.
   - [ ] Verify the Microsoft lifecycle sources, each versioned and dated, by edition, build, entitlement and time. For a full rolling year, store each update's revision, its release evidence, its install, and each exception's actor and reason. Anything whose date is unknown stays outside the verified targets and remains visible.
+  - Note (from `P3.1a`): this needs the answer to section 16, item 3 of `patching.md` (how to recognise a feature update), which `P3.1b` finds in the lab. Until then a machine that is offered one reads as `unverified` (`WU-103`).
 
 - [ ] **P3.3b · Browse compliance** · Track S, W · Depends on: P3.3a
   - Spec: TM-24, TM-35, TM-36; PR-149; MT-80, MT-95, `docs/spec/patching.md` (P3.1a). Touches: patch dashboard, API.
@@ -656,7 +654,9 @@ Phases 7 through 17 and the [2.0 release checklist](docs/road-to-2.0.md#20-relea
 
 Ideas that are not decisions. Each becomes a step only if the owner adds it. Everything that was here on 2026-12-10 is now a step on the road to 2.0: two-person approval (`P15.1`), TPM keys (`P15.2`), passkey-signed commands (`P15.3`), third-party patching (`P7.2`) and network monitoring (Phase 11).
 
-None at present. The four that were here on 2026-12-22 are now `P1.11`, `P1.13` and `P10.6` (Q-118).
+- **A database test that depends on the machine's locale** (found in `P3.1a`). `mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order` expects a rule named `~ the last` to come last and compares names byte by byte. PostgreSQL sorts them by the database's locale, so the test passes in CI and fails on a Mac whose cluster uses `en_US.UTF-8`. Give the fixture a name that is last everywhere, and compare the pages with the whole list.
+
+The four that were here on 2026-12-22 are now `P1.11`, `P1.13` and `P10.6` (Q-118).
 
 When you find work you are not doing now, add it here or as a step, never only in chat or a commit message.
 
@@ -665,6 +665,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 ## Handoff log
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
+
+**2026-12-22 · Track P · Closed `P3.1a · Write patch rules first`.**
+
+- [docs/spec/patching.md](docs/spec/patching.md) has `WU-1` to `WU-114`. The report, its answer and the compiled policy are `PR-191` to `PR-194`; the types and the worker's state machine are in `ownrmm_proto::patch`. No frame is sent yet, and `types.ts` did not change.
+- An independent reader read it twice and found 5 critical and 36 major problems. Among the worst: the notice could not have read its pipe handle, a machine that its user had restarted would have been restarted again, and somebody who signed in at the last second would have had no notice. The second round of corrections was not read again.
+- 15 facts that Microsoft's pages leave open wait for the lab (section 16). The first is whether Windows restarts by itself after an install through this interface.
+- `Q-119` to `Q-123` were raised and settled the same day: the owner keeps all five defaults ([docs/decisions.md](docs/decisions.md)).
+- Gate, run with the uncommitted work of `P1.11` and `P1.14` in the tree: `cargo test --workspace --locked` gave 1,076 passed, 1 failed, 7 ignored. The failure, `mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order`, is older than this work: `675357a` fails it too on this Mac's PostgreSQL, whose locale sorts `~` before letters, and all 196 database tests pass on a cluster with the locale `C`. It is listed under [Ideas not yet scheduled](#ideas-not-yet-scheduled). Clippy, formatting, the workspace rules, the contracts gate (191 passed), 330,283 fuzz runs and the web gate with 62 Chromium tests pass. Not deployed (`Deploy: N/A`). **Next:** `P1.11` and `P1.14`, then `P3.1b`, which also adds the two frames to both peers in one commit.
 
 **2026-12-22 · Planning · Settled every open question except `Q-54`, and opened Phases 3 and 4.**
 
@@ -681,10 +689,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Proved the criterion in all five browsers against a real server: each trigger is set in the console, provoked twice, held back, disabled, and its next occurrence makes no job. The test makes a schedule due by moving its next slot back a day in its own database, so the server has no path for tests. An enrollment sets a rule off once for a device, so its second provocation is the repeated enrollment (`PR-35`) and no cooldown is left to see.
 - Bound signed-script mode to `P4.6` with `MT-156` and a new criterion there. Moved the Phase 2 section to `docs/build-history.md`, and scheduled and triggered scripts to the built lists in `README.md` and `site/`.
 - Gate: `cargo test --workspace --locked` gave 1,051 passed, 0 failed, 7 ignored; the console has 177 unit tests, and all its browser tests pass in five projects (310 passed, 65 skipped) and against the server (370 passed, 5 skipped). Deployed `ownrmm-server` `9476869` (from `08a961f`): dump and audit anchor taken (3 chains, 0 broken), migration `0018` applied, `/healthz` reports it, no warning or error logged, neighbouring sites healthy. Then deployed ownrmm.com `4feb88b` (from `4b603e5`), once the owner approved installing Chromium build 1260 for the host's build account beside 1255: 9 browser tests and the smoke check pass, and the neighbouring sites answer as before. **Next:** every step left in Phases 1, 3 and 4 waits for the owner.
-
-**2026-12-22 · Track S, P, W · Closed `P2.7b · Evaluate triggers`.**
-
-- Specified `MT-152` to `MT-154` and `AL-45`: how an enrollment or an alert sets a rule off, the audit entries, the worker and the alert `rule_stopped`. The independent reader had nine findings. The two that mattered most: a second rule set off in one transaction would have made the admission or the alert fail, and one tenant's large run could have made another tenant's run late.
-- Built `crates/ownrmm-server/src/rule_worker.rs`. It claims one pair at a time and judges the author, the role, the approval, the script and the offer's size again from locked rows. When one of them no longer holds it makes no job, stops the rule, writes `rule.stop` and raises the alert, all in one transaction. A run that fails for a reason that will not pass stops its rule too.
-- Changed `0018_rules.sql` before its first deploy: occurrences take turns (`waiting_since`), and the two rule sweeps lease for one minute instead of five, so a run with the shortest lateness survives a failure.
-- Gate: `cargo test --workspace --locked` gave 1,040 passed, 0 failed, 7 ignored; clippy, formatting, the workspace rules, the contracts gate (171 passed), `sqlx-prepare.sh --check` and the web gate (159 unit tests, 57 Chromium tests) pass. Not deployed (`Deploy: N/A`). **Next:** `P2.7`; its first note names what to call.

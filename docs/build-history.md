@@ -15,6 +15,22 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P3.1a`)
+
+- [x] **P3.1a · Write patch rules first** · Track P · Depends on: P1.6 (open, waived by Q-114), P1.9 (open, waived by Q-114), P1.10 (open, waived by Q-114)
+  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Touches: docs/spec/patching.md, protocol, api.
+  - [x] Write `docs/spec/patching.md` with numbered rules, and have it read a second time by someone who did not write it. It defines an update's identity as its UpdateID plus revision; updates with several KB (Microsoft Knowledge Base) numbers or none; the source; release evidence; supersedence; policy; approvals; and the notice and restart state machines. It covers [asynchronous completion](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/guidelines-for-asynchronous-wua-operations) and [partial results](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/ne-wuapi-operationresultcode), with tests.
+    Evidence: `docs/spec/patching.md` holds `WU-1` to `WU-114` with 45 dated Microsoft pages, and `protocol.md` holds `PR-191` to `PR-194`. The types, the worker's state machine and the report readers are in `ownrmm_proto::patch`, with 19 tests and two fuzz seeds; 16 of 16 deliberate breakages of the lines changed after the first reading were caught. A reader who had not written it read it twice (section 20); the second round of corrections was not read again. Nothing ran on Windows: section 16 lists 15 questions for the lab.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.7b`)
+
+**2026-12-22 · Track S, P, W · Closed `P2.7b · Evaluate triggers`.**
+
+- Specified `MT-152` to `MT-154` and `AL-45`: how an enrollment or an alert sets a rule off, the audit entries, the worker and the alert `rule_stopped`. The independent reader had nine findings. The two that mattered most: a second rule set off in one transaction would have made the admission or the alert fail, and one tenant's large run could have made another tenant's run late.
+- Built `crates/ownrmm-server/src/rule_worker.rs`. It claims one pair at a time and judges the author, the role, the approval, the script and the offer's size again from locked rows. When one of them no longer holds it makes no job, stops the rule, writes `rule.stop` and raises the alert, all in one transaction. A run that fails for a reason that will not pass stops its rule too.
+- Changed `0018_rules.sql` before its first deploy: occurrences take turns (`waiting_since`), and the two rule sweeps lease for one minute instead of five, so a run with the shortest lateness survives a failure.
+- Gate: `cargo test --workspace --locked` gave 1,040 passed, 0 failed, 7 ignored; clippy, formatting, the workspace rules, the contracts gate (171 passed), `sqlx-prepare.sh --check` and the web gate (159 unit tests, 57 Chromium tests) pass. Not deployed (`Deploy: N/A`). **Next:** `P2.7`; its first note names what to call.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.7a`)
 
 **2026-12-22 · Track P, D · Closed `P2.7a · Persist rules safely`.**

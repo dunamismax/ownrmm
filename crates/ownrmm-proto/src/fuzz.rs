@@ -17,6 +17,7 @@ use crate::inventory::{InventorySection, decode_canonical_section};
 use crate::json;
 use crate::limits::{ENROLL_REQUEST_BYTES, EffectiveLimits, FRAME_BYTES_TO_AGENT};
 use crate::manifest::verify_manifest;
+use crate::patch::{PatchReport, PatchReportAck, clean_title, parse_kb};
 use crate::policy::{CompiledPolicyDocument, DEFENDER_FAMILY, DefenderPolicyDocument};
 use crate::remote_access::{
     RUSTDESK_DEFAULT_PORT, RustDeskConfigSource, normalize_rustdesk_host, parse_rustdesk_endpoint, parse_rustdesk_toml,
@@ -40,6 +41,20 @@ pub fn decode_everything(data: &[u8]) {
     if let Ok(value) = json::parse(data, FRAME_BYTES_TO_AGENT) {
         let canonical = json::to_canonical(&value);
         assert_eq!(json::parse(&canonical, usize::MAX).as_ref(), Ok(&value), "the canonical form reads back");
+    }
+
+    if let Ok(value) = json::parse(data, FRAME_BYTES_TO_AGENT) {
+        if let Ok(report) = PatchReport::from_value(value.clone()) {
+            assert_eq!(report.to_value().map(PatchReport::from_value), Ok(Ok(report)), "a patch report round-trips");
+        }
+        if let Ok(ack) = PatchReportAck::from_value(value) {
+            assert_eq!(ack.to_value().map(PatchReportAck::from_value), Ok(Ok(ack)), "its answer round-trips");
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(data) {
+        let title = clean_title(text);
+        assert_eq!(clean_title(&title).trim(), title.trim(), "a clean title stays as it is");
+        let _ = parse_kb(text);
     }
 
     if let Ok(framed) = decode_agent_frame(data, &limits) {
