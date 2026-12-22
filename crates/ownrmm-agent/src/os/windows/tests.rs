@@ -3088,3 +3088,102 @@ fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_removes_state_di
         state_dir.display()
     );
 }
+
+#[test]
+fn p2_6_pr_190_windows_rustdesk_config_reader_bounds_directory_refusal_and_handle_hygiene() {
+    use ownrmm_proto::remote_access::{RUSTDESK_TOML_MAX_BYTES, RustDeskConfigSource, RustDeskObservationStatus};
+
+    use super::inspect::{current_pid, current_process_handle_count, process_listening_ports};
+    use super::remote_access::{collect_windows_rustdesk_state, read_windows_rustdesk_config};
+    use crate::os::remote_access_parse::{
+        RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME, RustDeskFileRead, interpret_rustdesk_file,
+    };
+
+    let handles_before = current_process_handle_count().expect("handle count before");
+
+    let root = TempTestDir::new("p26-rustdesk");
+    // 1. Absent config -> NotFound -> NotInstalled.
+    assert_eq!(read_windows_rustdesk_config(root.path()), RustDeskFileRead::NotFound);
+
+    // 2. Valid `RustDesk2.toml` inside `<root>\AppData\Roaming\RustDesk\config\RustDesk2.toml`.
+    let mut cfg_dir = root.path().to_path_buf();
+    for seg in RUSTDESK_CONFIG_DIR_SEGMENTS {
+        cfg_dir.push(seg);
+    }
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    let toml_path = cfg_dir.join(RUSTDESK_CONFIG_FILE_NAME);
+    let valid_toml = "\
+rendezvous_server = 'relay.example.invalid:21116'
+[options]
+custom-rendezvous-server = 'relay.example.invalid:21116'
+key = 'WinTestKeyBase64Value0123456789+/='
+";
+    fs::write(&toml_path, valid_toml.as_bytes()).expect("write valid RustDesk2.toml");
+    let read_ok = read_windows_rustdesk_config(root.path());
+    let parsed = interpret_rustdesk_file(RustDeskConfigSource::LocalService, read_ok);
+    assert_eq!(parsed.status, RustDeskObservationStatus::Configured);
+    assert_eq!(parsed.server_host.as_deref(), Some("relay.example.invalid"));
+    assert_eq!(parsed.server_port, Some(21116));
+    assert_eq!(parsed.public_key.as_deref(), Some("WinTestKeyBase64Value0123456789+/="));
+    assert!(parsed.validate().is_ok());
+
+    // 3. Oversized (> 64 KiB) file -> TooLarge -> ParseError.
+    let oversized = vec![b'#'; RUSTDESK_TOML_MAX_BYTES + 1];
+    fs::write(&toml_path, &oversized).expect("write oversized RustDesk2.toml");
+    assert_eq!(read_windows_rustdesk_config(root.path()), RustDeskFileRead::TooLarge);
+
+    // 4. Directory in place of `RustDesk2.toml` -> Unreadable.
+    fs::remove_file(&toml_path).expect("remove file");
+    fs::create_dir(&toml_path).expect("create dir in place of file");
+    assert_eq!(read_windows_rustdesk_config(root.path()), RustDeskFileRead::Unreadable);
+
+    // 5. Live host RustDesk scan produces a valid observation, leaks zero handles, and opens zero ports.
+    let host_obs = collect_windows_rustdesk_state();
+    assert!(host_obs.validate().is_ok());
+    let ports = process_listening_ports(current_pid()).expect("listening ports");
+    assert!(ports.is_empty(), "PR-190 / TM-9: agent must never open listening ports");
+    let handles_after = current_process_handle_count().expect("handle count after");
+    assert!(
+        handles_after <= handles_before.saturating_add(16),
+        "Windows RustDesk config reader leaked handles: before={handles_before}, after={handles_after}"
+    );
+}
+
+#[test]
+fn p2_6_pr_188_windows_toolhelp_running_processes_contains_current_exe_and_no_handle_leak() {
+    use ownrmm_proto::inventory::ObservationStatus;
+    use ownrmm_proto::remote_access::{MAX_RUNNING_PROCESS_EXECUTABLES, sanitize_process_executable};
+
+    use super::inspect::{current_pid, current_process_handle_count, process_listening_ports};
+    use super::remote_access::collect_windows_running_processes;
+
+    let handles_before = current_process_handle_count().expect("handle count before");
+
+    let obs = collect_windows_running_processes();
+    assert!(obs.validate().is_ok(), "Toolhelp observation must satisfy PR-188 wire invariants");
+    assert!(
+        matches!(obs.status, ObservationStatus::Ok | ObservationStatus::Partial),
+        "expected Ok or Partial Toolhelp snapshot status, got {:?}",
+        obs.status
+    );
+    assert!(!obs.executables.is_empty(), "live Windows host must have running processes");
+    assert!(obs.executables.len() <= MAX_RUNNING_PROCESS_EXECUTABLES);
+
+    let current_exe_raw = std::env::current_exe().expect("current_exe").to_string_lossy().into_owned();
+    let current_basename = sanitize_process_executable(&current_exe_raw).expect("sanitize current_exe basename");
+    if obs.status == ObservationStatus::Ok {
+        assert!(
+            obs.executables.contains(&current_basename),
+            "PR-188: live Toolhelp snapshot must contain current test process basename ({current_basename})"
+        );
+    }
+
+    let ports = process_listening_ports(current_pid()).expect("listening ports");
+    assert!(ports.is_empty(), "PR-188 / TM-9: process observer must never open listening ports");
+
+    let handles_after = current_process_handle_count().expect("handle count after");
+    assert!(
+        handles_after <= handles_before.saturating_add(16),
+        "Toolhelp snapshot leaked handles: before={handles_before}, after={handles_after}"
+    );
+}

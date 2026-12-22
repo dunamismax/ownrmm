@@ -16,9 +16,10 @@ use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
-use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
+use ownrmm_proto::inventory::{InventorySection, InventorySectionData, ObservationStatus};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy_report::PolicyReportRejectReason;
+use ownrmm_proto::remote_access::{ObservedProcesses, ObservedRustDeskState};
 use ownrmm_proto::uninstall::{
     UninstallAckStatus, UninstallActorReport, UninstallMechanism, UninstallRejectReason, UninstallSource,
 };
@@ -930,6 +931,23 @@ pub trait AgentDriver: fmt::Debug {
         _scan_cap: u32,
     ) -> Vec<EventLogRuleObservation> {
         Vec::new()
+    }
+
+    /// Collects bounded running-process executable basenames (`PR-188`, `TM-34`, `IN-12`).
+    ///
+    /// Implementations must collect executable basenames only — never command lines, arguments, or full
+    /// paths. Defaults to `ObservationStatus::NotApplicable` with an empty list on platforms without a
+    /// process observer.
+    fn observe_running_processes(&self) -> ObservedProcesses {
+        ObservedProcesses { status: ObservationStatus::NotApplicable, executables: Vec::new() }
+    }
+
+    /// Reads local RustDesk relay configuration without executing untrusted binaries (`PR-190`, `D-19`,
+    /// reused by `P4.1a`).
+    ///
+    /// Defaults to [`ObservedRustDeskState::unavailable`] on platforms without a RustDesk config observer.
+    fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
+        ObservedRustDeskState::unavailable()
     }
 
     /// Returns the endpoint actor identity for the currently running agent process (`PR-184`).

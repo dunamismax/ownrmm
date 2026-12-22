@@ -11,6 +11,7 @@ pub mod inventory_readiness_parse;
 pub mod inventory_software_services_parse;
 pub mod metrics_parse;
 pub mod process_env;
+pub mod remote_access_parse;
 pub mod service_path;
 pub mod throttle;
 pub mod uninstall_actor;

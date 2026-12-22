@@ -16,5 +16,6 @@ mod journal_and_grant;
 mod offline_policy;
 mod pki;
 mod real_server;
+mod remote_access_delivery;
 mod transport;
 mod uninstall;

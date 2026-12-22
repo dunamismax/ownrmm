@@ -30,6 +30,7 @@ use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle,
 };
 use ownrmm_proto::policy_report::{AntivirusRegistrationState, RegisteredAntivirus};
+use ownrmm_proto::remote_access::{ObservedProcesses, ObservedRustDeskState};
 use ownrmm_proto::sign::SigningKey;
 use ownrmm_proto::uninstall::{UninstallActorKind, UninstallActorReport};
 
@@ -1027,6 +1028,14 @@ pub struct SimulatedDriver {
     pub event_log_status_overrides: Arc<Mutex<BTreeMap<String, ObservationStatus>>>,
     /// Total number of `poll_event_log_matches` invocations recorded.
     pub event_log_polls: Arc<AtomicU64>,
+    /// Simulated running-process basename observation (`PR-188`).
+    pub running_processes: Arc<Mutex<ObservedProcesses>>,
+    /// Simulated local RustDesk configuration observation (`PR-190`, reused by `P4.1a`).
+    pub rustdesk_state: Arc<Mutex<ObservedRustDeskState>>,
+    /// Total number of `observe_running_processes` invocations recorded.
+    pub running_process_polls: Arc<AtomicU64>,
+    /// Total number of `observe_rustdesk_state` invocations recorded.
+    pub rustdesk_polls: Arc<AtomicU64>,
     /// Endpoint actor identity reported in `agent.uninstall_report` (`PR-184`).
     pub uninstall_actor: UninstallActorReport,
     /// Optional staged local uninstall report request consumed on shutdown (`PR-184`, `P2.6f`).
@@ -1122,6 +1131,13 @@ impl SimulatedDriver {
             event_log_records: Arc::new(Mutex::new(BTreeMap::new())),
             event_log_status_overrides: Arc::new(Mutex::new(BTreeMap::new())),
             event_log_polls: Arc::new(AtomicU64::new(0)),
+            running_processes: Arc::new(Mutex::new(ObservedProcesses {
+                status: ObservationStatus::Ok,
+                executables: Vec::new(),
+            })),
+            rustdesk_state: Arc::new(Mutex::new(ObservedRustDeskState::not_installed())),
+            running_process_polls: Arc::new(AtomicU64::new(0)),
+            rustdesk_polls: Arc::new(AtomicU64::new(0)),
             uninstall_actor: UninstallActorReport {
                 kind: UninstallActorKind::System,
                 name: Some(r"NT AUTHORITY\SYSTEM".to_owned()),
@@ -1209,6 +1225,32 @@ impl SimulatedDriver {
     #[must_use]
     pub fn event_log_poll_count(&self) -> u64 {
         self.event_log_polls.load(Ordering::SeqCst)
+    }
+
+    /// Replaces the simulated running-process basename observation (`PR-188`).
+    pub fn set_running_processes(&self, processes: ObservedProcesses) {
+        if let Ok(mut slot) = self.running_processes.lock() {
+            *slot = processes;
+        }
+    }
+
+    /// Replaces the simulated local RustDesk configuration observation (`PR-190`).
+    pub fn set_rustdesk_state(&self, state: ObservedRustDeskState) {
+        if let Ok(mut slot) = self.rustdesk_state.lock() {
+            *slot = state;
+        }
+    }
+
+    /// Total number of `observe_running_processes` calls observed on this driver.
+    #[must_use]
+    pub fn running_process_poll_count(&self) -> u64 {
+        self.running_process_polls.load(Ordering::SeqCst)
+    }
+
+    /// Total number of `observe_rustdesk_state` calls observed on this driver.
+    #[must_use]
+    pub fn rustdesk_poll_count(&self) -> u64 {
+        self.rustdesk_polls.load(Ordering::SeqCst)
     }
 
     /// Requests a clean shutdown of the agent loop.
@@ -1411,6 +1453,19 @@ impl AgentDriver for SimulatedDriver {
 
     fn uninstall_actor(&self) -> UninstallActorReport {
         self.uninstall_actor.clone()
+    }
+
+    fn observe_running_processes(&self) -> ObservedProcesses {
+        self.running_process_polls.fetch_add(1, Ordering::SeqCst);
+        self.running_processes
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| ObservedProcesses { status: ObservationStatus::Unavailable, executables: Vec::new() })
+    }
+
+    fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
+        self.rustdesk_polls.fetch_add(1, Ordering::SeqCst);
+        self.rustdesk_state.lock().map(|g| g.clone()).unwrap_or_else(|_| ObservedRustDeskState::unavailable())
     }
 
     fn take_local_uninstall_request(&mut self) -> Option<LocalUninstallRequest> {

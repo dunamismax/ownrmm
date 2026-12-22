@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod journal;
 pub mod os;
 pub mod policy_engine;
+pub mod remote_access;
 pub mod retry;
 pub mod sim;
 pub mod store;

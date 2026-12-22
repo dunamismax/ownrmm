@@ -31,6 +31,9 @@ use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::manifest::{trusted_release_keys, verify_manifest};
 use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiated};
+use ownrmm_proto::remote_access::{
+    DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS, REMOTE_ACCESS_FEATURE, remote_access_negotiated,
+};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use ownrmm_proto::uninstall::{
     DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UNINSTALL_FEATURE, UninstallMechanism, UninstallSource, uninstall_negotiated,
@@ -48,6 +51,10 @@ use crate::jobs::JobEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::policy_engine::{
     DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS, PolicyEnforcementEngine, PolicySessionCtx,
+};
+use crate::remote_access::{
+    DEFAULT_REMOTE_ACCESS_ACK_TIMEOUT_MS, DEFAULT_REMOTE_ACCESS_CHANGE_CHECK_INTERVAL_MS, RemoteAccessEngine,
+    RemoteAccessSessionCtx,
 };
 use crate::retry::{ConnectionEnding, EnrollRetryDecision, ReconnectBackoff};
 use crate::store::{
@@ -606,11 +613,17 @@ pub struct AgentLoopConfig {
     pub event_log_ack_timeout_ms: u64,
     /// Maximum Windows Event Log records scanned per rule per poll (default `1_000`, `PR-178`).
     pub event_log_scan_cap: u32,
+    /// Periodic freshness cadence for `remote_access.report` in milliseconds (default `300_000` = 5 min, `PR-188`).
+    pub remote_access_poll_interval_ms: u64,
+    /// Local change-check cadence for `remote_access.report` in milliseconds (default `60_000` = 1 min, `PR-188`).
+    pub remote_access_change_check_interval_ms: u64,
+    /// Timeout waiting for `remote_access.report_ack` before retransmitting (default `30_000` = 30 s, `PR-189`).
+    pub remote_access_ack_timeout_ms: u64,
     /// Maximum receive poll slice in milliseconds before checking timers and shutdown.
     pub poll_slice_ms: u64,
     /// Bounded wait for `agent.uninstall_ack` after sending `agent.uninstall_report` (`PR-185.7`, default 10 s).
     pub uninstall_receipt_timeout_ms: u64,
-    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`, `PR-178`, `PR-182`).
+    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`, `PR-178`, `PR-182`, `PR-187`).
     pub features: Vec<String>,
     /// Whether the agent is in post-update probation (`PR-59`, `PR-151`: immediate first heartbeat).
     pub probation_mode: bool,
@@ -634,6 +647,9 @@ impl AgentLoopConfig {
             event_log_poll_interval_ms: DEFAULT_EVENT_LOG_POLL_INTERVAL_MS,
             event_log_ack_timeout_ms: DEFAULT_EVENT_LOG_ACK_TIMEOUT_MS,
             event_log_scan_cap: DEFAULT_EVENT_LOG_SCAN_CAP,
+            remote_access_poll_interval_ms: DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS,
+            remote_access_change_check_interval_ms: DEFAULT_REMOTE_ACCESS_CHANGE_CHECK_INTERVAL_MS,
+            remote_access_ack_timeout_ms: DEFAULT_REMOTE_ACCESS_ACK_TIMEOUT_MS,
             poll_slice_ms: DEFAULT_POLL_SLICE_MS,
             uninstall_receipt_timeout_ms: DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS,
             features: vec![
@@ -642,6 +658,7 @@ impl AgentLoopConfig {
                 POLICY_REPORT_FEATURE.to_owned(),
                 EVENT_LOG_FEATURE.to_owned(),
                 UNINSTALL_FEATURE.to_owned(),
+                REMOTE_ACCESS_FEATURE.to_owned(),
             ],
             probation_mode: false,
         }
@@ -698,6 +715,7 @@ pub struct AgentLoop<H = JobEngine> {
     inventory_engine: InventoryDeliveryEngine,
     policy_engine: PolicyEnforcementEngine,
     event_log_engine: EventLogEngine,
+    remote_access_engine: RemoteAccessEngine,
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
     next_connection_id: u64,
 }
@@ -773,6 +791,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             inventory_engine,
             policy_engine,
             event_log_engine: EventLogEngine::new(),
+            remote_access_engine: RemoteAccessEngine::new(),
             pending_remote_uninstall: None,
             next_connection_id: 1,
         })
@@ -833,6 +852,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Mutably borrow the event-log checkpoint engine (for deterministic tests).
     pub const fn event_log_engine_mut(&mut self) -> &mut EventLogEngine {
         &mut self.event_log_engine
+    }
+
+    /// Borrow the remote-access observation engine (`PR-187` to `PR-190`).
+    #[must_use]
+    pub const fn remote_access_engine(&self) -> &RemoteAccessEngine {
+        &self.remote_access_engine
+    }
+
+    /// Mutably borrow the remote-access observation engine (for deterministic tests).
+    pub const fn remote_access_engine_mut(&mut self) -> &mut RemoteAccessEngine {
+        &mut self.remote_access_engine
     }
 
     /// Executes one local policy enforcement tick (offline) without opening a network channel (`P2.4b`).
@@ -900,6 +930,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         );
         self.policy_engine.reset(mono_now);
         self.event_log_engine.reset();
+        self.remote_access_engine.reset();
         self.pending_remote_uninstall = None;
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
@@ -1229,6 +1260,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     );
                     self.policy_engine.reset(mono_now);
                     self.event_log_engine.reset();
+                    self.remote_access_engine.reset();
                     self.pending_remote_uninstall = None;
                 }
                 driver.erase_enrollment_token();
@@ -1406,6 +1438,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.job_handler.on_session_ended(driver, &mut self.store);
         self.inventory_engine.on_session_ended();
         self.event_log_engine.on_session_ended();
+        self.remote_access_engine.on_session_ended();
         let ending = match outcome {
             SessionOutcome::RemoteUninstalled { request_id, report_id } => {
                 driver.processes().kill_all();
@@ -1470,8 +1503,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let has_policy_report = policy_report_negotiated(&self.config.features, &opened.welcome.features);
         let has_event_log = event_log_negotiated(&self.config.features, &opened.welcome.features);
         let has_uninstall = uninstall_negotiated(&self.config.features, &opened.welcome.features);
+        let has_remote_access = remote_access_negotiated(&self.config.features, &opened.welcome.features);
         self.policy_engine.on_session_start();
         self.event_log_engine.on_session_start();
+        self.remote_access_engine.on_session_start();
 
         // PR-58: first frame after `welcome` MUST be `hello`.
         let mut last_hello = self.build_hello(driver);
@@ -1746,6 +1781,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
             }
 
+            // Drive bounded running-process and RustDesk relay observation reporting when `remote-access.v1`
+            // is negotiated (`PR-187` to `PR-190`, `AL-43`, `AL-44`).
+            {
+                let mut ra_ctx = RemoteAccessSessionCtx {
+                    driver,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                    has_remote_access,
+                    poll_interval_ms: self.config.remote_access_poll_interval_ms,
+                    change_check_interval_ms: self.config.remote_access_change_check_interval_ms,
+                    ack_timeout_ms: self.config.remote_access_ack_timeout_ms,
+                };
+                if let Err(err) = self.remote_access_engine.on_session_tick(&mut ra_ctx, mono_now) {
+                    return SessionOutcome::Ended(err.to_connection_ending());
+                }
+            }
+
             // PR-69: check whether machine facts changed and resend `hello` at most once per minute.
             // Advance `last_hello_mono_ms` even when unchanged so OS capability probes never spin on every
             // 500 ms poll slice (`TM-41`, discovered during `P1.6h` Windows 11 idle baseline measurement).
@@ -1814,6 +1868,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.config.event_log_ack_timeout_ms,
             ) {
                 next_wake = next_wake.min(ev_wake);
+            }
+            if let Some(ra_wake) = self.remote_access_engine.next_wake_mono_ms(
+                mono_now,
+                has_remote_access,
+                self.config.remote_access_poll_interval_ms,
+                self.config.remote_access_change_check_interval_ms,
+                self.config.remote_access_ack_timeout_ms,
+            ) {
+                next_wake = next_wake.min(ra_wake);
             }
             let wait_ms = next_wake.saturating_sub(mono_now).clamp(1, self.config.poll_slice_ms.max(1));
 
@@ -2449,6 +2512,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.inventory_engine.on_server_error(framed.re, frame_mono_ms);
                 self.policy_engine.on_server_error(driver, &mut self.store, &code, framed.re);
                 self.event_log_engine.on_server_error(&code, framed.re);
+                self.remote_access_engine.on_server_error(&code, framed.re);
                 {
                     let mut ctx = JobSessionCtx {
                         driver,
@@ -2509,11 +2573,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.event_log_engine.on_report_ack(&ack, framed.re);
                 None
             }
-            // `AgentUninstall` is handled directly in `run_authenticated_session` above; `RemoteAccessReportAck`
-            // arrives once the `remote-access.v1` agent collector is wired in P2.6 Session 3.
-            ServerFrame::AgentUninstall(_)
-            | ServerFrame::AgentUninstallAck(_)
-            | ServerFrame::RemoteAccessReportAck(_) => None,
+            ServerFrame::RemoteAccessReportAck(ack) => {
+                self.remote_access_engine.on_report_ack(&ack, framed.re);
+                None
+            }
+            // `AgentUninstall` is handled directly in `run_authenticated_session` above.
+            ServerFrame::AgentUninstall(_) | ServerFrame::AgentUninstallAck(_) => None,
         }
     }
 

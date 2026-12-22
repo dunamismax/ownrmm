@@ -33,6 +33,7 @@ use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy::DEFENDER_FAMILY;
+use ownrmm_proto::remote_access::{ObservedProcesses, ObservedRustDeskState};
 use ownrmm_proto::uninstall::UninstallActorReport;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HMODULE,
@@ -1073,6 +1074,14 @@ impl AgentDriver for WindowsAgentDriver {
         scan_cap: u32,
     ) -> Vec<EventLogRuleObservation> {
         super::event_log::poll_windows_event_log_matches(rules, local_wall_now_ms, scan_cap)
+    }
+
+    fn observe_running_processes(&self) -> ObservedProcesses {
+        super::remote_access::collect_windows_running_processes()
+    }
+
+    fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
+        super::remote_access::collect_windows_rustdesk_state()
     }
 
     fn uninstall_actor(&self) -> UninstallActorReport {
