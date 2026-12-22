@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.7a`)
+
+**2026-12-22 · Track P, D · Closed `P2.7a · Persist rules safely`.**
+
+- Specified `MT-146` to `MT-151`: rules, their occurrences, the two sweeps, the cooldown, the cutoff and what a save checks. An independent reader found two blockers before the code was finished. A schedule's job outlived its next slot, against `PR-81`, and a rule on `device_offline` would have broken the transaction that opens the alert.
+- Settled the question `P1.2w` left. A run takes its author's operator row exclusively and not the author's turn (`MT-149`). A disabling therefore waits for at most one batch of 100 devices, and no job is made in the name of someone already disabled.
+- Built migration `0018_rules.sql` and `ownrmm_db::rules`, with 23 tests against PostgreSQL 18. Measured: PostgreSQL runs a local time that occurs twice at the second instant. A zone name without a `/`, such as `CET`, can be read as a fixed offset, an hour wrong in summer, so those names are refused.
+- Deleting a tag that a rule targets answers `409`, as deleting a site does. A rule is the first thing that keeps a tag from being deleted.
+- Gate: formatting, clippy, workspace rules and `sqlx-prepare.sh --check` are clean, and `cargo test --workspace --locked` gave 1,028 passed, 1 failed, 7 ignored. The failure is an older race that `445d5e2` shows as often ([Ideas](../BUILD.md#ideas-not-yet-scheduled)); that crate then passed whole (162). Added `Q-113` for the defaults. Not deployed (`Deploy: N/A`). **Next:** `P2.7b`; its notes name each statement to call and the order.
+
 ## Phase 2 · Defender and alerting, closed and moved from `BUILD.md` on 2026-12-22 (with `P2.7 · Schedules and triggered remediations`)
 
 This phase proves that OwnRMM covers, enforces and reports Defender's settings. Use P2.4b to rehearse observer-only operation, in which OwnRMM reports and writes nothing, before control is transferred. `P2.1a` (Compile Defender policy), `P2.1` (`ownrmm-policy`: the cascade and the diff), `P2.2a` (Resolve Defender interface gaps), `P2.2b` (Observe protection), `P2.2c` (Apply and check baseline), `P2.2` (Defender on Windows 10, 11 and Server), `P2.3a` (Detect antivirus ownership), `P2.3` (Third-party antivirus and the Defender handover), `P2.4a` (Persist and deliver policy), `P2.4b` (Enforce offline), `P2.4` (Offline enforcement), `P2.5a`, `P2.5g`, `P2.5b` (Edit and preview), `P2.5` (Policy editing and the compliance matrix), `P2.6a` (Metric retention and hourly rollups), `P2.6b` (Ingest metrics), `P2.6c` (Track one incident), `P2.6d` (Constrain outbound delivery), `P2.6e` (Deliver notifications), `P2.6f` (Report uninstall), `P2.6` (Metrics, monitors and alerts), `P2.7a` (Persist rules safely), and `P2.7b` (Evaluate triggers) are finished and in `docs/build-history.md`.

@@ -176,6 +176,12 @@ What a technician does every day without disturbing the person at the desk, and 
   - [ ] Warranty dates come from Dell, HP and Lenovo. Each tenant opts in separately with its own API key, which is stored sealed. The dates are shown with the date they were read.
   - [ ] A test archives a connected lab device that has pending work. It shows that the history is kept and that reconnection is refused. It verifies that no vendor is queried without the tenant's opt-in, and that battery data the device does not report is shown as unknown.
 
+- [ ] **P10.6 · Scripts as the signed-in user** · Track P, D, S, A, W · Depends on: P1.4, P3.2, P4.6
+  - Spec: TM-15 to TM-18, TM-23, TM-50; MT-80, MT-89, MT-95, MT-98; PR-144 to PR-148, PR-152; `docs/spec/tools.md`. Touches: job options, Windows sessions, the permission table.
+  - [ ] An operator can choose to run a script as the user signed in at the device, for per-user settings and installs. It has a row of its own in the permission table. A script runs as `SYSTEM` unless this is chosen.
+  - [ ] The job names the session it ran in. With nobody signed in, or several users, it follows a rule written first and never falls back to `SYSTEM`. It passes the user no secret and no handle of the agent, as `P3.2`'s notice mode already ensures across sessions.
+  - [ ] Tests on Windows cover no user, a locked session, fast user switching, a remote desktop session, a standard user and an administrator, and a sign-out while the script runs.
+
 ### Phase 11 · Network, servers and backups
 
 Monitoring past the machines that run an agent. Nearly every commercial RMM discovers and polls network devices; Level and Action1 are the exceptions.
@@ -413,7 +419,7 @@ The ideas the plan review parked until after 1.0, and the agent tamper protectio
 - [ ] Applications are deployed, patched and removed in rings with evidence, and vulnerabilities are matched and closed (Phase 7).
 - [ ] macOS and Linux agents enroll, report, patch and run scripts over the same protocol (Phase 8).
 - [ ] BitLocker, local administrator passwords and the hardening families are desired state, with keys and passwords escrowed behind step-up (Phase 9).
-- [ ] Background tools, custom fields, saved filters, deeper RustDesk support, incident response and asset lifecycle are in the console (Phase 10).
+- [ ] Background tools, custom fields, saved filters, deeper RustDesk support, incident response, asset lifecycle and scripts as the signed-in user are in the console (Phase 10).
 - [ ] Probes discover and poll the network, and server roles and the major backup tools are monitored (Phase 11).
 - [ ] Each Phase 12 proof passes on the release revision: the API, policy, connectors, the stream, importers and the community library, including the MCP approval flow.
 - [ ] Every Phase 13 fixture passes on the release revision: reports, evidence packs, roles, SCIM, the portal, branding, the tray app and Microsoft 365.
