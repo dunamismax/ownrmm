@@ -55,6 +55,20 @@ The cutover runs in one locked process and stops at the first failure, naming th
 5. **Caddy**, only if the fragment changed: `caddy-apply ownrmm.com <fragment>`, which validates, installs, reloads and confirms.
 6. **Public check** over HTTPS through this host's Caddy, with the real names and certificates: the smoke check with `--public` and `--revision` (every file the home page loads, the headers on `200`, `304`, `404` and `405`, types and caching, `robots.txt`, the commit in `/version.txt`, and the redirects from `http://` and `www` to the apex). It then confirms that no other site, unit or shared Caddy file changed, and logs `web-deploy` to the journal.
 
+## After a Playwright update
+
+A Playwright version works with one exact Chromium build. When `site/` moves to a version that needs a newer one, `prepare.sh` fails in the browser tests until the build account has that build. Install it as `sawyer` on the host, from the checkout:
+
+```sh
+cd ~/github/ownrmm && git pull --ff-only && cd site && node-26 pnpm install --frozen-lockfile
+node-26 pnpm exec playwright install --dry-run chromium       # what it would fetch, and where
+node-26 pnpm exec playwright install --no-remove chromium
+```
+
+- **Always pass `--no-remove`.** Other sites' builds share `~/.cache/ms-playwright`, and without it Playwright deletes builds it thinks nobody uses.
+- **Install from the checkout, not from a work directory,** and leave its `node_modules` in place. Playwright records which folder uses a build, and a later install for another site may delete a build whose folder is gone.
+- **Never pass `--with-deps`.** It installs system packages, and the host is shared. If Chromium lacks a system library, stop and ask the owner.
+
 ## If a deploy fails
 
 Up to and including cutover step 3 the previous release is still serving and nothing needs cleaning up. If cutover step 5 or 6 fails, the new release is live: read the cutover's output and `journalctl -u caddy`, fix the cause in a new commit, and deploy that. Never point `current` back at an older release. If the check missed something, extend `site/scripts/smoke.js` in the same commit.
