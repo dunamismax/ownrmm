@@ -44,6 +44,7 @@ pub(crate) mod pki;
 mod policy;
 mod policy_authoring;
 mod policy_recompile;
+mod remote_access_alerts;
 mod revoke_archive;
 mod secure_boot_alerts;
 mod service_alerts;

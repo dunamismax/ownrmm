@@ -20,7 +20,7 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    inventory, jobs, library, operators, policy_api, setup, signin, sites, stream, tenants,
+    inventory, jobs, library, operators, policy_api, remote_access, setup, signin, sites, stream, tenants,
 };
 
 /// The methods a route may take.
@@ -524,6 +524,19 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test",
             action(Action::ManageTenantObjects),
             alert_routes::test_send,
+        ),
+        // Tenant remote-access allowlist and RustDesk relay policy (MT-143 to MT-145, AL-43, AL-44, D-19).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/remote-access-policy",
+            action(Action::SeeDevices),
+            remote_access::show,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/remote-access-policy",
+            action(Action::ChangeTenantSettings),
+            remote_access::update,
         ),
         // The audit chains.
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/audit", action(Action::ReadTenantAudit), audit_log::tenant),

@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.6f` Session 4)
+
+**2026-12-21 · Track W · Completed `P2.6f` Session 4 (Report uninstall — console UI for `agent_removed`, confirmed uninstall history, step-up remote uninstall, `agent_removed` alerts, and mocked + 5-browser `@server` E2E tests).**
+
+- Confirmed CI passed every job on `051d884` (`P2.6f` Session 1), `ebdf001` (`P2.6f` Session 2), and `ce9f8e3` (`P2.6f` Session 3). Added `canUninstallAgent` (`permissions.ts`, `super_admin` and `tenant_admin` only on active tenants), `ApiClient.uninstallDevice` (`POST .../uninstall`, step-up replay + duplicate/tenant-switch guards) and `ApiClient.listUninstallHistory` (`GET .../uninstall-history` with site/device/source/`after`/`limit` filters), `isAgentRemoved` / `Agent removed` status separation + `formatUninstallActor` (`Unknown` fallback) + plain-text conflict/summary formatters (`format.ts`), and `agent_removed` Kind filter & structured detail labels (`alerts.ts`).
+- Updated `/devices` (distinct `Agent removed` badge and summary count across tenant and fleet views plus lazy-loaded `Uninstall history` tab with site/source filters, `%3A` keyset pagination, and plain-text rendering of untrusted endpoint strings), `/devices/[tenantId]/[deviceId]` (admin-only `Uninstall agent` confirmation `<dialog>` + automatic `StepUpDialog` flow, pending uninstall banner, `409` conflict recovery, confirmed removal record with actor/SID/source/mechanism/timestamps and `View removal alert` link, no offline banner on removed devices, and disabled `Run script`), and `/jobs` + `/scripts` (disabled `agent_removed` target checkboxes + `409 device_agent_removed` messaging), with zero `{@html}`, zero inline styles/scripts, and zero internal rule IDs in operator-visible text.
+- Extended `SimulatedAgent` (`e2e/lib/sim-agent.ts`) with `sendUninstallReport` and added Vitest unit tests (`permissions.spec.ts`, `format.spec.ts`, `alerts.spec.ts`, `api.spec.ts`), mocked light/dark WCAG 2.2 AA browser tests (`e2e/uninstall-flows.e2e.ts`, 4 suites), and real-server E2E coverage (`e2e/uninstall-server.e2e.ts`, `@server`).
+- Passed the full `web/` + 5-browser `@server` gate (`pnpm check` `0` errors/`0` warnings, `pnpm lint`, `pnpm test` `150 passed` across 19 files, `pnpm build` 15 pages CSP ok, `pnpm e2e --project chromium` `52 passed`, and `OWNRMM_E2E_STACK_REQUIRED=1 pnpm e2e:server` against PG 18.7 `315 passed, 0 failed` across `chromium`, `chromium-phone`, `firefox`, `webkit`, and `webkit-phone`). Moved oldest handoff (`P2.6f` Session 1) verbatim to `build-history.md`. Not deployed (`Deploy: N/A` — `f505ac5` remains live on `ubuntu-vm`). **Next:** `P2.6f` Session 5 (`Track A, S, W`, Windows lab verification + `P2.6f` closure).
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.6f` Session 3)
 
 **2026-12-21 · Track A · Completed `P2.6f` Session 3 (Report uninstall — `ownrmm-agent-core` `uninstall.v1`, Windows actor capture & detached self-removal, CLI subcommands, and `installer/windows/uninstall.ps1`).**

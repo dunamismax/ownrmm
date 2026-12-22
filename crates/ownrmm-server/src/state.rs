@@ -28,6 +28,7 @@ use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
 use ownrmm_proto::metrics::METRIC_SAMPLE_BATCH_MAX;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
+use ownrmm_proto::remote_access::REMOTE_ACCESS_FEATURE;
 use ownrmm_proto::sign::PublicKey;
 use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
 
@@ -58,6 +59,10 @@ use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::recompiler::PolicyRecompiler;
 use crate::registry::ChannelRegistry;
+use crate::remote_access::{
+    DEFAULT_REMOTE_ACCESS_REEVAL_BATCH_LIMIT, DEFAULT_REMOTE_ACCESS_REEVAL_MAX_BATCHES_PER_PASS,
+    DEFAULT_REMOTE_ACCESS_REEVAL_QUEUE_MAX, RemoteAccessReevaluator,
+};
 use crate::room::{Room, Stage};
 use crate::scheduler::JobScheduler;
 use crate::stream::OutputHub;
@@ -497,6 +502,12 @@ pub struct Bounds {
     pub uninstall_history_page: u32,
     /// Maximum confirmed uninstall history page size (`MT-141.2`: 200).
     pub uninstall_history_page_max: u32,
+    /// Maximum distinct tenants queued for background remote-access policy re-evaluation (`MT-145.2`: 1,024).
+    pub remote_access_reeval_queue_max: usize,
+    /// Active devices listed per keyset page during remote-access policy re-evaluation (`MT-145.2`: 100, clamped `1..=500`).
+    pub remote_access_reeval_batch_limit: u32,
+    /// Maximum device pages processed per pass before yielding during remote-access policy re-evaluation (`MT-145.2`: 25).
+    pub remote_access_reeval_max_batches_per_pass: usize,
 }
 
 impl Bounds {
@@ -572,6 +583,7 @@ impl Default for Bounds {
                 POLICY_REPORT_FEATURE,
                 EVENT_LOG_FEATURE,
                 UNINSTALL_FEATURE,
+                REMOTE_ACCESS_FEATURE,
             ],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
@@ -709,6 +721,9 @@ impl Default for Bounds {
             alert_deliveries_page_max: ALERT_DELIVERIES_PAGE_MAX,
             uninstall_history_page: UNINSTALL_HISTORY_PAGE,
             uninstall_history_page_max: UNINSTALL_HISTORY_PAGE_MAX,
+            remote_access_reeval_queue_max: DEFAULT_REMOTE_ACCESS_REEVAL_QUEUE_MAX,
+            remote_access_reeval_batch_limit: DEFAULT_REMOTE_ACCESS_REEVAL_BATCH_LIMIT,
+            remote_access_reeval_max_batches_per_pass: DEFAULT_REMOTE_ACCESS_REEVAL_MAX_BATCHES_PER_PASS,
         }
     }
 }
@@ -795,6 +810,8 @@ pub(crate) struct Shared {
     pub(crate) heartbeat_monitors: Arc<HeartbeatMonitorIngester>,
     /// Constrained outbound alert delivery coordinator and shared SSRF-hardened client (`P2.6d`, `AL-22`, `AL-29`).
     pub(crate) delivery: Arc<AlertDeliveryCoordinator>,
+    /// Bounded background re-evaluation worker for `unapproved_remote_access` after tenant policy updates (`P2.6`, `MT-145.2`).
+    pub(crate) remote_access_reeval: Arc<RemoteAccessReevaluator>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
@@ -996,7 +1013,7 @@ impl AppState {
                 upgrade: pair(Stage::Upgrade, bounds.agent_upgrades, bounds.operator_upgrades),
             },
             db,
-            log,
+            log: log.clone(),
             clock,
             bounds,
             revision: build_revision(),
@@ -1036,6 +1053,7 @@ impl AppState {
                 bounds.heartbeat_monitor_batch_max,
             ),
             delivery,
+            remote_access_reeval: RemoteAccessReevaluator::new(bounds.remote_access_reeval_queue_max, log.clone()),
             output_hub: OutputHub::new(
                 bounds.operator_streams_total,
                 bounds.operator_streams_per_operator,
@@ -1166,7 +1184,14 @@ mod tests {
         );
         assert_eq!(
             bounds.channel_features,
-            &[START_GRANT_FEATURE, INVENTORY_FEATURE, POLICY_REPORT_FEATURE, EVENT_LOG_FEATURE, UNINSTALL_FEATURE]
+            &[
+                START_GRANT_FEATURE,
+                INVENTORY_FEATURE,
+                POLICY_REPORT_FEATURE,
+                EVENT_LOG_FEATURE,
+                UNINSTALL_FEATURE,
+                REMOTE_ACCESS_FEATURE,
+            ]
         );
         assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));
         assert_eq!(bounds.policy_set_tracker_entries, 65_536);
@@ -1330,7 +1355,16 @@ mod tests {
         assert!(!bounds.event_log_rules.is_empty());
         assert!(bounds.channel_features.contains(&EVENT_LOG_FEATURE));
         assert!(bounds.channel_features.contains(&UNINSTALL_FEATURE));
+        assert!(bounds.channel_features.contains(&REMOTE_ACCESS_FEATURE));
         assert_eq!((bounds.uninstall_history_page, bounds.uninstall_history_page_max), (100, 200));
+        assert_eq!(
+            (
+                bounds.remote_access_reeval_queue_max,
+                bounds.remote_access_reeval_batch_limit,
+                bounds.remote_access_reeval_max_batches_per_pass,
+            ),
+            (1_024, 100, 25)
+        );
     }
 
     #[test]

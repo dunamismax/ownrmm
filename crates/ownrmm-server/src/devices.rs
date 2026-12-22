@@ -35,6 +35,7 @@ use crate::access::Granted;
 use crate::alerts::{decode_cursor_param, parse_limit};
 use crate::authz::Facts;
 use crate::entropy::new_id;
+use crate::remote_access::device_remote_access_summary;
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
@@ -211,7 +212,12 @@ async fn try_show(state: &Shared, granted: Granted, parameters: &RawPathParams) 
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut reading = cleared.tenant_read(state).await?;
     let found = reading.tx.device_detail(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
-    let info = device_info(found)?;
+    let mut info = device_info(found)?;
+    if let Some(obs) = reading.tx.device_remote_access_observation(&device_id).await.map_err(failed)? {
+        let policy = reading.tx.tenant_remote_access_policy().await.map_err(failed)?;
+        let tenant_relay = policy.as_ref().and_then(|p| p.rustdesk_relay.as_ref());
+        info.remote_access = Some(device_remote_access_summary(&obs, tenant_relay, state.wall.now_ms()));
+    }
     Ok(respond::body(StatusCode::OK, &info))
 }
 

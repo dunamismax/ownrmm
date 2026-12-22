@@ -2005,7 +2005,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 103] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 105] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2107,6 +2107,8 @@ mod integration {
                 (Verb::Patch, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}"),
                 (Verb::Delete, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -4939,6 +4941,20 @@ mod integration {
                 &admin_account,
                 &mut members,
                 &primary_site,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
+            // =========================================================================
+            // 9. Tenant remote-access policy allowlist & RustDesk relay (P2.6 Session 2: 2 routes)
+            // =========================================================================
+            Box::pin(walk_remote_access_policy_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
                 &mut audit,
                 &routes,
                 &mut walked_seen,
@@ -8156,6 +8172,147 @@ mod integration {
                     }
                 }
             }
+        }
+    }
+
+    async fn walk_remote_access_policy_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let access_of = |verb: Verb, path: &str| -> Access {
+            routes
+                .iter()
+                .find(|r| r.verb == verb && r.path == path)
+                .unwrap_or_else(|| panic!("missing route {verb:?} {path}"))
+                .access
+        };
+        let assert_unauth = |reply: &Reply, verb: Verb, template: &str| {
+            assert_eq!(
+                (reply.status, error_code(reply).as_str()),
+                (401, "unauthenticated"),
+                "unauthenticated {verb:?} {template}: {}",
+                reply.text()
+            );
+        };
+        let path = format!("/api/v1/tenants/{}/remote-access-policy", cast.tenant_a);
+
+        // 1. GET /api/v1/tenants/{tenant_id}/remote-access-policy (Action::SeeDevices, all 4 roles, no step-up)
+        {
+            let (verb, tmpl) = (Verb::Get, "/api/v1/tenants/{tenant_id}/remote-access-policy");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            assert_unauth(&world.call("GET", &path, None, None).await, verb, tmpl);
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: ownrmm_proto::api::TenantRemoteAccessPolicyResponse =
+                                serde_json::from_slice(&r.body).expect("TenantRemoteAccessPolicyResponse");
+                            assert_eq!(
+                                resp.catalog_version,
+                                ownrmm_policy::remote_access::REMOTE_ACCESS_CATALOG_VERSION
+                            );
+                            assert_eq!(resp.catalog.len(), 23);
+                        }
+                        other => assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email)),
+                    }
+                }
+            }
+            // Query parameter refusal (`MT-145.1`: 400 bad_request, 0 audit entries).
+            let s_admin = world.session(admin_account).await;
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+            let bad_q = world.call("GET", &format!("{path}?foo=bar"), Some(&s_admin), None).await;
+            assert_eq!((bad_q.status, error_code(&bad_q).as_str()), (400, "bad_request"));
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty());
+        }
+
+        // 2. PUT /api/v1/tenants/{tenant_id}/remote-access-policy (Action::ChangeTenantSettings, no step-up)
+        {
+            let (verb, tmpl) = (Verb::Put, "/api/v1/tenants/{tenant_id}/remote-access-policy");
+            let access = access_of(verb, tmpl);
+            walked_seen.insert((verb, tmpl));
+            let valid_a = r#"{"allowed_products":["teamviewer","anydesk"],"rustdesk_relay":{"host":"relay.walk.example","port":21116,"public_key":"WalkPubKeyA123456=="}}"#;
+            let valid_b = r#"{"allowed_products":["screenconnect"],"rustdesk_relay":null}"#;
+            assert_unauth(&world.call("PUT", &path, None, Some(valid_a)).await, verb, tmpl);
+            let mut toggle = false;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let expect = gate_expect(access, m, proof);
+                    let body = if toggle { valid_b } else { valid_a };
+                    let r = world.call("PUT", &path, Some(&s), Some(body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expect {
+                        GateExpect::Allow => {
+                            assert_eq!(r.status, 200, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
+                            let resp: ownrmm_proto::api::TenantRemoteAccessPolicyResponse =
+                                serde_json::from_slice(&r.body).expect("TenantRemoteAccessPolicyResponse");
+                            if !toggle {
+                                assert_eq!(resp.allowed_products, vec!["anydesk", "teamviewer"]);
+                                assert_eq!(
+                                    resp.rustdesk_relay.as_ref().map(|cfg| cfg.host.as_str()),
+                                    Some("relay.walk.example")
+                                );
+                            } else {
+                                assert_eq!(resp.allowed_products, vec!["screenconnect"]);
+                                assert!(resp.rustdesk_relay.is_none());
+                            }
+                            assert_eq!(actions(&t), ["tenant.remote_access_policy_update"]);
+                            assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                            assert_eq!(t[0].entry.target, Some(("tenant".to_owned(), Some(cast.tenant_a.clone()))));
+                            assert!(
+                                !t[0].entry.detail.contains_key("rustdesk_relay_public_key"),
+                                "audit detail must not embed raw public key value"
+                            );
+                            toggle = !toggle;
+                        }
+                        other => {
+                            assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+            }
+
+            // Verify pure no-op (0 audit entries, MT-72) and invalid payload rejections (400, 0 audit entries).
+            let s_admin = world.session(admin_account).await;
+            audit.sync(world, &cast.tenant_a, admin_account).await;
+            let same_body = if toggle { valid_a } else { valid_b };
+            let noop = world.call("PUT", &path, Some(&s_admin), Some(same_body)).await;
+            assert_eq!(noop.status, 200, "no-op PUT: {}", noop.text());
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty(), "no-op PUT must write 0 audit entries");
+
+            for bad_body in [
+                r#"{"allowed_products":[]}"#,
+                r#"{"allowed_products":["unknown_rmm"],"rustdesk_relay":null}"#,
+                r#"{"allowed_products":["AnyDesk"],"rustdesk_relay":null}"#,
+                r#"{"allowed_products":["anydesk","anydesk"],"rustdesk_relay":null}"#,
+                r#"{"allowed_products":[],"rustdesk_relay":{"host":"not valid host!","port":21116,"public_key":"Key=="}}"#,
+                r#"{"allowed_products":[],"rustdesk_relay":{"host":"relay.example.com","port":0,"public_key":"Key=="}}"#,
+                r#"{"allowed_products":[],"rustdesk_relay":{"host":"relay.example.com","port":21116,"public_key":"bad key!"}}"#,
+            ] {
+                let r = world.call("PUT", &path, Some(&s_admin), Some(bad_body)).await;
+                assert_eq!((r.status, error_code(&r).as_str()), (400, "bad_request"), "bad body {bad_body}");
+            }
+            let bad_q = world.call("PUT", &format!("{path}?extra=1"), Some(&s_admin), Some(valid_a)).await;
+            assert_eq!((bad_q.status, error_code(&bad_q).as_str()), (400, "bad_request"));
+            let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+            assert!(p.is_empty() && t.is_empty(), "invalid PUTs must write 0 audit entries");
         }
     }
 }

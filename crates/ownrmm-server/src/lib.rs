@@ -81,6 +81,7 @@ pub mod pushover;
 pub mod ratelimit;
 pub mod recompiler;
 pub mod registry;
+pub mod remote_access;
 pub mod respond;
 pub mod room;
 pub mod routes;

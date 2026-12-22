@@ -38,6 +38,7 @@ use crate::metrics_maintenance;
 use crate::monitor_worker;
 use crate::presence;
 use crate::recompiler;
+use crate::remote_access;
 use crate::room::Stage;
 use crate::routes::{self, Verb};
 use crate::scheduler;
@@ -858,7 +859,7 @@ async fn start_with_routes_and_builtins(
     };
 
     let (scheduler_stop, scheduler_stop_seen) = watch::channel(false);
-    let mut scheduler_tasks = Vec::with_capacity(7);
+    let mut scheduler_tasks = Vec::with_capacity(8);
 
     if db_ready_at_start {
         // PR-146, PR-157: record any jobs that expired while the server was stopped BEFORE dispatching.
@@ -916,6 +917,7 @@ async fn start_with_routes_and_builtins(
     scheduler_tasks.push(tokio::spawn(monitor_worker::run_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks
         .push(tokio::spawn(monitor_worker::run_site_offline_periodic(state.clone(), scheduler_stop_seen.clone())));
+    scheduler_tasks.push(tokio::spawn(remote_access::run_reevaluator(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(delivery::run_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);

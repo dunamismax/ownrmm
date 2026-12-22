@@ -22,7 +22,8 @@ use ownrmm_db::{
     ConfirmUninstallInput, ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState,
     DuplicateIdentityEvent, DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
     HandshakeFailureReason, Hold, JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome,
-    JournalIdOutcome, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, SectionCheck, StartGrantOutcome, TenantScope,
+    JournalIdOutcome, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, RecordRemoteAccessObservationInput,
+    RecordRemoteAccessObservationOutcome, SectionCheck, StartGrantOutcome, TenantScope,
 };
 use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::JobOutputPiece;
@@ -47,6 +48,9 @@ use ownrmm_proto::policy::DEFENDER_FAMILY;
 use ownrmm_proto::policy_report::{
     PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason, policy_hello_fingerprint,
 };
+use ownrmm_proto::remote_access::{
+    RemoteAccessReport, RemoteAccessReportAck, RemoteAccessReportAckStatus, RemoteAccessReportRejectReason,
+};
 use ownrmm_proto::sign::{KeyFamily, PublicKey};
 use ownrmm_proto::uninstall::{
     AgentUninstall, AgentUninstallAck, AgentUninstallReport, UNINSTALL_FEATURE, UninstallAckStatus,
@@ -60,13 +64,14 @@ use crate::entropy::{new_id, random_bytes};
 use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
 use crate::monitor_worker::{
-    DefenderHelloFallback, EventLogReportEvalOutcome, MonitorWorkerError, evaluate_accounts_inventory,
-    evaluate_defender_policy_report, evaluate_event_log_report, evaluate_readiness_inventory,
-    evaluate_services_inventory,
+    DefenderHelloFallback, EventLogReportEvalOutcome, MonitorCommitResult, MonitorWorkerError,
+    evaluate_accounts_inventory, evaluate_defender_policy_report, evaluate_event_log_report,
+    evaluate_readiness_inventory, evaluate_services_inventory,
 };
 use crate::policy;
 use crate::ratelimit::{Decision, FrameRateLimiter};
 use crate::registry::{BackoffStatus, ChannelRegistry, ChannelSignal, ControlSignal, PolicySendGate, QueuedFrame};
+use crate::remote_access::{RemoteAccessEvalTrigger, evaluate_unapproved_remote_access_in_tx};
 use crate::respond::{self, Refusal};
 use crate::scheduler;
 use crate::state::{AppState, Listener, Shared};
@@ -1900,8 +1905,53 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
-                        AgentFrame::UpdateStatus(_) | AgentFrame::RemoteAccessReport(_) => {
-                            // PR-116: valid frame type not permitted for this connection yet (feature not negotiated).
+                        AgentFrame::RemoteAccessReport(report) => {
+                            match handle_remote_access_report(state, &mut ctx, &report).await {
+                                RemoteAccessReportStep::Reply(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::RemoteAccessReportAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                RemoteAccessReportStep::ErrorNotAllowed => {
+                                    if !send_error_bounded(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        &mut errors_sent,
+                                        max_errors_per_minute,
+                                        now_mono,
+                                        framed.seq,
+                                        ErrorFrame::NOT_ALLOWED,
+                                        "agent already removed",
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                }
+                                RemoteAccessReportStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                RemoteAccessReportStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            }
+                        }
+                        AgentFrame::UpdateStatus(_) => {
+                            // PR-116: valid frame type not permitted for this connection yet (no update held).
                             if !send_error_bounded(
                                 ws,
                                 &ctx.effective_limits,
@@ -2136,9 +2186,53 @@ async fn commit_inventory_db(
             })
         }
         CommitInventoryOutcome::Unchanged => {
+            let mut should_fanout = false;
+            if matches!(completed.section, InventorySection::Software | InventorySection::Services) {
+                let site_id = match tx.device(device_id).await {
+                    Ok(Some(dev)) => Some(dev.site),
+                    Ok(None) => {
+                        let _ = tx.rollback().await;
+                        return InventoryStep::CloseRevoked;
+                    }
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        state
+                            .log
+                            .error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                        return InventoryStep::CloseGoingAway;
+                    }
+                };
+                match evaluate_unapproved_remote_access_in_tx(
+                    &mut tx,
+                    scope.tenant(),
+                    device_id,
+                    site_id,
+                    received_at_ms,
+                    RemoteAccessEvalTrigger::Inventory {
+                        section: completed.section,
+                        generation: completed.generation,
+                        section_sha256: completed.section_sha256,
+                    },
+                )
+                .await
+                {
+                    Ok((MonitorCommitResult::Evaluated { event_ids, .. }, _)) => {
+                        should_fanout = !event_ids.is_empty();
+                    }
+                    Ok((MonitorCommitResult::SkippedInactive, _)) => {}
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        log_inventory_monitor_error(state, "unapproved_remote_access_monitor_eval_failed", &err);
+                        return InventoryStep::CloseGoingAway;
+                    }
+                }
+            }
             if let Err(err) = tx.commit().await {
                 state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return InventoryStep::CloseGoingAway;
+            }
+            if should_fanout {
+                state.delivery.request_fanout();
             }
             InventoryStep::Reply(InventoryAck {
                 section: completed.section,
@@ -2152,9 +2246,53 @@ async fn commit_inventory_db(
             })
         }
         CommitInventoryOutcome::Accepted => {
+            let mut should_fanout = false;
+            if matches!(completed.section, InventorySection::Software | InventorySection::Services) {
+                let site_id = match tx.device(device_id).await {
+                    Ok(Some(dev)) => Some(dev.site),
+                    Ok(None) => {
+                        let _ = tx.rollback().await;
+                        return InventoryStep::CloseRevoked;
+                    }
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        state
+                            .log
+                            .error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                        return InventoryStep::CloseGoingAway;
+                    }
+                };
+                match evaluate_unapproved_remote_access_in_tx(
+                    &mut tx,
+                    scope.tenant(),
+                    device_id,
+                    site_id,
+                    received_at_ms,
+                    RemoteAccessEvalTrigger::Inventory {
+                        section: completed.section,
+                        generation: completed.generation,
+                        section_sha256: completed.section_sha256,
+                    },
+                )
+                .await
+                {
+                    Ok((MonitorCommitResult::Evaluated { event_ids, .. }, _)) => {
+                        should_fanout = !event_ids.is_empty();
+                    }
+                    Ok((MonitorCommitResult::SkippedInactive, _)) => {}
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        log_inventory_monitor_error(state, "unapproved_remote_access_monitor_eval_failed", &err);
+                        return InventoryStep::CloseGoingAway;
+                    }
+                }
+            }
             if let Err(err) = tx.commit().await {
                 state.log.error("inventory_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return InventoryStep::CloseGoingAway;
+            }
+            if should_fanout {
+                state.delivery.request_fanout();
             }
             InventoryStep::Reply(InventoryAck {
                 section: completed.section,
@@ -3076,6 +3214,144 @@ enum EventLogReportStep {
     Reply(EventLogReportAck),
     CloseRevoked,
     CloseGoingAway,
+}
+
+/// Outcome of processing one `remote_access.report` frame (`PR-187` to `PR-189`, `AL-43`, `AL-44`, `MT-144.2`).
+enum RemoteAccessReportStep {
+    Reply(RemoteAccessReportAck),
+    ErrorNotAllowed,
+    CloseRevoked,
+    CloseGoingAway,
+}
+
+async fn handle_remote_access_report(
+    state: &Arc<Shared>,
+    ctx: &mut AuthenticatedCtx,
+    report: &RemoteAccessReport,
+) -> RemoteAccessReportStep {
+    if ctx.scope.is_read_only() {
+        return RemoteAccessReportStep::Reply(RemoteAccessReportAck {
+            report_id: report.report_id.clone(),
+            status: RemoteAccessReportAckStatus::Rejected,
+            reason: Some(RemoteAccessReportRejectReason::ArchivedTenant),
+        });
+    }
+
+    let Ok(row_id) = new_id() else {
+        return RemoteAccessReportStep::CloseGoingAway;
+    };
+    let now_ms = state.wall.now_ms();
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            state.log.error("remote_access_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return RemoteAccessReportStep::CloseGoingAway;
+        }
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true) | None) => {
+            let _ = tx.rollback().await;
+            return RemoteAccessReportStep::Reply(RemoteAccessReportAck {
+                report_id: report.report_id.clone(),
+                status: RemoteAccessReportAckStatus::Rejected,
+                reason: Some(RemoteAccessReportRejectReason::ArchivedTenant),
+            });
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("remote_access_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return RemoteAccessReportStep::CloseGoingAway;
+        }
+    }
+
+    let obs = match tx
+        .record_device_remote_access_observation(&RecordRemoteAccessObservationInput {
+            row_id: &row_id,
+            device_id: &ctx.device_id,
+            report,
+            now_ms,
+        })
+        .await
+    {
+        Ok(RecordRemoteAccessObservationOutcome::Stored(obs)) => obs,
+        Ok(RecordRemoteAccessObservationOutcome::Duplicate) => {
+            let _ = tx.rollback().await;
+            return RemoteAccessReportStep::Reply(RemoteAccessReportAck {
+                report_id: report.report_id.clone(),
+                status: RemoteAccessReportAckStatus::Duplicate,
+                reason: None,
+            });
+        }
+        Ok(RecordRemoteAccessObservationOutcome::ArchivedTenant) => {
+            let _ = tx.rollback().await;
+            return RemoteAccessReportStep::Reply(RemoteAccessReportAck {
+                report_id: report.report_id.clone(),
+                status: RemoteAccessReportAckStatus::Rejected,
+                reason: Some(RemoteAccessReportRejectReason::ArchivedTenant),
+            });
+        }
+        Ok(RecordRemoteAccessObservationOutcome::DeviceRevoked) => {
+            let _ = tx.rollback().await;
+            return RemoteAccessReportStep::CloseRevoked;
+        }
+        Ok(RecordRemoteAccessObservationOutcome::DeviceAgentRemoved) => {
+            let _ = tx.rollback().await;
+            ctx.agent_removed = true;
+            return RemoteAccessReportStep::ErrorNotAllowed;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("remote_access_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return RemoteAccessReportStep::CloseGoingAway;
+        }
+    };
+
+    let site_id = match tx.device(&ctx.device_id).await {
+        Ok(Some(dev)) => Some(dev.site),
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return RemoteAccessReportStep::CloseRevoked;
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            state.log.error("remote_access_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            return RemoteAccessReportStep::CloseGoingAway;
+        }
+    };
+
+    let should_fanout = match evaluate_unapproved_remote_access_in_tx(
+        &mut tx,
+        ctx.scope.tenant(),
+        &ctx.device_id,
+        site_id,
+        now_ms,
+        RemoteAccessEvalTrigger::Observation(&obs),
+    )
+    .await
+    {
+        Ok((MonitorCommitResult::Evaluated { event_ids, .. }, _)) => !event_ids.is_empty(),
+        Ok((MonitorCommitResult::SkippedInactive, _)) => false,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            log_inventory_monitor_error(state, "unapproved_remote_access_monitor_eval_failed", &err);
+            return RemoteAccessReportStep::CloseGoingAway;
+        }
+    };
+
+    if let Err(err) = tx.commit().await {
+        state.log.error("remote_access_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        return RemoteAccessReportStep::CloseGoingAway;
+    }
+    if should_fanout {
+        state.delivery.request_fanout();
+    }
+
+    RemoteAccessReportStep::Reply(RemoteAccessReportAck {
+        report_id: report.report_id.clone(),
+        status: RemoteAccessReportAckStatus::Accepted,
+        reason: None,
+    })
 }
 
 async fn handle_event_log_report(
