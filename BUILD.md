@@ -10,8 +10,8 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and the fixes `P1.12` to `P1.15`. |
-| **Next step** | `P1.14 · Find the last passing run reliably` (Track O). Then `P1.12` (Track P, D, S) and `P3.1b · Scan and report` (Track A), which `P1.11` no longer holds up; `P1.13` and `P1.15` fit beside other tracks. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and the fixes `P1.12`, `P1.13` and `P1.15`. |
+| **Next step** | `P1.12 · Cancel waiting jobs, and outlast a slow change` (Track P, D, S), `P1.13` (Track W) and `P1.15` (Track O), which can run side by side. `P3.1b · Scan and report` follows `P1.12`, because it needs Tracks P, S and A. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
 | **In progress** | None (no active session, no lab VM reserved). |
 | **Background run** | None. CI passed on `9476869` (run `51014888506`), including `Rust gate (Windows)`, the web gate and the console against a real server. `Scripts and workflows` was skipped, since nothing it covers changed. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
@@ -19,7 +19,7 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | **Live site** | `ownrmm-server` `9476869`, deployed 2026-12-22 with migration `0018`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
 | **`main`** | Ahead of the live server, which is still on `9476869`: `P1.11` changes how the server closes an agent's channel and how the agent reconnects, and is not deployed. `P3.1a` added types that nothing sends yet. Level with the live site at `4feb88b`. |
-| **Last updated** | 2026-12-22. A revoked agent reads its `4403` every time, and reconnects sooner while a script runs (`P1.11`, `Q-124`). See the [handoff](#handoff-log). |
+| **Last updated** | 2026-12-22. CI's path filter finds the last passing run without GitHub's status filter (`P1.14`, `Q-80`). See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -280,10 +280,6 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: MT-44, MT-49; [design](docs/design.md). Touches: `web/src/lib/console/store.svelte.ts`, the device route.
   - [ ] Opening or reloading `/devices/<tenant>/<device>` while the console has another tenant selected shows that device. A failing browser test comes first. A tenant the operator cannot see still shows what it shows today and reveals nothing.
   - [ ] The same check covers the console's other pages that carry a tenant in their address.
-
-- [ ] **P1.14 · Find the last passing run reliably** · Track O · Depends on: none
-  - Spec: [Q-80](docs/decisions.md). Touches: `scripts/ci-filter.sh` and its test.
-  - [ ] The path filter asks for the unfiltered list of runs and picks the newest passing one itself. It still runs every job when it finds none or the answer cannot be trusted. The script's test covers a stale list, a failed newest run and an empty list.
 
 - [ ] **P1.15 · Keep lab VMs reachable after a reboot** · Track O · Depends on: none
   - Spec: [Q-117](docs/decisions.md). Touches: the Windows lab VMs, `crates/ownrmm-agent/AGENTS.md`.
@@ -651,6 +647,8 @@ Ideas that are not decisions. Each becomes a step only if the owner adds it. Eve
 
 - **A database test that depends on the machine's locale** (found in `P3.1a`). `mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order` expects a rule named `~ the last` to come last and compares names byte by byte. PostgreSQL sorts them by the database's locale, so the test passes in CI and fails on a Mac whose cluster uses `en_US.UTF-8`. Give the fixture a name that is last everywhere, and compare the pages with the whole list.
 
+- **The lab script still trusts GitHub's filtered list of runs** (found in `P1.14`). `scripts/lab-windows.sh:216` picks the agent build to download from the runs GitHub filters by `status`, the list that once named an older run (`Q-80`). A stale list could fetch an older build; `--run <id>` avoids it. `scripts/ci-filter.sh --last-pass` shows how to read the unfiltered list.
+
 The four that were here on 2026-12-22 are now `P1.11`, `P1.13` and `P10.6` (Q-118).
 
 When you find work you are not doing now, add it here or as a step, never only in chat or a commit message.
@@ -660,6 +658,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 ## Handoff log
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
+
+**2026-12-22 · Track O · Closed `P1.14 · Find the last passing run reliably`.**
+
+- The path filter reads GitHub's unfiltered list of `ci.yml` runs and picks the newest passing run on `main` itself (`scripts/ci-filter.sh --last-pass`, `Q-80`). An out-of-date list can only name an older commit, which starts more jobs, never fewer.
+- It reads at most 200 runs. It starts every job when it finds no pass there, when a request fails, or when an answer is empty, malformed or partial. The token's permissions are unchanged.
+- The same filtered list is still used in `scripts/lab-windows.sh`; that is under [Ideas not yet scheduled](#ideas-not-yet-scheduled).
+- Gate: `test-ci-filter.sh` (142 cases), `test-check-workflows.sh` (51 cases), `shellcheck`, `actionlint` and `check-workflows.sh` pass. No Rust or web code changed. Not deployed (`Deploy: N/A`). **Next:** `P1.12`, `P1.13` and `P1.15`, then `P3.1b`.
 
 **2026-12-22 · Track S, A, D · Closed `P1.11 · Tell a revoked agent every time`.**
 
@@ -676,11 +681,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - 15 facts that Microsoft's pages leave open wait for the lab (section 16). The first is whether Windows restarts by itself after an install through this interface.
 - `Q-119` to `Q-123` were raised and settled the same day: the owner keeps all five defaults ([docs/decisions.md](docs/decisions.md)).
 - Gate, run with the uncommitted work of `P1.11` and `P1.14` in the tree: `cargo test --workspace --locked` gave 1,076 passed, 1 failed, 7 ignored. The failure, `mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order`, is older than this work: `675357a` fails it too on this Mac's PostgreSQL, whose locale sorts `~` before letters, and all 196 database tests pass on a cluster with the locale `C`. It is listed under [Ideas not yet scheduled](#ideas-not-yet-scheduled). Clippy, formatting, the workspace rules, the contracts gate (191 passed), 330,283 fuzz runs and the web gate with 62 Chromium tests pass. Not deployed (`Deploy: N/A`). **Next:** `P1.11` and `P1.14`, then `P3.1b`, which also adds the two frames to both peers in one commit.
-
-**2026-12-22 · Planning · Settled every open question except `Q-54`, and opened Phases 3 and 4.**
-
-- The owner answered 32 open questions one at a time and made five further decisions, all in [docs/decisions.md](docs/decisions.md) (`Q-80` to `Q-118`). Most keep the default as built.
-- Three answers change what is built: a withdrawn approval also cancels waiting jobs (`Q-88`) and a turn waits 35 seconds (`Q-82`), both in `P1.12`; and the path filter reads the unfiltered list of runs (`Q-80`, `P1.14`).
-- Phases 3 and 4 may start while Phase 1 is open (`Q-114`). Native sleep, hibernate and Windows Hello stay open until the owner designates a machine, and must pass before 1.0 (`Q-116`). A fresh session with computer use follows the walkthrough (`Q-115`).
-- Scheduled the unscheduled ideas: `P1.11` (the revoked agent), `P1.13` (device links) and `P10.6` (scripts as the signed-in user, after 1.0). `P1.15` turns on Tailscale's unattended mode on the lab VMs (`Q-117`).
-- Documentation only. **Next:** `P1.11` and `P3.1a`.

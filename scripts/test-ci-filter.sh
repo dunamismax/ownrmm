@@ -6,10 +6,11 @@ set -euo pipefail
 # that every file the Rust sources embed starts the Rust jobs, that every
 # script a job runs starts that job, that the workflow check reads only files
 # that start its job, and, in scratch repositories, that --base falls back to
-# every job whenever the comparison cannot be trusted or cannot be made. It reads the working tree as it is, so
-# another session's unfinished edits do not change what it proves. It runs
-# offline in a few seconds, needs bash, git and perl, and CI runs it before it
-# trusts the filter's answer.
+# every job whenever the comparison cannot be trusted or cannot be made, and
+# that the workflow finds the last run that passed and starts every job when it
+# cannot. It reads the working tree as it is, so another session's unfinished
+# edits do not change what it proves. It runs offline in a few seconds, needs
+# bash, git, jq and perl, and CI runs it before it trusts the filter's answer.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FILTER="$ROOT/scripts/ci-filter.sh"
@@ -200,11 +201,12 @@ commit_file "$REPO" BUILD.md > /dev/null
 expect_base "--base: a failing push is not forgotten by the prose push after it" "$second" "false true false true false"
 expect_base "--base: prose since the last passing run" "$third" "$nothing"
 
-# The base is whatever GitHub's list of runs called the last to pass, and that
-# list can be one run behind: on 2026-12-13 the push of 5e63bdd was compared
-# with 96b1677, though the run for 2c0692c, between them, had passed four
-# minutes earlier. An answer that is behind is an older commit of the same
-# history, so the comparison reads more commits and can only start more jobs.
+# The base comes from GitHub's list of runs, and an answer from GitHub can be
+# out of date. The list it filters by status was one run behind once: on
+# 2026-12-13 the push of 5e63bdd was compared with 96b1677, though the run for
+# 2c0692c, between them, had passed four minutes earlier. An answer that is
+# behind is an older commit of the same history, so the comparison reads more
+# commits and can only start more jobs.
 # Here: a DB commit passes, a web commit follows, and the list still names
 # the commit before both.
 STALE="$SCRATCH/stale"
@@ -293,6 +295,244 @@ chmod +x "$SHIM/git"
 shim_base="$(git_in "$REPO" rev-parse HEAD~1)"
 OWNRMM_TEST_REAL_GIT="$(command -v git)" \
   expect_distrust "--base: a diff that lists a path and then fails" "$REPO" "$shim_base" "$SHIM:"
+
+# The last run that passed. The workflow's own step is run here, read from
+# ci.yml, against a stand-in for gh, so these cases cover the request, the
+# choice of a run and the comparison together. In this repository a DB commit
+# passed and a web commit follows it: compared with the run that passed last,
+# the web commit starts `server web`; compared with an older one, it also
+# starts `rust`; and when the answer cannot be trusted, it starts every job.
+LAST="$SCRATCH/last"
+mkdir -p "$LAST"
+git_in "$LAST" init --quiet --initial-branch=main
+older="$(commit_file "$LAST" README.md)"
+passed="$(commit_file "$LAST" crates/ownrmm-db/src/lib.rs)"
+pushed="$(commit_file "$LAST" web/src/app.css)"
+git_in "$LAST" checkout --quiet -b side "$older"
+aside="$(commit_file "$LAST" docs/aside.md)"
+git_in "$LAST" checkout --quiet main
+since_passed="false true false true false"
+since_older="true true false true false"
+
+STEP="$SCRATCH/decide.sh"
+perl -ne '
+  if (/^        id: decide\s*$/) { $step = 1; next }
+  if ($step && /^        run: \|\s*$/) { $body = 1; next }
+  next unless $body;
+  last if /^ {0,9}\S/;
+  s/^ {10}//;
+  print;
+' "$ROOT/.github/workflows/ci.yml" > "$STEP"
+
+# The stand-in answers the one request the filter should make, a page of every
+# run of ci.yml, with the file of that page. Asked for a list that GitHub
+# filters, it names a run that is out of date, as GitHub did on 2026-12-13
+# (Q-80). It fails on anything else, and with the status in N.status after
+# printing page N, if that file exists.
+PAGES="$SCRATCH/pages"
+GH="$SCRATCH/gh"
+mkdir -p "$PAGES" "$GH"
+cat > "$GH/gh" << 'SHIM'
+#!/usr/bin/env bash
+request="$*"
+echo "$request" >> "$OWNRMM_TEST_PAGES/requests"
+case "$request" in
+  *status* | *branch*)
+    echo "$OWNRMM_TEST_STALE"
+    exit 0
+    ;;
+  'api repos/{owner}/{repo}/actions/workflows/ci.yml/runs?per_page=50&page='[0-9]) page="${request##*=}" ;;
+  *)
+    echo "the stand-in for gh does not know: $request" >&2
+    exit 1
+    ;;
+esac
+cat "$OWNRMM_TEST_PAGES/$page.json" || exit 1
+if [[ -f "$OWNRMM_TEST_PAGES/$page.status" ]]; then
+  exit "$(cat "$OWNRMM_TEST_PAGES/$page.status")"
+fi
+SHIM
+chmod +x "$GH/gh"
+
+# Prints one page of the list from lines of `number status conclusion commit
+# branch`, newest first, with the count of all runs that GitHub gives beside it.
+runs_page() {
+  jq -Rn --argjson total "$1" '
+    [inputs | split(" ") | {
+      run_number: (.[0] | tonumber), status: .[1],
+      conclusion: (if .[2] == "null" then null else .[2] end),
+      head_sha: .[3], head_branch: .[4]
+    }] | {total_count: $total, workflow_runs: .}'
+}
+
+# Lines for runs numbered from $1 down to $2 that all failed.
+failed_runs() {
+  local number
+  for ((number = $1; number >= $2; number--)); do
+    echo "$number completed failure $pushed main"
+  done
+}
+
+new_list() {
+  rm -rf "$PAGES"
+  mkdir -p "$PAGES"
+}
+
+# Expects the workflow's step to give the answer $2, from $3 requests to gh,
+# and to say $4 in its log. Every job is the answer to many faults, so the log
+# is what shows that a case met the fault it is about. $5 is the event.
+expect_last() {
+  local label="$1" want="$2" requests="$3" reason="$4" event="${5:-push}" got asked status=0
+  cases=$((cases + 1))
+  : > "$PAGES/requests"
+  : > "$PAGES/output"
+  (cd "$ROOT" && PATH="$GH:$PATH" OWNRMM_WORKSPACE_ROOT="$LAST" OWNRMM_TEST_PAGES="$PAGES" \
+    OWNRMM_TEST_STALE="$older" EVENT_NAME="$event" GITHUB_OUTPUT="$PAGES/output" \
+    bash --noprofile --norc -eo pipefail "$STEP") > /dev/null 2> "$PAGES/said" || status=$?
+  got="$(tr '\n' ' ' < "$PAGES/output")"
+  asked="$(grep -c . "$PAGES/requests" || true)"
+  want="$(as_output "$want")"
+  if [[ "$status" -eq 0 && "$got" == "$want" && "$asked" -eq "$requests" ]] && grep -qF -- "$reason" "$PAGES/said"; then
+    echo "ok    $label"
+  else
+    failures=$((failures + 1))
+    echo "FAIL  $label"
+    echo "      wanted: $want(exit status 0, $requests requests, saying '$reason')"
+    echo "      got:    $got(exit status $status, $asked requests)"
+    sed 's/^/      said:   /' "$PAGES/said"
+  fi
+}
+
+new_list
+runs_page 3 > "$PAGES/1.json" << RUNS
+3 in_progress null $pushed main
+2 completed success $passed main
+1 completed success $older main
+RUNS
+expect_last "last pass: the newest passing run, though GitHub's filtered list is out of date" "$since_passed" 1 "number 2"
+expect_last "last pass: a run started by hand asks for no list and starts every job" "$everything" 0 "as asked" workflow_dispatch
+
+new_list
+runs_page 3 > "$PAGES/1.json" << RUNS
+3 in_progress null $pushed main
+2 completed failure $passed main
+1 completed success $older main
+RUNS
+expect_last "last pass: the newest finished run failed, so the pass before it counts" "$since_older" 1 "number 1"
+
+for conclusion in cancelled skipped neutral timed_out action_required stale startup_failure null; do
+  new_list
+  runs_page 2 > "$PAGES/1.json" << RUNS
+2 completed $conclusion $passed main
+1 completed success $older main
+RUNS
+  expect_last "last pass: a run that ended '$conclusion' did not pass" "$since_older" 1 "number 1"
+done
+
+new_list
+runs_page 3 > "$PAGES/1.json" << RUNS
+3 in_progress success $passed main
+2 completed success $passed side
+1 completed success $older main
+RUNS
+expect_last "last pass: neither a run that has not finished nor one of another branch counts" "$since_older" 1 "number 1"
+
+new_list
+runs_page 3 > "$PAGES/1.json" << RUNS
+1 completed success $older main
+3 completed failure $pushed main
+2 completed success $passed main
+RUNS
+expect_last "last pass: the newest is the highest number, whatever the order" "$since_passed" 1 "number 2"
+
+new_list
+runs_page 0 < /dev/null > "$PAGES/1.json"
+expect_last "last pass: an empty list" "$everything" 1 "no run in the list has passed"
+
+new_list
+failed_runs 3 1 | runs_page 3 > "$PAGES/1.json"
+expect_last "last pass: no run has passed" "$everything" 1 "no run in the list has passed"
+
+new_list
+runs_page 2 > "$PAGES/1.json" << RUNS
+2 completed success $aside main
+1 completed success $older main
+RUNS
+expect_last "last pass: the newest passing run is for a commit outside HEAD's history" "$everything" 1 "is not an ancestor of HEAD"
+
+# Pages. One holds 50 runs, and the filter reads at most four.
+new_list
+failed_runs 52 3 | runs_page 52 > "$PAGES/1.json"
+runs_page 52 > "$PAGES/2.json" << RUNS
+2 completed success $passed main
+1 completed success $older main
+RUNS
+expect_last "last pass: the newest passing run is on the second page" "$since_passed" 2 "number 2"
+
+new_list
+failed_runs 50 1 | runs_page 50 > "$PAGES/1.json"
+expect_last "last pass: one full page and no pass asks for no second page" "$everything" 1 "no run in the list has passed"
+
+new_list
+failed_runs 201 152 | runs_page 201 > "$PAGES/1.json"
+failed_runs 151 102 | runs_page 201 > "$PAGES/2.json"
+failed_runs 101 52 | runs_page 201 > "$PAGES/3.json"
+{ failed_runs 51 3 && echo "2 completed success $passed main"; } | runs_page 201 > "$PAGES/4.json"
+echo '{"total_count": 201, "workflow_runs": []}' > "$PAGES/5.json"
+expect_last "last pass: the last run of the fourth page is still read" "$since_passed" 4 "number 2"
+failed_runs 51 2 | runs_page 201 > "$PAGES/4.json"
+echo "1 completed success $older main" | runs_page 201 > "$PAGES/5.json"
+expect_last "last pass: a pass beyond the fourth page is not looked for" "$everything" 4 "none of the newest 200 runs has passed"
+
+# Answers that cannot be trusted. Each names the passing run where it can, so
+# a filter that read the answer anyway would start fewer jobs and fail here.
+new_list
+expect_last "last pass: gh fails and says nothing" "$everything" 1 "did not give page 1"
+
+good_page() {
+  runs_page 2 << RUNS
+2 completed success $passed main
+1 completed success $older main
+RUNS
+}
+new_list
+good_page > "$PAGES/1.json"
+expect_last "last pass: the page the next cases damage is good" "$since_passed" 1 "number 2"
+echo 1 > "$PAGES/1.status"
+expect_last "last pass: gh prints a page and then fails" "$everything" 1 "did not give page 1"
+rm "$PAGES/1.status"
+
+new_list
+failed_runs 52 3 | runs_page 52 > "$PAGES/1.json"
+expect_last "last pass: the second page cannot be had" "$everything" 2 "did not give page 2"
+
+expect_damaged() {
+  local label="$1" change="$2"
+  new_list
+  good_page | jq "$change" > "$PAGES/1.json"
+  expect_last "last pass: $label" "$everything" 1 "page 1 of the list of runs cannot be trusted"
+}
+new_list
+: > "$PAGES/1.json"
+expect_last "last pass: an empty answer" "$everything" 1 "page 1 of the list of runs cannot be trusted"
+good_page | head -c 200 > "$PAGES/1.json"
+expect_last "last pass: an answer cut short" "$everything" 1 "page 1 of the list of runs cannot be trusted"
+echo '<html>Unicorn!</html>' > "$PAGES/1.json"
+expect_last "last pass: an answer that is not JSON" "$everything" 1 "page 1 of the list of runs cannot be trusted"
+{ good_page && good_page; } > "$PAGES/1.json"
+expect_last "last pass: two answers in one" "$everything" 1 "page 1 of the list of runs cannot be trusted"
+expect_damaged "null" 'null'
+expect_damaged "an error message in place of the list" '{message: "Server Error"}'
+expect_damaged "a list that is not a list" '.workflow_runs = {}'
+expect_damaged "no count of runs" 'del(.total_count)'
+expect_damaged "fewer runs than GitHub says there are" '.total_count = 3'
+expect_damaged "more runs than GitHub says there are" '.total_count = 1'
+expect_damaged "a run that is not an object" '.workflow_runs[1] = 7'
+expect_damaged "a run without a number" 'del(.workflow_runs[1].run_number)'
+expect_damaged "a run without a status" 'del(.workflow_runs[1].status)'
+expect_damaged "a run without a conclusion" 'del(.workflow_runs[1].conclusion)'
+expect_damaged "a run without a branch" 'del(.workflow_runs[1].head_branch)'
+expect_damaged "a run whose commit is not a commit id" '.workflow_runs[1].head_sha = "main"'
 
 # Every file that Rust code embeds starts the Rust jobs. A file compiled into
 # a crate is that crate's input wherever it sits: authz.rs embeds a spec under
@@ -849,7 +1089,7 @@ if [[ -f "$mac" && "$(desktop_steps "$ci")" == "$(desktop_steps "$mac")" ]] && !
   grep -qx '    runs-on: macos-latest' "$mac" &&
   grep -qx '  workflow_dispatch:' "$mac" && grep -qx '  schedule:' "$mac" &&
   ! grep -Eq '^  push:|continue-on-error:' "$mac" &&
-  grep -Fq -- 'gh run list --workflow ci.yml --branch main --status success' "$ci" &&
+  grep -Fq './scripts/ci-filter.sh --last-pass' "$ci" && grep -Fq 'actions/workflows/ci.yml/runs?' "$FILTER" &&
   grep -Fq 'run: cargo test --workspace --locked' "$mac"; then
   echo "ok    macOS runs separately from filtered push CI"
 else

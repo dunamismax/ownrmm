@@ -5,7 +5,8 @@ set -euo pipefail
 # .github/workflows/ci.yml runs it first and starts the other jobs from its answer.
 #
 #   scripts/ci-filter.sh                 reads changed paths on standard input, one per line
-#   scripts/ci-filter.sh --base COMMIT   compares COMMIT with HEAD (what CI does)
+#   scripts/ci-filter.sh --last-pass     compares the last commit CI passed with HEAD (what CI does)
+#   scripts/ci-filter.sh --base COMMIT   compares COMMIT with HEAD
 #   scripts/ci-filter.sh --all           every job
 #   scripts/ci-filter.sh --explain       prints the rule each path on standard input matched
 #
@@ -18,14 +19,16 @@ set -euo pipefail
 #   web     the web gate for both the console and public site
 #   ops     shellcheck, actionlint, and the checks of the workflows themselves
 #
-# It fails safe. A path no rule names, a base commit that is missing or is not
-# an ancestor of HEAD, a comparison that git cannot make, and a change to the
-# workflows all select every job. Only a path a rule calls prose selects none,
+# It fails safe. A path no rule names, a list of runs that names no passing run
+# or cannot be trusted, a base commit that is missing or is not an ancestor of
+# HEAD, a comparison that git cannot make, and a change to the workflows all
+# select every job. Only a path a rule calls prose selects none,
 # so a push of prose alone runs this filter and nothing else.
 #
 # A new directory, or a new file at the repository root, needs a rule in
 # classify() below. scripts/test-ci-filter.sh fails while a tracked file has
-# none, and proves each rule. OWNRMM_WORKSPACE_ROOT points this script at
+# none, and proves each rule. --last-pass needs gh, with a token that can read
+# the repository's Actions, and jq. OWNRMM_WORKSPACE_ROOT points this script at
 # another repository; only that test sets it.
 
 ROOT="${OWNRMM_WORKSPACE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -141,12 +144,78 @@ note_path() {
   esac
 }
 
+# Prints the commit of the newest run of ci.yml on main that passed. Prints
+# nothing, and says why on standard error, if the first PAGES pages of the list
+# name none or if any answer cannot be trusted.
+#
+# It asks for the list of every run and chooses here. GitHub also filters that
+# list by status or branch, but the list filtered by status has named a run
+# older than the last to pass (Q-80 in docs/decisions.md). An older run is a
+# safe answer, since its commit is further back and starts more jobs, so the
+# search stops at the first page that names a passing run.
+#
+# An answer is trusted only if gh succeeded and printed one JSON object whose
+# page holds as many runs as its own count says it should, each run complete.
+# A page holds 50 runs, about 650 kB, and GitHub allows 100.
+PER_PAGE=50
+PAGES=4
+last_passing_commit() {
+  local page answer verdict
+  for ((page = 1; page <= PAGES; page++)); do
+    if ! answer="$(gh api "repos/{owner}/{repo}/actions/workflows/ci.yml/runs?per_page=$PER_PAGE&page=$page")"; then
+      echo "ci-filter: GitHub did not give page $page of the list of runs" >&2
+      return 0
+    fi
+    if ! verdict="$(jq -rs --argjson per_page "$PER_PAGE" --argjson page "$page" '
+      def count: type == "number" and . >= 0 and . == floor;
+      def text_or_null: type == "string" or type == "null";
+      def complete:
+        type == "object"
+        and has("conclusion") and has("head_branch")
+        and (.run_number | count)
+        and (.status | type == "string")
+        and (.conclusion | text_or_null)
+        and (.head_branch | text_or_null)
+        and (.head_sha | type == "string" and test("\\A[0-9a-f]{40}\\z"));
+      if length != 1 then error("not one JSON document") else .[0] end
+      | if type == "object" and (.total_count | count) and (.workflow_runs | type == "array")
+        then . else error("not a list of runs") end
+      | (.total_count - $per_page * ($page - 1)) as $left
+      | if (.workflow_runs | length) == ([[$left, 0] | max, $per_page] | min)
+        then . else error("not the number of runs GitHub counted") end
+      | if all(.workflow_runs[]; complete) then . else error("a run is incomplete") end
+      | [.workflow_runs[]
+          | select(.status == "completed" and .conclusion == "success" and .head_branch == "main")]
+      | if length > 0 then max_by(.run_number) | "\(.head_sha) \(.run_number)"
+        elif $left <= $per_page then "end"
+        else "more" end
+    ' <<< "$answer")"; then
+      echo "ci-filter: page $page of the list of runs cannot be trusted" >&2
+      return 0
+    fi
+    case "$verdict" in
+      more) ;;
+      end)
+        echo "ci-filter: no run in the list has passed" >&2
+        return 0
+        ;;
+      *)
+        echo "ci-filter: the last run that passed is number ${verdict#* }" >&2
+        echo "${verdict% *}"
+        return 0
+        ;;
+    esac
+  done
+  echo "ci-filter: none of the newest $((PER_PAGE * PAGES)) runs has passed" >&2
+}
+
 mode=stdin
 base=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --all) mode=all ;;
     --explain) explain=true ;;
+    --last-pass) mode=last-pass ;;
     --base)
       [[ $# -ge 2 ]] || fail "--base needs a commit (an empty one selects every job)"
       mode=base
@@ -157,6 +226,11 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if [[ "$mode" == last-pass ]]; then
+  base="$(last_passing_commit)"
+  mode=base
+fi
 
 case "$mode" in
   all)
@@ -170,7 +244,7 @@ case "$mode" in
     ;;
   base)
     if [[ -z "$base" ]]; then
-      echo "ci-filter: every job, because there is no earlier passing run to compare with" >&2
+      echo "ci-filter: every job, because it was given no passing run to compare with" >&2
       select_all
     elif [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0+$ ]]; then
       echo "ci-filter: every job, because '$base' is not a commit id" >&2

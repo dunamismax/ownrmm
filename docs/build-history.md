@@ -15,6 +15,23 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.14`)
+
+- [x] **P1.14 · Find the last passing run reliably** · Track O · Depends on: none
+  - Spec: [Q-80](decisions.md). Touches: `scripts/ci-filter.sh` and its test, the filter's step in `ci.yml`.
+  - [x] The path filter asks for the unfiltered list of runs and picks the newest passing one itself. It still runs every job when it finds none or the answer cannot be trusted. The script's test covers a stale list, a failed newest run and an empty list.
+    Evidence: `scripts/ci-filter.sh --last-pass` reads at most four pages of 50 runs and trusts a page only when it is complete and agrees with GitHub's own count. `test-ci-filter.sh` runs the workflow's own step against a stand-in for `gh`: 29 of its 142 cases failed before the fix and all pass now, and each of 16 deliberately weakened copies of the lookup fails it. Against the real list of 233 runs on 2026-12-22 it named run 233, as the filtered list did. The push that lands it is its first run on a GitHub runner.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (Planning)
+
+**2026-12-22 · Planning · Settled every open question except `Q-54`, and opened Phases 3 and 4.**
+
+- The owner answered 32 open questions one at a time and made five further decisions, all in [docs/decisions.md](decisions.md) (`Q-80` to `Q-118`). Most keep the default as built.
+- Three answers change what is built: a withdrawn approval also cancels waiting jobs (`Q-88`) and a turn waits 35 seconds (`Q-82`), both in `P1.12`; and the path filter reads the unfiltered list of runs (`Q-80`, `P1.14`).
+- Phases 3 and 4 may start while Phase 1 is open (`Q-114`). Native sleep, hibernate and Windows Hello stay open until the owner designates a machine, and must pass before 1.0 (`Q-116`). A fresh session with computer use follows the walkthrough (`Q-115`).
+- Scheduled the unscheduled ideas: `P1.11` (the revoked agent), `P1.13` (device links) and `P10.6` (scripts as the signed-in user, after 1.0). `P1.15` turns on Tailscale's unattended mode on the lab VMs (`Q-117`).
+- Documentation only. **Next:** `P1.11` and `P3.1a`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.11`)
 
 - [x] **P1.11 · Tell a revoked agent every time** · Track S, A · Depends on: none

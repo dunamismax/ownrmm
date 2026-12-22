@@ -69,11 +69,9 @@ jobs:
             ./scripts/ci-filter.sh --all | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The commit of the last run of this workflow that passed on main.
-          # If it cannot be found, the filter selects every job.
-          base="$(gh run list --workflow ci.yml --branch main --status success --limit 1 \
-            --json headSha --jq '.[0].headSha // empty' || true)"
-          ./scripts/ci-filter.sh --base "$base" | tee -a "$GITHUB_OUTPUT"
+          # Compares with the commit of the last run of this workflow that
+          # passed on main. If it cannot be found, the filter selects every job.
+          ./scripts/ci-filter.sh --last-pass | tee -a "$GITHUB_OUTPUT"
 
   ops:
     name: Scripts and workflows

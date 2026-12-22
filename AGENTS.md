@@ -139,7 +139,7 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 
 | Job | Filter condition | Runs |
 | --- | --- | --- |
-| Path filter | Always | `test-ci-filter.sh`, then `ci-filter.sh --base <last-pass>` |
+| Path filter | Always | `test-ci-filter.sh`, then `ci-filter.sh --last-pass` |
 | Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `check-workflows.sh`, script tests |
 | Rust gate (Linux) | `rust` | `fmt`, clippy, workspace tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check`, `check-workspace.sh` + test |
 | Rust gate (Windows) | `rust` | Workspace clippy and tests |
