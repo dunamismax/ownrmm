@@ -90,6 +90,7 @@ The owner designated the Windows 11 Enterprise LTSC 2024 x64 VM on 2026-12-15. I
 
 ## Testing pitfalls
 
+- **A Windows test that counts handles takes `handle_measurement_exclusive()`, and every other test in `os/windows/tests.rs` that opens any takes `handle_activity_shared()`.** The count covers the whole process, so a test without its guard fails when a neighbour opens handles (`P2.6`: 242 before, 248 after, limit 4). Fix the guard, not the limit.
 - **CI's Windows runners are Windows Server, run as an administrator, and have Defender and Windows Update set up by the image.** A Defender or update test that passes there proves the code path, not the behaviour of a Windows 10 or 11 workstation. Lab machines prove that.
 - **A test never changes the security posture of the machine it runs on** unless that machine is a lab machine and the test says so by an environment variable. A test that turns off real-time protection on a developer's laptop is a bug in the test.
 - **Windows PowerShell 5.1 is not PowerShell 7.** A script the agent runs that has only been tried under `pwsh` has not been tested.

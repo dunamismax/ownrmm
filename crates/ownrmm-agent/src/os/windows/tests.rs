@@ -2983,6 +2983,9 @@ fn p2_6f_pr_184_windows_actor_capture_staged_request_and_custody_hygiene() {
         StagedUninstallRequest, StagedUninstallStatus,
     };
 
+    let _exclusive = handle_measurement_exclusive();
+    // Warm up the first account lookup so handles Windows opens once per process are not counted.
+    let _ = capture_current_windows_actor();
     let handles_before = current_process_handle_count().expect("handle count before");
 
     // 1. Live Win32 token actor capture returns a valid WindowsAccount or System actor with a canonical SID.
@@ -3060,6 +3063,7 @@ fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_removes_state_di
 
     use super::uninstall::{DETACHED_CLEANUP_CREATION_FLAGS, launch_detached_cleanup_worker};
 
+    let _shared = handle_activity_shared();
     // Regression guard: `CREATE_NO_WINDOW` combined with `DETACHED_PROCESS` is ignored by Windows and
     // causes PowerShell 5.1 ConsoleHost to exit 0 without executing `-File cleanup.ps1`.
     assert_eq!(DETACHED_CLEANUP_CREATION_FLAGS & DETACHED_PROCESS, 0);
@@ -3106,6 +3110,7 @@ fn p2_6_pr_190_windows_rustdesk_config_reader_bounds_directory_refusal_and_handl
         RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME, RustDeskFileRead, interpret_rustdesk_file,
     };
 
+    let _exclusive = handle_measurement_exclusive();
     let handles_before = current_process_handle_count().expect("handle count before");
 
     let root = TempTestDir::new("p26-rustdesk");
@@ -3164,6 +3169,7 @@ fn p2_6_pr_188_windows_toolhelp_running_processes_contains_current_exe_and_no_ha
     use super::inspect::{current_pid, current_process_handle_count, process_listening_ports};
     use super::remote_access::collect_windows_running_processes;
 
+    let _exclusive = handle_measurement_exclusive();
     let handles_before = current_process_handle_count().expect("handle count before");
 
     let obs = collect_windows_running_processes();

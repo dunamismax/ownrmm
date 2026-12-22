@@ -400,7 +400,7 @@ impl TlsAgentProxy {
         self.network_cut.store(cut, Ordering::SeqCst);
     }
 
-    /// Arms a one-shot fault that drops the next server->agent packet containing all `needles` and severs
+    /// Arms a one-shot fault that drops the next server->agent frame containing all `needles` and severs
     /// the TCP connection (simulating a lost receipt after `ownrmm-server` committed to PostgreSQL).
     fn arm_drop_server_frame_once(&self, needles: Vec<Vec<u8>>) {
         self.dropped_server_frame.store(false, Ordering::SeqCst);
@@ -678,7 +678,7 @@ fn proxy_one_connection(
                     let should_drop = {
                         let mut guard = drop_server_frame_matching.lock().expect("lock");
                         if let Some(needles) = guard.as_ref()
-                            && needles.iter().all(|needle| contains_subslice(&tmp[..n], needle))
+                            && any_server_frame_contains_all(&tmp[..n], needles)
                         {
                             *guard = None;
                             true
@@ -1370,6 +1370,53 @@ impl AgentDriver for RealFsSimDriver {
     fn poll_inventory_collection(&mut self) -> Option<Vec<ownrmm_proto::inventory::InventorySectionData>> {
         self.inner.poll_inventory_collection()
     }
+}
+
+/// Whether one server frame in `chunk` holds every needle. One TCP read can carry several WebSocket frames, and
+/// needles found in different frames are not a match. Bytes that do not start with a text frame (an HTTP
+/// response, or the rest of a frame) count as one piece.
+fn any_server_frame_contains_all(mut chunk: &[u8], needles: &[Vec<u8>]) -> bool {
+    while !chunk.is_empty() {
+        let (header, len) = match *chunk {
+            [0x81, 126, hi, lo, ..] => (4, usize::from(u16::from_be_bytes([hi, lo]))),
+            [0x81, short, ..] if short < 126 => (2, usize::from(short)),
+            _ => (0, chunk.len()),
+        };
+        let (frame, rest) = chunk.split_at((header + len).min(chunk.len()));
+        if needles.iter().all(|needle| contains_subslice(frame, needle)) {
+            return true;
+        }
+        chunk = rest;
+    }
+    false
+}
+
+#[test]
+fn p1_6f_proxy_matches_needles_inside_one_server_frame_only() {
+    fn frame(json: &str) -> Vec<u8> {
+        let len = u16::try_from(json.len()).expect("small frame");
+        let mut out = vec![0x81];
+        match u8::try_from(len) {
+            Ok(short) if short < 126 => out.push(short),
+            _ => {
+                out.push(126);
+                out.extend(len.to_be_bytes());
+            }
+        }
+        out.extend(json.as_bytes());
+        out
+    }
+    let needles = [b"\"section\":\"software\"".to_vec(), b"\"status\":\"accepted\"".to_vec()];
+    let report_ack = frame(r#"{"status":"accepted","t":"remote_access.report_ack"}"#);
+    let sha = "0".repeat(64);
+    let chunk_ack = frame(&format!(
+        r#"{{"missing_chunks":[2],"section":"software","section_sha256":"{sha}","status":"chunk_received"}}"#
+    ));
+    let accepted = frame(&format!(r#"{{"section":"software","section_sha256":"{sha}","status":"accepted"}}"#));
+
+    assert!(!any_server_frame_contains_all(&[report_ack.clone(), chunk_ack.clone()].concat(), &needles));
+    assert!(any_server_frame_contains_all(&[report_ack, chunk_ack, accepted].concat(), &needles));
+    assert!(any_server_frame_contains_all(br#"{"section":"software","status":"accepted"}"#, &needles));
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
