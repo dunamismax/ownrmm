@@ -144,3 +144,21 @@ In each single-source check the machine's own state was read first (`software=1 
 **A leftover profile blocks trust, as `PR-190.5` intends (Windows 11).** The real product's file, on RustDesk's public servers, read as `unconfigured`. With the service's file on the tenant's relay beside it, the two disagreed: `ambiguous`, `relay_unknown`, and a `high` alert after 54 s. With the leftover file renamed, the relay was trusted and the alert resolved after 59 s. Expect this on machines where someone once ran the portable RustDesk.
 
 **Console and audit:** headless Chromium on `/alerts` and the device pages showed each product, its evidence source and the relay verdict, with no console errors. It also showed `RustDesk: Not installed` on a machine that had RustDesk but no configuration file; the label now reads `No configuration file`. `ownrmm-cli audit verify`: `4 chains, 0 broken`. All three machines were restored to their clean checkpoints and passed `check-clean` with Defender real-time protection on.
+
+---
+
+## 5. Reachable after a reboot with nobody signed in (`P1.15`, `Q-117`)
+
+Recorded 2026-12-22. Tailscale's unattended mode was turned on with `tailscale set --unattended=true` and read back with `tailscale get unattended` (`true`) on all five lab VMs. Each was then restarted from inside Windows. The time runs from the restart command to the first SSH answer on the VM's tailnet address. After every restart the boot time was new, `quser` listed no user and no `explorer.exe` ran.
+
+| VM | Build | Tailscale | SSH back after the first restart | SSH back after a restart from the new checkpoint | New clean checkpoint |
+| --- | --- | --- | --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6456` | `1.106.4` | 55 s | 41 s | Restored, `check-clean` passed |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | `1.106.4` | 25 s | 39 s | Restored, `check-clean` passed |
+| Windows Server 2019 Standard `1809` | `17763.9625` | `1.106.5` | 26 s | 25 s | Restored, `check-clean` passed |
+| Windows 11 Pro `26H2` | `26300.10253` | `1.106.5` | 34 s | 32 s | Restored, `check-clean` passed |
+| Windows 11 IoT Enterprise LTSC `24H2` (build VM) | `26100.10253` | `1.106.4` | 26 s | Not applicable | None: it keeps its tools, cache and recovery checkpoint |
+
+- **The fault, seen before the change:** the Windows 10 Pro VM had restarted on 21 December and stood at its sign-in screen. Its Tailscale service was running, but in the state `NoState`, and the VM was off the tailnet. Turning the setting on through the Hyper-V host brought it back with no sign-in.
+- **Tailscale's state in a restored checkpoint:** every restore of a checkpoint from 15 December, and of the new ones, came back on the tailnet with the same address and no new sign-in. Key expiry is off for all five machines, so the restored key had not expired. A key that is replaced or revoked after a checkpoint was taken was not tested.
+- **Not tested:** a restart of the Hyper-V host, and whether the setting survives an update of Tailscale (automatic updates are on).

@@ -10,16 +10,16 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and `P1.15`. |
-| **Next step** | `P1.15 · Keep lab VMs reachable after a reboot` (Track O) and `P3.1b · Scan and report` (Tracks P, S and A), which can run side by side. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
+| **Next step** | `P3.1b · Scan and report` (Tracks P, S and A). `P4.2a`, `P4.2b`, `P4.3a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too. |
 | **In progress** | None (no active session, no lab VM reserved). |
-| **Background run** | None. CI passed on `f3e1603` (run `51095327322`), `0e0e769` (`51088324459`) and `266bbf6` (`51081442591`). |
+| **Background run** | None. CI passed on `f3e1603` (run `51095327322`), `0e0e769` (`51088324459`) and `266bbf6` (`51081442591`). The scheduled macOS run of 2026-12-22 (`51102059667`, on `f3e1603`) is marked failed but ran no test: GitHub never assigned it a runner. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design) and `Q-54` before `P15.2`. |
 | **Live site** | `ownrmm-server` `9476869`, deployed 2026-12-22 with migration `0018`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
 | **`main`** | Ahead of the live server, which is still on `9476869`. Not deployed: `P1.11` (how the server closes an agent's channel and how the agent reconnects), the wake-up of alert delivery (`0e0e769`), `P1.13` (the console) and `P1.12` (a withdrawn approval cancels waiting jobs, and 35 seconds for a turn). Migration `0019` comes with `P1.12` and locks `jobs` against writes while it builds two indexes. `P3.1a` added types that nothing sends yet. Level with the live site at `4feb88b`. |
-| **Last updated** | 2026-12-22. Withdrawing a script version's approval cancels its waiting jobs, and a turn is waited for 35 seconds (`P1.12`). See the [handoff](#handoff-log). |
+| **Last updated** | 2026-12-22. Every Windows lab VM stays on the tailnet after a reboot with nobody signed in (`P1.15`). See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -127,7 +127,7 @@ All **123 settled `Q-n` decisions** (every one from `Q-1` to `Q-124` except `Q-5
 ## Phase overview
 
 - [x] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site, live at https://ownrmm.com (`P0.7`). Closed on 2026-12-11; its completed steps are in `docs/build-history.md`.
-- [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11` to `P1.14`, done, and `P1.15`). **`P1.9` meets the first usable milestone.**
+- [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11` to `P1.15`, done). **`P1.9` meets the first usable milestone.**
 - [x] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`). Closed on 2026-12-22; its completed steps are in `docs/build-history.md`.
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
 - [ ] **Phase 4 · Remote support, backups and signed distribution.** The RustDesk bridge (`P4.1`), backup monitors (`P4.2`), the interactive shell (`P4.3`), the installer and code signing (`P4.4`), signed self-update (`P4.5`) and signed-script mode (`P4.6`).
@@ -269,11 +269,6 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-8, TM-15, TM-24; PR-27 to PR-39; MT-80, MT-88. Touches: docs/community-priorities.md.
   - [ ] A fresh session that did not write the guide follows it the way a person would, through the console and the Windows desktop with computer use (Q-115). It uses a lab-only account and never the owner's own. An outside evaluator may follow it too, once the owner has approved inviting one (Q-43). Record elapsed time to first inventory on completion, where they needed help or stopped, whether they found the result after reopening the console, and the one missing capability they name. Keep incomplete attempts in the [walkthrough findings](docs/community-priorities.md#what-could-change-the-ranking). This criterion blocks nothing in Phases 2 to 4.
   - Note (owner, 2026-12-10): this was one criterion of `P1.9`, split out so that the first deploy and the first usable milestone do not wait on a person's time. Since 2026-12-22 a session can finish `P1.10` too (Q-115). Only lab machines enroll against the owner's instance (`AGENTS.md`, section 10), so an outside evaluator needs an instance of their own, and the first supported way to install one is `P5.3`'s kit.
-
-- [ ] **P1.15 · Keep lab VMs reachable after a reboot** · Track O · Depends on: none
-  - Spec: [Q-117](docs/decisions.md). Touches: the Windows lab VMs, `crates/ownrmm-agent/AGENTS.md`.
-  - [ ] Tailscale's unattended mode is on for every Windows lab VM. Each one is rebooted, nobody signs in to Windows, and SSH over the tailnet works again.
-  - [ ] The clean checkpoints of the disposable VMs include the setting. The old checkpoint is kept until the new one has been restored and has passed `check-clean`. The agent manual says how a new lab VM gets the setting, without naming a machine or an address.
 
 ## Phase 3 · Windows Update
 
@@ -648,6 +643,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-22 · Track O · Closed `P1.15 · Keep lab VMs reachable after a reboot`.**
+
+- All five Windows lab VMs run Tailscale in unattended mode. Each was restarted, nobody signed in, and SSH over the tailnet answered 25 to 55 seconds after the restart command ([the lab matrix](docs/windows-lab-matrix.md), section 5).
+- The four disposable VMs have a new clean checkpoint with the setting. Each was restored, passed `check-clean`, was restarted once more from it and restored again. The old checkpoints are kept. The build VM kept its tools, cache and recovery checkpoint, and that recovery checkpoint does not have the setting.
+- The Windows 10 Pro VM was off the tailnet with this same fault. Turning the setting on through the Hyper-V host brought it back without a Windows sign-in. The two Windows 11 VMs do not accept SSH on the host's network, so that way in does not exist for them.
+- Not tested: a restart of the Hyper-V host, and an update of Tailscale. Only documents changed, so no suite ran. Not deployed (`Deploy: N/A`). **Next:** `P3.1b`.
+
 **2026-12-22 · Track P, D, S · Closed `P1.12 · Cancel waiting jobs, and outlast a slow change`.**
 
 - Withdrawing a script version's approval also cancels every job made from it that has no start grant yet, in the same transaction and in the name of whoever withdrew (`MT-99`, `Q-88`). For the global library it does so in every tenant, with an entry in each tenant's chain. A job with its grant runs on. Jobs from versions withdrawn before the deploy still wait.
@@ -663,10 +665,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - A link to a device or a job in another tenant opens there, for every kind of operator and past the first 100 tenants. Three faults beside it had the same cause or stood in the way, and are fixed: the tenant picker on those two pages went back to the old tenant, an alert address in the tenant's view showed the selected tenant, and a fresh load dropped the address's `alert_id`.
 - For a tenant that does not exist, a super administrator now reads "Device not found in this tenant." and is no longer sent to `/devices`.
 - Gate for the fix: `cargo test --workspace --locked` on a cluster with the locale `C`, clippy, formatting, the workspace rules, the web gate, 62 Chromium tests, and the failed test in all five projects; CI passed on it. Gate for `P1.13`: the web gate with 177 unit tests, and every browser test in five projects against a real server (415 passed, 5 skipped); after a last small edit, the 14 files that open the changed pages once more (260 passed). Not deployed (`Deploy: N/A`). **Next:** `P1.12` and `P1.15`, then `P3.1b`.
-
-**2026-12-22 · Track O · Closed `P1.14 · Find the last passing run reliably`.**
-
-- The path filter reads GitHub's unfiltered list of `ci.yml` runs and picks the newest passing run on `main` itself (`scripts/ci-filter.sh --last-pass`, `Q-80`). An out-of-date list can only name an older commit, which starts more jobs, never fewer.
-- It reads at most 200 runs. It starts every job when it finds no pass there, when a request fails, or when an answer is empty, malformed or partial. The token's permissions are unchanged.
-- The same filtered list is still used in `scripts/lab-windows.sh`; that is under [Ideas not yet scheduled](#ideas-not-yet-scheduled).
-- Gate: `test-ci-filter.sh` (142 cases), `test-check-workflows.sh` (51 cases), `shellcheck`, `actionlint` and `check-workflows.sh` pass. No Rust or web code changed. Not deployed (`Deploy: N/A`). **Next:** `P1.12`, `P1.13` and `P1.15`, then `P3.1b`.

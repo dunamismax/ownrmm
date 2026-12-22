@@ -65,6 +65,21 @@ The owner designated the Windows 11 Enterprise LTSC 2024 x64 VM on 2026-12-15. I
 ./scripts/lab-windows.sh check-clean <vm-ssh-alias>
 ```
 
+#### Keep a lab VM reachable after a reboot (Q-117)
+
+On Windows, Tailscale runs in the user's session by default, so a VM that restarts to its sign-in screen leaves the tailnet until somebody signs in. Every lab VM therefore runs in [unattended mode](https://tailscale.com/docs/how-to/run-unattended). Never turn on automatic Windows sign-in instead: it stores a password.
+
+To set up a new lab VM, over SSH as the Windows account that signed Tailscale in (that account then owns the configuration):
+
+1. Call `C:\Program Files\Tailscale\tailscale.exe` by its full path and run `set --unattended=true`, then `get unattended`, which must print `true`.
+2. Ask the owner to check that key expiry is off for the VM in the Tailscale admin console. An expired key needs a person to sign in again, whatever this setting says.
+3. Prove it: restart the VM, let nobody sign in, connect by SSH to its tailnet address, and check that `quser` lists no user and that the boot time is new.
+4. For a disposable VM, restore the old clean checkpoint, repeat step 1, take a new clean checkpoint, restore that one and run `check-clean`. Keep the old checkpoint until this has passed. The checkpoint is taken while the VM runs, so it keeps whatever session was signed in. Read free disk space on the host first: a checkpoint of a running VM stores its memory too.
+
+Older checkpoints do not have the setting, and neither does the build VM's recovery checkpoint. Reset a disposable VM to its newest clean checkpoint. After restoring any older one, repeat step 1 before the next restart.
+
+If a VM is off the tailnet but running, look for its address on the host's virtual switch (`Get-VMNetworkAdapter`) and connect with `ssh -J <hyperv-alias>`, checking the host key under the VM's known name (`HostKeyAlias`). Running step 1 there brings a stranded VM back without a Windows sign-in. This works only where the VM's firewall accepts SSH on that network. Otherwise restore a disposable VM's checkpoint, and ask the owner to sign in on the build VM. After a restore the guest's clock can show the checkpoint's date for a few seconds, so wait for it before trusting a timestamp or a TLS check.
+
 ## Agent invariants
 
 - **One codebase.** No fork per Windows version and no `cfg` for one: the agent finds out what the machine can do at run time and reports it (D-9).

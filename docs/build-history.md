@@ -15,6 +15,24 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.15`)
+
+- [x] **P1.15 · Keep lab VMs reachable after a reboot** · Track O · Depends on: none
+  - Spec: [Q-117](decisions.md). Touches: the Windows lab VMs, `crates/ownrmm-agent/AGENTS.md`.
+  - [x] Tailscale's unattended mode is on for every Windows lab VM. Each one is rebooted, nobody signs in to Windows, and SSH over the tailnet works again.
+    Evidence: 2026-12-22, all five VMs (Windows 10 22H2 and LTSC 21H2, Windows 11 26H2 and LTSC 24H2, Server 2019). `tailscale get unattended` prints `true`, `quser` listed nobody after each restart, and SSH answered after 25 to 55 seconds ([the lab matrix](windows-lab-matrix.md), section 5).
+  - [x] The clean checkpoints of the disposable VMs include the setting. The old checkpoint is kept until the new one has been restored and has passed `check-clean`. The agent manual says how a new lab VM gets the setting, without naming a machine or an address.
+    Evidence: four new checkpoints, each restored twice with `check-clean` passing and restarted once in between. The old ones are still there. The steps are in [the agent manual](../crates/ownrmm-agent/AGENTS.md).
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P1.14`)
+
+**2026-12-22 · Track O · Closed `P1.14 · Find the last passing run reliably`.**
+
+- The path filter reads GitHub's unfiltered list of `ci.yml` runs and picks the newest passing run on `main` itself (`scripts/ci-filter.sh --last-pass`, `Q-80`). An out-of-date list can only name an older commit, which starts more jobs, never fewer.
+- It reads at most 200 runs. It starts every job when it finds no pass there, when a request fails, or when an answer is empty, malformed or partial. The token's permissions are unchanged.
+- The same filtered list is still used in `scripts/lab-windows.sh`; that is under [Ideas not yet scheduled](../BUILD.md#ideas-not-yet-scheduled).
+- Gate: `test-ci-filter.sh` (142 cases), `test-check-workflows.sh` (51 cases), `shellcheck`, `actionlint` and `check-workflows.sh` pass. No Rust or web code changed. Not deployed (`Deploy: N/A`). **Next:** `P1.12`, `P1.13` and `P1.15`, then `P3.1b`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.12`)
 
 - [x] **P1.12 · Cancel waiting jobs, and outlast a slow change** · Track P, D, S · Depends on: P1.11 (closed)
