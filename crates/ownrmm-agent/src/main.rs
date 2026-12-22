@@ -39,12 +39,17 @@ use ownrmm_agent_core::tls::TlsTrust;
 use ownrmm_agent_core::tls::{self, TlsPinSet};
 #[cfg(feature = "dev-ca")]
 use ownrmm_agent_core::transport::Resolver;
-use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy, TransportConfig};
+use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy, TransportConfig, TransportTimeouts};
+use ownrmm_agent_core::uninstall::{
+    LocalUninstallAction, LocalUninstallRequest, MAX_UNINSTALL_RECEIPT_TIMEOUT_MS, MIN_UNINSTALL_RECEIPT_TIMEOUT_MS,
+    generate_report_id,
+};
 use ownrmm_proto::channel::{Capability, OsInfo, Timezone};
-use ownrmm_proto::encoding::{Sha256Hex, Version};
+use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallActorReport, UninstallMechanism};
 
 /// Agent version compiled into this binary (`PR-17`).
 const AGENT_VERSION: Version = Version::new(0, 1, 0);
@@ -75,29 +80,89 @@ use crate::os::config::ServiceConfig;
 use crate::os::{DEFAULT_SERVICE_NAME, DEFAULT_WINDOWS_STATE_DIR, ServiceInstallArgs, ServiceRunArgs};
 
 #[derive(Debug, PartialEq, Eq)]
+struct ReportUninstallOptions {
+    simulated: Option<SimulatedOptions>,
+    state_dir: PathBuf,
+    mechanism: UninstallMechanism,
+    receipt_timeout_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     Probe,
     SelfCheck,
     Help,
     Simulated(SimulatedOptions),
     Install(ServiceInstallArgs),
-    StageToken { state_dir: PathBuf },
-    ResetIdentity { service_name: String, state_dir: PathBuf, enroll_token_stdin: bool, restart: bool },
-    Uninstall { service_name: String },
-    Start { service_name: String },
-    Stop { service_name: String },
+    StageToken {
+        state_dir: PathBuf,
+    },
+    ResetIdentity {
+        service_name: String,
+        state_dir: PathBuf,
+        enroll_token_stdin: bool,
+        restart: bool,
+    },
+    Uninstall {
+        service_name: String,
+        state_dir: Option<PathBuf>,
+        mechanism: UninstallMechanism,
+        receipt_timeout_ms: u64,
+        skip_report: bool,
+    },
+    ReportUninstall(ReportUninstallOptions),
+    Start {
+        service_name: String,
+    },
+    Stop {
+        service_name: String,
+    },
     Service(ServiceRunArgs),
-    VerifyCustody { service_name: String, state_dir: Option<PathBuf>, exe_path: Option<PathBuf> },
-    VerifyScripts { state_dir: PathBuf, require_session_0: bool, allow_temp_ancestors: bool },
-    VerifyInventoryDelivery { state_dir: PathBuf, allow_temp_ancestors: bool },
-    CollectInventory { sections: Vec<InventorySection> },
-    ObserveHeartbeat { count: u32, interval_ms: u64 },
-    ObserveDefender { policy_json: Option<PathBuf> },
-    VerifyDefenderFamily1 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
-    VerifyDefenderFamily2 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
-    VerifyDefenderFamily3 { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
-    VerifyDefenderIntegration { policy_json: Option<PathBuf>, state_file: Option<PathBuf> },
-    VerifyOfflinePolicy { state_dir: PathBuf, mode: os::OfflinePolicyVerifyMode, policy_json: Option<PathBuf> },
+    VerifyCustody {
+        service_name: String,
+        state_dir: Option<PathBuf>,
+        exe_path: Option<PathBuf>,
+    },
+    VerifyScripts {
+        state_dir: PathBuf,
+        require_session_0: bool,
+        allow_temp_ancestors: bool,
+    },
+    VerifyInventoryDelivery {
+        state_dir: PathBuf,
+        allow_temp_ancestors: bool,
+    },
+    CollectInventory {
+        sections: Vec<InventorySection>,
+    },
+    ObserveHeartbeat {
+        count: u32,
+        interval_ms: u64,
+    },
+    ObserveDefender {
+        policy_json: Option<PathBuf>,
+    },
+    VerifyDefenderFamily1 {
+        policy_json: Option<PathBuf>,
+        state_file: Option<PathBuf>,
+    },
+    VerifyDefenderFamily2 {
+        policy_json: Option<PathBuf>,
+        state_file: Option<PathBuf>,
+    },
+    VerifyDefenderFamily3 {
+        policy_json: Option<PathBuf>,
+        state_file: Option<PathBuf>,
+    },
+    VerifyDefenderIntegration {
+        policy_json: Option<PathBuf>,
+        state_file: Option<PathBuf>,
+    },
+    VerifyOfflinePolicy {
+        state_dir: PathBuf,
+        mode: os::OfflinePolicyVerifyMode,
+        policy_json: Option<PathBuf>,
+    },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -239,9 +304,8 @@ where
         "install" => parse_install_args(iter),
         "stage-token" => parse_stage_token_args(iter),
         "reset-identity" => parse_reset_identity_args(iter),
-        "uninstall" => {
-            parse_named_service_arg("uninstall", iter).map(|service_name| Command::Uninstall { service_name })
-        }
+        "uninstall" => parse_uninstall_args(iter),
+        "report-uninstall" => parse_report_uninstall_args(iter),
         "start" => parse_named_service_arg("start", iter).map(|service_name| Command::Start { service_name }),
         "stop" => parse_named_service_arg("stop", iter).map(|service_name| Command::Stop { service_name }),
         "service" => parse_service_run_args(iter),
@@ -469,6 +533,201 @@ where
         }
     }
     Ok(Command::ResetIdentity { service_name, state_dir, enroll_token_stdin, restart })
+}
+
+fn parse_uninstall_mechanism(raw: &str) -> Result<UninstallMechanism, String> {
+    match raw {
+        "cli" => Ok(UninstallMechanism::Cli),
+        "script" => Ok(UninstallMechanism::Script),
+        "msi" => Ok(UninstallMechanism::Msi),
+        "unknown" => Ok(UninstallMechanism::Unknown),
+        other => Err(format!("invalid --mechanism `{other}` (expected cli, script, msi, or unknown)")),
+    }
+}
+
+fn parse_receipt_timeout_ms(raw: &str) -> Result<u64, String> {
+    let parsed: u64 = raw.parse().map_err(|_| {
+        format!(
+            "--receipt-timeout-ms must be an integer between {MIN_UNINSTALL_RECEIPT_TIMEOUT_MS} and {MAX_UNINSTALL_RECEIPT_TIMEOUT_MS}"
+        )
+    })?;
+    if !(MIN_UNINSTALL_RECEIPT_TIMEOUT_MS..=MAX_UNINSTALL_RECEIPT_TIMEOUT_MS).contains(&parsed) {
+        return Err(format!(
+            "--receipt-timeout-ms must be between {MIN_UNINSTALL_RECEIPT_TIMEOUT_MS} and {MAX_UNINSTALL_RECEIPT_TIMEOUT_MS}"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_uninstall_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    let mut state_dir: Option<PathBuf> = None;
+    let mut mechanism = UninstallMechanism::Cli;
+    let mut receipt_timeout_ms = DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS;
+    let mut skip_report = false;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--service-name" => {
+                let val = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&val)?;
+                service_name = val;
+            }
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = Some(PathBuf::from(val));
+            }
+            "--mechanism" => {
+                let val = iter.next().ok_or_else(|| "--mechanism requires cli|script|msi|unknown".to_owned())?;
+                mechanism = parse_uninstall_mechanism(&val)?;
+            }
+            "--receipt-timeout-ms" => {
+                let val = iter.next().ok_or_else(|| "--receipt-timeout-ms requires milliseconds".to_owned())?;
+                receipt_timeout_ms = parse_receipt_timeout_ms(&val)?;
+            }
+            "--skip-report" => {
+                skip_report = true;
+            }
+            other => return Err(format!("unknown `uninstall` option: {other}")),
+        }
+    }
+    Ok(Command::Uninstall { service_name, state_dir, mechanism, receipt_timeout_ms, skip_report })
+}
+
+fn parse_report_uninstall_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut simulated = false;
+    let mut origin_host: Option<String> = None;
+    let mut pin_list: Vec<Sha256Hex> = Vec::new();
+    let mut proxy: Option<HttpProxy> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut mechanism = UninstallMechanism::Cli;
+    let mut receipt_timeout_ms = DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS;
+    #[cfg(feature = "dev-ca")]
+    let mut port_override: Option<u16> = None;
+    #[cfg(feature = "dev-ca")]
+    let mut dev_ca_path: Option<PathBuf> = None;
+    #[cfg(feature = "dev-ca")]
+    let mut connect_addr: Option<SocketAddr> = None;
+
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--simulated" => simulated = true,
+            "--origin" => {
+                let val = iter.next().ok_or_else(|| "--origin requires a hostname".to_owned())?;
+                origin_host = Some(val);
+            }
+            "--pin" => {
+                let val = iter.next().ok_or_else(|| "--pin requires a 64-char SHA-256 hex pin".to_owned())?;
+                let pin = Sha256Hex::parse(&val)
+                    .map_err(|_| "--pin must be 64 lowercase hexadecimal characters".to_owned())?;
+                pin_list.push(pin);
+            }
+            "--proxy" => {
+                let val = iter.next().ok_or_else(|| "--proxy requires <host>:<port>".to_owned())?;
+                let (host, port_s) =
+                    val.rsplit_once(':').ok_or_else(|| "--proxy must be formatted as <host>:<port>".to_owned())?;
+                let port: u16 = port_s.parse().map_err(|_| "--proxy port must be a valid TCP port".to_owned())?;
+                proxy = Some(HttpProxy::new(host, port).map_err(|e| e.to_string())?);
+            }
+            "--state-dir" => {
+                let val = iter.next().ok_or_else(|| "--state-dir requires a directory path".to_owned())?;
+                if val.is_empty() {
+                    return Err("--state-dir cannot be empty".to_owned());
+                }
+                state_dir = Some(PathBuf::from(val));
+            }
+            "--mechanism" => {
+                let val = iter.next().ok_or_else(|| "--mechanism requires cli|script|msi|unknown".to_owned())?;
+                mechanism = parse_uninstall_mechanism(&val)?;
+            }
+            "--receipt-timeout-ms" => {
+                let val = iter.next().ok_or_else(|| "--receipt-timeout-ms requires milliseconds".to_owned())?;
+                receipt_timeout_ms = parse_receipt_timeout_ms(&val)?;
+            }
+            #[cfg(feature = "dev-ca")]
+            "--port" => {
+                let val = iter.next().ok_or_else(|| "--port requires a TCP port".to_owned())?;
+                let port: u16 = val.parse().map_err(|_| "--port must be a valid TCP port".to_owned())?;
+                if port == 0 {
+                    return Err("--port must be non-zero".to_owned());
+                }
+                port_override = Some(port);
+            }
+            #[cfg(feature = "dev-ca")]
+            "--dev-ca" => {
+                let val = iter.next().ok_or_else(|| "--dev-ca requires a path to a DER or PEM file".to_owned())?;
+                if val.is_empty() {
+                    return Err("--dev-ca path cannot be empty".to_owned());
+                }
+                dev_ca_path = Some(PathBuf::from(val));
+            }
+            #[cfg(feature = "dev-ca")]
+            "--connect" => {
+                let val = iter.next().ok_or_else(|| "--connect requires <ip>:<port>".to_owned())?;
+                let addr: SocketAddr =
+                    val.parse().map_err(|_| "--connect must be a valid <ip>:<port> socket address".to_owned())?;
+                if !addr.ip().is_loopback() {
+                    return Err("--connect accepts loopback addresses only".to_owned());
+                }
+                connect_addr = Some(addr);
+            }
+            other => return Err(format!("unknown `report-uninstall` option: {other}")),
+        }
+    }
+
+    if simulated {
+        let host =
+            origin_host.ok_or_else(|| "`report-uninstall --simulated` requires --origin <hostname>".to_owned())?;
+        let dir = state_dir.ok_or_else(|| "`report-uninstall --simulated` requires --state-dir <dir>".to_owned())?;
+        #[cfg(feature = "dev-ca")]
+        let origin = match port_override {
+            Some(port) => AgentOrigin::with_port(&host, port).map_err(|e| e.to_string())?,
+            None => AgentOrigin::new(&host).map_err(|e| e.to_string())?,
+        };
+        #[cfg(not(feature = "dev-ca"))]
+        let origin = AgentOrigin::new(&host).map_err(|e| e.to_string())?;
+        let pins = TlsPinSet::new(pin_list).map_err(|e| e.to_string())?;
+        let sim_opts = SimulatedOptions {
+            origin,
+            pins,
+            proxy,
+            state_dir: Some(dir.clone()),
+            reset_identity: false,
+            duration_s: None,
+            #[cfg(feature = "dev-ca")]
+            dev_ca_path,
+            #[cfg(feature = "dev-ca")]
+            connect_addr,
+        };
+        Ok(Command::ReportUninstall(ReportUninstallOptions {
+            simulated: Some(sim_opts),
+            state_dir: dir,
+            mechanism,
+            receipt_timeout_ms,
+        }))
+    } else {
+        #[cfg(feature = "dev-ca")]
+        let has_dev = port_override.is_some() || dev_ca_path.is_some() || connect_addr.is_some();
+        #[cfg(not(feature = "dev-ca"))]
+        let has_dev = false;
+        if origin_host.is_some() || !pin_list.is_empty() || proxy.is_some() || has_dev {
+            return Err("transport flags on `report-uninstall` require `--simulated`".to_owned());
+        }
+        Ok(Command::ReportUninstall(ReportUninstallOptions {
+            simulated: None,
+            state_dir: state_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_WINDOWS_STATE_DIR)),
+            mechanism,
+            receipt_timeout_ms,
+        }))
+    }
 }
 
 /// Reads and strictly validates one enrollment token from `reader` (up to 1 KiB), wiping the temporary buffer
@@ -948,6 +1207,44 @@ impl EventLog for StderrEventLog {
                     eprintln!("{{\"event\":\"server_error\",\"code\":\"{code}\"}}");
                 }
             }
+            LogEvent::UninstallReportSent { report_id, source, mechanism } => {
+                eprintln!(
+                    "{{\"event\":\"uninstall_report_sent\",\"report_id\":\"{report_id}\",\"source\":\"{}\",\"mechanism\":\"{}\"}}",
+                    source.as_str(),
+                    mechanism.as_str()
+                );
+            }
+            LogEvent::UninstallReceiptReceived { report_id, status, confirmed_at_ms } => {
+                eprintln!(
+                    "{{\"event\":\"uninstall_receipt_received\",\"report_id\":\"{report_id}\",\"status\":\"{}\",\"confirmed_at_ms\":{confirmed_at_ms}}}",
+                    status.as_str()
+                );
+            }
+            LogEvent::UninstallReportRejected { report_id, reason } => {
+                eprintln!(
+                    "{{\"event\":\"uninstall_report_rejected\",\"report_id\":\"{report_id}\",\"reason\":\"{}\"}}",
+                    reason.as_str()
+                );
+            }
+            LogEvent::UninstallReceiptMissing { report_id, source } => {
+                eprintln!(
+                    "{{\"event\":\"uninstall_receipt_missing\",\"report_id\":\"{report_id}\",\"source\":\"{}\"}}",
+                    source.as_str()
+                );
+            }
+            LogEvent::UninstallSkippedUnsupported => {
+                eprintln!("{{\"event\":\"uninstall_skipped_unsupported\"}}");
+            }
+            LogEvent::RemoteUninstallInitiated { request_id, report_id } => {
+                eprintln!(
+                    "{{\"event\":\"remote_uninstall_initiated\",\"request_id\":\"{request_id}\",\"report_id\":\"{report_id}\"}}"
+                );
+            }
+            LogEvent::RemoteUninstallFailed { request_id, report_id } => {
+                eprintln!(
+                    "{{\"event\":\"remote_uninstall_failed\",\"request_id\":\"{request_id}\",\"report_id\":\"{report_id}\"}}"
+                );
+            }
         }
     }
 }
@@ -1197,6 +1494,81 @@ impl AgentDriver for DevSimulatedDriver {
     fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
         self.inner.poll_inventory_collection()
     }
+
+    fn uninstall_actor(&self) -> UninstallActorReport {
+        self.inner.uninstall_actor()
+    }
+
+    fn begin_remote_uninstall(&mut self, request_id: &Id) -> LocalUninstallAction {
+        self.inner.begin_remote_uninstall(request_id)
+    }
+}
+
+fn run_simulated_report_uninstall(
+    opts: SimulatedOptions,
+    mechanism: UninstallMechanism,
+    receipt_timeout_ms: u64,
+) -> ExitCode {
+    let mut driver = DevSimulatedDriver::new(opts.state_dir, None);
+    let user_env = env::var("USER").or_else(|_| env::var("USERNAME")).ok();
+    driver.inner.uninstall_actor =
+        os::uninstall_actor::build_unix_uninstall_actor(user_env.as_deref(), user_env.as_deref() == Some("root"));
+
+    let loop_config = AgentLoopConfig::new(opts.origin.host(), AGENT_VERSION);
+    let mut agent = match AgentLoop::open(loop_config, &driver) {
+        Ok(agent) => agent,
+        Err(error) => {
+            eprintln!("failed to open simulated agent store: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut transport_config = TransportConfig::new(opts.origin);
+    transport_config.pins = opts.pins;
+    transport_config.proxy = opts.proxy;
+    let step = Duration::from_millis(receipt_timeout_ms.clamp(1_000, 5_000));
+    transport_config.timeouts = TransportTimeouts {
+        connect: step,
+        tls: step,
+        headers: step,
+        body_idle: step,
+        handshake_frame: Duration::from_millis(receipt_timeout_ms),
+    };
+    #[cfg(feature = "dev-ca")]
+    if let Some(ca_path) = opts.dev_ca_path {
+        let der = match load_dev_ca_der(&ca_path) {
+            Ok(der) => der,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        transport_config.trust = TlsTrust::from_dev_der(vec![der]);
+    }
+    #[cfg(feature = "dev-ca")]
+    if let Some(addr) = opts.connect_addr {
+        transport_config.resolver = Arc::new(FixedLoopbackResolver(addr));
+    }
+    let mut transport = LiveTransport::new(transport_config);
+
+    let report_id = match generate_report_id(&OsRandom) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("failed to generate report_id: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let req = LocalUninstallRequest {
+        report_id,
+        mechanism,
+        actor: driver.uninstall_actor(),
+        collected_at_ms: Some(SystemWallClock.unix_ms()),
+        receipt_timeout_ms,
+    };
+    let outcome = agent.report_local_uninstall(&mut driver, &mut transport, req);
+    let status = os::uninstall_actor::StagedUninstallStatus::from_outcome(&outcome);
+    println!("{status}");
+    ExitCode::SUCCESS
 }
 
 fn run_simulated(opts: SimulatedOptions) -> ExitCode {
@@ -1358,7 +1730,9 @@ fn print_usage() {
          \townrmm-agent install [--origin <hostname>] [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--exe <path>] [--service-name <name>] [--enroll-token-stdin]{dev_flags}\n\
          \townrmm-agent stage-token [--state-dir <dir>]  (reads enrollment token from stdin)\n\
          \townrmm-agent reset-identity [--state-dir <dir>] [--service-name <name>] [--enroll-token-stdin] [--restart]\n\
-         \townrmm-agent start|stop|uninstall [--service-name <name>]\n\
+         \townrmm-agent start|stop [--service-name <name>]\n\
+         \townrmm-agent uninstall [--service-name <name>] [--state-dir <dir>] [--mechanism cli|script|msi] [--receipt-timeout-ms <1000..=30000>] [--skip-report]\n\
+         \townrmm-agent report-uninstall [--state-dir <dir>] [--mechanism cli|script|msi] [--receipt-timeout-ms <1000..=30000>] [--simulated --origin <hostname>{dev_flags}]\n\
          \townrmm-agent service [--state-dir <dir>] [--service-name <name>]\n\
          \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
          \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
@@ -1444,15 +1818,42 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Command::Uninstall { service_name }) => match os::uninstall_service(&service_name) {
-            Ok(()) => {
-                println!("service uninstalled");
-                ExitCode::SUCCESS
+        Ok(Command::Uninstall { service_name, state_dir, mechanism, receipt_timeout_ms, skip_report }) => {
+            match os::uninstall_service(
+                &service_name,
+                state_dir.as_deref(),
+                mechanism,
+                receipt_timeout_ms,
+                skip_report,
+                AGENT_VERSION,
+            ) {
+                Ok(report_status) => {
+                    println!("{report_status}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(message) => {
-                eprintln!("error: {message}");
-                ExitCode::FAILURE
-            }
+        }
+        Ok(Command::ReportUninstall(opts)) => match opts.simulated {
+            Some(sim_opts) => run_simulated_report_uninstall(sim_opts, opts.mechanism, opts.receipt_timeout_ms),
+            None => match os::report_uninstall_windows(
+                &opts.state_dir,
+                opts.mechanism,
+                opts.receipt_timeout_ms,
+                AGENT_VERSION,
+            ) {
+                Ok(status) => {
+                    println!("{status}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            },
         },
         Ok(Command::Start { service_name }) => match os::start_service(&service_name) {
             Ok(()) => {
@@ -1848,6 +2249,54 @@ mod tests {
         assert!(matches!(parse_args(vec!["start".to_owned()]), Ok(Command::Start { .. })));
         assert!(matches!(parse_args(vec!["stop".to_owned()]), Ok(Command::Stop { .. })));
         assert!(matches!(parse_args(vec!["uninstall".to_owned()]), Ok(Command::Uninstall { .. })));
+
+        // P2.6f: `uninstall` and `report-uninstall` option validation.
+        assert_eq!(
+            parse_args(vec![
+                "uninstall".to_owned(),
+                "--service-name".to_owned(),
+                "OwnRMMAgent".to_owned(),
+                "--state-dir".to_owned(),
+                r"C:\ProgramData\OwnRMM".to_owned(),
+                "--mechanism".to_owned(),
+                "script".to_owned(),
+                "--receipt-timeout-ms".to_owned(),
+                "5000".to_owned(),
+                "--skip-report".to_owned(),
+            ]),
+            Ok(Command::Uninstall {
+                service_name: "OwnRMMAgent".to_owned(),
+                state_dir: Some(PathBuf::from(r"C:\ProgramData\OwnRMM")),
+                mechanism: UninstallMechanism::Script,
+                receipt_timeout_ms: 5_000,
+                skip_report: true,
+            })
+        );
+        assert!(
+            parse_args(vec!["uninstall".to_owned(), "--mechanism".to_owned(), "service_command".to_owned()]).is_err()
+        );
+        assert!(parse_args(vec!["uninstall".to_owned(), "--receipt-timeout-ms".to_owned(), "500".to_owned()]).is_err());
+        assert!(
+            parse_args(vec!["uninstall".to_owned(), "--receipt-timeout-ms".to_owned(), "30001".to_owned()]).is_err()
+        );
+        assert!(
+            parse_args(vec![
+                "report-uninstall".to_owned(),
+                "--simulated".to_owned(),
+                "--origin".to_owned(),
+                "agent.example.test".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/ownrmm-sim-test".to_owned(),
+                "--mechanism".to_owned(),
+                "cli".to_owned(),
+            ])
+            .is_ok()
+        );
+        assert!(parse_args(vec!["report-uninstall".to_owned(), "--simulated".to_owned()]).is_err());
+        assert!(
+            parse_args(vec!["report-uninstall".to_owned(), "--origin".to_owned(), "agent.example.test".to_owned()])
+                .is_err()
+        );
         assert!(matches!(parse_args(vec!["service".to_owned()]), Ok(Command::Service(_))));
         assert!(matches!(parse_args(vec!["verify-custody".to_owned()]), Ok(Command::VerifyCustody { .. })));
         assert!(matches!(

@@ -23,7 +23,9 @@ PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (
 .\uninstall.ps1
 ```
 
-Pass `-KeepState` to remove the service and program binary while keeping `C:\ProgramData\OwnRMM`.
+Before stopping and deleting the service, `uninstall.ps1` invokes `ownrmm-agent.exe uninstall --mechanism script`, which captures the invoking Windows account (falling back to `unknown` if unavailable), delivers an authenticated `agent.uninstall_report` over TLS 1.3 using the device's `LocalSystem`-protected Ed25519 key (`PR-182` to `PR-185`, `D-11`), and waits up to 10 seconds (`-ReceiptTimeoutMs <1000..30000>`) for `agent.uninstall_ack`. If the server is unreachable, does not support `uninstall.v1`, or drops before receipt, removal still completes cleanly without hanging.
+
+Pass `-KeepState` to remove the service and program binary while keeping `C:\ProgramData\OwnRMM`, or `-SkipReport` to skip pre-removal reporting.
 
 ## Deliberate local identity reset (`PR-133`, `Q-55`)
 

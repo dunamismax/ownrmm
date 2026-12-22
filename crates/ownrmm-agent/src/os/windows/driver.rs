@@ -25,12 +25,15 @@ use ownrmm_agent_core::os::{
 };
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::VerifiedPolicy;
+use ownrmm_agent_core::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone};
+use ownrmm_proto::encoding::Id;
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy::DEFENDER_FAMILY;
+use ownrmm_proto::uninstall::UninstallActorReport;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HMODULE,
     INVALID_HANDLE_VALUE,
@@ -105,6 +108,7 @@ impl MonotonicClock for WindowsMonotonicClock {
 #[derive(Debug)]
 pub struct ServiceSignal {
     shutdown_requested: AtomicBool,
+    shutdown_by_os: AtomicBool,
     resume_pending: AtomicBool,
     wsc_change_pending: AtomicBool,
     stop_event: OwnedHandle,
@@ -129,6 +133,7 @@ impl ServiceSignal {
         })?;
         Ok(Self {
             shutdown_requested: AtomicBool::new(false),
+            shutdown_by_os: AtomicBool::new(false),
             resume_pending: AtomicBool::new(false),
             wsc_change_pending: AtomicBool::new(false),
             stop_event,
@@ -136,13 +141,27 @@ impl ServiceSignal {
         })
     }
 
-    /// Requests immediate clean shutdown and wakes any thread blocked in [`Self::wait_ms`].
+    /// Requests immediate clean shutdown (from `SERVICE_CONTROL_STOP`) and wakes any thread blocked in
+    /// [`Self::wait_ms`].
     pub fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         // SAFETY: `self.stop_event` is a valid event handle owned by `self`.
         unsafe {
             let _ = SetEvent(self.stop_event.raw());
         }
+    }
+
+    /// Requests immediate clean shutdown caused by OS reboot/shutdown (`SERVICE_CONTROL_SHUTDOWN` /
+    /// `PRESHUTDOWN`) so any stale staged uninstall file is never treated as a local uninstall.
+    pub fn request_os_shutdown(&self) {
+        self.shutdown_by_os.store(true, Ordering::SeqCst);
+        self.request_shutdown();
+    }
+
+    /// Returns `true` if shutdown was triggered by OS shutdown/reboot rather than `SERVICE_CONTROL_STOP`.
+    #[must_use]
+    pub fn is_os_shutdown(&self) -> bool {
+        self.shutdown_by_os.load(Ordering::SeqCst)
     }
 
     /// Returns `true` if shutdown has been requested.
@@ -455,6 +474,32 @@ impl EventLog for ServiceFileEventLog {
                     format!("{{\"ts_ms\":{ts},\"event\":\"server_error\",\"code\":\"{code}\"}}\n")
                 }
             }
+            LogEvent::UninstallReportSent { report_id, source, mechanism } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"uninstall_report_sent\",\"report_id\":\"{report_id}\",\"source\":\"{}\",\"mechanism\":\"{}\"}}\n",
+                source.as_str(),
+                mechanism.as_str()
+            ),
+            LogEvent::UninstallReceiptReceived { report_id, status, confirmed_at_ms } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"uninstall_receipt_received\",\"report_id\":\"{report_id}\",\"status\":\"{}\",\"confirmed_at_ms\":{confirmed_at_ms}}}\n",
+                status.as_str()
+            ),
+            LogEvent::UninstallReportRejected { report_id, reason } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"uninstall_report_rejected\",\"report_id\":\"{report_id}\",\"reason\":\"{}\"}}\n",
+                reason.as_str()
+            ),
+            LogEvent::UninstallReceiptMissing { report_id, source } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"uninstall_receipt_missing\",\"report_id\":\"{report_id}\",\"source\":\"{}\"}}\n",
+                source.as_str()
+            ),
+            LogEvent::UninstallSkippedUnsupported => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"uninstall_skipped_unsupported\"}}\n")
+            }
+            LogEvent::RemoteUninstallInitiated { request_id, report_id } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"remote_uninstall_initiated\",\"request_id\":\"{request_id}\",\"report_id\":\"{report_id}\"}}\n"
+            ),
+            LogEvent::RemoteUninstallFailed { request_id, report_id } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"remote_uninstall_failed\",\"request_id\":\"{request_id}\",\"report_id\":\"{report_id}\"}}\n"
+            ),
         };
         self.append_line(&line);
     }
@@ -549,6 +594,8 @@ pub struct WindowsAgentDriver {
     cpu_sampler: Mutex<CpuUsageSampler>,
     inventory_worker: Option<InventoryWorker>,
     defender: super::defender::WindowsDefenderBackend,
+    service_name: Option<String>,
+    exe_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for WindowsAgentDriver {
@@ -597,7 +644,18 @@ impl WindowsAgentDriver {
             cpu_sampler: Mutex::new(cpu_sampler),
             inventory_worker: None,
             defender: super::defender::WindowsDefenderBackend,
+            service_name: None,
+            exe_path: None,
         }
+    }
+
+    /// Configures the registered SCM service name and custody-verified executable path for detached remote
+    /// uninstall cleanup (`PR-183`, `PR-185`).
+    #[must_use]
+    pub fn with_uninstall_context(mut self, service_name: String, exe_path: PathBuf) -> Self {
+        self.service_name = Some(service_name);
+        self.exe_path = Some(exe_path);
+        self
     }
 
     /// Returns `true` iff dynamic `wscapi.dll` `WscRegisterForChanges` registration succeeded (`DF-47`, `DF-48`).
@@ -1015,5 +1073,29 @@ impl AgentDriver for WindowsAgentDriver {
         scan_cap: u32,
     ) -> Vec<EventLogRuleObservation> {
         super::event_log::poll_windows_event_log_matches(rules, local_wall_now_ms, scan_cap)
+    }
+
+    fn uninstall_actor(&self) -> UninstallActorReport {
+        super::uninstall::capture_current_windows_actor()
+    }
+
+    fn take_local_uninstall_request(&mut self) -> Option<LocalUninstallRequest> {
+        if self.signal.is_os_shutdown() {
+            return None;
+        }
+        super::uninstall::take_staged_uninstall_request(&self.storage, self.wall.unix_ms())
+    }
+
+    fn on_local_uninstall_outcome(&mut self, outcome: &UninstallReportOutcome) {
+        super::uninstall::write_staged_uninstall_status(&self.storage, outcome);
+    }
+
+    fn begin_remote_uninstall(&mut self, _request_id: &Id) -> LocalUninstallAction {
+        super::uninstall::begin_windows_remote_uninstall(
+            self.service_name.as_deref(),
+            &self.storage,
+            &self.keys,
+            self.exe_path.as_deref(),
+        )
     }
 }

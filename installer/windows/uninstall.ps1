@@ -5,9 +5,12 @@
     Stops and cleanly removes the OwnRMM Windows agent service, program files, and state directory.
 
 .DESCRIPTION
-    Stops and deletes the OwnRMMAgent Windows service, waits for the service process to exit, and
-    removes C:\Program Files\OwnRMM and (unless -KeepState is specified) C:\ProgramData\OwnRMM
-    including the SYSTEM-only DPAPI keys directory without following reparse points.
+    Captures the invoking Windows user account, reports the authenticated pre-removal frame to the
+    OwnRMM server with a bounded receipt wait (handling offline or missing-receipt cases cleanly
+    without hanging removal), stops and deletes the OwnRMMAgent Windows service, waits for the
+    service process to exit, and removes C:\Program Files\OwnRMM and (unless -KeepState is
+    specified) C:\ProgramData\OwnRMM including the SYSTEM-only DPAPI keys directory without
+    following reparse points.
 
     Compatible with Windows PowerShell 5.1 (does not require PowerShell 7).
 #>
@@ -21,6 +24,13 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$ServiceName = 'OwnRMMAgent',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(1000, 30000)]
+    [int]$ReceiptTimeoutMs = 10000,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipReport,
 
     [Parameter(Mandatory = $false)]
     [switch]$KeepState
@@ -93,11 +103,36 @@ function Remove-TreeSafe {
 
 $exePath = Join-Path -Path $InstallDir -ChildPath 'ownrmm-agent.exe'
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+$reportStatus = 'skipped'
 
 if ($null -ne $svc) {
+    $handledByExe = $false
     if ((Test-Path -LiteralPath $exePath -PathType Leaf) -and (-not (Test-IsReparsePoint -Path $exePath))) {
-        & $exePath uninstall --service-name $ServiceName 2>&1 | Out-Null
-    } else {
+        $uninstallArgs = @(
+            'uninstall',
+            '--service-name', $ServiceName,
+            '--state-dir', $StateDir,
+            '--mechanism', 'script',
+            '--receipt-timeout-ms', $ReceiptTimeoutMs.ToString()
+        )
+        if ($SkipReport.IsPresent) {
+            $uninstallArgs += '--skip-report'
+        }
+        try {
+            $exeOutput = & $exePath @uninstallArgs 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $handledByExe = $true
+                $statusLine = ($exeOutput | Select-Object -Last 1)
+                if ($null -ne $statusLine -and (-not [string]::IsNullOrWhiteSpace([string]$statusLine))) {
+                    $reportStatus = ([string]$statusLine).Trim()
+                }
+            }
+        } catch {
+            # Fall back to direct SCM stop/delete below so offline or broken installs still remove cleanly.
+        }
+    }
+
+    if (-not $handledByExe) {
         if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
             try {
                 Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
@@ -125,4 +160,4 @@ if (-not $KeepState.IsPresent) {
     Remove-TreeSafe -Path $StateDir
 }
 
-Write-Output "OwnRMM agent uninstalled cleanly (service=$ServiceName)."
+Write-Output "OwnRMM agent uninstalled cleanly (service=$ServiceName, report=$reportStatus)."

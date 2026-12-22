@@ -32,6 +32,9 @@ use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::manifest::{trusted_release_keys, verify_manifest};
 use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiated};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
+use ownrmm_proto::uninstall::{
+    DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UNINSTALL_FEATURE, UninstallMechanism, UninstallSource, uninstall_negotiated,
+};
 
 use crate::clock::{
     ClockInvalidReason, HeartbeatTimeOutcome, MonotonicClock, RandomSource, ResumeOutcome, ServerTimeEstimator,
@@ -52,6 +55,10 @@ use crate::store::{
     StoreError, validate_policy_set,
 };
 use crate::transport::{EnrollResult, TlsStream, TransportConfig, TransportError, enroll, open_channel};
+use crate::uninstall::{
+    LocalUninstallAction, LocalUninstallRequest, PendingRemoteUninstall, SendUninstallReportArgs,
+    UninstallMissingReceiptReason, UninstallReportOutcome, generate_report_id, send_report_and_wait_ack,
+};
 use crate::ws::{WsError, WsMessage, WsStream};
 
 /// Maximum `error` frames sent to a peer within one 60-second rolling window before closing `4400`
@@ -601,7 +608,9 @@ pub struct AgentLoopConfig {
     pub event_log_scan_cap: u32,
     /// Maximum receive poll slice in milliseconds before checking timers and shutdown.
     pub poll_slice_ms: u64,
-    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`, `PR-178`).
+    /// Bounded wait for `agent.uninstall_ack` after sending `agent.uninstall_report` (`PR-185.7`, default 10 s).
+    pub uninstall_receipt_timeout_ms: u64,
+    /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`, `PR-178`, `PR-182`).
     pub features: Vec<String>,
     /// Whether the agent is in post-update probation (`PR-59`, `PR-151`: immediate first heartbeat).
     pub probation_mode: bool,
@@ -626,11 +635,13 @@ impl AgentLoopConfig {
             event_log_ack_timeout_ms: DEFAULT_EVENT_LOG_ACK_TIMEOUT_MS,
             event_log_scan_cap: DEFAULT_EVENT_LOG_SCAN_CAP,
             poll_slice_ms: DEFAULT_POLL_SLICE_MS,
+            uninstall_receipt_timeout_ms: DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS,
             features: vec![
                 START_GRANT_FEATURE.to_owned(),
                 INVENTORY_FEATURE.to_owned(),
                 POLICY_REPORT_FEATURE.to_owned(),
                 EVENT_LOG_FEATURE.to_owned(),
+                UNINSTALL_FEATURE.to_owned(),
             ],
             probation_mode: false,
         }
@@ -642,6 +653,14 @@ impl AgentLoopConfig {
 pub enum LoopStep {
     /// Clean shutdown was requested by the driver.
     Shutdown,
+    /// Confirmed remote `agent.uninstall` (`PR-185`) completed, channel closed `1000`, and detached OS removal
+    /// was initiated; the service must exit without reconnecting.
+    Uninstalled {
+        /// Server remote uninstall request identifier.
+        request_id: Id,
+        /// Confirmed report identifier.
+        report_id: Id,
+    },
     /// Waiting for an enrollment token to be supplied.
     WaitingForToken,
     /// Enrollment completed and `device_id` was stored atomically (`PR-40`, `PR-133`).
@@ -662,6 +681,12 @@ pub enum LoopStep {
     },
 }
 
+#[derive(Debug)]
+enum SessionOutcome {
+    Ended(ConnectionEnding),
+    RemoteUninstalled { request_id: Id, report_id: Id },
+}
+
 /// The core OwnRMM agent state machine and loop.
 #[derive(Debug)]
 pub struct AgentLoop<H = JobEngine> {
@@ -673,6 +698,7 @@ pub struct AgentLoop<H = JobEngine> {
     inventory_engine: InventoryDeliveryEngine,
     policy_engine: PolicyEnforcementEngine,
     event_log_engine: EventLogEngine,
+    pending_remote_uninstall: Option<PendingRemoteUninstall>,
     next_connection_id: u64,
 }
 
@@ -747,6 +773,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             inventory_engine,
             policy_engine,
             event_log_engine: EventLogEngine::new(),
+            pending_remote_uninstall: None,
             next_connection_id: 1,
         })
     }
@@ -873,16 +900,126 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         );
         self.policy_engine.reset(mono_now);
         self.event_log_engine.reset();
+        self.pending_remote_uninstall = None;
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
         driver.log().record(LogEvent::IdentityReset);
         Ok(())
     }
 
-    /// Runs the agent loop until `driver.is_shutdown_requested()` becomes `true`.
+    /// Sends one authenticated local `agent.uninstall_report` over a fresh TLS 1.3 WebSocket channel and
+    /// waits up to `request.receipt_timeout_ms` on `driver.mono_clock()` for `agent.uninstall_ack` (`PR-182`,
+    /// `PR-184`, `PR-185`).
+    ///
+    /// Callers must stop any running agent service before calling this method so only one device channel is
+    /// open at a time (`PR-51`, `PR-184`). Against an older server that does not announce `uninstall.v1`,
+    /// sends `hello`, sends zero `agent.uninstall_report` frames, closes cleanly, and returns
+    /// [`UninstallReportOutcome::UnsupportedByServer`] (`PR-182.4`, `PR-149`).
+    pub fn report_local_uninstall(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        transport: &mut dyn ChannelTransport,
+        request: LocalUninstallRequest,
+    ) -> UninstallReportOutcome {
+        let (device_id, expected_pk) = match self.store.identity() {
+            IdentityState::Enrolled { device_id, public_key, .. } => (device_id.clone(), *public_key),
+            IdentityState::Unenrolled | IdentityState::PendingEnrollment(_) => {
+                return UninstallReportOutcome::NotEnrolled;
+            }
+        };
+
+        let seed = match load_or_finish_active_key(driver, &expected_pk) {
+            Ok(Some(seed)) => seed,
+            Ok(None) => return UninstallReportOutcome::NotEnrolled,
+            Err(err) => {
+                driver.log().record(LogEvent::StoreFailure { area: "identity", error: err });
+                return UninstallReportOutcome::NotEnrolled;
+            }
+        };
+        let signing_key = SigningKey::from_seed(KeyFamily::Device, &seed);
+
+        let mut opened = match transport.open_channel(
+            &signing_key,
+            &device_id,
+            self.config.agent_version,
+            driver.mono_clock(),
+            &mut self.time_estimator,
+        ) {
+            Ok(opened) => opened,
+            Err(err) => {
+                if let TransportError::Tls(cause) = err {
+                    driver.log().record(LogEvent::TlsFailure(cause));
+                }
+                let ending = err.to_connection_ending();
+                driver.log().record(LogEvent::UninstallReceiptMissing {
+                    report_id: request.report_id.clone(),
+                    source: UninstallSource::Local,
+                });
+                return UninstallReportOutcome::MissingReceipt {
+                    report_id: request.report_id,
+                    reason: UninstallMissingReceiptReason::ConnectFailed(ending),
+                };
+            }
+        };
+
+        let mut send_seq: u64 = 1;
+        let mut recv_seq = SeqCheck::new();
+
+        // PR-58: first frame after `welcome` MUST be `hello`.
+        let hello = self.build_hello(driver);
+        if send_agent_frame(
+            opened.session.as_mut(),
+            &opened.effective_limits,
+            &mut send_seq,
+            None,
+            AgentFrame::Hello(Box::new(hello)),
+            driver.rng(),
+        )
+        .is_err()
+        {
+            driver.log().record(LogEvent::UninstallReceiptMissing {
+                report_id: request.report_id.clone(),
+                source: UninstallSource::Local,
+            });
+            return UninstallReportOutcome::MissingReceipt {
+                report_id: request.report_id,
+                reason: UninstallMissingReceiptReason::SendFailed,
+            };
+        }
+
+        // PR-182.4, PR-149: skip sending `agent.uninstall_report` to an older server without `uninstall.v1`.
+        if !uninstall_negotiated(&self.config.features, &opened.welcome.features) {
+            driver.log().record(LogEvent::UninstallSkippedUnsupported);
+            let _ = opened.session.send_close(close::GOING_AWAY, "uninstall.v1 unsupported", driver.rng());
+            return UninstallReportOutcome::UnsupportedByServer;
+        }
+
+        send_report_and_wait_ack(
+            driver,
+            opened.session.as_mut(),
+            &opened.effective_limits,
+            &mut send_seq,
+            &mut recv_seq,
+            &self.time_estimator,
+            SendUninstallReportArgs {
+                report_id: request.report_id,
+                source: UninstallSource::Local,
+                request_id: None,
+                mechanism: request.mechanism,
+                actor: request.actor,
+                fallback_wall_ms: request.collected_at_ms,
+                receipt_timeout_ms: request.receipt_timeout_ms,
+                poll_slice_ms: self.config.poll_slice_ms,
+                stop_on_shutdown: false,
+            },
+        )
+    }
+
+    /// Runs the agent loop until `driver.is_shutdown_requested()` becomes `true` or a confirmed remote
+    /// `agent.uninstall` completes (`PR-185`).
     pub fn run(&mut self, driver: &mut dyn AgentDriver, transport: &mut dyn ChannelTransport) {
         while !driver.is_shutdown_requested() {
-            if matches!(self.step(driver, transport), LoopStep::Shutdown) {
+            if matches!(self.step(driver, transport), LoopStep::Shutdown | LoopStep::Uninstalled { .. }) {
                 break;
             }
         }
@@ -1092,6 +1229,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     );
                     self.policy_engine.reset(mono_now);
                     self.event_log_engine.reset();
+                    self.pending_remote_uninstall = None;
                 }
                 driver.erase_enrollment_token();
                 self.backoff.reset();
@@ -1263,11 +1401,18 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             driver.log().record(LogEvent::RevocationCleared);
         }
 
-        let ending = self.run_authenticated_session(driver, opened, auth_mono_ms);
+        let outcome = self.run_authenticated_session(driver, opened, auth_mono_ms);
         // PR-147, PR-153 item 5: unbind every start-grant attempt immediately when a session ends.
         self.job_handler.on_session_ended(driver, &mut self.store);
         self.inventory_engine.on_session_ended();
         self.event_log_engine.on_session_ended();
+        let ending = match outcome {
+            SessionOutcome::RemoteUninstalled { request_id, report_id } => {
+                driver.processes().kill_all();
+                return LoopStep::Uninstalled { request_id, report_id };
+            }
+            SessionOutcome::Ended(ending) => ending,
+        };
         if driver.is_shutdown_requested() {
             driver.processes().kill_all();
             return LoopStep::Shutdown;
@@ -1301,7 +1446,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         driver: &mut dyn AgentDriver,
         mut opened: OpenedChannel,
         auth_mono_ms: u64,
-    ) -> ConnectionEnding {
+    ) -> SessionOutcome {
         let connection_id = self.next_connection_id;
         self.next_connection_id = self.next_connection_id.saturating_add(1);
 
@@ -1324,6 +1469,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let has_inventory = inventory_negotiated(&self.config.features, &opened.welcome.features);
         let has_policy_report = policy_report_negotiated(&self.config.features, &opened.welcome.features);
         let has_event_log = event_log_negotiated(&self.config.features, &opened.welcome.features);
+        let has_uninstall = uninstall_negotiated(&self.config.features, &opened.welcome.features);
         self.policy_engine.on_session_start();
         self.event_log_engine.on_session_start();
 
@@ -1338,7 +1484,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             AgentFrame::Hello(Box::new(last_hello.clone())),
             driver.rng(),
         ) {
-            return err.to_connection_ending();
+            return SessionOutcome::Ended(err.to_connection_ending());
+        }
+
+        // PR-184, PR-185.7, PR-186.3: if an earlier remote `agent.uninstall` report lost its
+        // `agent.uninstall_ack` in transit, immediately retry with the exact same `report_id` BEFORE sending
+        // heartbeats/jobs/inventory (since an already-removed device only accepts `agent.uninstall_report`).
+        if has_uninstall
+            && let Some(pending) = self.pending_remote_uninstall.clone()
+            && let Some(outcome) = self.execute_remote_uninstall_report(
+                driver,
+                opened.session.as_mut(),
+                &opened.effective_limits,
+                &mut send_seq,
+                &mut recv_seq,
+                pending.request_id,
+                pending.report_id,
+            )
+        {
+            return outcome;
         }
 
         // Schedule first heartbeat (`PR-59`, `PR-151`). A candidate in probation sends its first heartbeat
@@ -1355,7 +1519,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 AgentFrame::Heartbeat(hb),
                 driver.rng(),
             ) {
-                return err.to_connection_ending();
+                return SessionOutcome::Ended(err.to_connection_ending());
             }
             schedule_next_heartbeat(auth_mono_ms, interval_s, driver.rng())
         } else {
@@ -1370,7 +1534,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             &mut send_seq,
             &mut flush_states,
         ) {
-            return err.to_connection_ending();
+            return SessionOutcome::Ended(err.to_connection_ending());
         }
 
         // Notify job engine that `hello` has been sent so it can resume unbound attempts, start waiting
@@ -1390,7 +1554,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 silence_limit_ms,
             };
             if let Err(err) = self.job_handler.on_session_started(&mut ctx) {
-                return err.to_connection_ending();
+                return SessionOutcome::Ended(err.to_connection_ending());
             }
         }
         if let Err(err) = self.flush_spooled_results(
@@ -1400,7 +1564,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             &mut send_seq,
             &mut flush_states,
         ) {
-            return err.to_connection_ending();
+            return SessionOutcome::Ended(err.to_connection_ending());
         }
 
         // Start initial post-enrollment full inventory collection or resume pending snapshots (`IN-9`, `P1.6f`).
@@ -1418,14 +1582,49 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 ack_timeout_ms: self.config.inventory_ack_timeout_ms,
             };
             if let Err(err) = self.inventory_engine.on_session_started(&mut inv_ctx, auth_mono_ms) {
-                return err.to_connection_ending();
+                return SessionOutcome::Ended(err.to_connection_ending());
             }
         }
 
         loop {
             if driver.is_shutdown_requested() {
+                if let Some(local_req) = driver.take_local_uninstall_request() {
+                    if has_uninstall {
+                        let outcome = send_report_and_wait_ack(
+                            driver,
+                            opened.session.as_mut(),
+                            &opened.effective_limits,
+                            &mut send_seq,
+                            &mut recv_seq,
+                            &self.time_estimator,
+                            SendUninstallReportArgs {
+                                report_id: local_req.report_id,
+                                source: UninstallSource::Local,
+                                request_id: None,
+                                mechanism: local_req.mechanism,
+                                actor: local_req.actor,
+                                fallback_wall_ms: local_req.collected_at_ms,
+                                receipt_timeout_ms: local_req.receipt_timeout_ms,
+                                poll_slice_ms: self.config.poll_slice_ms,
+                                stop_on_shutdown: false,
+                            },
+                        );
+                        driver.on_local_uninstall_outcome(&outcome);
+                        if matches!(outcome, UninstallReportOutcome::Confirmed { .. }) {
+                            return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::NORMAL));
+                        }
+                        if matches!(outcome, UninstallReportOutcome::Rejected { .. }) {
+                            let _ = opened.session.send_close(close::GOING_AWAY, "uninstall rejected", driver.rng());
+                        }
+                        return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::GOING_AWAY));
+                    }
+                    driver.log().record(LogEvent::UninstallSkippedUnsupported);
+                    driver.on_local_uninstall_outcome(&UninstallReportOutcome::UnsupportedByServer);
+                    let _ = opened.session.send_close(close::GOING_AWAY, "uninstall.v1 unsupported", driver.rng());
+                    return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::GOING_AWAY));
+                }
                 let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
-                return ConnectionEnding::CloseCode(close::GOING_AWAY);
+                return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::GOING_AWAY));
             }
 
             let mono_now = driver.mono_clock().now_ms();
@@ -1439,14 +1638,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                             driver.log().record(LogEvent::UncertainResume);
                         }
                         let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
-                        return ConnectionEnding::Timeout;
+                        return SessionOutcome::Ended(ConnectionEnding::Timeout);
                     }
                     ResumeOutcome::Kept { .. } => {
                         // Sleep-counting clock (e.g. Windows `GetTickCount64`): probe the socket immediately
                         // with a `PR-64` WebSocket Ping so a dead/half-open connection after sleep/hibernate
                         // triggers prompt reconnect without violating `PR-59` heartbeat spacing.
                         if let Err(err) = opened.session.send_ping(b"resume", driver.rng()) {
-                            return err.to_connection_ending();
+                            return SessionOutcome::Ended(err.to_connection_ending());
                         }
                     }
                     ResumeOutcome::NotSynchronized => {}
@@ -1456,7 +1655,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             // PR-62: silence for two heartbeat intervals means the connection is dead.
             if mono_now.saturating_sub(last_server_frame_mono_ms) >= silence_limit_ms {
                 let _ = opened.session.send_close(close::TIMEOUT, "timeout", driver.rng());
-                return ConnectionEnding::Timeout;
+                return SessionOutcome::Ended(ConnectionEnding::Timeout);
             }
 
             // Drive job polling, expiry, start-grant requests, and live output streaming (`PR-153`, `PR-85`).
@@ -1475,7 +1674,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     silence_limit_ms,
                 };
                 if let Err(err) = self.job_handler.on_session_tick(&mut ctx) {
-                    return err.to_connection_ending();
+                    return SessionOutcome::Ended(err.to_connection_ending());
                 }
             }
             if let Err(err) = self.flush_spooled_results(
@@ -1485,7 +1684,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 &mut send_seq,
                 &mut flush_states,
             ) {
-                return err.to_connection_ending();
+                return SessionOutcome::Ended(err.to_connection_ending());
             }
 
             // Local policy enforcement continues on schedule while connected (`PR-94`, `PR-108`, `DF-50`),
@@ -1504,7 +1703,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     ack_timeout_ms: self.config.policy_report_ack_timeout_ms,
                 };
                 if let Err(err) = self.policy_engine.flush_reports(&mut pol_ctx, mono_now) {
-                    return err.to_connection_ending();
+                    return SessionOutcome::Ended(err.to_connection_ending());
                 }
             }
 
@@ -1523,7 +1722,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     ack_timeout_ms: self.config.inventory_ack_timeout_ms,
                 };
                 if let Err(err) = self.inventory_engine.on_session_tick(&mut inv_ctx, mono_now) {
-                    return err.to_connection_ending();
+                    return SessionOutcome::Ended(err.to_connection_ending());
                 }
             }
 
@@ -1543,7 +1742,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     scan_cap: self.config.event_log_scan_cap,
                 };
                 if let Err(err) = self.event_log_engine.on_session_tick(&mut ev_ctx, mono_now) {
-                    return err.to_connection_ending();
+                    return SessionOutcome::Ended(err.to_connection_ending());
                 }
             }
 
@@ -1562,7 +1761,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         AgentFrame::Hello(Box::new(current_hello.clone())),
                         driver.rng(),
                     ) {
-                        return err.to_connection_ending();
+                        return SessionOutcome::Ended(err.to_connection_ending());
                     }
                     last_hello = current_hello;
                 }
@@ -1579,7 +1778,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     AgentFrame::Heartbeat(hb),
                     driver.rng(),
                 ) {
-                    return err.to_connection_ending();
+                    return SessionOutcome::Ended(err.to_connection_ending());
                 }
                 next_heartbeat_mono_ms = schedule_next_heartbeat(mono_now, interval_s, driver.rng());
             }
@@ -1622,24 +1821,24 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 Ok(ChannelEvent::Timeout) => {}
                 Ok(ChannelEvent::Closed { code, .. }) => {
                     if code == Some(close::REVOKED) {
-                        return ConnectionEnding::CloseCode(close::REVOKED);
+                        return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::REVOKED));
                     }
                     if let Some(bye) = pending_bye.take() {
-                        return ConnectionEnding::Bye {
+                        return SessionOutcome::Ended(ConnectionEnding::Bye {
                             reason: bye.reason,
                             retry_after_s: u64::from(bye.retry_after_s),
-                        };
+                        });
                     }
-                    return ConnectionEnding::CloseCode(code.unwrap_or(1006));
+                    return SessionOutcome::Ended(ConnectionEnding::CloseCode(code.unwrap_or(1006)));
                 }
                 Err(err) => {
                     if let Some(bye) = pending_bye.take() {
-                        return ConnectionEnding::Bye {
+                        return SessionOutcome::Ended(ConnectionEnding::Bye {
                             reason: bye.reason,
                             retry_after_s: u64::from(bye.retry_after_s),
-                        };
+                        });
                     }
-                    return err.to_connection_ending();
+                    return SessionOutcome::Ended(err.to_connection_ending());
                 }
                 Ok(ChannelEvent::Text(bytes)) => {
                     let frame_mono = driver.mono_clock().now_ms();
@@ -1653,11 +1852,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     driver.log().record(LogEvent::UncertainResume);
                                 }
                                 let _ = opened.session.send_close(close::GOING_AWAY, "going away", driver.rng());
-                                return ConnectionEnding::Timeout;
+                                return SessionOutcome::Ended(ConnectionEnding::Timeout);
                             }
                             ResumeOutcome::Kept { .. } => {
                                 if let Err(err) = opened.session.send_ping(b"resume", driver.rng()) {
-                                    return err.to_connection_ending();
+                                    return SessionOutcome::Ended(err.to_connection_ending());
                                 }
                             }
                             ResumeOutcome::NotSynchronized => {}
@@ -1667,22 +1866,22 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     // instead of reviving a dead connection.
                     if frame_mono.saturating_sub(last_server_frame_mono_ms) >= silence_limit_ms {
                         let _ = opened.session.send_close(close::TIMEOUT, "timeout", driver.rng());
-                        return ConnectionEnding::Timeout;
+                        return SessionOutcome::Ended(ConnectionEnding::Timeout);
                     }
                     match decode_server_frame(&bytes, &opened.effective_limits) {
                         Err(FrameError::TooLarge) => {
                             let _ = opened.session.send_close(close::TOO_LARGE, "too large", driver.rng());
-                            return ConnectionEnding::CloseCode(close::TOO_LARGE);
+                            return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::TOO_LARGE));
                         }
                         Err(FrameError::Protocol) => {
                             let _ = opened.session.send_close(close::PROTOCOL_ERROR, "protocol error", driver.rng());
-                            return ConnectionEnding::CloseCode(close::PROTOCOL_ERROR);
+                            return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::PROTOCOL_ERROR));
                         }
                         Err(FrameError::UnknownType { seq }) => {
                             if recv_seq.accept(seq).is_err() {
                                 let _ =
                                     opened.session.send_close(close::PROTOCOL_ERROR, "protocol error", driver.rng());
-                                return ConnectionEnding::CloseCode(close::PROTOCOL_ERROR);
+                                return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::PROTOCOL_ERROR));
                             }
                             last_server_frame_mono_ms = frame_mono;
                             if let Some(ending) = send_rate_checked_error(
@@ -1696,14 +1895,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 "unknown frame type",
                                 driver.rng(),
                             ) {
-                                return ending;
+                                return SessionOutcome::Ended(ending);
                             }
                         }
                         Err(FrameError::Invalid { seq }) => {
                             if recv_seq.accept(seq).is_err() {
                                 let _ =
                                     opened.session.send_close(close::PROTOCOL_ERROR, "protocol error", driver.rng());
-                                return ConnectionEnding::CloseCode(close::PROTOCOL_ERROR);
+                                return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::PROTOCOL_ERROR));
                             }
                             last_server_frame_mono_ms = frame_mono;
                             // PR-117: never answer an `error` frame (even a malformed one) with an `error` frame.
@@ -1721,14 +1920,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 "invalid frame",
                                 driver.rng(),
                             ) {
-                                return ending;
+                                return SessionOutcome::Ended(ending);
                             }
                         }
                         Err(FrameError::OfferRefused { seq, job_id, reason }) => {
                             if recv_seq.accept(seq).is_err() {
                                 let _ =
                                     opened.session.send_close(close::PROTOCOL_ERROR, "protocol error", driver.rng());
-                                return ConnectionEnding::CloseCode(close::PROTOCOL_ERROR);
+                                return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::PROTOCOL_ERROR));
                             }
                             last_server_frame_mono_ms = frame_mono;
                             // PR-74, rule 1: if this job_id is already known in the journal or spool, answer `duplicate`.
@@ -1748,7 +1947,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 AgentFrame::JobAck(ack),
                                 driver.rng(),
                             ) {
-                                return err.to_connection_ending();
+                                return SessionOutcome::Ended(err.to_connection_ending());
                             }
                             if known_state.is_some() {
                                 let mut ctx = JobSessionCtx {
@@ -1765,7 +1964,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     silence_limit_ms,
                                 };
                                 if let Err(err) = self.job_handler.on_known_offer(&job_id, None, &mut ctx) {
-                                    return err.to_connection_ending();
+                                    return SessionOutcome::Ended(err.to_connection_ending());
                                 }
                                 if let Err(err) = self.flush_spooled_results(
                                     driver,
@@ -1774,7 +1973,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     &mut send_seq,
                                     &mut flush_states,
                                 ) {
-                                    return err.to_connection_ending();
+                                    return SessionOutcome::Ended(err.to_connection_ending());
                                 }
                             }
                         }
@@ -1782,7 +1981,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                             if recv_seq.accept(framed.seq).is_err() {
                                 let _ =
                                     opened.session.send_close(close::PROTOCOL_ERROR, "protocol error", driver.rng());
-                                return ConnectionEnding::CloseCode(close::PROTOCOL_ERROR);
+                                return SessionOutcome::Ended(ConnectionEnding::CloseCode(close::PROTOCOL_ERROR));
                             }
                             last_server_frame_mono_ms = frame_mono;
 
@@ -1801,7 +2000,39 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     "feature not negotiated",
                                     driver.rng(),
                                 ) {
-                                    return ending;
+                                    return SessionOutcome::Ended(ending);
+                                }
+                                continue;
+                            }
+
+                            // PR-183 to PR-185: remote operator-initiated uninstall command on a negotiated
+                            // `uninstall.v1` channel.
+                            if let ServerFrame::AgentUninstall(cmd) = framed.frame {
+                                let report_id = match &self.pending_remote_uninstall {
+                                    Some(existing) if existing.request_id == cmd.request_id => {
+                                        existing.report_id.clone()
+                                    }
+                                    _ => match generate_report_id(driver.rng()) {
+                                        Ok(id) => id,
+                                        Err(_) => {
+                                            return SessionOutcome::Ended(ConnectionEnding::NetworkError);
+                                        }
+                                    },
+                                };
+                                self.pending_remote_uninstall = Some(PendingRemoteUninstall {
+                                    request_id: cmd.request_id.clone(),
+                                    report_id: report_id.clone(),
+                                });
+                                if let Some(outcome) = self.execute_remote_uninstall_report(
+                                    driver,
+                                    opened.session.as_mut(),
+                                    &opened.effective_limits,
+                                    &mut send_seq,
+                                    &mut recv_seq,
+                                    cmd.request_id,
+                                    report_id,
+                                ) {
+                                    return outcome;
                                 }
                                 continue;
                             }
@@ -1823,12 +2054,84 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 frame_mono,
                                 framed,
                             ) {
-                                return ending;
+                                return SessionOutcome::Ended(ending);
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal remote uninstall helper sharing live session state")]
+    fn execute_remote_uninstall_report(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        session: &mut dyn ChannelSession,
+        limits: &EffectiveLimits,
+        send_seq: &mut u64,
+        recv_seq: &mut SeqCheck,
+        request_id: Id,
+        report_id: Id,
+    ) -> Option<SessionOutcome> {
+        let actor = driver.uninstall_actor();
+        let outcome = send_report_and_wait_ack(
+            driver,
+            session,
+            limits,
+            send_seq,
+            recv_seq,
+            &self.time_estimator,
+            SendUninstallReportArgs {
+                report_id: report_id.clone(),
+                source: UninstallSource::RemoteOperator,
+                request_id: Some(request_id.clone()),
+                mechanism: UninstallMechanism::ServiceCommand,
+                actor,
+                fallback_wall_ms: None,
+                receipt_timeout_ms: self.config.uninstall_receipt_timeout_ms,
+                poll_slice_ms: self.config.poll_slice_ms,
+                stop_on_shutdown: true,
+            },
+        );
+        match outcome {
+            UninstallReportOutcome::Confirmed { report_id, .. } => {
+                self.pending_remote_uninstall = None;
+                driver.processes().kill_all();
+                match driver.begin_remote_uninstall(&request_id) {
+                    LocalUninstallAction::Initiated => {
+                        driver.log().record(LogEvent::RemoteUninstallInitiated {
+                            request_id: request_id.clone(),
+                            report_id: report_id.clone(),
+                        });
+                    }
+                    LocalUninstallAction::NotSupported | LocalUninstallAction::Failed(_) => {
+                        driver.log().record(LogEvent::RemoteUninstallFailed {
+                            request_id: request_id.clone(),
+                            report_id: report_id.clone(),
+                        });
+                    }
+                }
+                Some(SessionOutcome::RemoteUninstalled { request_id, report_id })
+            }
+            UninstallReportOutcome::Rejected { .. } => {
+                self.pending_remote_uninstall = None;
+                None
+            }
+            UninstallReportOutcome::MissingReceipt { reason, .. } => {
+                let ending = match reason {
+                    UninstallMissingReceiptReason::ConnectFailed(e) => e,
+                    UninstallMissingReceiptReason::ClosedBeforeAck(Some(code)) => ConnectionEnding::CloseCode(code),
+                    UninstallMissingReceiptReason::ClosedBeforeAck(None) => ConnectionEnding::CloseCode(1006),
+                    UninstallMissingReceiptReason::ProtocolError => ConnectionEnding::CloseCode(close::PROTOCOL_ERROR),
+                    UninstallMissingReceiptReason::ShutdownRequested => ConnectionEnding::CloseCode(close::GOING_AWAY),
+                    UninstallMissingReceiptReason::TimedOut
+                    | UninstallMissingReceiptReason::SendFailed
+                    | UninstallMissingReceiptReason::ServerError => ConnectionEnding::Timeout,
+                };
+                Some(SessionOutcome::Ended(ending))
+            }
+            UninstallReportOutcome::UnsupportedByServer | UninstallReportOutcome::NotEnrolled => None,
         }
     }
 
@@ -2206,19 +2509,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.event_log_engine.on_report_ack(&ack, framed.re);
                 None
             }
-            // P2.6f Session 3 wires remote uninstall requests and uninstall receipts in ownrmm-agent-core.
-            ServerFrame::AgentUninstall(_) => send_rate_checked_error(
-                session,
-                limits,
-                send_seq,
-                errors_sent,
-                frame_mono_ms,
-                framed.seq,
-                ErrorFrame::NOT_ALLOWED,
-                "uninstall.v1 is not enabled",
-                driver.rng(),
-            ),
-            ServerFrame::AgentUninstallAck(_) => None,
+            // `AgentUninstall` is handled directly in `run_authenticated_session` above.
+            ServerFrame::AgentUninstall(_) | ServerFrame::AgentUninstallAck(_) => None,
         }
     }
 
@@ -2474,7 +2766,7 @@ fn schedule_next_heartbeat(mono_now: u64, interval_s: u32, rng: &dyn RandomSourc
     mono_now.saturating_add(delay)
 }
 
-fn send_agent_frame(
+pub(crate) fn send_agent_frame(
     session: &mut dyn ChannelSession,
     limits: &EffectiveLimits,
     send_seq: &mut u64,

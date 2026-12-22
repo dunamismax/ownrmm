@@ -2966,3 +2966,84 @@ fn pr_178_al_12_windows_event_log_query_reads_system_channel_maps_missing_and_le
     let ports = process_listening_ports(current_pid()).expect("inspect ports");
     assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: Event Log query opens zero sockets");
 }
+
+#[test]
+fn p2_6f_pr_184_windows_actor_capture_staged_request_and_custody_hygiene() {
+    use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
+    use ownrmm_agent_core::os::Storage;
+    use ownrmm_agent_core::store::write_atomic;
+    use ownrmm_agent_core::uninstall::{UninstallReportOutcome, generate_report_id};
+    use ownrmm_proto::uninstall::{UninstallAckStatus, UninstallActorKind, UninstallMechanism};
+
+    use super::uninstall::{
+        capture_current_windows_actor, take_staged_uninstall_request, write_staged_uninstall_status,
+    };
+    use crate::os::uninstall_actor::{
+        MAX_STAGED_UNINSTALL_STATUS_BYTES, STAGED_UNINSTALL_REQUEST_PATH, STAGED_UNINSTALL_STATUS_PATH,
+        StagedUninstallRequest, StagedUninstallStatus,
+    };
+
+    let handles_before = current_process_handle_count().expect("handle count before");
+
+    // 1. Live Win32 token actor capture returns a valid WindowsAccount or System actor with a canonical SID.
+    let actor = capture_current_windows_actor();
+    actor.validate().expect("captured Windows uninstall actor must satisfy PR-184");
+    assert!(
+        matches!(actor.kind, UninstallActorKind::WindowsAccount | UninstallActorKind::System),
+        "expected WindowsAccount or System on Windows runner, got {actor:?}"
+    );
+    assert!(actor.sid.as_deref().is_some_and(|s| s.starts_with("S-1-")), "expected real Windows SID: {actor:?}");
+
+    // 2. Staged request round-trip & one-shot consumption inside custody-verified WindowsStorage.
+    let root = TempTestDir::new("p26f-uninstall");
+    let state_dir = root.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir).expect("open WindowsStorage");
+    let now_ms = SystemWallClock.unix_ms();
+    let report_id = generate_report_id(&OsRandom).expect("report id");
+    let staged = StagedUninstallRequest {
+        report_id: report_id.clone(),
+        mechanism: UninstallMechanism::Script,
+        actor: actor.clone(),
+        staged_at_ms: now_ms,
+        receipt_timeout_ms: 8_000,
+    };
+    let bytes = staged.to_canonical_bytes().expect("encode staged request");
+    write_atomic(&storage, STAGED_UNINSTALL_REQUEST_PATH, &bytes, &OsRandom).expect("write staged request");
+
+    let consumed = take_staged_uninstall_request(&storage, now_ms + 1_000).expect("consume fresh staged request");
+    assert_eq!(consumed.report_id, report_id);
+    assert_eq!(consumed.mechanism, UninstallMechanism::Script);
+    assert_eq!(consumed.actor, actor);
+    assert_eq!(consumed.receipt_timeout_ms, 8_000);
+    // Second read returns None (file removed atomically on first read).
+    assert!(take_staged_uninstall_request(&storage, now_ms + 1_000).is_none());
+
+    // 3. Stale staged request (> 5 min old) is discarded and removed cleanly.
+    write_atomic(&storage, STAGED_UNINSTALL_REQUEST_PATH, &bytes, &OsRandom).expect("write stale request");
+    assert!(take_staged_uninstall_request(&storage, now_ms + 600_000).is_none());
+    assert!(storage.read_file(STAGED_UNINSTALL_REQUEST_PATH, 4096).is_err());
+
+    // 4. Secret-free status round-trip.
+    write_staged_uninstall_status(
+        &storage,
+        &UninstallReportOutcome::Confirmed {
+            report_id: report_id.clone(),
+            status: UninstallAckStatus::Accepted,
+            confirmed_at_ms: now_ms + 2_000,
+        },
+    );
+    let raw_status =
+        storage.read_file(STAGED_UNINSTALL_STATUS_PATH, MAX_STAGED_UNINSTALL_STATUS_BYTES).expect("read status");
+    let parsed_status = StagedUninstallStatus::parse_bytes(&raw_status).expect("parse status");
+    assert_eq!(parsed_status.status, "confirmed");
+    assert_eq!(parsed_status.ack_status, Some(UninstallAckStatus::Accepted));
+    assert_eq!(parsed_status.report_id.as_ref(), Some(&report_id));
+
+    let handles_after = current_process_handle_count().expect("handle count after");
+    assert!(
+        handles_after <= handles_before.saturating_add(4),
+        "PR-184: Windows uninstall helpers leaked handles: before={handles_before}, after={handles_after}"
+    );
+    let ports = process_listening_ports(current_pid()).expect("inspect ports");
+    assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: zero listening ports");
+}

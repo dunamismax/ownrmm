@@ -13,6 +13,7 @@ pub mod metrics_parse;
 pub mod process_env;
 pub mod service_path;
 pub mod throttle;
+pub mod uninstall_actor;
 
 #[cfg(unix)]
 pub mod unix_policy_cache;
@@ -27,9 +28,11 @@ use std::path::{Path, PathBuf};
 use ownrmm_proto::encoding::Version;
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::inventory::InventorySection;
+use ownrmm_proto::uninstall::UninstallMechanism;
 
 use self::config::ServiceConfig;
 use self::inventory_parse::FinalizedSection;
+use self::uninstall_actor::StagedUninstallStatus;
 
 /// Default Windows service name (`OwnRMMAgent`).
 pub const DEFAULT_SERVICE_NAME: &str = "OwnRMMAgent";
@@ -272,6 +275,49 @@ pub fn self_check_portable() -> Result<(), String> {
         ),
     })?;
     ownrmm_agent_core::defender::self_check_portable()?;
+    let actor = uninstall_actor::build_windows_uninstall_actor(
+        Some(uninstall_actor::LOCAL_SYSTEM_SID),
+        Some("NT AUTHORITY"),
+        Some("SYSTEM"),
+    );
+    if actor.validate().is_err() {
+        return Err("portable uninstall actor self-check failed".to_owned());
+    }
+    if !uninstall_actor::is_safe_removable_install_dir(
+        r"C:\Program Files\OwnRMM",
+        r"C:\Program Files\OwnRMM\ownrmm-agent.exe",
+    ) || uninstall_actor::is_safe_removable_install_dir(r"C:\Program Files", r"C:\Program Files\ownrmm-agent.exe")
+    {
+        return Err("portable safe-install-dir guard self-check failed".to_owned());
+    }
+    let staged_req = uninstall_actor::StagedUninstallRequest {
+        report_id: ownrmm_proto::encoding::Id::from_bytes([0x42; 16]),
+        mechanism: UninstallMechanism::Script,
+        actor,
+        staged_at_ms: 1_760_000_000_000,
+        receipt_timeout_ms: ownrmm_proto::uninstall::DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS,
+    };
+    let staged_bytes = staged_req.to_canonical_bytes()?;
+    if staged_bytes.len() > uninstall_actor::MAX_STAGED_UNINSTALL_REQUEST_BYTES
+        || uninstall_actor::STAGED_UNINSTALL_REQUEST_PATH.is_empty()
+        || uninstall_actor::STAGED_UNINSTALL_STATUS_PATH.is_empty()
+        || uninstall_actor::DETACHED_CLEANUP_SCRIPT_REL_PATH.is_empty()
+        || !uninstall_actor::DETACHED_CLEANUP_SCRIPT_PS1.contains("OWNRMM_CLEANUP_PID")
+    {
+        return Err("portable staged uninstall constants self-check failed".to_owned());
+    }
+    let decoded_req = uninstall_actor::StagedUninstallRequest::parse_bytes(&staged_bytes)?;
+    if !decoded_req.is_fresh(1_760_000_000_000 + uninstall_actor::STAGED_UNINSTALL_MAX_AGE_MS) {
+        return Err("portable staged uninstall freshness self-check failed".to_owned());
+    }
+    let _core_req = decoded_req.into_core_request();
+    let skipped = uninstall_actor::StagedUninstallStatus::skipped();
+    let skipped_bytes = skipped.to_canonical_bytes();
+    if skipped_bytes.len() > uninstall_actor::MAX_STAGED_UNINSTALL_STATUS_BYTES
+        || uninstall_actor::StagedUninstallStatus::parse_bytes(&skipped_bytes)? != skipped
+    {
+        return Err("portable staged uninstall status self-check failed".to_owned());
+    }
     Ok(())
 }
 
@@ -365,16 +411,60 @@ pub fn stop_service(_service_name: &str) -> Result<(), String> {
     Err("Windows service commands are supported only on Windows".to_owned())
 }
 
-/// Stops and removes the OwnRMM Windows service.
+/// Stops and removes the OwnRMM Windows service after attempting an authenticated pre-removal
+/// `agent.uninstall_report` with bounded wait (`P2.6f`, `PR-182` to `PR-185`).
 #[cfg(windows)]
-pub fn uninstall_service(service_name: &str) -> Result<(), String> {
-    windows::service::uninstall_service(service_name)
+pub fn uninstall_service(
+    service_name: &str,
+    state_dir: Option<&Path>,
+    mechanism: UninstallMechanism,
+    receipt_timeout_ms: u64,
+    skip_report: bool,
+    agent_version: Version,
+) -> Result<StagedUninstallStatus, String> {
+    windows::uninstall::run_local_uninstall(
+        service_name,
+        state_dir,
+        mechanism,
+        receipt_timeout_ms,
+        skip_report,
+        agent_version,
+    )
 }
 
 /// Stops and removes the OwnRMM Windows service (unsupported on non-Windows platforms).
 #[cfg(not(windows))]
-pub fn uninstall_service(_service_name: &str) -> Result<(), String> {
+pub fn uninstall_service(
+    _service_name: &str,
+    _state_dir: Option<&Path>,
+    _mechanism: UninstallMechanism,
+    _receipt_timeout_ms: u64,
+    _skip_report: bool,
+    _agent_version: Version,
+) -> Result<StagedUninstallStatus, String> {
     Err("Windows service commands are supported only on Windows".to_owned())
+}
+
+/// Sends one authenticated local `agent.uninstall_report` directly as `LocalSystem` (`PR-182` to `PR-185`).
+#[cfg(windows)]
+pub fn report_uninstall_windows(
+    state_dir: &Path,
+    mechanism: UninstallMechanism,
+    receipt_timeout_ms: u64,
+    agent_version: Version,
+) -> Result<StagedUninstallStatus, String> {
+    windows::uninstall::report_local_uninstall_as_system(state_dir, mechanism, receipt_timeout_ms, agent_version)
+}
+
+/// Sends one authenticated local `agent.uninstall_report` (unsupported outside Windows unless `--simulated` is set).
+#[cfg(not(windows))]
+pub fn report_uninstall_windows(
+    _state_dir: &Path,
+    _mechanism: UninstallMechanism,
+    _receipt_timeout_ms: u64,
+    _agent_version: Version,
+) -> Result<StagedUninstallStatus, String> {
+    Err("`report-uninstall` without `--simulated` is supported only on Windows as LocalSystem".to_owned())
 }
 
 /// Runs the agent under the Windows Service Control Manager (`StartServiceCtrlDispatcherW`).

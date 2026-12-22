@@ -17,6 +17,7 @@ pub mod sim;
 pub mod store;
 pub mod tls;
 pub mod transport;
+pub mod uninstall;
 pub mod ws;
 
 #[cfg(test)]

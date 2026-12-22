@@ -410,6 +410,52 @@ pub fn uninstall_service(service_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Marks the installed Windows service for deletion in SCM without sending `ControlService(STOP)`.
+///
+/// Used by the running service itself during a confirmed remote `agent.uninstall` (`PR-183`, `PR-185`) so
+/// exiting `service_main` cleanly with `NO_ERROR` removes the service immediately and never triggers
+/// `SC_ACTION_RESTART`.
+pub fn delete_service_only(service_name: &str) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = match open_service(scm.raw(), service_name, 0x0001_0000) {
+        Ok(h) => h,
+        Err(msg) if msg.contains("1060") => return Ok(()),
+        Err(msg) => return Err(msg),
+    };
+    // SAFETY: `svc` has `DELETE` (`0x0001_0000`) access.
+    if unsafe { DeleteService(svc.raw()) } == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_MARKED_FOR_DELETE && code != ERROR_SERVICE_DOES_NOT_EXIST {
+            return Err(format!("DeleteService failed with Win32 error {code}"));
+        }
+    }
+    Ok(())
+}
+
+/// Queries the current Win32 `SERVICE_STATUS_CURRENT_STATE` of `service_name`.
+pub fn query_service_current_state(service_name: &str) -> Result<SERVICE_STATUS_CURRENT_STATE, String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_QUERY_STATUS)?;
+    let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed: u32 = 0;
+    // SAFETY: `status` matches `SC_STATUS_PROCESS_INFO`.
+    if unsafe {
+        QueryServiceStatusEx(
+            svc.raw(),
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            u32::try_from(size_of::<SERVICE_STATUS_PROCESS>()).unwrap_or(0),
+            &mut needed,
+        )
+    } == 0
+    {
+        // SAFETY: thread-local error code.
+        return Err(format!("QueryServiceStatusEx failed with Win32 error {}", unsafe { GetLastError() }));
+    }
+    Ok(status.dwCurrentState)
+}
+
 /// Queries SCM for an installed service's binary path, account, start type, and failure actions.
 pub fn query_service_config(service_name: &str) -> Result<ServiceConfigInfo, String> {
     let scm = open_scm(SC_MANAGER_CONNECT)?;
@@ -657,11 +703,19 @@ unsafe extern "system" fn service_control_handler(
     let handle = state.status_handle as SERVICE_STATUS_HANDLE;
 
     match control {
-        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_PRESHUTDOWN => {
+        SERVICE_CONTROL_STOP => {
             if !state.stopping.swap(true, Ordering::SeqCst) {
                 let cp = state.checkpoint.fetch_add(1, Ordering::SeqCst).saturating_add(1);
                 report_service_status(handle, SERVICE_STOP_PENDING, NO_ERROR, cp, 20_000);
                 state.signal.request_shutdown();
+            }
+            NO_ERROR
+        }
+        SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_PRESHUTDOWN => {
+            if !state.stopping.swap(true, Ordering::SeqCst) {
+                let cp = state.checkpoint.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                report_service_status(handle, SERVICE_STOP_PENDING, NO_ERROR, cp, 20_000);
+                state.signal.request_os_shutdown();
             }
             NO_ERROR
         }
@@ -758,7 +812,8 @@ fn run_service_body(
         cfg.state_dir.join("logs").join("agent.log"),
         cfg.state_dir.join("enroll.token"),
         Arc::clone(&signal),
-    );
+    )
+    .with_uninstall_context(cfg.service_name.clone(), exe_path);
     let mut agent = AgentLoop::open(loop_cfg, &driver).map_err(|_| CustodyError::Win32(1))?;
 
     // Execute any administrator-staged local identity reset (`PR-133`, `Q-55`) as `LocalSystem` before
@@ -768,6 +823,19 @@ fn run_service_body(
     // 6. Report `SERVICE_RUNNING` now so SCM knows startup succeeded and can deliver `STOP` immediately even
     //    if restart throttling or offline boot-before-network waits are active!
     report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR, 0, 0);
+
+    // If an Administrator started a stopped service solely to deliver a staged local `agent.uninstall_report`
+    // (`P2.6f`, `PR-184`, `D-11`), send it once with bounded timeouts and exit cleanly (`NO_ERROR`).
+    if let Some(staged_uninstall) = driver.take_local_uninstall_request() {
+        let timeout_ms = staged_uninstall.receipt_timeout_ms;
+        if let Ok(mut uninstall_transport) =
+            super::uninstall::build_uninstall_transport(service_cfg.clone(), timeout_ms)
+        {
+            let outcome = agent.report_local_uninstall(&mut driver, &mut uninstall_transport, staged_uninstall);
+            super::uninstall::write_staged_uninstall_status(&storage, &outcome);
+        }
+        return Ok(());
+    }
 
     // Apply interruptible restart-throttle delay if we are in a crash loop.
     if decision.delay_ms > 0 {
@@ -779,12 +847,12 @@ fn run_service_body(
     }
 
     // Build TLS 1.3 transport (`D-10`, compiled-in Mozilla roots + optional pins/proxy).
-    let mut transport_cfg = TransportConfig::new(service_cfg.origin);
-    transport_cfg.pins = service_cfg.pins;
-    transport_cfg.proxy = service_cfg.proxy;
+    let mut transport_cfg = TransportConfig::new(service_cfg.origin.clone());
+    transport_cfg.pins = service_cfg.pins.clone();
+    transport_cfg.proxy = service_cfg.proxy.clone();
     #[cfg(feature = "dev-ca")]
-    if let Some(ca_path) = service_cfg.dev_ca_path {
-        let der = crate::load_dev_ca_der(&ca_path).map_err(|_| CustodyError::InvalidPath)?;
+    if let Some(ca_path) = &service_cfg.dev_ca_path {
+        let der = crate::load_dev_ca_der(ca_path).map_err(|_| CustodyError::InvalidPath)?;
         transport_cfg.trust = ownrmm_agent_core::tls::TlsTrust::from_dev_der(vec![der]);
     }
     #[cfg(feature = "dev-ca")]
@@ -819,14 +887,36 @@ fn run_service_body(
     });
 
     // Main loop: run step-by-step so `throttle.maybe_mark_healthy` clears crash history after 60 s uptime.
+    let mut remotely_uninstalled = false;
     while !signal.is_shutdown_requested() {
         let _ = throttle.maybe_mark_healthy(mono.now_ms(), &storage, &OsRandom);
-        if matches!(agent.step(&mut driver, &mut transport), ownrmm_agent_core::agent::LoopStep::Shutdown) {
-            break;
+        match agent.step(&mut driver, &mut transport) {
+            ownrmm_agent_core::agent::LoopStep::Shutdown => break,
+            ownrmm_agent_core::agent::LoopStep::Uninstalled { .. } => {
+                remotely_uninstalled = true;
+                break;
+            }
+            _ => {}
         }
     }
     driver.processes().kill_all();
-    throttle.on_clean_shutdown(&storage, &OsRandom);
+
+    // If `SERVICE_CONTROL_STOP` arrived while disconnected/backing off (so the live session did not already
+    // consume `uninstall-report.request`), flush one bounded local uninstall report before exiting.
+    if !remotely_uninstalled
+        && !signal.is_os_shutdown()
+        && let Some(staged_uninstall) = driver.take_local_uninstall_request()
+    {
+        let timeout_ms = staged_uninstall.receipt_timeout_ms;
+        if let Ok(mut uninstall_transport) = super::uninstall::build_uninstall_transport(service_cfg, timeout_ms) {
+            let outcome = agent.report_local_uninstall(&mut driver, &mut uninstall_transport, staged_uninstall);
+            super::uninstall::write_staged_uninstall_status(&storage, &outcome);
+        }
+    }
+
+    if !remotely_uninstalled {
+        throttle.on_clean_shutdown(&storage, &OsRandom);
+    }
 
     done.store(true, Ordering::SeqCst);
     let _ = watcher.join();

@@ -19,12 +19,16 @@ use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy_report::PolicyReportRejectReason;
+use ownrmm_proto::uninstall::{
+    UninstallAckStatus, UninstallActorReport, UninstallMechanism, UninstallRejectReason, UninstallSource,
+};
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
 use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
+use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
 use ownrmm_policy::ObservedAsrRuleMode;
 use ownrmm_proto::policy::{AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle};
 
@@ -730,6 +734,54 @@ pub enum LogEvent {
         /// Structured rejection reason.
         reason: PolicyReportRejectReason,
     },
+    /// An `agent.uninstall_report` frame was transmitted to the server (`PR-184`, secret-free).
+    UninstallReportSent {
+        /// Unique identifier for this uninstall attempt.
+        report_id: Id,
+        /// Whether removal was initiated locally or by a remote operator.
+        source: UninstallSource,
+        /// Uninstaller mechanism that initiated removal.
+        mechanism: UninstallMechanism,
+    },
+    /// A durable `agent.uninstall_ack` receipt confirmed agent removal (`PR-185`).
+    UninstallReceiptReceived {
+        /// Confirmed report identifier.
+        report_id: Id,
+        /// Server receipt outcome (`accepted`, `duplicate`, or `already_removed`).
+        status: UninstallAckStatus,
+        /// Server confirmation timestamp in Unix milliseconds.
+        confirmed_at_ms: u64,
+    },
+    /// The server explicitly rejected an `agent.uninstall_report` (`PR-185`).
+    UninstallReportRejected {
+        /// Rejected report identifier.
+        report_id: Id,
+        /// Structured rejection reason (`archived_tenant` or `unknown_request`).
+        reason: UninstallRejectReason,
+    },
+    /// No matching `agent.uninstall_ack` arrived before disconnect or bounded timeout (`PR-185.7`).
+    UninstallReceiptMissing {
+        /// Attempted report identifier.
+        report_id: Id,
+        /// Whether removal was initiated locally or remotely.
+        source: UninstallSource,
+    },
+    /// Connected server did not announce `uninstall.v1`; skipped sending `agent.uninstall_report` (`PR-182.4`, `PR-149`).
+    UninstallSkippedUnsupported,
+    /// Detached local agent removal was initiated after confirmed remote `agent.uninstall` (`PR-183`, `PR-185`).
+    RemoteUninstallInitiated {
+        /// Server remote uninstall request identifier.
+        request_id: Id,
+        /// Confirmed report identifier.
+        report_id: Id,
+    },
+    /// Detached local agent removal could not be started after confirmed remote `agent.uninstall` (`PR-183`).
+    RemoteUninstallFailed {
+        /// Server remote uninstall request identifier.
+        request_id: Id,
+        /// Confirmed report identifier.
+        report_id: Id,
+    },
 }
 
 /// Sink for secret-free structured agent diagnostics.
@@ -878,6 +930,34 @@ pub trait AgentDriver: fmt::Debug {
         _scan_cap: u32,
     ) -> Vec<EventLogRuleObservation> {
         Vec::new()
+    }
+
+    /// Returns the endpoint actor identity for the currently running agent process (`PR-184`).
+    ///
+    /// Defaults to [`UninstallActorReport::unknown`].
+    fn uninstall_actor(&self) -> UninstallActorReport {
+        UninstallActorReport::unknown()
+    }
+
+    /// Polls for an administrator-staged local uninstall report request (`PR-184`, `P2.6f`).
+    ///
+    /// Consumed once so a running `LocalSystem` service can deliver `agent.uninstall_report` using its
+    /// `SYSTEM`-only DPAPI device key before stopping, without opening a competing connection (`PR-51`).
+    fn take_local_uninstall_request(&mut self) -> Option<LocalUninstallRequest> {
+        None
+    }
+
+    /// Notifies the OS backend of the secret-free outcome of a staged local uninstall report delivered
+    /// over the live channel during service shutdown (`P2.6f`, `PR-185`).
+    fn on_local_uninstall_outcome(&mut self, _outcome: &UninstallReportOutcome) {}
+
+    /// Initiates OS-level detached removal of the agent after a confirmed remote `agent.uninstall`
+    /// (`PR-183`, `PR-185`).
+    ///
+    /// Called only after `agent.uninstall_ack` (`accepted`, `duplicate`, or `already_removed`) has been
+    /// received and the channel closed `1000`. Invokes only the agent's built-in removal path (`P4.6`).
+    fn begin_remote_uninstall(&mut self, _request_id: &Id) -> LocalUninstallAction {
+        LocalUninstallAction::NotSupported
     }
 }
 

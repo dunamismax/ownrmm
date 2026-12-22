@@ -31,6 +31,7 @@ use ownrmm_proto::policy::{
 };
 use ownrmm_proto::policy_report::{AntivirusRegistrationState, RegisteredAntivirus};
 use ownrmm_proto::sign::SigningKey;
+use ownrmm_proto::uninstall::{UninstallActorKind, UninstallActorReport};
 
 use crate::agent::{ChannelEvent, ChannelSession, ChannelTransport, OpenedChannel};
 use crate::clock::{MonotonicClock, RandomError, RandomSource, ServerTimeEstimator, WallClock};
@@ -48,6 +49,7 @@ use crate::os::{
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::transport::{EnrollResult, TransportError};
+use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest};
 use crate::ws::WsError;
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1025,6 +1027,14 @@ pub struct SimulatedDriver {
     pub event_log_status_overrides: Arc<Mutex<BTreeMap<String, ObservationStatus>>>,
     /// Total number of `poll_event_log_matches` invocations recorded.
     pub event_log_polls: Arc<AtomicU64>,
+    /// Endpoint actor identity reported in `agent.uninstall_report` (`PR-184`).
+    pub uninstall_actor: UninstallActorReport,
+    /// Optional staged local uninstall report request consumed on shutdown (`PR-184`, `P2.6f`).
+    pub local_uninstall_request: Arc<Mutex<Option<LocalUninstallRequest>>>,
+    /// Remote uninstall `request_id`s passed to [`AgentDriver::begin_remote_uninstall`] in order (`PR-183`).
+    pub remote_uninstall_requests: Arc<Mutex<Vec<Id>>>,
+    /// Outcome returned by [`AgentDriver::begin_remote_uninstall`] (`PR-183`).
+    pub remote_uninstall_action: LocalUninstallAction,
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1112,7 +1122,28 @@ impl SimulatedDriver {
             event_log_records: Arc::new(Mutex::new(BTreeMap::new())),
             event_log_status_overrides: Arc::new(Mutex::new(BTreeMap::new())),
             event_log_polls: Arc::new(AtomicU64::new(0)),
+            uninstall_actor: UninstallActorReport {
+                kind: UninstallActorKind::System,
+                name: Some(r"NT AUTHORITY\SYSTEM".to_owned()),
+                sid: Some("S-1-5-18".to_owned()),
+            },
+            local_uninstall_request: Arc::new(Mutex::new(None)),
+            remote_uninstall_requests: Arc::new(Mutex::new(Vec::new())),
+            remote_uninstall_action: LocalUninstallAction::Initiated,
         }
+    }
+
+    /// Stages a local uninstall report request to be delivered when shutdown is requested (`PR-184`).
+    pub fn stage_local_uninstall_request(&self, req: LocalUninstallRequest) {
+        if let Ok(mut slot) = self.local_uninstall_request.lock() {
+            *slot = Some(req);
+        }
+    }
+
+    /// Snapshot of remote uninstall `request_id`s for which `begin_remote_uninstall` was called (`PR-183`).
+    #[must_use]
+    pub fn remote_uninstall_requests(&self) -> Vec<Id> {
+        self.remote_uninstall_requests.lock().map_or_else(|_| Vec::new(), |v| v.clone())
     }
 
     /// Attaches a simulated read-write [`SimulatedDefenderBackend`] for `P2.4b` offline enforcement tests.
@@ -1376,6 +1407,21 @@ impl AgentDriver for SimulatedDriver {
                 aggregate_event_log_matches(rule, records, local_wall_now_ms, scan_cap, false)
             })
             .collect()
+    }
+
+    fn uninstall_actor(&self) -> UninstallActorReport {
+        self.uninstall_actor.clone()
+    }
+
+    fn take_local_uninstall_request(&mut self) -> Option<LocalUninstallRequest> {
+        self.local_uninstall_request.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    fn begin_remote_uninstall(&mut self, request_id: &Id) -> LocalUninstallAction {
+        if let Ok(mut list) = self.remote_uninstall_requests.lock() {
+            list.push(request_id.clone());
+        }
+        self.remote_uninstall_action.clone()
     }
 }
 

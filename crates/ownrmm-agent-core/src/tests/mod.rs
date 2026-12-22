@@ -17,3 +17,4 @@ mod offline_policy;
 mod pki;
 mod real_server;
 mod transport;
+mod uninstall;
