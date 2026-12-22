@@ -130,6 +130,8 @@ describe('remote-access normalization, validation, freshness, and detail parsing
 			expect(badge.label.length).toBeGreaterThan(0);
 			expect(badge.label).not.toMatch(RULE_ID_RE);
 		}
+		// This status is about the configuration file: a RustDesk without one still raises an alert.
+		expect(rustDeskStatusBadge('not_installed').label).toBe('No configuration file');
 
 		const verdicts: RustDeskRelayVerdictCode[] = [
 			'trusted_match',

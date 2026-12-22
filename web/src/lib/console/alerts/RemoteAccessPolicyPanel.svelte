@@ -653,9 +653,16 @@
 		gap: 0.5rem;
 	}
 
+	/* A block, not one more nested grid: WebKit measures nested grids again at every level, and as a grid each
+	   keystroke in the product filter took it 240 to 380 ms (4 ms as a block). */
 	.relay-fieldset {
+		display: block;
 		margin: 0;
 		min-inline-size: 0;
+	}
+
+	.relay-fieldset > :not(legend) + * {
+		margin-top: 0.85rem;
 	}
 
 	.relay-fieldset legend {

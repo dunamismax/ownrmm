@@ -200,8 +200,9 @@ export function rustDeskStatusBadge(status: RustDeskObservationStatus): {
 	tone: BadgeTone;
 } {
 	switch (status) {
+		// The agent found no RustDesk configuration file. RustDesk itself may still be installed or running.
 		case 'not_installed':
-			return { label: 'Not installed', tone: 'neutral' };
+			return { label: 'No configuration file', tone: 'neutral' };
 		case 'configured':
 			return { label: 'Configured', tone: 'info' };
 		case 'unconfigured':

@@ -114,3 +114,33 @@ Dated end-to-end verification of local authenticated uninstall reporting, remote
 | **Windows Server 2019 Standard `1809`**<br>`10.0.17763.9625` x64, PS `5.1.17763.9623` | RTP `True`, AV `True`, eng `1.1.26110.10`, sig `1.467.113.0`, threats `0/0/0` (both binaries) | Pass: `ack_status=accepted`, `status=confirmed`, `actor=windows_account` + real SID, `high` alert, `409` guards; `svc/prog/state=False`, `0` procs, `0` leaks | Pass: `dispatched=true`, `remote_operator` / `service_command`, operator attribution, `warning` alert; detached Session 0 cleanup removed service/program/state/keys cleanly (`0` procs, `0` leaks) | Pass (offline local uninstall, server unreachable): `uninstall.ps1 -ReceiptTimeoutMs 3000` exited `0` in `2,961` ms (`status=missing_receipt`), clean local removal; server kept `agent_removed_ms=null`, `0` history, `0` `agent_removed` alerts (stayed `Offline`) | Restored clean checkpoint; `check-clean` passed (`defender_rtp=True`, `svc/prog/state=False`) |
 
 **Totals & console/audit verification:** `3` clean Windows OS families, `9` real enrollments (`6` confirmed `Agent removed` = `3` local + `3` remote_operator; `3` unconfirmed `Offline` = `2` missing receipt + `1` hard power-off), `6` confirmed uninstall history records, `6` `agent_removed` alerts (`3` `high` local + `3` `warning` remote), `0` Defender detections (`R-3`), `0` secret/token leaks, `ownrmm-cli audit verify` `2 chains, 0 broken` (`platform=3`, `tenant=21`), and live headless Chromium verification against `web/build` under strict CSP confirming `6` `Agent removed` vs `3` `Offline` badges on `/devices`, `6` confirmed rows in the `Uninstall history` tab, and `6` `agent_removed` incidents on `/alerts` (`page_errors=0`, `console_errors=0`, `external_requests=0`).
+
+## 7. Unapproved Remote-Access Detection Lab Record (`P2.6`)
+
+Dated end-to-end verification of the `unapproved_remote_access` monitor: each evidence source on its own, and RustDesk on the tenant's own relay against a mismatched or unknown one (`P2.6` Session 5, `PR-187`–`PR-190`, `MT-143`–`MT-145`, `AL-43`, `AL-44`, `D-19`).
+
+- **Date:** 2026-12-22 (05:10–05:51 UTC)
+- **Evidence was stand-ins, not the products.** Installed software was an uninstall registry key with the product's display name, a service was a registered service that was never started, and a process was Windows' own `PING.EXE` copied under the product's file name. The agent read them through the same Windows interfaces as the real thing. RustDesk's configuration was a `RustDesk2.toml` written by hand in the `LocalService` profile. **No RustDesk service was installed or run.** One file did come from the real product: the Windows 11 checkpoint holds a user profile's `RustDesk2.toml` left by a portable RustDesk run on 2026-12-15.
+- **Two `+crt-static` x64 binaries** (`0` CRT DLLs, `scripts/pe-imports.sh --no-c-runtime`), scanned on all three machines with no Defender exclusion: `0` detections.
+  1. **CI no-feature build** from run [`50979620805`](https://github.com/dunamismax/ownrmm/actions/runs/50979620805) (`ebbc365`), `8,850,944` B, `sha256=b11a72f57058c1e2fc0646ac205b3615ba4868b19f0efd11bde79aa40245873a`: `probe` exit `0`, `--dev-ca` refused as an unknown option (the lab build accepts it).
+  2. **Lab `--features dev-ca` build** of the same agent code, `9,059,840` B, `sha256=fd8687b608f8f07cadc383790b02dee6558e375408adb7da1e2a88778d2af4ed`: used for every scenario below, against a real local `ownrmm-server`, PostgreSQL 18 and a TLS 1.3 proxy, with one tenant per machine.
+- **When the agent looks:** running processes and RustDesk's configuration at start and every 60 s; installed software and services at enrollment and then every 15 minutes.
+
+| Check | Windows 10 IoT Enterprise LTSC `21H2` (`10.0.19044.7943`) | Windows 11 Pro `26H2` (`10.0.26300.10253`) | Windows Server 2019 Standard `1809` (`10.0.17763.9625`) |
+| --- | --- | --- | --- |
+| Clean device | No alert | No alert | No alert |
+| **Running process only** (`anydesk.exe`) | `high` alert after 55 s; resolved 55 s after removal | `high` alert after 52 s; resolved after 55 s | `high` alert after 57 s; resolved after 54 s |
+| **Installed software only** (TeamViewer, present at enrollment) | `high` alert at enrollment; resolved by the next collection (14.9 min) | `high` alert at enrollment; resolved by the next collection | `high` alert at enrollment; resolved by the next collection (14.9 min) |
+| **Service only** (`ScreenConnect Client (lab)`, added while running) | `high` alert at the next collection (15.0 min) | `high` alert at the next collection (15.0 min) | `high` alert at the next collection (15.0 min) |
+| RustDesk in all three sources, on the tenant's relay, not on the allowlist | `trusted_match`, no alert | `trusted_match`, no alert | `trusted_match`, no alert |
+| Relay host changed | `host_mismatch`, `high` alert after 53 s | `host_mismatch`, `high` alert after 54 s | `host_mismatch`, `high` alert after 53 s |
+| Relay key, then port changed (agent restarted) | `key_mismatch`, `port_mismatch`; alert stays open | The same | The same |
+| No configuration file | `relay_unknown`; alert stays open | The same | The same |
+| Tenant's host without a key | `relay_unknown` (`unconfigured`), `high` alert at enrollment | `relay_unknown` (`unconfigured`); alert stays open | `relay_unknown` (`unconfigured`), `high` alert at enrollment |
+| Back on the tenant's relay | Resolved | Resolved | Resolved |
+
+In each single-source check the machine's own state was read first (`software=1 services=0 processes=0`, and so on), and the alert named that one source and product and nothing else.
+
+**A leftover profile blocks trust, as `PR-190.5` intends (Windows 11).** The real product's file, on RustDesk's public servers, read as `unconfigured`. With the service's file on the tenant's relay beside it, the two disagreed: `ambiguous`, `relay_unknown`, and a `high` alert after 54 s. With the leftover file renamed, the relay was trusted and the alert resolved after 59 s. Expect this on machines where someone once ran the portable RustDesk.
+
+**Console and audit:** headless Chromium on `/alerts` and the device pages showed each product, its evidence source and the relay verdict, with no console errors. It also showed `RustDesk: Not installed` on a machine that had RustDesk but no configuration file; the label now reads `No configuration file`. `ownrmm-cli audit verify`: `4 chains, 0 broken`. All three machines were restored to their clean checkpoints and passed `check-clean` with Defender real-time protection on.

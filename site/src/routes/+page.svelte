@@ -48,7 +48,7 @@
 		},
 		{
 			name: 'Alerts',
-			text: 'Hear about low disk space, stopped services, new local administrators or an unapproved Defender exclusion through Discord, Slack, ntfy, Pushover or your own webhook.'
+			text: 'Hear about low disk space, stopped services, new local administrators, unapproved remote-access tools or an unapproved Defender exclusion through Discord, Slack, ntfy, Pushover or your own webhook.'
 		},
 		{
 			name: 'Audit log',
