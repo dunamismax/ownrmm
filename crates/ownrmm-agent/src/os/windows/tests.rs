@@ -3050,17 +3050,15 @@ fn p2_6f_pr_184_windows_actor_capture_staged_request_and_custody_hygiene() {
 
 #[test]
 fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_removes_state_dir() {
-    use std::thread;
-    use std::time::{Duration, Instant};
-
     use ownrmm_agent_core::clock::OsRandom;
     use ownrmm_agent_core::store::write_atomic;
-    use ownrmm_agent_core::uninstall::LocalUninstallAction;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, GetExitCodeProcess,
+        WaitForSingleObject,
     };
 
-    use super::uninstall::{DETACHED_CLEANUP_CREATION_FLAGS, spawn_detached_cleanup_worker};
+    use super::uninstall::{DETACHED_CLEANUP_CREATION_FLAGS, launch_detached_cleanup_worker};
 
     // Regression guard: `CREATE_NO_WINDOW` combined with `DETACHED_PROCESS` is ignored by Windows and
     // causes PowerShell 5.1 ConsoleHost to exit 0 without executing `-File cleanup.ps1`.
@@ -3075,16 +3073,25 @@ fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_removes_state_di
     write_atomic(&storage, "marker.txt", b"remove-me", &OsRandom).expect("write marker");
     assert!(state_dir.join("marker.txt").is_file());
 
-    let outcome = spawn_detached_cleanup_worker(&storage, None, 0);
-    assert_eq!(outcome, LocalUninstallAction::Initiated, "detached cleanup spawn must succeed");
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && state_dir.exists() {
-        thread::sleep(Duration::from_millis(150));
-    }
+    // Wait for the worker itself, not for a guess at how long it takes: the same run needs 0.3 s on an idle lab
+    // VM, 11 to 18 s on a hosted runner and 44 s on a VM short of processor time. The bound only stops a hung
+    // worker from hanging the suite.
+    let started = Instant::now();
+    let worker = launch_detached_cleanup_worker(&storage, None, 0).expect("detached cleanup spawn must succeed");
+    // SAFETY: `worker` owns a valid process handle with `SYNCHRONIZE` access for the whole wait.
+    let wait = unsafe { WaitForSingleObject(worker.raw(), 120_000) };
+    let elapsed = started.elapsed();
+    let mut exit_code = u32::MAX;
+    // SAFETY: `worker` is a valid process handle and `exit_code` outlives the call.
+    let _ = unsafe { GetExitCodeProcess(worker.raw(), &mut exit_code) };
+    let left: Vec<_> =
+        fs::read_dir(&state_dir).map(|dir| dir.flatten().map(|entry| entry.file_name()).collect()).unwrap_or_default();
+    assert_ne!(wait, WAIT_TIMEOUT, "PR-183: cleanup worker still running after {elapsed:?}; left: {left:?}");
+    assert_eq!(wait, WAIT_OBJECT_0, "waiting for the cleanup worker failed");
     assert!(
         !state_dir.exists(),
-        "PR-183: detached PowerShell 5.1 cleanup worker must actually remove state_dir ({})",
+        "PR-183: detached PowerShell 5.1 cleanup worker ended (exit {exit_code}, {elapsed:?}) without removing \
+         state_dir ({}); left: {left:?}",
         state_dir.display()
     );
 }

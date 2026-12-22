@@ -39,7 +39,7 @@ use ownrmm_agent_core::uninstall::{
 use ownrmm_proto::encoding::Version;
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::uninstall::{UninstallActorReport, UninstallMechanism};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
 use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED};
@@ -51,7 +51,9 @@ use windows_sys::Win32::System::Threading::{
 use super::acl::{AclPolicy, SidBuf, is_current_process_local_system, verify_path_custody};
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::driver::{ServiceSignal, WindowsAgentDriver};
-use super::handle::{OwnedLocalAlloc, path_to_wide_null, secure_zero_u16, to_wide_null, wide_ptr_to_string};
+use super::handle::{
+    OwnedHandle, OwnedLocalAlloc, path_to_wide_null, secure_zero_u16, to_wide_null, wide_ptr_to_string,
+};
 use super::process::{resolve_trusted_interpreter, windows_system_directory};
 use super::service::{
     DEFAULT_STATE_DIR, delete_service_only, query_service_config, query_service_current_state, start_service,
@@ -471,30 +473,45 @@ pub fn begin_windows_remote_uninstall(
 
 /// Stages and spawns the detached PowerShell 5.1 cleanup worker (`PR-183`, `PR-135`, `PR-138`).
 ///
-/// Passing `wait_pid = 0` skips waiting for a parent PID (used by Windows regression tests).
-pub(super) fn spawn_detached_cleanup_worker(
+/// The worker's process handle is closed right away: the service exits and never waits for it.
+fn spawn_detached_cleanup_worker(
     storage: &WindowsStorage,
     exe_path: Option<&Path>,
     wait_pid: u32,
 ) -> LocalUninstallAction {
+    match launch_detached_cleanup_worker(storage, exe_path, wait_pid) {
+        Ok(_process) => LocalUninstallAction::Initiated,
+        Err(message) => LocalUninstallAction::Failed(message),
+    }
+}
+
+/// Stages the cleanup script, starts the worker and returns its process handle, so that a test can tell a
+/// worker that is still running from one that ended without removing its directories.
+///
+/// Passing `wait_pid = 0` skips waiting for a parent PID (used by Windows regression tests).
+pub(super) fn launch_detached_cleanup_worker(
+    storage: &WindowsStorage,
+    exe_path: Option<&Path>,
+    wait_pid: u32,
+) -> Result<OwnedHandle, String> {
     // 3. Stage the built-in static cleanup script inside the protected state directory (`SDDL_STATE_DIR`).
     let script_bytes =
         match prepare_staged_script_bytes(Interpreter::Powershell, DETACHED_CLEANUP_SCRIPT_PS1.as_bytes()) {
             Ok(b) => b,
-            Err(err) => return LocalUninstallAction::Failed(format!("failed to prepare cleanup script: {err}")),
+            Err(err) => return Err(format!("failed to prepare cleanup script: {err}")),
         };
     if let Err(err) = write_atomic(storage, DETACHED_CLEANUP_SCRIPT_REL_PATH, &script_bytes, &OsRandom) {
-        return LocalUninstallAction::Failed(format!("failed to stage cleanup script: {err}"));
+        return Err(format!("failed to stage cleanup script: {err}"));
     }
 
     // 4. Resolve and custody-verify fixed Windows PowerShell 5.1 executable (`PR-138`, `TM-49`).
     let ps_exe = match resolve_trusted_interpreter(Interpreter::Powershell) {
         Ok(p) => p,
-        Err(err) => return LocalUninstallAction::Failed(format!("trusted PowerShell unavailable: {err}")),
+        Err(err) => return Err(format!("trusted PowerShell unavailable: {err}")),
     };
     let sys_dir = match windows_system_directory() {
         Ok(d) => d,
-        Err(err) => return LocalUninstallAction::Failed(format!("GetSystemDirectoryW failed: {err}")),
+        Err(err) => return Err(format!("GetSystemDirectoryW failed: {err}")),
     };
 
     let state_dir_path = storage.root().to_path_buf();
@@ -502,11 +519,11 @@ pub(super) fn spawn_detached_cleanup_worker(
     let (Some(ps_str), Some(script_str), Some(state_str)) =
         (ps_exe.to_str(), script_full_path.to_str(), state_dir_path.to_str())
     else {
-        return LocalUninstallAction::Failed("non-UTF-8 Windows cleanup path".to_owned());
+        return Err("non-UTF-8 Windows cleanup path".to_owned());
     };
     let cmd_line = match format_powershell_command_line(ps_str, script_str) {
         Ok(c) => c,
-        Err(err) => return LocalUninstallAction::Failed(format!("invalid cleanup command line: {err}")),
+        Err(err) => return Err(format!("invalid cleanup command line: {err}")),
     };
 
     // 5. Build minimal explicit Unicode environment carrying target PID and verified paths (`PR-135`).
@@ -535,24 +552,24 @@ pub(super) fn spawn_detached_cleanup_worker(
     let arch = "AMD64";
     let base_env = match build_windows_base_env(&sys_dir, "LOCAL", &temp_dir, &profile_dir, arch, 1) {
         Ok(b) => b,
-        Err(err) => return LocalUninstallAction::Failed(format!("failed to build cleanup base env: {err}")),
+        Err(err) => return Err(format!("failed to build cleanup base env: {err}")),
     };
     let mut env_block = match build_unicode_environment_block(&base_env, &extra_env) {
         Ok(b) => b,
-        Err(err) => return LocalUninstallAction::Failed(format!("failed to build cleanup env block: {err}")),
+        Err(err) => return Err(format!("failed to build cleanup env block: {err}")),
     };
 
     let Ok(app_w) = path_to_wide_null(&ps_exe) else {
         secure_zero_u16(&mut env_block);
-        return LocalUninstallAction::Failed("invalid PowerShell path".to_owned());
+        return Err("invalid PowerShell path".to_owned());
     };
     let Ok(mut cmd_w) = to_wide_null(&cmd_line) else {
         secure_zero_u16(&mut env_block);
-        return LocalUninstallAction::Failed("invalid cleanup command line".to_owned());
+        return Err("invalid cleanup command line".to_owned());
     };
     let Ok(cwd_w) = to_wide_null(&sys_dir) else {
         secure_zero_u16(&mut env_block);
-        return LocalUninstallAction::Failed("invalid System32 CWD".to_owned());
+        return Err("invalid System32 CWD".to_owned());
     };
 
     let mut si: STARTUPINFOW = unsafe { mem::zeroed() };
@@ -582,18 +599,10 @@ pub(super) fn spawn_detached_cleanup_worker(
     if ok == 0 {
         // SAFETY: thread-local error code.
         let code = unsafe { GetLastError() };
-        return LocalUninstallAction::Failed(format!("CreateProcessW(cleanup) failed: Win32 error {code}"));
+        return Err(format!("CreateProcessW(cleanup) failed: Win32 error {code}"));
     }
 
-    // SAFETY: close returned process and primary thread handles immediately so zero handles leak.
-    unsafe {
-        if !pi.hThread.is_null() {
-            let _ = CloseHandle(pi.hThread);
-        }
-        if !pi.hProcess.is_null() {
-            let _ = CloseHandle(pi.hProcess);
-        }
-    }
-
-    LocalUninstallAction::Initiated
+    // Closes the primary thread's handle now; the caller owns the process handle.
+    drop(OwnedHandle::new(pi.hThread));
+    OwnedHandle::new(pi.hProcess).ok_or_else(|| "CreateProcessW(cleanup) returned no process handle".to_owned())
 }
