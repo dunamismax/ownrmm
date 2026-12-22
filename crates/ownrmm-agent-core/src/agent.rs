@@ -2206,6 +2206,19 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.event_log_engine.on_report_ack(&ack, framed.re);
                 None
             }
+            // P2.6f Session 3 wires remote uninstall requests and uninstall receipts in ownrmm-agent-core.
+            ServerFrame::AgentUninstall(_) => send_rate_checked_error(
+                session,
+                limits,
+                send_seq,
+                errors_sent,
+                frame_mono_ms,
+                framed.seq,
+                ErrorFrame::NOT_ALLOWED,
+                "uninstall.v1 is not enabled",
+                driver.rng(),
+            ),
+            ServerFrame::AgentUninstallAck(_) => None,
         }
     }
 

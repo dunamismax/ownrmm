@@ -1,0 +1,211 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT h.id,\n                      h.report_id,\n                      h.site_id,\n                      h.device_id,\n                      h.device_hostname,\n                      h.agent_version,\n                      h.source,\n                      h.mechanism,\n                      h.actor_kind,\n                      h.operator_id,\n                      o.display_name AS \"operator_display_name?\",\n                      h.actor_name,\n                      h.actor_sid,\n                      h.uninstall_request_id,\n                      round(extract(epoch FROM h.reported_at) * 1000)::bigint AS \"reported_at_ms!\",\n                      h.time_source,\n                      round(extract(epoch FROM h.confirmed_at) * 1000)::bigint AS \"confirmed_at_ms!\"\n               FROM app.device_uninstall_history AS h\n               LEFT JOIN app.operators AS o ON o.id = h.operator_id\n               WHERE h.tenant_id = $1 AND h.device_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "report_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "report_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "device_hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "device_hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "agent_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "agent_version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "mechanism",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "mechanism"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "actor_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "actor_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "operator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "operator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "operator_display_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "operators",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "actor_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "actor_name"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "actor_sid",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "actor_sid"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "uninstall_request_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "uninstall_request_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "reported_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "time_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_history",
+            "name": "time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "confirmed_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "1a0f7027150409e6af1dafd3541710213e7633ea1c32e2d602a50c78a15264f9"
+}

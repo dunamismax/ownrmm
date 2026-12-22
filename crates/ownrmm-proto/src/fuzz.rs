@@ -18,6 +18,7 @@ use crate::limits::{ENROLL_REQUEST_BYTES, EffectiveLimits, FRAME_BYTES_TO_AGENT}
 use crate::manifest::verify_manifest;
 use crate::policy::{CompiledPolicyDocument, DEFENDER_FAMILY, DefenderPolicyDocument};
 use crate::sign::{Envelope, KeyFamily, PublicKey, SigningKey};
+use crate::uninstall::UninstallHistoryCursor;
 use crate::webauthn::{
     AssertionResponse, AttestationObject, AuthenticatorData, ClientData, CoseKey, EcdsaSignature, Expect, Reason,
     RegistrationResponse, Statement,
@@ -102,6 +103,9 @@ pub fn decode_everything(data: &[u8]) {
         }
         if let Ok(token) = EnrollmentToken::parse(text) {
             assert_eq!(token.expose(), text);
+        }
+        if let Ok(cursor) = UninstallHistoryCursor::parse(text) {
+            assert_eq!(cursor.encode(), text, "uninstall history cursor has one canonical encoding");
         }
     }
     if let Ok(bytes) = <[u8; 32]>::try_from(data) {

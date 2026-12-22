@@ -243,6 +243,16 @@ impl Db {
                       AND a.attname = 'delivery_permanent_failures' AND NOT a.attisdropped
                 )
                 AND to_regprocedure('app.x_due_alert_delivery_attempts(integer)') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'devices'
+                      AND a.attname = 'agent_removed_at' AND NOT a.attisdropped
+                )
+                AND to_regclass('app.device_uninstall_requests') IS NOT NULL
+                AND to_regclass('app.device_uninstall_history') IS NOT NULL
+                AND to_regprocedure('app.x_sa_fleet_devices(uuid,boolean,uuid,integer)') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

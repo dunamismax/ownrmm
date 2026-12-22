@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-21 (Fixes & web package upgrades)
+
+**2026-12-21 · Fixes · Fixed both CI failures and the compliance page, and moved the web packages to their latest releases.**
+
+- **Defender tests:** four Windows agent tests assumed Defender was active on the machine they ran on. They now check the exact state that belongs to the running mode the machine reports: *not enforced* when it is active, *Defender off* when it is passive or off.
+- **Browser tests:** three causes. A navigation cut off a link preload that a click had started, which Firefox logs as an error; `web/e2e/lib/watch.ts` now waits for quiet first. The idle test read its counter before the request was answered. Firefox 159 crashed in accessibility scans (Mozilla bug 2090055, reproduced 5 of 5 times); Playwright 1.66.1 ships Firefox 162, which does not.
+- **Compliance page:** each card shows its status once, as the badge, so nothing overflows, and no internal rule number is shown. Two tests hold this, and both fail on the old page.
+- **Packages (owner, 2026-12-21):** stay at the latest release; the host's web baseline is now a minimum (`ubuntu-vm-backup` `6dd6f07`). All web packages moved except TypeScript 7, which `typescript-eslint` does not accept yet. The console's 98 uses of `{@const}` and `class:`, which Svelte 5.63 deprecates, are converted, and `pnpm check` now fails on any warning.
+- **Deployed:** `ownrmm-server` `acb6749` to `f505ac5`, after `rehearse-upgrade.sh` passed (on a Mac it needs `LC_ALL=en_US.UTF-8`). The dump and its anchor were taken first, 3 audit chains with 0 broken, and `/healthz` answers `f505ac5` through the operator hostname. **Next:** `P2.6e` Session 6 (`Track S`: SMTP channel adapter) or `P2.6f · Report uninstall`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-21 (`P2.6e · Deliver notifications`)
 
 - [x] **P2.6e · Deliver notifications** · Track S, W · Depends on: P2.6d (closed)

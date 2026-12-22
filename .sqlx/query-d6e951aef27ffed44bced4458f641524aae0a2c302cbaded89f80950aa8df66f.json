@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                 SELECT s.id\n                 FROM app.sites AS s\n                 WHERE s.tenant_id = $1\n                   AND (\n                       s.id = $2\n                       OR EXISTS (\n                           SELECT 1\n                           FROM app.site_offline_members AS m\n                           WHERE m.tenant_id = $1 AND m.device_id = $3\n                             AND m.site_id = s.id AND m.recovered_at IS NULL\n                       )\n                   )\n                 ORDER BY s.id ASC\n                 FOR NO KEY UPDATE OF s\n             )\n             UPDATE app.sites AS s\n             SET site_offline_lease_until = NULL\n             FROM targets\n             WHERE s.tenant_id = $1 AND s.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d6e951aef27ffed44bced4458f641524aae0a2c302cbaded89f80950aa8df66f"
+}

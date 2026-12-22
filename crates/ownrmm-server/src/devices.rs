@@ -127,6 +127,7 @@ fn device_summary(row: DeviceSummaryRow) -> Result<DeviceSummary, Refusal> {
         enrolled_ms: row.enrolled_ms,
         last_seen_ms: row.last_seen_ms,
         revoked_ms: row.revoked_ms,
+        agent_removed_ms: row.agent_removed_ms,
     })
 }
 
@@ -148,10 +149,13 @@ pub(crate) fn device_info(detail: DeviceDetail) -> Result<DeviceInfo, Refusal> {
         enrolled_ms: detail.summary.enrolled_ms,
         last_seen_ms: detail.summary.last_seen_ms,
         revoked_ms: detail.summary.revoked_ms,
+        agent_removed_ms: detail.summary.agent_removed_ms,
         enrollment_token_id: detail.enrollment_token,
         capabilities,
         reported_policy_sha256,
         last_protocol_version: detail.last_protocol_version,
+        agent_removal: detail.agent_removal,
+        pending_uninstall_request: detail.pending_uninstall_request,
     })
 }
 
@@ -289,11 +293,14 @@ mod tests {
                 enrolled_ms: 1_700_000_000_000,
                 last_seen_ms: Some(1_700_000_060_000),
                 revoked_ms: Some(1_700_000_120_000),
+                agent_removed_ms: None,
             },
             enrollment_token: Some(Id::from_bytes([3; 16])),
             capabilities_json: capabilities_json.to_owned(),
             reported_policy_sha256: policy_sha256,
             last_protocol_version: Some(1),
+            agent_removal: None,
+            pending_uninstall_request: None,
         }
     }
 

@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id,\n                      r.device_id,\n                      r.requested_by,\n                      o.display_name AS \"requested_by_display_name?\",\n                      r.status,\n                      round(extract(epoch FROM r.requested_at) * 1000)::bigint AS \"requested_at_ms!\",\n                      round(extract(epoch FROM r.dispatched_at) * 1000)::bigint AS \"dispatched_at_ms?\",\n                      round(extract(epoch FROM r.resolved_at) * 1000)::bigint AS \"resolved_at_ms?\"\n               FROM app.device_uninstall_requests AS r\n               LEFT JOIN app.operators AS o ON o.id = r.requested_by\n               WHERE r.tenant_id = $1 AND r.device_id = $2 AND r.status = 'pending'\n               ORDER BY r.id ASC\n               FOR NO KEY UPDATE OF r",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_requests",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_requests",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "requested_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_requests",
+            "name": "requested_by"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "requested_by_display_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "operators",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_requests",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "requested_at_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "dispatched_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "resolved_at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "a87d0461e24022738e210a588bfb0398ae0ef4f655e94f7cd54842070dff5f45"
+}

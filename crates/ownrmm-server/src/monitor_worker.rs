@@ -3420,8 +3420,7 @@ async fn reconcile_one_offline_site_once(
             device_id: row.device_id,
             last_seen_at_ms: row.last_seen_ms,
             revoked: row.revoked,
-            // P2.6f adds `agent_removed` as its own separate incident kind (`AL-17.1`, `AL-21`).
-            agent_removed: false,
+            agent_removed: row.agent_removed,
         })
         .collect();
     let active_members: BTreeSet<Id> = active_member_vec.into_iter().collect();

@@ -1089,6 +1089,7 @@ impl TenantTx {
 
         let Some(row) = sqlx::query!(
             r#"SELECT d.revoked_at IS NOT NULL AS "revoked!",
+                      d.agent_removed_at IS NOT NULL AS "agent_removed!",
                       d.policy_lease_until IS NOT NULL AS "has_lease!",
                       s.global_policy_version AS "global_policy_version!",
                       s.builtin_policy_version AS "builtin_policy_version!",
@@ -1112,7 +1113,7 @@ impl TenantTx {
             return Ok(RecompileDeviceCheck::RevokedOrMissing);
         };
 
-        if row.revoked {
+        if row.revoked || row.agent_removed {
             return Ok(RecompileDeviceCheck::RevokedOrMissing);
         }
         let global_policy_version = convert::unsigned(row.global_policy_version)?;

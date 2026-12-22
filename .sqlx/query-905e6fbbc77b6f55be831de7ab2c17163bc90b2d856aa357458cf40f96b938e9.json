@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.site_id, d.hostname, d.os_family, d.os_version, d.arch, d.agent_version,\n                          d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                          (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                          (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS \"revoked_ms?\"\n                   FROM app.devices AS d\n                   CROSS JOIN app.platform_state AS s\n                   WHERE d.tenant_id = $1\n                     AND ($2::uuid IS NULL OR d.site_id = $2)\n                     AND ($3 OR d.revoked_at IS NULL)\n                   ORDER BY d.hostname ASC NULLS LAST, d.id ASC\n                   LIMIT $4",
+  "query": "SELECT d.id, d.site_id, d.hostname, d.os_family, d.os_version, d.arch, d.agent_version,\n                          d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                          (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                          (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS \"revoked_ms?\",\n                          (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS \"agent_removed_ms?\"\n                   FROM app.devices AS d\n                   CROSS JOIN app.platform_state AS s\n                   WHERE d.tenant_id = $1\n                     AND ($2::uuid IS NULL OR d.site_id = $2)\n                     AND ($3 OR d.revoked_at IS NULL)\n                     AND d.hostname IS NULL\n                     AND d.id > $4\n                   ORDER BY d.id ASC\n                   LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -114,6 +114,12 @@
         "name": "revoked_ms?",
         "type_info": "Int8",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "agent_removed_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -121,6 +127,7 @@
         "Uuid",
         "Uuid",
         "Bool",
+        "Uuid",
         "Int8"
       ]
     },
@@ -136,8 +143,9 @@
       null,
       null,
       null,
+      null,
       null
     ]
   },
-  "hash": "e64a772768ca891b824decd9e55125382bc4221e4786d72c97cd69eb5aa4fbb0"
+  "hash": "905e6fbbc77b6f55be831de7ab2c17163bc90b2d856aa357458cf40f96b938e9"
 }

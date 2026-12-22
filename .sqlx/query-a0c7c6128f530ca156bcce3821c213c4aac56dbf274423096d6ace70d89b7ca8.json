@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.tenant_id,\n                      t.name AS tenant_name,\n                      d.id AS device_id,\n                      d.site_id,\n                      d.hostname,\n                      d.ring,\n                      (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                      (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      d.revoked_at IS NOT NULL AS \"revoked!\"\n               FROM app.devices AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               CROSS JOIN app.platform_state AS s\n               WHERE d.tenant_id = $1\n                 AND t.archived_at IS NULL\n                 AND ($2 OR d.revoked_at IS NULL)\n                 AND ($3::uuid IS NULL OR d.id > $3)\n               ORDER BY d.id ASC\n               LIMIT $4",
+  "query": "SELECT d.tenant_id,\n                      t.name AS tenant_name,\n                      d.id AS device_id,\n                      d.site_id,\n                      d.hostname,\n                      d.ring,\n                      (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                      (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      d.revoked_at IS NOT NULL AS \"revoked!\",\n                      (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS \"agent_removed_ms?\"\n               FROM app.devices AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               CROSS JOIN app.platform_state AS s\n               WHERE d.tenant_id = $1\n                 AND t.archived_at IS NULL\n                 AND ($2 OR d.revoked_at IS NULL)\n                 AND ($3::uuid IS NULL OR d.id > $3)\n               ORDER BY d.id ASC\n               LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -86,6 +86,12 @@
         "name": "revoked!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "agent_removed_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -105,8 +111,9 @@
       false,
       null,
       null,
+      null,
       null
     ]
   },
-  "hash": "a2cdd6c3c3a0a40429d16c3766c3d4c1ef5f7a986b473920ab99a6b724006b63"
+  "hash": "a0c7c6128f530ca156bcce3821c213c4aac56dbf274423096d6ace70d89b7ca8"
 }

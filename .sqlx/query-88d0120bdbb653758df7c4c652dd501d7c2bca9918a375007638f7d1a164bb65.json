@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.site_id,\n                      d.revoked_at IS NOT NULL AS \"revoked!\",\n                      t.archived_at IS NOT NULL AS \"tenant_archived!\",\n                      d.last_protocol_version,\n                      (extract(epoch FROM d.last_handshake_failure_audit_at) * 1000)::bigint\n                          AS \"last_handshake_failure_audit_ms?\",\n                      k.public_key\n               FROM app.devices AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               JOIN app.device_keys AS k ON k.tenant_id = d.tenant_id AND k.device_id = d.id\n               WHERE d.tenant_id = $1 AND d.id = $2",
+  "query": "SELECT d.site_id,\n                      d.revoked_at IS NOT NULL AS \"revoked!\",\n                      d.agent_removed_at IS NOT NULL AS \"agent_removed!\",\n                      t.archived_at IS NOT NULL AS \"tenant_archived!\",\n                      d.last_protocol_version,\n                      (extract(epoch FROM d.last_handshake_failure_audit_at) * 1000)::bigint\n                          AS \"last_handshake_failure_audit_ms?\",\n                      k.public_key\n               FROM app.devices AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               JOIN app.device_keys AS k ON k.tenant_id = d.tenant_id AND k.device_id = d.id\n               WHERE d.tenant_id = $1 AND d.id = $2",
   "describe": {
     "columns": [
       {
@@ -22,12 +22,18 @@
       },
       {
         "ordinal": 2,
-        "name": "tenant_archived!",
+        "name": "agent_removed!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
         "ordinal": 3,
+        "name": "tenant_archived!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
         "name": "last_protocol_version",
         "type_info": "Int4",
         "origin": {
@@ -38,13 +44,13 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "last_handshake_failure_audit_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "public_key",
         "type_info": "Bytea",
         "origin": {
@@ -65,10 +71,11 @@
       false,
       null,
       null,
+      null,
       true,
       null,
       false
     ]
   },
-  "hash": "be4d615d851fa1872380cb3b276f41508f6bc3ec34f5c7795cc785916bbe5a10"
+  "hash": "88d0120bdbb653758df7c4c652dd501d7c2bca9918a375007638f7d1a164bb65"
 }

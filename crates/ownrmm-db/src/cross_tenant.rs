@@ -571,6 +571,8 @@ pub struct FleetDevice {
     pub last_seen_ms: Option<u64>,
     /// Whether it is revoked.
     pub revoked: bool,
+    /// When a confirmed agent uninstall was recorded, or `None` (`MT-139.1`, `MT-142.5`).
+    pub agent_removed_ms: Option<u64>,
 }
 
 /// Query parameters for [`PlatformTx::sa_defender_compliance_matrix`] (`MT-127`, `MT-128`).
@@ -737,8 +739,10 @@ impl PlatformTx {
         let rows = sqlx::query!(
             r#"SELECT tenant_id AS "tenant_id!", tenant_name AS "tenant_name!", device_id AS "device_id!",
                       site_id AS "site_id!", hostname, ring AS "ring!", connected AS "connected!",
-                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms, revoked AS "revoked!"
-               FROM app.x_sa_devices($1, $2, $3, $4)"#,
+                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms,
+                      revoked AS "revoked!",
+                      (extract(epoch FROM agent_removed_at) * 1000)::bigint AS agent_removed_ms
+               FROM app.x_sa_fleet_devices($1, $2, $3, $4)"#,
             operator_uuid,
             include_revoked,
             after.map(convert::uuid).transpose()?,
@@ -759,6 +763,7 @@ impl PlatformTx {
                     connected: row.connected,
                     last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
                     revoked: row.revoked,
+                    agent_removed_ms: row.agent_removed_ms.map(convert::unsigned).transpose()?,
                 })
             })
             .collect()

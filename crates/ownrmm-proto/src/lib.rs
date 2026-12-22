@@ -37,6 +37,7 @@ pub mod metrics;
 pub mod policy;
 pub mod policy_report;
 pub mod sign;
+pub mod uninstall;
 pub mod webauthn;
 
 pub use error::{DecodeError, EncodeError};

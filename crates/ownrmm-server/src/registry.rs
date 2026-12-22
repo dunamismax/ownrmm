@@ -891,13 +891,15 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::JobStartRefusal(_)
         | ServerFrame::InventoryAck(_)
         | ServerFrame::PolicyReportAck(_)
-        | ServerFrame::EventLogReportAck(_) => true,
+        | ServerFrame::EventLogReportAck(_)
+        | ServerFrame::AgentUninstallAck(_) => true,
         ServerFrame::JobOffer(_)
         | ServerFrame::JobOutputAck(_)
         | ServerFrame::JobResultAck(_)
         | ServerFrame::JobCancel(_)
         | ServerFrame::PolicySet(_)
         | ServerFrame::UpdateOffer(_)
+        | ServerFrame::AgentUninstall(_)
         | ServerFrame::Bye(_) => false,
     }
 }

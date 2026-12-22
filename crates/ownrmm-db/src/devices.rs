@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use ownrmm_proto::alert::alert_event_id;
+use ownrmm_proto::api::{DeviceUninstallRecord, DeviceUninstallRequestInfo};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Arch, Id, OsFamily};
 use ownrmm_proto::json::{self, Value};
@@ -107,6 +108,8 @@ pub struct LockedRunDevice {
     pub os_family: Option<OsFamily>,
     /// Whether it has been revoked.
     pub revoked: bool,
+    /// Whether the agent's uninstall has been confirmed (`MT-139.1`).
+    pub agent_removed: bool,
 }
 
 /// What the agent channel handshake needs from one read-only lookup inside `TenantScope::for_device`
@@ -121,6 +124,8 @@ pub struct HandshakeDevice {
     pub public_key: [u8; 32],
     /// Whether the device is revoked.
     pub revoked: bool,
+    /// Whether the agent's uninstall has been confirmed (`MT-139.1`, `PR-186`).
+    pub agent_removed: bool,
     /// Whether the device's tenant is archived (MT-7).
     pub tenant_archived: bool,
     /// The last protocol version this device authenticated with (PR-149).
@@ -156,6 +161,8 @@ pub struct DeviceSummaryRow {
     pub last_seen_ms: Option<u64>,
     /// When it was revoked, or `None`.
     pub revoked_ms: Option<u64>,
+    /// When a confirmed agent uninstall was recorded, or `None` (`MT-139.1`).
+    pub agent_removed_ms: Option<u64>,
 }
 
 /// Full metadata for one device (`GET /api/v1/tenants/{tenant_id}/devices/{device_id}` and revoke response,
@@ -172,6 +179,10 @@ pub struct DeviceDetail {
     pub reported_policy_sha256: Option<[u8; 32]>,
     /// Last protocol version the device authenticated with (PR-149).
     pub last_protocol_version: Option<u32>,
+    /// Confirmed immutable agent removal record, if `summary.agent_removed_ms` is `Some` (`MT-139.3`).
+    pub agent_removal: Option<DeviceUninstallRecord>,
+    /// Pending operator remote uninstall request, if one is currently open (`MT-139.2`).
+    pub pending_uninstall_request: Option<DeviceUninstallRequestInfo>,
 }
 
 /// Why a known device's handshake failed (PR-127, PR-161, MT-106).
@@ -280,6 +291,7 @@ struct SummaryRaw {
     enrolled_ms: i64,
     last_seen_ms: Option<i64>,
     revoked_ms: Option<i64>,
+    agent_removed_ms: Option<i64>,
 }
 
 fn summary_from(row: SummaryRaw) -> Result<DeviceSummaryRow, Error> {
@@ -296,6 +308,7 @@ fn summary_from(row: SummaryRaw) -> Result<DeviceSummaryRow, Error> {
         enrolled_ms: convert::unsigned(row.enrolled_ms)?,
         last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
         revoked_ms: row.revoked_ms.map(convert::unsigned).transpose()?,
+        agent_removed_ms: row.agent_removed_ms.map(convert::unsigned).transpose()?,
     })
 }
 
@@ -388,6 +401,7 @@ impl TenantTx {
         let row = sqlx::query!(
             r#"SELECT d.site_id,
                       d.revoked_at IS NOT NULL AS "revoked!",
+                      d.agent_removed_at IS NOT NULL AS "agent_removed!",
                       t.archived_at IS NOT NULL AS "tenant_archived!",
                       d.last_protocol_version,
                       (extract(epoch FROM d.last_handshake_failure_audit_at) * 1000)::bigint
@@ -412,6 +426,7 @@ impl TenantTx {
                 site: convert::id(row.site_id),
                 public_key: convert::bytes32(&row.public_key)?,
                 revoked: row.revoked,
+                agent_removed: row.agent_removed,
                 tenant_archived: row.tenant_archived,
                 last_protocol_version,
                 last_handshake_failure_audit_ms: row
@@ -435,6 +450,7 @@ impl TenantTx {
                       (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS "enrolled_ms!",
                       (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS "last_seen_ms?",
                       (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?",
+                      (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS "agent_removed_ms?",
                       d.enrollment_token_id,
                       d.capabilities::text AS "capabilities_json!",
                       d.reported_policy_sha256,
@@ -447,35 +463,40 @@ impl TenantTx {
         )
         .fetch_optional(&mut *self.tx)
         .await?;
-        row.map(|row| {
-            let summary = summary_from(SummaryRaw {
-                id: row.id,
-                site_id: row.site_id,
-                hostname: row.hostname,
-                os_family: row.os_family,
-                os_version: row.os_version,
-                arch: row.arch,
-                agent_version: row.agent_version,
-                ring: row.ring,
-                connected: row.connected,
-                enrolled_ms: row.enrolled_ms,
-                last_seen_ms: row.last_seen_ms,
-                revoked_ms: row.revoked_ms,
-            })?;
-            let reported_policy_sha256 = row.reported_policy_sha256.as_deref().map(convert::bytes32).transpose()?;
-            let last_protocol_version = row
-                .last_protocol_version
-                .map(|v| u32::try_from(v).map_err(|_| Error::new(ErrorKind::Invalid, "a protocol version is negative")))
-                .transpose()?;
-            Ok(DeviceDetail {
-                summary,
-                enrollment_token: row.enrollment_token_id.map(convert::id),
-                capabilities_json: row.capabilities_json,
-                reported_policy_sha256,
-                last_protocol_version,
-            })
-        })
-        .transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let summary = summary_from(SummaryRaw {
+            id: row.id,
+            site_id: row.site_id,
+            hostname: row.hostname,
+            os_family: row.os_family,
+            os_version: row.os_version,
+            arch: row.arch,
+            agent_version: row.agent_version,
+            ring: row.ring,
+            connected: row.connected,
+            enrolled_ms: row.enrolled_ms,
+            last_seen_ms: row.last_seen_ms,
+            revoked_ms: row.revoked_ms,
+            agent_removed_ms: row.agent_removed_ms,
+        })?;
+        let reported_policy_sha256 = row.reported_policy_sha256.as_deref().map(convert::bytes32).transpose()?;
+        let last_protocol_version = row
+            .last_protocol_version
+            .map(|v| u32::try_from(v).map_err(|_| Error::new(ErrorKind::Invalid, "a protocol version is negative")))
+            .transpose()?;
+        let agent_removal = self.device_uninstall_record(id).await?;
+        let pending_uninstall_request = self.pending_uninstall_request(id).await?;
+        Ok(Some(DeviceDetail {
+            summary,
+            enrollment_token: row.enrollment_token_id.map(convert::id),
+            capabilities_json: row.capabilities_json,
+            reported_policy_sha256,
+            last_protocol_version,
+            agent_removal,
+            pending_uninstall_request,
+        }))
     }
 
     /// Lists up to `limit` (at most 200) devices of this tenant, ordered `(hostname ASC NULLS LAST, id ASC)`
@@ -508,7 +529,8 @@ impl TenantTx {
                           d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS "connected!",
                           (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS "enrolled_ms!",
                           (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS "last_seen_ms?",
-                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?"
+                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?",
+                          (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS "agent_removed_ms?"
                    FROM app.devices AS d
                    CROSS JOIN app.platform_state AS s
                    WHERE d.tenant_id = $1
@@ -548,7 +570,8 @@ impl TenantTx {
                           d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS "connected!",
                           (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS "enrolled_ms!",
                           (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS "last_seen_ms?",
-                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?"
+                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?",
+                          (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS "agent_removed_ms?"
                    FROM app.devices AS d
                    CROSS JOIN app.platform_state AS s
                    WHERE d.tenant_id = $1
@@ -577,7 +600,8 @@ impl TenantTx {
                               d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS "connected!",
                               (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS "enrolled_ms!",
                               (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS "last_seen_ms?",
-                              (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?"
+                              (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?",
+                              (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS "agent_removed_ms?"
                        FROM app.devices AS d
                        CROSS JOIN app.platform_state AS s
                        WHERE d.tenant_id = $1
@@ -604,7 +628,8 @@ impl TenantTx {
                           d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS "connected!",
                           (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS "enrolled_ms!",
                           (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS "last_seen_ms?",
-                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?"
+                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS "revoked_ms?",
+                          (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS "agent_removed_ms?"
                    FROM app.devices AS d
                    CROSS JOIN app.platform_state AS s
                    WHERE d.tenant_id = $1
@@ -648,7 +673,8 @@ impl TenantTx {
                       d.ring,
                       (d.connected AND d.presence_epoch = s.presence_epoch) AS "connected!",
                       (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS "last_seen_ms?",
-                      d.revoked_at IS NOT NULL AS "revoked!"
+                      d.revoked_at IS NOT NULL AS "revoked!",
+                      (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS "agent_removed_ms?"
                FROM app.devices AS d
                JOIN app.tenants AS t ON t.id = d.tenant_id
                CROSS JOIN app.platform_state AS s
@@ -677,6 +703,7 @@ impl TenantTx {
                     connected: row.connected,
                     last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
                     revoked: row.revoked,
+                    agent_removed_ms: row.agent_removed_ms.map(convert::unsigned).transpose()?,
                 })
             })
             .collect()
@@ -794,7 +821,9 @@ impl TenantTx {
             self.held.take(Place::Device, uuid, Hold::Exclusive)?;
         }
         let rows = sqlx::query!(
-            r#"SELECT id, os_family, revoked_at IS NOT NULL AS "revoked!"
+            r#"SELECT id, os_family,
+                      revoked_at IS NOT NULL AS "revoked!",
+                      agent_removed_at IS NOT NULL AS "agent_removed!"
                FROM app.devices
                WHERE tenant_id = $1 AND id = ANY($2)
                ORDER BY id ASC
@@ -810,6 +839,7 @@ impl TenantTx {
                     id: convert::id(row.id),
                     os_family: row.os_family.as_deref().map(parse_os_family).transpose()?,
                     revoked: row.revoked,
+                    agent_removed: row.agent_removed,
                 })
             })
             .collect()
@@ -893,6 +923,28 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?
         .rows_affected();
+
+        // Place 13 (`DeviceUninstallRequest`, MT-140.4): resolve any pending remote uninstall request.
+        self.held.take_batch(Place::DeviceUninstallRequest, Hold::Exclusive)?;
+        sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT r.id
+                 FROM app.device_uninstall_requests AS r
+                 WHERE r.tenant_id = $1 AND r.device_id = $2 AND r.status = 'pending'
+                 ORDER BY r.id
+                 FOR NO KEY UPDATE OF r
+             )
+             UPDATE app.device_uninstall_requests AS r
+             SET status = 'device_revoked',
+                 resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+             FROM targets
+             WHERE r.tenant_id = $1 AND r.id = targets.id",
+            self.tenant,
+            device_uuid,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
 
         // Place 13 (MT-131.4): clear site offline lease -> reset device monitor states -> resolve open device
         // alerts with resolved_reason = 'device_revoked' -> close active site_offline_members for this device.

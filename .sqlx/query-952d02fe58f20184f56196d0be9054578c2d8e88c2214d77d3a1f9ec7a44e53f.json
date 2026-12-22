@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                     SELECT r.id\n                     FROM app.device_uninstall_requests AS r\n                     WHERE r.tenant_id = $1 AND r.device_id = $2 AND r.status = 'pending'\n                     ORDER BY r.id ASC\n                     FOR NO KEY UPDATE OF r\n                 )\n                 UPDATE app.device_uninstall_requests AS r\n                 SET status = 'superseded_local',\n                     resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                 FROM targets\n                 WHERE r.tenant_id = $1 AND r.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "952d02fe58f20184f56196d0be9054578c2d8e88c2214d77d3a1f9ec7a44e53f"
+}

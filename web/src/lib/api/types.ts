@@ -762,7 +762,11 @@ last_seen_ms: number | null,
 /**
  * When the device was revoked, or `null` if active.
  */
-revoked_ms: number | null, };
+revoked_ms: number | null, 
+/**
+ * When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
+ */
+agent_removed_ms?: number, };
 
 export type DeviceInfo = { 
 /**
@@ -828,7 +832,19 @@ reported_policy_sha256: string | null,
 /**
  * Last protocol version the device authenticated with (PR-149), or `null` before its first handshake.
  */
-last_protocol_version: number | null, };
+last_protocol_version: number | null, 
+/**
+ * When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
+ */
+agent_removed_ms?: number, 
+/**
+ * Confirmed uninstall record when this device is `agent_removed`, or `null` (`MT-141.3`).
+ */
+agent_removal?: DeviceUninstallRecord, 
+/**
+ * Pending operator remote uninstall request awaiting confirmation from the agent, or `null` (`MT-141.3`).
+ */
+pending_uninstall_request?: DeviceUninstallRequestInfo, };
 
 export type TenantSummary = { 
 /**
@@ -906,7 +922,11 @@ last_seen_ms: number | null,
 /**
  * Whether the device is revoked.
  */
-revoked: boolean, };
+revoked: boolean, 
+/**
+ * When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
+ */
+agent_removed_ms?: number, };
 
 export type InventorySection = "hardware" | "os" | "network" | "software" | "services" | "accounts" | "readiness";
 
@@ -3764,6 +3784,8 @@ export type AlertActorKind = "system" | "operator" | "device" | "rule";
 
 export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline";
 
+export type AlertKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "duplicate_identity" | "policy_compile_limit" | "device_journal_full" | "job_secret_unreadable" | "agent_removed";
+
 export type AlertStatusCounts = { 
 /**
  * Active, unacknowledged, non-flapping incidents (`effective_status == open`).
@@ -4346,3 +4368,153 @@ deliveries: Array<AlertDeliveryInfo>,
  * `true` when more delivery rows exist beyond the requested `limit`.
  */
 truncated: boolean, };
+
+export type UninstallSource = "local" | "remote_operator";
+
+export type UninstallMechanism = "cli" | "script" | "msi" | "service_command" | "unknown";
+
+export type UninstallRecordActorKind = "operator" | "windows_account" | "unix_user" | "system" | "unknown";
+
+export type DeviceUninstallRequestStatus = "pending" | "confirmed" | "superseded_local" | "device_revoked" | "tenant_archived";
+
+export type UninstallActorInfo = { 
+/**
+ * Actor classification (`operator`, `windows_account`, `unix_user`, `system`, `unknown`).
+ */
+kind: UninstallRecordActorKind, 
+/**
+ * Requesting operator identifier when `kind == "operator"`, or `null`.
+ */
+operator_id: string | null, 
+/**
+ * Requesting operator display name (never email or credentials) when `kind == "operator"`, or `null`.
+ */
+operator_display_name: string | null, 
+/**
+ * Untrusted endpoint account name when `kind` is `windows_account`, `unix_user`, or `system`, or `null`.
+ */
+name: string | null, 
+/**
+ * Untrusted endpoint Windows SID when `kind` is `windows_account` or `system`, or `null`.
+ */
+sid: string | null, };
+
+export type DeviceUninstallRequestInfo = { 
+/**
+ * Request identifier.
+ */
+id: string, 
+/**
+ * Target device identifier.
+ */
+device_id: string, 
+/**
+ * Operator who initiated the request with step-up.
+ */
+requested_by: string, 
+/**
+ * Requesting operator display name (never email), if known.
+ */
+requested_by_display_name: string | null, 
+/**
+ * Current lifecycle state of this request.
+ */
+status: DeviceUninstallRequestStatus, 
+/**
+ * When the request was created, in Unix milliseconds.
+ */
+requested_at_ms: number, 
+/**
+ * When `agent.uninstall` was first dispatched over the device channel, or `null` if not yet dispatched.
+ */
+dispatched_at_ms: number | null, 
+/**
+ * When the request reached a terminal status, or `null` while `pending`.
+ */
+resolved_at_ms: number | null, };
+
+export type DeviceUninstallRequestResponse = { 
+/**
+ * The persisted pending uninstall request.
+ */
+request: DeviceUninstallRequestInfo, 
+/**
+ * `true` when an identical pending request already existed for this device (no duplicate audit entry).
+ */
+already_pending: boolean, 
+/**
+ * `true` when an `agent.uninstall` frame was queued onto the live device channel immediately.
+ */
+dispatched: boolean, 
+/**
+ * Whether the device held a live channel on this server when the request completed.
+ */
+device_connected: boolean, 
+/**
+ * Whether the live channel negotiated `uninstall.v1` (`null` if disconnected or pre-`hello`).
+ */
+agent_supports_uninstall: boolean | null, };
+
+export type DeviceUninstallRecord = { 
+/**
+ * Server-generated history record identifier (`MT-12`).
+ */
+id: string, 
+/**
+ * Agent-supplied `report_id` from `agent.uninstall_report` (`PR-184`).
+ */
+report_id: string, 
+/**
+ * Device's site at confirmation time.
+ */
+site_id: string, 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Device hostname snapshot at confirmation time (untrusted display data), or `null`.
+ */
+device_hostname: string | null, 
+/**
+ * Agent version snapshot at confirmation time (untrusted display data), or `null`.
+ */
+agent_version: string | null, 
+/**
+ * Whether removal was local or operator-initiated.
+ */
+source: UninstallSource, 
+/**
+ * Uninstaller mechanism reported by the endpoint.
+ */
+mechanism: UninstallMechanism, 
+/**
+ * Who removed the agent (server operator for remote, endpoint account or `unknown` for local).
+ */
+actor: UninstallActorInfo, 
+/**
+ * Correlated remote uninstall request identifier when `source == "remote_operator"`, or `null`.
+ */
+uninstall_request_id: string | null, 
+/**
+ * Endpoint collection timestamp in Unix milliseconds (`PR-184`).
+ */
+reported_at_ms: number, 
+/**
+ * Source of `reported_at_ms` (`server_estimate` or `device_wall_clock`).
+ */
+time_source: InventoryTimeSource, 
+/**
+ * Server confirmation timestamp in Unix milliseconds (`PR-185`).
+ */
+confirmed_at_ms: number, };
+
+export type DeviceUninstallHistoryResponse = { 
+/**
+ * Confirmed uninstall records ordered by `(confirmed_at DESC, id DESC)`.
+ */
+items: Array<DeviceUninstallRecord>, 
+/**
+ * Composite `<confirmed_ms>:<id>` cursor for the next page, or `null` on the last page.
+ */
+next_cursor: string | null, };

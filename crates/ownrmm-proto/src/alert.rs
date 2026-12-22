@@ -562,6 +562,120 @@ impl MonitorKind {
     }
 }
 
+/// Complete catalog of built-in `app.alerts.kind` values: the 12 continuous polling monitors of
+/// [`MonitorKind`] (`AL-10`–`AL-17`), the 4 direct operational/security alerts of `AL-18`, and
+/// [`AlertKind::AgentRemoved`] (`AL-42`, `P2.6f`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    /// Low disk free space (`AL-10`).
+    DiskSpace,
+    /// Watched operating system service not running (`AL-11`).
+    ServiceState,
+    /// Windows Event Log rule match (`AL-12`).
+    EventLogMatch,
+    /// Unexpected local administrator (`AL-13`).
+    UnexpectedLocalAdmin,
+    /// Microsoft Defender signature age exceeded (`AL-14.1`, `DF-14`).
+    DefenderSignatureAge,
+    /// Unauthorized Microsoft Defender exclusion (`AL-14.2`, `TM-21`, `DF-34`, `DF-62`).
+    DefenderUnauthorizedExclusion,
+    /// Microsoft Defender setting managed by another authority (`AL-14.3`, `DF-41`, `DF-56`).
+    DefenderManagedElsewhere,
+    /// Microsoft Defender inactive with no other antivirus (`AL-14.4`, `DF-49`, `DF-56`).
+    DefenderOff,
+    /// Microsoft Defender Tamper Protection off (`AL-14.5`, `DF-43`).
+    DefenderTamperProtection,
+    /// Sustained pending reboot (`AL-15`).
+    PendingReboot,
+    /// Missing 2023 Secure Boot UEFI CA certificates (`AL-16`, `IN-11`).
+    #[serde(rename = "secure_boot_2023_missing")]
+    SecureBoot2023Missing,
+    /// Site-grouped loss of device connectivity (`AL-17`).
+    DeviceOffline,
+    /// Two live holders of one enrolled device key (`AL-18`, `PR-51`, `PR-160`).
+    DuplicateIdentity,
+    /// Compiled policy exceeded size or exclusion limit (`AL-18`, `MT-55`, `MT-123`).
+    PolicyCompileLimit,
+    /// Agent offline result spool reached capacity (`AL-18`, `PR-81`).
+    DeviceJournalFull,
+    /// Sealed job secret could not be opened (`AL-18`, `PR-148`).
+    JobSecretUnreadable,
+    /// Confirmed agent uninstall reported over the authenticated device channel (`AL-42`, `P2.6f`).
+    AgentRemoved,
+}
+
+impl AlertKind {
+    /// Canonical `app.alerts.kind` wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DiskSpace => "disk_space",
+            Self::ServiceState => "service_state",
+            Self::EventLogMatch => "event_log_match",
+            Self::UnexpectedLocalAdmin => "unexpected_local_admin",
+            Self::DefenderSignatureAge => "defender_signature_age",
+            Self::DefenderUnauthorizedExclusion => "defender_unauthorized_exclusion",
+            Self::DefenderManagedElsewhere => "defender_managed_elsewhere",
+            Self::DefenderOff => "defender_off",
+            Self::DefenderTamperProtection => "defender_tamper_protection",
+            Self::PendingReboot => "pending_reboot",
+            Self::SecureBoot2023Missing => "secure_boot_2023_missing",
+            Self::DeviceOffline => "device_offline",
+            Self::DuplicateIdentity => "duplicate_identity",
+            Self::PolicyCompileLimit => "policy_compile_limit",
+            Self::DeviceJournalFull => "device_journal_full",
+            Self::JobSecretUnreadable => "job_secret_unreadable",
+            Self::AgentRemoved => "agent_removed",
+        }
+    }
+
+    /// Parses any built-in `app.alerts.kind` string.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "disk_space" => Some(Self::DiskSpace),
+            "service_state" => Some(Self::ServiceState),
+            "event_log_match" => Some(Self::EventLogMatch),
+            "unexpected_local_admin" => Some(Self::UnexpectedLocalAdmin),
+            "defender_signature_age" => Some(Self::DefenderSignatureAge),
+            "defender_unauthorized_exclusion" => Some(Self::DefenderUnauthorizedExclusion),
+            "defender_managed_elsewhere" => Some(Self::DefenderManagedElsewhere),
+            "defender_off" => Some(Self::DefenderOff),
+            "defender_tamper_protection" => Some(Self::DefenderTamperProtection),
+            "pending_reboot" => Some(Self::PendingReboot),
+            "secure_boot_2023_missing" => Some(Self::SecureBoot2023Missing),
+            "device_offline" => Some(Self::DeviceOffline),
+            "duplicate_identity" => Some(Self::DuplicateIdentity),
+            "policy_compile_limit" => Some(Self::PolicyCompileLimit),
+            "device_journal_full" => Some(Self::DeviceJournalFull),
+            "job_secret_unreadable" => Some(Self::JobSecretUnreadable),
+            "agent_removed" => Some(Self::AgentRemoved),
+            _ => None,
+        }
+    }
+}
+
+impl From<MonitorKind> for AlertKind {
+    fn from(kind: MonitorKind) -> Self {
+        match kind {
+            MonitorKind::DiskSpace => Self::DiskSpace,
+            MonitorKind::ServiceState => Self::ServiceState,
+            MonitorKind::EventLogMatch => Self::EventLogMatch,
+            MonitorKind::UnexpectedLocalAdmin => Self::UnexpectedLocalAdmin,
+            MonitorKind::DefenderSignatureAge => Self::DefenderSignatureAge,
+            MonitorKind::DefenderUnauthorizedExclusion => Self::DefenderUnauthorizedExclusion,
+            MonitorKind::DefenderManagedElsewhere => Self::DefenderManagedElsewhere,
+            MonitorKind::DefenderOff => Self::DefenderOff,
+            MonitorKind::DefenderTamperProtection => Self::DefenderTamperProtection,
+            MonitorKind::PendingReboot => Self::PendingReboot,
+            MonitorKind::SecureBoot2023Missing => Self::SecureBoot2023Missing,
+            MonitorKind::DeviceOffline => Self::DeviceOffline,
+        }
+    }
+}
+
 /// Validates an `alerts.kind` string (`^[a-z][a-z0-9_.]{0,63}$`, `MT-133`).
 #[must_use]
 pub fn is_valid_alert_kind(kind: &str) -> bool {

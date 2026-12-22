@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id,\n                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      (revoked_at IS NOT NULL) AS \"revoked!\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND site_id = $2\n               ORDER BY id ASC",
+  "query": "SELECT id,\n                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      (revoked_at IS NOT NULL) AS \"revoked!\",\n                      (agent_removed_at IS NOT NULL) AS \"agent_removed!\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND site_id = $2\n               ORDER BY id ASC",
   "describe": {
     "columns": [
       {
@@ -25,6 +25,12 @@
         "name": "revoked!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "agent_removed!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -36,8 +42,9 @@
     "nullable": [
       false,
       null,
+      null,
       null
     ]
   },
-  "hash": "34b78d85ff32d5f2adf9f1ffb8272f84b18591079ad85088b9f5e4e5c3965367"
+  "hash": "d8f74bf1cac6e0a72acbd2b5a104adfe822e62130a63d7ced678df4f98195920"
 }

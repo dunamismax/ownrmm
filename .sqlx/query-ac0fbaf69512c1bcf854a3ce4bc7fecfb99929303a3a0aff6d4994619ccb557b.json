@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT tenant_id AS \"tenant_id!\", tenant_name AS \"tenant_name!\", device_id AS \"device_id!\",\n                      site_id AS \"site_id!\", hostname, ring AS \"ring!\", connected AS \"connected!\",\n                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms, revoked AS \"revoked!\"\n               FROM app.x_sa_devices($1, $2, $3, $4)",
+  "query": "SELECT tenant_id AS \"tenant_id!\", tenant_name AS \"tenant_name!\", device_id AS \"device_id!\",\n                      site_id AS \"site_id!\", hostname, ring AS \"ring!\", connected AS \"connected!\",\n                      (extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms,\n                      revoked AS \"revoked!\",\n                      (extract(epoch FROM agent_removed_at) * 1000)::bigint AS agent_removed_ms\n               FROM app.x_sa_fleet_devices($1, $2, $3, $4)",
   "describe": {
     "columns": [
       {
@@ -56,6 +56,12 @@
         "name": "revoked!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "agent_removed_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -75,8 +81,9 @@
       null,
       null,
       null,
+      null,
       null
     ]
   },
-  "hash": "643c0d50282e0303d3c61ccf0c2b37220fe8323d24519ca2a2b9a124aacd5540"
+  "hash": "ac0fbaf69512c1bcf854a3ce4bc7fecfb99929303a3a0aff6d4994619ccb557b"
 }

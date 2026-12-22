@@ -430,6 +430,28 @@ fn mt_78_the_web_role_cannot_rewrite_the_audit_log_run_ddl_or_become_the_owner()
         .await;
         assert_eq!(alert_event_grants, 2);
 
+        // MT-20, MT-139: device_uninstall_history is append-only (SELECT, INSERT only; no UPDATE/DELETE/TRUNCATE)
+        // and device_uninstall_requests cannot be deleted or truncated.
+        for statement in [
+            "UPDATE app.device_uninstall_history SET source = 'local'",
+            "DELETE FROM app.device_uninstall_history",
+            "TRUNCATE app.device_uninstall_history",
+            "DELETE FROM app.device_uninstall_requests",
+            "TRUNCATE app.device_uninstall_requests",
+        ] {
+            denied(exec(&mut web, statement).await, statement);
+            denied(super::in_tenant(&mut web, Some(&tenant), statement).await, statement);
+        }
+        let uninstall_history_grants = count(
+            &mut admin,
+            &format!(
+                "SELECT count(*) FROM unnest(ARRAY['SELECT', 'INSERT']) AS p
+                 WHERE has_table_privilege('{name}_web', 'app.device_uninstall_history', p)"
+            ),
+        )
+        .await;
+        assert_eq!(uninstall_history_grants, 2);
+
         // MT-21: no DDL in schema app, of any kind.
         for statement in [
             "CREATE TABLE app.sneaky (id uuid)",

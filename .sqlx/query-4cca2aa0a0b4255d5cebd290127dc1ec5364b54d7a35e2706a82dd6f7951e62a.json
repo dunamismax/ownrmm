@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, os_family, revoked_at IS NOT NULL AS \"revoked!\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND id = ANY($2)\n               ORDER BY id ASC\n               FOR NO KEY UPDATE",
+  "query": "SELECT id, os_family,\n                      revoked_at IS NOT NULL AS \"revoked!\",\n                      agent_removed_at IS NOT NULL AS \"agent_removed!\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND id = ANY($2)\n               ORDER BY id ASC\n               FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -30,6 +30,12 @@
         "name": "revoked!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "agent_removed!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -41,8 +47,9 @@
     "nullable": [
       false,
       true,
+      null,
       null
     ]
   },
-  "hash": "7243e89339dd29382c190244ea5a661985dbfb0d290b985f1c3489f8bddef14a"
+  "hash": "4cca2aa0a0b4255d5cebd290127dc1ec5364b54d7a35e2706a82dd6f7951e62a"
 }

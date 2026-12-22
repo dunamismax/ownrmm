@@ -1054,6 +1054,24 @@ impl TenantTx {
         Ok(row.is_some_and(|r| !r.revoked))
     }
 
+    /// Locks one device row exclusively at place 11 and reports whether it exists and is eligible to claim new
+    /// queued jobs (neither revoked nor confirmed `agent_removed`, `MT-139.1`, `PR-186`).
+    async fn lock_active_unremoved_device(&mut self, device_uuid: Uuid) -> Result<bool, Error> {
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            r#"SELECT revoked_at IS NOT NULL AS "revoked!",
+                      agent_removed_at IS NOT NULL AS "agent_removed!"
+               FROM app.devices
+               WHERE tenant_id = $1 AND id = $2
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(row.is_some_and(|r| !r.revoked && !r.agent_removed))
+    }
+
     /// Locks one job row exclusively at place 12 for a known `device_uuid` (after place 8 and place 11).
     async fn lock_job_for_device(&mut self, device_uuid: Uuid, job_uuid: Uuid) -> Result<Option<LockedJobRow>, Error> {
         self.held.take(Place::Job, job_uuid, Hold::Exclusive)?;
@@ -1324,7 +1342,7 @@ impl TenantTx {
         if limit == 0 {
             return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
         }
-        if !self.lock_active_device(device_uuid).await? {
+        if !self.lock_active_unremoved_device(device_uuid).await? {
             return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
         }
 
@@ -1657,6 +1675,7 @@ impl TenantTx {
                    WHERE j.tenant_id = $1
                      AND t.archived_at IS NULL
                      AND d.revoked_at IS NULL
+                     AND d.agent_removed_at IS NULL
                      AND j.state = 'queued'
                      AND j.cancelled_at IS NULL
                      AND j.expires_at > 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'

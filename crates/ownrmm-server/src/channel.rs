@@ -1798,7 +1798,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
-                        AgentFrame::UpdateStatus(_) => {
+                        // PR-116 / P2.6f Session 2 wires AgentUninstallReport handling.
+                        AgentFrame::UpdateStatus(_) | AgentFrame::AgentUninstallReport(_) => {
                             // PR-116: valid frame type not permitted for this connection yet (no update held).
                             if !send_error_bounded(
                                 ws,

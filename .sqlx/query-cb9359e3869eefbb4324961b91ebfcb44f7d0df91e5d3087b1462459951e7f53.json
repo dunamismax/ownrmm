@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                 SELECT j.id\n                 FROM app.jobs AS j\n                 WHERE j.tenant_id = $1 AND j.device_id = $2\n                   AND j.state IN ('queued', 'sent', 'acknowledged', 'granted', 'running')\n                 ORDER BY j.id ASC\n                 FOR NO KEY UPDATE OF j\n             )\n             UPDATE app.jobs AS j\n             SET state = 'interrupted',\n                 finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 secret_env_sealed = NULL,\n                 secret_key_version = NULL,\n                 lease_until = NULL,\n                 cancel_resolved_at = CASE\n                     WHEN j.cancelled_at IS NOT NULL THEN coalesce(j.cancel_resolved_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')\n                     ELSE NULL\n                 END,\n                 restore_reconcile_needed = false\n             FROM targets\n             WHERE j.tenant_id = $1 AND j.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb9359e3869eefbb4324961b91ebfcb44f7d0df91e5d3087b1462459951e7f53"
+}

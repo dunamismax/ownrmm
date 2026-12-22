@@ -22,6 +22,7 @@ mod platform;
 mod policy;
 mod queue;
 mod recovery;
+mod uninstall;
 mod upgrade;
 
 use ownrmm_proto::encoding::Id;
@@ -47,6 +48,8 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_keys",
     "device_policy_reports",
     "device_tags",
+    "device_uninstall_history",
+    "device_uninstall_requests",
     "devices",
     "enrollment_tokens",
     "job_output",
@@ -113,6 +116,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_sa_defender_compliance_diffs",
     "x_sa_defender_compliance_summary",
     "x_sa_devices",
+    "x_sa_fleet_devices",
     "x_sa_tenants",
 ];
 
@@ -355,6 +359,15 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                   next_attempt_at, created_at, updated_at)
              VALUES ('{alert_delivery}', '{tenant}', '{alert}', '{alert_event}', '{route}', 'pending', 0, 5,
                      now(), now(), now());
+         INSERT INTO app.device_uninstall_requests
+                 (id, tenant_id, device_id, requested_by, status, requested_at, dispatched_at, resolved_at)
+             VALUES ('{uninstall_request}', '{tenant}', '{device}', '{ADMIN}', 'confirmed', now(), now(), now());
+         INSERT INTO app.device_uninstall_history
+                 (id, tenant_id, site_id, device_id, report_id, uninstall_request_id, source, mechanism,
+                  actor_kind, operator_id, reported_at, time_source, confirmed_at)
+             VALUES ('{uninstall_history}', '{tenant}', '{site}', '{device}', '{uninstall_report_id}',
+                     '{uninstall_request}', 'remote_operator', 'service_command', 'operator', '{ADMIN}',
+                     now(), 'server_estimate', now());
          INSERT INTO app.audit_events
                  (id, tenant_id, seq, time_ms, actor_kind, action, detail, prev_hash, entry_hash)
              VALUES (encode(decode(repeat('{n}f', 16), 'hex'), 'hex')::uuid, '{tenant}', 1, 1, 'system', 'fixture',
@@ -390,6 +403,9 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         monitor_state = t(0x1d),
         offline_member = t(0x1f),
         alert_delivery = t(0x20),
+        uninstall_request = t(0x21),
+        uninstall_history = t(0x22),
+        uninstall_report_id = t(0x23),
     );
     must(admin, &sql).await;
 }

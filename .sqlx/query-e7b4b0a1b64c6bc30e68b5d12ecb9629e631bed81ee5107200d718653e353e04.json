@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_uninstall_requests\n             SET dispatched_at = coalesce(dispatched_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')\n             WHERE tenant_id = $1 AND device_id = $2 AND id = $3 AND status = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e7b4b0a1b64c6bc30e68b5d12ecb9629e631bed81ee5107200d718653e353e04"
+}

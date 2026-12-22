@@ -37,6 +37,7 @@ pub mod recovery;
 mod roles;
 mod scope;
 mod tenants;
+mod uninstall;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
@@ -118,6 +119,10 @@ pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,
     Tenant,
+};
+pub use uninstall::{
+    ConfirmUninstallInput, ConfirmUninstallOutcome, RequestUninstallOutcome, UNINSTALL_HISTORY_PAGE,
+    UNINSTALL_HISTORY_PAGE_MAX, UninstallHistoryFilter,
 };
 
 /// The most connections the server's pool may hold: the host gives the web role 12, and the server keeps one

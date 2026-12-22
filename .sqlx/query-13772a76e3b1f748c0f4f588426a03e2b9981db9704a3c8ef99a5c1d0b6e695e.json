@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.site_id, d.hostname, d.os_family, d.os_version, d.arch, d.agent_version,\n                      d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                      (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                      (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      (extract(epoch FROM d.revoked_at) * 1000)::bigint AS \"revoked_ms?\",\n                      d.enrollment_token_id,\n                      d.capabilities::text AS \"capabilities_json!\",\n                      d.reported_policy_sha256,\n                      d.last_protocol_version\n               FROM app.devices AS d\n               CROSS JOIN app.platform_state AS s\n               WHERE d.tenant_id = $1 AND d.id = $2",
+  "query": "SELECT d.id, d.site_id, d.hostname, d.os_family, d.os_version, d.arch, d.agent_version,\n                          d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                          (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                          (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                          (extract(epoch FROM d.revoked_at) * 1000)::bigint AS \"revoked_ms?\",\n                          (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS \"agent_removed_ms?\"\n                   FROM app.devices AS d\n                   CROSS JOIN app.platform_state AS s\n                   WHERE d.tenant_id = $1\n                     AND ($2::uuid IS NULL OR d.site_id = $2)\n                     AND ($3 OR d.revoked_at IS NULL)\n                   ORDER BY d.hostname ASC NULLS LAST, d.id ASC\n                   LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -117,48 +117,17 @@
       },
       {
         "ordinal": 12,
-        "name": "enrollment_token_id",
-        "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "devices",
-            "name": "enrollment_token_id"
-          }
-        }
-      },
-      {
-        "ordinal": 13,
-        "name": "capabilities_json!",
-        "type_info": "Text",
+        "name": "agent_removed_ms?",
+        "type_info": "Int8",
         "origin": "Expression"
-      },
-      {
-        "ordinal": 14,
-        "name": "reported_policy_sha256",
-        "type_info": "Bytea",
-        "origin": {
-          "Table": {
-            "table": "devices",
-            "name": "reported_policy_sha256"
-          }
-        }
-      },
-      {
-        "ordinal": 15,
-        "name": "last_protocol_version",
-        "type_info": "Int4",
-        "origin": {
-          "Table": {
-            "table": "devices",
-            "name": "last_protocol_version"
-          }
-        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Bool",
+        "Int8"
       ]
     },
     "nullable": [
@@ -174,11 +143,8 @@
       null,
       null,
       null,
-      true,
-      null,
-      true,
-      true
+      null
     ]
   },
-  "hash": "90a35db03a6daeaac7e19a3620fe016356f7a435b9bdbb0e9fae9ef406665265"
+  "hash": "13772a76e3b1f748c0f4f588426a03e2b9981db9704a3c8ef99a5c1d0b6e695e"
 }

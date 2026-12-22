@@ -78,6 +78,10 @@ pub(crate) enum Place {
     Device,
     /// 12: a job.
     Job,
+    /// 13: a remote operator uninstall request (`device_uninstall_requests`, MT-95, MT-140).
+    DeviceUninstallRequest,
+    /// 13: an immutable confirmed uninstall history row (`device_uninstall_history`, MT-95, MT-140).
+    DeviceUninstallHistory,
     /// 13: a site of a tenant (MT-105).
     Site,
     /// 13: a tag of a tenant (`tags`, MT-95, MT-119).
@@ -171,6 +175,8 @@ impl Held {
             | Place::GlobalScriptVersion => true,
             Place::EnrollmentToken
             | Place::Job
+            | Place::DeviceUninstallRequest
+            | Place::DeviceUninstallHistory
             | Place::Site
             | Place::Tag
             | Place::DeviceTag

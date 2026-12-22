@@ -303,6 +303,7 @@ impl TenantTx {
                    OR EXISTS (SELECT 1 FROM app.alerts WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.monitor_states WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.site_offline_members WHERE tenant_id = $1 AND site_id = $2)
+                   OR EXISTS (SELECT 1 FROM app.device_uninstall_history WHERE tenant_id = $1 AND site_id = $2)
                ) AS "in_use!""#,
             self.tenant,
             site_uuid,
@@ -491,6 +492,27 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?
         .rows_affected();
+
+        // Place 13 (`DeviceUninstallRequest`, MT-140.4): resolve pending remote uninstall requests for this tenant.
+        self.held.take_batch(Place::DeviceUninstallRequest, Hold::Exclusive)?;
+        sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT r.id
+                 FROM app.device_uninstall_requests AS r
+                 WHERE r.tenant_id = $1 AND r.status = 'pending'
+                 ORDER BY r.id
+                 FOR NO KEY UPDATE OF r
+             )
+             UPDATE app.device_uninstall_requests AS r
+             SET status = 'tenant_archived',
+                 resolved_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             FROM targets
+             WHERE r.tenant_id = $1 AND r.id = targets.id",
+            self.tenant,
+            now,
+        )
+        .execute(&mut *self.tx)
+        .await?;
 
         // Place 13 (MT-131.4): clear site offline leases, monitor stale timers/leases, and alert delivery
         // leases/schedules in strict place-13 sub-order (Site -> MonitorState -> Alert), using FOR NO KEY UPDATE.

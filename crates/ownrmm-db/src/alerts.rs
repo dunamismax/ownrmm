@@ -326,6 +326,8 @@ pub struct SiteOfflineDeviceRow {
     pub last_seen_ms: Option<u64>,
     /// Whether the device is revoked.
     pub revoked: bool,
+    /// Whether the agent's uninstall has been confirmed (`AL-17.1`, `MT-139.1`).
+    pub agent_removed: bool,
 }
 
 /// Input row for [`TenantTx::upsert_site_offline_members`] (`AL-17`).
@@ -1482,7 +1484,8 @@ impl TenantTx {
         let devices = sqlx::query!(
             r#"SELECT id,
                       (extract(epoch FROM last_seen_at) * 1000)::bigint AS "last_seen_ms?",
-                      (revoked_at IS NOT NULL) AS "revoked!"
+                      (revoked_at IS NOT NULL) AS "revoked!",
+                      (agent_removed_at IS NOT NULL) AS "agent_removed!"
                FROM app.devices
                WHERE tenant_id = $1 AND site_id = $2
                ORDER BY id ASC"#,
@@ -1510,6 +1513,7 @@ impl TenantTx {
                     device_id: convert::id(d.id),
                     last_seen_ms: opt_ms(d.last_seen_ms)?,
                     revoked: d.revoked,
+                    agent_removed: d.agent_removed,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;

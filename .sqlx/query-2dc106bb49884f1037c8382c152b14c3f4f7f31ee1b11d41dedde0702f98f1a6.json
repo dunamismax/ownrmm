@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_uninstall_history\n                 (id, tenant_id, site_id, device_id, report_id, uninstall_request_id, source, mechanism,\n                  actor_kind, operator_id, actor_name, actor_sid, device_hostname, agent_version,\n                  reported_at, time_source, confirmed_at)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,\n                     timezone('UTC', 'epoch'::timestamp\n                         + make_interval(days => ($15::bigint / 86400000)::integer)\n                         + ($15::bigint % 86400000) * interval '1 millisecond'),\n                     $16,\n                     'epoch'::timestamptz + $17::bigint * interval '1 millisecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2dc106bb49884f1037c8382c152b14c3f4f7f31ee1b11d41dedde0702f98f1a6"
+}

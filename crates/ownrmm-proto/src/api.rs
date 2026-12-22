@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::alert::{
     ACK_NOTE_MAX_BYTES, AlertActorKind, AlertChannel, AlertCursor, AlertDeliveryStatus, AlertEffectiveStatus,
-    AlertEventKind, AlertResolvedReason, AlertSeverity, AlertState, MonitorKind, SiteOfflineMemberCursor,
+    AlertEventKind, AlertKind, AlertResolvedReason, AlertSeverity, AlertState, MonitorKind, SiteOfflineMemberCursor,
     is_valid_alert_kind, validate_ack_note,
 };
 pub use crate::channel::{Capability, PolicyRefusal, Timezone};
@@ -44,6 +44,9 @@ pub use crate::policy::ExclusionKind;
 pub use crate::policy_report::{
     AntivirusRegistrationState, ComplianceState, DefenderReportObservation, DefenderRunningMode, PolicyOwner,
     RegisteredAntivirus, UnlistedExclusionBucket, UnlistedExclusionEntry,
+};
+pub use crate::uninstall::{
+    DeviceUninstallRequestStatus, UninstallMechanism, UninstallRecordActorKind, UninstallSource,
 };
 
 /// The largest body of a request that signs in, proves a second factor or changes a credential. The server
@@ -1027,6 +1030,10 @@ pub struct DeviceSummary {
     pub last_seen_ms: Option<u64>,
     /// When the device was revoked, or `null` if active.
     pub revoked_ms: Option<u64>,
+    /// When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
+    #[serde(default)]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub agent_removed_ms: Option<u64>,
 }
 
 /// One device in full (`GET /api/v1/tenants/{tenant_id}/devices/{device_id}` and revocation response, MT-102).
@@ -1069,6 +1076,18 @@ pub struct DeviceInfo {
     pub reported_policy_sha256: Option<String>,
     /// Last protocol version the device authenticated with (PR-149), or `null` before its first handshake.
     pub last_protocol_version: Option<u32>,
+    /// When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
+    #[serde(default)]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub agent_removed_ms: Option<u64>,
+    /// Confirmed uninstall record when this device is `agent_removed`, or `null` (`MT-141.3`).
+    #[serde(default)]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub agent_removal: Option<DeviceUninstallRecord>,
+    /// Pending operator remote uninstall request awaiting confirmation from the agent, or `null` (`MT-141.3`).
+    #[serde(default)]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub pending_uninstall_request: Option<DeviceUninstallRequestInfo>,
 }
 
 /// One tenant in a `super_admin`'s list of all tenants (`GET /api/v1/tenants`, MT-44, MT-102).
@@ -1127,6 +1146,121 @@ pub struct FleetDeviceInfo {
     pub last_seen_ms: Option<u64>,
     /// Whether the device is revoked.
     pub revoked: bool,
+    /// When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
+    #[serde(default)]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub agent_removed_ms: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Agent uninstall reporting and history API (MT-141, P2.6f)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Who removed an agent in a confirmed uninstall record (`MT-139.3`, `MT-141.3`).
+///
+/// Endpoint-reported `name` and `sid` are untrusted display data, never markup (`AL-2`, `TM-26`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UninstallActorInfo {
+    /// Actor classification (`operator`, `windows_account`, `unix_user`, `system`, `unknown`).
+    pub kind: UninstallRecordActorKind,
+    /// Requesting operator identifier when `kind == "operator"`, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub operator_id: Option<Id>,
+    /// Requesting operator display name (never email or credentials) when `kind == "operator"`, or `null`.
+    pub operator_display_name: Option<String>,
+    /// Untrusted endpoint account name when `kind` is `windows_account`, `unix_user`, or `system`, or `null`.
+    pub name: Option<String>,
+    /// Untrusted endpoint Windows SID when `kind` is `windows_account` or `system`, or `null`.
+    pub sid: Option<String>,
+}
+
+/// One operator-initiated remote uninstall request (`MT-139.2`, `MT-141.1`, `MT-141.3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceUninstallRequestInfo {
+    /// Request identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Target device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Operator who initiated the request with step-up.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub requested_by: Id,
+    /// Requesting operator display name (never email), if known.
+    pub requested_by_display_name: Option<String>,
+    /// Current lifecycle state of this request.
+    pub status: DeviceUninstallRequestStatus,
+    /// When the request was created, in Unix milliseconds.
+    pub requested_at_ms: u64,
+    /// When `agent.uninstall` was first dispatched over the device channel, or `null` if not yet dispatched.
+    pub dispatched_at_ms: Option<u64>,
+    /// When the request reached a terminal status, or `null` while `pending`.
+    pub resolved_at_ms: Option<u64>,
+}
+
+/// Response of `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall` (`MT-141.1`, `PR-182.4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceUninstallRequestResponse {
+    /// The persisted pending uninstall request.
+    pub request: DeviceUninstallRequestInfo,
+    /// `true` when an identical pending request already existed for this device (no duplicate audit entry).
+    pub already_pending: bool,
+    /// `true` when an `agent.uninstall` frame was queued onto the live device channel immediately.
+    pub dispatched: bool,
+    /// Whether the device held a live channel on this server when the request completed.
+    pub device_connected: bool,
+    /// Whether the live channel negotiated `uninstall.v1` (`null` if disconnected or pre-`hello`).
+    pub agent_supports_uninstall: Option<bool>,
+}
+
+/// One immutable confirmed agent removal record (`MT-139.3`, `MT-141.2`, `MT-141.3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceUninstallRecord {
+    /// Server-generated history record identifier (`MT-12`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// Agent-supplied `report_id` from `agent.uninstall_report` (`PR-184`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub report_id: Id,
+    /// Device's site at confirmation time.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub site_id: Id,
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Device hostname snapshot at confirmation time (untrusted display data), or `null`.
+    pub device_hostname: Option<String>,
+    /// Agent version snapshot at confirmation time (untrusted display data), or `null`.
+    pub agent_version: Option<String>,
+    /// Whether removal was local or operator-initiated.
+    pub source: UninstallSource,
+    /// Uninstaller mechanism reported by the endpoint.
+    pub mechanism: UninstallMechanism,
+    /// Who removed the agent (server operator for remote, endpoint account or `unknown` for local).
+    pub actor: UninstallActorInfo,
+    /// Correlated remote uninstall request identifier when `source == "remote_operator"`, or `null`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub uninstall_request_id: Option<Id>,
+    /// Endpoint collection timestamp in Unix milliseconds (`PR-184`).
+    pub reported_at_ms: u64,
+    /// Source of `reported_at_ms` (`server_estimate` or `device_wall_clock`).
+    pub time_source: InventoryTimeSource,
+    /// Server confirmation timestamp in Unix milliseconds (`PR-185`).
+    pub confirmed_at_ms: u64,
+}
+
+/// Paginated list of confirmed uninstall records (`GET /api/v1/tenants/{tenant_id}/uninstall-history`, `MT-141.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceUninstallHistoryResponse {
+    /// Confirmed uninstall records ordered by `(confirmed_at DESC, id DESC)`.
+    pub items: Vec<DeviceUninstallRecord>,
+    /// Composite `<confirmed_ms>:<id>` cursor for the next page, or `null` on the last page.
+    pub next_cursor: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -4137,6 +4271,7 @@ pub fn typescript() -> String {
         AlertResolvedReason::decl(&config),
         AlertActorKind::decl(&config),
         MonitorKind::decl(&config),
+        AlertKind::decl(&config),
         AlertStatusCounts::decl(&config),
         AlertSummary::decl(&config),
         AlertEventInfo::decl(&config),
@@ -4156,6 +4291,15 @@ pub fn typescript() -> String {
         TestAlertRouteResponse::decl(&config),
         AlertDeliveryInfo::decl(&config),
         AlertDeliveryListResponse::decl(&config),
+        UninstallSource::decl(&config),
+        UninstallMechanism::decl(&config),
+        UninstallRecordActorKind::decl(&config),
+        DeviceUninstallRequestStatus::decl(&config),
+        UninstallActorInfo::decl(&config),
+        DeviceUninstallRequestInfo::decl(&config),
+        DeviceUninstallRequestResponse::decl(&config),
+        DeviceUninstallRecord::decl(&config),
+        DeviceUninstallHistoryResponse::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\

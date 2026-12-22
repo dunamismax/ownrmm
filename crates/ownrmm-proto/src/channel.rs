@@ -16,6 +16,7 @@ use crate::json::{self, MAX_INT, Value};
 use crate::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES, Limits, POLICY_BYTES};
 use crate::policy_report::{POLICY_REPORT_FEATURE, PolicyReport, PolicyReportAck};
 use crate::sign::{Envelope, PublicKey, Purpose, SignatureError, SigningKey};
+use crate::uninstall::{AgentUninstall, AgentUninstallAck, AgentUninstallReport, UNINSTALL_FEATURE};
 
 /// The WebSocket subprotocol of version 1 (PR-42).
 pub const SUBPROTOCOL_V1: &str = "ownrmm.agent.v1";
@@ -546,6 +547,8 @@ impl ErrorFrame {
 
 /// The close codes of PR-118.
 pub mod close {
+    /// Clean terminal channel closure (such as after confirming `agent.uninstall_report`, PR-185).
+    pub const NORMAL: u16 = 1000;
     /// The peer is shutting down.
     pub const GOING_AWAY: u16 = 1001;
     /// The server is restarting.
@@ -595,6 +598,8 @@ pub enum AgentFrame {
     PolicyReport(Box<PolicyReport>),
     /// `event_log.report`, of the feature `event-log.v1` (PR-178).
     EventLogReport(Box<EventLogReport>),
+    /// `agent.uninstall_report`, of the feature `uninstall.v1` (PR-184).
+    AgentUninstallReport(Box<AgentUninstallReport>),
     /// `update.status`.
     UpdateStatus(UpdateStatus),
     /// `error`.
@@ -626,6 +631,10 @@ pub enum ServerFrame {
     PolicyReportAck(PolicyReportAck),
     /// `event_log.report_ack`, of the feature `event-log.v1` (PR-179).
     EventLogReportAck(EventLogReportAck),
+    /// `agent.uninstall`, of the feature `uninstall.v1` (PR-183).
+    AgentUninstall(AgentUninstall),
+    /// `agent.uninstall_ack`, of the feature `uninstall.v1` (PR-185).
+    AgentUninstallAck(AgentUninstallAck),
     /// `update.offer`.
     UpdateOffer(UpdateOffer),
     /// `bye`.
@@ -694,6 +703,7 @@ impl AgentFrame {
             Self::PolicyAck(_) => "policy.ack",
             Self::PolicyReport(_) => "policy.report",
             Self::EventLogReport(_) => "event_log.report",
+            Self::AgentUninstallReport(_) => "agent.uninstall_report",
             Self::UpdateStatus(_) => "update.status",
             Self::Error(_) => "error",
         }
@@ -709,6 +719,7 @@ impl AgentFrame {
             Self::InventoryChunk(_) => Some(INVENTORY_FEATURE),
             Self::PolicyReport(_) => Some(POLICY_REPORT_FEATURE),
             Self::EventLogReport(_) => Some(EVENT_LOG_FEATURE),
+            Self::AgentUninstallReport(_) => Some(UNINSTALL_FEATURE),
             _ => None,
         }
     }
@@ -725,6 +736,7 @@ impl AgentFrame {
             Self::PolicyAck(ack) => ack.validate(),
             Self::PolicyReport(report) => report.validate(),
             Self::EventLogReport(report) => report.validate(),
+            Self::AgentUninstallReport(report) => report.validate(),
             Self::UpdateStatus(status) => text_within(status.reason.as_deref().unwrap_or_default(), 64),
             Self::Error(error) => error.validate(),
         }
@@ -743,6 +755,7 @@ impl AgentFrame {
             Self::PolicyAck(ack) => to_object(ack),
             Self::PolicyReport(report) => report.to_json(),
             Self::EventLogReport(report) => report.to_json(),
+            Self::AgentUninstallReport(report) => report.to_json(),
             Self::UpdateStatus(status) => to_object(status),
             Self::Error(error) => to_object(error),
         }
@@ -771,6 +784,9 @@ impl AgentFrame {
             "policy.ack" => json::from_value(value).map(Self::PolicyAck),
             "policy.report" => PolicyReport::from_value(value).map(|r| Self::PolicyReport(Box::new(r))),
             "event_log.report" => EventLogReport::from_value(value).map(|r| Self::EventLogReport(Box::new(r))),
+            "agent.uninstall_report" => {
+                AgentUninstallReport::from_value(value).map(|r| Self::AgentUninstallReport(Box::new(r)))
+            }
             "update.status" => json::from_value(value).map(Self::UpdateStatus),
             "error" => json::from_value(value).map(Self::Error),
             _ => return None,
@@ -794,6 +810,8 @@ impl ServerFrame {
             Self::PolicySet(_) => "policy.set",
             Self::PolicyReportAck(_) => "policy.report_ack",
             Self::EventLogReportAck(_) => "event_log.report_ack",
+            Self::AgentUninstall(_) => "agent.uninstall",
+            Self::AgentUninstallAck(_) => "agent.uninstall_ack",
             Self::UpdateOffer(_) => "update.offer",
             Self::Bye(_) => "bye",
             Self::Error(_) => "error",
@@ -809,6 +827,7 @@ impl ServerFrame {
             Self::InventoryAck(_) => Some(INVENTORY_FEATURE),
             Self::PolicyReportAck(_) => Some(POLICY_REPORT_FEATURE),
             Self::EventLogReportAck(_) => Some(EVENT_LOG_FEATURE),
+            Self::AgentUninstall(_) | Self::AgentUninstallAck(_) => Some(UNINSTALL_FEATURE),
             _ => None,
         }
     }
@@ -825,6 +844,7 @@ impl ServerFrame {
                 | Self::InventoryAck(_)
                 | Self::PolicyReportAck(_)
                 | Self::EventLogReportAck(_)
+                | Self::AgentUninstallAck(_)
         )
     }
 
@@ -835,6 +855,8 @@ impl ServerFrame {
             Self::PolicySet(policy) => policy.validate(),
             Self::PolicyReportAck(ack) => ack.validate(),
             Self::EventLogReportAck(ack) => ack.validate(),
+            Self::AgentUninstall(cmd) => cmd.validate(),
+            Self::AgentUninstallAck(ack) => ack.validate(),
             Self::Bye(bye) => require(bye.retry_after_s <= 3600),
             Self::Error(error) => error.validate(),
             Self::HeartbeatAck(_)
@@ -859,6 +881,8 @@ impl ServerFrame {
             Self::PolicySet(policy) => to_object(policy),
             Self::PolicyReportAck(ack) => ack.to_json(),
             Self::EventLogReportAck(ack) => ack.to_json(),
+            Self::AgentUninstall(cmd) => cmd.to_json(),
+            Self::AgentUninstallAck(ack) => ack.to_json(),
             Self::UpdateOffer(offer) => to_object(offer),
             Self::Bye(bye) => to_object(bye),
             Self::Error(error) => to_object(error),
@@ -951,6 +975,8 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "policy.set" => json::from_value(head.value).map(ServerFrame::PolicySet),
         "policy.report_ack" => PolicyReportAck::from_value(head.value).map(ServerFrame::PolicyReportAck),
         "event_log.report_ack" => EventLogReportAck::from_value(head.value).map(ServerFrame::EventLogReportAck),
+        "agent.uninstall" => AgentUninstall::from_value(head.value).map(ServerFrame::AgentUninstall),
+        "agent.uninstall_ack" => AgentUninstallAck::from_value(head.value).map(ServerFrame::AgentUninstallAck),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),
         "bye" => json::from_value(head.value).map(ServerFrame::Bye),
         "error" => json::from_value(head.value).map(ServerFrame::Error),

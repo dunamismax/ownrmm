@@ -89,6 +89,7 @@ fn fleet_device_info(row: FleetDevice) -> Result<FleetDeviceInfo, Refusal> {
         connected: row.connected,
         last_seen_ms: row.last_seen_ms,
         revoked: row.revoked,
+        agent_removed_ms: row.agent_removed_ms,
     })
 }
 
