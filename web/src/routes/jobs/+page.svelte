@@ -17,6 +17,8 @@
 		formatDateTime,
 		generateRequestId,
 		interpreterLabel,
+		isAgentRemoved,
+		jobAgentRemovedMessage,
 		jobStateBadge,
 		parseBoundedIntegerInput,
 		shortId,
@@ -202,6 +204,8 @@
 	}
 
 	function toggleAdHocDevice(deviceId: string) {
+		const target = deviceMap[deviceId];
+		if (target && isAgentRemoved(target)) return;
 		if (adHocDeviceIds.includes(deviceId)) {
 			adHocDeviceIds = adHocDeviceIds.filter((id) => id !== deviceId);
 		} else {
@@ -296,8 +300,15 @@
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
-			adHocError =
-				error instanceof ConsoleApiError ? error.message : 'Could not start ad-hoc script run.';
+			if (error instanceof ConsoleApiError && error.status === 409) {
+				adHocError = jobAgentRemovedMessage(error.code) ?? error.message;
+				if (error.code === 'device_agent_removed') {
+					void loadDevices(tenantId);
+				}
+			} else {
+				adHocError =
+					error instanceof ConsoleApiError ? error.message : 'Could not start ad-hoc script run.';
+			}
 		} finally {
 			runningAdHoc = false;
 		}
@@ -387,11 +398,12 @@
 								<div class="device-checklist">
 									{#each activeDevices as dev (dev.id)}
 										{const st = $derived(deviceStatus(dev))}
+										{const removed = $derived(isAgentRemoved(dev))}
 										<label class="check">
 											<input
 												type="checkbox"
-												checked={adHocDeviceIds.includes(dev.id)}
-												disabled={runningAdHoc}
+												checked={!removed && adHocDeviceIds.includes(dev.id)}
+												disabled={runningAdHoc || removed}
 												onchange={() => toggleAdHocDevice(dev.id)}
 											/>
 											<span>{dev.hostname ?? `Unnamed (${shortId(dev.id)})`}</span>
@@ -399,6 +411,9 @@
 										</label>
 									{/each}
 								</div>
+								{#if activeDevices.some((dev) => isAgentRemoved(dev))}
+									<p class="field-hint">Devices marked Agent removed cannot receive new jobs.</p>
+								{/if}
 							{/if}
 						</fieldset>
 

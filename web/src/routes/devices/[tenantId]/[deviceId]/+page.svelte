@@ -48,7 +48,9 @@
 		firmwareLabel,
 		formatDateTime,
 		formatKib,
+		formatUninstallActor,
 		formatUtcDate,
+		isAgentRemoved,
 		joinKindLabel,
 		observationBadge,
 		readinessCheckBadge,
@@ -59,12 +61,18 @@
 		shortId,
 		smartBadge,
 		timeSourceLabel,
-		triStateBadge
+		triStateBadge,
+		uninstallActorKindLabel,
+		uninstallConflictMessage,
+		uninstallMechanismLabel,
+		uninstallRequestSummary,
+		uninstallSourceLabel
 	} from '#lib/console/format.ts';
 	import {
 		canPlaceDevice,
 		canRevokeDevice,
-		canRunLibraryScript
+		canRunLibraryScript,
+		canUninstallAgent
 	} from '#lib/console/permissions.ts';
 	import {
 		compileErrorLabel,
@@ -120,9 +128,11 @@
 	let softwareFilter = $state('');
 	let serviceFilter = $state('');
 
-	// Revoke device confirmation dialog
+	// Revoke device & remote uninstall confirmation dialogs
 	let revokeDialog: HTMLDialogElement | undefined = $state();
 	let revoking = $state(false);
+	let uninstallDialog: HTMLDialogElement | undefined = $state();
+	let uninstalling = $state(false);
 
 	// Section history drawer
 	let historySection = $state<InventorySection | null>(null);
@@ -163,19 +173,39 @@
 	const siteName = $derived(
 		device ? (sites.find((s) => s.id === device?.site_id)?.name ?? shortId(device.site_id)) : '—'
 	);
+	const agentRemoved = $derived(device !== null && isAgentRemoved(device));
+	const pendingUninstall = $derived(
+		device !== null && device.revoked_ms === null && !agentRemoved
+			? (device.pending_uninstall_request ?? null)
+			: null
+	);
 	const allowRevoke = $derived(
 		device !== null &&
 			device.revoked_ms === null &&
 			canRevokeDevice(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
+	const allowUninstall = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			!agentRemoved &&
+			canUninstallAgent(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
 	const allowRunScript = $derived(
 		device !== null &&
 			device.revoked_ms === null &&
+			!agentRemoved &&
+			canRunLibraryScript(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
+	const showDisabledRunScript = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			agentRemoved &&
 			canRunLibraryScript(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
 	const allowPlacement = $derived(
 		device !== null &&
 			device.revoked_ms === null &&
+			!agentRemoved &&
 			canPlaceDevice(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
 	const parsedEffectivePolicy = $derived(
@@ -587,6 +617,41 @@
 		}
 	}
 
+	async function handleConfirmUninstall() {
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (uninstalling || !tenantId || !deviceId) return;
+		uninstallDialog?.close();
+		actionError = null;
+		actionNotice = null;
+		uninstalling = true;
+		try {
+			const response = await consoleStore.api.uninstallDevice(tenantId, deviceId);
+			if (routeTenantId === tenantId && routeDeviceId === deviceId && device !== null) {
+				device = { ...device, pending_uninstall_request: response.request };
+				void pollDeviceStatus(tenantId, deviceId);
+			}
+			actionNotice = uninstallRequestSummary(response);
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (error instanceof ConsoleApiError && error.status === 409) {
+				actionError = uninstallConflictMessage(error.code) ?? error.message;
+				if (routeTenantId === tenantId && routeDeviceId === deviceId) {
+					void pollDeviceStatus(tenantId, deviceId);
+				}
+			} else {
+				actionError =
+					error instanceof ConsoleApiError
+						? error.message
+						: 'Could not request agent uninstallation.';
+			}
+		} finally {
+			uninstalling = false;
+		}
+	}
+
 	async function openHistory(section: InventorySection, after?: string) {
 		const tenantId = routeTenantId;
 		const deviceId = routeDeviceId;
@@ -695,6 +760,10 @@
 							>
 								Run script
 							</a>
+						{:else if showDisabledRunScript}
+							<button type="button" class="button" disabled aria-describedby="agent-removed-notice">
+								Run script
+							</button>
 						{/if}
 						<a href="{resolve('/jobs')}?deviceId={encodeURIComponent(device.id)}" class="button">
 							Device jobs
@@ -711,6 +780,16 @@
 							<input type="checkbox" bind:checked={liveUpdates} />
 							Live status
 						</label>
+						{#if allowUninstall}
+							<button
+								type="button"
+								class="button button-danger"
+								disabled={uninstalling}
+								onclick={() => uninstallDialog?.showModal()}
+							>
+								{uninstalling ? 'Requesting uninstall…' : 'Uninstall agent'}
+							</button>
+						{/if}
 						{#if allowRevoke}
 							<button
 								type="button"
@@ -731,7 +810,42 @@
 					<div class="notice notice-ok" role="status">{actionNotice}</div>
 				{/if}
 
-				{#if !device.connected && device.revoked_ms === null}
+				{#if agentRemoved}
+					<div
+						id="agent-removed-notice"
+						class="notice notice-warn"
+						role="status"
+						data-agent-removed-banner="true"
+					>
+						Agent removed on {formatDateTime(device.agent_removed_ms)}.
+						{#if device.agent_removal}
+							Removed by <strong>{formatUninstallActor(device.agent_removal.actor)}</strong>
+							via
+							{uninstallSourceLabel(device.agent_removal.source).toLowerCase()} ({uninstallMechanismLabel(
+								device.agent_removal.mechanism
+							).toLowerCase()}).
+						{/if}
+						New jobs cannot be queued on this device. Inventory below shows the last state observed before
+						removal.
+					</div>
+				{:else if pendingUninstall}
+					<div class="notice notice-warn" role="status" data-pending-uninstall-banner="true">
+						<strong>Remote uninstall pending.</strong> Requested by
+						<strong>
+							{pendingUninstall.requested_by_display_name ??
+								`Operator (${shortId(pendingUninstall.requested_by)})`}
+						</strong>
+						on {formatDateTime(pendingUninstall.requested_at_ms)}.
+						{#if pendingUninstall.dispatched_at_ms !== null}
+							Dispatched to the agent on {formatDateTime(pendingUninstall.dispatched_at_ms)}.
+						{:else}
+							Waiting for a compatible agent connection to receive the uninstall command.
+						{/if}
+						Device status stays {device.connected ? 'Online' : 'Offline'} until removal is confirmed.
+					</div>
+				{/if}
+
+				{#if !device.connected && device.revoked_ms === null && !agentRemoved}
 					<div class="notice notice-info" role="status">
 						This device is currently offline. Inventory below shows the last state observed before
 						it disconnected (last seen: {formatDateTime(device.last_seen_ms)}).
@@ -788,6 +902,12 @@
 								: ''}
 						</dd>
 					</div>
+					{#if device.agent_removed_ms !== undefined && device.agent_removed_ms !== null}
+						<div class="kv-item">
+							<dt class="kv-label">Agent removed</dt>
+							<dd class="kv-value">{formatDateTime(device.agent_removed_ms)}</dd>
+						</div>
+					{/if}
 					{#if device.revoked_ms !== null}
 						<div class="kv-item">
 							<dt class="kv-label">Revoked</dt>
@@ -801,6 +921,71 @@
 						</div>
 					{/if}
 				</dl>
+
+				{#if device.agent_removal}
+					{const removal = $derived(device.agent_removal)}
+					<div
+						class="subpanel"
+						aria-labelledby="agent-removal-record-heading"
+						data-agent-removal-details="true"
+					>
+						<div class="heading-row">
+							<h2 id="agent-removal-record-heading">Confirmed agent removal</h2>
+							<a
+								href="{resolve('/alerts')}?scope=tenant&device_id={encodeURIComponent(
+									device.id
+								)}&kind=agent_removed"
+								class="button"
+							>
+								View removal alert
+							</a>
+						</div>
+						<dl class="kv-grid">
+							<div class="kv-item">
+								<dt class="kv-label">Removed by</dt>
+								<dd class="kv-value">{formatUninstallActor(removal.actor)}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Actor type</dt>
+								<dd class="kv-value">{uninstallActorKindLabel(removal.actor.kind)}</dd>
+							</div>
+							{#if removal.actor.sid}
+								<div class="kv-item">
+									<dt class="kv-label">Account SID</dt>
+									<dd class="kv-value"><code>{removal.actor.sid}</code></dd>
+								</div>
+							{/if}
+							<div class="kv-item">
+								<dt class="kv-label">Source</dt>
+								<dd class="kv-value">{uninstallSourceLabel(removal.source)}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Mechanism</dt>
+								<dd class="kv-value">{uninstallMechanismLabel(removal.mechanism)}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Confirmed at</dt>
+								<dd class="kv-value">{formatDateTime(removal.confirmed_at_ms)}</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Reported at</dt>
+								<dd class="kv-value">
+									{formatDateTime(removal.reported_at_ms)} ({timeSourceLabel(removal.time_source)})
+								</dd>
+							</div>
+							<div class="kv-item">
+								<dt class="kv-label">Report ID</dt>
+								<dd class="kv-value"><code>{removal.report_id}</code></dd>
+							</div>
+							{#if removal.uninstall_request_id}
+								<div class="kv-item">
+									<dt class="kv-label">Uninstall request ID</dt>
+									<dd class="kv-value"><code>{removal.uninstall_request_id}</code></dd>
+								</div>
+							{/if}
+						</dl>
+					</div>
+				{/if}
 			</section>
 
 			<section class="section-grid" aria-label="Device inventory">
@@ -2066,6 +2251,42 @@
 					{/if}
 				</section>
 			{/if}
+
+			<dialog bind:this={uninstallDialog} class="dialog" aria-labelledby="uninstall-agent-title">
+				<div class="section-grid">
+					<h2 id="uninstall-agent-title">Uninstall agent</h2>
+					<p>
+						Request remote agent uninstallation on
+						<strong>{device.hostname ?? shortId(device.id)}</strong>. Fresh second-factor
+						verification is required.
+					</p>
+					{#if pendingUninstall}
+						<p class="text-muted">
+							An uninstall request is already pending for this device. Confirming will re-send the
+							command if the agent is connected without creating a duplicate request.
+						</p>
+					{:else}
+						<p class="text-muted">
+							If the agent is connected, it will report removal and uninstall itself. If offline,
+							the request stays queued until it reconnects. Device status changes to Agent removed
+							only after the agent confirms removal.
+						</p>
+					{/if}
+					<div class="row-actions">
+						<button type="button" class="button" onclick={() => uninstallDialog?.close()}>
+							Cancel
+						</button>
+						<button
+							type="button"
+							class="button button-danger"
+							disabled={uninstalling}
+							onclick={handleConfirmUninstall}
+						>
+							Confirm uninstall
+						</button>
+					</div>
+				</div>
+			</dialog>
 
 			<dialog bind:this={revokeDialog} class="dialog" aria-labelledby="revoke-device-title">
 				<div class="section-grid">

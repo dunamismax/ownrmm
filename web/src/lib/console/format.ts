@@ -6,6 +6,8 @@ import type {
 	BitLockerLockStatus,
 	BitLockerProtectionStatus,
 	DeviceRing,
+	DeviceUninstallRequestResponse,
+	DeviceUninstallRequestStatus,
 	EnrollmentTokenInfo,
 	EsuStatus,
 	FirmwareKind,
@@ -21,7 +23,11 @@ import type {
 	ServiceStartType,
 	ServiceState,
 	SmartStatus,
-	TriState
+	TriState,
+	UninstallActorInfo,
+	UninstallMechanism,
+	UninstallRecordActorKind,
+	UninstallSource
 } from '#lib/api/types.ts';
 
 export type BadgeTone = 'ok' | 'warn' | 'critical' | 'info' | 'neutral';
@@ -70,18 +76,142 @@ export function shortId(id: string): string {
 	return id.length > 8 ? id.slice(0, 8) : id;
 }
 
+export function isAgentRemoved(device: { agent_removed_ms?: number | null }): boolean {
+	return device.agent_removed_ms !== undefined && device.agent_removed_ms !== null;
+}
+
 export function deviceStatus(device: {
 	connected: boolean;
 	revoked?: boolean;
 	revoked_ms?: number | null;
+	agent_removed_ms?: number | null;
 }): { label: string; tone: BadgeTone } {
 	if (device.revoked === true || (device.revoked_ms !== undefined && device.revoked_ms !== null)) {
 		return { label: 'Revoked', tone: 'critical' };
+	}
+	if (isAgentRemoved(device)) {
+		return { label: 'Agent removed', tone: 'warn' };
 	}
 	if (device.connected) {
 		return { label: 'Online', tone: 'ok' };
 	}
 	return { label: 'Offline', tone: 'neutral' };
+}
+
+export function uninstallSourceLabel(source: UninstallSource): string {
+	switch (source) {
+		case 'local':
+			return 'Local uninstall';
+		case 'remote_operator':
+			return 'Remote operator';
+	}
+}
+
+export function uninstallMechanismLabel(mechanism: UninstallMechanism): string {
+	switch (mechanism) {
+		case 'cli':
+			return 'Command line';
+		case 'script':
+			return 'Uninstall script';
+		case 'msi':
+			return 'Windows Installer (MSI)';
+		case 'service_command':
+			return 'Remote service command';
+		case 'unknown':
+			return 'Unknown';
+	}
+}
+
+export function uninstallActorKindLabel(kind: UninstallRecordActorKind): string {
+	switch (kind) {
+		case 'operator':
+			return 'Operator';
+		case 'windows_account':
+			return 'Windows account';
+		case 'unix_user':
+			return 'Unix user';
+		case 'system':
+			return 'System';
+		case 'unknown':
+			return 'Unknown';
+	}
+}
+
+export function formatUninstallActor(actor: UninstallActorInfo | null | undefined): string {
+	if (!actor) return 'Unknown';
+	switch (actor.kind) {
+		case 'operator': {
+			const display = actor.operator_display_name?.trim();
+			if (display) return display;
+			if (actor.operator_id) return `Operator (${shortId(actor.operator_id)})`;
+			return 'Unknown';
+		}
+		case 'windows_account':
+		case 'unix_user': {
+			const name = actor.name?.trim();
+			return name ? name : 'Unknown';
+		}
+		case 'system': {
+			const name = actor.name?.trim();
+			return name ? name : 'System';
+		}
+		case 'unknown':
+			return 'Unknown';
+	}
+}
+
+export function uninstallRequestStatusLabel(status: DeviceUninstallRequestStatus): string {
+	switch (status) {
+		case 'pending':
+			return 'Pending confirmation';
+		case 'confirmed':
+			return 'Confirmed';
+		case 'superseded_local':
+			return 'Superseded by local uninstall';
+		case 'device_revoked':
+			return 'Device revoked';
+		case 'tenant_archived':
+			return 'Tenant archived';
+	}
+}
+
+export function uninstallConflictMessage(code: string): string | null {
+	switch (code) {
+		case 'device_already_removed':
+			return 'This device has already reported that its agent was removed.';
+		case 'device_revoked':
+			return 'This device is revoked and cannot receive an uninstall request.';
+		case 'conflict':
+			return 'This tenant is archived and read-only; uninstall requests cannot be created.';
+		default:
+			return null;
+	}
+}
+
+export function uninstallRequestSummary(response: DeviceUninstallRequestResponse): string {
+	if (response.already_pending) {
+		if (response.dispatched) {
+			return 'An uninstall request was already pending and has been sent again to the connected agent. Status will change to Agent removed once removal is confirmed.';
+		}
+		if (response.device_connected && response.agent_supports_uninstall === false) {
+			return 'An uninstall request is already pending. The connected agent version does not support remote uninstall commands.';
+		}
+		return 'An uninstall request is already pending for this device. It will be sent when a compatible agent connects.';
+	}
+	if (response.dispatched) {
+		return 'Remote uninstall requested and sent to the connected agent. Status will change to Agent removed once removal is confirmed.';
+	}
+	if (response.device_connected && response.agent_supports_uninstall === false) {
+		return 'Remote uninstall request saved, but the connected agent version does not support remote uninstall commands.';
+	}
+	return 'Remote uninstall request queued. It will be sent when a compatible agent connects, and the device remains offline until removal is confirmed.';
+}
+
+export function jobAgentRemovedMessage(code: string): string | null {
+	if (code === 'device_agent_removed') {
+		return 'Cannot queue a job because the agent has been removed from one or more selected devices.';
+	}
+	return null;
 }
 
 export function tokenStatus(

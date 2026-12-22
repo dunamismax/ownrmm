@@ -276,4 +276,56 @@ describe('alert formatting, filtering, and validation helpers (AL-1 to AL-20)', 
 		expect(entries[2]?.monospace).toBe(true);
 		expect(entries[3]?.value).toBe('3 min');
 	});
+
+	it('includes agent_removed in ALERT_KINDS and formats AL-42 detail fields cleanly as plain text (P2.6f, AL-42)', () => {
+		expect(ALERT_KINDS.some((k) => k.kind === 'agent_removed')).toBe(true);
+		expect(alertKindLabel('agent_removed')).toBe('Agent removed');
+
+		const localEntries = formatDetailEntries({
+			source: 'local',
+			mechanism: 'script',
+			actor_kind: 'windows_account',
+			actor_name: 'LAB\\<img src=x onerror=alert(1)>',
+			actor_sid: 'S-1-5-21-1001',
+			report_id: '11111111-1111-4111-8111-111111111111',
+			reported_at_ms: 1_800_000_000_000,
+			confirmed_at_ms: 1_800_000_001_000,
+			time_source: 'server_estimate'
+		});
+		const byKey = new Map(localEntries.map((entry) => [entry.key, entry]));
+		expect(byKey.get('source')?.label).toBe('Removal source');
+		expect(byKey.get('source')?.value).toBe('Local uninstall');
+		expect(byKey.get('mechanism')?.label).toBe('Uninstall mechanism');
+		expect(byKey.get('mechanism')?.value).toBe('Uninstall script');
+		expect(byKey.get('actor_kind')?.value).toBe('Windows account');
+		expect(byKey.get('actor_name')?.value).toBe('LAB\\<img src=x onerror=alert(1)>');
+		expect(byKey.get('actor_sid')?.monospace).toBe(true);
+		expect(byKey.get('report_id')?.monospace).toBe(true);
+		expect(byKey.get('time_source')?.value).toBe('Server-estimated time');
+
+		const remoteEntries = formatDetailEntries({
+			source: 'remote_operator',
+			mechanism: 'service_command',
+			actor_kind: 'operator',
+			operator_id: '22222222-2222-4222-8222-222222222222',
+			uninstall_request_id: '33333333-3333-4333-8333-333333333333',
+			report_id: '44444444-4444-4444-8444-444444444444',
+			reported_at_ms: 1_800_000_000_000,
+			confirmed_at_ms: 1_800_000_001_000,
+			time_source: 'device_wall_clock'
+		});
+		const remoteByKey = new Map(remoteEntries.map((entry) => [entry.key, entry]));
+		expect(remoteByKey.get('source')?.value).toBe('Remote operator');
+		expect(remoteByKey.get('mechanism')?.value).toBe('Remote service command');
+		expect(remoteByKey.get('actor_kind')?.value).toBe('Operator');
+		expect(remoteByKey.get('operator_id')?.monospace).toBe(true);
+		expect(remoteByKey.get('uninstall_request_id')?.monospace).toBe(true);
+		expect(remoteByKey.get('time_source')?.value).toBe('Device clock');
+
+		// Zero internal rule IDs in formatted labels or values.
+		for (const entry of [...localEntries, ...remoteEntries]) {
+			expect(entry.label).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+		}
+	});
 });

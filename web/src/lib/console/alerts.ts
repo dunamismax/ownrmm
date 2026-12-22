@@ -99,8 +99,9 @@ export type AlertKindOption = {
 	label: string;
 };
 
-/** Built-in monitor kinds (AL-10 to AL-17) and direct security/operational kinds (AL-18). */
+/** Built-in monitor kinds (AL-10 to AL-17), direct kinds (AL-18), and agent removal (AL-42). */
 export const ALERT_KINDS: readonly AlertKindOption[] = [
+	{ kind: 'agent_removed', label: 'Agent removed' },
 	{ kind: 'device_offline', label: 'Device offline (site)' },
 	{ kind: 'disk_space', label: 'Disk space' },
 	{ kind: 'service_state', label: 'Service state' },
@@ -121,7 +122,6 @@ export const ALERT_KINDS: readonly AlertKindOption[] = [
 
 const KIND_LABELS = new Map<string, string>([
 	...ALERT_KINDS.map((entry): [string, string] => [entry.kind, entry.label]),
-	['agent_removed', 'Agent removed'],
 	['unapproved_remote_access', 'Unapproved remote access']
 ]);
 
@@ -316,7 +316,18 @@ const DETAIL_LABELS: Record<string, string> = {
 	total_unexpected_count: 'Unexpected accounts',
 	exclusion_kind: 'Exclusion kind',
 	total_count: 'Total count',
-	owners_digest: 'Owners digest'
+	owners_digest: 'Owners digest',
+	source: 'Removal source',
+	mechanism: 'Uninstall mechanism',
+	actor_kind: 'Removed by (type)',
+	actor_name: 'Removed by',
+	actor_sid: 'Account SID',
+	operator_id: 'Requesting operator ID',
+	uninstall_request_id: 'Uninstall request ID',
+	report_id: 'Report ID',
+	reported_at_ms: 'Reported at',
+	confirmed_at_ms: 'Confirmed at',
+	time_source: 'Time source'
 };
 
 const MONOSPACE_KEYS = new Set([
@@ -329,7 +340,11 @@ const MONOSPACE_KEYS = new Set([
 	'rule_key',
 	'dedup_key',
 	'event_id',
-	'policy_sha256'
+	'policy_sha256',
+	'actor_sid',
+	'operator_id',
+	'uninstall_request_id',
+	'report_id'
 ]);
 
 export function formatDurationMs(ms: number): string {
@@ -361,6 +376,28 @@ export function formatDetailValue(key: string, value: unknown): string {
 	if (typeof value === 'string') {
 		if (key === 'observation' && value === 'loss_of_connectivity') {
 			return 'Loss of connectivity (observed)';
+		}
+		if (key === 'source') {
+			if (value === 'local') return 'Local uninstall';
+			if (value === 'remote_operator') return 'Remote operator';
+		}
+		if (key === 'mechanism') {
+			if (value === 'cli') return 'Command line';
+			if (value === 'script') return 'Uninstall script';
+			if (value === 'msi') return 'Windows Installer (MSI)';
+			if (value === 'service_command') return 'Remote service command';
+			if (value === 'unknown') return 'Unknown';
+		}
+		if (key === 'actor_kind') {
+			if (value === 'operator') return 'Operator';
+			if (value === 'windows_account') return 'Windows account';
+			if (value === 'unix_user') return 'Unix user';
+			if (value === 'system') return 'System';
+			if (value === 'unknown') return 'Unknown';
+		}
+		if (key === 'time_source') {
+			if (value === 'server_estimate') return 'Server-estimated time';
+			if (value === 'device_wall_clock') return 'Device clock';
 		}
 		return value === '' ? '""' : value;
 	}

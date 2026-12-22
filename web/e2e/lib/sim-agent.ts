@@ -398,6 +398,42 @@ export class SimulatedAgent {
 		);
 	}
 
+	async sendUninstallReport(report: {
+		reportId?: string;
+		source: 'local' | 'remote_operator';
+		requestId?: string | null;
+		mechanism: 'cli' | 'script' | 'msi' | 'service_command' | 'unknown';
+		actor: {
+			kind: 'windows_account' | 'unix_user' | 'system' | 'unknown';
+			name?: string;
+			sid?: string;
+		};
+		collectedAtMs?: number;
+		timeSource?: 'server_estimate' | 'device_wall_clock';
+	}): Promise<Record<string, unknown>> {
+		this.#seq += 1;
+		const reqSeq = this.#seq;
+		const actor: Record<string, string> = { kind: report.actor.kind };
+		if (report.actor.name !== undefined) actor.name = report.actor.name;
+		if (report.actor.sid !== undefined) actor.sid = report.actor.sid;
+
+		const frame: Record<string, unknown> = {
+			t: 'agent.uninstall_report',
+			seq: reqSeq,
+			report_id: report.reportId ?? randomUUID(),
+			source: report.source,
+			mechanism: report.mechanism,
+			actor,
+			collected_at_ms: report.collectedAtMs ?? Date.now(),
+			time_source: report.timeSource ?? 'server_estimate'
+		};
+		if (report.requestId !== undefined && report.requestId !== null) {
+			frame.request_id = report.requestId;
+		}
+		this.#sendText(JSON.stringify(frame));
+		return await this.waitForFrame((f) => f.t === 'agent.uninstall_ack' && f.re === reqSeq);
+	}
+
 	async sendPolicyReport(report: {
 		sequence: number;
 		policy_sha256: string | null;

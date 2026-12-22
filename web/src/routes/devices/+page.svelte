@@ -1,23 +1,37 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
-	import type { DeviceSummary, FleetDeviceInfo, SiteInfo } from '#lib/api/types.ts';
+	import type {
+		DeviceSummary,
+		DeviceUninstallRecord,
+		FleetDeviceInfo,
+		SiteInfo,
+		UninstallSource
+	} from '#lib/api/types.ts';
 	import { ConsoleApiError, RequestCancelledError } from '#lib/console/api.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import {
 		badgeClass,
 		deviceStatus,
 		formatDateTime,
+		formatUninstallActor,
+		isAgentRemoved,
 		ringLabel,
-		shortId
+		shortId,
+		uninstallActorKindLabel,
+		uninstallMechanismLabel,
+		uninstallSourceLabel
 	} from '#lib/console/format.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
 	const LIVE_POLL_MS = 2_500;
+	const UNINSTALL_HISTORY_PAGE_LIMIT = 50;
+
+	type DeviceScope = 'tenant' | 'fleet' | 'uninstall-history';
 
 	let ready = $state(false);
-	let scope = $state<'tenant' | 'fleet'>('tenant');
+	let scope = $state<DeviceScope>('tenant');
 	let initialSiteParam = $state<string>('');
 	let siteFilter = $state<string>('');
 	let includeRevoked = $state(false);
@@ -32,28 +46,49 @@
 	let fleetDevices = $state<FleetDeviceInfo[]>([]);
 	let fleetNextCursor = $state<string | null>(null);
 
+	// Tenant confirmed uninstall history (loaded lazily when the Uninstall history tab opens)
+	let uninstallHistory = $state<DeviceUninstallRecord[]>([]);
+	let uninstallHistoryNextCursor = $state<string | null>(null);
+	let historySiteFilter = $state<string>('');
+	let historySourceFilter = $state<UninstallSource | ''>('');
+	let loadingHistory = $state(false);
+	let historyError = $state<string | null>(null);
+
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
 	let lastUpdatedAt = $state<string | null>(null);
 
 	let loadSeq = 0;
 	let sitesSeq = 0;
+	let historySeq = 0;
 
 	const session = $derived(consoleStore.session);
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
-	const effectiveScope = $derived<'tenant' | 'fleet'>(
-		scope === 'tenant' && selectedTenantId !== null ? 'tenant' : 'fleet'
-	);
+	const effectiveScope = $derived<DeviceScope>(selectedTenantId !== null ? scope : 'fleet');
 	const siteNameById = $derived(new Map(sites.map((site) => [site.id, site.name])));
 
 	const onlineCount = $derived(
 		effectiveScope === 'tenant'
-			? tenantDevices.filter((d) => d.connected && d.revoked_ms === null).length
-			: fleetDevices.filter((d) => d.connected && !d.revoked).length
+			? tenantDevices.filter((d) => d.connected && d.revoked_ms === null && !isAgentRemoved(d))
+					.length
+			: fleetDevices.filter((d) => d.connected && !d.revoked && !isAgentRemoved(d)).length
+	);
+	const agentRemovedCount = $derived(
+		effectiveScope === 'tenant'
+			? tenantDevices.filter((d) => d.revoked_ms === null && isAgentRemoved(d)).length
+			: fleetDevices.filter((d) => !d.revoked && isAgentRemoved(d)).length
 	);
 	const totalLoadedCount = $derived(
 		effectiveScope === 'tenant' ? tenantDevices.length : fleetDevices.length
 	);
+	const deviceSummaryText = $derived.by(() => {
+		const parts = [`${onlineCount} online`];
+		if (agentRemovedCount > 0) {
+			parts.push(`${agentRemovedCount} agent removed`);
+		}
+		const base = `${parts.join(' · ')} of ${totalLoadedCount} shown`;
+		return lastUpdatedAt ? `${base} · Updated ${lastUpdatedAt}` : base;
+	});
 
 	onMount(() => {
 		ready = true;
@@ -66,6 +101,8 @@
 		const viewFromUrl = params.get('view');
 		if (viewFromUrl === 'fleet') {
 			scope = 'fleet';
+		} else if (viewFromUrl === 'uninstall-history') {
+			scope = 'uninstall-history';
 		}
 		void consoleStore.ensureLoaded({ forceCheck: true });
 	});
@@ -75,12 +112,19 @@
 		if (consoleStore.status !== 'signed_in') {
 			sitesSeq += 1;
 			loadSeq += 1;
+			historySeq += 1;
 			sites = [];
 			siteFilter = '';
 			tenantDevices = [];
 			tenantNextCursor = null;
 			fleetDevices = [];
 			fleetNextCursor = null;
+			uninstallHistory = [];
+			uninstallHistoryNextCursor = null;
+			historySiteFilter = '';
+			historySourceFilter = '';
+			loadingHistory = false;
+			historyError = null;
 			loading = false;
 			errorMessage = null;
 			lastUpdatedAt = null;
@@ -91,6 +135,11 @@
 		sites = [];
 		tenantDevices = [];
 		tenantNextCursor = null;
+		uninstallHistory = [];
+		uninstallHistoryNextCursor = null;
+		historySiteFilter = '';
+		historySourceFilter = '';
+		historyError = null;
 		errorMessage = null;
 		if (initialSiteParam === '') {
 			siteFilter = '';
@@ -119,17 +168,35 @@
 			tenantDevices = [];
 			tenantNextCursor = null;
 			void loadTenantDevicesPage(tenantId, siteId, revoked, undefined, false);
-		} else {
+		} else if (activeScope === 'fleet') {
 			fleetDevices = [];
 			fleetNextCursor = null;
 			void loadFleetDevicesPage(revoked, undefined, false);
 		}
 	});
 
+	// Lazily load confirmed uninstall history only when the Uninstall history tab is active.
+	$effect(() => {
+		if (consoleStore.status !== 'signed_in') return;
+		if (effectiveScope !== 'uninstall-history') return;
+		const tenantId = selectedTenantId;
+		const siteId = historySiteFilter;
+		const source = historySourceFilter;
+		if (!tenantId) {
+			uninstallHistory = [];
+			uninstallHistoryNextCursor = null;
+			return;
+		}
+		uninstallHistory = [];
+		uninstallHistoryNextCursor = null;
+		void loadUninstallHistoryPage(tenantId, siteId, source, undefined);
+	});
+
 	// Live presence polling: strictly read-only GET (never renews session, Q-45), paused when hidden.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in' || !liveUpdates) return;
 		const activeScope = effectiveScope;
+		if (activeScope === 'uninstall-history') return;
 		const tenantId = selectedTenantId;
 		const siteId = siteFilter;
 		const revoked = includeRevoked;
@@ -263,9 +330,66 @@
 		}
 	}
 
+	async function loadUninstallHistoryPage(
+		tenantId: string,
+		siteId: string,
+		source: UninstallSource | '',
+		after: string | undefined
+	) {
+		const seq = ++historySeq;
+		loadingHistory = true;
+		historyError = null;
+		try {
+			const page = await consoleStore.api.listUninstallHistory(tenantId, {
+				siteId: siteId !== '' ? siteId : undefined,
+				source: source !== '' ? source : undefined,
+				after,
+				limit: UNINSTALL_HISTORY_PAGE_LIMIT
+			});
+			if (
+				seq !== historySeq ||
+				effectiveScope !== 'uninstall-history' ||
+				consoleStore.selectedTenantId !== tenantId ||
+				historySiteFilter !== siteId ||
+				historySourceFilter !== source
+			) {
+				return;
+			}
+			if (after) {
+				const seen = new Set(uninstallHistory.map((item) => item.id));
+				uninstallHistory = [
+					...uninstallHistory,
+					...page.items.filter((item) => !seen.has(item.id))
+				];
+			} else {
+				uninstallHistory = page.items;
+			}
+			uninstallHistoryNextCursor = page.next_cursor;
+		} catch (error) {
+			if (error instanceof RequestCancelledError) return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (seq !== historySeq || consoleStore.selectedTenantId !== tenantId) return;
+			historyError =
+				error instanceof ConsoleApiError
+					? error.message
+					: 'Could not load confirmed uninstall history.';
+		} finally {
+			if (seq === historySeq) {
+				loadingHistory = false;
+			}
+		}
+	}
+
 	function handleManualRefresh() {
 		if (effectiveScope === 'tenant' && selectedTenantId) {
 			void loadTenantDevicesPage(selectedTenantId, siteFilter, includeRevoked, undefined, false);
+		} else if (effectiveScope === 'uninstall-history' && selectedTenantId) {
+			void loadUninstallHistoryPage(
+				selectedTenantId,
+				historySiteFilter,
+				historySourceFilter,
+				undefined
+			);
 		} else {
 			void loadFleetDevicesPage(includeRevoked, undefined, false);
 		}
@@ -273,24 +397,20 @@
 
 	function handleScopeTabKeydown(event: KeyboardEvent) {
 		if (selectedTenantId === null) return;
-		if (
-			event.key === 'ArrowRight' ||
-			event.key === 'ArrowLeft' ||
-			event.key === 'Home' ||
-			event.key === 'End'
-		) {
-			event.preventDefault();
-			const next: 'tenant' | 'fleet' =
-				event.key === 'Home'
-					? 'tenant'
-					: event.key === 'End'
-						? 'fleet'
-						: effectiveScope === 'tenant'
-							? 'fleet'
-							: 'tenant';
-			scope = next;
-			document.getElementById(`devices-tab-${next}`)?.focus();
-		}
+		const order: readonly DeviceScope[] = ['tenant', 'fleet', 'uninstall-history'];
+		const currentIndex = order.indexOf(effectiveScope);
+		let nextIndex: number | null = null;
+		if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % order.length;
+		else if (event.key === 'ArrowLeft')
+			nextIndex = (currentIndex - 1 + order.length) % order.length;
+		else if (event.key === 'Home') nextIndex = 0;
+		else if (event.key === 'End') nextIndex = order.length - 1;
+		if (nextIndex === null) return;
+		event.preventDefault();
+		const next = order[nextIndex];
+		if (!next) return;
+		scope = next;
+		document.getElementById(`devices-tab-${next}`)?.focus();
 	}
 </script>
 
@@ -308,13 +428,20 @@
 				</p>
 			</div>
 			<div class="row-actions">
-				<button type="button" class="button" disabled={loading} onclick={handleManualRefresh}>
+				<button
+					type="button"
+					class="button"
+					disabled={effectiveScope === 'uninstall-history' ? loadingHistory : loading}
+					onclick={handleManualRefresh}
+				>
 					Refresh
 				</button>
-				<label class="check">
-					<input type="checkbox" bind:checked={liveUpdates} />
-					Live status updates
-				</label>
+				{#if effectiveScope !== 'uninstall-history'}
+					<label class="check">
+						<input type="checkbox" bind:checked={liveUpdates} />
+						Live status updates
+					</label>
+				{/if}
 			</div>
 		</div>
 
@@ -351,38 +478,55 @@
 			>
 				All tenants (Fleet)
 			</button>
+			{#if selectedTenantId !== null}
+				<button
+					id="devices-tab-uninstall-history"
+					type="button"
+					class="tab"
+					role="tab"
+					aria-selected={effectiveScope === 'uninstall-history'}
+					aria-controls="devices-tabpanel-uninstall-history"
+					tabindex={effectiveScope === 'uninstall-history' ? 0 : -1}
+					onclick={() => {
+						scope = 'uninstall-history';
+					}}
+					onkeydown={handleScopeTabKeydown}
+				>
+					Uninstall history
+				</button>
+			{/if}
 		</div>
 
-		<section class="panel section-grid" aria-labelledby="device-filters-heading">
-			<h2 id="device-filters-heading" class="sr-only">Device filters</h2>
-			<div class="filter-bar">
-				{#if effectiveScope === 'tenant'}
-					<div class="field">
-						<label for="devices-site-filter">Site</label>
-						<select id="devices-site-filter" bind:value={siteFilter}>
-							<option value="">All sites</option>
-							{#each sites as site (site.id)}
-								<option value={site.id}>{site.name}</option>
-							{/each}
-						</select>
-					</div>
-				{/if}
+		{#if effectiveScope !== 'uninstall-history'}
+			<section class="panel section-grid" aria-labelledby="device-filters-heading">
+				<h2 id="device-filters-heading" class="sr-only">Device filters</h2>
+				<div class="filter-bar">
+					{#if effectiveScope === 'tenant'}
+						<div class="field">
+							<label for="devices-site-filter">Site</label>
+							<select id="devices-site-filter" bind:value={siteFilter}>
+								<option value="">All sites</option>
+								{#each sites as site (site.id)}
+									<option value={site.id}>{site.name}</option>
+								{/each}
+							</select>
+						</div>
+					{/if}
 
-				<label class="check">
-					<input type="checkbox" bind:checked={includeRevoked} />
-					Include revoked devices
-				</label>
+					<label class="check">
+						<input type="checkbox" bind:checked={includeRevoked} />
+						Include revoked devices
+					</label>
 
-				<p class="field-hint status-summary" role="status">
-					{onlineCount} online of {totalLoadedCount} shown{lastUpdatedAt
-						? ` · Updated ${lastUpdatedAt}`
-						: ''}
-				</p>
-			</div>
-		</section>
+					<p class="field-hint status-summary" role="status">
+						{deviceSummaryText}
+					</p>
+				</div>
+			</section>
 
-		{#if errorMessage}
-			<div class="notice notice-critical" role="alert">{errorMessage}</div>
+			{#if errorMessage}
+				<div class="notice notice-critical" role="alert">{errorMessage}</div>
+			{/if}
 		{/if}
 
 		{#if effectiveScope === 'tenant' && selectedTenantId}
@@ -481,7 +625,7 @@
 					</div>
 				{/if}
 			</div>
-		{:else}
+		{:else if effectiveScope === 'fleet'}
 			<div
 				id="devices-tabpanel-fleet"
 				role="tabpanel"
@@ -555,6 +699,144 @@
 					</div>
 				{/if}
 			</div>
+		{:else if effectiveScope === 'uninstall-history' && selectedTenantId}
+			<div
+				id="devices-tabpanel-uninstall-history"
+				role="tabpanel"
+				class="section-grid"
+				aria-labelledby="devices-tab-uninstall-history"
+				data-uninstall-history-panel="true"
+			>
+				<section class="panel section-grid" aria-labelledby="uninstall-history-filters-heading">
+					<h2 id="uninstall-history-filters-heading" class="sr-only">Uninstall history filters</h2>
+					<div class="filter-bar">
+						<div class="field">
+							<label for="uninstall-history-site-filter">Site</label>
+							<select id="uninstall-history-site-filter" bind:value={historySiteFilter}>
+								<option value="">All sites</option>
+								{#each sites as site (site.id)}
+									<option value={site.id}>{site.name}</option>
+								{/each}
+							</select>
+						</div>
+
+						<div class="field">
+							<label for="uninstall-history-source-filter">Source</label>
+							<select id="uninstall-history-source-filter" bind:value={historySourceFilter}>
+								<option value="">All sources</option>
+								<option value="local">Local uninstall</option>
+								<option value="remote_operator">Remote operator</option>
+							</select>
+						</div>
+
+						<p class="field-hint status-summary" role="status">
+							{uninstallHistory.length} confirmed removal{uninstallHistory.length === 1 ? '' : 's'}
+							loaded{uninstallHistoryNextCursor ? ' (more available)' : ''}
+						</p>
+					</div>
+				</section>
+
+				{#if historyError}
+					<div class="notice notice-critical" role="alert">{historyError}</div>
+				{/if}
+
+				<h2 id="uninstall-history-heading">Confirmed uninstall history</h2>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div
+					class="table-scroll"
+					role="region"
+					aria-labelledby="uninstall-history-heading"
+					tabindex="0"
+				>
+					<table class="data-table" data-uninstall-history-table="true">
+						<thead>
+							<tr>
+								<th scope="col">Device</th>
+								<th scope="col">Site</th>
+								<th scope="col">Source</th>
+								<th scope="col">Removed by</th>
+								<th scope="col">Mechanism</th>
+								<th scope="col">Agent</th>
+								<th scope="col" class="numeric">Confirmed</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each uninstallHistory as record (record.id)}
+								{const actorText = $derived(formatUninstallActor(record.actor))}
+								<tr data-uninstall-record-row={record.id}>
+									<th scope="row">
+										<a
+											href={resolve('/devices/[tenantId]/[deviceId]', {
+												tenantId: selectedTenantId,
+												deviceId: record.device_id
+											})}
+										>
+											{record.device_hostname ?? `Unnamed (${shortId(record.device_id)})`}
+										</a>
+									</th>
+									<td>{siteNameById.get(record.site_id) ?? shortId(record.site_id)}</td>
+									<td>
+										<span class={badgeClass(record.source === 'local' ? 'warn' : 'info')}>
+											{uninstallSourceLabel(record.source)}
+										</span>
+									</td>
+									<td>
+										<div class="actor-cell">
+											<span>{actorText}</span>
+											{#if record.actor.kind !== 'unknown'}
+												<span class="field-hint">
+													{uninstallActorKindLabel(record.actor.kind)}{#if record.actor.sid}
+														· <code>{record.actor.sid}</code>{/if}
+												</span>
+											{/if}
+										</div>
+									</td>
+									<td>{uninstallMechanismLabel(record.mechanism)}</td>
+									<td>
+										{#if record.agent_version}
+											<code>{record.agent_version}</code>
+										{:else}
+											<span class="text-muted">—</span>
+										{/if}
+									</td>
+									<td class="numeric">{formatDateTime(record.confirmed_at_ms)}</td>
+								</tr>
+							{:else}
+								<tr>
+									<td colspan="7" class="text-muted">
+										{loadingHistory
+											? 'Loading confirmed uninstall history…'
+											: 'No confirmed agent removals recorded for this filter.'}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+
+				{#if uninstallHistoryNextCursor}
+					<div class="row-actions">
+						<button
+							type="button"
+							class="button"
+							disabled={loadingHistory}
+							data-load-more-uninstall-history="true"
+							onclick={() => {
+								if (selectedTenantId && uninstallHistoryNextCursor) {
+									void loadUninstallHistoryPage(
+										selectedTenantId,
+										historySiteFilter,
+										historySourceFilter,
+										uninstallHistoryNextCursor
+									);
+								}
+							}}
+						>
+							{loadingHistory ? 'Loading…' : 'Load more history'}
+						</button>
+					</div>
+				{/if}
+			</div>
 		{/if}
 	</ConsoleShell>
 {:else if consoleStore.status === 'loading'}
@@ -612,6 +894,11 @@
 	.status-summary {
 		margin-inline-start: auto;
 		font-variant-numeric: tabular-nums;
+	}
+
+	.actor-cell {
+		display: grid;
+		gap: 0.125rem;
 	}
 
 	h1 {

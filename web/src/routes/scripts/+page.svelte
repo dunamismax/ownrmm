@@ -30,6 +30,8 @@
 		formatDateTime,
 		generateRequestId,
 		interpreterLabel,
+		isAgentRemoved,
+		jobAgentRemovedMessage,
 		osFamilyLabel,
 		parseBoundedIntegerInput,
 		shortId,
@@ -176,7 +178,9 @@
 		const requested = page.url.searchParams.get('deviceId');
 		if (
 			requested &&
-			tenantDevices.some((d) => d.id === requested && d.revoked_ms === null) &&
+			tenantDevices.some(
+				(d) => d.id === requested && d.revoked_ms === null && !isAgentRemoved(d)
+			) &&
 			selectedDeviceIds.length === 0
 		) {
 			selectedDeviceIds = [requested];
@@ -657,6 +661,8 @@
 	}
 
 	function toggleTargetDevice(deviceId: string) {
+		const target = tenantDevices.find((d) => d.id === deviceId);
+		if (target && isAgentRemoved(target)) return;
 		if (selectedDeviceIds.includes(deviceId)) {
 			selectedDeviceIds = selectedDeviceIds.filter((id) => id !== deviceId);
 		} else {
@@ -741,8 +747,15 @@
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
-			runError =
-				error instanceof ConsoleApiError ? error.message : 'Could not queue the script run.';
+			if (error instanceof ConsoleApiError && error.status === 409) {
+				runError = jobAgentRemovedMessage(error.code) ?? error.message;
+				if (error.code === 'device_agent_removed') {
+					void loadTenantDevices(tenantId);
+				}
+			} else {
+				runError =
+					error instanceof ConsoleApiError ? error.message : 'Could not queue the script run.';
+			}
 		} finally {
 			runningScript = false;
 		}
@@ -1410,11 +1423,12 @@
 											<div class="device-checklist">
 												{#each tenantDevices as dev (dev.id)}
 													{const st = $derived(deviceStatus(dev))}
+													{const removed = $derived(isAgentRemoved(dev))}
 													<label class="check device-option">
 														<input
 															type="checkbox"
-															checked={selectedDeviceIds.includes(dev.id)}
-															disabled={runningScript}
+															checked={!removed && selectedDeviceIds.includes(dev.id)}
+															disabled={runningScript || removed}
 															onchange={() => toggleTargetDevice(dev.id)}
 														/>
 														<span>{dev.hostname ?? `Unnamed (${shortId(dev.id)})`}</span>
@@ -1424,7 +1438,7 @@
 											</div>
 											<p class="field-hint">
 												Offline devices accept the job as queued until they reconnect or the queue
-												expiry passes.
+												expiry passes. Devices marked Agent removed cannot receive new jobs.
 											</p>
 										{/if}
 									</fieldset>

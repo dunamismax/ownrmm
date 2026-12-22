@@ -138,6 +138,17 @@ export function canRevokeDevice(
 	return role === 'super_admin' || role === 'tenant_admin';
 }
 
+/** MT-141, Section 10: Action::UninstallAgent requires admin role on an active tenant (step-up Always). */
+export function canUninstallAgent(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
 /** MT-48: technicians cannot read a tenant's audit log; auditors, tenant_admins and super_admins can. */
 export function canReadTenantAudit(session: SessionInfo | null, tenantId: string | null): boolean {
 	const role = effectiveTenantRole(session, tenantId);

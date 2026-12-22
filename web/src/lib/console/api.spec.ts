@@ -624,4 +624,78 @@ describe('ApiClient invariants (P1.8b)', () => {
 		// 5 write calls (POST create, PATCH update, 2x POST test, DELETE) notify onWrite.
 		expect(onWrite).toHaveBeenCalledTimes(5);
 	});
+
+	it('supports step-up replay on uninstallDevice and keyset pagination queries on listUninstallHistory (P2.6f, MT-141)', async () => {
+		const calls: Array<{ method: string; url: string; body: string | null }> = [];
+		let uninstallAttempts = 0;
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			calls.push({ method, url, body: typeof init?.body === 'string' ? init.body : null });
+			if (method === 'POST' && url.endsWith('/uninstall')) {
+				uninstallAttempts += 1;
+				if (uninstallAttempts === 1) {
+					return jsonResponse(403, { error: 'step_up_required', message: 'Step-up required.' });
+				}
+				return jsonResponse(200, {
+					request: {
+						id: 'req-1',
+						device_id: 'd1',
+						requested_by: 'op-1',
+						requested_by_display_name: 'Alice Admin',
+						status: 'pending',
+						requested_at_ms: 1_800_000_000_000,
+						dispatched_at_ms: 1_800_000_000_100,
+						resolved_at_ms: null
+					},
+					already_pending: false,
+					dispatched: true,
+					device_connected: true,
+					agent_supports_uninstall: true
+				});
+			}
+			return jsonResponse(200, { items: [], next_cursor: null });
+		});
+		const onStepUpRequired = vi.fn(async () => true);
+		const onWrite = vi.fn();
+		const client = new ApiClient({ fetchFn, onStepUpRequired, onWrite });
+
+		const uninstallRes = await client.uninstallDevice('t1', 'd1');
+		expect(uninstallRes.dispatched).toBe(true);
+		expect(uninstallRes.request.id).toBe('req-1');
+		expect(onStepUpRequired).toHaveBeenCalledTimes(1);
+		expect(onWrite).toHaveBeenCalledTimes(2);
+
+		await client.listUninstallHistory('t1', {
+			siteId: 's1',
+			deviceId: 'd1',
+			source: 'local',
+			after: '1800000000000:rec-1',
+			limit: 25
+		});
+		await client.listUninstallHistory('t1');
+
+		expect(calls).toEqual([
+			{
+				method: 'POST',
+				url: '/api/v1/tenants/t1/devices/d1/uninstall',
+				body: JSON.stringify({})
+			},
+			{
+				method: 'POST',
+				url: '/api/v1/tenants/t1/devices/d1/uninstall',
+				body: JSON.stringify({})
+			},
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/uninstall-history?site_id=s1&device_id=d1&source=local&after=1800000000000%3Arec-1&limit=25',
+				body: null
+			},
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/uninstall-history',
+				body: null
+			}
+		]);
+	});
 });

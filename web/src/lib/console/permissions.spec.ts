@@ -36,6 +36,7 @@ import {
 	canSeeJobs,
 	canSeeOperators,
 	canSeePolicies,
+	canUninstallAgent,
 	effectiveTenantRole,
 	MAX_PASSKEYS,
 	usableMethodCount
@@ -365,5 +366,28 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canSeeAlertRoutes(sa, 't-admin')).toBe(true);
 		expect(canManageAlertRoutes(sa, 't-admin', true)).toBe(false);
 		expect(canManageAlertRoutes(multi, 't-admin', true)).toBe(false);
+	});
+
+	it('gates Action::UninstallAgent exclusively to super_admin and tenant_admin on active tenants (MT-141, P2.6f)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canUninstallAgent(sa, 't-admin', false)).toBe(true);
+		expect(canUninstallAgent(multi, 't-admin', false)).toBe(true);
+
+		// technician, auditor, foreign tenant, and unauthenticated sessions are refused.
+		expect(canUninstallAgent(multi, 't-tech', false)).toBe(false);
+		expect(canUninstallAgent(multi, 't-audit', false)).toBe(false);
+		expect(canUninstallAgent(multi, 't-foreign', false)).toBe(false);
+		expect(canUninstallAgent(null, 't-admin', false)).toBe(false);
+		expect(canUninstallAgent(sa, null, false)).toBe(false);
+
+		// Archived tenants are read-only for all roles including super_admin.
+		expect(canUninstallAgent(sa, 't-admin', true)).toBe(false);
+		expect(canUninstallAgent(multi, 't-admin', true)).toBe(false);
 	});
 });

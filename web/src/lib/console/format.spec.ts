@@ -9,9 +9,12 @@ import {
 	esuStatusBadge,
 	formatBytes,
 	formatKib,
+	formatUninstallActor,
 	formatUtcDate,
 	generateRequestId,
+	isAgentRemoved,
 	isFinalJobState,
+	jobAgentRemovedMessage,
 	jobStateBadge,
 	jobStateDescription,
 	observationBadge,
@@ -23,6 +26,12 @@ import {
 	timeSourceLabel,
 	tokenStatus,
 	triStateBadge,
+	uninstallActorKindLabel,
+	uninstallConflictMessage,
+	uninstallMechanismLabel,
+	uninstallRequestStatusLabel,
+	uninstallRequestSummary,
+	uninstallSourceLabel,
 	validateScriptParameterValue
 } from './format.ts';
 
@@ -249,5 +258,160 @@ describe('console formatters (P1.8c)', () => {
 		expect(parseBoundedIntegerInput('1e3', { min: 1, max: 86_400 })).toEqual({ status: 'invalid' });
 		expect(parseBoundedIntegerInput('abc', { min: 1, max: 86_400 })).toEqual({ status: 'invalid' });
 		expect(parseBoundedIntegerInput('99999999999999999999')).toEqual({ status: 'invalid' });
+	});
+
+	it('classifies agent_removed separately from offline/online/revoked and formats uninstall actors with Unknown fallback (P2.6f, MT-141, PR-184)', () => {
+		expect(isAgentRemoved({ agent_removed_ms: undefined })).toBe(false);
+		expect(isAgentRemoved({ agent_removed_ms: null })).toBe(false);
+		expect(isAgentRemoved({ agent_removed_ms: 1_800_000_000_000 })).toBe(true);
+
+		expect(
+			deviceStatus({ connected: false, revoked_ms: null, agent_removed_ms: 1_800_000_000_000 })
+		).toEqual({
+			label: 'Agent removed',
+			tone: 'warn'
+		});
+		expect(
+			deviceStatus({ connected: true, revoked_ms: null, agent_removed_ms: 1_800_000_000_000 })
+		).toEqual({
+			label: 'Agent removed',
+			tone: 'warn'
+		});
+		// Revoked takes precedence if a removed device is later revoked (MT-139.1).
+		expect(
+			deviceStatus({
+				connected: false,
+				revoked_ms: 1_800_000_005_000,
+				agent_removed_ms: 1_800_000_000_000
+			})
+		).toEqual({
+			label: 'Revoked',
+			tone: 'critical'
+		});
+		// Silent device without confirmed agent_removed_ms stays Offline.
+		expect(deviceStatus({ connected: false, revoked_ms: null })).toEqual({
+			label: 'Offline',
+			tone: 'neutral'
+		});
+
+		// Actor formatting and Unknown fallback.
+		expect(formatUninstallActor(null)).toBe('Unknown');
+		expect(formatUninstallActor(undefined)).toBe('Unknown');
+		expect(
+			formatUninstallActor({
+				kind: 'unknown',
+				operator_id: null,
+				operator_display_name: null,
+				name: null,
+				sid: null
+			})
+		).toBe('Unknown');
+		expect(
+			formatUninstallActor({
+				kind: 'operator',
+				operator_id: '12345678-1111-4111-8111-111111111111',
+				operator_display_name: 'Alice Admin',
+				name: null,
+				sid: null
+			})
+		).toBe('Alice Admin');
+		expect(
+			formatUninstallActor({
+				kind: 'operator',
+				operator_id: '12345678-1111-4111-8111-111111111111',
+				operator_display_name: null,
+				name: null,
+				sid: null
+			})
+		).toBe('Operator (12345678)');
+		expect(
+			formatUninstallActor({
+				kind: 'windows_account',
+				operator_id: null,
+				operator_display_name: null,
+				name: 'CONTOSO\\jdoe',
+				sid: 'S-1-5-21-1001'
+			})
+		).toBe('CONTOSO\\jdoe');
+		expect(
+			formatUninstallActor({
+				kind: 'windows_account',
+				operator_id: null,
+				operator_display_name: null,
+				name: '   ',
+				sid: null
+			})
+		).toBe('Unknown');
+		expect(
+			formatUninstallActor({
+				kind: 'system',
+				operator_id: null,
+				operator_display_name: null,
+				name: null,
+				sid: 'S-1-5-18'
+			})
+		).toBe('System');
+
+		// Operator-facing labels and messages carry zero internal rule IDs.
+		const sampleRequest = {
+			id: 'req-1',
+			device_id: 'dev-1',
+			requested_by: 'op-1',
+			requested_by_display_name: 'Alice Admin',
+			status: 'pending' as const,
+			requested_at_ms: 1_800_000_000_000,
+			dispatched_at_ms: null,
+			resolved_at_ms: null
+		};
+		const operatorTexts = [
+			uninstallSourceLabel('local'),
+			uninstallSourceLabel('remote_operator'),
+			uninstallMechanismLabel('cli'),
+			uninstallMechanismLabel('script'),
+			uninstallMechanismLabel('msi'),
+			uninstallMechanismLabel('service_command'),
+			uninstallMechanismLabel('unknown'),
+			uninstallActorKindLabel('operator'),
+			uninstallActorKindLabel('windows_account'),
+			uninstallActorKindLabel('unix_user'),
+			uninstallActorKindLabel('system'),
+			uninstallActorKindLabel('unknown'),
+			uninstallRequestStatusLabel('pending'),
+			uninstallRequestStatusLabel('confirmed'),
+			uninstallRequestStatusLabel('superseded_local'),
+			uninstallRequestStatusLabel('device_revoked'),
+			uninstallRequestStatusLabel('tenant_archived'),
+			uninstallConflictMessage('device_already_removed') ?? '',
+			uninstallConflictMessage('device_revoked') ?? '',
+			uninstallConflictMessage('conflict') ?? '',
+			jobAgentRemovedMessage('device_agent_removed') ?? '',
+			uninstallRequestSummary({
+				request: sampleRequest,
+				already_pending: false,
+				dispatched: true,
+				device_connected: true,
+				agent_supports_uninstall: true
+			}),
+			uninstallRequestSummary({
+				request: sampleRequest,
+				already_pending: false,
+				dispatched: false,
+				device_connected: false,
+				agent_supports_uninstall: null
+			}),
+			uninstallRequestSummary({
+				request: sampleRequest,
+				already_pending: true,
+				dispatched: false,
+				device_connected: true,
+				agent_supports_uninstall: false
+			})
+		];
+		expect(uninstallConflictMessage('other_code')).toBeNull();
+		expect(jobAgentRemovedMessage('other_code')).toBeNull();
+		for (const text of operatorTexts) {
+			expect(text.length).toBeGreaterThan(0);
+			expect(text).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+		}
 	});
 });

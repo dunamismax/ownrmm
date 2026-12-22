@@ -41,6 +41,8 @@ import type {
 	DevicePlacementInfo,
 	DevicePlacementResponse,
 	DeviceSummary,
+	DeviceUninstallHistoryResponse,
+	DeviceUninstallRequestResponse,
 	EnrollmentTokenInfo,
 	FleetDeviceInfo,
 	GlobalPolicyInfo,
@@ -93,6 +95,7 @@ import type {
 	TenantInfo,
 	TenantSummary,
 	TestAlertRouteResponse,
+	UninstallSource,
 	UpdateAlertRouteRequest,
 	UpdateDevicePlacementRequest,
 	UpdateGlobalPolicyRequest,
@@ -877,6 +880,46 @@ export class ApiClient {
 			actionLabel: 'revoke this device',
 			submissionKey: `revoke-device:${deviceId}`,
 			tenantScoped: true
+		});
+	}
+
+	uninstallDevice(tenantId: string, deviceId: string): Promise<DeviceUninstallRequestResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/uninstall`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'uninstall the agent from this device',
+			submissionKey: `uninstall-device:${deviceId}`,
+			tenantScoped: true
+		});
+	}
+
+	listUninstallHistory(
+		tenantId: string,
+		options: {
+			siteId?: string;
+			deviceId?: string;
+			source?: UninstallSource;
+			after?: string;
+			limit?: number;
+		} = {},
+		signal?: AbortSignal
+	): Promise<DeviceUninstallHistoryResponse> {
+		const query = buildQuery({
+			site_id: options.siteId,
+			device_id: options.deviceId,
+			source: options.source,
+			after: options.after,
+			limit: options.limit !== undefined ? String(options.limit) : undefined
+		});
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/uninstall-history${query}`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
 		});
 	}
 
