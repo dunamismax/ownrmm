@@ -1707,6 +1707,68 @@ fn tm_15_pr_154_all_start_refusal_reasons_not_allowed_and_post_spawn_refusal_ign
     assert_eq!(live_res.exit_code, Some(0));
 }
 
+/// PR-195, PR-104, PR-105, PR-112 (`P1.11`): while a script runs, the agent never waits longer than 60 seconds of its own
+/// accord, however far the ceiling has doubled. A script that ends during a wait leaves that wait alone, and the
+/// next one is drawn from the ceiling as it was.
+#[test]
+fn p1_11_pr_195_pr_112_a_running_script_holds_the_agents_waits_to_a_minute() {
+    let mut driver = SimulatedDriver::new(1112);
+    enroll_driver(&driver, &test_id(0x71), 0x71);
+    let mut agent =
+        AgentLoop::open(AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0)), &driver).expect("open");
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let base = 1_760_600_000_000;
+    let job_id = test_id(0x72);
+    let mut offline_wait = |agent: &mut AgentLoop, driver: &mut SimulatedDriver| {
+        transport.push_channel_error(TransportError::DnsFailed);
+        match agent.step(driver, &mut transport) {
+            LoopStep::SessionEnded { wait_ms, .. } => wait_ms,
+            other => panic!("expected a failed attempt, got {other:?}"),
+        }
+    };
+
+    // No script runs: the ceiling doubles to 15 minutes.
+    let waits: Vec<u64> = (0..6).map(|_| offline_wait(&mut agent, &mut driver)).collect();
+    assert!((450_000..=900_000).contains(&waits[5]), "ceiling at 15 minutes: {waits:?}");
+
+    // A short connection starts a script of ten minutes and drops. PR-105 does not reset the ceiling.
+    driver.processes.push_plan(SimulatedProcessPlan::Run {
+        output: Vec::new(),
+        exit_after_ms: Some(600_000),
+        exit: ProcessExit::Exited(0),
+    });
+    let started = driver.clock.now_ms();
+    let mut online = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let mut sess =
+        MockJobSession::new(MockServerCore::new(), Arc::clone(&driver.clock), base, Arc::new(AtomicBool::new(true)));
+    sess.enqueue_offer(FullOffer { timeout_s: 3_600, ..make_offer(job_id.clone(), base - 1_000, base + 600_000) });
+    sess.scripted_idle.push_back(IdleAction::Recv(ScriptedRecv::Closed { code: Some(1006), reason: String::new() }));
+    online.push_custom_session(make_welcome(base, 60, true), Box::new(sess));
+    let LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1006), wait_ms } =
+        agent.step(&mut driver, &mut online)
+    else {
+        panic!("the connection drops");
+    };
+    assert_eq!(driver.processes.launch_count_for(&job_id), 1);
+    assert!((30_000..=60_000).contains(&wait_ms), "the wait after the drop: {wait_ms}");
+
+    // Every wait drawn while it runs is one of 30 to 60 seconds, and the last of them outlives the script.
+    let mut while_running = 0;
+    while driver.processes.active_count() > 0 {
+        let wait_ms = offline_wait(&mut agent, &mut driver);
+        assert!((30_000..=60_000).contains(&wait_ms), "a wait while the script runs: {wait_ms}");
+        while_running += 1;
+    }
+    assert!(while_running >= 9, "ten minutes hold at least nine such waits, had {while_running}");
+    let ended = driver.clock.now_ms() - started;
+    assert!((600_000..=661_000).contains(&ended), "the last wait was neither cut short nor extended: {ended}");
+
+    // The result is still unsent. That is no running script: the normal waits are back.
+    assert_eq!(agent.store().journal().get(&job_id).map(|e| e.state), Some(AgentJobState::Finished));
+    let after = offline_wait(&mut agent, &mut driver);
+    assert!((450_000..=900_000).contains(&after), "the normal wait after the script: {after}");
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // 9. Cancellation at every stage, grant/cancel crossing, and `4403` revocation (`TM-15`, `PR-82`, `PR-112`, `PR-156`)
 // ---------------------------------------------------------------------------------------------------------

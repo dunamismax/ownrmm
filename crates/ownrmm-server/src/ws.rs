@@ -290,6 +290,10 @@ struct WsIo<S> {
     read_len: usize,
     max_send_bytes: usize,
     close_sent: bool,
+    /// The peer's Close frame has been read, so nothing more can come from it.
+    close_received: bool,
+    /// A framing error was read, so the bytes after it can no longer be told apart into frames.
+    framing_lost: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsIo<S> {
@@ -407,6 +411,8 @@ impl<S> ServerWs<S> {
                 read_len: 0,
                 max_send_bytes,
                 close_sent: false,
+                close_received: false,
+                framing_lost: false,
             },
             recv_state: RecvState::new(max_recv_bytes),
         }
@@ -491,6 +497,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
     /// Returns [`WsError`] on framing violations, oversized messages, binary frames, invalid UTF-8, EOF, or
     /// I/O failure.
     pub async fn recv(&mut self) -> Result<WsEvent, WsError> {
+        let event = self.recv_event().await;
+        match event {
+            Ok(WsEvent::Closed { .. }) => self.io.close_received = true,
+            Ok(_) | Err(WsError::UnexpectedEof | WsError::Io(_) | WsError::WriteTimeout) => {}
+            Err(
+                WsError::MessageTooLarge | WsError::BinaryNotAllowed | WsError::ProtocolError | WsError::InvalidUtf8,
+            ) => self.io.framing_lost = true,
+        }
+        event
+    }
+
+    async fn recv_event(&mut self) -> Result<WsEvent, WsError> {
         let Self { io, recv_state } = self;
         loop {
             match &mut recv_state.phase {
@@ -688,6 +706,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWs<S> {
         self.io.close_sent = true;
         self.io.write_frame(0x8, &[], timeout).await
     }
+
+    /// After a Close frame was sent, reads and discards what the peer still sends until it answers with its own
+    /// Close, ends the connection, or `timeout` passes (RFC 6455 section 7.1.1). Returns at once if no Close was
+    /// sent or the peer's has been read already.
+    ///
+    /// Dropping a socket while bytes of the peer's lie unread in it makes the operating system reset the
+    /// connection, and a reset can destroy the Close frame before the peer has read it. The peer would then
+    /// see a network error where it was told, for example, that it is revoked (`PR-110`, `PR-112`).
+    pub async fn finish_close(&mut self, timeout: Duration) {
+        if !self.io.close_sent || self.io.close_received {
+            return;
+        }
+        let answered = async {
+            while !self.io.framing_lost {
+                match self.recv().await {
+                    Ok(WsEvent::Closed { .. }) | Err(WsError::UnexpectedEof | WsError::Io(_)) => return,
+                    Ok(_) | Err(_) => {}
+                }
+            }
+            while matches!(self.io.stream.read(&mut self.io.read_buf).await, Ok(n) if n > 0) {}
+        };
+        let _ = tokio::time::timeout(timeout, answered).await;
+    }
 }
 
 fn unmask(bytes: &mut [u8], mask: [u8; 4]) {
@@ -770,6 +811,47 @@ mod tests {
             let mut ws3 = ServerWs::new(server3, 64, 64);
             client3.write_all(&masked_client_frame(true, 0x2, [1, 2, 3, 4], b"bin")).await.expect("write");
             assert_eq!(ws3.recv().await, Err(WsError::BinaryNotAllowed));
+        });
+    }
+
+    /// PR-110, PR-112 (`P1.11`): after its Close the server keeps reading until the peer answers, whatever the
+    /// peer sends first, and never past its deadline.
+    #[test]
+    fn pr_112_finish_close_reads_until_the_peer_answers_or_the_deadline() {
+        const LONG: Duration = Duration::from_secs(3_600);
+        const WRITE: Duration = Duration::from_secs(1);
+        let frame = |opcode, payload: &[u8]| masked_client_frame(true, opcode, [1, 2, 3, 4], payload);
+        ownrmm_db::testing::run(async move {
+            // Text, a ping and then the answer: all of it is read. More than the pipe holds, so that a server
+            // that stopped reading early would leave the client's write unfinished.
+            let (mut client, server) = tokio::io::duplex(64);
+            let mut ws = ServerWs::new(server, 1024, 1024);
+            ws.send_close(4403, "revoked", WRITE).await.expect("close");
+            let mut wire = frame(0x1, &[b'a'; 500]);
+            wire.extend(frame(0x9, b"ping"));
+            wire.extend(frame(0x8, &4403u16.to_be_bytes()));
+            let ((), written) = tokio::join!(ws.finish_close(LONG), client.write_all(&wire));
+            written.expect("the server read everything");
+            // The answer has been read: there is nothing left to wait for.
+            ws.finish_close(LONG).await;
+
+            // After a framing error the rest cannot be parsed, and is still read, until the peer ends.
+            let (mut client, server) = tokio::io::duplex(64);
+            let mut ws = ServerWs::new(server, 64, 64);
+            client.write_all(&frame(0x2, b"binary")).await.expect("write");
+            assert_eq!(ws.recv().await, Err(WsError::BinaryNotAllowed));
+            ws.send_close(4400, "protocol error", WRITE).await.expect("close");
+            let rest = async move {
+                client.write_all(&[0xff; 500]).await.expect("the server read everything");
+            };
+            tokio::join!(ws.finish_close(LONG), rest);
+
+            // A peer that says nothing is given up on; without a Close of our own there is nothing to finish.
+            let (_client, server) = tokio::io::duplex(64);
+            let mut ws = ServerWs::new(server, 64, 64);
+            ws.finish_close(LONG).await;
+            ws.send_close(4403, "revoked", WRITE).await.expect("close");
+            ws.finish_close(Duration::from_millis(20)).await;
         });
     }
 

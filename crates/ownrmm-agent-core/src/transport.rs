@@ -6,6 +6,7 @@
 //! There is no plaintext path in any build, no redirect following, no cookie or credential forwarding, and
 //! no fallback to any other trust store.
 
+use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -486,16 +487,41 @@ struct PrefixedTcp {
     prefix: Vec<u8>,
     pos: usize,
     tcp: TcpStream,
+    /// The connection is over in both directions; only bytes that already arrived can still be read.
+    over: Cell<bool>,
+    /// Outgoing bytes are dropped instead of sent.
+    discard_writes: bool,
 }
 
 impl PrefixedTcp {
     fn new(tcp: TcpStream, prefix: Vec<u8>) -> Self {
-        Self { prefix, pos: 0, tcp }
+        Self { prefix, pos: 0, tcp, over: Cell::new(false), discard_writes: false }
     }
 
     fn set_deadlines(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.tcp.set_read_timeout(timeout)?;
-        self.tcp.set_write_timeout(timeout)
+        if self.over.get() {
+            return Ok(());
+        }
+        match self.tcp.set_read_timeout(timeout).and_then(|()| self.tcp.set_write_timeout(timeout)) {
+            // macOS refuses a timeout (`EINVAL`) once a connection is closed in both directions, although
+            // bytes that arrived before that are still waiting. They can be the server's close frame, so this
+            // is no error yet: whatever is left is read without waiting, and then the read reports the end.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput && timeout != Some(Duration::ZERO) => {
+                self.tcp.set_nonblocking(true)?;
+                self.over.set(true);
+                Ok(())
+            }
+            res => res,
+        }
+    }
+
+    /// With the connection over, "would block" means that nothing is left and nothing will come.
+    fn end_if_over(&self, err: io::Error) -> io::Error {
+        if self.over.get() && err.kind() == io::ErrorKind::WouldBlock {
+            io::ErrorKind::ConnectionAborted.into()
+        } else {
+            err
+        }
     }
 
     fn peer_addr(&self) -> io::Result<SocketAddr> {
@@ -516,13 +542,16 @@ impl Read for PrefixedTcp {
             }
             return Ok(n);
         }
-        self.tcp.read(buf)
+        self.tcp.read(buf).map_err(|err| self.end_if_over(err))
     }
 }
 
 impl Write for PrefixedTcp {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.tcp.write(buf)
+        if self.discard_writes {
+            return Ok(buf.len());
+        }
+        self.tcp.write(buf).map_err(|err| self.end_if_over(err))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -551,6 +580,12 @@ impl TlsStream {
     /// Returns [`io::Error`] if setting socket timeouts fails.
     pub fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.sock.set_deadlines(timeout)
+    }
+
+    /// Drops everything still to be sent, now and later. After a failed write, rustls tries that write again
+    /// before every read and fails there, so without this nothing the peer had sent could be read any more.
+    pub(crate) const fn discard_writes(&mut self) {
+        self.inner.sock.discard_writes = true;
     }
 }
 

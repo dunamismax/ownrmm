@@ -107,11 +107,12 @@ pub(crate) fn config_at(origin: &str, database_url: &str, pool_size: u32) -> Con
     }
 }
 
-/// Production's bounds, with the two waits a test would otherwise sit through made short.
+/// Production's bounds, with the waits a test would otherwise sit through made short.
 pub(crate) fn quick_bounds() -> Bounds {
     Bounds {
         health_timeout: Duration::from_millis(300),
         drain_timeout: Duration::from_secs(5),
+        channel_close_timeout: Duration::from_secs(1),
         // Production's parameters take 64 MiB and, unoptimised, seconds: a test of the server is not a test of
         // Argon2, which `ownrmm-db` tests at its real cost.
         password_params: ownrmm_db::credentials::PasswordParams { memory_kib: 64, passes: 1, lanes: 1 },

@@ -205,17 +205,37 @@ struct LiveChannelSession {
     closed: bool,
 }
 
+/// How long a broken connection is read for a close frame that arrived before it broke.
+const LAST_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+impl LiveChannelSession {
+    /// Ends the session after `err`. If the connection broke, the server's close frame may have arrived without
+    /// having been read, and it says why: a revoked agent must stop its scripts now (`PR-112`), not after its
+    /// next handshake. Other frames found on the way are dropped, as they are whenever a connection breaks.
+    fn end_broken(&mut self, err: WsError, rng: &dyn RandomSource) -> TransportError {
+        self.closed = true;
+        if matches!(err, WsError::Io(_) | WsError::UnexpectedEof | WsError::Timeout) {
+            self.ws.stream_mut().discard_writes();
+            let deadline = Instant::now().checked_add(LAST_READ_TIMEOUT).unwrap_or_else(Instant::now);
+            loop {
+                match self.ws.recv_until(Some(deadline), rng) {
+                    Ok(WsMessage::Text(_)) => {}
+                    Ok(WsMessage::Closed { code, .. }) => return TransportError::ChannelClosed { code },
+                    Err(_) => break,
+                }
+            }
+        }
+        TransportError::WebSocket(err)
+    }
+}
+
 impl ChannelSession for LiveChannelSession {
     fn send_text(&mut self, text: &[u8], rng: &dyn RandomSource) -> Result<(), TransportError> {
         if self.closed {
             return Err(TransportError::WebSocket(WsError::UnexpectedEof));
         }
         let deadline = Instant::now().checked_add(self.write_timeout).unwrap_or_else(Instant::now);
-        let res = self.ws.send_text_until(text, Some(deadline), rng).map_err(TransportError::WebSocket);
-        if res.is_err() {
-            self.closed = true;
-        }
-        res
+        self.ws.send_text_until(text, Some(deadline), rng).map_err(|err| self.end_broken(err, rng))
     }
 
     fn recv_timeout(&mut self, timeout: Duration, rng: &dyn RandomSource) -> Result<ChannelEvent, TransportError> {
@@ -231,10 +251,7 @@ impl ChannelSession for LiveChannelSession {
                 Ok(ChannelEvent::Closed { code, reason })
             }
             Err(WsError::Timeout) => Ok(ChannelEvent::Timeout),
-            Err(err) => {
-                self.closed = true;
-                Err(TransportError::WebSocket(err))
-            }
+            Err(err) => Err(self.end_broken(err, rng)),
         }
     }
 
@@ -249,11 +266,7 @@ impl ChannelSession for LiveChannelSession {
             return Err(TransportError::WebSocket(WsError::UnexpectedEof));
         }
         let deadline = Instant::now().checked_add(self.write_timeout).unwrap_or_else(Instant::now);
-        let res = self.ws.send_ping_until(payload, Some(deadline), rng).map_err(TransportError::WebSocket);
-        if res.is_err() {
-            self.closed = true;
-        }
-        res
+        self.ws.send_ping_until(payload, Some(deadline), rng).map_err(|err| self.end_broken(err, rng))
     }
 
     fn is_open(&self) -> bool {
@@ -1116,6 +1129,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         );
     }
 
+    /// Draws the wait before the next attempt to open the channel (`PR-104` to `PR-107`, `PR-195`), or `fallback_ms` if the
+    /// random source fails.
+    fn next_channel_wait_ms(&mut self, driver: &dyn AgentDriver, ending: &ConnectionEnding, fallback_ms: u64) -> u64 {
+        let job_running = self.job_handler.jobs_running() > 0;
+        self.backoff
+            .next_wait_ms(ending, driver.mono_clock().now_ms(), job_running, driver.rng())
+            .unwrap_or(fallback_ms)
+    }
+
     /// Waits for `total_wait_ms` while continuing offline policy enforcement (`PR-108`, `PR-112`), scheduled
     /// offline inventory coalescing (`IN-9`, `P1.6f`), and polling already-running jobs without starting any
     /// waiting job (`PR-78`, `TM-15`), waking promptly on shutdown.
@@ -1365,16 +1387,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             Ok(None) => {
                 // Active key missing from custody; back off rather than spinning.
                 let ending = ConnectionEnding::CloseCode(close::NOT_AUTHENTICATED);
-                let wait_ms =
-                    self.backoff.next_wait_ms(&ending, driver.mono_clock().now_ms(), driver.rng()).unwrap_or(60_000);
+                let wait_ms = self.next_channel_wait_ms(driver, &ending, 60_000);
                 self.wait_offline_enforcing(driver, wait_ms);
                 return LoopStep::SessionEnded { ending, wait_ms };
             }
             Err(err) => {
                 driver.log().record(LogEvent::StoreFailure { area: "identity", error: err });
                 let ending = ConnectionEnding::NetworkError;
-                let wait_ms =
-                    self.backoff.next_wait_ms(&ending, driver.mono_clock().now_ms(), driver.rng()).unwrap_or(5_000);
+                let wait_ms = self.next_channel_wait_ms(driver, &ending, 5_000);
                 self.wait_offline_enforcing(driver, wait_ms);
                 return LoopStep::SessionEnded { ending, wait_ms };
             }
@@ -1397,8 +1417,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 if matches!(ending, ConnectionEnding::CloseCode(close::REVOKED)) {
                     self.handle_revoked(driver);
                 }
-                let wait_ms =
-                    self.backoff.next_wait_ms(&ending, driver.mono_clock().now_ms(), driver.rng()).unwrap_or(5_000);
+                let wait_ms = self.next_channel_wait_ms(driver, &ending, 5_000);
                 driver.log().record(LogEvent::ChannelEnded { ending, wait_ms });
                 self.wait_offline_enforcing(driver, wait_ms);
                 return LoopStep::SessionEnded { ending, wait_ms };
@@ -1454,7 +1473,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.handle_revoked(driver);
         }
 
-        let wait_ms = self.backoff.next_wait_ms(&ending, driver.mono_clock().now_ms(), driver.rng()).unwrap_or(5_000);
+        let wait_ms = self.next_channel_wait_ms(driver, &ending, 5_000);
         driver.log().record(LogEvent::ChannelEnded { ending, wait_ms });
         self.wait_offline_enforcing(driver, wait_ms);
         LoopStep::SessionEnded { ending, wait_ms }

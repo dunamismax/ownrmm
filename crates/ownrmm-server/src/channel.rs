@@ -339,6 +339,7 @@ async fn run_channel(state: AppState, client: ClientKey, protocol_version: u32, 
     // Step 1: perform challenge-response handshake within `channel_handshake_timeout` (PR-43, PR-161).
     let Some(auth_ctx) = run_handshake(&shared, client, protocol_version, &mut ws, &pending, handshake_deadline).await
     else {
+        ws.finish_close(shared.bounds.channel_close_timeout).await;
         return;
     };
 
@@ -352,6 +353,10 @@ async fn run_channel(state: AppState, client: ClientKey, protocol_version: u32, 
 
     // Step 2: run the established authenticated session loop.
     run_established(&shared, auth_ctx, &mut ws, &pending).await;
+
+    // The device is unregistered and shown as disconnected by now; only the socket is kept, so that the close
+    // frame reaches an agent that was still sending (PR-110, PR-112).
+    ws.finish_close(shared.bounds.channel_close_timeout).await;
 }
 
 struct AuthenticatedCtx {

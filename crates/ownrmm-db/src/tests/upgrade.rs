@@ -330,6 +330,7 @@ fn tm_56_active_server_advisory_fence_excludes_second_instance_until_released() 
         };
 
         // Verify PostgreSQL holds the exact advisory lock on the single `ownrmm-server-listen` connection.
+        // `pg_locks` shows the whole cluster, where another `ownrmm-server` may hold the same key in its own database.
         let mut owner = database.connect_as_superuser(true).await;
         let lock_holders: i64 = sqlx::query_scalar(
             "SELECT count(*)
@@ -339,6 +340,7 @@ fn tm_56_active_server_advisory_fence_excludes_second_instance_until_released() 
                AND l.classid = $1::bigint::oid
                AND l.objid = $2::bigint::oid
                AND l.granted
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
                AND a.application_name = $3",
         )
         .bind(i64::from(u32::from_ne_bytes(ACTIVE_FENCE_KEY_HI.to_ne_bytes())))

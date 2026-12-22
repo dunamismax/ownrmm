@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P1.11`)
+
+- [x] **P1.11 · Tell a revoked agent every time** · Track S, A · Depends on: none
+  - Spec: PR-49, PR-112; TM-1, TM-56; MT-95. Touches: channel close, the real-server agent test, the fence test.
+  - [x] Find why `p1_5_tm_1_real_server_identity_enrollment_handshake_jobs_revocation_and_reenrollment` sometimes sees a network error where it expects close code `4403`, and fix the cause where it is: in the server, the agent or the test's proxy. Before the fix it failed under load in 3 of 39 runs at `445d5e2` and 1 of 38 with `P2.7a`. After it, at least 100 runs under the same load pass, with the load recorded. The fix does not loosen what the test expects.
+    Evidence: an agent bug. It sets a socket timeout before every read, macOS refuses that (`EINVAL`) once the connection is closed in both directions, and the agent reported a network error with `4403` unread. It now reads what has arrived first, also after a failed write. The server also dropped its socket right after the close frame, which can reset the connection; it now reads until the agent answers, for at most 5 s (`channel_close_timeout`). With 10 runs in parallel beside 10 busy processes on a Mac, the old code failed 23 of 60 (load 7 to 23) and 27 of 60 (39 to 68), both fixes passed 150 of 150 (3 to 40), and the final code passed 100 of 100 (10 to 49). What the test expects is unchanged.
+  - [x] A test shows that a revoked agent stops its running script promptly even when the close frame is lost, or the step records exactly what remains and brings it to the owner.
+    Evidence: `p1_11_pr_112_a_lost_4403_ends_the_running_script_at_the_next_handshake` drops the frame in the proxy, and the next handshake ends the script. The owner then chose faster reconnection (`Q-124`): `p1_11_pr_195_pr_112_a_running_script_holds_the_agents_waits_to_a_minute` saw a wait of 888 s before the change, and now each such wait is 30 to 60 s. What remains is in `PR-195`: a silent connection, a stalled attempt, a wait the server stated, the longer waits of `4401` and `unsupported_protocol`, and an agent that cannot reach the server. The owner was told of those two waits.
+  - [x] `tm_56_active_server_advisory_fence_excludes_second_instance_until_released` counts only its own database's locks, and passes while another `ownrmm-server` runs on the same PostgreSQL cluster.
+    Evidence: with another `ownrmm-server` on the same cluster the old test counted 2 locks and failed; the new one passed 3 of 3, and all 196 `ownrmm-db` tests passed beside that server.
+  - Not deployed. Not run on a Windows lab machine.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.7`)
+
+**2026-12-22 · Track S, P, W, D · Closed `P2.7 · Schedules and triggered remediations`, and with it Phase 2.**
+
+- Specified `MT-155` (the rule routes) and `MT-156` (signed-script mode). The independent reader had seven findings. The ones that mattered most: a technician would have read parameter values that nothing else shows them, and a server stop could have been cleared without a trace in the audit log.
+- Built the routes to list, read, create, save, enable, disable and delete a rule, and its runs; and the console page **Rules** with the editor, the next run in the rule's own time zone, and what stopped a rule and what to do about it. A job now says which rule made it.
+- Proved the criterion in all five browsers against a real server: each trigger is set in the console, provoked twice, held back, disabled, and its next occurrence makes no job. The test makes a schedule due by moving its next slot back a day in its own database, so the server has no path for tests. An enrollment sets a rule off once for a device, so its second provocation is the repeated enrollment (`PR-35`) and no cooldown is left to see.
+- Bound signed-script mode to `P4.6` with `MT-156` and a new criterion there. Moved the Phase 2 section to `docs/build-history.md`, and scheduled and triggered scripts to the built lists in `README.md` and `site/`.
+- Gate: `cargo test --workspace --locked` gave 1,051 passed, 0 failed, 7 ignored; the console has 177 unit tests, and all its browser tests pass in five projects (310 passed, 65 skipped) and against the server (370 passed, 5 skipped). Deployed `ownrmm-server` `9476869` (from `08a961f`): dump and audit anchor taken (3 chains, 0 broken), migration `0018` applied, `/healthz` reports it, no warning or error logged, neighbouring sites healthy. Then deployed ownrmm.com `4feb88b` (from `4b603e5`), once the owner approved installing Chromium build 1260 for the host's build account beside 1255: 9 browser tests and the smoke check pass, and the neighbouring sites answer as before. **Next:** every step left in Phases 1, 3 and 4 waits for the owner.
+
 ## Finished step moved from `BUILD.md` on 2026-12-22 (`P3.1a`)
 
 - [x] **P3.1a · Write patch rules first** · Track P · Depends on: P1.6 (open, waived by Q-114), P1.9 (open, waived by Q-114), P1.10 (open, waived by Q-114)

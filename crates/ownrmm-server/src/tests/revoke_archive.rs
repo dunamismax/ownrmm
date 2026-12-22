@@ -1591,3 +1591,40 @@ fn pr_110_mt_97_tm_6_operator_disconnect_mid_commit_still_closes_live_channels_w
         owned.stop().await;
     });
 }
+
+/// PR-110, PR-112 (`P1.11`): an agent that is still sending when it is revoked gets its `4403`. The server keeps
+/// reading after the close frame, so the agent's bytes do not make the operating system reset the connection and
+/// destroy the frame, and it ends the connection when the agent answers or, at the latest, at its deadline.
+#[test]
+fn pr_110_pr_112_a_revoked_channel_is_read_until_the_agent_answers_or_the_deadline() {
+    ownrmm_db::testing::run(async {
+        // The first server's deadline never comes in this test; the second's comes at once.
+        for (close_timeout, answers) in [(Duration::from_secs(600), true), (Duration::from_millis(50), false)] {
+            let bounds = Bounds { channel_close_timeout: close_timeout, ..generous_bounds() };
+            let Some(world) = World::start(bounds).await else { return };
+            let admin = world.operator("admin", true).await;
+            let cookie = world.session(&admin).await;
+            let tenant = world.tenant(&cookie, "Close Tenant").await;
+            let (device, key) = enroll_device(&world, &cookie, &tenant, "Site", 0x93).await;
+            let mut ws = connect_and_hello(&world, &device, &key, "198.51.100.93").await;
+
+            let path = format!("/api/v1/tenants/{tenant}/devices/{device}/revoke");
+            let revoked = world.call("POST", &path, Some(&cookie), Some("{}")).await;
+            assert_eq!(revoked.status, 200, "{}", revoked.text());
+            assert_eq!(ws.expect_close(close::REVOKED).await, "revoked");
+            // The wait for the answer keeps the socket alone, not the device's registration.
+            until("device unregistered", || world.state().0.channels.connection_info(&device).is_none()).await;
+
+            if answers {
+                for _ in 0..20 {
+                    ws.send_text(b"output of the script that is still running").await;
+                }
+                let still_open = tokio::time::timeout(Duration::from_millis(300), ws.recv()).await;
+                assert!(still_open.is_err(), "the server ended the connection unanswered: {still_open:?}");
+                ws.send_close(close::REVOKED, "").await;
+            }
+            assert_eq!(ws.recv().await, ClientWsEvent::Eof);
+            world.stop().await;
+        }
+    });
+}

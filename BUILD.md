@@ -10,16 +10,16 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and the fixes `P1.11` to `P1.15`. |
-| **Next step** | `P1.11 · Tell a revoked agent every time` (Track S, A) and `P1.14` (Track O). Then `P1.12`, and `P3.1b · Scan and report` (Track A) once `P1.11` has left Track A; `P1.13` and `P1.15` fit beside other tracks. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello), `P1.10` (the walkthrough) and the fixes `P1.12` to `P1.15`. |
+| **Next step** | `P1.14 · Find the last passing run reliably` (Track O). Then `P1.12` (Track P, D, S) and `P3.1b · Scan and report` (Track A), which `P1.11` no longer holds up; `P1.13` and `P1.15` fit beside other tracks. `P4.2a`, `P4.2b` and `P4.3a` are ready too. |
 | **In progress** | None (no active session, no lab VM reserved). |
 | **Background run** | None. CI passed on `9476869` (run `51014888506`), including `Rust gate (Windows)`, the web gate and the console against a real server. `Scripts and workflows` was skipped, since nothing it covers changed. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design) and `Q-54` before `P15.2`. |
 | **Live site** | `ownrmm-server` `9476869`, deployed 2026-12-22 with migration `0018`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
-| **`main`** | Level with the live server at `9476869` and the live site at `4feb88b`, apart from documentation. |
-| **Last updated** | 2026-12-22. Wrote the Windows Update rules (`P3.1a`), and recorded the owner's answers to `Q-119` to `Q-123`. See the [handoff](#handoff-log). |
+| **`main`** | Ahead of the live server, which is still on `9476869`: `P1.11` changes how the server closes an agent's channel and how the agent reconnects, and is not deployed. `P3.1a` added types that nothing sends yet. Level with the live site at `4feb88b`. |
+| **Last updated** | 2026-12-22. A revoked agent reads its `4403` every time, and reconnects sooner while a script runs (`P1.11`, `Q-124`). See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -118,7 +118,7 @@ Each risk has a step that checks it and a fallback if the check fails.
 
 When a new design or operational question comes up, add a row with a sensible default, marked as a default, and keep moving unless it is an **Owner gate**. Use each default until the owner decides otherwise.
 
-All **122 settled `Q-n` decisions** (every one from `Q-1` to `Q-123` except `Q-54`) are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
+All **123 settled `Q-n` decisions** (every one from `Q-1` to `Q-124` except `Q-54`) are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ All **122 settled `Q-n` decisions** (every one from `Q-1` to `Q-123` except `Q-5
 ## Phase overview
 
 - [x] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site, live at https://ownrmm.com (`P0.7`). Closed on 2026-12-11; its completed steps are in `docs/build-history.md`.
-- [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11` to `P1.15`). **`P1.9` meets the first usable milestone.**
+- [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`), jobs and script runs (`P1.4`), the agent core (`P1.5`), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11`, done, to `P1.15`). **`P1.9` meets the first usable milestone.**
 - [x] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`). Closed on 2026-12-22; its completed steps are in `docs/build-history.md`.
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
 - [ ] **Phase 4 · Remote support, backups and signed distribution.** The RustDesk bridge (`P4.1`), backup monitors (`P4.2`), the interactive shell (`P4.3`), the installer and code signing (`P4.4`), signed self-update (`P4.5`) and signed-script mode (`P4.6`).
@@ -270,13 +270,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A fresh session that did not write the guide follows it the way a person would, through the console and the Windows desktop with computer use (Q-115). It uses a lab-only account and never the owner's own. An outside evaluator may follow it too, once the owner has approved inviting one (Q-43). Record elapsed time to first inventory on completion, where they needed help or stopped, whether they found the result after reopening the console, and the one missing capability they name. Keep incomplete attempts in the [walkthrough findings](docs/community-priorities.md#what-could-change-the-ranking). This criterion blocks nothing in Phases 2 to 4.
   - Note (owner, 2026-12-10): this was one criterion of `P1.9`, split out so that the first deploy and the first usable milestone do not wait on a person's time. Since 2026-12-22 a session can finish `P1.10` too (Q-115). Only lab machines enroll against the owner's instance (`AGENTS.md`, section 10), so an outside evaluator needs an instance of their own, and the first supported way to install one is `P5.3`'s kit.
 
-- [ ] **P1.11 · Tell a revoked agent every time** · Track S, A · Depends on: none
-  - Spec: PR-49, PR-112; TM-1, TM-56; MT-95. Touches: channel close, the real-server agent test, the fence test.
-  - [ ] Find why `p1_5_tm_1_real_server_identity_enrollment_handshake_jobs_revocation_and_reenrollment` sometimes sees a network error where it expects close code `4403`, and fix the cause where it is: in the server, the agent or the test's proxy. Before the fix it failed under load in 3 of 39 runs at `445d5e2` and 1 of 38 with `P2.7a`. After it, at least 100 runs under the same load pass, with the load recorded. The fix does not loosen what the test expects.
-  - [ ] A test shows that a revoked agent stops its running script promptly even when the close frame is lost, or the step records exactly what remains and brings it to the owner.
-  - [ ] `tm_56_active_server_advisory_fence_excludes_second_instance_until_released` counts only its own database's locks, and passes while another `ownrmm-server` runs on the same PostgreSQL cluster.
-
-- [ ] **P1.12 · Cancel waiting jobs, and outlast a slow change** · Track P, D, S · Depends on: P1.11
+- [ ] **P1.12 · Cancel waiting jobs, and outlast a slow change** · Track P, D, S · Depends on: P1.11 (closed)
   - Spec: MT-95, MT-99; PR-156; [Q-82 and Q-88](docs/decisions.md). Touches: the script withdrawal, `Bounds::turn_wait`, `docs/security.md`.
   - [ ] MT-99 says, before the code, that withdrawing a version's approval also cancels every job made from it that has no start grant yet, those a rule made included. It happens in the withdrawal's own transaction, in MT-95's lock order, with the withdrawing operator recorded as the one who asked. A job that already has its grant is not touched.
   - [ ] Tests cover an offline device's waiting job, a job granted at the same moment, more waiting jobs than one batch, a script of the global library used in several tenants, and a failed audit write that leaves both the approval and the jobs as they were.
@@ -562,11 +556,12 @@ What makes v1.0.0 something anyone can install, sign in to and read about. The m
   - [ ] Also record the database pool and listener use, queue age, the growth of disk and of the write-ahead log (WAL), the headroom under each cap, and the health of neighboring sites on the host. On contention, or any impact on a neighbor, abort the run and discard the baseline.
 
 - [ ] **P6.1 · The load and resilience proof** · Track O, S · Depends on: P6.1b
-  - Spec: TM-10, TM-11, TM-13, TM-15, TM-41, TM-47, TM-56; PR-104, PR-118, PR-145, PR-149; MT-23, MT-40, MT-84. Touches: staging recovery and report.
+  - Spec: TM-10, TM-11, TM-13, TM-15, TM-41, TM-47, TM-56; PR-104, PR-118, PR-145, PR-149, PR-195; MT-23, MT-40, MT-84. Touches: staging recovery and report.
   - [ ] A reconnect storm: every agent is dropped at once and the server's address changes, as it does when the host's dynamic DNS moves. All reconnect within a stated time and the server stays up.
   - [ ] A server restart in the middle of the run loses no job. If the host cannot reach the target, the measured ceiling is recorded and the owner decides (R-9).
   - [ ] Make the address change in isolation, with the real rate limits. Match every issued ID to its grant, execution, result and hash. Include the oldest peer and a stalled database. After any tuning, test the whole bound again.
   - Note (from `P1.2g`): the stage sizes are unmeasured (Q-63). Count the `stage_full` lines during the reconnect storm: any for the agent listener means real connections gave way, and decides Q-62 and Q-63.
+  - Note (from `P1.11`): measure an outage in which every agent runs a script, since each then tries again every 30 to 60 seconds (PR-195). A simulation of 2,500 gives about 3,300 attempts a minute, and 76 in the busiest second when the server is back. Measure many agents behind one address too: section 16 allows 600 channel attempts a minute for each, which about 450 such agents reach. The rest get `429` and come later (2,500 took about 6.5 minutes in the simulation). The limit is unchanged, and the owner knows of it.
 
 - [ ] **P6.2a · Trace every threat control** · Track O · Depends on: P6.3, P6.1, P5.5
   - Spec: TM-1 to TM-56; PR-145 to PR-152; MT-95 to MT-98. Touches: docs/security-review.md.
@@ -666,6 +661,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-22 · Track S, A, D · Closed `P1.11 · Tell a revoked agent every time`.**
+
+- The race was an agent bug, not a lost frame. macOS refuses a socket timeout on a connection that is closed both ways, and the agent reported a network error with `4403` unread. It now reads what has arrived first. The server also waits up to 5 seconds for the agent's answer before it drops the socket. The final code passed 100 of 100 runs under load, where the old code failed 27 of 60.
+- While a script runs, the agent's own wait before it reconnects is at most 60 seconds (`PR-195`, `Q-124`), so a revoked agent whose `4403` was lost stops its script sooner. The independent reader's main finding: shortened waits would have doubled the normal ones sooner, so they no longer move the ceiling. `4401` and `unsupported_protocol` keep their longer waits, as documented exceptions.
+- `P6.1` measures the cost: more attempts in an outage, and the limit of 600 a minute for one address, which about 450 agents that all run a script would reach. The limit is unchanged.
+- `tm_56` counts only its own database's locks, so it passes beside another server on the cluster.
+- Gate: `cargo test --workspace --locked` on a cluster with the locale `C` gave 1,078 passed, 0 failed, 7 ignored. Clippy, formatting, the workspace rules, `sqlx-prepare.sh --check` and `check-windows-agent.sh` pass. It ran with the uncommitted work of `P1.14` in the tree, which changes no Rust. Nothing ran on a Windows lab machine. Not deployed (`Deploy: N/A`): the live server is still on `9476869`. **Next:** `P1.14`, then `P1.12` and `P3.1b`.
+
 **2026-12-22 · Track P · Closed `P3.1a · Write patch rules first`.**
 
 - [docs/spec/patching.md](docs/spec/patching.md) has `WU-1` to `WU-114`. The report, its answer and the compiled policy are `PR-191` to `PR-194`; the types and the worker's state machine are in `ownrmm_proto::patch`. No frame is sent yet, and `types.ts` did not change.
@@ -681,11 +684,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Phases 3 and 4 may start while Phase 1 is open (`Q-114`). Native sleep, hibernate and Windows Hello stay open until the owner designates a machine, and must pass before 1.0 (`Q-116`). A fresh session with computer use follows the walkthrough (`Q-115`).
 - Scheduled the unscheduled ideas: `P1.11` (the revoked agent), `P1.13` (device links) and `P10.6` (scripts as the signed-in user, after 1.0). `P1.15` turns on Tailscale's unattended mode on the lab VMs (`Q-117`).
 - Documentation only. **Next:** `P1.11` and `P3.1a`.
-
-**2026-12-22 · Track S, P, W, D · Closed `P2.7 · Schedules and triggered remediations`, and with it Phase 2.**
-
-- Specified `MT-155` (the rule routes) and `MT-156` (signed-script mode). The independent reader had seven findings. The ones that mattered most: a technician would have read parameter values that nothing else shows them, and a server stop could have been cleared without a trace in the audit log.
-- Built the routes to list, read, create, save, enable, disable and delete a rule, and its runs; and the console page **Rules** with the editor, the next run in the rule's own time zone, and what stopped a rule and what to do about it. A job now says which rule made it.
-- Proved the criterion in all five browsers against a real server: each trigger is set in the console, provoked twice, held back, disabled, and its next occurrence makes no job. The test makes a schedule due by moving its next slot back a day in its own database, so the server has no path for tests. An enrollment sets a rule off once for a device, so its second provocation is the repeated enrollment (`PR-35`) and no cooldown is left to see.
-- Bound signed-script mode to `P4.6` with `MT-156` and a new criterion there. Moved the Phase 2 section to `docs/build-history.md`, and scheduled and triggered scripts to the built lists in `README.md` and `site/`.
-- Gate: `cargo test --workspace --locked` gave 1,051 passed, 0 failed, 7 ignored; the console has 177 unit tests, and all its browser tests pass in five projects (310 passed, 65 skipped) and against the server (370 passed, 5 skipped). Deployed `ownrmm-server` `9476869` (from `08a961f`): dump and audit anchor taken (3 chains, 0 broken), migration `0018` applied, `/healthz` reports it, no warning or error logged, neighbouring sites healthy. Then deployed ownrmm.com `4feb88b` (from `4b603e5`), once the owner approved installing Chromium build 1260 for the host's build account beside 1255: 9 browser tests and the smoke check pass, and the neighbouring sites answer as before. **Next:** every step left in Phases 1, 3 and 4 waits for the owner.

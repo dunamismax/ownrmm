@@ -205,6 +205,9 @@ pub struct Bounds {
     pub channel_hello_min_interval: Duration,
     /// Bounded write timeout for flushing a WebSocket frame on an established connection.
     pub channel_write_timeout: Duration,
+    /// How long an agent channel is still read after the server's close frame, until the agent answers it
+    /// (RFC 6455 section 7.1.1): 5 seconds, inside `drain_timeout`.
+    pub channel_close_timeout: Duration,
     /// Maximum inbound frame size from agent to server after `welcome` (protocol section 16: 256 KiB).
     pub channel_frame_bytes_to_server: usize,
     /// Maximum outbound frame size from server to agent after `welcome` (protocol section 16: 1 MiB).
@@ -584,6 +587,7 @@ impl Default for Bounds {
             channel_errors_per_minute: 10,
             channel_hello_min_interval: Duration::from_secs(60),
             channel_write_timeout: Duration::from_secs(5),
+            channel_close_timeout: Duration::from_secs(5),
             channel_frame_bytes_to_server: FRAME_BYTES_TO_SERVER,
             channel_frame_bytes_to_agent: FRAME_BYTES_TO_AGENT,
             policy_set_min_interval: Duration::from_secs(60),
@@ -1194,6 +1198,8 @@ mod tests {
         assert_eq!(bounds.channel_errors_per_minute, 10);
         assert_eq!(bounds.channel_hello_min_interval, Duration::from_secs(60));
         assert_eq!(bounds.channel_write_timeout, Duration::from_secs(5));
+        assert_eq!(bounds.channel_close_timeout, Duration::from_secs(5));
+        assert!(bounds.channel_close_timeout < bounds.drain_timeout, "a silent agent does not hold up a shutdown");
         assert_eq!(
             (bounds.channel_frame_bytes_to_server, bounds.channel_frame_bytes_to_agent),
             (256 * 1024, 1024 * 1024)

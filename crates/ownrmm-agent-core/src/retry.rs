@@ -119,6 +119,10 @@ impl ReconnectBackoff {
 
     /// Computes the next wait in milliseconds after a connection attempt or session ends (`PR-104` to `PR-107`).
     ///
+    /// `job_running` says whether a job's process is running now. If so, the agent's own part of the wait is at
+    /// most [`INITIAL_CEILING_MS`], so that a revoked agent that missed its `4403` learns of it soon (`P1.11`). A
+    /// wait the server stated, `4401`, `4403` and an unsupported protocol keep theirs (`PR-195`).
+    ///
     /// # Errors
     ///
     /// Returns [`RandomError`] if the random source fails.
@@ -126,6 +130,7 @@ impl ReconnectBackoff {
         &mut self,
         ending: &ConnectionEnding,
         mono_now_ms: u64,
+        job_running: bool,
         rng: &dyn RandomSource,
     ) -> Result<u64, RandomError> {
         // PR-105: reset ceiling only if the connection stayed authenticated for at least 60 seconds.
@@ -143,30 +148,30 @@ impl ReconnectBackoff {
             ConnectionEnding::CloseCode(4401) => {
                 // PR-107: 4401 starts PR-104 at the 15-minute ceiling.
                 self.next_ceiling_ms = Some(MAX_CEILING_MS);
-                self.next_pr104_wait_ms(rng)
+                self.next_pr104_wait_ms(false, rng)
             }
             ConnectionEnding::Bye { reason, retry_after_s } => {
                 let base_ms = retry_after_s.min(MAX_RETRY_AFTER_S).saturating_mul(1_000);
                 let extra_ms = match reason {
-                    ByeReason::RateLimited => self.next_pr104_wait_ms(rng)?,
+                    ByeReason::RateLimited => self.next_pr104_wait_ms(job_running, rng)?,
                     ByeReason::Restart | ByeReason::Shutdown | ByeReason::Replaced => {
                         // PR-106: wait retry_after_s plus the first wait of PR-104. If the server keeps
                         // dropping us before STABLE_SESSION_MS, next_pr104_wait_ms still starts at [1s, 30s]
                         // on a clean restart and backs off if it flaps.
-                        self.next_pr104_wait_ms(rng)?
+                        self.next_pr104_wait_ms(job_running, rng)?
                     }
                 };
                 Ok(base_ms.saturating_add(extra_ms))
             }
             ConnectionEnding::CloseCode(4429) => {
                 let base_ms = DEFAULT_RATE_LIMIT_RETRY_S.saturating_mul(1_000);
-                let extra_ms = self.next_pr104_wait_ms(rng)?;
+                let extra_ms = self.next_pr104_wait_ms(job_running, rng)?;
                 Ok(base_ms.saturating_add(extra_ms))
             }
             ConnectionEnding::HttpStatus { status: 429, retry_after_s } => {
                 let wait_s = retry_after_s.unwrap_or(DEFAULT_RATE_LIMIT_RETRY_S).min(MAX_RETRY_AFTER_S);
                 let base_ms = wait_s.saturating_mul(1_000);
-                let extra_ms = self.next_pr104_wait_ms(rng)?;
+                let extra_ms = self.next_pr104_wait_ms(job_running, rng)?;
                 Ok(base_ms.saturating_add(extra_ms))
             }
             ConnectionEnding::NetworkError
@@ -176,7 +181,7 @@ impl ReconnectBackoff {
             | ConnectionEnding::CaptivePortal
             | ConnectionEnding::ProxyAuthRequired
             | ConnectionEnding::CloseCode(_)
-            | ConnectionEnding::HttpStatus { .. } => self.next_pr104_wait_ms(rng),
+            | ConnectionEnding::HttpStatus { .. } => self.next_pr104_wait_ms(job_running, rng),
         }
     }
 
@@ -195,10 +200,10 @@ impl ReconnectBackoff {
             Some(403) => Ok(EnrollRetryDecision::StopTokenRefused),
             Some(429) => {
                 let wait_s = retry_after_s.unwrap_or(DEFAULT_RATE_LIMIT_RETRY_S).min(MAX_RETRY_AFTER_S);
-                let wait_ms = wait_s.saturating_mul(1_000).saturating_add(self.next_pr104_wait_ms(rng)?);
+                let wait_ms = wait_s.saturating_mul(1_000).saturating_add(self.next_pr104_wait_ms(false, rng)?);
                 Ok(EnrollRetryDecision::RetryAfterMs(wait_ms))
             }
-            _ => Ok(EnrollRetryDecision::RetryAfterMs(self.next_pr104_wait_ms(rng)?)),
+            _ => Ok(EnrollRetryDecision::RetryAfterMs(self.next_pr104_wait_ms(false, rng)?)),
         }
     }
 
@@ -208,12 +213,14 @@ impl ReconnectBackoff {
         self.next_ceiling_ms
     }
 
-    fn next_pr104_wait_ms(&mut self, rng: &dyn RandomSource) -> Result<u64, RandomError> {
+    fn next_pr104_wait_ms(&mut self, job_running: bool, rng: &dyn RandomSource) -> Result<u64, RandomError> {
         match self.next_ceiling_ms {
             None => {
                 self.next_ceiling_ms = Some(INITIAL_CEILING_MS);
                 rng.uniform_u64(FIRST_WAIT_MIN_MS, FIRST_WAIT_MAX_MS)
             }
+            // A shortened wait leaves the ceiling where it was: the normal waits go on from there afterwards.
+            Some(_) if job_running => rng.uniform_u64(INITIAL_CEILING_MS / 2, INITIAL_CEILING_MS),
             Some(ceiling) => {
                 let clamped = ceiling.clamp(INITIAL_CEILING_MS, MAX_CEILING_MS);
                 let next = clamped.saturating_mul(2).min(MAX_CEILING_MS);

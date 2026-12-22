@@ -1763,6 +1763,71 @@ fn p1_5_tm_1_real_server_identity_enrollment_handshake_jobs_revocation_and_reenr
     }
 }
 
+/// PR-49, PR-110, PR-112 (`P1.11`): a revoked agent whose `4403` is lost on the way keeps its script running only
+/// until its next handshake. The proxy drops the server's close frame and cuts the connection, so the agent sees
+/// a network error. Its first wait is at most 30 seconds (PR-104), and the handshake after it answers `4403`.
+#[test]
+fn p1_11_pr_112_a_lost_4403_ends_the_running_script_at_the_next_handshake() {
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("P111 Lab Tenant");
+    let site = harness.create_site(&tenant.id, "Main Lab");
+    let token = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+    let dir = TempDir::new("ownrmm-p111-agent");
+    let mut driver = RealFsSimDriver::new(dir.path.clone(), "lab-agent-1");
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&token.token).expect("token"));
+    driver.inner.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"still running\n".to_vec() }],
+        exit: ProcessExit::Exited(0),
+        exit_after_ms: None,
+    });
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.poll_slice_ms = 20;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open agent");
+    let mut transport = harness.agent_transport();
+    let LoopStep::Enrolled(device_id) = agent.step(&mut driver, &mut transport) else {
+        panic!("agent did not enroll");
+    };
+
+    let session = thread::spawn(move || {
+        let step = agent.step(&mut driver, &mut transport);
+        (agent, driver, transport, step)
+    });
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} did not happen in time");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    until("the agent's connection", &|| harness.get_device(&tenant.id, &device_id).connected);
+    let job_id = harness.run_adhoc_job(&tenant.id, &device_id, "Start-Sleep 300").jobs[0].id.clone();
+    until("the script's start", &|| harness.get_job(&tenant.id, &job_id).summary.state == JobState::Running);
+
+    // `4403` and its reason, as the server writes them.
+    harness.proxy.arm_drop_server_frame_once(vec![b"\x11\x33revoked".to_vec()]);
+    assert!(harness.revoke_device(&tenant.id, &device_id).revoked_ms.is_some());
+
+    let (mut agent, mut driver, mut transport, lost) = session.join().expect("agent thread");
+    assert!(harness.proxy.did_drop_server_frame(), "the close frame was the frame that was lost");
+    let LoopStep::SessionEnded { ending: ConnectionEnding::NetworkError, wait_ms } = lost else {
+        panic!("without the close frame the agent sees a network error, got {lost:?}");
+    };
+    assert!(wait_ms <= crate::retry::FIRST_WAIT_MAX_MS, "PR-104: the next handshake comes within 30 s: {wait_ms}");
+    assert_eq!(driver.inner.processes.kill_all_count, 0, "PR-108: a network error stops no script");
+    assert!(matches!(agent.store().identity(), IdentityState::Enrolled { revoked: false, .. }));
+
+    let told = agent.step(&mut driver, &mut transport);
+    assert!(
+        matches!(told, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(close::REVOKED), .. }),
+        "PR-49: the next handshake says it, got {told:?}"
+    );
+    assert_eq!(driver.inner.processes.kill_all_count, 1, "PR-112: the script's process tree is ended");
+    assert_eq!(driver.inner.processes.spawn_count, 1, "nothing else ever ran");
+    assert!(matches!(agent.store().identity(), IdentityState::Enrolled { revoked: true, .. }));
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Test 2: Offline proof of `Q-55` local identity reset and `TM-52` 6-month resume / stale schema / corrupt cache
 // ---------------------------------------------------------------------------------------------------------

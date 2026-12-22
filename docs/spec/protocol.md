@@ -525,7 +525,7 @@ The server can tell an agent that an update exists. Only the release key can mak
 
 ## 14. Reconnection
 
-- **PR-104.** After a connection ends, the agent waits before the next attempt. The first wait is uniformly random between 1 and 30 seconds. Each later wait has a ceiling that starts at 60 seconds and doubles up to 15 minutes, and is uniformly random between half the ceiling and the ceiling. A thousand agents dropped in the same instant therefore return spread over half a minute, not in the same second (`P1.5`).
+- **PR-104.** After a connection ends, the agent waits before the next attempt. The first wait is uniformly random between 1 and 30 seconds. Each later wait has a ceiling that starts at 60 seconds and doubles up to 15 minutes, and is uniformly random between half the ceiling and the ceiling. A thousand agents dropped in the same instant therefore return spread over half a minute, not in the same second (`P1.5`). A wait drawn while a job runs is limited by PR-195.
 - **PR-105.** The ceiling returns to its start only after a connection has stayed authenticated for 60 seconds. A connection that authenticates and drops at once does not reset it.
 - **PR-106.** Before it closes a connection on purpose, the server sends `bye` `{"reason", "retry_after_s"}` where it can, with `retry_after_s` from 0 to 3600. The reasons: `restart` (then close code `1012`), `shutdown` (`1001`), `replaced` (`4409`) and `rate_limited` (`4429`). The agent then waits `retry_after_s` plus the first wait of PR-104. An HTTP `429` states the wait in a `retry-after` header as a number of seconds, and the agent reads no other form of it.
 - **PR-107.** How the agent treats each ending:
@@ -534,19 +534,26 @@ The server can tell an agent that an update exists. Only the release key can mak
   | --- | --- |
   | Network error, TLS failure, a timeout of PR-127 or PR-131, `1001`, `1006`, `1012`, `4400`, `4408`, `4409`, `4413` | PR-104 |
   | `4429`, or HTTP `429` | after the wait stated by `bye` or `retry-after` (at most one hour; none stated counts as 60 seconds), then PR-104 |
-  | `4401` (not authenticated) | PR-104, starting at the 15-minute ceiling |
+  | `4401` (not authenticated) | PR-104, starting at the 15-minute ceiling, also while a job runs (PR-195) |
   | `4403` (revoked) | once an hour, give or take 10 minutes; see [section 15](#15-revocation) |
   | `unsupported_protocol` (PR-42) | once every 6 hours, give or take 1 |
   | Any other close code, and any other HTTP status in answer to the upgrade (a proxy answers `502` or `503` during every deploy) | PR-104 |
 
 - **PR-108.** While it is disconnected the agent goes on enforcing the policy it holds, finishes the jobs that are running and keeps output and results for the reconnect. It starts no waiting job while disconnected. PR-78 and PR-147 apply after authentication. It accepts nothing new. An agent that cannot verify the server, or does not understand what it is told, does the same and weakens no protection (AGENTS.md, section 8).
 - **PR-109.** A TLS failure is written to the local log with its cause where the agent can tell it: a clock outside the certificate's validity, an unknown issuer (possible interception), a name mismatch, or a pin mismatch (R-7).
+- **PR-195.** *Waits while a job runs* (`P1.11`, Q-124). A revoked agent that missed its `4403` learns of it at its next handshake (PR-49), and its scripts can go on running until then. So when the agent draws a wait of PR-104 while a job is running, the ceiling of that wait is 60 seconds, whatever the ceiling has doubled to: the wait is uniformly random between 30 and 60 seconds. A first wait stays between 1 and 30 seconds.
+  1. A job is running from the creation of its process until the agent has seen it end, as `heartbeat` counts it in `jobs_running` (PR-60). One that is being ended still counts. One that was accepted and not started does not, and neither does one that has ended and whose result has not been sent.
+  2. A wait limited by this rule does not move the ceiling of PR-104. The first wait drawn with no job running uses the ceiling as it was, and doubling goes on from there. PR-105 resets it as before.
+  3. What counts is the moment the wait is drawn. No job starts during a wait (PR-108), and a job that ends during one leaves that wait as it is.
+  4. A wait the server stated (`retry_after_s` of `bye`, `retry-after` of a `429`, or the 60 seconds that count when none is stated) is kept in full. Only the wait of PR-104 that is added to it is limited.
+  5. It applies to every wait of PR-104, whichever rule calls for it, a TLS failure included: the agent verifies the server each time and trusts nothing it could not verify. The exceptions are the endings with a wait of their own in PR-107: `4401`, `4403` and `unsupported_protocol`. On `4403` no job is left running (PR-112). On the other two a script can run through a wait of up to 15 minutes or 7 hours. The server answers `4401` to a device it does not know or cannot verify, never to one it knows is revoked (PR-49).
+  6. This limits the wait, not the time to learn of a revocation. A silent connection (PR-62), a stalled attempt (PR-127, PR-131) and a wait the server stated (at most an hour) come on top, and an agent that cannot reach the server learns nothing.
 
 ## 15. Revocation
 
 - **PR-110.** An operator revokes a device. In one transaction the server marks the device revoked, ends its unfinished jobs as `revoked` (PR-139) and writes the audit entry; then it closes the device's connection with `4403`, in the same step and not on a timer.
 - **PR-111.** A revoked device's key is never accepted again: the handshake ends in `4403` (PR-49) for as long as the record exists, and the same key cannot be enrolled again (PR-36).
-- **PR-112.** On `4403` the agent ends every running job's process tree, records each of those jobs and every job it had accepted and not started as `cancelled`, so none ever starts, and accepts nothing. It keeps enforcing the last policy it verified, so the machine's protection does not fall away with its enrollment. It tries the channel again as PR-107 says; if a later handshake ends in `welcome` it was not revoked after all (a server mistake, or a database restored to before the revocation) and it returns to normal service. Otherwise it returns only by enrolling again (PR-41). `4403` is therefore not something a brief impostor can use to silence a fleet for long: an agent it reaches loses its running jobs and is back within about an hour.
+- **PR-112.** On `4403` the agent ends every running job's process tree, records each of those jobs and every job it had accepted and not started as `cancelled`, so none ever starts, and accepts nothing. It keeps enforcing the last policy it verified, so the machine's protection does not fall away with its enrollment. An agent that missed the `4403` does the same when a later handshake ends in one; PR-195 limits its waits while a job runs. It tries the channel again as PR-107 says; if a later handshake ends in `welcome` it was not revoked after all (a server mistake, or a database restored to before the revocation) and it returns to normal service. Otherwise it returns only by enrolling again (PR-41). `4403` is therefore not something a brief impostor can use to silence a fleet for long: an agent it reaches loses its running jobs and is back within about an hour.
 - **PR-113.** Revoking a token stops further enrollments with it and changes nothing for devices it already enrolled.
 
 ## 16. Limits
@@ -1445,3 +1452,13 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-114`), which says what eve
   2. `update_decisions` is a map from a key of `WU-60` to a scalar in the form of `PR-169` whose every source is a **decision source**: `{ "level", "target"?, "tag_priority"?, "decision_id", "decision_version" }`. It obeys the level rules of `PolicySource`, is never `builtin`, and names no entry of the top-level `sources`, because a decision is no policy. The rule of `PR-171`, item 6, that every source matches such an entry holds for every other setting of the family. The value is `{"decision"}`, one of `approve`, `hold` and `decline`, with `through_revision` for an approval of an `update:` key and `released_through_ms` for an approval of a `kb:` key (`WU-62`), and neither otherwise.
   3. The reason, the author and the time of a decision stay on the server. `released_through_ms` is part of the decision, so equal inputs still compile to equal bytes (`PR-172`).
   4. The reader of this family is written by `P3.2a`. Until an agent lists `windows_update` in `hello.policy_schemas`, the server leaves the family out (`PR-95`).
+
+## Waits while a job runs · 2026-12-22 (`P1.11`)
+
+PR-195 is new. PR-104, PR-107 and PR-112 each name it, and nothing else about them changed. The owner chose faster reconnection while a script runs (Q-124). An independent reader read the rule before the code was written (Q-87), and these findings changed it:
+
+- Shortened waits would have doubled the ceiling of PR-104 sooner, so a script that ended in the middle of an outage could have left its result unsent for longer than before. They no longer move it.
+- PR-62 and PR-146 also lead to PR-104, and the table of PR-107 does not list them. The rule therefore covers every wait of PR-104, whichever rule calls for it.
+- The text did not say what it leaves open. It now names a silent connection, a stalled attempt, a wait the server stated, `4401`, `unsupported_protocol`, and an agent that cannot reach the server.
+
+*Load, for `P6.1` to measure.* A simulation of 2,500 agents that all run a script through an outage gives about 3,300 attempts a minute, against about 230 with the normal waits. When the server is back, its busiest second sees 76 of them; a server restart brings about 107 today. Section 16 allows one address 600 channel attempts a minute, so about 450 such agents behind one address reach it. In the simulation 800 behind one address had 200 refused once and all back within 2 minutes, and 2,500 took about 6.5 minutes. The limit is unchanged.

@@ -14,6 +14,7 @@ use ownrmm_proto::limits::{JOB_LIFE_LAG_MS, JOB_LIFE_MS, Limits, START_ANSWER_MS
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
+use crate::agent::{ChannelEvent, ChannelSession, ChannelTransport, LiveTransport};
 use crate::clock::{
     BACKWARD_JUMP_TOLERANCE_MS, ClockError, ClockInvalidReason, HeartbeatTimeOutcome, MonotonicClock, OsRandom,
     RandomError, RandomSource, ResumeOutcome, ServerTimeEstimator, WallClock,
@@ -601,7 +602,7 @@ fn q_93_middlebox_resetting_split_client_hello_fails_cleanly_and_backs_off() {
     assert_eq!(err.to_connection_ending(), ConnectionEnding::TlsFailure(TlsFailureCause::HandshakeFailed));
 
     let mut backoff = ReconnectBackoff::new();
-    let wait = backoff.next_wait_ms(&err.to_connection_ending(), 0, &OsRandom).expect("wait");
+    let wait = backoff.next_wait_ms(&err.to_connection_ending(), 0, false, &OsRandom).expect("wait");
     assert!((FIRST_WAIT_MIN_MS..=FIRST_WAIT_MAX_MS).contains(&wait));
     handle.join().expect("middlebox");
 }
@@ -642,8 +643,8 @@ fn pr_6_proxy_407_demands_credentials_without_forwarding_or_looping() {
 
     let min_rng = ExtremalRng { pick_max: false };
     let mut backoff = ReconnectBackoff::new();
-    let w1 = backoff.next_wait_ms(&err.to_connection_ending(), 0, &min_rng).expect("w1");
-    let w2 = backoff.next_wait_ms(&err.to_connection_ending(), w1, &min_rng).expect("w2");
+    let w1 = backoff.next_wait_ms(&err.to_connection_ending(), 0, false, &min_rng).expect("w1");
+    let w2 = backoff.next_wait_ms(&err.to_connection_ending(), w1, false, &min_rng).expect("w2");
     assert_eq!(w1, FIRST_WAIT_MIN_MS);
     assert_eq!(w2, INITIAL_CEILING_MS / 2);
 
@@ -1209,42 +1210,46 @@ fn pr_40_pr_104_to_pr_107_backoff_bounds_reset_and_endings() {
         (MAX_CEILING_MS / 2, MAX_CEILING_MS), // capped at 15 minutes
     ];
     for (lo, hi) in expected {
-        assert_eq!(b_min.next_wait_ms(&ConnectionEnding::NetworkError, 0, &min_rng).expect("min"), lo);
-        assert_eq!(b_max.next_wait_ms(&ConnectionEnding::NetworkError, 0, &max_rng).expect("max"), hi);
+        assert_eq!(b_min.next_wait_ms(&ConnectionEnding::NetworkError, 0, false, &min_rng).expect("min"), lo);
+        assert_eq!(b_max.next_wait_ms(&ConnectionEnding::NetworkError, 0, false, &max_rng).expect("max"), hi);
     }
 
     // PR-105: session lasting 59,999 ms does NOT reset ceiling; 60,000 ms DOES reset.
     b_min.note_authenticated(1_000);
     let still_capped =
-        b_min.next_wait_ms(&ConnectionEnding::NetworkError, 1_000 + STABLE_SESSION_MS - 1, &min_rng).expect("w");
+        b_min.next_wait_ms(&ConnectionEnding::NetworkError, 1_000 + STABLE_SESSION_MS - 1, false, &min_rng).expect("w");
     assert_eq!(still_capped, MAX_CEILING_MS / 2);
 
     b_min.note_authenticated(100_000);
-    let reset = b_min.next_wait_ms(&ConnectionEnding::NetworkError, 100_000 + STABLE_SESSION_MS, &min_rng).expect("w");
+    let reset =
+        b_min.next_wait_ms(&ConnectionEnding::NetworkError, 100_000 + STABLE_SESSION_MS, false, &min_rng).expect("w");
     assert_eq!(reset, FIRST_WAIT_MIN_MS);
 
     // PR-107 endings: 4401 starts at 15-minute ceiling; 4403 is 50-70m; unsupported_protocol is 5-7h.
     let mut b_4401 = ReconnectBackoff::new();
-    assert_eq!(b_4401.next_wait_ms(&ConnectionEnding::CloseCode(4401), 0, &min_rng).expect("w"), MAX_CEILING_MS / 2);
-    assert_eq!(b_4401.next_wait_ms(&ConnectionEnding::CloseCode(4401), 0, &max_rng).expect("w"), MAX_CEILING_MS);
+    assert_eq!(
+        b_4401.next_wait_ms(&ConnectionEnding::CloseCode(4401), 0, false, &min_rng).expect("w"),
+        MAX_CEILING_MS / 2
+    );
+    assert_eq!(b_4401.next_wait_ms(&ConnectionEnding::CloseCode(4401), 0, false, &max_rng).expect("w"), MAX_CEILING_MS);
 
     let mut b_revoked = ReconnectBackoff::new();
     assert_eq!(
-        b_revoked.next_wait_ms(&ConnectionEnding::CloseCode(4403), 0, &min_rng).expect("w"),
+        b_revoked.next_wait_ms(&ConnectionEnding::CloseCode(4403), 0, false, &min_rng).expect("w"),
         REVOKED_WAIT_MIN_MS
     );
     assert_eq!(
-        b_revoked.next_wait_ms(&ConnectionEnding::CloseCode(4403), 0, &max_rng).expect("w"),
+        b_revoked.next_wait_ms(&ConnectionEnding::CloseCode(4403), 0, false, &max_rng).expect("w"),
         REVOKED_WAIT_MAX_MS
     );
 
     let mut b_unsup = ReconnectBackoff::new();
     assert_eq!(
-        b_unsup.next_wait_ms(&ConnectionEnding::UnsupportedProtocol, 0, &min_rng).expect("w"),
+        b_unsup.next_wait_ms(&ConnectionEnding::UnsupportedProtocol, 0, false, &min_rng).expect("w"),
         UNSUPPORTED_PROTOCOL_MIN_MS
     );
     assert_eq!(
-        b_unsup.next_wait_ms(&ConnectionEnding::UnsupportedProtocol, 0, &max_rng).expect("w"),
+        b_unsup.next_wait_ms(&ConnectionEnding::UnsupportedProtocol, 0, false, &max_rng).expect("w"),
         UNSUPPORTED_PROTOCOL_MAX_MS
     );
 
@@ -1259,13 +1264,13 @@ fn pr_40_pr_104_to_pr_107_backoff_bounds_reset_and_endings() {
     // PR-106/PR-107: bye and 429 add retry_after_s + PR-104.
     let mut b_bye = ReconnectBackoff::new();
     let bye_wait = b_bye
-        .next_wait_ms(&ConnectionEnding::Bye { reason: ByeReason::Restart, retry_after_s: 15 }, 0, &min_rng)
+        .next_wait_ms(&ConnectionEnding::Bye { reason: ByeReason::Restart, retry_after_s: 15 }, 0, false, &min_rng)
         .expect("bye");
     assert_eq!(bye_wait, 15_000 + FIRST_WAIT_MIN_MS);
 
     let mut b_429 = ReconnectBackoff::new();
     let rl_wait = b_429
-        .next_wait_ms(&ConnectionEnding::HttpStatus { status: 429, retry_after_s: None }, 0, &min_rng)
+        .next_wait_ms(&ConnectionEnding::HttpStatus { status: 429, retry_after_s: None }, 0, false, &min_rng)
         .expect("429");
     assert_eq!(rl_wait, 60_000 + FIRST_WAIT_MIN_MS);
 
@@ -1283,6 +1288,104 @@ fn pr_40_pr_104_to_pr_107_backoff_bounds_reset_and_endings() {
         b_enroll.on_enroll_failure(Some(429), Some(45), &min_rng).expect("429"),
         EnrollRetryDecision::RetryAfterMs(45_000 + INITIAL_CEILING_MS / 2)
     );
+}
+
+/// PR-195, PR-104 to PR-107 (`P1.11`): while a job runs, the agent's own wait is one of 30 to 60 seconds however far the
+/// ceiling has doubled, and the ceiling stays where it was. Waits the server stated are kept in full, and the
+/// endings with a wait of their own keep it.
+#[test]
+fn p1_11_pr_195_pr_104_to_pr_107_a_running_job_limits_the_agents_own_wait_alone() {
+    let min_rng = ExtremalRng { pick_max: false };
+    let max_rng = ExtremalRng { pick_max: true };
+    let range = |b: &ReconnectBackoff, ending: ConnectionEnding, job_running: bool| {
+        let (mut lo, mut hi) = (*b, *b);
+        (
+            lo.next_wait_ms(&ending, 0, job_running, &min_rng).expect("min"),
+            hi.next_wait_ms(&ending, 0, job_running, &max_rng).expect("max"),
+        )
+    };
+    let minute = (INITIAL_CEILING_MS / 2, INITIAL_CEILING_MS);
+    let network = ConnectionEnding::NetworkError;
+
+    // The first wait is the same with and without a job, and is followed by the 60-second ceiling.
+    let mut b = ReconnectBackoff::new();
+    assert_eq!(range(&b, network, true), (FIRST_WAIT_MIN_MS, FIRST_WAIT_MAX_MS));
+    b.next_wait_ms(&network, 0, true, &min_rng).expect("first");
+    assert_eq!(b.next_ceiling_ms(), Some(INITIAL_CEILING_MS));
+
+    // Two waits without a job take the ceiling to four minutes. Any number with one leave it there.
+    for _ in 0..2 {
+        b.next_wait_ms(&network, 0, false, &min_rng).expect("normal");
+    }
+    for _ in 0..50 {
+        assert_eq!(range(&b, network, true), minute);
+        b.next_wait_ms(&network, 0, true, &max_rng).expect("while a job runs");
+    }
+    assert_eq!(range(&b, network, false), (120_000, 240_000), "the normal waits go on from where they were");
+
+    // Every ending that follows PR-104 is limited, one that could not verify the server among them.
+    for ending in [
+        ConnectionEnding::TlsFailure(TlsFailureCause::UnknownIssuer),
+        ConnectionEnding::Timeout,
+        ConnectionEnding::ClockBackwardJump,
+        ConnectionEnding::CaptivePortal,
+        ConnectionEnding::CloseCode(1006),
+        ConnectionEnding::CloseCode(4409),
+        ConnectionEnding::HttpStatus { status: 502, retry_after_s: None },
+    ] {
+        assert_eq!(range(&b, ending, true), minute, "{ending:?}");
+    }
+
+    // What the server stated is kept in full, up to its hour. Only the wait added to it is limited.
+    let plus = |stated_ms: u64| (stated_ms + minute.0, stated_ms + minute.1);
+    let bye = |reason, retry_after_s| ConnectionEnding::Bye { reason, retry_after_s };
+    let too_many = |retry_after_s| ConnectionEnding::HttpStatus { status: 429, retry_after_s };
+    assert_eq!(range(&b, bye(ByeReason::Shutdown, 3_600), true), plus(3_600_000));
+    assert_eq!(range(&b, bye(ByeReason::RateLimited, 90), true), plus(90_000));
+    assert_eq!(range(&b, too_many(Some(300)), true), plus(300_000));
+    assert_eq!(range(&b, too_many(None), true), plus(60_000));
+    assert_eq!(range(&b, ConnectionEnding::CloseCode(4429), true), plus(60_000));
+
+    // PR-107 gives these a wait of their own, job or no job.
+    for (ending, own) in [
+        (ConnectionEnding::CloseCode(4401), (MAX_CEILING_MS / 2, MAX_CEILING_MS)),
+        (ConnectionEnding::CloseCode(4403), (REVOKED_WAIT_MIN_MS, REVOKED_WAIT_MAX_MS)),
+        (ConnectionEnding::UnsupportedProtocol, (UNSUPPORTED_PROTOCOL_MIN_MS, UNSUPPORTED_PROTOCOL_MAX_MS)),
+    ] {
+        assert_eq!(range(&b, ending, true), own, "{ending:?}");
+        assert_eq!(range(&b, ending, false), own, "{ending:?}");
+    }
+}
+
+/// PR-195, TM-41 (`P1.11`): 2,500 agents that lose the server in the same instant, each with a script running, stay
+/// spread out through an outage of half an hour. No second sees more of them than the second a server restart
+/// brings already, and when the server is back they all return within a minute.
+#[test]
+fn p1_11_pr_195_tm_41_a_fleet_that_runs_scripts_stays_spread_through_an_outage() {
+    const AGENTS: usize = 2_500;
+    const OUTAGE_S: usize = 1_800;
+    let mut per_second = vec![0usize; OUTAGE_S + 61];
+    for _ in 0..AGENTS {
+        let (mut backoff, mut now_ms) = (ReconnectBackoff::new(), 0u64);
+        loop {
+            now_ms += backoff.next_wait_ms(&ConnectionEnding::NetworkError, now_ms, true, &OsRandom).expect("rng");
+            let second = usize::try_from(now_ms / 1_000).expect("fits");
+            per_second[second] += 1;
+            if second >= OUTAGE_S {
+                break;
+            }
+        }
+    }
+
+    // 2,500 agents over the 45 seconds of a mean wait are 56 a second. A restart brings 2,500 / 29 = 86.
+    let settled = &per_second[300..OUTAGE_S];
+    let mean = settled.iter().sum::<usize>() / settled.len();
+    assert!((53..=58).contains(&mean), "attempts a second: {mean}");
+    let busiest = settled.iter().max().copied().unwrap_or(0);
+    assert!(busiest < 110, "no second may stand out: {busiest}");
+    let returning = &per_second[OUTAGE_S..];
+    assert_eq!(returning.iter().sum::<usize>(), AGENTS, "every agent is back within a minute");
+    assert!(returning.iter().all(|&count| count < 110), "the return is spread out: {returning:?}");
 }
 
 /// PR-104, TM-41: 1,000 simulated agents dropped simultaneously when the server restarts spread their
@@ -1307,7 +1410,7 @@ fn pr_104_tm_41_thousand_agent_reconnect_storm_spreads_across_window() {
     let mut waits_ms = Vec::with_capacity(AGENTS);
 
     for agent in &mut agents {
-        let wait_ms = agent.next_wait_ms(&ending, 120_000, &rng).expect("rng");
+        let wait_ms = agent.next_wait_ms(&ending, 120_000, false, &rng).expect("rng");
         assert!(
             (FIRST_WAIT_MIN_MS..=FIRST_WAIT_MAX_MS).contains(&wait_ms),
             "PR-104 first wait out of [1s, 30s]: {wait_ms} ms"
@@ -1358,7 +1461,7 @@ fn pr_104_tm_41_thousand_agent_reconnect_storm_spreads_across_window() {
     let err = open_channel(&cfg, &key, &Id::from_bytes([1; 16]), Version::new(0, 1, 0), &mono, &mut est)
         .expect_err("unsupported_protocol");
     assert_eq!(err, TransportError::UnsupportedProtocol);
-    let wait = ReconnectBackoff::new().next_wait_ms(&err.to_connection_ending(), 0, &rng).expect("wait");
+    let wait = ReconnectBackoff::new().next_wait_ms(&err.to_connection_ending(), 0, false, &rng).expect("wait");
     assert!((UNSUPPORTED_PROTOCOL_MIN_MS..=UNSUPPORTED_PROTOCOL_MAX_MS).contains(&wait));
     h.join().expect("server");
 }
@@ -1781,6 +1884,93 @@ fn pr_48_pr_49_pr_126_ws_protocol_violations_and_channel_close_codes() {
     assert_eq!(err, TransportError::ChannelClosed { code: Some(4403) });
     assert_eq!(err.to_connection_ending(), ConnectionEnding::CloseCode(4403));
     handle.join().expect("server");
+}
+
+/// Opens a real channel to a server that welcomes the agent, waits until bytes of the agent's lie unread in its
+/// socket, and then sends one text frame and `Close(4403)` in a single TLS record and drops the socket. The
+/// unread bytes make the operating system reset the connection. Both frames share a record so that the agent
+/// holds the close frame in its own memory once it has read the text: a reset can then destroy nothing, on any
+/// operating system, and the tests below judge the agent alone.
+fn session_whose_server_revoked_it_and_reset() -> (Box<dyn ChannelSession>, thread::JoinHandle<()>) {
+    let (ca, cert) = make_test_pki();
+    let key = SigningKey::from_seed(KeyFamily::Device, &[0x44; 32]);
+    let (addr, handle) = spawn_one_shot_tls(cert.server_config(), |mut stream| {
+        let _ = upgrade_server_ws(&mut stream);
+        let challenge =
+            Challenge { nonce: FixedBytes([0x11; 32]), server_time_ms: BASE_UNIX_MS }.encode().expect("challenge");
+        write_server_ws_frame(&mut stream, true, 0x1, false, 0, &challenge);
+        let (op, _) = read_client_ws_frame(&mut stream).expect("auth");
+        assert_eq!(op, 0x1);
+        let welcome = Welcome {
+            session_id: Id::from_bytes([0x99; 16]),
+            server_time_ms: BASE_UNIX_MS,
+            heartbeat_interval_s: 60,
+            limits: Limits::defaults(),
+            features: Vec::new(),
+        };
+        write_server_ws_frame(&mut stream, true, 0x1, false, 0, &welcome.encode().expect("welcome"));
+
+        assert!(stream.sock.peek(&mut [0u8; 1]).expect("the agent's frame arrives") > 0);
+        let mut last_record = Vec::new();
+        write_server_ws_frame(&mut last_record, true, 0x1, false, 0, b"last words");
+        let mut close = 4403u16.to_be_bytes().to_vec();
+        close.extend_from_slice(b"revoked");
+        write_server_ws_frame(&mut last_record, true, 0x8, false, 0, &close);
+        stream.write_all(&last_record).expect("text and close");
+        stream.flush().expect("flush");
+    });
+
+    let cfg = make_config(addr, ca.cert_der, TlsPinSet::empty(), FakeWallClock::new(BASE_UNIX_MS));
+    let mono = FakeMonoClock::new(0, true);
+    let mut est = ServerTimeEstimator::new();
+    let mut session = LiveTransport::new(cfg)
+        .open_channel(&key, &Id::from_bytes([0x01; 16]), Version::new(0, 1, 0), &mono, &mut est)
+        .expect("welcomed")
+        .session;
+    session.send_text(b"never read by the server", &OsRandom).expect("send");
+    assert_eq!(
+        session.recv_timeout(Duration::from_secs(3), &OsRandom),
+        Ok(ChannelEvent::Text(b"last words".to_vec())),
+        "the frame before the close"
+    );
+    (session, handle)
+}
+
+/// PR-110, PR-112 (`P1.11`): a close frame that has arrived is read although the connection is already gone.
+/// macOS answers `EINVAL` when a deadline is set on a socket whose peer has closed it, and the agent took that
+/// for a network error with `4403` unread behind it.
+#[test]
+fn pr_112_a_received_4403_is_read_after_the_connection_was_reset() {
+    let (mut session, server) = session_whose_server_revoked_it_and_reset();
+    server.join().expect("server dropped its socket");
+    // Not needed for the answer to be right: it gives the reset time to arrive, which is what is tested.
+    thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(
+        session.recv_timeout(Duration::from_secs(3), &OsRandom),
+        Ok(ChannelEvent::Closed { code: Some(4403), reason: "revoked".to_owned() })
+    );
+    assert!(!session.is_open());
+}
+
+/// PR-110, PR-112 (`P1.11`): an agent that finds out by a failed write that its connection is gone looks for
+/// the close frame it had not read yet, and ends as revoked, not as a network error.
+#[test]
+fn pr_112_a_failed_write_reports_the_4403_that_was_already_received() {
+    let (mut session, server) = session_whose_server_revoked_it_and_reset();
+    server.join().expect("server dropped its socket");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let failed = loop {
+        match session.send_text(b"output of the running script", &OsRandom) {
+            Ok(()) => assert!(Instant::now() < deadline, "a write to a reset connection must fail"),
+            Err(err) => break err,
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(failed, TransportError::ChannelClosed { code: Some(4403) });
+    assert_eq!(failed.to_connection_ending(), ConnectionEnding::CloseCode(4403));
+    assert!(!session.is_open());
 }
 
 /// N-1, PR-4: `extract_spki_der` handles X.509 v1 certificates (no `[0]` version tag) and large (>256-byte)
