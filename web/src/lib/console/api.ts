@@ -93,6 +93,7 @@ import type {
 	TagInfo,
 	TagUpdateResponse,
 	TenantInfo,
+	TenantRemoteAccessPolicyResponse,
 	TenantSummary,
 	TestAlertRouteResponse,
 	UninstallSource,
@@ -100,7 +101,8 @@ import type {
 	UpdateDevicePlacementRequest,
 	UpdateGlobalPolicyRequest,
 	UpdatePolicyRequest,
-	UpdateTagRequest
+	UpdateTagRequest,
+	UpdateTenantRemoteAccessPolicyRequest
 } from '#lib/api/types.ts';
 
 /**
@@ -1873,6 +1875,37 @@ export class ApiClient {
 			authenticated: true,
 			tenantScoped: true,
 			signal
+		});
+	}
+
+	// ---- Tenant remote-access allowlist & RustDesk relay policy (P2.6, MT-145) ----
+
+	getRemoteAccessPolicy(
+		tenantId: string,
+		signal?: AbortSignal
+	): Promise<TenantRemoteAccessPolicyResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/remote-access-policy`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	updateRemoteAccessPolicy(
+		tenantId: string,
+		body: UpdateTenantRemoteAccessPolicyRequest
+	): Promise<TenantRemoteAccessPolicyResponse> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/remote-access-policy`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'update the tenant remote-access policy',
+			submissionKey: `update-remote-access-policy:${tenantId}`,
+			tenantScoped: true
 		});
 	}
 }

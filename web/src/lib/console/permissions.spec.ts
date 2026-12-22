@@ -13,6 +13,7 @@ import {
 	canManageEnrollmentTokens,
 	canManageOperators,
 	canManagePolicies,
+	canManageRemoteAccessPolicy,
 	canManageSites,
 	canManageTags,
 	canManageTenantRoles,
@@ -36,6 +37,7 @@ import {
 	canSeeJobs,
 	canSeeOperators,
 	canSeePolicies,
+	canSeeRemoteAccessPolicy,
 	canUninstallAgent,
 	effectiveTenantRole,
 	MAX_PASSKEYS,
@@ -389,5 +391,37 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		// Archived tenants are read-only for all roles including super_admin.
 		expect(canUninstallAgent(sa, 't-admin', true)).toBe(false);
 		expect(canUninstallAgent(multi, 't-admin', true)).toBe(false);
+	});
+
+	it('gates remote-access policy visibility (Action::SeeDevices) and editing (Action::ChangeTenantSettings) per MT-145 (P2.6)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		// All four roles in assigned tenants may read the remote-access policy (Action::SeeDevices).
+		expect(canSeeRemoteAccessPolicy(sa, 't-admin')).toBe(true);
+		expect(canSeeRemoteAccessPolicy(multi, 't-admin')).toBe(true);
+		expect(canSeeRemoteAccessPolicy(multi, 't-tech')).toBe(true);
+		expect(canSeeRemoteAccessPolicy(multi, 't-audit')).toBe(true);
+		expect(canSeeRemoteAccessPolicy(multi, 't-foreign')).toBe(false);
+		expect(canSeeRemoteAccessPolicy(null, 't-admin')).toBe(false);
+		expect(canSeeRemoteAccessPolicy(sa, null)).toBe(false);
+
+		// Only super_admin and tenant_admin on active tenants may edit (Action::ChangeTenantSettings).
+		expect(canManageRemoteAccessPolicy(sa, 't-admin', false)).toBe(true);
+		expect(canManageRemoteAccessPolicy(multi, 't-admin', false)).toBe(true);
+		expect(canManageRemoteAccessPolicy(multi, 't-tech', false)).toBe(false);
+		expect(canManageRemoteAccessPolicy(multi, 't-audit', false)).toBe(false);
+		expect(canManageRemoteAccessPolicy(multi, 't-foreign', false)).toBe(false);
+		expect(canManageRemoteAccessPolicy(null, 't-admin', false)).toBe(false);
+		expect(canManageRemoteAccessPolicy(sa, null, false)).toBe(false);
+
+		// Archived tenants are strictly read-only for all roles including super_admin.
+		expect(canSeeRemoteAccessPolicy(sa, 't-admin')).toBe(true);
+		expect(canManageRemoteAccessPolicy(sa, 't-admin', true)).toBe(false);
+		expect(canManageRemoteAccessPolicy(multi, 't-admin', true)).toBe(false);
 	});
 });

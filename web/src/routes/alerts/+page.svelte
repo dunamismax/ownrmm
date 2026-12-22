@@ -31,6 +31,7 @@
 	} from '#lib/console/alerts.ts';
 	import AlertDeliveriesPanel from '#lib/console/alerts/AlertDeliveriesPanel.svelte';
 	import AlertRoutesPanel from '#lib/console/alerts/AlertRoutesPanel.svelte';
+	import RemoteAccessPolicyPanel from '#lib/console/alerts/RemoteAccessPolicyPanel.svelte';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -41,8 +42,16 @@
 	import {
 		canAcknowledgeAlert,
 		canManageAlertRoutes,
-		canSeeAlertRoutes
+		canManageRemoteAccessPolicy,
+		canSeeAlertRoutes,
+		canSeeRemoteAccessPolicy
 	} from '#lib/console/permissions.ts';
+	import {
+		evidenceSourceLabel,
+		parseUnapprovedRemoteAccessDetail,
+		rustDeskStatusBadge,
+		rustDeskVerdictBadge
+	} from '#lib/console/remote-access.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -50,7 +59,7 @@
 	const MEMBERS_PAGE_LIMIT = 50;
 
 	let ready = $state(false);
-	let scope = $state<'fleet' | 'tenant' | 'routes'>('fleet');
+	let scope = $state<'fleet' | 'tenant' | 'routes' | 'remote_access'>('fleet');
 	let tenantFilter = $state<string>('');
 	let siteFilter = $state<string>('');
 	let deviceFilter = $state<string>('');
@@ -116,12 +125,25 @@
 		selectedTenantId !== null &&
 			canManageAlertRoutes(session, selectedTenantId, selectedTenantRecord?.archived === true)
 	);
-	const effectiveScope = $derived<'fleet' | 'tenant' | 'routes'>(
+	const canSeeRemoteAccess = $derived(
+		selectedTenantId !== null && canSeeRemoteAccessPolicy(session, selectedTenantId)
+	);
+	const canManageRemoteAccess = $derived(
+		selectedTenantId !== null &&
+			canManageRemoteAccessPolicy(
+				session,
+				selectedTenantId,
+				selectedTenantRecord?.archived === true
+			)
+	);
+	const effectiveScope = $derived<'fleet' | 'tenant' | 'routes' | 'remote_access'>(
 		scope === 'routes' && canSeeRoutes && selectedTenantId !== null
 			? 'routes'
-			: scope === 'tenant' && selectedTenantId !== null
-				? 'tenant'
-				: 'fleet'
+			: scope === 'remote_access' && canSeeRemoteAccess && selectedTenantId !== null
+				? 'remote_access'
+				: scope === 'tenant' && selectedTenantId !== null
+					? 'tenant'
+					: 'fleet'
 	);
 	const activeSiteTenantId = $derived(
 		effectiveScope === 'tenant'
@@ -199,6 +221,11 @@
 		detail ? orderEventsChronologically(detail.events, timelineOrder) : []
 	);
 	const structuredDetailEntries = $derived(detail ? formatDetailEntries(detail.detail) : []);
+	const unapprovedRemoteAccessDetail = $derived(
+		detail && detail.alert.kind === 'unapproved_remote_access'
+			? parseUnapprovedRemoteAccessDetail(detail.detail)
+			: null
+	);
 	const rawDetailJson = $derived.by(() => {
 		if (!detail) return '';
 		try {
@@ -226,6 +253,8 @@
 		const urlTab = params.get('tab');
 		if (urlTab === 'routes' || urlScope === 'routes') {
 			scope = 'routes';
+		} else if (urlTab === 'remote_access' || urlScope === 'remote_access') {
+			scope = 'remote_access';
 		} else if (urlScope === 'tenant' || urlScope === 'fleet') {
 			scope = urlScope;
 		}
@@ -319,7 +348,7 @@
 		}
 
 		const activeScope = effectiveScope;
-		if (activeScope === 'routes') {
+		if (activeScope === 'routes' || activeScope === 'remote_access') {
 			return;
 		}
 		const selTenant = selectedTenantId;
@@ -654,10 +683,10 @@
 		}
 	}
 
-	function setScope(next: 'fleet' | 'tenant' | 'routes') {
+	function setScope(next: 'fleet' | 'tenant' | 'routes' | 'remote_access') {
 		if (scope === next) return;
 		scope = next;
-		if (next !== 'routes') {
+		if (next !== 'routes' && next !== 'remote_access') {
 			siteFilter = '';
 			if (next === 'tenant') {
 				tenantFilter = '';
@@ -665,10 +694,18 @@
 		}
 	}
 
+	function openTenantRemoteAccessPolicy(tenantId: string) {
+		if (consoleStore.selectedTenantId !== tenantId) {
+			consoleStore.switchTenant(tenantId);
+		}
+		setScope('remote_access');
+	}
+
 	function handleScopeTabKeydown(event: KeyboardEvent) {
-		const tabs: Array<'fleet' | 'tenant' | 'routes'> = ['fleet'];
+		const tabs: Array<'fleet' | 'tenant' | 'routes' | 'remote_access'> = ['fleet'];
 		if (selectedTenantId !== null) tabs.push('tenant');
 		if (canSeeRoutes) tabs.push('routes');
+		if (canSeeRemoteAccess) tabs.push('remote_access');
 		if (tabs.length < 2) return;
 		const currentIndex = tabs.indexOf(effectiveScope);
 		let nextIndex: number | null = null;
@@ -741,7 +778,7 @@
 	}
 
 	async function refreshNow() {
-		if (effectiveScope === 'routes') return;
+		if (effectiveScope === 'routes' || effectiveScope === 'remote_access') return;
 		await loadAlerts({
 			scope: effectiveScope,
 			selectedTenantId,
@@ -757,7 +794,15 @@
 	}
 
 	function loadMore() {
-		if (effectiveScope === 'routes' || !nextCursor || loadingMore || loading) return;
+		if (
+			effectiveScope === 'routes' ||
+			effectiveScope === 'remote_access' ||
+			!nextCursor ||
+			loadingMore ||
+			loading
+		) {
+			return;
+		}
 		void loadAlerts({
 			scope: effectiveScope,
 			selectedTenantId,
@@ -811,7 +856,7 @@
 					suppression, site-level offline device inspection, and audited operator acknowledgement.
 				</p>
 			</div>
-			{#if effectiveScope !== 'routes'}
+			{#if effectiveScope !== 'routes' && effectiveScope !== 'remote_access'}
 				<div class="head-actions">
 					<button type="button" class="button" onclick={() => void refreshNow()} disabled={loading}>
 						{loading ? 'Refreshing…' : 'Refresh'}
@@ -820,7 +865,7 @@
 			{/if}
 		</div>
 
-		<!-- Scope & settings tabs: Fleet, Selected tenant, and (for admins) Notification routes -->
+		<!-- Scope & settings tabs: Fleet, Selected tenant, Notification routes, and Remote-access policy -->
 		<div
 			class="tabs"
 			role="tablist"
@@ -865,6 +910,19 @@
 					Notification routes
 				</button>
 			{/if}
+			{#if canSeeRemoteAccess && selectedTenantId !== null}
+				<button
+					id="alerts-scope-tab-remote_access"
+					type="button"
+					role="tab"
+					class="tab"
+					aria-selected={effectiveScope === 'remote_access'}
+					tabindex={effectiveScope === 'remote_access' ? 0 : -1}
+					onclick={() => setScope('remote_access')}
+				>
+					Remote-access policy
+				</button>
+			{/if}
 		</div>
 
 		{#if effectiveScope === 'routes' && selectedTenantId !== null && canSeeRoutes}
@@ -873,6 +931,13 @@
 				tenantName={selectedTenantRecord?.name ?? shortId(selectedTenantId)}
 				archived={selectedTenantRecord?.archived === true}
 				canManage={canManageRoutes}
+			/>
+		{:else if effectiveScope === 'remote_access' && selectedTenantId !== null && canSeeRemoteAccess}
+			<RemoteAccessPolicyPanel
+				tenantId={selectedTenantId}
+				tenantName={selectedTenantRecord?.name ?? shortId(selectedTenantId)}
+				archived={selectedTenantRecord?.archived === true}
+				canManage={canManageRemoteAccess}
 			/>
 		{:else}
 			{#if selectedTenantRecord?.archived && effectiveScope === 'fleet' && tenantFilter !== selectedTenantRecord.tenant_id}
@@ -1317,6 +1382,99 @@
 								</div>
 							{/if}
 						</div>
+
+						<!-- Unapproved remote-access products summary (strictly plain text) -->
+						{#if unapprovedRemoteAccessDetail}
+							{const raDetail = $derived(unapprovedRemoteAccessDetail)}
+							<div
+								class="sub-panel"
+								aria-labelledby="alert-remote-access-heading"
+								data-unapproved-remote-access-detail="true"
+							>
+								<div class="section-head">
+									<div>
+										<h3 id="alert-remote-access-heading">
+											Detected unapproved remote-access products ({raDetail.unapprovedProductCount.toLocaleString()})
+										</h3>
+										<p class="field-hint">
+											{#if raDetail.catalogVersion}
+												Catalog <code>{raDetail.catalogVersion}</code> ·
+											{/if}
+											All product evidence below is rendered strictly as plain text.
+										</p>
+									</div>
+									{#if canSeeRemoteAccessPolicy(session, detail.alert.tenant_id)}
+										<button
+											type="button"
+											class="button button-compact"
+											onclick={() => openTenantRemoteAccessPolicy(detail!.alert.tenant_id)}
+										>
+											Manage tenant allowlist
+										</button>
+									{/if}
+								</div>
+
+								{#if raDetail.evidenceSources.length > 0}
+									<div class="badge-row" aria-label="Evidence sources">
+										<span class="field-hint">Triggered by:</span>
+										{#each raDetail.evidenceSources as src (src)}
+											<span class="badge badge-info">{evidenceSourceLabel(src)}</span>
+										{/each}
+									</div>
+								{/if}
+
+								{#if raDetail.products.length > 0}
+									<ul class="ra-product-list">
+										{#each raDetail.products as product (product.productId || product.displayName)}
+											<li
+												class="ra-product-item"
+												data-unapproved-product={product.productId || product.displayName}
+											>
+												<div class="ra-product-head">
+													<div>
+														<strong>{product.displayName}</strong>
+														{#if product.productId}
+															<code class="ra-product-id">{product.productId}</code>
+														{/if}
+													</div>
+													<div class="badge-row">
+														{#each product.evidenceSources as src (src)}
+															<span class="badge badge-warn">{evidenceSourceLabel(src)}</span>
+														{/each}
+														{#if product.rustdeskRelayVerdict}
+															{const verdictMeta = $derived(
+																rustDeskVerdictBadge(product.rustdeskRelayVerdict)
+															)}
+															<span class={badgeClass(verdictMeta.tone)}>{verdictMeta.label}</span>
+														{/if}
+														{#if product.rustdeskObservationStatus}
+															{const statusMeta = $derived(
+																rustDeskStatusBadge(product.rustdeskObservationStatus)
+															)}
+															<span class={badgeClass(statusMeta.tone)}>{statusMeta.label}</span>
+														{/if}
+													</div>
+												</div>
+
+												{#if product.rustdeskRelayVerdict}
+													<p class="field-hint">
+														{rustDeskVerdictBadge(product.rustdeskRelayVerdict).summary}
+													</p>
+												{/if}
+
+												{#if product.evidence.length > 0}
+													<ul class="ra-evidence-list">
+														{#each product.evidence as line (line)}
+															<li><code>{line}</code></li>
+														{/each}
+													</ul>
+												{/if}
+											</li>
+										{/each}
+									</ul>
+								{/if}
+							</div>
+						{/if}
 
 						<!-- Structured details (strictly plain text, AL-2) -->
 						<div class="sub-panel" aria-labelledby="alert-structured-detail-heading">
@@ -2065,5 +2223,52 @@
 
 	.numeric {
 		font-variant-numeric: tabular-nums;
+	}
+
+	.ra-product-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 0.65rem;
+		min-width: 0;
+	}
+
+	.ra-product-item {
+		display: grid;
+		gap: 0.4rem;
+		padding: 0.75rem 0.875rem;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-control);
+		background-color: var(--surface);
+		color: var(--ink);
+		min-width: 0;
+	}
+
+	.ra-product-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		min-width: 0;
+	}
+
+	.ra-product-id {
+		margin-left: 0.4rem;
+		color: var(--muted);
+	}
+
+	.ra-evidence-list {
+		margin: 0.15rem 0 0;
+		padding-left: 1.25rem;
+		display: grid;
+		gap: 0.2rem;
+		font-size: 0.8125rem;
+		min-width: 0;
+	}
+
+	.ra-evidence-list li {
+		overflow-wrap: anywhere;
 	}
 </style>

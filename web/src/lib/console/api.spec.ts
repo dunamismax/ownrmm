@@ -698,4 +698,108 @@ describe('ApiClient invariants (P1.8b)', () => {
 			}
 		]);
 	});
+
+	it('gets and updates tenant remote-access policy with step-up replay, duplicate guard, and tenant-switch cancellation (P2.6, MT-145)', async () => {
+		const calls: Array<{ method: string; url: string; body: string | null }> = [];
+		let putAttempts = 0;
+		const samplePolicy = {
+			catalog_version: '2026-12-22',
+			catalog: [
+				{ product_id: 'anydesk', display_name: 'AnyDesk', supports_tenant_relay_exception: false },
+				{ product_id: 'rustdesk', display_name: 'RustDesk', supports_tenant_relay_exception: true }
+			],
+			allowed_products: ['anydesk'],
+			rustdesk_relay: {
+				host: 'rustdesk.example.com',
+				port: 21116,
+				public_key: 'SyntheticKey123456=='
+			},
+			updated_ms: 1_800_000_000_000
+		};
+
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			calls.push({ method, url, body: typeof init?.body === 'string' ? init.body : null });
+			if (method === 'PUT' && url.endsWith('/remote-access-policy')) {
+				putAttempts += 1;
+				if (putAttempts === 1) {
+					return jsonResponse(403, { error: 'step_up_required', message: 'Step-up required.' });
+				}
+				return jsonResponse(200, samplePolicy);
+			}
+			return jsonResponse(200, samplePolicy);
+		});
+
+		const onStepUpRequired = vi.fn(async () => true);
+		const onWrite = vi.fn();
+		const client = new ApiClient({ fetchFn, onStepUpRequired, onWrite });
+
+		const loaded = await client.getRemoteAccessPolicy('t1');
+		expect(loaded.catalog_version).toBe('2026-12-22');
+
+		const updated = await client.updateRemoteAccessPolicy('t1', {
+			allowed_products: ['anydesk'],
+			rustdesk_relay: {
+				host: 'rustdesk.example.com',
+				port: 21116,
+				public_key: 'SyntheticKey123456=='
+			}
+		});
+		expect(updated.allowed_products).toEqual(['anydesk']);
+		expect(onStepUpRequired).toHaveBeenCalledTimes(1);
+		expect(onWrite).toHaveBeenCalledTimes(2);
+		expect(calls).toEqual([
+			{
+				method: 'GET',
+				url: '/api/v1/tenants/t1/remote-access-policy',
+				body: null
+			},
+			{
+				method: 'PUT',
+				url: '/api/v1/tenants/t1/remote-access-policy',
+				body: JSON.stringify({
+					allowed_products: ['anydesk'],
+					rustdesk_relay: {
+						host: 'rustdesk.example.com',
+						port: 21116,
+						public_key: 'SyntheticKey123456=='
+					}
+				})
+			},
+			{
+				method: 'PUT',
+				url: '/api/v1/tenants/t1/remote-access-policy',
+				body: JSON.stringify({
+					allowed_products: ['anydesk'],
+					rustdesk_relay: {
+						host: 'rustdesk.example.com',
+						port: 21116,
+						public_key: 'SyntheticKey123456=='
+					}
+				})
+			}
+		]);
+
+		// Duplicate submission guard + tenant switch cancellation while PUT is in flight.
+		let releasePut!: (response: Response) => void;
+		const slowFetch = vi.fn(
+			() =>
+				new Promise<Response>((resolve) => {
+					releasePut = resolve;
+				})
+		);
+		const client2 = new ApiClient({ fetchFn: slowFetch });
+		const first = client2.updateRemoteAccessPolicy('t2', {
+			allowed_products: [],
+			rustdesk_relay: null
+		});
+		await expect(
+			client2.updateRemoteAccessPolicy('t2', { allowed_products: [], rustdesk_relay: null })
+		).rejects.toBeInstanceOf(DuplicateSubmissionError);
+
+		client2.switchTenantEpoch();
+		releasePut(jsonResponse(200, samplePolicy));
+		await expect(first).rejects.toBeInstanceOf(RequestCancelledError);
+	});
 });

@@ -434,6 +434,71 @@ export class SimulatedAgent {
 		return await this.waitForFrame((f) => f.t === 'agent.uninstall_ack' && f.re === reqSeq);
 	}
 
+	async sendRemoteAccessReport(report: {
+		reportId?: string;
+		sequence: number;
+		collectedAtMs?: number;
+		timeSource?: 'server_estimate' | 'device_wall_clock';
+		processes: {
+			status: 'ok' | 'partial' | 'not_applicable' | 'access_denied' | 'unavailable';
+			executables: string[];
+		};
+		rustdesk: {
+			status:
+				| 'not_installed'
+				| 'configured'
+				| 'unconfigured'
+				| 'ambiguous'
+				| 'unreadable'
+				| 'parse_error'
+				| 'unavailable';
+			server_host?: string;
+			server_port?: number;
+			relay_host?: string;
+			public_key?: string;
+			config_source?:
+				'local_service' | 'system_profile' | 'user_profile' | 'multiple_consistent' | 'unknown';
+			client_id?: string;
+			service_version?: string;
+		};
+	}): Promise<Record<string, unknown>> {
+		this.#seq += 1;
+		const reqSeq = this.#seq;
+		const sortedExecutables = [
+			...new Set(report.processes.executables.map((e) => e.toLowerCase()))
+		].sort();
+		const rustdesk: Record<string, unknown> = { status: report.rustdesk.status };
+		if (report.rustdesk.server_host !== undefined)
+			rustdesk.server_host = report.rustdesk.server_host;
+		if (report.rustdesk.server_port !== undefined)
+			rustdesk.server_port = report.rustdesk.server_port;
+		if (report.rustdesk.relay_host !== undefined) rustdesk.relay_host = report.rustdesk.relay_host;
+		if (report.rustdesk.public_key !== undefined) rustdesk.public_key = report.rustdesk.public_key;
+		if (report.rustdesk.config_source !== undefined) {
+			rustdesk.config_source = report.rustdesk.config_source;
+		}
+		if (report.rustdesk.client_id !== undefined) rustdesk.client_id = report.rustdesk.client_id;
+		if (report.rustdesk.service_version !== undefined) {
+			rustdesk.service_version = report.rustdesk.service_version;
+		}
+
+		const frame = {
+			t: 'remote_access.report',
+			seq: reqSeq,
+			report_id: report.reportId ?? randomUUID(),
+			sequence: report.sequence,
+			collected_at_ms: report.collectedAtMs ?? Date.now(),
+			time_source: report.timeSource ?? 'server_estimate',
+			processes: {
+				status: report.processes.status,
+				executables: sortedExecutables
+			},
+			rustdesk
+		};
+		this.#sendText(JSON.stringify(frame));
+		return await this.waitForFrame((f) => f.t === 'remote_access.report_ack' && f.re === reqSeq);
+	}
+
 	async sendPolicyReport(report: {
 		sequence: number;
 		policy_sha256: string | null;

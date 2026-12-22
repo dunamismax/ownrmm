@@ -88,6 +88,32 @@ export function canManageAlertRoutes(
 	return !archived && canSeeAlertRoutes(session, tenantId);
 }
 
+/**
+ * MT-145.1: every role in a tenant may view the tenant's remote-access allowlist and RustDesk
+ * relay configuration (Action::SeeDevices; super_admin retains read access on archived tenants).
+ */
+export function canSeeRemoteAccessPolicy(
+	session: SessionInfo | null,
+	tenantId: string | null
+): boolean {
+	return effectiveTenantRole(session, tenantId) !== null;
+}
+
+/**
+ * MT-145.2: updating the tenant's remote-access allowlist or RustDesk relay identity requires
+ * Action::ChangeTenantSettings (`super_admin` and `tenant_admin` on an active tenant; never
+ * `technician` or `auditor`, never archived).
+ */
+export function canManageRemoteAccessPolicy(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
 export function canManageTenantRoles(
 	session: SessionInfo | null,
 	tenantId: string | null,

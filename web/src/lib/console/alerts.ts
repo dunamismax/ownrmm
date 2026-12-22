@@ -10,6 +10,13 @@ import type {
 	SiteOfflineMemberInfo
 } from '#lib/api/types.ts';
 import { formatDateTime, formatKib, shortId, type BadgeTone } from './format.ts';
+import {
+	evidenceSourceLabel,
+	parseRustDeskObservationStatus,
+	parseRustDeskVerdictCode,
+	rustDeskStatusBadge,
+	rustDeskVerdictBadge
+} from './remote-access.ts';
 
 /** Maximum UTF-8 byte length of an operator acknowledgement note (AL-9, MT-130). */
 export const ACK_NOTE_MAX_BYTES = 512;
@@ -99,9 +106,10 @@ export type AlertKindOption = {
 	label: string;
 };
 
-/** Built-in monitor kinds (AL-10 to AL-17), direct kinds (AL-18), and agent removal (AL-42). */
+/** Built-in monitor kinds, direct kinds, agent removal, and unapproved remote-access detection. */
 export const ALERT_KINDS: readonly AlertKindOption[] = [
 	{ kind: 'agent_removed', label: 'Agent removed' },
+	{ kind: 'unapproved_remote_access', label: 'Unapproved remote access' },
 	{ kind: 'device_offline', label: 'Device offline (site)' },
 	{ kind: 'disk_space', label: 'Disk space' },
 	{ kind: 'service_state', label: 'Service state' },
@@ -120,10 +128,9 @@ export const ALERT_KINDS: readonly AlertKindOption[] = [
 	{ kind: 'job_secret_unreadable', label: 'Job secret unreadable' }
 ];
 
-const KIND_LABELS = new Map<string, string>([
-	...ALERT_KINDS.map((entry): [string, string] => [entry.kind, entry.label]),
-	['unapproved_remote_access', 'Unapproved remote access']
-]);
+const KIND_LABELS = new Map<string, string>(
+	ALERT_KINDS.map((entry): [string, string] => [entry.kind, entry.label])
+);
 
 export function alertKindLabel(kind: string): string {
 	const known = KIND_LABELS.get(kind);
@@ -327,7 +334,14 @@ const DETAIL_LABELS: Record<string, string> = {
 	report_id: 'Report ID',
 	reported_at_ms: 'Reported at',
 	confirmed_at_ms: 'Confirmed at',
-	time_source: 'Time source'
+	time_source: 'Time source',
+	catalog_version: 'Catalog version',
+	evidence_sources: 'Evidence sources',
+	tracked_sources: 'Tracked sources',
+	unapproved_product_count: 'Unapproved products',
+	products: 'Detected products',
+	rustdesk_relay_verdict: 'RustDesk relay status',
+	rustdesk_observation_status: 'RustDesk configuration status'
 };
 
 const MONOSPACE_KEYS = new Set([
@@ -344,7 +358,8 @@ const MONOSPACE_KEYS = new Set([
 	'actor_sid',
 	'operator_id',
 	'uninstall_request_id',
-	'report_id'
+	'report_id',
+	'catalog_version'
 ]);
 
 export function formatDurationMs(ms: number): string {
@@ -399,10 +414,49 @@ export function formatDetailValue(key: string, value: unknown): string {
 			if (value === 'server_estimate') return 'Server-estimated time';
 			if (value === 'device_wall_clock') return 'Device clock';
 		}
+		if (key === 'rustdesk_relay_verdict') {
+			const verdict = parseRustDeskVerdictCode(value);
+			if (verdict) return rustDeskVerdictBadge(verdict).label;
+		}
+		if (key === 'rustdesk_observation_status') {
+			const status = parseRustDeskObservationStatus(value);
+			if (status) return rustDeskStatusBadge(status).label;
+		}
 		return value === '' ? '""' : value;
 	}
 	if (Array.isArray(value)) {
 		if (value.length === 0) return 'None';
+		if (
+			(key === 'evidence_sources' || key === 'tracked_sources') &&
+			value.every((item) => typeof item === 'string')
+		) {
+			return value.map((item) => evidenceSourceLabel(item)).join(', ');
+		}
+		if (
+			key === 'products' &&
+			value.every(
+				(item) =>
+					typeof item === 'object' &&
+					item !== null &&
+					typeof (item as Record<string, unknown>).display_name === 'string'
+			)
+		) {
+			return value
+				.map((item) => {
+					const rec = item as Record<string, unknown>;
+					const name = String(rec.display_name);
+					const sources = Array.isArray(rec.evidence_sources)
+						? rec.evidence_sources
+								.filter((s): s is string => typeof s === 'string')
+								.map((s) => evidenceSourceLabel(s))
+								.join(', ')
+						: '';
+					const verdict = parseRustDeskVerdictCode(rec.rustdesk_relay_verdict);
+					const verdictPart = verdict ? ` — ${rustDeskVerdictBadge(verdict).label}` : '';
+					return sources ? `${name} (${sources}${verdictPart})` : `${name}${verdictPart}`;
+				})
+				.join('; ');
+		}
 		if (value.every((item) => typeof item === 'string' || typeof item === 'number')) {
 			return value.map((item) => String(item)).join(', ');
 		}
@@ -437,7 +491,10 @@ export function formatDetailEntries(
 					.filter((part) => part.length > 0)
 					.map((part) => part.charAt(0).toUpperCase() + part.slice(1))
 					.join(' ');
-			const isComplex = typeof rawValue === 'object' && rawValue !== null;
+			const isPlainFormattedArray =
+				(key === 'evidence_sources' || key === 'tracked_sources' || key === 'products') &&
+				Array.isArray(rawValue);
+			const isComplex = typeof rawValue === 'object' && rawValue !== null && !isPlainFormattedArray;
 			return {
 				key,
 				label,

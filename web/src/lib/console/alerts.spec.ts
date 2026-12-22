@@ -328,4 +328,60 @@ describe('alert formatting, filtering, and validation helpers (AL-1 to AL-20)', 
 			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
 		}
 	});
+
+	it('includes unapproved_remote_access in ALERT_KINDS and formats AL-43/AL-44 detail fields cleanly as plain text (P2.6)', () => {
+		expect(ALERT_KINDS.some((k) => k.kind === 'unapproved_remote_access')).toBe(true);
+		expect(alertKindLabel('unapproved_remote_access')).toBe('Unapproved remote access');
+
+		const entries = formatDetailEntries({
+			catalog_version: '2026-12-22',
+			evidence_sources: ['installed_software', 'running_processes', 'services'],
+			tracked_sources: ['installed_software', 'running_processes'],
+			unapproved_product_count: 2,
+			products: [
+				{
+					product_id: 'anydesk',
+					display_name: 'AnyDesk',
+					evidence_sources: ['installed_software', 'running_processes'],
+					evidence: ['installed_software: AnyDesk <script>alert(1)</script>']
+				},
+				{
+					product_id: 'rustdesk',
+					display_name: 'RustDesk',
+					evidence_sources: ['services'],
+					evidence: ['services: RustDesk'],
+					rustdesk_relay_verdict: 'host_mismatch',
+					rustdesk_observation_status: 'configured'
+				}
+			]
+		});
+
+		const byKey = new Map(entries.map((entry) => [entry.key, entry]));
+		expect(byKey.get('catalog_version')?.label).toBe('Catalog version');
+		expect(byKey.get('catalog_version')?.monospace).toBe(true);
+		expect(byKey.get('evidence_sources')?.label).toBe('Evidence sources');
+		expect(byKey.get('evidence_sources')?.value).toBe(
+			'Installed software, Running processes, Windows services'
+		);
+		expect(byKey.get('evidence_sources')?.monospace).toBe(false);
+		expect(byKey.get('tracked_sources')?.value).toBe('Installed software, Running processes');
+		expect(byKey.get('unapproved_product_count')?.label).toBe('Unapproved products');
+		expect(byKey.get('unapproved_product_count')?.value).toBe('2');
+		expect(byKey.get('products')?.label).toBe('Detected products');
+		expect(byKey.get('products')?.value).toBe(
+			'AnyDesk (Installed software, Running processes); RustDesk (Windows services — Relay host mismatch)'
+		);
+		expect(byKey.get('products')?.monospace).toBe(false);
+
+		expect(formatDetailValue('rustdesk_relay_verdict', 'key_mismatch')).toBe('Public key mismatch');
+		expect(formatDetailValue('rustdesk_observation_status', 'unconfigured')).toBe(
+			'Unconfigured (public relay)'
+		);
+
+		// Zero internal rule IDs in formatted labels or values.
+		for (const entry of entries) {
+			expect(entry.label).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+		}
+	});
 });

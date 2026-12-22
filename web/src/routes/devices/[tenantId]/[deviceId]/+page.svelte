@@ -72,8 +72,15 @@
 		canPlaceDevice,
 		canRevokeDevice,
 		canRunLibraryScript,
+		canSeeRemoteAccessPolicy,
 		canUninstallAgent
 	} from '#lib/console/permissions.ts';
+	import {
+		formatRustDeskEndpoint,
+		isRemoteAccessObservationStale,
+		rustDeskStatusBadge,
+		rustDeskVerdictBadge
+	} from '#lib/console/remote-access.ts';
 	import {
 		compileErrorLabel,
 		DEFENDER_FAMILY,
@@ -207,6 +214,11 @@
 			device.revoked_ms === null &&
 			!agentRemoved &&
 			canPlaceDevice(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
+	const allowSeeRemoteAccessPolicy = $derived(canSeeRemoteAccessPolicy(session, routeTenantId));
+	const remoteAccess = $derived(device?.remote_access ?? null);
+	const remoteAccessStale = $derived(
+		remoteAccess !== null && isRemoteAccessObservationStale(remoteAccess.received_at_ms)
 	);
 	const parsedEffectivePolicy = $derived(
 		parseCompiledDefenderDocument(effectivePolicy?.effective_document ?? null)
@@ -985,6 +997,158 @@
 							{/if}
 						</dl>
 					</div>
+				{/if}
+			</section>
+
+			<!-- Device remote-access & RustDesk observation summary (plain text) -->
+			<section
+				class="panel section-grid"
+				aria-labelledby="device-remote-access-heading"
+				data-device-remote-access="true"
+			>
+				<div class="heading-row">
+					<div>
+						<h2 id="device-remote-access-heading">Remote-access observation</h2>
+						<p class="field-hint">
+							Observed running-process basenames, RustDesk relay trust, and inventory evidence
+							sources evaluated against the tenant remote-access policy.
+						</p>
+					</div>
+					<div class="row-actions">
+						<a
+							href="{resolve('/alerts')}?scope=tenant&device_id={encodeURIComponent(
+								device.id
+							)}&kind=unapproved_remote_access"
+							class="button"
+						>
+							View remote-access alerts
+						</a>
+						{#if allowSeeRemoteAccessPolicy}
+							<a href="{resolve('/alerts')}?tab=remote_access" class="button">
+								Remote-access policy
+							</a>
+						{/if}
+					</div>
+				</div>
+
+				{#if remoteAccess}
+					{const procBadge = $derived(observationBadge(remoteAccess.processes_status))}
+					{const rdStatus = $derived(rustDeskStatusBadge(remoteAccess.rustdesk_status))}
+					{const rdVerdict = $derived(rustDeskVerdictBadge(remoteAccess.rustdesk_relay_verdict))}
+					<div class="row-actions" data-device-remote-access-badges="true">
+						<span class={badgeClass(procBadge.tone)}>Processes: {procBadge.label}</span>
+						{#if remoteAccessStale}
+							<span class="badge badge-warn" data-remote-access-freshness="stale">Stale</span>
+						{:else}
+							<span class="badge badge-ok" data-remote-access-freshness="fresh">Fresh</span>
+						{/if}
+						<span class={badgeClass(rdStatus.tone)}>RustDesk: {rdStatus.label}</span>
+						<span
+							class={badgeClass(rdVerdict.tone)}
+							data-rustdesk-verdict={remoteAccess.rustdesk_relay_verdict}
+						>
+							{rdVerdict.label}
+						</span>
+					</div>
+
+					{#if remoteAccess.rustdesk_status !== 'not_installed' && remoteAccess.rustdesk_relay_verdict !== 'trusted_match' && remoteAccess.rustdesk_relay_verdict !== 'no_tenant_relay_configured'}
+						<div
+							class={rdVerdict.tone === 'critical'
+								? 'notice notice-critical'
+								: 'notice notice-warn'}
+							role="status"
+							data-rustdesk-verdict-notice="true"
+						>
+							{rdVerdict.summary}
+						</div>
+					{/if}
+
+					<dl class="kv-grid">
+						<div class="kv-item">
+							<dt class="kv-label">Running processes observed</dt>
+							<dd class="kv-value numeric">
+								{remoteAccess.running_process_count.toLocaleString()} executable
+								{remoteAccess.running_process_count === 1 ? 'basename' : 'basenames'}
+								({procBadge.label})
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Observed at</dt>
+							<dd class="kv-value">
+								{formatDateTime(remoteAccess.collected_at_ms)} ({timeSourceLabel(
+									remoteAccess.time_source
+								)})
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Received by server</dt>
+							<dd class="kv-value">
+								{formatDateTime(remoteAccess.received_at_ms)}{remoteAccessStale ? ' (stale)' : ''}
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">RustDesk configuration</dt>
+							<dd class="kv-value">{rdStatus.label}</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">RustDesk relay trust</dt>
+							<dd class="kv-value">{rdVerdict.label}</dd>
+						</div>
+						{#if remoteAccess.rustdesk_server_host}
+							<div class="kv-item">
+								<dt class="kv-label">Observed RustDesk server</dt>
+								<dd class="kv-value">
+									<code>
+										{formatRustDeskEndpoint(
+											remoteAccess.rustdesk_server_host,
+											remoteAccess.rustdesk_server_port
+										)}
+									</code>
+								</dd>
+							</div>
+						{/if}
+						{#if remoteAccess.rustdesk_relay_host}
+							<div class="kv-item">
+								<dt class="kv-label">Observed explicit relay</dt>
+								<dd class="kv-value"><code>{remoteAccess.rustdesk_relay_host}</code></dd>
+							</div>
+						{/if}
+						{#if remoteAccess.rustdesk_public_key}
+							<div class="kv-item">
+								<dt class="kv-label">Observed public key</dt>
+								<dd class="kv-value"><code>{remoteAccess.rustdesk_public_key}</code></dd>
+							</div>
+						{/if}
+						{#if remoteAccess.rustdesk_client_id}
+							<div class="kv-item">
+								<dt class="kv-label">RustDesk ID</dt>
+								<dd class="kv-value"><code>{remoteAccess.rustdesk_client_id}</code></dd>
+							</div>
+						{/if}
+						{#if remoteAccess.rustdesk_service_version}
+							<div class="kv-item">
+								<dt class="kv-label">RustDesk version</dt>
+								<dd class="kv-value"><code>{remoteAccess.rustdesk_service_version}</code></dd>
+							</div>
+						{/if}
+						<div class="kv-item">
+							<dt class="kv-label">Inventory evidence sources</dt>
+							<dd class="kv-value">
+								Installed software: {inventory?.software
+									? `${observationBadge(inventory.software.data.packages.status).label} (${formatDateTime(inventory.software.received_at_ms)})`
+									: 'Not reported yet'} · Windows services: {inventory?.services
+									? `${observationBadge(inventory.services.data.services.status).label} (${formatDateTime(inventory.services.received_at_ms)})`
+									: 'Not reported yet'}
+							</dd>
+						</div>
+					</dl>
+				{:else}
+					<p class="text-muted" data-device-remote-access-empty="true">
+						No running-process or RustDesk relay observation has been reported by this device yet.
+						Installed software ({inventory?.software ? 'reported' : 'not reported'}) and Windows
+						services ({inventory?.services ? 'reported' : 'not reported'}) are still evaluated
+						automatically when inventory arrives.
+					</p>
 				{/if}
 			</section>
 
