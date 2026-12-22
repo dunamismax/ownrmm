@@ -84,6 +84,8 @@ pub(crate) enum Place {
     DeviceUninstallHistory,
     /// 13: a site of a tenant (MT-105).
     Site,
+    /// 13: a tenant's single settings row (`tenant_settings`, MT-95, MT-144).
+    TenantSettings,
     /// 13: a tag of a tenant (`tags`, MT-95, MT-119).
     Tag,
     /// 13: a device-tag link (`device_tags`, MT-95, MT-119).
@@ -99,6 +101,9 @@ pub(crate) enum Place {
     /// 13: a device's inventory rows (`device_inventory_current`, `device_inventory_history`,
     /// `device_installed_software`), always taken after `Device` at place 11 (MT-95, MT-109).
     DeviceInventory,
+    /// 13: a device's remote-access observation row (`device_remote_access_observations`), always taken
+    /// after `Device` at place 11 and before `MonitorState`/`Alert` (MT-95, MT-144).
+    DeviceRemoteAccessObservation,
     /// 13: a tenant policy (`policies`, MT-95, MT-114).
     Policy,
     /// 13: a tenant policy assignment (`policy_assignments`, MT-95, MT-114).
@@ -178,6 +183,7 @@ impl Held {
             | Place::DeviceUninstallRequest
             | Place::DeviceUninstallHistory
             | Place::Site
+            | Place::TenantSettings
             | Place::Tag
             | Place::DeviceTag
             | Place::MonitorState
@@ -188,6 +194,7 @@ impl Held {
             | Place::TenantScript
             | Place::TenantScriptVersion
             | Place::DeviceInventory
+            | Place::DeviceRemoteAccessObservation
             | Place::Policy
             | Place::PolicyAssignment
             | Place::CompiledPolicy
@@ -693,11 +700,13 @@ mod tests {
             Place::Device,
             Place::Job,
             Place::Site,
+            Place::TenantSettings,
             Place::TenantScript,
             Place::TenantScriptVersion,
             Place::GlobalScript,
             Place::GlobalScriptVersion,
             Place::DeviceInventory,
+            Place::DeviceRemoteAccessObservation,
             Place::Policy,
             Place::PolicyAssignment,
             Place::CompiledPolicy,
@@ -927,6 +936,8 @@ mod tests {
             Place::EnrollmentToken,
             Place::Job,
             Place::Site,
+            Place::TenantSettings,
+            Place::DeviceRemoteAccessObservation,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,
@@ -947,6 +958,8 @@ mod tests {
             Place::EnrollmentToken,
             Place::Job,
             Place::Site,
+            Place::TenantSettings,
+            Place::DeviceRemoteAccessObservation,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,

@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.6f` Session 3)
+
+**2026-12-21 · Track A · Completed `P2.6f` Session 3 (Report uninstall — `ownrmm-agent-core` `uninstall.v1`, Windows actor capture & detached self-removal, CLI subcommands, and `installer/windows/uninstall.ps1`).**
+
+- Implemented `uninstall.v1` in `crates/ownrmm-agent-core/` (`uninstall.rs`, `agent.rs`, `os.rs`, `sim.rs`): advertises `uninstall.v1` in `hello` while preserving `PR-149` old-server compatibility, handles incoming remote `agent.uninstall` with bounded monotonic receipt waits (`10 s` default), clean `1000` WebSocket closure, idempotent `report_id` retries immediately after `hello` (`PR-186.3`), running-job termination, and `LoopStep::Uninstalled`, and provides live-session shutdown and standalone `AgentLoop::report_local_uninstall` flows (`9` deterministic unit suites in `tests/uninstall.rs`).
+- Added Windows actor attribution and custody-preserving uninstall orchestration in `crates/ownrmm-agent/` (`os/uninstall_actor.rs`, `os/windows/uninstall.rs`, `driver.rs`, `service.rs`, `main.rs`): captures caller identity via `OpenProcessToken`/`TokenUser`/`LookupAccountSidW` with `unknown` fallback; preserves `D-11` `SYSTEM`-only DPAPI `keys\` custody by staging a 5-minute-fresh `SDDL_STATE_DIR` `uninstall-report.request` flushed by `LocalSystem` (preventing `PR-51` duplicate channels and ignoring OS `SHUTDOWN`/`PRESHUTDOWN`); and executes confirmed remote removal via `DeleteService`, immediate DPAPI key erasure, and a detached fixed-path PowerShell 5.1 worker (`PR-135`/`PR-138`, `CWD = System32`, env-only paths, safe install-dir root guard).
+- Extended `ownrmm-agent uninstall` (`--state-dir`, `--mechanism cli|script|msi|unknown`, `--receipt-timeout-ms 1000..=30000`, `--skip-report`), added `ownrmm-agent report-uninstall` (Windows `LocalSystem` and `--simulated`), wired `installer/windows/uninstall.ps1` + `installer/windows/README.md` (PowerShell 5.1 compatible, offline/missing-receipt safe), and added portable (`3` tests) and `#[cfg(windows)]` token/custody/handle-hygiene tests.
+- Passed the full Rust, PostgreSQL 18, workspace-rules, and Windows cross-check gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, PG 18 `cargo test --workspace --locked` `975 passed, 0 failed, 7 ignored` including `ownrmm-agent-core` `155` lib + `1` integration with all `6` `real_server` suites against `ebdf001` and `ownrmm-agent` `52` unit tests, `./scripts/check-workspace.sh`, and `./scripts/check-windows-agent.sh`). Moved oldest handoff (`P2.6e` Session 8) verbatim to `docs/build-history.md`. Not deployed (`Deploy: N/A` — `f505ac5` remains live on `ubuntu-vm`). **Next:** `P2.6f` Session 4 (`Track W`, console UI + E2E tests), then Session 5 (Windows lab + closure).
+
 ## Finished step moved from `BUILD.md` on 2026-12-21 (`P2.6f · Report uninstall`)
 
 - [x] **P2.6f · Report uninstall** · Track P, A, S · Depends on: P2.6c (closed)

@@ -27,13 +27,13 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
         let versions = migration_versions();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=15) stepping forward to 16.
-        for start_version in 0..=15i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=16) stepping forward to 17.
+        for start_version in 0..=16i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();

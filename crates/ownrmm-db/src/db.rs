@@ -253,6 +253,21 @@ impl Db {
                 AND to_regclass('app.device_uninstall_requests') IS NOT NULL
                 AND to_regclass('app.device_uninstall_history') IS NOT NULL
                 AND to_regprocedure('app.x_sa_fleet_devices(uuid,boolean,uuid,integer)') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'tenant_settings'
+                      AND a.attname = 'remote_access_allowed_products' AND NOT a.attisdropped
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'tenant_settings'
+                      AND a.attname = 'rustdesk_relay_public_key' AND NOT a.attisdropped
+                )
+                AND to_regclass('app.device_remote_access_observations') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

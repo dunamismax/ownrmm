@@ -34,6 +34,7 @@ pub mod platform;
 mod policy;
 mod policy_authoring;
 pub mod recovery;
+mod remote_access;
 mod roles;
 mod scope;
 mod tenants;
@@ -114,6 +115,10 @@ pub use policy_authoring::{
     ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DevicePlacementRow, GlobalPolicyRow, GlobalPolicySnapshot,
     POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, PolicyAssignmentRow, PolicyRow, PolicySummaryRow,
     TAGS_PAGE, TAGS_PER_TENANT, TagRow, TenantDefenderState, UpdatedPolicy, UpdatedTag,
+};
+pub use remote_access::{
+    ACTIVE_DEVICES_REEVAL_PAGE_MAX, DeviceRemoteAccessObservation, RecordRemoteAccessObservationInput,
+    RecordRemoteAccessObservationOutcome, TenantRemoteAccessPolicy, UpdatedTenantRemoteAccessPolicy,
 };
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use tenants::{

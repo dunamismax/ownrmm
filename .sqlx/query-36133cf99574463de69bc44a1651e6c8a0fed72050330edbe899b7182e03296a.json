@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.tenant_settings\n               SET remote_access_allowed_products = $2,\n                   rustdesk_relay_host = $3,\n                   rustdesk_relay_port = $4,\n                   rustdesk_relay_public_key = $5,\n                   updated_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'\n               WHERE tenant_id = $1 AND id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "Text",
+        "Int4",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36133cf99574463de69bc44a1651e6c8a0fed72050330edbe899b7182e03296a"
+}

@@ -14,6 +14,7 @@ pub mod defender;
 pub mod diff;
 pub mod fold;
 pub mod monitor;
+pub mod remote_access;
 pub mod weaken;
 
 pub use applicability::{
@@ -56,6 +57,14 @@ pub use monitor::{
     evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor, evaluate_pending_reboot,
     evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline, evaluate_unexpected_local_admins,
     expire_stale_monitor, parse_windows_domain_rid,
+};
+pub use remote_access::{
+    REMOTE_ACCESS_CATALOG, REMOTE_ACCESS_CATALOG_VERSION, RUSTDESK_PRODUCT_ID, RemoteAccessEvidenceHit,
+    RemoteAccessEvidenceSource, RemoteAccessMonitorInput, RemoteAccessProductSpec, RustDeskRelayVerdict,
+    UNAPPROVED_REMOTE_ACCESS_DETAIL_EVIDENCE_PER_PRODUCT_MAX, UNAPPROVED_REMOTE_ACCESS_DETAIL_PRODUCTS_MAX,
+    UNAPPROVED_REMOTE_ACCESS_EVIDENCE_MAX_BYTES, catalog_entries, evaluate_rustdesk_relay_identity,
+    evaluate_unapproved_remote_access, extract_tracked_sources, find_remote_access_product, match_installed_software,
+    match_running_processes, match_services, remote_access_catalog, validate_allowed_remote_access_products,
 };
 pub use weaken::{
     DeviceComparison, DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind,

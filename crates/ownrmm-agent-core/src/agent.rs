@@ -2509,8 +2509,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.event_log_engine.on_report_ack(&ack, framed.re);
                 None
             }
-            // `AgentUninstall` is handled directly in `run_authenticated_session` above.
-            ServerFrame::AgentUninstall(_) | ServerFrame::AgentUninstallAck(_) => None,
+            // `AgentUninstall` is handled directly in `run_authenticated_session` above; `RemoteAccessReportAck`
+            // arrives once the `remote-access.v1` agent collector is wired in P2.6 Session 3.
+            ServerFrame::AgentUninstall(_)
+            | ServerFrame::AgentUninstallAck(_)
+            | ServerFrame::RemoteAccessReportAck(_) => None,
         }
     }
 

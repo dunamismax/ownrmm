@@ -8,6 +8,7 @@ use crate::api::{
     AssignPolicyRequest, CreatePolicyRequest, CreateTagRequest, CredentialJson, PASSKEY_REQUEST_BYTES,
     POLICY_REQUEST_BYTES, PasskeyAlgorithm, PolicyPreviewRequest, PreviewGlobalPolicyRequest, SMALL_REQUEST_BYTES,
     UpdateDevicePlacementRequest, UpdateGlobalPolicyRequest, UpdatePolicyRequest, UpdateTagRequest,
+    UpdateTenantRemoteAccessPolicyRequest,
 };
 use crate::channel::{Auth, Challenge, Welcome, decode_agent_frame, decode_server_frame};
 use crate::encoding::{Id, Sha256Hex, Version, b64_decode, b64_encode};
@@ -17,6 +18,9 @@ use crate::json;
 use crate::limits::{ENROLL_REQUEST_BYTES, EffectiveLimits, FRAME_BYTES_TO_AGENT};
 use crate::manifest::verify_manifest;
 use crate::policy::{CompiledPolicyDocument, DEFENDER_FAMILY, DefenderPolicyDocument};
+use crate::remote_access::{
+    RUSTDESK_DEFAULT_PORT, RustDeskConfigSource, normalize_rustdesk_host, parse_rustdesk_endpoint, parse_rustdesk_toml,
+};
 use crate::sign::{Envelope, KeyFamily, PublicKey, SigningKey};
 use crate::uninstall::UninstallHistoryCursor;
 use crate::webauthn::{
@@ -107,6 +111,15 @@ pub fn decode_everything(data: &[u8]) {
         if let Ok(cursor) = UninstallHistoryCursor::parse(text) {
             assert_eq!(cursor.encode(), text, "uninstall history cursor has one canonical encoding");
         }
+        if let Ok(host) = normalize_rustdesk_host(text) {
+            assert_eq!(normalize_rustdesk_host(&host).as_deref(), Ok(host.as_str()), "normalized host is idempotent");
+        }
+        if let Ok((host, port, _)) = parse_rustdesk_endpoint(text, RUSTDESK_DEFAULT_PORT) {
+            assert_eq!(normalize_rustdesk_host(&host).as_deref(), Ok(host.as_str()));
+            assert!(port >= 1);
+        }
+        let parsed_toml = parse_rustdesk_toml(text, RustDeskConfigSource::LocalService);
+        assert_eq!(parsed_toml.validate(), Ok(()), "parsed RustDesk2.toml always produces a valid wire state");
     }
     if let Ok(bytes) = <[u8; 32]>::try_from(data) {
         let _ = PublicKey::from_bytes(KeyFamily::Device, &bytes);
@@ -168,6 +181,7 @@ pub fn decode_everything(data: &[u8]) {
     let _ = json::decode::<CreateTagRequest>(data, SMALL_REQUEST_BYTES);
     let _ = json::decode::<UpdateTagRequest>(data, SMALL_REQUEST_BYTES);
     let _ = json::decode::<UpdateDevicePlacementRequest>(data, SMALL_REQUEST_BYTES);
+    let _ = json::decode::<UpdateTenantRemoteAccessPolicyRequest>(data, SMALL_REQUEST_BYTES);
 }
 
 /// Hands `data` to every reader of a WebAuthn response (OA-8): as each binary part by itself, and as the

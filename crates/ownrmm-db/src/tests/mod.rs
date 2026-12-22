@@ -22,6 +22,7 @@ mod platform;
 mod policy;
 mod queue;
 mod recovery;
+mod remote_access;
 mod uninstall;
 mod upgrade;
 
@@ -47,6 +48,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_inventory_history",
     "device_keys",
     "device_policy_reports",
+    "device_remote_access_observations",
     "device_tags",
     "device_uninstall_history",
     "device_uninstall_requests",
@@ -368,6 +370,11 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
              VALUES ('{uninstall_history}', '{tenant}', '{site}', '{device}', '{uninstall_report_id}',
                      '{uninstall_request}', 'remote_operator', 'service_command', 'operator', '{ADMIN}',
                      now(), 'server_estimate', now());
+         INSERT INTO app.device_remote_access_observations
+                 (id, tenant_id, device_id, report_id, sequence, processes_status, running_processes,
+                  rustdesk_status, collected_at, time_source, received_at)
+             VALUES ('{remote_access_obs}', '{tenant}', '{device}', '{remote_access_report_id}', 1,
+                     'ok', ARRAY['svchost.exe'], 'not_installed', now(), 'server_estimate', now());
          INSERT INTO app.audit_events
                  (id, tenant_id, seq, time_ms, actor_kind, action, detail, prev_hash, entry_hash)
              VALUES (encode(decode(repeat('{n}f', 16), 'hex'), 'hex')::uuid, '{tenant}', 1, 1, 'system', 'fixture',
@@ -406,6 +413,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         uninstall_request = t(0x21),
         uninstall_history = t(0x22),
         uninstall_report_id = t(0x23),
+        remote_access_obs = t(0x24),
+        remote_access_report_id = t(0x25),
     );
     must(admin, &sql).await;
 }

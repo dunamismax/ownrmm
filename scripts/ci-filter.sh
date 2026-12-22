@@ -48,6 +48,7 @@ classify() {
     # call the file prose or web. scripts/test-ci-filter.sh reads the Rust
     # sources and fails while an embedded file has no rule that names rust.
     docs/spec/multi-tenancy.md) echo "rust server" ;;                # crates/ownrmm-server/src/authz.rs
+    docs/spec/remote-access-catalog.md) echo "rust server agent" ;;  # crates/ownrmm-policy/src/remote_access.rs
     web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs
     web/scripts/lib/security-headers.js) echo "rust server web" ;;   # crates/ownrmm-server/src/headers.rs
     # A document a web test reads: it compares the design document's tables with

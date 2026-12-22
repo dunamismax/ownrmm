@@ -166,6 +166,7 @@ pub(crate) fn device_info(detail: DeviceDetail) -> Result<DeviceInfo, Refusal> {
         last_protocol_version: detail.last_protocol_version,
         agent_removal: detail.agent_removal,
         pending_uninstall_request: detail.pending_uninstall_request,
+        remote_access: None,
     })
 }
 

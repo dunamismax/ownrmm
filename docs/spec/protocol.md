@@ -216,6 +216,8 @@ Enrollment turns a short-lived token into a device record that holds the agent's
   | `agent.uninstall` | server → agent | operator-initiated remote uninstall command (PR-183). Feature `uninstall.v1` |
   | `agent.uninstall_report` | agent → server | final authenticated frame sent before agent removal (PR-184). Feature `uninstall.v1` |
   | `agent.uninstall_ack` | server → agent | durable server receipt confirming recorded agent removal (PR-185). Feature `uninstall.v1` |
+  | `remote_access.report` | agent → server | bounded running-process basenames and RustDesk relay observation (PR-188). Feature `remote-access.v1` |
+  | `remote_access.report_ack` | server → agent | acknowledgment of a remote-access observation report (PR-189). Feature `remote-access.v1` |
   | `update.offer` | server → agent | a signed release manifest ([section 13](#13-updates-and-the-release-manifest)) |
   | `update.status` | agent → server | what the agent did with an offer |
   | `bye` | server → agent | the server is about to close, and why |
@@ -628,7 +630,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines five features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178) and `uninstall.v1` (PR-182).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines six features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182) and `remote-access.v1` (PR-187).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -1265,7 +1267,7 @@ Paired with [alerting.md](alerting.md#12-agent-removal-alert-al-42-p26f) (`AL-17
 - **PR-186.** *Time at the source and post-removal channel behavior (`PR-53`, `PR-110`, `PR-146`, `MT-40`, `MT-140`, `MT-142`).*
   1. The server stores `collected_at_ms` (converted via overflow-safe day-split timestamp arithmetic for the full `0..=(2^53 − 1)` range, `MT-139.3`) and `time_source` beside its own `confirmed_at_ms` and never trusts `collected_at_ms` to accept, reject, or order uninstall reports.
   2. Once `devices.agent_removed_at` is set, `app.x_presence_flush`, `app.x_insert_metric_samples`, `app.x_due_recompile`, and `app.x_due_offline_sites` all ignore the device so lagging presence/metric batches never flip `connected` back to `true`, insert post-removal samples, trigger recompilation, or group the device into `device_offline`.
-  3. **Post-removal channel restriction (lost-ack retry only):** An unrevoked `agent_removed` device may still complete handshake + `hello` solely so a lost-ack retry of `agent.uninstall_report` receives `duplicate`/`already_removed` and closes `1000` (`PR-185.3`). While `devices.agent_removed_at IS NOT NULL`: `hello` records `hello_received` and `negotiated_features` only (skipping policy compilation/delivery, `record_journal_id`, `replay_after_hello`, and `job_wake`), and any non-`hello`, non-`agent.uninstall_report` frame (`heartbeat`, `inventory.chunk`, `policy.report`, `event_log.report`, `policy.ack`, `job.*`, `update.status`) is answered with `error` `not_allowed` without mutating DB, metrics, inventory, or monitor state.
+  3. **Post-removal channel restriction (lost-ack retry only):** An unrevoked `agent_removed` device may still complete handshake + `hello` solely so a lost-ack retry of `agent.uninstall_report` receives `duplicate`/`already_removed` and closes `1000` (`PR-185.3`). While `devices.agent_removed_at IS NOT NULL`: `hello` records `hello_received` and `negotiated_features` only (skipping policy compilation/delivery, `record_journal_id`, `replay_after_hello`, and `job_wake`), and any non-`hello`, non-`agent.uninstall_report` frame (`heartbeat`, `inventory.chunk`, `policy.report`, `event_log.report`, `remote_access.report`, `policy.ack`, `job.*`, `update.status`) is answered with `error` `not_allowed` without mutating DB, metrics, inventory, or monitor state.
   4. Job creation and dispatch refuse `agent_removed` devices (`device_agent_removed`, `MT-140.3`). Revoking an `agent_removed` device (`PR-110`) preserves `agent_removed_at` and its immutable `device_uninstall_history` row while permanently invalidating its Ed25519 key (`4403`). Re-enrolling the machine with a new enrollment token creates a new device identity (`D-11`) while preserving the prior device's confirmed uninstall history.
 
 ### Independent reading · 2026-12-21 (`P2.6f` Session 1)
@@ -1275,3 +1277,96 @@ Done inside the authoring session's run by a fresh-context reader (`Q-87`) acros
 - **Eliminated cross-tenant PK oracle & `interval` overflow (`PR-185.3`, `PR-186.1`, `MT-139.3`):** separated server-generated `device_uninstall_history.id` (`MT-12`) from untrusted `report_id` (`MT-82`), switched `PR-185.3` duplicate check to `stored.report_id == report.report_id`, and mandated day-split `make_interval` conversion for `collected_at_ms` up to `2^53 - 1`.
 - **Closed post-removal channel, job-secret, and `duplicate_identity` gaps (`PR-184`, `PR-185.6`, `PR-186.2`–`PR-186.3`):** required local uninstallers to stop the service before opening the reporting connection (avoiding false `PR-51` `live_pong` alerts); restricted `hello` and answered `not_allowed` to non-uninstall frames on `agent_removed` devices while preserving lost-ack `duplicate` retries; ended unfinished `app.jobs` as `interrupted` and erased `secret_env_sealed` (`TM-50`) at `Place::Job (12)` during `confirm_device_uninstall`; cleared `site_offline_lease_until` across `{d.site_id} ∪ active member sites`; and specified `1001` close on transient DB error.
 - **Completed protocol tables & `PR-183` dispatch guards (`PR-118`, `PR-122`, `PR-183`, `PR-184`):** added `1000` (`normal closure`) to `PR-118`/`channel::close`, updated `PR-122` to five features, pinned `agent.uninstall_report` frame size to `effective_limits.frame_bytes_to_server` and non-reply status, and required re-sending `agent.uninstall` on `hello` for any `pending` request while not in restore quarantine (`TM-53`).
+
+## Remote-access observations · 2026-12-22 (`P2.6`)
+
+Paired with [remote-access-catalog.md](remote-access-catalog.md), [alerting.md](alerting.md#13-unapproved-remote-access-product-detection-al-43-al-44-p26) (`AL-43`, `AL-44`), and [multi-tenancy.md](multi-tenancy.md#remote-access-allowlist-rustdesk-relay-settings-and-device-observations--2026-12-22-p26) (`MT-143` to `MT-145`). No existing frame of version 1 changes: bounded running-process executable basenames and structured RustDesk relay identity observations are negotiated as an optional v1 feature (`remote-access.v1`, `PR-122`, `PR-149`) adding two frame types (`remote_access.report` and `remote_access.report_ack`), while existing `inventory.v1` `software` and `services` sections feed the `installed_software` and `services` evidence sources directly.
+
+- **PR-187.** *Feature `remote-access.v1` and compatibility (`PR-58`, `PR-120` to `PR-124`, `PR-149`, `PR-186.3`).*
+  1. Both peers announce `remote-access.v1` in `hello.features` and `welcome.features` when they support it. `remote-access.v1` is independent of `job.start-grant`, `inventory.v1`, `policy.report.v1`, `event-log.v1`, and `uninstall.v1`; base v1 frames (`01.json` to `22.json`) are unchanged byte-for-byte.
+  2. Neither peer sends `remote_access.report` or `remote_access.report_ack` unless both peers announced `remote-access.v1`. A receiver that reads either frame when `remote-access.v1` is not in force — or before `hello` (`PR-58`), or on a device with `devices.agent_removed_at IS NOT NULL` (`PR-186.3`) — answers `error` with `not_allowed` and keeps the connection open.
+  3. **Old/new peer compatibility (`PR-149`):**
+     - *Old agent + new server:* An agent that does not announce `remote-access.v1` keeps operating normally; the server still evaluates `unapproved_remote_access` from its `inventory.v1` `software` and `services` sections, while `running_processes` and RustDesk relay state stay unobserved (never falsely granting RustDesk's `D-19` trusted-relay exception).
+     - *New agent + old server:* Against a server that did not announce `remote-access.v1`, the agent omits `remote_access.report` cleanly without sending unknown frames.
+
+- **PR-188.** *`remote_access.report` (Agent → Server bounded observation frame, `PR-12`, `PR-15`, `PR-16`, `PR-53`, `PR-66`, `PR-121`, `AL-2`, `TM-26`, `TM-34`, `TM-37`, `IN-12`).* Non-reply frame (`re` not required) sent by the agent after `hello` (on startup, on change, and on a default 5-minute cadence `DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS = 300_000` ms). Decoded via an explicit `Value` reader that ignores unknown object members (`PR-12`, `PR-121`) while refusing explicit `null` for known optional members. Bounded strictly by `effective_limits.frame_bytes_to_server` (`AgentFrame::type_limit`, matching `policy.report` and `event_log.report`).
+
+  | Member | Value |
+  | --- | --- |
+  | `report_id` | unique identifier for this report (`Id`, PR-16), preserved across retries until `remote_access.report_ack` arrives (`AL-4.3`) |
+  | `sequence` | strictly positive monotonic per-process sequence number (`1..=(2^53 − 1)`) |
+  | `collected_at_ms` | endpoint timestamp when the snapshot was collected (`0..=(2^53 − 1)`, PR-15) |
+  | `time_source` | `"server_estimate"` (PR-53) or `"device_wall_clock"` |
+  | `processes` | `ObservedProcesses` object carrying strictly executable basenames (never raw command lines or arguments, `TM-34`, `IN-12`) |
+  | `rustdesk` | `ObservedRustDeskState` object carrying parsed local RustDesk relay configuration and optional `P4.1` identity fields |
+
+  Each `ObservedProcesses` object has:
+
+  | Member | Value |
+  | --- | --- |
+  | `status` | `ObservationStatus`: `"ok"`, `"partial"`, `"not_applicable"`, `"access_denied"`, or `"unavailable"` |
+  | `executables` | array of at most `512` (`MAX_RUNNING_PROCESS_EXECUTABLES`) unique, sorted ASCII-lowercased executable basenames (each `1..=128` UTF-8 bytes, trimmed, zero control characters, zero `/`, `\`, or `:` characters, never `"."` or `".."`, sorted strictly ascending by byte order with no duplicates). Must be empty (`[]`) when `status` is `"not_applicable"`, `"access_denied"`, or `"unavailable"`. Never carries process command-line arguments or full paths (`TM-34`, `IN-12`, `AL-2`). |
+
+  Each `ObservedRustDeskState` object has (reused directly by `P4.1a`; `P4.1a`/`P4.1b` reads RustDesk service state from `inventory.services` or may extend this object additively under `PR-121`):
+
+  | Member | Value |
+  | --- | --- |
+  | `status` | `RustDeskObservationStatus`: `"not_installed"`, `"configured"`, `"unconfigured"`, `"ambiguous"`, `"unreadable"`, `"parse_error"`, or `"unavailable"` |
+  | `server_host` | canonical lowercased DNS hostname or canonical IPv4/IPv6 literal (`1..=253` ASCII bytes, strictly `normalize_rustdesk_host(s) == Ok(s)`, `PR-190`); **required** when `status == "configured"`, **forbidden** (must be absent) otherwise |
+  | `server_port` | integer port (`1..=65535`); **required** when `status == "configured"`, **forbidden** otherwise |
+  | `relay_host` | optional canonical lowercased explicit `relay-server` host (`1..=253` ASCII bytes, strictly `normalize_rustdesk_host(s) == Ok(s)`, `PR-190`) present whenever `[options] relay-server` was explicitly set in `RustDesk2.toml`; allowed only when `status == "configured"`, **forbidden** otherwise |
+  | `public_key` | non-empty server public key string (`1..=128` ASCII bytes matching `^[A-Za-z0-9+/=_-]+$`, non-secret `id_ed25519.pub`); **required** when `status == "configured"`, **forbidden** otherwise |
+  | `config_source` | optional `RustDeskConfigSource`: `"local_service"`, `"system_profile"`, `"user_profile"`, `"multiple_consistent"`, or `"unknown"`; allowed only when `status` is not `"not_installed"` or `"unavailable"`, **forbidden** on `"not_installed"` and `"unavailable"` |
+  | `client_id` | optional canonical RustDesk client ID (`6..=16` ASCII digits, reserved for `P4.1a`); **forbidden** when `status == "not_installed"` |
+  | `service_version` | optional trimmed plain-text version string (`1..=64` UTF-8 bytes, no control chars, reserved for `P4.1a`); **forbidden** when `status == "not_installed"` |
+
+  Any structural, normalization, sorting, uniqueness, or cross-field violation makes the frame `invalid` (`PR-57`).
+
+- **PR-189.** *`remote_access.report_ack` (Server → Agent acknowledgment, `PR-57`, `PR-110`, `PR-122`, `MT-7`, `MT-143`, `MT-144`).* The server answers every structurally valid `remote_access.report` (after `hello` with `remote-access.v1` negotiated on an active non-`agent_removed` device) with `remote_access.report_ack` (a reply frame requiring `re` set to the report frame's `seq`), decoded via an explicit `Value` reader ignoring unknown object members and refusing explicit `null` for optional members (matching `PR-179`):
+
+  | Member | Value |
+  | --- | --- |
+  | `report_id` | the report's `report_id` |
+  | `status` | `"accepted"`, `"duplicate"`, or `"rejected"` |
+  | `reason` | `"archived_tenant"` or `"invalid_report"` (reserved for future server-side semantic rejection; wire syntax errors return `PR-57` `error` `invalid`); **required** on `"rejected"`, **forbidden** otherwise |
+
+  Server processing order inside **one** atomic tenant-scoped transaction (`MT-144`):
+  1. *Archived tenant (`MT-7`):* answer `rejected` (`archived_tenant`) and write nothing.
+  2. *Device revoked (`PR-110`):* close the channel with `4403` and write nothing.
+  3. *Device confirmed `agent_removed` (`PR-186.3`):* answer `error` `not_allowed` and write nothing.
+  4. *Duplicate (`stored.report_id == report.report_id`):* write nothing and answer `duplicate`.
+  5. *Persist and evaluate atomically (`MT-144`):* upsert `app.device_remote_access_observations` (with server-generated UUID `id` on insert, `MT-12`, and server wall clock `received_at = now_ms`), then evaluate and commit `AL-43` `unapproved_remote_access` (`Place::MonitorState -> Place::Alert`) inside the **same** transaction (preventing alert loss if a crash occurs before ack and the agent retries `report_id`), and answer `accepted`. On a transient database error, log error kind only (zero endpoint text) and close with `1001` without sending a false ack.
+
+- **PR-190.** *Canonical RustDesk relay host/port/key normalization and `RustDesk2.toml` parser (`D-19`, `P2.6`, `P4.1a`).* Pure, deterministic functions in `ownrmm_proto::remote_access` shared by the server, agent, and `P4.1`:
+  1. **Default ports:** `RUSTDESK_DEFAULT_PORT = 21116` (`hbbs` ID/rendezvous server); `RUSTDESK_DEFAULT_RELAY_PORT = 21117` (`hbbr` relay server).
+  2. **Canonical host normalization (`normalize_rustdesk_host`):** trims leading/trailing ASCII whitespace, then checks `std::net::IpAddr::from_str` **before** stripping any trailing dot (so `"192.0.2.1."` is rejected as an all-numeric DNS final label rather than accepted as IPv4). Accepts strictly either:
+     - a valid IPv4 or IPv6 literal (`IpAddr::from_str`, formatted canonically without brackets), or
+     - after stripping at most one trailing DNS dot `.` and ASCII-lowercasing, a valid RFC 1123 DNS hostname (`1..=253` ASCII bytes, `.`-separated labels of `1..=63` ASCII `[a-z0-9-]` neither starting nor ending with `-`, rejecting empty labels, whitespace, schemes `://`, userinfo `@`, paths `/`, queries `?`, fragments `#`, underscores, and all-numeric final labels).
+  3. **Endpoint (`host[:port]`) parsing (`parse_rustdesk_endpoint`):** trims leading/trailing ASCII whitespace, then:
+     - If it starts with `[`: must contain a matching `]`; interior must parse strictly as `std::net::Ipv6Addr` (rejecting `[192.0.2.1]:21116` and `[relay.example.com]:21116`); suffix after `]` must be empty (using `default_port`) or `:<port>`.
+     - Else if it contains `>= 2` `:` characters: must parse strictly as a bare `std::net::Ipv6Addr` with `default_port` (never splitting on the last `:`).
+     - Else if it contains one `:`: splits into `(host_part, port_part)`, normalizing `host_part` via `normalize_rustdesk_host` and parsing `port_part`.
+     - Else: normalizes whole string via `normalize_rustdesk_host` with `default_port`.
+     - Port parsing rejects empty strings, non-ASCII-digits, leading zeros (`021116`), `0`, and `> 65535`.
+  4. **Public key validation (`validate_rustdesk_public_key`):** stored/wire `public_key` must be trimmed (`s.trim() == s`), `1..=128` ASCII bytes strictly in `[A-Za-z0-9+/=_-]`. The `RustDesk2.toml` parser trims surrounding ASCII whitespace inside the quoted TOML value before validating.
+  5. **`RustDesk2.toml` pure parser (`parse_rustdesk_toml`):** bounded to `64 KiB` (`RUSTDESK_TOML_MAX_BYTES = 65_536`; oversized input fails closed as `ParseError`). Strips optional UTF-8 BOM and parses line-by-line across CRLF/LF:
+     - Strips `#` comments strictly **outside** quoted strings; rejects trailing non-whitespace/non-comment tokens after closing quotes.
+     - Single-quoted `'...'` strings are raw TOML literal strings (zero backslash escaping). Double-quoted `"..."` strings handle `\\` and `\"` escapes accurately (so `"foo\\"` terminates cleanly after the escaped backslash) and reject unsupported/unterminated escapes as `ParseError`.
+     - Tracks `[section]` headers: reads top-level `rendezvous_server` (outside any `[section]`) and `[options]` `custom-rendezvous-server`, `relay-server`, `key`; ignores keys in unrelated `[section]` blocks; rejects duplicate `[options]` headers, duplicate tracked keys, and dotted `options.*` keys as `ParseError`.
+     - If `[options] custom-rendezvous-server` is absent or empty, or `[options] key` is absent or empty → `RustDeskObservationStatus::Unconfigured` (never trusts top-level `rendezvous_server` alone, which RustDesk populates with public servers).
+     - If `custom-rendezvous-server` fails `parse_rustdesk_endpoint(..., 21116)` or `key` fails `validate_rustdesk_public_key` → `RustDeskObservationStatus::ParseError`.
+     - If top-level `rendezvous_server` is present and non-empty: parses via `parse_rustdesk_endpoint(..., 21116)` (`ParseError` if invalid); if its `(host, port)` differs from `custom-rendezvous-server`'s `(host, port)` → `RustDeskObservationStatus::Ambiguous`.
+     - If `[options] relay-server` is present and non-empty: parses via `parse_rustdesk_endpoint(..., 21117)` (`ParseError` if invalid); if an explicit port was given and is neither `21117` (`RUSTDESK_DEFAULT_RELAY_PORT`) nor `server_port.checked_add(1)` → `RustDeskObservationStatus::Ambiguous` (checked before host comparison); otherwise always records `relay_host = Some(parsed_relay_host)` on the `Configured` state so `AL-44` checks host consistency cleanly.
+     - **Combining multiple config files (`merge_rustdesk_observations`):**
+       - Ignores **strictly** absent files (`RustDeskObservationStatus::NotInstalled`, meaning the file does not exist). Any existing file — including a 0-byte or unconfigured file (`Unconfigured`) — participates in the merge.
+       - If zero non-`NotInstalled` entries remain → `NotInstalled` (`config_source: None`).
+       - If all remaining entries have `status == Configured` and identical `(server_host, server_port, relay_host, public_key)` → `Configured`, with `config_source` preserved when `len == 1` or `Some(MultipleConsistent)` when `len >= 2` (and optional `client_id` / `service_version` preserved when consistent across entries, else `None`).
+       - If any `Configured` entry exists alongside any differing entry (another `Configured` with different host/port/relay_host/key, or `Unconfigured`, `Ambiguous`, `ParseError`, `Unreadable`, or `Unavailable`) → `Ambiguous` (`config_source: Some(Unknown)`).
+       - Otherwise (zero `Configured` entries): picks highest-precedence status in strict order `Ambiguous > ParseError > Unreadable > Unconfigured > Unavailable`, preserving the single entry's `config_source` when `len == 1` and status is not `Unavailable`, `Some(Unknown)` when `len >= 2` and status is not `Unavailable`, and `None` when `Unavailable`.
+
+### Independent reading · 2026-12-22 (`P2.6` Session 1)
+
+Done inside the authoring session's run by a fresh-context reader (`Q-87`) across `docs/spec/remote-access-catalog.md`, `docs/spec/protocol.md` (`PR-56`, `PR-122`, `PR-186.3`, `PR-187`–`PR-190`), `docs/spec/alerting.md` (`AL-42.1`, `AL-43`–`AL-44`), and `docs/spec/multi-tenancy.md` (`MT-9`, `MT-95`, §10, `MT-143`–`MT-145`) against `BUILD.md`, `threat-model.md`, migrations `0002`/`0009`/`0014`/`0016`, `ownrmm-proto`, `ownrmm-policy`, `ownrmm-db`, `ownrmm-server`, and `ownrmm-agent-core` without author reasoning. Section 10's permission table was verified unchanged and matching `authz.rs` cell-for-cell. All findings affecting protocol & parsing were incorporated before coding:
+
+- **Closed fail-open multi-file merge, restart drop, and transaction-split holes (`PR-189`, `PR-190.5`):** restricted `merge_rustdesk_observations` to ignore strictly `NotInstalled` (so a 0-byte/unconfigured user profile `RustDesk2.toml` forces `Ambiguous` against a configured `LocalService` file) with deterministic status precedence; aligned `PR-189.5` + `MT-144.2` to persist `device_remote_access_observations` and evaluate `AL-43` inside one atomic transaction; removed the fragile `stale` sequence branch across restarts (matching `PR-179`); and documented `"invalid_report"` as reserved.
+- **Pinned `PR-190` host/IPv6/relay-port/TOML edge cases and wire canonicality (`PR-188`, `PR-190`):** checked `IpAddr::from_str` before trailing-dot stripping, rejected bracketed non-IPv6, always recorded `relay_host` when `relay-server` is set while validating explicit relay ports against `21117` or `server_port + 1`, enforced wire canonicality on `server_host`/`relay_host` and forbade `:` in `ObservedProcesses.executables`, and pinned TOML comment/quote/escape/section/duplicate rules.

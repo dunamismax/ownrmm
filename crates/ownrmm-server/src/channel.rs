@@ -1900,8 +1900,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
-                        AgentFrame::UpdateStatus(_) => {
-                            // PR-116: valid frame type not permitted for this connection yet (no update held).
+                        AgentFrame::UpdateStatus(_) | AgentFrame::RemoteAccessReport(_) => {
+                            // PR-116: valid frame type not permitted for this connection yet (feature not negotiated).
                             if !send_error_bounded(
                                 ws,
                                 &ctx.effective_limits,

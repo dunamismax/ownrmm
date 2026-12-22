@@ -844,7 +844,11 @@ agent_removal?: DeviceUninstallRecord,
 /**
  * Pending operator remote uninstall request awaiting confirmation from the agent, or `null` (`MT-141.3`).
  */
-pending_uninstall_request?: DeviceUninstallRequestInfo, };
+pending_uninstall_request?: DeviceUninstallRequestInfo, 
+/**
+ * Latest bounded remote-access and RustDesk relay observation for this device, or `null` (`MT-145.3`, `P2.6`, `P4.1a`).
+ */
+remote_access?: DeviceRemoteAccessSummary, };
 
 export type TenantSummary = { 
 /**
@@ -3782,9 +3786,9 @@ export type AlertResolvedReason = "recovered" | "device_revoked" | "tenant_archi
 
 export type AlertActorKind = "system" | "operator" | "device" | "rule";
 
-export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline";
+export type MonitorKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "unapproved_remote_access";
 
-export type AlertKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "duplicate_identity" | "policy_compile_limit" | "device_journal_full" | "job_secret_unreadable" | "agent_removed";
+export type AlertKind = "disk_space" | "service_state" | "event_log_match" | "unexpected_local_admin" | "defender_signature_age" | "defender_unauthorized_exclusion" | "defender_managed_elsewhere" | "defender_off" | "defender_tamper_protection" | "pending_reboot" | "secure_boot_2023_missing" | "device_offline" | "duplicate_identity" | "policy_compile_limit" | "device_journal_full" | "job_secret_unreadable" | "agent_removed" | "unapproved_remote_access";
 
 export type AlertStatusCounts = { 
 /**
@@ -4518,3 +4522,123 @@ items: Array<DeviceUninstallRecord>,
  * Composite `<confirmed_ms>:<id>` cursor for the next page, or `null` on the last page.
  */
 next_cursor: string | null, };
+
+export type RustDeskObservationStatus = "not_installed" | "configured" | "unconfigured" | "ambiguous" | "unreadable" | "parse_error" | "unavailable";
+
+export type RustDeskConfigSource = "local_service" | "system_profile" | "user_profile" | "multiple_consistent" | "unknown";
+
+export type RustDeskRelayVerdictCode = "trusted_match" | "no_tenant_relay_configured" | "observation_missing" | "observation_stale" | "relay_unknown" | "host_mismatch" | "port_mismatch" | "key_mismatch";
+
+export type RustDeskRelayConfig = { 
+/**
+ * Canonical lowercased DNS hostname or canonical IPv4/IPv6 literal (`1..=253` ASCII bytes).
+ */
+host: string, 
+/**
+ * RustDesk `hbbs` port (`1..=65535`; default UI value is `21116`).
+ */
+port: number, 
+/**
+ * Non-secret RustDesk server public key (`1..=128` ASCII `[A-Za-z0-9+/=_-]`).
+ */
+public_key: string, };
+
+export type RemoteAccessCatalogEntry = { 
+/**
+ * Canonical lowercase product identifier (`^[a-z][a-z0-9_]{0,63}$`).
+ */
+product_id: string, 
+/**
+ * Static human-readable product display name.
+ */
+display_name: string, 
+/**
+ * Whether this product has a built-in `D-19` tenant-relay default exception (`true` for `rustdesk` only).
+ */
+supports_tenant_relay_exception: boolean, };
+
+export type TenantRemoteAccessPolicyResponse = { 
+/**
+ * Date version of the built-in remote-access catalog (e.g. `"2026-12-22"`).
+ */
+catalog_version: string, 
+/**
+ * Full sorted list of monitored remote-access catalog products.
+ */
+catalog: Array<RemoteAccessCatalogEntry>, 
+/**
+ * Canonical sorted product IDs explicitly allowlisted for this tenant.
+ */
+allowed_products: Array<string>, 
+/**
+ * Configured tenant RustDesk relay identity (`D-19`), or `null` if not configured.
+ */
+rustdesk_relay: RustDeskRelayConfig | null, 
+/**
+ * Last update timestamp of `app.tenant_settings` in milliseconds since Unix epoch.
+ */
+updated_ms: number, };
+
+export type UpdateTenantRemoteAccessPolicyRequest = { 
+/**
+ * Complete replacement list of allowlisted catalog `product_id`s (no duplicates, `<= 64`, valid catalog IDs).
+ */
+allowed_products: Array<string>, 
+/**
+ * Tenant RustDesk relay identity, or explicit `null` to clear (`deserialize_with = "present"` refuses omission).
+ */
+rustdesk_relay: RustDeskRelayConfig | null, };
+
+export type DeviceRemoteAccessSummary = { 
+/**
+ * Endpoint collection timestamp (`PR-15`, `PR-188`).
+ */
+collected_at_ms: number, 
+/**
+ * Whether `collected_at_ms` used `server_estimate` or `device_wall_clock`.
+ */
+time_source: InventoryTimeSource, 
+/**
+ * Server receipt timestamp (`MT-143.2`, used for `AL-43`/`AL-44` freshness).
+ */
+received_at_ms: number, 
+/**
+ * Collection status for running-process executable basenames.
+ */
+processes_status: ObservationStatus, 
+/**
+ * Number of running-process executable basenames reported in the latest snapshot.
+ */
+running_process_count: number, 
+/**
+ * Observed RustDesk local configuration status.
+ */
+rustdesk_status: RustDeskObservationStatus, 
+/**
+ * Observed canonical RustDesk `custom-rendezvous-server` host, or `null`.
+ */
+rustdesk_server_host: string | null, 
+/**
+ * Observed RustDesk `custom-rendezvous-server` port, or `null`.
+ */
+rustdesk_server_port: number | null, 
+/**
+ * Observed explicit `relay-server` host when set in `RustDesk2.toml`, or `null`.
+ */
+rustdesk_relay_host: string | null, 
+/**
+ * Observed non-secret RustDesk server public key (`id_ed25519.pub`), or `null`.
+ */
+rustdesk_public_key: string | null, 
+/**
+ * Flat deterministic verdict code from `AL-44` against the tenant's configured relay.
+ */
+rustdesk_relay_verdict: RustDeskRelayVerdictCode, 
+/**
+ * Optional canonical RustDesk client ID (`6..=16` ASCII digits, reserved for `P4.1a`).
+ */
+rustdesk_client_id: string | null, 
+/**
+ * Optional RustDesk service version (`1..=64` B, reserved for `P4.1a`).
+ */
+rustdesk_service_version: string | null, };

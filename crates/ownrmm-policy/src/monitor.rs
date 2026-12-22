@@ -242,6 +242,18 @@ impl MonitorPolicyConfig {
                 stale_after_ms: MAX_MONITOR_WINDOW_MS,
                 recovery_reason: AlertResolvedReason::Recovered,
             },
+            MonitorKind::UnapprovedRemoteAccess => Self {
+                debounce_samples: 1,
+                debounce_ms: 0,
+                recovery_samples: 1,
+                recovery_ms: 0,
+                reopen_window_ms: 1_800_000,
+                flap_window_ms: 3_600_000,
+                flap_enter_transitions: 4,
+                flap_clear_ms: 1_800_000,
+                stale_after_ms: INVENTORY_STALE_AFTER_MS,
+                recovery_reason: AlertResolvedReason::Recovered,
+            },
         }
     }
 

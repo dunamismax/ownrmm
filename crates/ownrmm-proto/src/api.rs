@@ -45,6 +45,9 @@ pub use crate::policy_report::{
     AntivirusRegistrationState, ComplianceState, DefenderReportObservation, DefenderRunningMode, PolicyOwner,
     RegisteredAntivirus, UnlistedExclusionBucket, UnlistedExclusionEntry,
 };
+pub use crate::remote_access::{
+    RustDeskConfigSource, RustDeskObservationStatus, RustDeskRelayConfig, RustDeskRelayVerdictCode,
+};
 pub use crate::uninstall::{
     DeviceUninstallRequestStatus, UninstallMechanism, UninstallRecordActorKind, UninstallSource,
 };
@@ -1088,6 +1091,83 @@ pub struct DeviceInfo {
     #[serde(default)]
     #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
     pub pending_uninstall_request: Option<DeviceUninstallRequestInfo>,
+    /// Latest bounded remote-access and RustDesk relay observation for this device, or `null` (`MT-145.3`, `P2.6`, `P4.1a`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub remote_access: Option<DeviceRemoteAccessSummary>,
+}
+
+/// One remote-access or RMM product entry from the dated catalog (`docs/spec/remote-access-catalog.md`, `MT-145.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RemoteAccessCatalogEntry {
+    /// Canonical lowercase product identifier (`^[a-z][a-z0-9_]{0,63}$`).
+    pub product_id: String,
+    /// Static human-readable product display name.
+    pub display_name: String,
+    /// Whether this product has a built-in `D-19` tenant-relay default exception (`true` for `rustdesk` only).
+    pub supports_tenant_relay_exception: bool,
+}
+
+/// Response body for `GET /api/v1/tenants/{tenant_id}/remote-access-policy` and
+/// `PUT /api/v1/tenants/{tenant_id}/remote-access-policy` (`MT-145.1`, `MT-145.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantRemoteAccessPolicyResponse {
+    /// Date version of the built-in remote-access catalog (e.g. `"2026-12-22"`).
+    pub catalog_version: String,
+    /// Full sorted list of monitored remote-access catalog products.
+    pub catalog: Vec<RemoteAccessCatalogEntry>,
+    /// Canonical sorted product IDs explicitly allowlisted for this tenant.
+    pub allowed_products: Vec<String>,
+    /// Configured tenant RustDesk relay identity (`D-19`), or `null` if not configured.
+    pub rustdesk_relay: Option<RustDeskRelayConfig>,
+    /// Last update timestamp of `app.tenant_settings` in milliseconds since Unix epoch.
+    pub updated_ms: u64,
+}
+
+/// Request body for `PUT /api/v1/tenants/{tenant_id}/remote-access-policy` (`MT-145.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTenantRemoteAccessPolicyRequest {
+    /// Complete replacement list of allowlisted catalog `product_id`s (no duplicates, `<= 64`, valid catalog IDs).
+    pub allowed_products: Vec<String>,
+    /// Tenant RustDesk relay identity, or explicit `null` to clear (`deserialize_with = "present"` refuses omission).
+    #[serde(deserialize_with = "present")]
+    pub rustdesk_relay: Option<RustDeskRelayConfig>,
+}
+
+/// Latest bounded remote-access and RustDesk relay observation for one device (`MT-145.3`, `P2.6`, `P4.1a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceRemoteAccessSummary {
+    /// Endpoint collection timestamp (`PR-15`, `PR-188`).
+    pub collected_at_ms: u64,
+    /// Whether `collected_at_ms` used `server_estimate` or `device_wall_clock`.
+    pub time_source: InventoryTimeSource,
+    /// Server receipt timestamp (`MT-143.2`, used for `AL-43`/`AL-44` freshness).
+    pub received_at_ms: u64,
+    /// Collection status for running-process executable basenames.
+    pub processes_status: ObservationStatus,
+    /// Number of running-process executable basenames reported in the latest snapshot.
+    pub running_process_count: u32,
+    /// Observed RustDesk local configuration status.
+    pub rustdesk_status: RustDeskObservationStatus,
+    /// Observed canonical RustDesk `custom-rendezvous-server` host, or `null`.
+    pub rustdesk_server_host: Option<String>,
+    /// Observed RustDesk `custom-rendezvous-server` port, or `null`.
+    pub rustdesk_server_port: Option<u16>,
+    /// Observed explicit `relay-server` host when set in `RustDesk2.toml`, or `null`.
+    pub rustdesk_relay_host: Option<String>,
+    /// Observed non-secret RustDesk server public key (`id_ed25519.pub`), or `null`.
+    pub rustdesk_public_key: Option<String>,
+    /// Flat deterministic verdict code from `AL-44` against the tenant's configured relay.
+    pub rustdesk_relay_verdict: RustDeskRelayVerdictCode,
+    /// Optional canonical RustDesk client ID (`6..=16` ASCII digits, reserved for `P4.1a`).
+    pub rustdesk_client_id: Option<String>,
+    /// Optional RustDesk service version (`1..=64` B, reserved for `P4.1a`).
+    pub rustdesk_service_version: Option<String>,
 }
 
 /// One tenant in a `super_admin`'s list of all tenants (`GET /api/v1/tenants`, MT-44, MT-102).
@@ -4300,6 +4380,14 @@ pub fn typescript() -> String {
         DeviceUninstallRequestResponse::decl(&config),
         DeviceUninstallRecord::decl(&config),
         DeviceUninstallHistoryResponse::decl(&config),
+        RustDeskObservationStatus::decl(&config),
+        RustDeskConfigSource::decl(&config),
+        RustDeskRelayVerdictCode::decl(&config),
+        RustDeskRelayConfig::decl(&config),
+        RemoteAccessCatalogEntry::decl(&config),
+        TenantRemoteAccessPolicyResponse::decl(&config),
+        UpdateTenantRemoteAccessPolicyRequest::decl(&config),
+        DeviceRemoteAccessSummary::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\

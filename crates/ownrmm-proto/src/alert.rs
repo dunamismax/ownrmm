@@ -519,6 +519,8 @@ pub enum MonitorKind {
     SecureBoot2023Missing,
     /// Site-grouped loss of device connectivity (`AL-17`).
     DeviceOffline,
+    /// Unapproved remote-access or RMM product detected (`AL-43`, `AL-44`, `P2.6`).
+    UnapprovedRemoteAccess,
 }
 
 impl MonitorKind {
@@ -538,6 +540,7 @@ impl MonitorKind {
             Self::PendingReboot => "pending_reboot",
             Self::SecureBoot2023Missing => "secure_boot_2023_missing",
             Self::DeviceOffline => "device_offline",
+            Self::UnapprovedRemoteAccess => "unapproved_remote_access",
         }
     }
 
@@ -557,6 +560,7 @@ impl MonitorKind {
             "pending_reboot" => Some(Self::PendingReboot),
             "secure_boot_2023_missing" => Some(Self::SecureBoot2023Missing),
             "device_offline" => Some(Self::DeviceOffline),
+            "unapproved_remote_access" => Some(Self::UnapprovedRemoteAccess),
             _ => None,
         }
     }
@@ -604,6 +608,8 @@ pub enum AlertKind {
     JobSecretUnreadable,
     /// Confirmed agent uninstall reported over the authenticated device channel (`AL-42`, `P2.6f`).
     AgentRemoved,
+    /// Unapproved remote-access or RMM product detected (`AL-43`, `AL-44`, `P2.6`).
+    UnapprovedRemoteAccess,
 }
 
 impl AlertKind {
@@ -628,6 +634,7 @@ impl AlertKind {
             Self::DeviceJournalFull => "device_journal_full",
             Self::JobSecretUnreadable => "job_secret_unreadable",
             Self::AgentRemoved => "agent_removed",
+            Self::UnapprovedRemoteAccess => "unapproved_remote_access",
         }
     }
 
@@ -652,6 +659,7 @@ impl AlertKind {
             "device_journal_full" => Some(Self::DeviceJournalFull),
             "job_secret_unreadable" => Some(Self::JobSecretUnreadable),
             "agent_removed" => Some(Self::AgentRemoved),
+            "unapproved_remote_access" => Some(Self::UnapprovedRemoteAccess),
             _ => None,
         }
     }
@@ -672,6 +680,7 @@ impl From<MonitorKind> for AlertKind {
             MonitorKind::PendingReboot => Self::PendingReboot,
             MonitorKind::SecureBoot2023Missing => Self::SecureBoot2023Missing,
             MonitorKind::DeviceOffline => Self::DeviceOffline,
+            MonitorKind::UnapprovedRemoteAccess => Self::UnapprovedRemoteAccess,
         }
     }
 }
