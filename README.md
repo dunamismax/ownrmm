@@ -86,7 +86,9 @@ machines.
   proof of identity.
 - **Alert without noise.** Monitors watch disk space, services, the event log,
   local administrators, Defender, pending reboots and lost contact. A Defender
-  exclusion that policy does not allow raises a high-severity alert. Alerts are
+  exclusion that policy does not allow raises a high-severity alert. Confirmed
+  local or remote agent removals record who removed the agent, separate "agent
+  removed" from "offline", and open an alert of their own. Alerts are
   deduplicated, held back while a check is flapping, and acknowledged by a
   person. Each tenant routes them to SMTP, a webhook, Discord, Slack, ntfy or
   Pushover.
@@ -104,8 +106,7 @@ machines.
   tenant sets, the evidence insurers now ask for.
 - **Schedule scripts and open a shell.** Scripts that run on a schedule, when a
   machine enrolls or when a check fails, and an interactive terminal.
-- **Finish alerting.** An alert when the agent is uninstalled rather than
-  merely offline, and one when an unapproved remote-access tool appears.
+- **Finish alerting.** An alert when an unapproved remote-access tool appears.
 - **Work with RustDesk instead of replacing it.** OwnRMM will find each
   machine's RustDesk ID, check that it points at your own relay, and put a
   one-click connect on every device. It will install or repair RustDesk only
@@ -221,7 +222,7 @@ why Windows patch evidence, reliable job results and recovery come first.
 | --- | --- | --- |
 | 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the first four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and an outside evaluator. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
-| 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | In progress. Defender policy, compliance, metrics, monitors, incidents and alert delivery are done. Uninstall reporting and remote-access detection are left. See [Phase 2](BUILD.md#phase-2--defender-and-alerting) |
+| 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | In progress. Defender policy, compliance, metrics, monitors, incidents, alert delivery and uninstall reporting are done. Remote-access detection is left. See [Phase 2](BUILD.md#phase-2--defender-and-alerting) |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Not started |
 | 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |
 | 5 | The public kit: the Docker Compose kit, single sign-on and the documentation site | Not started |

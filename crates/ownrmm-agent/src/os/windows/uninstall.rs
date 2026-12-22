@@ -44,7 +44,7 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
 use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, GetCurrentProcessId,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcessId,
     PROCESS_INFORMATION, STARTUPINFOW,
 };
 
@@ -424,6 +424,15 @@ fn attempt_pre_removal_report(
     })
 }
 
+/// `CreateProcessW` flags for the detached Session 0 Windows PowerShell 5.1 cleanup worker (`PR-183`).
+///
+/// Uses `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT` and deliberately omits
+/// `DETACHED_PROCESS`: per Microsoft's Win32 process creation flags specification, `CREATE_NO_WINDOW` is
+/// ignored when combined with `DETACHED_PROCESS`, causing Windows PowerShell 5.1's ConsoleHost to exit `0`
+/// immediately without executing `-File cleanup.ps1`.
+pub(super) const DETACHED_CLEANUP_CREATION_FLAGS: u32 =
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+
 /// Initiates detached Session 0 Windows self-removal after a confirmed remote `agent.uninstall` receipt
 /// (`PR-183`, `PR-185`, `PR-135`, `PR-138`, `TM-16`, `TM-39`, `TM-49`).
 ///
@@ -436,7 +445,7 @@ fn attempt_pre_removal_report(
 ///    `AclPolicy::SystemBinary` (never searching `PATH`), builds an explicit minimal Unicode environment
 ///    block carrying `OWNRMM_CLEANUP_*` paths (zero command-line path interpolation), sets `CWD = System32`
 ///    (so cleanup holds no handle on `install_dir` or `state_dir`), and spawns detached with
-///    `bInheritHandles = FALSE`.
+///    `bInheritHandles = FALSE` and [`DETACHED_CLEANUP_CREATION_FLAGS`].
 pub fn begin_windows_remote_uninstall(
     service_name: Option<&str>,
     storage: &WindowsStorage,
@@ -455,6 +464,19 @@ pub fn begin_windows_remote_uninstall(
     let _ = keys.erase_seed(KeySlot::Pending);
     let _ = keys.erase_policy_record();
 
+    // SAFETY: `GetCurrentProcessId` takes no arguments and is always safe.
+    let pid = unsafe { GetCurrentProcessId() };
+    spawn_detached_cleanup_worker(storage, exe_path, pid)
+}
+
+/// Stages and spawns the detached PowerShell 5.1 cleanup worker (`PR-183`, `PR-135`, `PR-138`).
+///
+/// Passing `wait_pid = 0` skips waiting for a parent PID (used by Windows regression tests).
+pub(super) fn spawn_detached_cleanup_worker(
+    storage: &WindowsStorage,
+    exe_path: Option<&Path>,
+    wait_pid: u32,
+) -> LocalUninstallAction {
     // 3. Stage the built-in static cleanup script inside the protected state directory (`SDDL_STATE_DIR`).
     let script_bytes =
         match prepare_staged_script_bytes(Interpreter::Powershell, DETACHED_CLEANUP_SCRIPT_PS1.as_bytes()) {
@@ -489,9 +511,7 @@ pub fn begin_windows_remote_uninstall(
 
     // 5. Build minimal explicit Unicode environment carrying target PID and verified paths (`PR-135`).
     let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
-    // SAFETY: `GetCurrentProcessId` takes no arguments and is always safe.
-    let pid = unsafe { GetCurrentProcessId() };
-    extra_env.insert("OWNRMM_CLEANUP_PID".to_owned(), pid.to_string());
+    extra_env.insert("OWNRMM_CLEANUP_PID".to_owned(), wait_pid.to_string());
     extra_env.insert("OWNRMM_CLEANUP_STATE_DIR".to_owned(), state_str.to_owned());
 
     if let Some(exe) = exe_path
@@ -540,7 +560,8 @@ pub fn begin_windows_remote_uninstall(
     let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
     // SAFETY: fixed `lpApplicationName` (`ps_exe`), mutable NUL-terminated `cmd_w`, `bInheritHandles = 0`
-    // (zero leaked handles), `CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT`, and
+    // (zero leaked handles), `DETACHED_CLEANUP_CREATION_FLAGS` (`CREATE_NO_WINDOW |
+    // CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT`, never `DETACHED_PROCESS`), and
     // `lpCurrentDirectory = System32` so the cleanup worker never locks `install_dir` or `state_dir`.
     let ok = unsafe {
         CreateProcessW(
@@ -549,7 +570,7 @@ pub fn begin_windows_remote_uninstall(
             ptr::null(),
             ptr::null(),
             0,
-            CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+            DETACHED_CLEANUP_CREATION_FLAGS,
             env_block.as_ptr().cast::<c_void>(),
             cwd_w.as_ptr(),
             &si,

@@ -3047,3 +3047,44 @@ fn p2_6f_pr_184_windows_actor_capture_staged_request_and_custody_hygiene() {
     let ports = process_listening_ports(current_pid()).expect("inspect ports");
     assert!(ports.tcp_listening.is_empty() && ports.udp_bound.is_empty(), "TM-9: zero listening ports");
 }
+
+#[test]
+fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_removes_state_dir() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use ownrmm_agent_core::clock::OsRandom;
+    use ownrmm_agent_core::store::write_atomic;
+    use ownrmm_agent_core::uninstall::LocalUninstallAction;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
+    };
+
+    use super::uninstall::{DETACHED_CLEANUP_CREATION_FLAGS, spawn_detached_cleanup_worker};
+
+    // Regression guard: `CREATE_NO_WINDOW` combined with `DETACHED_PROCESS` is ignored by Windows and
+    // causes PowerShell 5.1 ConsoleHost to exit 0 without executing `-File cleanup.ps1`.
+    assert_eq!(DETACHED_CLEANUP_CREATION_FLAGS & DETACHED_PROCESS, 0);
+    assert_ne!(DETACHED_CLEANUP_CREATION_FLAGS & CREATE_NO_WINDOW, 0);
+    assert_ne!(DETACHED_CLEANUP_CREATION_FLAGS & CREATE_NEW_PROCESS_GROUP, 0);
+    assert_ne!(DETACHED_CLEANUP_CREATION_FLAGS & CREATE_UNICODE_ENVIRONMENT, 0);
+
+    let root = TempTestDir::new("p26f-cleanup");
+    let state_dir = root.path().join("state");
+    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
+    write_atomic(&storage, "marker.txt", b"remove-me", &OsRandom).expect("write marker");
+    assert!(state_dir.join("marker.txt").is_file());
+
+    let outcome = spawn_detached_cleanup_worker(&storage, None, 0);
+    assert_eq!(outcome, LocalUninstallAction::Initiated, "detached cleanup spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && state_dir.exists() {
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        !state_dir.exists(),
+        "PR-183: detached PowerShell 5.1 cleanup worker must actually remove state_dir ({})",
+        state_dir.display()
+    );
+}
