@@ -27,7 +27,7 @@ This phase proves that OwnRMM covers, enforces and reports Defender's settings. 
   - Note (from `P2.7a`): `create_rule`, `save_rule`, `disable_rule` and `delete_rule` exist and need the operator's rows and the tenant's row (MT-149, item 8). Each refusal has its own answer (`RuleRefusal`); a secret parameter is refused at the save (Q-39). The save must also check the size of the offer's frame (MT-151, item 3).
   - Evidence (the commit that moved this step here): `MT-155` and `MT-156` were specified and read by an independent reader (`Q-87`: seven findings, all settled) before the routes were written. One browser test sets a rule for each of the three triggers through the console, provokes each twice, sees the second schedule and alert held back by the cooldown and the repeated enrollment make no second job, disables all three and shows that the next occurrence made no job. It passes in all five Playwright projects against a real server, PostgreSQL 18.7 and simulated agents (370 passed, 5 skipped). `cargo test --workspace --locked` gave 1,051 passed, 0 failed, 7 ignored.
   - Signed-script mode: nothing writes `signed_script_mode` yet. `MT-156` refuses to save or enable a rule in such a tenant and stops one that runs, and `P4.6` has a criterion that decides what rules need there.
-  - Deployed: not in this commit; see **Live site** in `BUILD.md` and the handoff log.
+  - Deployed: `ownrmm-server` `9476869` on 2026-12-22, with migration `0018`, after CI passed (run `51014888506`).
 
 ## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P2.6` Session 5)
 
