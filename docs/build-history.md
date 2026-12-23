@@ -21,7 +21,7 @@ the move together with the change to `BUILD.md`.
   - Spec: TM-2, TM-39, TM-40, TM-42 to TM-46; PR-27 to PR-39, PR-133; MT-69, MT-95. Verified on Windows lab machines and in CI. Touches: installer, CI fixtures.
   - [x] Before any real credential is used, install with synthetic marker values in place of the enrollment input. Check that no marker appears in [Windows Installer logging](https://learn.microsoft.com/en-us/windows/win32/msi/securing-the-installation) in its verbose and failure modes, in process arguments, in event logs, in the registry, in transforms or in transcripts. If MSI properties cannot meet every rule, stop, as Q-49 decides.
   - Evidence: 2026-12-23, the commit "Prove how the MSI can take its enrollment input (P4.4a)". All 25 cases gave the expected result on Windows 10 22H2 and LTSC 21H2, Windows 11 26H2 and Server 2019, with 8 of 8 deliberate leaks caught on each and nothing left unread ([the lab matrix, section 11](windows-lab-matrix.md#11-what-windows-installer-writes-down-p44a)). MSI properties do not meet every rule, so that path stopped, as Q-49 decides.
-  - CI: the job `Installer input proof` is new and has not run on GitHub yet.
+  - CI: the new job `Installer input proof` passed its first run, on Windows Server 2025, with 25 of 25 cases (run `51352089355`).
   - Deployed: not applicable. No program that ships changed.
 
 ## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.3a`)
