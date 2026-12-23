@@ -80,31 +80,50 @@ function Remove-TreeSafe {
         # Expected for SYSTEM-only keys\ directory before ownership reclamation below.
     }
 
+    # The folder of the keys lets only SYSTEM in. Nothing but that one folder gets another owner or list: with /R and /T,
+    # takeown and icacls would follow a link, and change a file that also has a name somewhere else.
     $keysDir = Join-Path -Path $Path -ChildPath 'keys'
     if (Test-Path -LiteralPath $keysDir) {
         if (Test-IsReparsePoint -Path $keysDir) {
             throw "Refusing to touch reparse point: $keysDir"
         }
+        # In Windows PowerShell 5.1 a program's error output would end the script otherwise.
+        $ErrorActionPreference = 'Continue'
         $sys32 = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::System)
-        $takeown = Join-Path -Path $sys32 -ChildPath 'takeown.exe'
-        $icacls  = Join-Path -Path $sys32 -ChildPath 'icacls.exe'
         # Use well-known SID *S-1-5-32-544 (BUILTIN\Administrators) so this works on all OS locales.
-        & $takeown /F $keysDir /A /R /D Y 2>&1 | Out-Null
-        & $icacls $keysDir /grant '*S-1-5-32-544:(OI)(CI)F' /T /C /Q 2>&1 | Out-Null
+        & (Join-Path -Path $sys32 -ChildPath 'takeown.exe') /F $keysDir /A 2>&1 | Out-Null
+        & (Join-Path -Path $sys32 -ChildPath 'icacls.exe') $keysDir /grant '*S-1-5-32-544:(OI)(CI)F' /Q 2>&1 | Out-Null
+        $ErrorActionPreference = 'Stop'
+    }
+
+    # Only SYSTEM can open the keys, and the script of a job that was cut off. Whoever has full control of a folder may
+    # delete the files in it all the same, but Remove-Item opens them first and is refused. A test over SSH does not show
+    # it: Windows turns on the privilege to restore files there, and not in an administrator's prompt.
+    $folders = @($keysDir) + @(Get-ChildItem -LiteralPath (Join-Path -Path $Path -ChildPath 'jobs') -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    foreach ($folder in $folders) {
+        if ((-not (Test-Path -LiteralPath $folder)) -or (Test-IsReparsePoint -Path $folder)) {
+            continue
+        }
+        foreach ($file in Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue) {
+            # What cannot be deleted here is reported below.
+            try { [System.IO.File]::Delete($file.FullName) } catch { $null = $_ }
+        }
     }
 
     $removed = $false
+    $why = ''
     for ($attempt = 0; $attempt -lt 10; $attempt++) {
         try {
             Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
             $removed = $true
             break
         } catch {
+            $why = $_.Exception.Message
             Start-Sleep -Milliseconds 300
         }
     }
     if (-not $removed -and (Test-Path -LiteralPath $Path)) {
-        throw "Failed to remove directory cleanly: $Path"
+        throw "Failed to remove directory cleanly: $Path ($why)"
     }
 }
 

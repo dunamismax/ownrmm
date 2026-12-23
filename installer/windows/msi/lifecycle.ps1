@@ -285,8 +285,10 @@ $cases = [ordered]@{
         Want (Test-Path $fixed) $true 'nothing in it was touched'
     }
     'refuse-folder-owned-by-a-user' = {
-        New-Folder $state "O:$($script:user)G:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-        Write-File $fixed (New-Token)
+        # Only icacls turns on the privilege for it. SSH has it on already, an administrator's prompt and CI do not.
+        New-Folder $state; Write-File $fixed (New-Token)
+        icacls $state /setowner "*$($script:user)" | Out-Null
+        Want (Get-Acl -LiteralPath $state).GetOwner([System.Security.Principal.SecurityIdentifier]).Value $script:user 'the owner'
         Test-Refused "SERVERHOST=$serverHost" 112
     }
     'refuse-folder-that-looks-like-ours' = {
@@ -640,9 +642,17 @@ $cases = [ordered]@{
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'install.ps1'; Want ([bool](Get-Item -LiteralPath $folders -ErrorAction SilentlyContinue)) $true 'the record'
+        # What a job leaves that was cut off: a script that only SYSTEM can open, a link, and a second name of a file that
+        # is somewhere else. That file keeps its list, by which an administrator may only read it.
+        New-Folder "$Work\elsewhere"; $keep = "$Work\elsewhere\keep"; Write-File $keep 'x'
+        New-Folder "$state\jobs"; New-Folder "$state\jobs\one"; Write-File "$state\jobs\one\script.ps1" 'x' 'O:BAG:SYD:P(A;;FA;;;SY)'
+        $null = New-Item -ItemType Junction -Path "$state\jobs\one\link" -Target "$Work\elsewhere"
+        $null = New-Item -ItemType HardLink -Path "$state\jobs\one\second-name" -Target $keep
+        icacls $keep /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:R' | Out-Null; $list = (Get-Acl -LiteralPath $keep).Sddl
         & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\uninstall.ps1" -SkipReport | Out-Null
         Want $LASTEXITCODE 0 'uninstall.ps1'; Test-Gone 'removed by the script'
         Want (@(Get-ChildItem $env:ProgramData -Filter 'OwnRMM*' -Force).Count) 0 'nothing under another name'
+        Want (Get-Acl -LiteralPath $keep).Sddl $list 'what the links name'; [System.IO.File]::Delete($keep); Remove-Item "$Work\elsewhere" -Recurse -Force
         New-Folder $state; Set-Content "$state\theirs" 'x'
         & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\uninstall.ps1" -SkipReport 2>&1 | Out-Null
         Want ($LASTEXITCODE -eq 0) $false 'a folder of somebody else'; Want ((Get-ChildItem $state -Force).Name -join ' ') 'theirs' 'what is in it'

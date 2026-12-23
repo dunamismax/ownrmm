@@ -44,6 +44,17 @@ impl Folder {
         apply_protected_dacl(&path, sddl).expect("protect");
         path
     }
+
+    /// `jobs\one`, as the agent makes it. An ordinary new folder belongs to whoever runs the test, and where that is one
+    /// administrator and not the group, as on CI's runners, it is somebody else's and rightly not entered (`PK-19`).
+    fn job(&self) -> PathBuf {
+        let jobs = self.0.join("jobs");
+        let one = jobs.join("one");
+        for path in [&jobs, &one] {
+            ensure_protected_dir(path, SDDL_STATE_DIR, AclPolicy::ProtectedState, true).expect("a job's folder");
+        }
+        one
+    }
 }
 
 impl Drop for Folder {
@@ -147,10 +158,10 @@ fn pk_21_clearing_deletes_links_and_never_what_they_name() {
     let _shared = handle_activity_shared();
     let (folder, other) = (Folder::new(), Folder::new());
     let keep = other.file("keep", "keep", SDDL_FILE);
-    fs::create_dir_all(folder.0.join(r"jobs\one")).expect("folders");
-    symlink_dir(&other.0, folder.0.join(r"jobs\one\link")).expect("link");
+    let job = folder.job();
+    symlink_dir(&other.0, job.join("link")).expect("link");
     symlink_file(&keep, folder.0.join("file-link")).expect("link");
-    let read_only = folder.0.join(r"jobs\one\a b.txt");
+    let read_only = job.join("a b.txt");
     fs::write(&read_only, "x").expect("write");
     let mut permissions = fs::metadata(&read_only).expect("there").permissions();
     permissions.set_readonly(true);
@@ -174,8 +185,7 @@ fn removed_agent() -> Folder {
     let folder = Folder::ours();
     folder.file(REMOVAL_MARK, "", SDDL_FILE);
     folder.file("config.json", "x", SDDL_FILE);
-    fs::create_dir_all(folder.0.join(r"jobs\one")).expect("folders");
-    fs::write(folder.0.join(r"jobs\one\a b.txt"), "x").expect("write");
+    fs::write(folder.job().join("a b.txt"), "x").expect("write");
     folder
 }
 

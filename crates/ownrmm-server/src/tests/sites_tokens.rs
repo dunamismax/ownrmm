@@ -1087,6 +1087,9 @@ fn mt_44_mt_94_mt_100_mt_103_tenants_list_pagination_non_renewal_and_hourly_audi
         let bounds = Bounds { tenants_page: 2, ..roomy_bounds() };
         let Some(owned) = World::start(bounds).await else { return };
         let world = &owned;
+        // The clock stands ten minutes into an hour. Each sign-in moves it 30 s on, so near the end of a real hour the
+        // views below fell into two.
+        world.wall().set_ms(world.now_ms() / HOUR_MS * HOUR_MS + 600_000);
 
         let admin = world.operator("admin", true).await;
         let ta = world.operator("ta", false).await;
