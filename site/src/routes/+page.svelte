@@ -23,8 +23,8 @@
 	};
 	const principles = [
 		{ icon: 'agent', name: 'Windows only', text: '10, 11 and Server' },
-		{ icon: 'code', name: 'MIT licensed', text: 'One edition, no paid tier' },
-		{ icon: 'cube', name: 'Small', text: 'Two programs, one database' },
+		{ icon: 'code', name: 'MIT licensed', text: 'No paid tier' },
+		{ icon: 'cube', name: 'Built in Rust', text: 'Server and agent' },
 		{ icon: 'shield', name: 'No telemetry', text: 'It reports to you alone' }
 	] as const;
 	const working = [
