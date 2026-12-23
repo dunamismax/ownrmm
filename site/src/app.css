@@ -614,8 +614,11 @@ footer a {
 		min-height: 2.25rem;
 		font-size: 0.8rem;
 	}
+	/* Five links fit 320 px in a wide system font too, and wrap rather than overflow in a wider one. */
 	nav {
-		font-size: clamp(0.77rem, 3.45vw, 0.92rem);
+		font-size: clamp(0.72rem, 3.45vw, 0.92rem);
+		flex-wrap: wrap;
+		gap: 0 0.3rem;
 	}
 	.hero {
 		padding-top: 2.5rem;
