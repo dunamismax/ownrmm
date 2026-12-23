@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ownrmm_agent_core::agent::{AgentLoop, AgentLoopConfig, LiveTransport};
 use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage, StorageError};
-use ownrmm_agent_core::store::write_atomic;
+use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, write_atomic};
 use ownrmm_agent_core::transport::{TransportConfig, TransportTimeouts};
 use ownrmm_agent_core::uninstall::{
     LocalUninstallAction, LocalUninstallRequest, MAX_UNINSTALL_RECEIPT_TIMEOUT_MS, MIN_UNINSTALL_RECEIPT_TIMEOUT_MS,
@@ -61,6 +61,7 @@ use super::service::{
 };
 use super::storage::WindowsStorage;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
+use crate::os::msi_setup::REMOVAL_MARK;
 use crate::os::process_env::{
     build_unicode_environment_block, build_windows_base_env, format_powershell_command_line,
     prepare_staged_script_bytes,
@@ -81,7 +82,17 @@ pub fn capture_current_windows_actor() -> UninstallActorReport {
     let Ok(user_sid) = SidBuf::current_process_user() else {
         return UninstallActorReport::unknown();
     };
-    let psid = user_sid.as_psid();
+    actor_of(&user_sid)
+}
+
+/// The account of a SID that another program gives as text, or [`UninstallActorReport::unknown`].
+#[must_use]
+pub fn windows_actor_from_sid(sid: &str) -> UninstallActorReport {
+    SidBuf::from_string(sid).map_or_else(|_| UninstallActorReport::unknown(), |sid| actor_of(&sid))
+}
+
+fn actor_of(sid: &SidBuf) -> UninstallActorReport {
+    let psid = sid.as_psid();
     let sid_str = psid_to_string(psid);
     let (domain, account) = lookup_psid_account(psid).unwrap_or((None, None));
     build_windows_uninstall_actor(sid_str.as_deref(), domain.as_deref(), account.as_deref())
@@ -215,6 +226,7 @@ pub fn write_staged_uninstall_status(storage: &dyn Storage, outcome: &UninstallR
 pub fn report_local_uninstall_as_system(
     state_dir: &Path,
     mechanism: UninstallMechanism,
+    actor: UninstallActorReport,
     receipt_timeout_ms: u64,
     agent_version: Version,
 ) -> Result<StagedUninstallStatus, String> {
@@ -245,7 +257,6 @@ pub fn report_local_uninstall_as_system(
     let mut transport = build_uninstall_transport(service_cfg, receipt_timeout_ms)?;
 
     let report_id = generate_report_id(&OsRandom).map_err(|e| format!("failed to generate report_id: {e}"))?;
-    let actor = capture_current_windows_actor();
     let req = LocalUninstallRequest {
         report_id,
         mechanism,
@@ -320,7 +331,13 @@ fn attempt_pre_removal_report(
     // If the caller is already `LocalSystem`, stop the service first (`PR-51`, `PR-184`) and report directly.
     if is_current_process_local_system().unwrap_or(false) {
         let _ = stop_service(service_name);
-        return match report_local_uninstall_as_system(state_dir, mechanism, receipt_timeout_ms, agent_version) {
+        return match report_local_uninstall_as_system(
+            state_dir,
+            mechanism,
+            capture_current_windows_actor(),
+            receipt_timeout_ms,
+            agent_version,
+        ) {
             Ok(status) => status,
             Err(_) => StagedUninstallStatus {
                 status: "missing_receipt".to_owned(),
@@ -454,10 +471,13 @@ pub fn begin_windows_remote_uninstall(
     keys: &WindowsDpapiKeyCustody,
     exe_path: Option<&Path>,
 ) -> LocalUninstallAction {
-    // 1. Delete the SCM service entry first so exiting never triggers `SC_ACTION_RESTART`.
+    // 1. Say that this identity is finished, for an installation that comes before everything is deleted (`PK-22`). Then
+    //    delete the SCM service entry, so exiting never triggers `SC_ACTION_RESTART`.
+    let marked = write_atomic(storage, REMOVAL_MARK, b"", &OsRandom).is_ok();
     if let Some(svc) = service_name
         && let Err(err) = delete_service_only(svc)
     {
+        let _ = storage.remove_file(REMOVAL_MARK);
         return LocalUninstallAction::Failed(format!("DeleteService failed: {err}"));
     }
 
@@ -465,6 +485,13 @@ pub fn begin_windows_remote_uninstall(
     let _ = keys.erase_seed(KeySlot::Active);
     let _ = keys.erase_seed(KeySlot::Pending);
     let _ = keys.erase_policy_record();
+
+    // The disk may be full. Without the mark the cleanup deletes nothing, so what would look like a living device goes
+    // here. A folder and a program without a service stay (`PK-19`).
+    if !marked {
+        let _ = storage.remove_file(IDENTITY_CACHE_PATH);
+        return LocalUninstallAction::Failed("failed to write the removal mark".to_owned());
+    }
 
     // SAFETY: `GetCurrentProcessId` takes no arguments and is always safe.
     let pid = unsafe { GetCurrentProcessId() };

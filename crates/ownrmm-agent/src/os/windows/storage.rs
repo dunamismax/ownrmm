@@ -31,10 +31,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::acl::{
-    AclPolicy, CustodyError, OwnedSecurityDescriptor, SDDL_STATE_DIR, ensure_protected_dir, handle_is_delete_pending,
-    handle_is_directory, handle_is_reparse_point, open_no_follow, verify_handle_custody, verify_path_custody,
+    AclPolicy, CustodyError, OwnedSecurityDescriptor, SDDL_STATE_DIR, ensure_own_protected_dir, ensure_protected_dir,
+    handle_is_delete_pending, handle_is_directory, handle_is_reparse_point, open_no_follow, verify_handle_custody,
+    verify_path_custody,
 };
 use super::handle::{OwnedHandle, path_to_wide_null};
+use super::own_folder;
 
 /// Bounded retry schedule when encountering transient sharing violations or pending-deletion states.
 const TRANSIENT_RETRY_DELAYS_MS: [u64; 4] = [10, 20, 30, 40];
@@ -74,19 +76,39 @@ pub struct WindowsStorage {
 impl WindowsStorage {
     /// Opens or creates a protected state storage directory for the `LocalSystem` Windows service.
     ///
-    /// Rejects any reparse point or non-admin-writable ancestor directory (`TM-39`).
+    /// Rejects any reparse point or non-admin-writable ancestor directory (`TM-39`), and a directory that has no proof of
+    /// being ours (`PK-9`).
     ///
     /// # Errors
     ///
     /// Returns [`CustodyError`] if creation or custody verification fails.
     pub fn for_service(root: PathBuf) -> Result<Self, CustodyError> {
-        ensure_protected_dir(&root, SDDL_STATE_DIR, AclPolicy::ProtectedState, true)?;
-        Ok(Self {
+        own_folder::claim(&root)?;
+        Ok(Self::checked(root))
+    }
+
+    /// The state folder if there is one.
+    pub fn existing(root: PathBuf) -> Result<Option<Self>, CustodyError> {
+        match own_folder::verify(&root) {
+            Ok(()) => Ok(Some(Self::checked(root))),
+            Err(CustodyError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Opens or creates a protected directory in a place where standard users cannot make one, or a lab's own.
+    pub fn for_admin_dir(root: PathBuf) -> Result<Self, CustodyError> {
+        ensure_own_protected_dir(&root, SDDL_STATE_DIR, AclPolicy::ProtectedState)?;
+        Ok(Self::checked(root))
+    }
+
+    fn checked(root: PathBuf) -> Self {
+        Self {
             root,
             sddl: SDDL_STATE_DIR.to_owned(),
             policy: AclPolicy::ProtectedState,
             check_ancestors_admin_only: true,
-        })
+        }
     }
 
     /// Opens or creates a protected directory whose ancestors are not required to be admin-only (used for

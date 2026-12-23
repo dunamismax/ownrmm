@@ -43,7 +43,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_WRITE_EA, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
     READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// `INHERIT_ONLY_ACE` flag (`0x08` in WinNT `ACE_HEADER.AceFlags`): an ACE with this bit set does NOT apply
@@ -60,7 +60,6 @@ use super::handle::{OwnedHandle, OwnedLocalAlloc, path_to_wide_null, to_wide_nul
 
 /// SDDL for the agent program directory: Owner `BUILTIN\Administrators`, `SYSTEM` + `Administrators`
 /// Full Control, `Users` Read+Execute only, protected DACL (`TM-39`).
-#[cfg(test)]
 pub const SDDL_PROGRAM_DIR: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
 
 /// SDDL for protected state, config, cache, spool, jobs, and logs: Owner `BUILTIN\Administrators`,
@@ -117,6 +116,8 @@ pub enum AclViolation {
     UnauthorizedPrincipalAccess,
     /// DACL has zero ACEs (denies even `SYSTEM`).
     EmptyDacl,
+    /// The folder has no proof that setup or the agent made it (`PK-9`).
+    NotOurs,
 }
 
 impl fmt::Display for AclViolation {
@@ -125,6 +126,7 @@ impl fmt::Display for AclViolation {
             Self::NullDacl => "security descriptor has a NULL DACL (world-writable)",
             Self::UnprotectedDacl => "DACL is not protected against inheritance",
             Self::UntrustedOwner => "owner SID is not SYSTEM or Administrators",
+            Self::NotOurs => "the folder was not made by OwnRMM: check what is in it, and delete it",
             Self::NonAdminWriteAllowed => "non-administrator principal has write or modify access",
             Self::UnauthorizedPrincipalAccess => "unauthorized principal has access to protected state or key",
             Self::EmptyDacl => "DACL is empty",
@@ -571,6 +573,15 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
         // SAFETY: every ACE begins with an `ACE_HEADER`.
         let header = unsafe { *(ace_ptr.cast::<ACE_HEADER>()) };
         if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+            // Other types can allow access too, under a condition. OwnRMM never writes one on what is its own.
+            if u32::from(header.AceType) != ACCESS_DENIED_ACE_TYPE
+                && !matches!(
+                    policy,
+                    AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory | AclPolicy::SystemBinary
+                )
+            {
+                return Err(CustodyError::InvalidAcl(AclViolation::UnauthorizedPrincipalAccess));
+            }
             continue;
         }
         let is_inherit_only = (header.AceFlags & INHERIT_ONLY_ACE_FLAG) != 0;
@@ -941,6 +952,54 @@ pub fn ensure_protected_dir(
     // Administrator applying SDDL_SYSTEM_ONLY_KEY removes their own READ_CONTROL, which is handled cleanly
     // by `ensure_system_only_dir_for_install` below).
     verify_path_custody(path, policy, check_ancestors_admin_only)
+}
+
+/// Creates a protected directory, or protects one that `SYSTEM` or Administrators own (`PK-9`).
+///
+/// Only for a place where standard users cannot make folders, or inside a folder that is ours. Elsewhere the owner proves
+/// nothing: [`super::own_folder`] does.
+pub fn ensure_own_protected_dir(path: &Path, sddl: &str, policy: AclPolicy) -> Result<(), CustodyError> {
+    let handle = match open_no_follow(path, READ_CONTROL) {
+        Ok(handle) => handle,
+        Err(CustodyError::NotFound) => return create_or_verify_protected_dir(path, sddl, policy),
+        Err(err) => return Err(err),
+    };
+    match verify_handle_custody(handle.raw(), AclPolicy::AncestorDirectory) {
+        // An administrator has loosened the list of a folder that is ours.
+        Ok(()) | Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed)) => {}
+        Err(err) => return Err(err),
+    }
+    drop(handle);
+    ensure_protected_dir(path, sddl, policy, true)
+}
+
+/// Creates a protected directory in one call. Says `false` if there is something of that name already.
+pub fn create_protected_dir(path: &Path, sddl: &str) -> Result<bool, CustodyError> {
+    let sd = OwnedSecurityDescriptor::from_sddl(sddl)?;
+    let sa = sd.security_attributes();
+    let wide = path_to_wide_null(path).map_err(|_| CustodyError::InvalidPath)?;
+    // SAFETY: `wide` is NUL-terminated and `sa` references `sd`, which outlives the call.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } != 0 {
+        return Ok(true);
+    }
+    // SAFETY: thread-local error code.
+    match unsafe { GetLastError() } {
+        windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS => Ok(false),
+        code => Err(map_win32_error(code)),
+    }
+}
+
+/// Creates a protected directory, or checks the one that is there and changes nothing about it (`PK-9`).
+///
+/// [`ensure_protected_dir`] would take over a directory that somebody else made, with whatever they put inside.
+pub fn create_or_verify_protected_dir(path: &Path, sddl: &str, policy: AclPolicy) -> Result<(), CustodyError> {
+    verify_ancestors(path, true)?;
+    create_protected_dir(path, sddl)?;
+    let handle = open_no_follow(path, READ_CONTROL)?;
+    if !handle_is_directory(handle.raw())? {
+        return Err(CustodyError::InvalidPath);
+    }
+    verify_handle_custody(handle.raw(), policy)
 }
 
 /// Creates or hardens the `SYSTEM`-only `keys` directory during installation by an Administrator:

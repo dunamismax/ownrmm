@@ -1346,7 +1346,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             Ok(EnrollResult::Refused) => {
                 // PR-40, PR-133: 403 enrollment_refused is final for this token; erase token and pending key.
                 // Preserve any prior revoked Enrolled identity so PR-112 hourly checks still work.
-                driver.erase_enrollment_token();
+                driver.erase_refused_token(&token);
                 let _ = driver.keys().erase_seed(KeySlot::Pending);
                 let cleared = match self.store.identity().clone() {
                     IdentityState::PendingEnrollment(_) => Some(IdentityState::Unenrolled),
@@ -1491,6 +1491,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if driver.pending_enrollment_token().is_some() {
             driver.erase_enrollment_token();
         }
+        // Windows skips the installer's last step when the power goes, or when the clock is set back meanwhile.
+        driver.erase_leftover_input();
 
         // PR-112: if a previously revoked device is welcomed again, return to normal service.
         if was_revoked

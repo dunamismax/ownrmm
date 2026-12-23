@@ -71,6 +71,7 @@ use crate::os::metrics_parse::{
     CpuUsageSampler, RawCpuTimes, RawMemoryStatus, build_heartbeat_disk, finalize_heartbeat_disks, parse_memory_kib,
     select_canonical_volume_mount,
 };
+use crate::os::msi_setup::ENROLL_INPUT_FILE_NAME;
 
 /// Maximum log file size before rotating `agent.log` -> `agent.log.1` (`4 MiB`).
 const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -1021,6 +1022,13 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn erase_enrollment_token(&mut self) {
         erase_protected_enroll_token(&self.enroll_token_path);
+    }
+
+    fn erase_leftover_input(&mut self) {
+        // Only the fixed place. What a job named elsewhere is the job's to delete.
+        if let Some(folder) = self.enroll_token_path.parent() {
+            let _ = super::msi::erase_input(&folder.join(ENROLL_INPUT_FILE_NAME));
+        }
     }
 
     fn take_resume_event(&mut self) -> bool {

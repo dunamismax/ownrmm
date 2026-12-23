@@ -1,6 +1,8 @@
 # OwnRMM Windows Scripted Installer
 
-PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (`P1.6h`; the signed MSI arrives in `P4.4`).
+PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (`P1.6h`).
+
+**The Windows Installer package in [msi/](msi/README.md) is what replaces them** (`P4.4b1`). They stay until the package is signed and tried in mass deployment (`P4.4`), for lab machines and for the walkthrough. The package takes over a PC that the scripts installed, and it stays the same device. `uninstall.ps1` refuses to touch an agent that the package installed, because Windows would go on listing it.
 
 ## Security invariants
 
@@ -17,7 +19,7 @@ PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (
 - **Custody (`TM-39`, `TM-40`, `D-11`).** Installs into `C:\Program Files\OwnRMM` with a protected DACL (`SYSTEM` + `Administrators` full control, `Users` read+execute only), delegates protected `C:\ProgramData\OwnRMM` (`SYSTEM` + `Administrators`), `keys\` (`SYSTEM`-only DPAPI), `config.json`, `enroll.token`, and quoted SCM registration with crash recovery to `ownrmm-agent.exe install --enroll-token-stdin`, then starts the service and runs `ownrmm-agent.exe verify-custody`.
 - **TLS (`D-10`, `PR-1`, `PR-3`).** Release builds of `ownrmm-agent.exe` trust only compiled-in Mozilla roots on port 443 and refuse `-Port`, `-DevCaPath`, and `-ConnectAddr`.
 
-## What the MSI may do with the token (`P4.4a`)
+## What the package may do with the token (`P4.4a`)
 
 [provisioning-proof/](provisioning-proof/README.md) shows, on a disposable machine and in CI, where Windows Installer writes what it is given. An installer property cannot carry the token, however well it is hidden. The name of a protected file can. The results per Windows version are in [docs/windows-lab-matrix.md, section 11](../../docs/windows-lab-matrix.md#11-what-windows-installer-writes-down-p44a).
 

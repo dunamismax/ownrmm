@@ -656,7 +656,7 @@ pub fn verify_offline_policy_lab(
         ));
     }
 
-    let storage = WindowsStorage::for_service(state_dir.to_path_buf())
+    let storage = WindowsStorage::for_admin_dir(state_dir.to_path_buf())
         .map_err(|e| format!("WindowsStorage::for_service failed: {e}"))?;
     ensure_protected_dir(&state_dir.join("logs"), SDDL_STATE_DIR, AclPolicy::ProtectedState, true)
         .map_err(|e| format!("logs dir custody failed: {e}"))?;

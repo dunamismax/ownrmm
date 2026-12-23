@@ -10,6 +10,7 @@ pub mod inventory_parse;
 pub mod inventory_readiness_parse;
 pub mod inventory_software_services_parse;
 pub mod metrics_parse;
+pub mod msi_setup;
 pub mod patch_parse;
 pub mod process_env;
 pub mod remote_access_parse;
@@ -277,6 +278,7 @@ pub fn self_check_portable() -> Result<(), String> {
         ),
     })?;
     ownrmm_agent_core::defender::self_check_portable()?;
+    msi_setup::self_check_portable()?;
     let actor = uninstall_actor::build_windows_uninstall_actor(
         Some(uninstall_actor::LOCAL_SYSTEM_SID),
         Some("NT AUTHORITY"),
@@ -455,7 +457,28 @@ pub fn report_uninstall_windows(
     receipt_timeout_ms: u64,
     agent_version: Version,
 ) -> Result<StagedUninstallStatus, String> {
-    windows::uninstall::report_local_uninstall_as_system(state_dir, mechanism, receipt_timeout_ms, agent_version)
+    windows::uninstall::report_local_uninstall_as_system(
+        state_dir,
+        mechanism,
+        windows::uninstall::capture_current_windows_actor(),
+        receipt_timeout_ms,
+        agent_version,
+    )
+}
+
+/// Runs one action of the Windows Installer package as `LocalSystem` and writes its outcome to the event log
+/// (`P4.4b1`, `PK-12` to `PK-23`).
+#[cfg(windows)]
+pub fn run_msi_step(step: Result<msi_setup::MsiStep, msi_setup::Refusal>, agent_version: Version) -> Result<(), u8> {
+    windows::msi::run(step, agent_version)
+}
+
+/// Runs one action of the Windows Installer package (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn run_msi_step(step: Result<msi_setup::MsiStep, msi_setup::Refusal>, _agent_version: Version) -> Result<(), u8> {
+    let refusal = step.err().unwrap_or(msi_setup::Refusal::Arguments);
+    eprintln!("error: {refusal}");
+    Err(refusal.code())
 }
 
 /// Sends one authenticated local `agent.uninstall_report` (unsupported outside Windows unless `--simulated` is set).

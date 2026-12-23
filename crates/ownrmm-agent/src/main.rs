@@ -1780,7 +1780,16 @@ fn print_usage() {
 }
 
 fn main() -> ExitCode {
-    match parse_args(env::args().skip(1)) {
+    // The Windows Installer package's own actions (PK-10). Their options are read apart, because no message about them
+    // may repeat a value.
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some((first, rest)) = args.split_first()
+        && first == "msi"
+    {
+        return os::run_msi_step(os::msi_setup::parse_step(rest), AGENT_VERSION)
+            .map_or_else(ExitCode::from, |()| ExitCode::SUCCESS);
+    }
+    match parse_args(args) {
         Ok(Command::Probe) => run_probe(),
         Ok(Command::SelfCheck) => run_self_check(),
         Ok(Command::Help) => {

@@ -16,10 +16,14 @@
 .PARAMETER WholeVolume
     Ends with a search of every file on the system volume, not only of the files that changed.
 
+.PARAMETER Package
+    A package of ../msi/build.ps1. Adds the product-* cases, which install the real agent with a marker inside a token that
+    is well formed and unknown to every server.
+
 .PARAMETER Only
-    Runs only the named cases, while working on the proof. Such a run proves nothing by itself.
+    Runs only the cases whose names match. Without the controls such a run proves nothing by itself.
 #>
-param([string]$Work = 'C:\OwnRMMProof', [switch]$WholeVolume, [string[]]$Only)
+param([string]$Work = 'C:\OwnRMMProof', [switch]$WholeVolume, [string]$Package, [string[]]$Only)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -77,6 +81,11 @@ $protectedDirectory = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 $protectedFile = 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)'
 $inputs = "$env:ProgramData\OwnRMM Proof Input"
 $states = "$env:ProgramData\OwnRMM Proof State"
+$product = "$env:ProgramData\OwnRMM"
+if ($Package) {
+    $Package = (Resolve-Path -LiteralPath $Package).ProviderPath
+    if (Test-Path -LiteralPath $product) { throw "$product is there already. Start from a clean machine." }
+}
 $directoryAcl = New-Object System.Security.AccessControl.DirectorySecurity
 $directoryAcl.SetSecurityDescriptorSddlForm($protectedDirectory)
 $null = [System.IO.Directory]::CreateDirectory($inputs, $directoryAcl)
@@ -114,7 +123,24 @@ $sequence = [ordered]@{
 # impersonation (2048). Rollback and commit actions add 256 and 512, a hidden target 8192.
 $asSystem = 3090
 
+# The real package, with one more action that holds it, and one that fails if the case says so.
+function New-ProductPackage($Case) {
+    $signal = "$Work\source\$($Case.name)"
+    $null = New-Item -ItemType Directory -Path $signal
+    $then = $(if ($Case.end -eq 'fail') { ' & exit 9' })
+    [OwnRMMProof.Package]::AddAction($Package, "$signal\proof.msi", "[System64Folder]cmd.exe /c """"$Work\source\payload.exe"" hold --signal ""$signal""$then""", 5825)
+    $i = New-Object -ComObject WindowsInstaller.Installer
+    $db = $i.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $i, @("$signal\proof.msi", 0))
+    $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @('SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode'''))
+    $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+    $row = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+    $code = $row.GetType().InvokeMember('StringData', 'GetProperty', $null, $row, @(1))
+    foreach ($o in $row, $view, $db, $i) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+    return $code
+}
+
 function New-Package($Case) {
+    if ($Case.kind -eq 'product') { return New-ProductPackage $Case }
     $name = $Case.name
     $state = "$states\$name"
     $signal = "$Work\source\$name"
@@ -209,6 +235,9 @@ function Get-Place($Hit) {
     switch -Wildcard ($w) {
         "$inputs\*" { return 'input' }
         "$states\*" { return 'staged' }
+        "$product\enroll.input" { return 'input' }
+        "$product\enroll.token*" { return 'staged' }
+        "$product\setup-undo\enroll.token*" { return 'staged' }
         "$Work\source\*" { return 'source' }
         "$Work\logs\*" { return 'installer log' }
         "$Work\transcripts\*" { return 'transcript' }
@@ -243,6 +272,7 @@ function Search-Machine([string]$Case, [string]$Stage, [long]$Position, $Registr
 
 # kind   control:   leaks on purpose. Each place in `must` has to be caught, or the search proves nothing.
 #        property:  gives the input to an installer property. `must` lists the rules it breaks.
+#        product:   the same rule for the real package (../msi).
 #        reference: gives the installer a protected file's name, or nothing. The marker may be nowhere but in the two
 #                   protected files.
 # how    command, transform, api, powershell, piped, system, and window and dialog, which need a signed-in user's session
@@ -284,7 +314,22 @@ $cases = @(
     New-Case 'fixed-system' 'reference' @{ consume = 'fixed'; how = 'system' }
     New-Case 'fixed-powershell' 'reference' @{ consume = 'fixed'; how = 'piped' }
 )
-if ($Only) { $cases = @($cases | Where-Object { $Only -contains $_.name }) }
+if ($Package) {
+    $line = 'SERVERHOST=agent.proof.invalid'
+    $cases += @(
+        New-Case 'product-named' 'product' @{ line = "$line ENROLLFILE=""{input}""" }
+        New-Case 'product-fixed' 'product' @{ consume = 'fixed'; line = $line }
+        New-Case 'product-debug' 'product' @{ consume = 'fixed'; line = $line; debug = $true }
+        New-Case 'product-system' 'product' @{ consume = 'fixed'; line = $line; how = 'system' }
+        New-Case 'product-window' 'product' @{ consume = 'fixed'; line = $line; how = 'window'; ui = '/qb' }
+        New-Case 'product-powershell' 'product' @{ consume = 'fixed'; line = $line; how = 'piped' }
+        New-Case 'product-failed' 'product' @{ consume = 'fixed'; line = $line; end = 'fail' }
+        New-Case 'product-cancelled' 'product' @{ consume = 'fixed'; line = $line; how = 'api'; end = 'cancel' }
+        New-Case 'product-killed' 'product' @{ consume = 'fixed'; line = $line; end = 'kill' }
+        New-Case 'product-refused' 'product' @{ line = "$line ENROLLFILE=""{input}"""; end = 'refuse'; loose = $true }
+    )
+}
+if ($Only) { $cases = @($cases | Where-Object { $name = $_.name; $Only | Where-Object { $name -like $_ } }) }
 
 $msiexec = "$windows\System32\msiexec.exe"
 $powershell = "$windows\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -357,16 +402,34 @@ foreach ($case in $cases) {
     try {
         $since = [DateTime]::UtcNow
         $position = [OwnRMMProof.Search]::JournalPosition()
-        $product = New-Package $case
+        $productCode = New-Package $case
         $inputFile = "$inputs\$name.input"
         $signal = "$Work\source\$name"
         $staged = "$states\$name\enroll.staged"
+        $text = '{marker}'
+        if ($case.kind -eq 'product') {
+            $staged = "$product\enroll.token"
+            $text = 'ownrmm-enroll-v1.{marker}AAAAAAAAAAA'
+            if ($case.consume -eq 'fixed') {
+                $inputFile = "$product\enroll.input"
+                # The case before may have ended with its input still there, as it should.
+                if (Test-Path -LiteralPath $inputFile) { Remove-Item -LiteralPath $inputFile -Force }
+                if ($case.how -ne 'piped' -and -not (Test-Path -LiteralPath $product)) {
+                    # As write-input.ps1 and the agent make it, with the proof that it is ours (PK-9).
+                    $null = [System.IO.Directory]::CreateDirectory($product, $directoryAcl)
+                    [System.IO.File]::WriteAllText("$product\folder.id", [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N'))
+                    $null = New-Item -Path 'HKLM:\SOFTWARE\OwnRMM Folders' -Force
+                    Set-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\OwnRMM Folders' -Name $product.ToLowerInvariant() -Value (Get-FileHash -LiteralPath "$product\folder.id").Hash.ToLowerInvariant()
+                }
+            }
+        }
         $log = "$Work\logs\$name.log"
         if ($case.how -eq 'piped') {
-            $code = [OwnRMMProof.Run]::Pipe($name, $powershell, "-NoProfile -ExecutionPolicy Bypass -File ""$PSScriptRoot\write-input.ps1"" -Path ""$inputFile""")
+            $writer = $(if ($case.kind -eq 'product') { "-File ""$PSScriptRoot\..\msi\write-input.ps1""" } else { "-File ""$PSScriptRoot\write-input.ps1"" -Path ""$inputFile""" })
+            $code = [OwnRMMProof.Run]::Pipe($name, $powershell, "-NoProfile -ExecutionPolicy Bypass $writer", $text)
             if ($code -ne 0) { throw "write-input.ps1 ended with $code." }
-        } elseif ($case.kind -eq 'reference' -or $case.removeFile -or $case.how -eq 'dialog') {
-            [OwnRMMProof.Run]::WriteInput($name, $inputFile, $(if ($case.loose) { 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)' } else { $protectedFile }))
+        } elseif ($case.kind -in 'reference', 'product' -or $case.removeFile -or $case.how -eq 'dialog') {
+            [OwnRMMProof.Run]::WriteInput($name, $inputFile, $(if ($case.loose) { 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)' } else { $protectedFile }), $text)
         }
 
         $run = Start-Case $case $log
@@ -388,7 +451,7 @@ foreach ($case in $cases) {
         $stage = switch ($case.end) { '' { 'installed' } 'say' { 'failed' } 'fail' { 'failed' } 'refuse' { 'refused' } 'cancel' { 'cancelled' } 'kill' { 'killed' } }
         Search-Machine $name $stage $position $since
 
-        if ($case.kind -eq 'reference') {
+        if ($case.kind -in 'reference', 'product') {
             # The input is one-time: gone after success. After a failure it is still there for another try, and no copy is.
             $there = [OwnRMMProof.Run]::Holds($name, $inputFile)
             $copy = Test-Path -LiteralPath $staged
@@ -397,17 +460,17 @@ foreach ($case in $cases) {
         } elseif ($case.consume -eq 'property' -and $case.end -eq '' -and -not [OwnRMMProof.Run]::Holds($name, $staged)) { $wrong += 'the property did not reach the consumer' }
 
         if ($case.end -eq 'kill') {
-            $again = $(if ($case.kind -eq 'reference') { $case.line.Replace('{input}', $inputFile) } else { '' })
+            $again = $(if ($case.kind -in 'reference', 'product') { $case.line.Replace('{input}', $inputFile) } else { '' })
             $code = Invoke-Msiexec $name "/i ""$signal\proof.msi"" /qn /norestart /l*vx ""$Work\logs\$name-retry.log"" $again"
             if ($code -ne 0) { $wrong += "the retry ended with $code" }
             Search-Machine $name 'retried' $position $since
-            if ($case.kind -eq 'reference' -and ((Test-Path -LiteralPath $inputFile) -or -not (Test-Path -LiteralPath $staged))) { $wrong += 'the retry did not use the input' }
+            if ($case.kind -in 'reference', 'product' -and ((Test-Path -LiteralPath $inputFile) -or -not (Test-Path -LiteralPath $staged))) { $wrong += 'the retry did not use the input' }
         }
         if ($case.end -in '', 'kill') {
-            $code = Invoke-Msiexec $name "/fomus $product /qn /norestart /l*vx ""$Work\logs\$name-repair.log"""
+            $code = Invoke-Msiexec $name "/fomus $productCode /qn /norestart /l*vx ""$Work\logs\$name-repair.log"""
             if ($code -ne 0) { $wrong += "the repair ended with $code" }
             Search-Machine $name 'repaired' $position $since
-            $code = Invoke-Msiexec $name "/x $product /qn /norestart /l*vx ""$Work\logs\$name-remove.log"""
+            $code = Invoke-Msiexec $name "/x $productCode /qn /norestart /l*vx ""$Work\logs\$name-remove.log"""
             if ($code -ne 0) { $wrong += "the removal ended with $code" }
             Search-Machine $name 'removed' $position $null
             if (Test-Path -LiteralPath $staged) { $wrong += 'the removal left the protected copy' }
@@ -441,7 +504,7 @@ $report = foreach ($r in $results) {
     $places = @($mine | Group-Object place | ForEach-Object {
             [ordered]@{ place = $_.Name; where = @($_.Group.where | Select-Object -Unique | Select-Object -First 4); stages = @($_.Group.stage | Select-Object -Unique); users = [bool]($_.Group.users -contains $true); inUse = -not ($_.Group.inUse -contains $false) } })
     $wrong = @($r.wrong)
-    if ($case.kind -eq 'reference') {
+    if ($case.kind -in 'reference', 'product') {
         foreach ($p in $places) {
             if ($p.place -notin 'input', 'staged') { $wrong += "leaked: $($p.place) ($($p.stages -join ', '))" }
             elseif ($p.users -and -not $case.loose) { $wrong += "$($p.place) can be read by standard users" }

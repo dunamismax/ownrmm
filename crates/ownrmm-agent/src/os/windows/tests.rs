@@ -74,7 +74,7 @@ fn handle_measurement_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
     PROCESS_HANDLE_BARRIER.write().unwrap_or_else(|e| e.into_inner())
 }
 
-fn handle_activity_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+pub(super) fn handle_activity_shared() -> std::sync::RwLockReadGuard<'static, ()> {
     PROCESS_HANDLE_BARRIER.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -594,6 +594,15 @@ fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
         enroll_token: None,
         check_ancestors_admin_only: false,
     };
+
+    // PK-22: while a removal is not finished, its clean-up may still delete what is written here.
+    ensure_protected_dir(&state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("protected state folder");
+    let mark = state_dir.join(crate::os::msi_setup::REMOVAL_MARK);
+    fs::write(&mark, "").expect("write the removal mark");
+    let refused = install_service(&opts).expect_err("installed in the middle of a removal");
+    assert!(refused.contains("uninstall.ps1"), "it does not say what to do: {refused}");
+    assert!(mark.exists() && !state_dir.join("config.json").exists());
+    fs::remove_file(&mark).expect("remove the removal mark");
 
     let info = match install_service(&opts) {
         Ok(info) => info,
@@ -3052,13 +3061,10 @@ fn p2_6f_pr_184_windows_actor_capture_staged_request_and_custody_hygiene() {
 }
 
 #[test]
-fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_removes_state_dir() {
-    use ownrmm_agent_core::clock::OsRandom;
-    use ownrmm_agent_core::store::write_atomic;
-    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_deletes_only_the_program() {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, GetExitCodeProcess,
-        WaitForSingleObject,
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, WaitForSingleObject,
     };
 
     use super::uninstall::{DETACHED_CLEANUP_CREATION_FLAGS, launch_detached_cleanup_worker};
@@ -3071,33 +3077,58 @@ fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_removes_state_di
     assert_ne!(DETACHED_CLEANUP_CREATION_FLAGS & CREATE_NEW_PROCESS_GROUP, 0);
     assert_ne!(DETACHED_CLEANUP_CREATION_FLAGS & CREATE_UNICODE_ENVIRONMENT, 0);
 
-    let root = TempTestDir::new("p26f-cleanup");
-    let state_dir = root.path().join("state");
-    let storage = WindowsStorage::for_test_dir(state_dir.clone()).expect("open WindowsStorage");
-    write_atomic(&storage, "marker.txt", b"remove-me", &OsRandom).expect("write marker");
-    assert!(state_dir.join("marker.txt").is_file());
+    // A stand-in for the agent's program: it writes down how it was called and ends as its name says.
+    let root = PathBuf::from(format!(r"C:\ProgramData\OwnRMM-test-worker-{}", current_pid()));
+    ensure_protected_dir(&root, SDDL_STATE_DIR, AclPolicy::ProtectedState, true).expect("protected folder");
+    let source = "using System; static class P { static int Main(string[] a) { \
+                  System.IO.File.WriteAllText(AppDomain.CurrentDomain.BaseDirectory + @\"..\\called.txt\", string.Join(\"|\", a)); \
+                  if (AppDomain.CurrentDomain.BaseDirectory.Contains(\"fails\")) { return 3; } \
+                  string me = System.Reflection.Assembly.GetExecutingAssembly().Location; \
+                  System.IO.File.Move(me, me + \".removed\"); return 0; } }";
+    let build = root.join("build.ps1");
+    fs::write(
+        &build,
+        format!(
+            "Add-Type -TypeDefinition '{source}' -OutputAssembly '{}\\stand-in.exe' -OutputType ConsoleApplication",
+            root.display()
+        ),
+    )
+    .expect("write");
+    let powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let built = std::process::Command::new(powershell)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&build)
+        .output()
+        .expect("PowerShell");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
 
-    // Wait for the worker itself, not for a guess at how long it takes: the same run needs 0.3 s on an idle lab
-    // VM, 11 to 18 s on a hosted runner and 44 s on a VM short of processor time. The bound only stops a hung
-    // worker from hanging the suite.
-    let started = Instant::now();
-    let worker = launch_detached_cleanup_worker(&storage, None, 0).expect("detached cleanup spawn must succeed");
-    // SAFETY: `worker` owns a valid process handle with `SYNCHRONIZE` access for the whole wait.
-    let wait = unsafe { WaitForSingleObject(worker.raw(), 120_000) };
-    let elapsed = started.elapsed();
-    let mut exit_code = u32::MAX;
-    // SAFETY: `worker` is a valid process handle and `exit_code` outlives the call.
-    let _ = unsafe { GetExitCodeProcess(worker.raw(), &mut exit_code) };
-    let left: Vec<_> =
-        fs::read_dir(&state_dir).map(|dir| dir.flatten().map(|entry| entry.file_name()).collect()).unwrap_or_default();
-    assert_ne!(wait, WAIT_TIMEOUT, "PR-183: cleanup worker still running after {elapsed:?}; left: {left:?}");
-    assert_eq!(wait, WAIT_OBJECT_0, "waiting for the cleanup worker failed");
-    assert!(
-        !state_dir.exists(),
-        "PR-183: detached PowerShell 5.1 cleanup worker ended (exit {exit_code}, {elapsed:?}) without removing \
-         state_dir ({}); left: {left:?}",
-        state_dir.display()
-    );
+    let state_dir = root.join("a state");
+    let storage = WindowsStorage::for_admin_dir(state_dir.clone()).expect("open WindowsStorage");
+    for (name, goes) in [("OwnRMM fails", false), ("OwnRMM", true)] {
+        let program = root.join(name);
+        ensure_protected_dir(&program, SDDL_PROGRAM_DIR, AclPolicy::ProgramBinary, true).expect("program folder");
+        let exe = program.join("ownrmm-agent.exe");
+        fs::copy(root.join("stand-in.exe"), &exe).expect("copy");
+        apply_protected_dacl(&exe, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)").expect("protect");
+        fs::write(state_dir.join("config.json"), "x").expect("write");
+        let worker =
+            launch_detached_cleanup_worker(&storage, Some(&exe), 0).expect("detached cleanup spawn must succeed");
+        // Wait for the worker itself: the same run needs 0.3 s on an idle lab VM and 44 s on a VM short of processor
+        // time. The bound only stops a hung worker from hanging the suite.
+        // SAFETY: `worker` owns a valid process handle with `SYNCHRONIZE` access for the whole wait.
+        assert_eq!(unsafe { WaitForSingleObject(worker.raw(), 120_000) }, WAIT_OBJECT_0, "the worker did not end");
+        assert_eq!(
+            fs::read_to_string(root.join("called.txt")).expect("the program was not run"),
+            format!("msi|finish-console-removal|--state-dir|{}", state_dir.display()),
+        );
+        assert_eq!(exe.exists(), !goes, "{name}: the program");
+        assert_eq!(program.exists(), !goes, "{name}: its folder");
+        // PK-22: the state folder is the program's business and never the script's.
+        assert!(state_dir.join("config.json").is_file(), "{name}: the worker deleted something in the state folder");
+        fs::remove_file(root.join("called.txt")).expect("next");
+    }
+    relax_tree_for_cleanup(&root);
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

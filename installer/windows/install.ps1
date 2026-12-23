@@ -316,6 +316,11 @@ $tokenBytes = Read-TokenBytesFromProtectedInput -PipelineItems $pipelineItems
 try {
     Assert-ValidEnrollmentTokenBytes -Bytes $tokenBytes
 
+    # An agent that the console removed is still being deleted, by the program that would be replaced below (PK-22).
+    if (Test-Path -LiteralPath (Join-Path -Path $StateDir -ChildPath 'removal.pending')) {
+        throw 'An earlier agent is still being removed from this PC. Wait a minute and try again. If it stays like this, run uninstall.ps1 first.'
+    }
+
     # 1. Create and lock down C:\Program Files\OwnRMM (SE_DACL_PROTECTED, TM-39).
     Assert-NotReparsePoint -Path $InstallDir
     if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {

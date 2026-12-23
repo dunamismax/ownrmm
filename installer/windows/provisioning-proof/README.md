@@ -8,6 +8,7 @@ Shows whether a Windows Installer package can be given an enrollment input witho
 | --- | --- |
 | `control-*` | The package leaks on purpose, and the search finds the marker in every place the case names. Otherwise a clean result means nothing. |
 | `property-*` | The input is an installer property, hidden as well as Windows Installer allows. The case names the places where it still shows. |
+| `product-*` | With `-Package` only: the real package of [../msi](../msi/README.md), with a marker inside a token that is well formed and unknown to every server. The same rule as in the next row. |
 | `reference-*`, `fixed-*` | The installer gets the name of a protected file, or nothing at all. The marker is only in that file and in the installing service's own protected copy, and standard users can read neither. |
 
 ## Run it
@@ -19,7 +20,7 @@ $env:OWNRMM_PROOF_MACHINE = '1'
 .\prove.ps1
 ```
 
-`-WholeVolume` adds a last search of every file on the system volume, from a shadow copy. It checks the change journal's list, which the rest of the search depends on. It takes much longer, because Defender scans each file as it is opened, so CI leaves it out. `-Only case,case` is for work on the proof itself. Results go to `C:\OwnRMMProof\results.json`, which names places and never holds a marker.
+`-Package path-to.msi` adds the ten cases with the agent's own package. `-WholeVolume` adds a last search of every file on the system volume, from a shadow copy. It checks the change journal's list, which the rest of the search depends on. It takes much longer, because Defender scans each file as it is opened, so CI leaves it out. `-Only` takes names or patterns: for work on the proof itself, and for CI's agent builds, which run a few cases with the package they have just made. Results go to `C:\OwnRMMProof\results.json`, which names places and never holds a marker.
 
 `property-dialog` and `reference-window` need a signed-in user's session, because Windows Installer shows no window in session 0. Without one they are reported as not run.
 

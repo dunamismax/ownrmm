@@ -44,6 +44,13 @@ if ($ServiceName -notmatch '^[A-Za-z0-9_-]{1,64}$') {
     throw 'ServiceName must be 1..64 ASCII letters, digits, underscore, or hyphen.'
 }
 
+# Windows would go on listing a package whose files this script has deleted.
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$packages = @($installer.GetType().InvokeMember('RelatedProducts', 'GetProperty', $null, $installer, @('{870CF0AA-9599-4626-90F3-B62EA66927A6}')))
+if ($packages.Count) {
+    throw "This agent was installed by the OwnRMM package. Remove it with: msiexec /x $($packages[0]) /qn"
+}
+
 function Test-IsReparsePoint {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -157,7 +164,47 @@ if ($null -ne $svc) {
 
 Remove-TreeSafe -Path $InstallDir
 if (-not $KeepState.IsPresent) {
-    Remove-TreeSafe -Path $StateDir
+    # Any user can make a folder of that name once ours is gone, and deleting in it could delete anything (PK-9). A folder
+    # of ours has a value whose hash is in the registry.
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    $key = $machine.OpenSubKey('SOFTWARE\OwnRMM Folders', $true)
+    $name = $StateDir.TrimEnd('\').ToLowerInvariant()
+    $record = if ($null -ne $key) { $key.GetValue($name) } else { $null }
+    $aside = $null
+    if (Test-Path -LiteralPath $StateDir) {
+        if ($null -eq $record) {
+            throw "$StateDir was not made by OwnRMM, or by an agent from before it kept a record. Nothing in it was deleted. Check what is in it, and delete it."
+        }
+        # The record goes first, so that it never fits a folder that lies about under another name.
+        $key.DeleteValue($name, $false)
+        # It is moved to a name that nobody can guess, and looked at there. So nobody can change it for a link to something
+        # else between the look and the end. It cannot be moved while something has a file in it open.
+        $aside = "$StateDir.$([Guid]::NewGuid().ToString('N'))"
+        for ($attempt = 0; (Test-Path -LiteralPath $StateDir) -and -not (Test-Path -LiteralPath $aside); $attempt++) {
+            try { [System.IO.Directory]::Move($StateDir, $aside) } catch {
+                if ($attempt -ge 25) {
+                    $key.SetValue($name, $record)
+                    throw "$StateDir is in use. Wait a minute and run this again."
+                }
+                Start-Sleep -Milliseconds 300
+            }
+        }
+        if (Test-Path -LiteralPath $aside) {
+            $proof = Join-Path -Path $aside -ChildPath 'folder.id'
+            $ours = (-not (Test-IsReparsePoint -Path $aside)) -and (Test-Path -LiteralPath $proof -PathType Leaf) -and ((Get-FileHash -LiteralPath $proof -Algorithm SHA256).Hash -eq $record)
+            if (-not $ours) {
+                [System.IO.Directory]::Move($aside, $StateDir)
+                throw "$StateDir was not made by OwnRMM, so nothing in it was deleted. Check what is in it, and delete it."
+            }
+        }
+    }
+    if ($null -ne $key) {
+        $key.DeleteValue($name, $false)
+        $left = $key.ValueCount
+        $key.Dispose()
+        if ($left -eq 0) { $machine.DeleteSubKey('SOFTWARE\OwnRMM Folders', $false) }
+    }
+    if ($aside) { Remove-TreeSafe -Path $aside }
 }
 
 Write-Output "OwnRMM agent uninstalled cleanly (service=$ServiceName, report=$reportStatus)."

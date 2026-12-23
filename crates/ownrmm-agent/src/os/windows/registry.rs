@@ -1,22 +1,24 @@
-//! Safe, RAII read-only Windows Registry access (`HKLM`, 64-bit view `KEY_WOW64_64KEY`) for `P1.6d`
+//! Safe, RAII Windows Registry access (`HKLM`, 64-bit view `KEY_WOW64_64KEY`) for `P1.6d`
 //! inventory collection (`IN-1`, `IN-3`).
 //!
 //! Every `HKEY` is owned by [`OwnedHkey`] and closed deterministically on drop. Missing keys and values
 //! return `Ok(None)` / `Ok(false)` while `ERROR_ACCESS_DENIED` returns `Err(RegReadError::AccessDenied)` so
 //! callers can distinguish absent facts from denied observations (`IN-3`).
+//!
+//! One function writes: [`rewrite_hklm_multi_sz`], for the installer package's actions (`PK-18`).
 
 #![expect(unsafe_code, reason = "Win32 Registry FFI wrappers live exclusively under crates/ownrmm-agent/src/os/")]
 
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+    ERROR_ACCESS_DENIED, ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
     ERROR_SUCCESS,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
-    REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD,
+    REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegEnumKeyExW,
+    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
 use super::handle::to_wide_null;
@@ -45,6 +47,11 @@ pub enum RegReadError {
 pub struct OwnedHkey(HKEY);
 
 impl OwnedHkey {
+    /// Takes over a key that was just opened.
+    pub(super) fn new(raw: HKEY) -> Self {
+        Self(raw)
+    }
+
     /// Raw `HKEY` handle.
     #[must_use]
     pub fn raw(&self) -> HKEY {
@@ -248,6 +255,52 @@ pub fn read_hklm_multi_sz(subkey: &str, value_name: &str) -> Result<Option<Vec<S
         }
     }
     Ok(Some(entries))
+}
+
+/// Rewrites a `REG_MULTI_SZ` value of an `HKLM` subkey. `change` gets the raw text with its zeros and gives the new one,
+/// empty to delete the value, or `None` to leave everything as it is.
+///
+/// Windows has no lock for such a value. So it is read again right before it is written, and `change` starts over when
+/// another program has written it meanwhile.
+pub fn rewrite_hklm_multi_sz(
+    subkey: &str,
+    value_name: &str,
+    mut change: impl FnMut(&[u16]) -> Option<Vec<u16>>,
+) -> Result<(), RegReadError> {
+    /// Large updates of Windows schedule thousands of files.
+    const MAX_BYTES: u32 = 8 * 1024 * 1024;
+    let Some(hkey) = open_hklm_readonly(subkey)? else { return Ok(()) };
+    let mut tries = 0;
+    let new = loop {
+        let Some((REG_MULTI_SZ, bytes)) = query_raw_value(&hkey, value_name, MAX_BYTES)? else { return Ok(()) };
+        let Some(new) = change(&decode_utf16_le_bytes(&bytes)) else { return Ok(()) };
+        if query_raw_value(&hkey, value_name, MAX_BYTES)?.is_some_and(|(_, now)| now == bytes) {
+            break new;
+        }
+        tries += 1;
+        if tries == 5 {
+            return Err(RegReadError::Win32(ERROR_BUSY));
+        }
+    };
+
+    let key = to_wide_null(subkey).map_err(|_| RegReadError::InvalidName)?;
+    let name = to_wide_null(value_name).map_err(|_| RegReadError::InvalidName)?;
+    let mut raw: HKEY = ptr::null_mut();
+    // SAFETY: `key` is NUL-terminated and `raw` receives a handle that `OwnedHkey` closes.
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut raw) };
+    if rc != ERROR_SUCCESS {
+        return Err(RegReadError::Win32(rc));
+    }
+    let writable = OwnedHkey(raw);
+    let rc = if new.is_empty() {
+        // SAFETY: `writable` is open and `name` is NUL-terminated.
+        unsafe { RegDeleteValueW(writable.raw(), name.as_ptr()) }
+    } else {
+        let size = u32::try_from(new.len() * 2).map_err(|_| RegReadError::TooLarge)?;
+        // SAFETY: `writable` is open, `name` is NUL-terminated, and `new` is valid for `size` bytes.
+        unsafe { RegSetValueExW(writable.raw(), name.as_ptr(), 0, REG_MULTI_SZ, new.as_ptr().cast(), size) }
+    };
+    if rc == ERROR_SUCCESS { Ok(()) } else { Err(RegReadError::Win32(rc)) }
 }
 
 fn enum_raw_hkey_subkeys(raw: HKEY, max_keys: usize) -> Result<Vec<String>, RegReadError> {

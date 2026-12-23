@@ -643,6 +643,20 @@ fn decode_pending_fields(members: &BTreeMap<String, Value>) -> Result<PendingAtt
     Ok(PendingAttempt { token_sha256, public_key })
 }
 
+/// Reads the identity on the disk without opening the store. A record that is missing or damaged counts as none, as it
+/// does when the store is opened.
+///
+/// # Errors
+///
+/// The [`StorageError`] if the record is there and cannot be read.
+pub fn read_identity_state(storage: &dyn Storage) -> Result<IdentityState, StorageError> {
+    match storage.read_file(IDENTITY_CACHE_PATH, MAX_IDENTITY_RECORD_BYTES) {
+        Ok(raw) => Ok(decode_identity_state(&raw).unwrap_or(IdentityState::Unenrolled)),
+        Err(StorageError::NotFound | StorageError::TooLarge) => Ok(IdentityState::Unenrolled),
+        Err(err) => Err(err),
+    }
+}
+
 fn decode_identity_state(raw: &[u8]) -> Result<IdentityState, StoreError> {
     let inner = open_record(KIND_IDENTITY, raw, MAX_IDENTITY_RECORD_BYTES, MAX_IDENTITY_RECORD_BYTES)?;
     let Value::Object(members) = json::parse(&inner, MAX_IDENTITY_RECORD_BYTES).map_err(|_| StoreError::Corrupt)?

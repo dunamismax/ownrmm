@@ -1344,7 +1344,7 @@ pub fn verify_scripts(
     ensure_protected_dir(state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, check_ancestors_admin_only)
         .map_err(|e| format!("failed to secure verify-scripts state_dir: {e}"))?;
     let storage = if check_ancestors_admin_only {
-        WindowsStorage::for_service(state_dir.to_path_buf())
+        WindowsStorage::for_admin_dir(state_dir.to_path_buf())
     } else {
         WindowsStorage::for_dir_unchecked_ancestors(state_dir.to_path_buf())
     }

@@ -89,8 +89,11 @@ expect_jobs "a public site edit beside a console edit still starts server tests"
 expect_jobs "a repository script" "false false false false true" scripts/ci-filter.sh
 expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
 expect_jobs "a deploy script" "false false false false true" deploy/update.sh
-expect_jobs "an installer file" "false false false false true" installer/windows/install.ps1
-expect_jobs "the installer proof, which only its Windows job runs" "false false false false false true" installer/windows/provisioning-proof/prove.ps1
+expect_jobs "an installer file" "false false false false true" installer/windows/README.md
+expect_jobs "the installer proof, which its own job and the agent builds run" "false false true false false true" installer/windows/provisioning-proof/prove.ps1
+expect_jobs "the installer package, which the agent builds make" "false false true false false" installer/windows/msi/build.ps1
+expect_jobs "the script that a package takes over from" "false false true false true" installer/windows/install.ps1
+expect_jobs "the script that removes what it installed" "false false true false true" installer/windows/uninstall.ps1
 
 # More than one area.
 expect_jobs "the wire types reach rust, server, agent and web" "true true true true false" crates/ownrmm-proto/src/lib.rs

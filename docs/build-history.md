@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.6a`)
+
+**2026-12-23 · Track P · Closed `P4.6a · Define signed intent`.**
+
+- [signed-intent.md](spec/signed-intent.md) has SI-1 to SI-42, and `ownrmm_proto::intent` has the types and the checks. No frame, no database column and no console page changed, and **no PC is protected by it yet**: `P4.6s`, `P4.6b` and `P4.6c` build on it.
+- One statement lets one script run once on one PC. It names the PC by its identifier, its own key and its name, and binds the script, every parameter, the limits and the end. The PC keeps its own list of what it used, and judges the end by three clocks of which any can refuse and none can permit.
+- Two fresh readers found 4 critical and 16 major problems, all corrected. The worst: the server could have given a reinstalled PC its old identifier, and with it every old script; it could have slipped its own key onto the list; and one signature from a wrong clock could have stopped a PC for good. The very last corrections were read by the coordinating session alone.
+- PR-152's rollback case is bounded and stated, not closed: a PC put back to an earlier state forgets what it ran and which keys were removed, until the signatures end.
+- Raised `Q-141` to `Q-144`. The owner kept the four defaults the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6s` (Tracks P and S) or `P4.7a` (Track P).
+
 ## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.6s1`)
 
 - [x] **P4.6s1 · The signing tool, from the console to the job** · Track P, D, S, W · Depends on: P4.6a

@@ -918,6 +918,18 @@ pub trait AgentDriver: fmt::Debug {
     /// Erases any stored enrollment token after `device_id` is durably saved or `403` is received (`PR-133`).
     fn erase_enrollment_token(&mut self);
 
+    /// Erases an installer's one-time input that is still there (`PK-14`). Called when the server has accepted this device,
+    /// which has no use for it any more.
+    fn erase_leftover_input(&mut self) {}
+
+    /// Erases the token that the server refused. An installer may have written another one while that was on its way
+    /// (`PK-13`): that one stays. So does one that cannot be read at this moment. It is refused once more, and goes then.
+    fn erase_refused_token(&mut self, refused: &EnrollmentToken) {
+        if self.pending_enrollment_token().is_some_and(|waiting| waiting.expose() == refused.expose()) {
+            self.erase_enrollment_token();
+        }
+    }
+
     /// Returns `true` once when the machine has resumed from sleep or hibernate (`PR-53`, `PR-146`).
     fn take_resume_event(&mut self) -> bool;
 

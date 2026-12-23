@@ -15,7 +15,7 @@ set -euo pipefail
 #
 #   rust    the Rust gate on Linux and Windows
 #   server  the real-server suite for server/CLI/DB or console changes
-#   agent   agent/agent-core/shared-agent changes: starts the three Windows agent builds
+#   agent   agent/agent-core/shared-agent changes: starts the three Windows agent builds, with the installer package
 #   web     the web gate for both the console and public site
 #   ops     shellcheck, actionlint, and the checks of the workflows themselves
 #   installer  the proof, on Windows, of where Windows Installer writes its input
@@ -90,8 +90,11 @@ classify() {
     scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh | scripts/agent-cannot-install.sh) echo "agent ops" ;;
     web/*) echo "server web" ;;
     site/*) echo web ;;
-    # A program of its own, that only its Windows job can run.
-    installer/windows/provisioning-proof/*) echo installer ;;
+    # Only Windows can run these. The proof has a job of its own, and the agent's builds run it again with the package.
+    installer/windows/provisioning-proof/*) echo "agent installer" ;;
+    # The agent's builds make the package and take it through its life. Some cases use the unsigned scripts.
+    installer/windows/msi/*) echo agent ;;
+    installer/windows/install.ps1 | installer/windows/uninstall.ps1) echo "agent ops" ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.
     */*) echo unknown ;;

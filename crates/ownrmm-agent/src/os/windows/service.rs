@@ -50,12 +50,13 @@ use windows_sys::Win32::System::Services::{
 };
 
 use super::acl::{
-    AclPolicy, CustodyError, SDDL_STATE_DIR, ensure_protected_dir, ensure_system_only_dir_for_install,
-    verify_path_custody,
+    AclPolicy, CustodyError, SDDL_STATE_DIR, ensure_own_protected_dir, ensure_protected_dir,
+    ensure_system_only_dir_for_install, verify_path_custody,
 };
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::driver::{ServiceSignal, WindowsAgentDriver, WindowsMonotonicClock};
 use super::handle::{OwnedScHandle, to_wide_null, wide_ptr_to_string};
+use super::own_folder;
 use super::storage::WindowsStorage;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
 use crate::os::service_path::{format_quoted_service_command, verify_quoted_service_command};
@@ -68,7 +69,7 @@ pub const DEFAULT_SERVICE_DESCRIPTION: &str = "OwnRMM remote monitoring and mana
 /// Default protected state root directory on Windows.
 pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\OwnRMM";
 /// Relative filename inside `state_dir` for the protected one-time enrollment token (`PR-133`, `TM-39`).
-pub const ENROLL_TOKEN_FILE_NAME: &str = "enroll.token";
+pub const ENROLL_TOKEN_FILE_NAME: &str = crate::os::msi_setup::ENROLL_TOKEN_FILE_NAME;
 /// Relative filename inside `state_dir` signaling a deliberate local administrator identity reset (`PR-133`, `Q-55`).
 pub const RESET_IDENTITY_REQUEST_PATH: &str = "reset-identity.request";
 
@@ -149,8 +150,23 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
         .map_err(|e| format!("quoted service command verification failed: {e}"))?;
 
     // Provision protected state, logs, and SYSTEM-only keys directories (`TM-39`, `D-11`).
-    ensure_protected_dir(&opts.state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, opts.check_ancestors_admin_only)
-        .map_err(|e| format!("failed to secure state directory: {e}"))?;
+    // A folder that somebody else made is refused and not taken over: what is inside it could be theirs too (`PK-9`).
+    if opts.check_ancestors_admin_only {
+        // What Windows Installer may have scheduled for a program that was held open would hit the new one (`PK-18`).
+        opts.exe_path.parent().map_or(Ok(()), super::msi::forget_scheduled).map_err(|e| e.to_string())?;
+        own_folder::claim(&opts.state_dir)
+    } else {
+        ensure_protected_dir(&opts.state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false)
+    }
+    .map_err(|e| format!("failed to secure state directory: {e}"))?;
+    // The clean-up of a console's removal deletes what is in the folder while the mark is there (`PK-22`).
+    if opts.state_dir.join(crate::os::msi_setup::REMOVAL_MARK).symlink_metadata().is_ok() {
+        return Err(
+            "an earlier agent is still being removed from this PC. Wait a minute and try again. If it stays like \
+                    this, run uninstall.ps1 first."
+                .to_owned(),
+        );
+    }
     ensure_protected_dir(
         &opts.state_dir.join("logs"),
         SDDL_STATE_DIR,
@@ -222,6 +238,29 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
 
     configure_service_metadata_and_recovery(svc.raw())?;
     query_service_config_handle(svc.raw())
+}
+
+/// Checks the service that Windows Installer registered and sets its restart rules (`PK-12`).
+///
+/// The package's own tables register it, so that a rollback takes it back. They cannot set the restart rules reliably.
+///
+/// # Errors
+///
+/// What is wrong with the registration. Nothing is changed then.
+pub fn tune_registered_service(service_name: &str, exe_path: &Path) -> Result<(), String> {
+    let exe = exe_path.to_str().ok_or_else(|| "executable path must be valid UTF-8".to_owned())?;
+    let expected = format_quoted_service_command(exe, None).map_err(|e| e.to_string())?;
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_ALL_ACCESS)?;
+    let info = query_service_config_handle(svc.raw())?;
+    if !info.binary_path_name.trim_end().eq_ignore_ascii_case(&expected)
+        || !info.service_start_name.eq_ignore_ascii_case("LocalSystem")
+        || info.service_type != SERVICE_WIN32_OWN_PROCESS
+        || info.start_type != SERVICE_AUTO_START
+    {
+        return Err("the service is registered with another program, account or start type".to_owned());
+    }
+    configure_service_metadata_and_recovery(svc.raw())
 }
 
 fn open_install_storage(state_dir: &Path, check_ancestors_admin_only: bool) -> Result<WindowsStorage, String> {
@@ -367,6 +406,43 @@ pub fn start_service(service_name: &str) -> Result<(), String> {
         }
     }
     wait_for_service_state(svc.raw(), SERVICE_RUNNING, SCM_STATE_WAIT_TIMEOUT)
+}
+
+/// Starts the service and sees that it is still running a moment later (`PK-16`).
+///
+/// Windows Installer's own action goes on trying for minutes when the program ends at once, because the restart rules
+/// keep bringing it back. This one gives up as soon as the service has stopped.
+///
+/// # Errors
+///
+/// What happened instead.
+pub fn start_and_watch(service_name: &str) -> Result<(), String> {
+    const KEEPS_RUNNING: Duration = Duration::from_secs(2);
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_START | SERVICE_QUERY_STATUS)?;
+    // SAFETY: `svc` is open with `SERVICE_START`; no service-start arguments are passed.
+    if unsafe { StartServiceW(svc.raw(), 0, ptr::null()) } == 0 {
+        // SAFETY: thread-local error code.
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(format!("StartServiceW failed with Win32 error {code}"));
+        }
+    }
+    let begun = Instant::now();
+    let mut running_since = None;
+    while begun.elapsed() < SCM_STATE_WAIT_TIMEOUT {
+        match query_service_current_state(service_name)? {
+            SERVICE_RUNNING => {
+                if running_since.get_or_insert_with(Instant::now).elapsed() >= KEEPS_RUNNING {
+                    return Ok(());
+                }
+            }
+            SERVICE_STOPPED => return Err("the service stopped again".to_owned()),
+            _ => {}
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("the service did not start in time".to_owned())
 }
 
 /// Sends `SERVICE_CONTROL_STOP` and waits up to 30 seconds for `SERVICE_STOPPED`.
@@ -790,8 +866,9 @@ fn run_service_body(
     verify_path_custody(&exe_path, AclPolicy::ProgramBinary, true)?;
 
     // 2. Open custody-verified protected storage, logs dir, and SYSTEM-only DPAPI key custody (`TM-39`, `D-11`).
-    let storage = WindowsStorage::for_service(cfg.state_dir.clone())?;
-    ensure_protected_dir(&cfg.state_dir.join("logs"), SDDL_STATE_DIR, AclPolicy::ProtectedState, true)?;
+    let storage = WindowsStorage::for_service(cfg.state_dir.clone())
+        .inspect_err(|_| super::msi::log_refusal(crate::os::msi_setup::Refusal::FolderNotProtected))?;
+    ensure_own_protected_dir(&cfg.state_dir.join("logs"), SDDL_STATE_DIR, AclPolicy::ProtectedState)?;
     let keys = WindowsDpapiKeyCustody::for_service(cfg.state_dir.join("keys"))?;
 
     // 3. Load and strictly parse `config.json` through `WindowsStorage` (enforcing no reparse points & ACLs).

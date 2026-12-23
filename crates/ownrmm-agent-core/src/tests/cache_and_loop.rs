@@ -960,6 +960,25 @@ fn tm_52_pr_146_pr_62_clock_backward_jump_uncertain_resume_and_silence_timeout()
 }
 
 #[test]
+fn pk_13_a_token_that_came_while_the_old_one_was_refused_stays() {
+    use crate::os::AgentDriver as _;
+
+    let (old, new) = (EnrollmentToken::from_random(&[1; 32]), EnrollmentToken::from_random(&[2; 32]));
+    let mut driver = SimulatedDriver::new(1);
+    driver.enrollment_token = Some(new.clone());
+    driver.erase_refused_token(&old);
+    assert_eq!(driver.enrollment_token, Some(new.clone()));
+    driver.erase_refused_token(&new);
+    assert_eq!(driver.enrollment_token, None);
+
+    // Something holds the file open, so nobody knows whose token is in it.
+    driver.enrollment_token = Some(new.clone());
+    driver.enrollment_token_unreadable = true;
+    driver.erase_refused_token(&old);
+    assert_eq!(driver.enrollment_token, Some(new));
+}
+
+#[test]
 fn pr_112_pr_107_revocation_kills_processes_keeps_policy_and_recovers_on_welcome() {
     let mut driver = SimulatedDriver::new(601);
     let dev = test_id(0x61);
@@ -1760,6 +1779,7 @@ fn p1_6h_pr_133_lingering_token_after_enrolled_is_erased_without_reenrolling() {
     // Simulate a crash between `save_identity(Enrolled)` and `erase_enrollment_token()` (or a stray token).
     let stray = EnrollmentToken::from_random(&[0x99u8; 32]);
     driver.enrollment_token = Some(stray);
+    driver.leftover_input = true;
 
     let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
     let mut agent = AgentLoop::open(cfg, &driver).expect("open");
@@ -1772,6 +1792,7 @@ fn p1_6h_pr_133_lingering_token_after_enrolled_is_erased_without_reenrolling() {
     let step = agent.step(&mut driver, &mut transport);
     assert!(matches!(step, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }));
     assert!(driver.enrollment_token.is_none(), "PR-133: lingering token must be erased once authenticated");
+    assert!(!driver.leftover_input, "PK-14: an input that the installer left behind goes too");
     assert!(transport.enroll_attempts.is_empty(), "PR-133: enrolled unrevoked device must never re-enroll");
     assert_eq!(transport.channel_attempts.len(), 1);
 }

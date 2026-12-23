@@ -1006,6 +1006,10 @@ pub struct SimulatedDriver {
     pub reserved_env_names: Vec<&'static str>,
     /// Pending enrollment token, erased on `erase_enrollment_token` (`PR-133`).
     pub enrollment_token: Option<EnrollmentToken>,
+    /// Something holds the token's file open: it is there and cannot be read.
+    pub enrollment_token_unreadable: bool,
+    /// An installer's input that was left behind, gone after `erase_leftover_input` (`PK-14`).
+    pub leftover_input: bool,
     /// Every policy enforcement pass executed by the agent loop.
     pub enforced_policies: Vec<EnforcementReport>,
     /// Pending machine resume flag (`PR-53`, `PR-146`).
@@ -1129,6 +1133,8 @@ impl SimulatedDriver {
             supported_interpreters: vec![Interpreter::Powershell, Interpreter::Cmd],
             reserved_env_names: vec!["PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "TEMP", "TMP"],
             enrollment_token: None,
+            enrollment_token_unreadable: false,
+            leftover_input: false,
             enforced_policies: Vec::new(),
             resume_pending: Arc::new(AtomicBool::new(false)),
             wsc_change_pending: Arc::new(AtomicBool::new(false)),
@@ -1544,11 +1550,15 @@ impl AgentDriver for SimulatedDriver {
     }
 
     fn pending_enrollment_token(&self) -> Option<EnrollmentToken> {
-        self.enrollment_token.clone()
+        if self.enrollment_token_unreadable { None } else { self.enrollment_token.clone() }
     }
 
     fn erase_enrollment_token(&mut self) {
         self.enrollment_token = None;
+    }
+
+    fn erase_leftover_input(&mut self) {
+        self.leftover_input = false;
     }
 
     fn take_resume_event(&mut self) -> bool {

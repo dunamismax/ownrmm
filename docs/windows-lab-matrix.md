@@ -325,3 +325,90 @@ The same on all four versions, with one addition: on Windows 10 Pro a power trac
 - **Not tested:** a Group Policy installation, a Datto RMM job and the one-line install, which belong to `P4.4`; a package that is signed; ARM64; a restart or a power cut in the middle; more than one user signed in.
 - **Not visible to the search:** compressed data, free space on the disk, the page file, memory, and a file made and deleted between two searches.
 - The four disposable VMs were restored to their newest clean checkpoint and passed `check-clean`. The build VM was not used.
+
+---
+
+## 12. The installer package (`P4.4b1`)
+
+Recorded 2026-12-23. The agent's own Windows Installer package ([installer/windows/msi/](../installer/windows/msi/README.md)), written with Windows' own `msi.dll`, taken through its life on lab VMs.
+
+**Answer.** One generic package for x64 installs, repairs, upgrades and removes the agent, and refuses what it must. An interrupted install or upgrade is finished by the same command. The enrollment token was found nowhere but in the two protected files.
+
+- **How it was run.** Release builds of the agent, versions `0.1.0` and `0.2.0`, each in its package. Every VM started from its clean checkpoint. [lifecycle.ps1](../installer/windows/msi/lifecycle.ps1) needs no server. The runs with a server used a lab build (`dev-ca`), two servers with different names on the development machine, and throwaway databases. Those servers and databases are deleted. The lifecycle, the whole proof, the console's removals and one power cut ran with the last build. The other three power cuts, the signing and the second server ran with builds from the same day, before the last corrections.
+
+### Without a server
+
+| Windows | Build | Windows Installer | Cases passed | Time |
+| --- | --- | --- | --- | --- |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | `5.0.19041.7940` | 55 of 55 | 435 s |
+| Windows 11 Pro `26H2` | `26300.10253` | `5.0.26100.10248` | 55 of 55 | 496 s |
+| Windows Server 2019 Standard `1809` | `17763.9625` | `5.0.17763.9623` | 55 of 55 | 422 s |
+
+The agent has 9,649,664 bytes, its package 3,141,632. Two builds of the package were the same byte for byte. `check.ps1` found nothing wrong in it and all 21 faults in broken copies, and Microsoft's 104 consistency rules gave five findings, each one meant and named in the script.
+
+The cases: 18 refusals (no server, no token, a bad server name, added or swallowed options, an input in six wrong places, a state folder made by a user, owned by a user, behind a link, or moved there from a user's profile so that it looks like ours to the letter, an input others can read or sitting in an open folder, a trust line, something that is not a token, no rollback, one user only, a made-up older product, removing and reinstalling at once); 12 installs (plain, without a server's name on a PC that still has its settings, announced, with another input path and a proxy, another host, with a restart pending, as a `LocalSystem` job, with a transform, over the unsigned scripts, by a script during a removal, killed, cancelled); 6 repairs (plain, of a damaged program, by a user, by a user who asks to remove a feature that there is not, refused with an old undo record, during a console's removal); 9 upgrades (plain, with the same version, over another program, cancelled, failed at the end, with an agent that does not start, killed in the middle and at the end, with the file held open); 10 removals and starts (plain, by feature, with the program gone, with a planted program, with the file held open, cancelled, without a mark, by `uninstall.ps1`, by the clean-up after the scripts, and a service whose folder a user has made).
+
+### With a server
+
+On Windows Server 2019 and Windows 11.
+
+| Case | Result |
+| --- | --- |
+| Install | Enrolled in under 8 seconds, input erased, event 100 |
+| Upgrade | The same device, connected again, event 101 |
+| The same package with a second server | Enrolled there as a new device |
+| Upgrade that names another server | Refused with event 119, the agent kept running |
+| Removal, online | The server records it with the Windows account that asked, mechanism `msi`. Nothing left |
+| Removal, offline | 4 seconds, event 103, nothing left. The server shows the PC as offline |
+| Removal from the console | The service, both folders and the entry in the list of programs were gone after a second |
+| The same, while a standard user's program waits to make the state folder again, with a mark and 200 files | Before the correction `LocalSystem` deleted all 200. Now they are untouched, and so is what a link names |
+| The same, while a job runs the package again and again without a token | Every run was refused, and the removal finished. Nothing left |
+| The same, with a job that brings a new token right after the click | Refused once because the removal took the input along (event 113), then installed and enrolled |
+| Removal of a script-installed agent from the console, while `install.ps1` runs again and again and a file is held open | The script was refused until the removal had finished, then installed. The new agent was still there and connected after 40 seconds |
+| Signed with a throwaway certificate (Server 2019) | The program, the package and Windows' cached copy have valid signatures. A changed package shows as broken. Windows 11 did not let the test certificate into its root store, also not as `SYSTEM`, and that was left alone |
+
+**Power cuts.** The VM was turned off at its host while the installation was held at one place.
+
+| Held | After the restart | The same command again |
+| --- | --- | --- |
+| In a first install, before the service starts | Program and settings there, no service. The input's bytes were lost, because the lab script had not forced them to the disk | Refused with event 115. Installed with a new input |
+| In an upgrade, before the service starts | New program and all settings there | Upgraded, the same device |
+| In an upgrade, while the program is missing | Service registered and stopped, no program, all settings there | Upgraded, the same device |
+| The same, on Windows 10 with the last build | As before. Windows had also lost its own copies (error 1712) and forgotten the product | Upgraded, the same device. A build before that had asked for the server's name first, which the upgrade command does not have. It no longer does when the settings are there |
+| In a removal, after the program is gone | Service registered and stopped, all settings there | Removed, and the server was told |
+
+So a PC may be without a running agent after a power cut, until the command runs again.
+
+### Where the token goes
+
+The proof of section 11 with the package itself, and a marker inside a well-formed token.
+
+| Windows | Build | Cases as expected | Controls caught | Cases with the package | Not readable |
+| --- | --- | --- | --- | --- | --- |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | 35 of 35 | 8 of 8 | 10 of 10 | none |
+| Windows 11 Pro `26H2` | `26300.10253` | 35 of 35 | 8 of 8 | 10 of 10 | none |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 35 of 35 | 8 of 8 | 10 of 10 | none |
+
+The package was installed with a named input, with the fixed place, with the installer's `Debug` policy at 7, as a `LocalSystem` job, with a window, and with the input written by `write-input.ps1` from its standard input with PowerShell's transcripts on. It was also failed, cancelled, killed and tried again, and given an input that others may read. The marker was only in the input and in the service's protected copy (`enroll.token`, and its copy in `setup-undo` while an installation runs).
+
+### What the lab found that reading had not
+
+- **A program that another process holds open would have come back.** Windows Installer left the exchange for the next restart and ran the old program. The package's check of the program's SHA-256 stopped that. But the scheduled renames stayed, also after a later upgrade had succeeded, and a restart then put the old program in place, which did not start. The agent now takes entries about its own folder out of that list (`PK-18`).
+- **An agent that ends at once kept Windows Installer busy for minutes,** because the service's restart rules brought it back each time. The package starts the service itself and gives up as soon as it has stopped (`PK-16`).
+- **Windows undoes an interrupted install at `InstallInitialize`.** Looked for before that, the old version is not found, and both versions ended up in the list of programs (`PK-17`).
+- **Setting the clock back makes Windows skip every commit action,** and `msiexec` still answers 0. A lab VM's clock jumped in the middle of a removal and left the state folder. On purpose it happened in 11 of 12 tries: each time with 3 seconds or more, and not with 1 second. The agent now erases an input that an install left behind (`PK-14`). A removal that this happens to leaves its protected folders (section 7 of the rules).
+- **`MSIRESTARTMANAGERCONTROL` works only from the Property table.** Set by an action it came too late, and Windows closed the program that held the file, and with it its own installer service.
+- **Windows refuses a silent repair by a standard user by itself** (error 1730, Windows 10 LTSC). Whether an older Windows 10 or Server does so was not tried. The package's repair takes nothing from the command line either way.
+
+- **Owner and access list do not say who made a folder.** On Windows 10, Windows 11 and Server 2019 a standard user moved `AppData\LocalLow` from their own profile to `C:\ProgramData\OwnRMM` and set our own list on it. The folder belongs to Administrators or `SYSTEM` and is protected, and the user can keep a handle to change that later. So the agent now looks for a proof that only an administrator can have written (`PK-9`).
+- **The same package run again did nothing for the service.** Windows found it installed. During a console's removal that left a PC without a service, and every later run failed. The package now asks for all of it again (`PK-13`).
+- **`REMOVE=ALL REINSTALL=ALL` in one command** installed again and ran the actions of a removal as well, which erased the identity. The package refuses it (`PK-19`).
+- **A virus scanner that has the new program open while a refused install rolls back** leaves a temporary file in the program's folder until the next restart or the next install. It was seen once, on a VM that had just been restored and was busy with updates.
+
+### Limits
+
+- **Group Policy is open.** What it does to a package was tried by itself: announcing it, a transform that holds the server, an installation as `LocalSystem` and one that a user starts (cases `install-announced`, `install-with-transform`, `install-as-a-job`). A whole domain was tried once, in two VMs that were restored afterwards. The client joined, read the policy and ran its software extension without an error, but it did not take up the package entry, which had been written into the directory by hand from [MS-GPSI]. Nothing was installed. `P4.4b2` tries it with Microsoft's policy editor.
+- **ARM64:** no lab machine. CI builds the package on GitHub's Windows 11 ARM64 runner and runs the lifecycle there. Until that has passed, nothing is known.
+- **Signing** used a throwaway certificate. The real one and SmartScreen are `P4.4c` and `P4.4`.
+- **Windows 10 22H2** was not used: another session had that VM.
+- The three disposable VMs were restored to their clean checkpoint and passed `check-clean`. The build VM kept its tools and cache.

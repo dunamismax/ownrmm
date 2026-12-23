@@ -258,9 +258,12 @@ jobs:
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       TARGET: ${{ matrix.target }}
+      # Where this runner's processor can run what it built, the agent is also packed into its installer package, and the
+      # package is taken through its whole life there (P4.4b1).
+      PACKAGE: ${{ (matrix.target == 'x86_64-pc-windows-msvc' && 'x64') || (matrix.os == 'windows-11-arm' && 'arm64') || '' }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -305,10 +308,66 @@ jobs:
           cargo clippy -p ownrmm-agent --features dev-ca,lab-install --all-targets --locked -- -D warnings
           cargo test -p ownrmm-agent --features dev-ca,lab-install --locked wu_
 
+      # The package is written with Windows' own msi.dll, twice, and both have to be the same. Then it is checked against
+      # its rules and, where the runner's Windows SDK has them, Microsoft's. It is not signed: that is P4.4c.
+      - name: Build the installer package and check it
+        if: env.PACKAGE != ''
+        shell: powershell
+        run: |
+          $exe = "target\$env:TARGET\release\ownrmm-agent.exe"
+          $version = [regex]::Match((& $exe --help)[0], '\d+\.\d+\.\d+').Value
+          New-Item -ItemType Directory -Path packages, packages\again | Out-Null
+          foreach ($to in 'packages', 'packages\again') {
+            .\installer\windows\msi\build.ps1 -Exe $exe -Architecture $env:PACKAGE -Version $version -Out "$to\ownrmm-agent-$env:PACKAGE.msi"
+          }
+          if ((Get-FileHash "packages\ownrmm-agent-$env:PACKAGE.msi").Hash -ne (Get-FileHash "packages\again\ownrmm-agent-$env:PACKAGE.msi").Hash) { throw 'Two builds of the package differ.' }
+          .\installer\windows\msi\check.ps1 -Package "packages\ownrmm-agent-$env:PACKAGE.msi" -Exe $exe -Architecture $env:PACKAGE -Version $version -SelfTest -Microsoft:($env:PACKAGE -eq 'x64')
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Upload the installer package
+        if: env.PACKAGE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ownrmm-agent-msi-${{ matrix.target }}
+          path: packages/*.msi
+          if-no-files-found: error
+          retention-days: 7
+
+      # An upgrade needs a second version: the same sources with a higher number, built after everything else and never
+      # uploaded.
+      - name: Build a newer agent and its package, for the upgrade tests
+        if: env.PACKAGE != ''
+        shell: powershell
+        run: |
+          $main = 'crates\ownrmm-agent\src\main.rs'
+          $text = [System.IO.File]::ReadAllText("$PWD\$main")
+          $newer = $text -replace 'const AGENT_VERSION: Version = Version::new\(\d+, \d+, \d+\);', 'const AGENT_VERSION: Version = Version::new(200, 0, 0);'
+          if ($newer -eq $text) { throw 'The version is not where it was.' }
+          [System.IO.File]::WriteAllText("$PWD\$main", $newer)
+          cargo build --release --locked -p ownrmm-agent --target $env:TARGET
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item "target\$env:TARGET\release\ownrmm-agent.exe" packages\newer.exe
+          .\installer\windows\msi\build.ps1 -Exe packages\newer.exe -Architecture $env:PACKAGE -Version 200.0.0 -Out packages\again\newer.msi
+
+      - name: Install, repair, upgrade, interrupt and remove the package on this runner
+        if: env.PACKAGE != ''
+        shell: powershell
+        env:
+          OWNRMM_PROOF_MACHINE: "1"
+        run: ./installer/windows/msi/lifecycle.ps1 -Package "packages\ownrmm-agent-$env:PACKAGE.msi" -Newer packages\again\newer.msi
+
+      # Last, because it turns up the runner's auditing: the search of P4.4a, with the real package.
+      - name: Prove that the package writes the enrollment token nowhere else
+        if: env.PACKAGE == 'x64'
+        shell: powershell
+        env:
+          OWNRMM_PROOF_MACHINE: "1"
+        run: ./installer/windows/provisioning-proof/prove.ps1 -Package "packages\ownrmm-agent-$env:PACKAGE.msi" -Only control-property, product-named, product-fixed, product-failed, product-killed
+
   # Where Windows Installer writes what an installation is given (P4.4a). It
   # installs small packages it builds with Windows' own msi.dll, with random
   # markers in place of tokens, and searches the runner after each. Packages
-  # that leak on purpose must be caught, and the way P4.4b hands over its input
+  # that leak on purpose must be caught, and the way P4.4b1 hands over its input
   # must leave nothing. It turns up the runner's auditing first, so it has a
   # runner of its own. Windows PowerShell 5.1, as on every supported Windows.
   installer-proof:

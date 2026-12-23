@@ -14,6 +14,8 @@ pub mod inventory;
 pub mod inventory_net_accounts;
 pub mod inventory_readiness;
 pub mod inventory_software_services;
+pub mod msi;
+pub mod own_folder;
 pub mod process;
 pub mod registry;
 pub mod remote_access;

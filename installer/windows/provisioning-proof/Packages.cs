@@ -116,6 +116,19 @@ namespace OwnRMMProof
             Msi.Check(r, "SQL " + row[0]);
         }
 
+        // A copy of a finished package that also runs one more action as LocalSystem, at one place in its script.
+        public static void AddAction(string package, string copy, string line, int at)
+        {
+            File.Copy(package, copy);
+            int db;
+            Msi.Check(Msi.MsiOpenDatabaseW(copy, new IntPtr(1), out db), "Opening the copy");
+            Package p = new Package("");
+            p.Run(db, new object[] { "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (?, ?, ?, ?)", "Hold", 3106, "TARGETDIR", line });
+            p.Run(db, new object[] { "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (?, ?, ?)", "Hold", "NOT Installed", at });
+            Msi.Check(Msi.MsiDatabaseCommit(db), "Commit");
+            Msi.MsiCloseHandle(db);
+        }
+
         // A transform that adds one property to the package.
         public void WriteTransform(string package, string transform, string property, string value)
         {
@@ -154,14 +167,14 @@ namespace OwnRMMProof
         }
 
         // Gives the marker to a program on its standard input.
-        public static int Pipe(string caseName, string program, string arguments)
+        public static int Pipe(string caseName, string program, string arguments, string text)
         {
             ProcessStartInfo p = new ProcessStartInfo(program, arguments);
             p.UseShellExecute = false;
             p.RedirectStandardInput = true;
             using (Process child = Process.Start(p))
             {
-                child.StandardInput.WriteLine(Markers.For(caseName));
+                child.StandardInput.WriteLine(Markers.Fill(caseName, text));
                 child.StandardInput.Close();
                 child.WaitForExit();
                 return child.ExitCode;
@@ -204,12 +217,12 @@ namespace OwnRMMProof
             return apiResult;
         }
 
-        // Creates the one-time input with its list set from the start, and the marker as its content.
-        public static void WriteInput(string caseName, string path, string sddl)
+        // Creates the one-time input with its list set from the start. {marker} in its text becomes the marker.
+        public static void WriteInput(string caseName, string path, string sddl, string text)
         {
             FileSecurity acl = new FileSecurity();
             acl.SetSecurityDescriptorSddlForm(sddl);
-            byte[] b = Encoding.ASCII.GetBytes(Markers.For(caseName));
+            byte[] b = Encoding.ASCII.GetBytes(Markers.Fill(caseName, text));
             using (FileStream f = new FileStream(path, FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096, FileOptions.WriteThrough, acl))
             {
                 f.Write(b, 0, b.Length);
@@ -218,7 +231,7 @@ namespace OwnRMMProof
 
         public static bool Holds(string caseName, string path)
         {
-            return File.Exists(path) && File.ReadAllText(path) == Markers.For(caseName);
+            return File.Exists(path) && File.ReadAllText(path).Contains(Markers.For(caseName));
         }
 
         // Appends the marker to a copy of a program, as a build that put a secret into its installer would.

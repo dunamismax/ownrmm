@@ -45,71 +45,56 @@ pub const STAGED_UNINSTALL_MAX_AGE_MS: u64 = 5 * 60 * 1_000;
 /// remote `agent.uninstall` (`PR-183`, `PR-185`, `PR-135`, `PR-138`, `TM-39`).
 ///
 /// Zero runtime strings are ever interpolated into this script: target PID and custody-verified paths arrive
-/// strictly through the explicit minimal Unicode environment block (`OWNRMM_CLEANUP_*`). Reparse points are
-/// refused before removal.
+/// strictly through the explicit minimal Unicode environment block (`OWNRMM_CLEANUP_*`). It deletes one
+/// program file and its empty folder and nothing else: the package removes itself, and the agent's own program clears the
+/// state folder (`PK-22`). What it cannot be sure about stays, without a service, keys or an identity.
 pub const DETACHED_CLEANUP_SCRIPT_PS1: &str = r#"#Requires -Version 5.1
 Set-StrictMode -Version Latest
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$stateDir = $env:OWNRMM_CLEANUP_STATE_DIR
+$installDir = $env:OWNRMM_CLEANUP_INSTALL_DIR
+$exePath = $env:OWNRMM_CLEANUP_EXE_PATH
 
-function Test-IsReparsePoint {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return $false }
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    if ($null -eq $item) { return $true }
-    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-}
-
-function Remove-TreeNoFollow {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -LiteralPath $Path))) { return }
-    if (Test-IsReparsePoint -Path $Path) { return }
-    foreach ($child in Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue) {
-        if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            return
-        }
-    }
-    for ($attempt = 0; $attempt -lt 25; $attempt++) {
-        try {
-            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-            if (-not (Test-Path -LiteralPath $Path)) { break }
-        } catch {}
-        Start-Sleep -Milliseconds 300
-    }
-}
-
-$rawPid = $env:OWNRMM_CLEANUP_PID
-if ($rawPid -match '^[1-9][0-9]*$') {
-    $targetPid = [int]$rawPid
+if ($env:OWNRMM_CLEANUP_PID -match '^[1-9][0-9]*$') {
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
-        if ($null -eq $proc) { break }
+    while (([DateTime]::UtcNow -lt $deadline) -and (Get-Process -Id ([int]$env:OWNRMM_CLEANUP_PID) -ErrorAction SilentlyContinue)) {
         Start-Sleep -Milliseconds 200
     }
 }
 
-$installDir = $env:OWNRMM_CLEANUP_INSTALL_DIR
-$exePath = $env:OWNRMM_CLEANUP_EXE_PATH
-$stateDir = $env:OWNRMM_CLEANUP_STATE_DIR
-
-if (-not [string]::IsNullOrWhiteSpace($installDir)) {
-    Remove-TreeNoFollow -Path $installDir
-} elseif ((-not [string]::IsNullOrWhiteSpace($exePath)) -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-    if (-not (Test-IsReparsePoint -Path $exePath)) {
-        for ($attempt = 0; $attempt -lt 25; $attempt++) {
-            try {
-                Remove-Item -LiteralPath $exePath -Force -ErrorAction Stop
-                if (-not (Test-Path -LiteralPath $exePath)) { break }
-            } catch {}
-            Start-Sleep -Milliseconds 300
-        }
+# An agent that a package installed is removed as that package, or Windows would go on listing it. The package deletes
+# everything itself, so this script deletes nothing then, whatever becomes of it. The code is the package's upgrade code.
+# 1618 means that another installation is running. One that takes this PC for a new agent takes the mark away. A package
+# always keeps its state here, so an agent with another folder is not the package's.
+$products = @()
+if ($stateDir -eq 'C:\ProgramData\OwnRMM') {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $products = @($installer.GetType().InvokeMember('RelatedProducts', 'GetProperty', $null, $installer, @('{870CF0AA-9599-4626-90F3-B62EA66927A6}')))
+}
+foreach ($code in $products) {
+    if ($code -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { continue }
+    for ($attempt = 0; ($attempt -lt 40) -and (Test-Path -LiteralPath (Join-Path $stateDir 'removal.pending')); $attempt++) {
+        $removal = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\msiexec.exe') -ArgumentList '/x', $code, '/qn', '/norestart' -Wait -PassThru
+        if ($removal.ExitCode -ne 1618) { break }
+        Start-Sleep -Seconds 15
     }
 }
+if ($products.Count -gt 0) { exit 0 }
 
-if (-not [string]::IsNullOrWhiteSpace($stateDir)) {
-    Remove-TreeNoFollow -Path $stateDir
+# The unsigned scripts installed it. Its own program clears the state folder, because standard users can reach what is
+# around that folder. It says 0 only when all of it is gone and no installation came in between, and has then given itself
+# another name, so that a program that is installed from now on is not the one that goes. This script deletes one file and
+# one empty folder, both under Program Files.
+if ([string]::IsNullOrWhiteSpace($exePath)) { exit 0 }
+& $exePath msi finish-console-removal --state-dir $stateDir
+if ($LASTEXITCODE -ne 0) { exit 0 }
+for ($attempt = 0; $attempt -lt 25; $attempt++) {
+    try { [System.IO.File]::Delete("$exePath.removed"); break } catch { Start-Sleep -Milliseconds 300 }
 }
+# Another agent on this PC runs the same program. It needs it under its own name.
+if ([System.IO.File]::Exists("$exePath.removed") -and -not [System.IO.File]::Exists($exePath)) { [System.IO.File]::Move("$exePath.removed", $exePath); exit 0 }
+if (-not [string]::IsNullOrWhiteSpace($installDir)) { [System.IO.Directory]::Delete($installDir) }
 "#;
 
 /// Classifies and sanitizes raw Windows caller token fields into a validated [`UninstallActorReport`]
