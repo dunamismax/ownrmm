@@ -459,6 +459,16 @@ impl EventLog for ServiceFileEventLog {
                     "{{\"ts_ms\":{ts},\"event\":\"patch_scan_finished\",\"trigger\":\"{trigger}\",\"result\":\"{result}\",\"source\":\"{source}\",\"hresult\":{hresult}}}\n"
                 )
             }
+            LogEvent::PatchWorkStarted { operation, updates } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"patch_work_started\",\"operation\":\"{operation}\",\"updates\":{updates}}}\n"
+            ),
+            LogEvent::PatchWorkFinished { operation, code, hresult } => {
+                let code = code.map_or_else(|| "null".to_owned(), |code| code.to_string());
+                let hresult = hresult.map_or_else(|| "null".to_owned(), |code| format!("\"0x{code:08x}\""));
+                format!(
+                    "{{\"ts_ms\":{ts},\"event\":\"patch_work_finished\",\"operation\":\"{operation}\",\"code\":{code},\"hresult\":{hresult}}}\n"
+                )
+            }
             LogEvent::PatchScanStuck => format!("{{\"ts_ms\":{ts},\"event\":\"patch_scan_stuck\"}}\n"),
             LogEvent::PatchReportDelivered { sequence, duplicate } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"patch_report_delivered\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}\n"
@@ -610,6 +620,9 @@ pub struct WindowsAgentDriver {
     inventory_worker: Option<InventoryWorker>,
     defender: super::defender::WindowsDefenderBackend,
     updates: super::wua::WuaBackend,
+    /// The slot of `lab-install.json`, and when this process first saw it.
+    #[cfg(feature = "lab-install")]
+    lab_slot: Option<(u64, u64)>,
     service_name: Option<String>,
     exe_path: Option<PathBuf>,
 }
@@ -661,6 +674,8 @@ impl WindowsAgentDriver {
             inventory_worker: None,
             defender: super::defender::WindowsDefenderBackend,
             updates: super::wua::WuaBackend::default(),
+            #[cfg(feature = "lab-install")]
+            lab_slot: None,
             service_name: None,
             exe_path: None,
         }
@@ -1085,6 +1100,21 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         Some(&mut self.updates)
+    }
+
+    /// `lab-install.json` in the agent's own state directory, which only `SYSTEM` can write.
+    #[cfg(feature = "lab-install")]
+    fn lab_patch_permission(&mut self) -> Option<ownrmm_agent_core::patch::PatchPermission> {
+        let raw = self.storage.read_file("lab-install.json", 64 * 1024).ok()?;
+        let permission = ownrmm_agent_core::patch::PatchPermission::from_lab_file(&raw)?;
+        // The window opens when this process first sees its slot, and closes.
+        let (Some(slot), now) = (permission.slot(), self.mono_clock().now_ms()) else { return Some(permission) };
+        let since = match self.lab_slot {
+            Some((id, since)) if id == slot.id => since,
+            _ => now,
+        };
+        self.lab_slot = Some((slot.id, since));
+        Some(permission.after(now.saturating_sub(since)))
     }
 
     fn poll_event_log_matches(

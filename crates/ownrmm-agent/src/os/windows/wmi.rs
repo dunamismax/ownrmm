@@ -80,9 +80,9 @@ const IID_IWSC_PRODUCT_LIST: GUID = GUID::from_u128(0x722a338c_6e8e_4e72_ac27_14
 const WSC_SECURITY_PROVIDER_ANTIVIRUS: u32 = 4;
 
 /// `CLSID_NetworkListManager` (`{DCB00C01-570F-4A9B-8D69-199FDBA5723B}`, `netlistmgr.h`).
-const CLSID_NETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
+pub(super) const CLSID_NETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
 /// `IID_INetworkListManager` (`{DCB00000-570F-4A9B-8D69-199FDBA5723B}`, `netlistmgr.h`).
-const IID_INETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb00000_570f_4a9b_8d69_199fdba5723b);
+pub(super) const IID_INETWORK_LIST_MANAGER: GUID = GUID::from_u128(0xdcb00000_570f_4a9b_8d69_199fdba5723b);
 /// `IID_INetworkConnectionCost` (`{DCB0000A-570F-4A9B-8D69-199FDBA5723B}`, `netlistmgr.h`).
 const IID_INETWORK_CONNECTION_COST: GUID = GUID::from_u128(0xdcb0000a_570f_4a9b_8d69_199fdba5723b);
 

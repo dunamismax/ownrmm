@@ -26,6 +26,7 @@ use ownrmm_proto::inventory::{
     UnloadedProfilesSummary, VolumeInfo, Windows11Checks, Windows11Readiness,
 };
 use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::patch::UpdateIdentity;
 use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle,
 };
@@ -47,7 +48,10 @@ use crate::os::{
     ProcessExit, ProcessHandle, ProcessRunner, ProcessSpec, Storage, StorageError, TempWriteHandle,
     validate_relative_dir, validate_relative_path,
 };
-use crate::patch::{PatchBackend, PatchEvent, RawEnvironment, RawScan, RawSearch};
+use crate::patch::{
+    PatchBackend, PatchEvent, RawEnvironment, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawScan,
+    RawSearch, RawWork, WorkOrder, WorkRequest,
+};
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::transport::{EnrollResult, TransportError};
@@ -1048,6 +1052,9 @@ pub struct SimulatedDriver {
     /// Simulated update interface, shared so that a test can change the machine while the loop runs. `None` where
     /// a system has none (`WU-1`).
     pub patch: Option<Box<dyn PatchBackend + Send>>,
+    /// What [`AgentDriver::lab_patch_permission`] answers.
+    #[cfg(any(test, feature = "lab-install"))]
+    pub patch_permission: Option<crate::patch::PatchPermission>,
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1151,6 +1158,8 @@ impl SimulatedDriver {
             remote_uninstall_requests: Arc::new(Mutex::new(Vec::new())),
             remote_uninstall_action: LocalUninstallAction::Initiated,
             patch: None,
+            #[cfg(any(test, feature = "lab-install"))]
+            patch_permission: None,
         }
     }
 
@@ -1285,6 +1294,33 @@ pub struct SimulatedPatchMachine {
     pub aborted: Vec<u64>,
     /// How many looks were started.
     pub looks: u64,
+    /// What a check of one revision answers (`WU-34`). A revision that is not here is not answered.
+    pub checks: BTreeMap<UpdateIdentity, RawSearch>,
+    /// What is installed.
+    pub installed: Option<RawSearch>,
+    /// The revisions that the last scan was asked to check.
+    pub checked: Vec<UpdateIdentity>,
+    /// Whether it can prepare work at all. A shipped backend cannot.
+    pub works: bool,
+    /// What it reads before work. The environment is the present one, and `found` is filled from `search` if it is
+    /// empty.
+    pub machine: RawMachine,
+    /// How work ends. `None` is a success of every update.
+    pub outcome: Option<Result<RawOperation, RawFault>>,
+    /// Whether work hangs until a test ends it with [`SimulatedPatchBackend::end_work`].
+    pub work_hangs: bool,
+    /// The work it was asked to prepare.
+    pub requests: Vec<WorkRequest>,
+    /// The work it was told to do. Nothing changes the machine but this.
+    pub orders: Vec<WorkOrder>,
+    /// The operations that were prepared and given up.
+    pub stood_down: Vec<u64>,
+    /// The thread is gone. It says so once.
+    pub died: bool,
+    /// Looks hang.
+    pub looks_hang: bool,
+    /// Preparing fails with this error.
+    pub prepare_fails: Option<u32>,
     events: VecDeque<PatchEvent>,
 }
 
@@ -1302,15 +1338,42 @@ impl SimulatedPatchBackend {
         self.with(|machine| {
             let environment = machine.environment.clone();
             let search = machine.search.clone().unwrap_or(Err(None));
-            let raw = RawScan { number, before: environment.clone(), after: environment, search };
+            let wanted = std::mem::take(&mut machine.checked);
+            let checks =
+                wanted.iter().filter_map(|id| Some((id.clone(), machine.checks.get(id)?.clone()))).collect::<Vec<_>>();
+            machine.checked = wanted;
+            let installed = machine.installed.clone();
+            let raw = RawScan { number, before: environment.clone(), after: environment, search, checks, installed };
             machine.events.push_back(PatchEvent::Scan(Box::new(raw)));
         });
     }
 }
 
+impl SimulatedPatchBackend {
+    /// Ends the work of the last order with what the machine answers now, however late.
+    pub fn end_work(&self) {
+        self.with(|machine| {
+            let Some(order) = machine.orders.last() else { return };
+            let good = RawItem { code: Some(2), hresult: Some(0), restart_required: Some(false) };
+            let items = vec![good; order.updates.len()];
+            let worked = RawOperation { code: Some(2), restart_required: Some(false), items };
+            let result = machine.outcome.clone().unwrap_or(Ok(worked));
+            let environment = machine.environment.clone();
+            let raw = RawWork { number: order.number, result, licences_accepted: true, environment };
+            machine.events.push_back(PatchEvent::Worked(Box::new(raw)));
+        });
+    }
+
+    /// Hands over an event of a test's own.
+    pub fn push(&self, event: PatchEvent) {
+        self.with(|machine| machine.events.push_back(event));
+    }
+}
+
 impl PatchBackend for SimulatedPatchBackend {
-    fn start_scan(&mut self, number: u64) -> bool {
+    fn start_scan(&mut self, number: u64, checks: Vec<UpdateIdentity>) -> bool {
         let hangs = self.with(|machine| {
+            machine.checked = checks;
             machine.started.push(number);
             machine.hangs
         });
@@ -1324,12 +1387,63 @@ impl PatchBackend for SimulatedPatchBackend {
         self.with(|machine| machine.aborted.push(number));
     }
 
-    fn start_look(&mut self) -> bool {
+    fn start_look(&mut self, busy: bool) -> bool {
         self.with(|machine| {
             machine.looks += 1;
-            machine.events.push_back(PatchEvent::Look(Box::new(machine.environment.clone())));
+            if machine.looks_hang {
+                return;
+            }
+            let busy = if busy { machine.machine.busy } else { None };
+            let environment = RawEnvironment { busy, ..machine.environment.clone() };
+            machine.events.push_back(PatchEvent::Look(Box::new(environment)));
         });
         true
+    }
+
+    fn start_work(&mut self, request: WorkRequest) -> bool {
+        self.with(|machine| {
+            if !machine.works {
+                return false;
+            }
+            let mut ready = RawMachine { environment: machine.environment.clone(), ..machine.machine.clone() };
+            if ready.found.is_empty() {
+                let offered = machine.search.clone().and_then(Result::ok).unwrap_or_default();
+                for wanted in &request.updates {
+                    let mut found = offered.clone();
+                    found.updates.retain(|update| {
+                        update.update_id.as_deref().map(str::to_ascii_lowercase).as_deref()
+                            == Some(wanted.update_id().as_str())
+                            && update.revision == i32::try_from(wanted.revision()).ok()
+                    });
+                    found.returned = u32::try_from(found.updates.len()).unwrap_or(u32::MAX);
+                    ready.found.push(found);
+                }
+            }
+            let ready = machine.prepare_fails.map_or(Ok(ready), |error| Err(Some(error)));
+            let ready = RawReady { number: request.number, machine: ready };
+            machine.events.push_back(PatchEvent::Ready(Box::new(ready)));
+            machine.requests.push(request);
+            true
+        })
+    }
+
+    fn go_on(&mut self, order: WorkOrder) -> bool {
+        let hangs = self.with(|machine| {
+            machine.orders.push(order);
+            machine.work_hangs
+        });
+        if !hangs {
+            self.end_work();
+        }
+        true
+    }
+
+    fn stand_down(&mut self, number: u64) {
+        self.with(|machine| machine.stood_down.push(number));
+    }
+
+    fn thread_died(&mut self) -> bool {
+        self.with(|machine| std::mem::take(&mut machine.died))
     }
 
     fn poll(&mut self) -> Option<PatchEvent> {
@@ -1529,6 +1643,11 @@ impl AgentDriver for SimulatedDriver {
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         self.patch.as_mut().map(|backend| &mut **backend as &mut dyn PatchBackend)
+    }
+
+    #[cfg(any(test, feature = "lab-install"))]
+    fn lab_patch_permission(&mut self) -> Option<crate::patch::PatchPermission> {
+        self.patch_permission.clone()
     }
 
     fn observe_running_processes(&self) -> ObservedProcesses {

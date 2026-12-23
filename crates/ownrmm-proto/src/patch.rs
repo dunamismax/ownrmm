@@ -415,12 +415,16 @@ impl OutcomeState {
         matches!(self, Self::Verified)
     }
 
-    /// The outcome of one update of a download, from its own result (`WU-32`, `WU-33`).
+    /// The outcome of one update of a download, from its own result (`WU-32`, `WU-33`). It is always final: a
+    /// download that did not end as downloaded is simply made again. `cancelled` is true if the agent itself
+    /// asked for the download to stop.
     #[must_use]
-    pub const fn of_download(own_code: Option<i32>) -> Self {
+    pub const fn of_download(own_code: Option<i32>, cancelled: bool) -> Self {
         match Self::of_item(own_code) {
             Self::InstalledUnverified => Self::Downloaded,
-            other => other,
+            Self::NotStarted => Self::NotStarted,
+            _ if cancelled => Self::NotStarted,
+            _ => Self::Failed,
         }
     }
 
@@ -428,12 +432,16 @@ impl OutcomeState {
     ///
     /// `own_code` is the update's own result, `None` if it could not be read. The result of the whole
     /// operation is not a parameter, because it must not improve an update's own. A restart is required if
-    /// either the update or the operation says so.
+    /// either the update or the operation says so. If neither does and one of them could not be read, nobody
+    /// knows.
     #[must_use]
-    pub const fn of_install(own_code: Option<i32>, own_restart: bool, operation_restart: bool) -> Self {
-        match Self::of_item(own_code) {
-            Self::InstalledUnverified if own_restart || operation_restart => Self::RestartPending,
-            other => other,
+    pub const fn of_install(own_code: Option<i32>, own_restart: Option<bool>, operation_restart: Option<bool>) -> Self {
+        match (Self::of_item(own_code), own_restart, operation_restart) {
+            (Self::InstalledUnverified, Some(true), _) | (Self::InstalledUnverified, _, Some(true)) => {
+                Self::RestartPending
+            }
+            (Self::InstalledUnverified, None, _) | (Self::InstalledUnverified, _, None) => Self::Unknown,
+            (other, ..) => other,
         }
     }
 
@@ -466,8 +474,14 @@ impl OutcomeState {
     /// that waits for a restart waits until [`OutcomeState::after_boot`].
     #[must_use]
     pub const fn after_search(self, search: &VerifyingSearch) -> Self {
-        if !self.is_open() || matches!(self, Self::RestartPending) || !search.complete || !search.began_after_outcome {
+        if !self.is_open() || matches!(self, Self::RestartPending) || !search.began_after_outcome {
             return self;
+        }
+        match search.quality {
+            SearchQuality::Clean => {}
+            // Every search says this on a machine that waits for a restart, so it cannot hide that very fact.
+            SearchQuality::RestartWarning if matches!(search.finding, SearchFinding::RestartRequired) => {}
+            SearchQuality::RestartWarning | SearchQuality::Unusable => return self,
         }
         match search.finding {
             SearchFinding::RestartRequired => Self::RestartPending,
@@ -497,11 +511,39 @@ pub enum SearchFinding {
     Nothing,
 }
 
+/// How far a verifying search can be believed (`WU-34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchQuality {
+    /// It ended `succeeded`, with no warning.
+    Clean,
+    /// Its result code was 2 and its only warning was [`WARNING_RESTART_REQUIRED`]. It can show that an update
+    /// waits for a restart, and nothing else.
+    RestartWarning,
+    /// Anything else.
+    Unusable,
+}
+
+impl SearchQuality {
+    /// The quality of a search with this result code and these warnings, `None` if they could not be read.
+    #[must_use]
+    pub fn of(code: i32, warnings: Option<&[u32]>) -> Self {
+        match (OperationResultCode::from_code(code), warnings) {
+            (Some(OperationResultCode::Succeeded), Some([])) => Self::Clean,
+            (Some(OperationResultCode::Succeeded), Some(warnings))
+                if warnings.iter().all(|warning| *warning == WARNING_RESTART_REQUIRED) =>
+            {
+                Self::RestartWarning
+            }
+            _ => Self::Unusable,
+        }
+    }
+}
+
 /// A search that may settle an open outcome (`WU-34`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifyingSearch {
-    /// Whether it ended `succeeded`, with no warning.
-    pub complete: bool,
+    /// How it ended.
+    pub quality: SearchQuality,
     /// Whether it began after the outcome was recorded.
     pub began_after_outcome: bool,
     /// How many such searches in a row had already found nothing.
@@ -548,6 +590,8 @@ pub enum WorkerState {
     Aborting,
     /// The operation neither ended nor stopped.
     Stuck,
+    /// An install that an earlier process of the agent started may still run (`WU-31`).
+    Inherited,
     /// What the machine now has is not known.
     RescanRequired,
 }
@@ -602,13 +646,23 @@ enum Phase {
     Stuck,
 }
 
+/// An install of an earlier process (`WU-31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Inherited {
+    until_ms: u64,
+    stuck: bool,
+}
+
 /// The state of the one worker that calls the Windows Update Agent (`WU-26` to `WU-31`).
 ///
-/// Times are readings of one clock that never goes backward. Nothing here starts an operation: a late
+/// Times are readings of a clock that never goes backward, and each operation is timed by one clock from its
+/// start to its end: an install by one that stops while the machine sleeps, everything else by one that does not
+/// (`WU-27`). [`Worker::current_kind`] tells the caller which. Nothing here starts an operation: a late
 /// completion only changes what the next call to [`Worker::start`] answers (`WU-30`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worker {
     current: Option<Current>,
+    inherited: Option<Inherited>,
     doubt: bool,
     last_number: u64,
 }
@@ -624,7 +678,73 @@ impl Worker {
     /// always begins in doubt and scans first (`WU-31`).
     #[must_use]
     pub const fn new() -> Self {
-        Self { current: None, doubt: true, last_number: 0 }
+        Self { current: None, inherited: None, doubt: true, last_number: 0 }
+    }
+
+    /// A worker in a process that finds the intent of an install without a result, written in the present boot
+    /// (`WU-31`). Windows may still work on it, and does not always say so, so nothing but a scan starts until
+    /// [`Worker::inherited_ended`]. `now_ms` is the clock of an install.
+    #[must_use]
+    pub const fn inheriting(now_ms: u64) -> Self {
+        let inherited = Inherited { until_ms: now_ms.saturating_add(INSTALL_LIMIT_MS), stuck: false };
+        Self { current: None, inherited: Some(inherited), doubt: true, last_number: 0 }
+    }
+
+    /// An install of this process is out of its sight and may still run, because the thread that waited for it is gone
+    /// (`WU-31`). From now on it is treated like one of an earlier process.
+    pub const fn inherit(&mut self, now_ms: u64) {
+        let until_ms = now_ms.saturating_add(INSTALL_LIMIT_MS);
+        self.inherited = Some(Inherited { until_ms, stuck: false });
+        self.doubt = true;
+    }
+
+    /// Whether such an install still holds the machine (`WU-39`), whatever a scan beside it does. It gives the machine
+    /// up once its limit has passed, even if nobody could look at it.
+    #[must_use]
+    pub const fn inherited_holds(&self, now_ms: u64) -> bool {
+        match self.inherited {
+            Some(inherited) => !inherited.stuck && now_ms < inherited.until_ms,
+            None => false,
+        }
+    }
+
+    /// Whether an install of an earlier process may still run.
+    #[must_use]
+    pub const fn is_inheriting(&self) -> bool {
+        self.inherited.is_some()
+    }
+
+    /// Windows no longer works on the install of an earlier process, or the machine has booted since. What that
+    /// install left behind is in doubt.
+    pub const fn inherited_ended(&mut self) {
+        if self.inherited.take().is_some() {
+            self.doubt = true;
+        }
+    }
+
+    /// Looks at the install of an earlier process (`WU-31`). `now_ms` is the clock of an install, and `busy` is what
+    /// Windows says of itself. "Not busy" ends the wait only once the limit has passed, because Windows 11 says it
+    /// in the middle of an install too.
+    pub const fn look_at_inherited(&mut self, now_ms: u64, busy: Option<bool>) -> WorkerAction {
+        let Some(inherited) = self.inherited else { return WorkerAction::Nothing };
+        if now_ms < inherited.until_ms {
+            return WorkerAction::Nothing;
+        }
+        if matches!(busy, Some(false)) {
+            self.inherited_ended();
+            return WorkerAction::Nothing;
+        }
+        self.inherited = Some(Inherited { stuck: true, ..inherited });
+        if inherited.stuck { WorkerAction::Nothing } else { WorkerAction::ReportStuck }
+    }
+
+    /// What the operation that has not ended does, if there is one.
+    #[must_use]
+    pub const fn current_kind(&self) -> Option<OperationKind> {
+        match self.current {
+            Some(current) => Some(current.kind),
+            None => None,
+        }
     }
 
     /// The state.
@@ -634,6 +754,8 @@ impl Worker {
             Some(Current { phase: Phase::Running { .. }, .. }) => WorkerState::Running,
             Some(Current { phase: Phase::Aborting { .. }, .. }) => WorkerState::Aborting,
             Some(Current { phase: Phase::Stuck, .. }) => WorkerState::Stuck,
+            None if matches!(self.inherited, Some(Inherited { stuck: true, .. })) => WorkerState::Stuck,
+            None if self.inherited.is_some() => WorkerState::Inherited,
             None if self.doubt => WorkerState::RescanRequired,
             None => WorkerState::Idle,
         }
@@ -655,6 +777,9 @@ impl Worker {
     /// A [`StartRefusal`] if an operation has not ended, or if only a scan may start.
     pub fn start(&mut self, kind: OperationKind, now_ms: u64) -> Result<u64, StartRefusal> {
         if self.current.is_some() {
+            return Err(StartRefusal::Busy);
+        }
+        if self.inherited.is_some() && kind != OperationKind::Scan {
             return Err(StartRefusal::Busy);
         }
         if self.doubt && kind != OperationKind::Scan {
@@ -870,6 +995,16 @@ names! {
         RestartFirst = "restart_first",
         /// The connection costs money.
         Metered = "metered",
+        /// The intent could not be stored (`WU-38`).
+        Journal = "journal",
+        /// The boot could not be named (`WU-114`).
+        BootUnknown = "boot_unknown",
+        /// A script runs (`WU-39`).
+        ScriptRunning = "script_running",
+        /// Its content has to be downloaded first (`WU-41`).
+        NotDownloaded = "not_downloaded",
+        /// Somebody paused updates in Settings (`Q-126`).
+        Paused = "paused",
     }
 }
 
@@ -1605,7 +1740,12 @@ fn write_update(update: &OfferedUpdate) -> Result<Value, DecodeError> {
     Ok(out.done())
 }
 
-fn read_outcome(value: Value) -> Result<PatchOutcome, DecodeError> {
+/// Reads one outcome, from a report or from the agent's own journal (`WU-116`).
+///
+/// # Errors
+///
+/// [`DecodeError`] if a known member is missing, malformed or over its bound.
+pub fn read_outcome(value: Value) -> Result<PatchOutcome, DecodeError> {
     let mut members = Members::read(value)?;
     Ok(PatchOutcome {
         outcome_id: members.id("outcome_id")?,
@@ -1619,7 +1759,12 @@ fn read_outcome(value: Value) -> Result<PatchOutcome, DecodeError> {
     })
 }
 
-fn write_outcome(outcome: &PatchOutcome) -> Result<Value, DecodeError> {
+/// Writes one outcome, for a report or for the agent's own journal (`WU-116`).
+///
+/// # Errors
+///
+/// [`DecodeError::Invalid`] if a number is out of its range.
+pub fn write_outcome(outcome: &PatchOutcome) -> Result<Value, DecodeError> {
     let mut out = Writer::default();
     out.str("outcome_id", outcome.outcome_id.as_str());
     out.str("operation", outcome.operation.as_str());

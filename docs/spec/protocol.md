@@ -1385,7 +1385,7 @@ Done inside the authoring session's run by a fresh-context reader (`Q-87`) acros
 
 ## Patch reports · 2026-12-22 (`P3.1a`)
 
-Paired with [patching.md](patching.md) (`WU-1` to `WU-114`), which says what every value means and when it is sent. No frame of version 1 changes. The feature `patch.v1` adds one report and its acknowledgment. The types and their readers are in `ownrmm_proto::patch`. The two frames joined `AgentFrame` and `ServerFrame` in `P3.1b`, the step that first sends one.
+Paired with [patching.md](patching.md) (`WU-1` to `WU-118`), which says what every value means and when it is sent. No frame of version 1 changes. The feature `patch.v1` adds one report and its acknowledgment. The types and their readers are in `ownrmm_proto::patch`. The two frames joined `AgentFrame` and `ServerFrame` in `P3.1b`, the step that first sends one.
 
 - **PR-191.** *Feature `patch.v1` (`PR-122`, `PR-149`).*
   1. Both peers announce `patch.v1` when they support it. It depends on no other feature.
@@ -1405,7 +1405,7 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-114`), which says what eve
   | `manager` | `none`, `source_only`, `elsewhere` or `unknown` (`WU-14`) |
   | `source` | where updates come from now (`WU-98`), in the form below |
   | `automatic_updates` | `held` while the values of `WU-16` are in place, otherwise `left` |
-  | `blocked` | optional: the check of `WU-41` or `WU-45` that stops the next eligible update: `rescan_required`, `clock_uncertain`, `no_window`, `busy`, `restart_first` or `metered` |
+  | `blocked` | optional: the check of `WU-41` or `WU-45` that stops the next eligible update: `rescan_required`, `clock_uncertain`, `no_window`, `busy`, `restart_first`, `metered`, `journal`, `boot_unknown`, `script_running`, `not_downloaded` or `paused` |
   | `unknown_settings` | at most 32 names of settings that `WU-54` treats as unknown, ascending, none twice, each a lowercase letter and then at most 63 lowercase letters, digits and underscores. The agent leaves out a name that does not fit and keeps the first 32, so that the report is never lost for it |
   | `attempt` | optional: the latest scan attempt |
   | `snapshot` | optional: the snapshot of `WU-21` |
@@ -1441,6 +1441,8 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-114`), which says what eve
 
   *`restart`:* `state`, one of `none`, `unknown` (it could not be read), `pending`, `noticing`, `snoozed` and `restarting`; and, only when it is neither `none` nor `unknown`, a required `cause` (`ownrmm`, `operator` or `other`), a required `since` (a moment), an optional `until_ms` (the end of the notice or the snooze, and only while `noticing` or `snoozed`), `snoozes_used` (0 to 20, absent for 0) and an optional `problem` (`session_away`, `notice_failed`, `restart_not_observed`, `restart_refused` or `still_required`). With the cause `other` the state is `pending`.
 
+  *A new name.* The reader refuses a report with a name it does not know, so a name added to any list of this rule after the first release that reports needs a feature of its own (`PR-149`). The last five of `blocked` were added by `P3.1c`, before any.
+
   *What is not checked.* No order is required between two moments. A device's wall clock can move back between them, and refusing the report would lose what it says.
 
   *A snapshot that is sent again* has the same `observed` and `source`. The server then keeps its first receipt (`WU-25`) and takes the newer `decision`, `eligible_at_ms` and `attention` of each update.
@@ -1448,7 +1450,7 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-114`), which says what eve
 - **PR-193.** *`patch.report_ack` (server to agent, `re` required and set to the report's `seq`).* It has the members of `policy.report_ack` (`PR-174`) without `family`: `report_id`, `sequence`, `status`, `accepted_sequence`, `accepted_report_id` and `reason`, present under the same conditions. The reasons are `archived_tenant` and `invalid_report`.
   1. The order of processing, inside one tenant's transaction, is that of `PR-174`: archived tenant, revoked device, new, duplicate, stale. Everything the report changes is stored in that transaction or not at all. `MT-158` says what is stored.
   2. `accepted` or `duplicate` confirms every outcome in the state in which that report carried it, and the agent may then drop those that were final in it. One whose state changed after the report was made stays unconfirmed. An outcome is stored once for each `outcome_id`. A later report may change its state. One that names another operation, update or revision for a stored `outcome_id` changes nothing of that outcome, and the rest of the report is stored (`MT-158`). One that names another state for an outcome already stored as `verified` is still accepted, and that outcome is left as it is.
-  3. An agent treats `stale` and `rejected` as `PR-174`, items 5 and 6, say.
+  3. An agent treats `stale` and `rejected` as `PR-174`, items 5 and 6, say. Neither confirms an outcome, and nor does an `error`. After `invalid_report` for a report with outcomes, the next one carries none. If that is accepted, one of the outcomes was at fault: the following reports carry one outcome each, and one that is refused alone is dropped. If it is refused too, the outcomes were not at fault, and the agent keeps them for its next change. Otherwise one outcome that the database refuses would keep every later report out.
   4. The server never orders reports by their times (`PR-176`).
   5. A device whose agent was removed is answered `error` with `not_allowed`, as `PR-186` says, and nothing is stored. A report that the database refuses for what it holds is `rejected` with `invalid_report`. Only a failure that can pass, such as a lost connection to the database, closes the channel with `1001`: a report that fails every time would otherwise keep a device offline.
 

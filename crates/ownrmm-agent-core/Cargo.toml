@@ -12,6 +12,9 @@ publish.workspace = true
 # Allows tests and lab builds to pass a development certificate authority root
 # explicitly (PR-3). No release build enables it.
 dev-ca = []
+# Lets a lab build make a permission to download and install updates by hand (`WU-4`, `P3.1c`). No release
+# build enables it, and without it nothing can: scripts/ci-agent-build.sh reads the finished program for it.
+lab-install = []
 
 [dependencies]
 ownrmm-proto.workspace = true

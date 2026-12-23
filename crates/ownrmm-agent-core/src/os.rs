@@ -747,6 +747,22 @@ pub enum LogEvent {
         /// The error or the warning, as Windows gave it.
         hresult: Option<u32>,
     },
+    /// A download or an install was started (`WU-38`). Names no update.
+    PatchWorkStarted {
+        /// `download` or `install`.
+        operation: &'static str,
+        /// How many updates.
+        updates: u32,
+    },
+    /// A download or an install ended (`WU-33`). Names no update.
+    PatchWorkFinished {
+        /// `download` or `install`.
+        operation: &'static str,
+        /// The result code of all of it.
+        code: Option<i32>,
+        /// The first error, as Windows gave it.
+        hresult: Option<u32>,
+    },
     /// A scan neither ended nor stopped when it was cancelled (`WU-28`).
     PatchScanStuck,
     /// The server confirmed a `patch.report` (`PR-193`).
@@ -979,6 +995,13 @@ pub trait AgentDriver: fmt::Debug {
     /// The operating system's update interface (`P3.1b`). `None` where there is none, and then nothing is
     /// scanned and nothing reported (`WU-1`).
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
+        None
+    }
+
+    /// What a person at a lab machine allows by hand, in a build made for that (`WU-4`, `P3.1c`). A shipped agent
+    /// does not have this function.
+    #[cfg(any(test, feature = "lab-install"))]
+    fn lab_patch_permission(&mut self) -> Option<crate::patch::PatchPermission> {
         None
     }
 

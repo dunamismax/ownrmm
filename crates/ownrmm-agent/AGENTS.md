@@ -80,6 +80,22 @@ Older checkpoints do not have the setting, and neither does the build VM's recov
 
 If a VM is off the tailnet but running, look for its address on the host's virtual switch (`Get-VMNetworkAdapter`) and connect with `ssh -J <hyperv-alias>`, checking the host key under the VM's known name (`HostKeyAlias`). Running step 1 there brings a stranded VM back without a Windows sign-in. This works only where the VM's firewall accepts SSH on that network. Otherwise restore a disposable VM's checkpoint, and ask the owner to sign in on the build VM. After a restore the guest's clock can show the checkpoint's date for a few seconds, so wait for it before trusting a timestamp or a TLS check.
 
+#### Install updates on a lab VM (`WU-4`)
+
+No agent that ships can download or install an update before `P3.2a` reads the policy: the calls are not in the program, and `scripts/agent-cannot-install.sh` proves it for each build in CI. A lab build has them:
+
+```sh
+cargo build --release --locked -p ownrmm-agent --features dev-ca,lab-install
+```
+
+It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-install.json` names, by identity, under every check of `WU-41`, and it never restarts the machine. Get the identities from `ownrmm-agent observe-updates`:
+
+```json
+{"updates": [["<UpdateID>", 200]], "slot": 1, "window_minutes": 240, "accept_licences": false, "minimum_free_mb": 10240}
+```
+
+Without `window_minutes` it only downloads. A revision is tried once in each `slot`, so a new number means a new window. The file needs the same protected DACL as the agent's own files, or the agent refuses to read it: copy the ACL of `patch_state.cache` with `Set-Acl`. Never use such a build on a machine that is not a disposable lab VM, and never on the build VM.
+
 ## Agent invariants
 
 - **One codebase.** No fork per Windows version and no `cfg` for one: the agent finds out what the machine can do at run time and reports it (D-9).
@@ -118,4 +134,7 @@ If a VM is off the tailnet but running, look for its address on the host's virtu
 - **Never combine `CREATE_NO_WINDOW` with `DETACHED_PROCESS` when launching `powershell.exe`:** Windows ignores `CREATE_NO_WINDOW` when `DETACHED_PROCESS` is set, and Windows PowerShell 5.1's ConsoleHost exits `0` immediately without executing `-File`. Use `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT` (`P2.6f`).
 - **Windows Update keeps the policy it last read.** A registry value written under `Policies\Microsoft\Windows\WindowsUpdate` changes nothing for the next search until Windows reads it again. A lab test that sets a WSUS policy restarts `wuauserv` first, or it tests the old source. The agent never does that (`P3.1b`, `WU-13`).
 - **`Microsoft.Update.SystemInfo` answers `E_ACCESSDENIED` over SSH,** whose logon is a network logon, also for an administrator. Run update probes as `SYSTEM` through a one-shot scheduled task, which is how the agent runs too (`P3.1b`).
-- **A lab copy with short intervals** is built by changing `PatchTiming::default` in the sources sent to the build VM, never in the repository. `ownrmm-agent observe-updates` scans once and prints the report, without a server (`P3.1b`).
+- **To have an update offered again in the lab, remove the .NET cumulative update and restart:** `dism /online /remove-package /packagename:Package_for_DotNetRollup~...`. It takes seconds and is installed again in under 20. Removing the cumulative update of Windows itself on Windows 10 21H2 and Server 2019 also left the OpenSSH server not running, and only a restored checkpoint brought the VM back. On Windows 11 it worked (`P3.1c`).
+- **A connection is made metered by hand** with `UserCost` = 2 (`REG_DWORD`) under `HKLM\SOFTWARE\Microsoft\DusmSvc\Profiles\{adapter}\*`, and it counts only after a restart (`P3.1c`).
+- **Windows' own `IsDownloaded`, result and warning can each mislead** (`WU-20`, `WU-33`, `WU-118`). Test what happens after them, not what they say (`P3.1c`).
+- **A lab copy with short intervals** is built by changing `PatchTiming::default` (and `REST_MS` in `patch/work.rs`) in the sources sent to the build VM, never in the repository. `ownrmm-agent observe-updates` scans once and prints the report, without a server (`P3.1b`).

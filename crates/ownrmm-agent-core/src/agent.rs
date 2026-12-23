@@ -50,7 +50,7 @@ use crate::inventory::{
 };
 use crate::jobs::JobEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
-use crate::patch::{PatchEngine, PatchSessionCtx, PatchTiming};
+use crate::patch::{PatchEngine, PatchInputs, PatchPermission, PatchSessionCtx, PatchTiming};
 use crate::policy_engine::{
     DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS, PolicyEnforcementEngine, PolicySessionCtx,
 };
@@ -584,6 +584,10 @@ pub trait JobOfferHandler: fmt::Debug {
     fn is_busy_for_update(&self) -> bool {
         self.jobs_running() > 0
     }
+
+    /// Whether to ask for no new start for now, because an update is being installed (`WU-39`). A job that waits
+    /// keeps its expiry.
+    fn hold_starts(&mut self, _held: bool) {}
 }
 
 /// Safe default job handler used before `P1.5d` attaches the durable journal and start-grant engine.
@@ -802,6 +806,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             config.enforce_interval_ms,
             report.policy_corrupt,
         );
+        let patch_engine = PatchEngine::open(driver);
+        // `WU-31`: an install of an earlier process may still run, and no script starts beside it.
+        job_handler.hold_starts(patch_engine.holds_machine());
         Ok(Self {
             config,
             store,
@@ -812,7 +819,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             policy_engine,
             event_log_engine: EventLogEngine::new(),
             remote_access_engine: RemoteAccessEngine::new(),
-            patch_engine: PatchEngine::open(driver),
+            patch_engine,
             pending_remote_uninstall: None,
             next_connection_id: 1,
         })
@@ -896,7 +903,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     fn tick_patch(&mut self, driver: &mut dyn AgentDriver) {
         if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. }) {
             let now = driver.mono_clock().now_ms();
-            self.patch_engine.tick(driver, &self.time_estimator, &self.config.patch, now);
+            // `WU-4`: no policy allows anything yet, so outside a lab build this is always `None`.
+            let permission = PatchPermission::from_policy(self.store.policy());
+            #[cfg(any(test, feature = "lab-install"))]
+            let permission = permission.or_else(|| driver.lab_patch_permission());
+            // A remote uninstall that waits goes before the next install, as a script does (`WU-39`).
+            let machine_in_use = self.job_handler.is_busy_for_update() || self.pending_remote_uninstall.is_some();
+            let inputs = PatchInputs { permission: permission.as_ref(), machine_in_use };
+            self.patch_engine.tick(driver, &self.time_estimator, &self.config.patch, inputs, now);
+            // `WU-39`: one operation that changes the machine at a time.
+            self.job_handler.hold_starts(self.patch_engine.holds_machine());
         }
     }
 
@@ -966,7 +982,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.policy_engine.reset(mono_now);
         self.event_log_engine.reset();
         self.remote_access_engine.reset();
-        self.patch_engine.reset(driver.storage());
+        self.patch_engine.reset(driver);
         self.pending_remote_uninstall = None;
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
@@ -1313,7 +1329,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     self.policy_engine.reset(mono_now);
                     self.event_log_engine.reset();
                     self.remote_access_engine.reset();
-                    self.patch_engine.reset(driver.storage());
+                    self.patch_engine.reset(driver);
                     self.pending_remote_uninstall = None;
                 }
                 driver.erase_enrollment_token();
@@ -1578,7 +1594,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // PR-184, PR-185.7, PR-186.3: if an earlier remote `agent.uninstall` report lost its
         // `agent.uninstall_ack` in transit, immediately retry with the exact same `report_id` BEFORE sending
         // heartbeats/jobs/inventory (since an already-removed device only accepts `agent.uninstall_report`).
+        // `WU-39`: while an update is being installed it waits, here and below.
+        let mut uninstall_waits =
+            has_uninstall && self.patch_engine.holds_machine() && self.pending_remote_uninstall.is_some();
         if has_uninstall
+            && !uninstall_waits
             && let Some(pending) = self.pending_remote_uninstall.clone()
             && let Some(outcome) = self.execute_remote_uninstall_report(
                 driver,
@@ -1855,6 +1875,22 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             // Scan for updates on schedule and send what changed (`WU-18`, `WU-98`, `PR-191` to `PR-193`).
             self.tick_patch(driver);
+            if uninstall_waits && !self.patch_engine.holds_machine() {
+                uninstall_waits = false;
+                if let Some(pending) = self.pending_remote_uninstall.clone()
+                    && let Some(outcome) = self.execute_remote_uninstall_report(
+                        driver,
+                        opened.session.as_mut(),
+                        &opened.effective_limits,
+                        &mut send_seq,
+                        &mut recv_seq,
+                        pending.request_id,
+                        pending.report_id,
+                    )
+                {
+                    return outcome;
+                }
+            }
             {
                 let mut patch_ctx = PatchSessionCtx {
                     driver,
@@ -2159,6 +2195,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     request_id: cmd.request_id.clone(),
                                     report_id: report_id.clone(),
                                 });
+                                if self.patch_engine.holds_machine() {
+                                    uninstall_waits = true;
+                                    continue;
+                                }
                                 if let Some(outcome) = self.execute_remote_uninstall_report(
                                     driver,
                                     opened.session.as_mut(),

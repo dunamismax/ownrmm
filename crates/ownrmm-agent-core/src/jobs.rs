@@ -189,6 +189,8 @@ pub struct JobEngine {
     /// Final unacknowledged journal results that were not in `results.spool` and have already been sent on
     /// the current connection (cleared on session end so they retry on reconnect).
     unspooled_sent: BTreeSet<Id>,
+    /// An update is being installed: nothing new starts (`WU-39`).
+    held: bool,
 }
 
 impl JobEngine {
@@ -652,7 +654,8 @@ impl JobEngine {
         //    connection without `job.start-grant`.
         self.expire_unstarted_jobs(ctx, server_now_ms)?;
 
-        if !ctx.has_start_grant {
+        // `WU-39`: no script starts while an update is being installed. The jobs wait and may expire.
+        if !ctx.has_start_grant || self.held {
             return Ok(());
         }
 
@@ -994,6 +997,13 @@ impl JobOfferHandler for JobEngine {
             // PR-153 item 5 & 7: a frame failing the first check changes nothing (does not unbind!).
             return Ok(());
         }
+        if self.held {
+            // `WU-39`: an update is being installed. The attempt keeps its nonce and asks again afterwards.
+            if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
+                attempt.binding = None;
+            }
+            return Ok(());
+        }
 
         // PR-144 item 4: verify parameter file & script file integrity before committing `running`.
         let params = match read_and_verify_job_inputs(ctx.driver.storage(), &entry_snapshot) {
@@ -1332,6 +1342,10 @@ impl JobOfferHandler for JobEngine {
         // PR-130, PR-153 item 1: a job with an attempt counts as running for PR-130 so no update installs
         // between a grant and its process.
         !self.running.is_empty() || self.active_attempt_count() > 0
+    }
+
+    fn hold_starts(&mut self, held: bool) {
+        self.held = held;
     }
 }
 

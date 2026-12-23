@@ -67,7 +67,7 @@ fn make_welcome(server_time_ms: u64, interval_s: u32, with_start_grant: bool) ->
     }
 }
 
-fn make_offer(job_id: Id, created_ms: u64, expires_ms: u64) -> FullOffer {
+pub(super) fn make_offer(job_id: Id, created_ms: u64, expires_ms: u64) -> FullOffer {
     FullOffer {
         job_id,
         created_ms,

@@ -3224,7 +3224,7 @@ fn wu_13_wu_14_a_look_reads_the_services_the_policy_and_the_restart_and_never_bl
     let mut backend = super::wua::WuaBackend::default();
     assert_eq!(backend.poll(), None, "nothing was asked");
     let begun = std::time::Instant::now();
-    assert!(backend.start_look());
+    assert!(backend.start_look(false));
     assert!(begun.elapsed() < std::time::Duration::from_secs(2), "the caller does not wait for COM");
     let Some(PatchEvent::Look(env)) = update_event(&mut backend, std::time::Duration::from_secs(60)) else {
         panic!("a look ends with a look");
@@ -3237,8 +3237,67 @@ fn wu_13_wu_14_a_look_reads_the_services_the_policy_and_the_restart_and_never_bl
     assert!(env.restart_required.is_some() || !system);
     assert!(env.mdm_policy.is_some() && env.configuration_manager.is_some());
     // The thread takes the next command.
-    assert!(backend.start_look());
+    assert!(backend.start_look(true));
     assert!(update_event(&mut backend, std::time::Duration::from_secs(60)).is_some());
+}
+
+fn some_work(kind: ownrmm_proto::patch::OperationKind) -> ownrmm_agent_core::patch::WorkRequest {
+    let nobody = "0a0a0a0a-1111-4222-8333-444444444444";
+    let update = ownrmm_proto::patch::UpdateIdentity::from_windows(nobody, 1).expect("an identity");
+    ownrmm_agent_core::patch::WorkRequest { number: 3, kind, updates: vec![update], watch_cost: false }
+}
+
+/// `WU-4`: whatever asks for it, a shipped agent has nothing that could download or install.
+#[cfg(not(feature = "lab-install"))]
+#[test]
+fn wu_4_the_shipped_backend_refuses_every_download_and_install() {
+    use ownrmm_agent_core::patch::{PatchBackend, WorkOrder};
+    use ownrmm_proto::patch::OperationKind;
+    let _shared = handle_activity_shared();
+    let mut backend = super::wua::WuaBackend::default();
+    for kind in [OperationKind::Download, OperationKind::Install] {
+        let request = some_work(kind);
+        let order = WorkOrder { number: request.number, updates: request.updates.clone(), accept_licences: true };
+        assert!(!backend.start_work(request));
+        assert!(!backend.go_on(order));
+    }
+    assert_eq!(backend.poll(), None);
+    assert_eq!(ownrmm_agent_core::patch::PatchPermission::from_policy(None), None);
+}
+
+/// Prepares work for an update that does not exist and gives it up. Nothing can be downloaded or installed by it.
+#[cfg(feature = "lab-install")]
+#[test]
+fn wu_117_work_is_prepared_and_given_up_without_starting_anything() {
+    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
+    use ownrmm_proto::patch::OperationKind;
+    let _shared = handle_activity_shared();
+    let mut backend = super::wua::WuaBackend::default();
+    let limit = std::time::Duration::from_secs(120);
+    for kind in [OperationKind::Download, OperationKind::Install] {
+        assert!(backend.start_work(some_work(kind)));
+        let Some(PatchEvent::Ready(ready)) = update_event(&mut backend, limit) else { panic!("it is prepared") };
+        assert_eq!(ready.number, 3);
+        let machine = match ready.machine {
+            Ok(machine) => machine,
+            // Windows refuses installers and downloads to a network logon, such as an SSH session.
+            Err(error) => {
+                println!("SKIPPED: {error:x?}");
+                assert!(!super::acl::is_current_process_local_system().unwrap_or(false), "SYSTEM is not refused");
+                return;
+            }
+        };
+        println!("{kind:?}: {machine:?}");
+        assert_eq!(machine.found.iter().map(|found| found.returned).collect::<Vec<_>>(), [0]);
+        assert!(machine.busy.is_some() && machine.restart_first.is_some());
+        assert!(machine.free_bytes.is_some_and(|bytes| bytes > 0));
+        assert_eq!(machine.metered.is_some(), kind == OperationKind::Download);
+        backend.stand_down(3);
+        // The thread is free again.
+        assert!(backend.start_look(true));
+        let Some(PatchEvent::Look(look)) = update_event(&mut backend, limit) else { panic!("a look") };
+        assert!(look.busy.is_some());
+    }
 }
 
 /// A real online search. It needs the network and can take minutes, so it runs only when asked for.
@@ -3252,7 +3311,7 @@ fn wu_19_a_real_scan_ends_and_answers_for_its_own_number() {
     }
     let _shared = handle_activity_shared();
     let mut backend = super::wua::WuaBackend::default();
-    assert!(backend.start_scan(7));
+    assert!(backend.start_scan(7, Vec::new()));
     let Some(PatchEvent::Scan(raw)) = update_event(&mut backend, std::time::Duration::from_secs(600)) else {
         panic!("a scan ends with a scan");
     };
@@ -3276,12 +3335,12 @@ fn wu_28_a_cancelled_search_ends_and_the_next_one_works() {
     let _shared = handle_activity_shared();
     let mut backend = super::wua::WuaBackend::default();
     let limit = std::time::Duration::from_secs(300);
-    assert!(backend.start_scan(1));
+    assert!(backend.start_scan(1, Vec::new()));
     backend.request_abort(1);
     let Some(PatchEvent::Scan(cancelled)) = update_event(&mut backend, limit) else { panic!("it ends") };
     println!("cancelled: {:x?}", cancelled.search.as_ref().map(|search| (search.code, search.returned)));
     assert_eq!(cancelled.number, 1);
-    assert!(backend.start_scan(2));
+    assert!(backend.start_scan(2, Vec::new()));
     let Some(PatchEvent::Scan(next)) = update_event(&mut backend, limit) else { panic!("the next one ends") };
     assert_eq!((next.number, next.search.expect("a good search").code), (2, 2));
 }

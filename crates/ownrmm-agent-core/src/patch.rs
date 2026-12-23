@@ -1,38 +1,52 @@
 //! Scanning for Windows updates and reporting what a scan found (`docs/spec/patching.md`, sections 2 to 5 and 14;
 //! `docs/spec/protocol.md`, `PR-191` to `PR-193`; `P3.1b`).
 //!
-//! This step only looks. Nothing here downloads, installs, hides or restarts anything, and nothing writes an
-//! update source or a policy (`WU-4`, `WU-12`).
+//! What is in this file only looks. Downloading and installing is `work`, which does nothing without a permission
+//! that a shipped agent cannot have (`WU-4`). Nothing hides or restarts anything, and nothing writes an update source
+//! or a policy (`WU-12`).
 //!
 //! The operating system's side is a [`PatchBackend`], which works on a thread of its own and hands over raw
 //! values. This module decides what they mean, so all of it is tested without Windows. A value that could not be
 //! read never makes a machine look better than it is (`WU-37`).
 
+mod journal;
+mod work;
+
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed};
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::patch::{
-    AttentionReason, AutomaticUpdates, Classification, Completion, EvidenceKind, HeldReason, IncompleteReason,
-    MAX_PATCH_UPDATES, MAX_SUPERSEDES, Moment, OfferedUpdate, OperationKind, OperationResultCode, PatchAckStatus,
-    PatchControl, PatchDecision, PatchRejectReason, PatchReport, PatchReportAck, PatchRestart, PatchSeverity,
-    PatchSnapshot, PatchSource, ReleaseEvidence, RestartCause, RestartReport, RestartState, ScanAttempt, ScanResult,
-    ScanTrigger, SourceKind, UpdateIdentity, UpdateManager, WARNING_RESTART_REQUIRED, Worker, WorkerAction,
-    WorkerState, clean_title, collect_kbs, telling_warning,
+    AttentionReason, AutomaticUpdates, BlockedReason, Classification, Completion, EvidenceKind, HeldReason,
+    IncompleteReason, MAX_PATCH_OUTCOMES, MAX_PATCH_UPDATES, MAX_SUPERSEDES, Moment, OfferedUpdate, OperationKind,
+    OperationResultCode, PatchAckStatus, PatchControl, PatchDecision, PatchOutcome, PatchRejectReason, PatchReport,
+    PatchReportAck, PatchRestart, PatchSeverity, PatchSnapshot, PatchSource, ReleaseEvidence, RestartCause,
+    RestartReport, RestartState, ScanAttempt, ScanResult, ScanTrigger, SearchQuality, SourceKind, UpdateIdentity,
+    UpdateManager, WARNING_RESTART_REQUIRED, Worker, WorkerAction, WorkerState, clean_title, collect_kbs,
+    telling_warning,
 };
 
 use crate::agent::ChannelSession;
 use crate::clock::ServerTimeEstimator;
 use crate::defender::{days_from_civil, days_in_month};
-use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
+use crate::os::{AgentDriver, LogEvent, StorageError};
 use crate::store::{StoreError, open_record, seal_record, write_atomic};
 use crate::transport::TransportError;
 
-/// The one record of `WU-116`.
+use journal::Journal;
+use work::{INHERITED_LOOK_MS, INHERITED_SCAN_MS, Rest, RunningWork};
+
+pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
+pub use work::{
+    OpenSlot, PatchInputs, PatchPermission, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder,
+    WorkRequest, chosen_entry,
+};
+
+/// The record of the report and the evidence (`WU-116`). The journal is another one.
 pub const PATCH_STATE_PATH: &str = "patch_state.cache";
 
 /// Most updates the backend reads from one search (`WU-22`).
@@ -48,6 +62,10 @@ const HOUR_MS: u64 = 3_600_000;
 const SLEEP_GAP_MS: u64 = 120_000;
 /// How soon to look again for the end of what the worker does.
 const POLL_WAKE_MS: u64 = 500;
+/// Longest time a look may take. It is a handful of local reads.
+const LOOK_LIMIT_MS: u64 = HOUR_MS / 6;
+/// How soon to look again for something to do while a policy allows it.
+const ALLOWED_WAKE_MS: u64 = 5_000;
 /// 2015-07-29, the day Windows 10 was released: no evidence can be older (`WU-48`).
 const OLDEST_EVIDENCE_MS: u64 = 1_438_128_000_000;
 /// How far ahead of the server's time evidence may be (`WU-48`).
@@ -139,6 +157,22 @@ pub struct RawEnvironment {
     pub restart_required: Option<bool>,
     /// Whether somebody paused updates.
     pub pause: RawPause,
+    /// Which boot this is.
+    pub boot: RawBoot,
+    /// `IUpdateInstaller::IsBusy`, if it was asked for.
+    pub busy: Option<bool>,
+}
+
+/// The identity of the present boot (`WU-114`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RawBoot {
+    /// It could not be read.
+    #[default]
+    Unreadable,
+    /// Nothing has named this boot yet, so everything that was named before is of an earlier one.
+    Absent,
+    /// This one.
+    Is(Id),
 }
 
 /// One entry of a search result. `None` is always "could not be read" or "not there".
@@ -176,6 +210,14 @@ pub struct RawUpdate {
     pub changed_ms: Option<u64>,
     /// `SupersededUpdateIDs`.
     pub supersedes: Vec<String>,
+    /// `Type` is `utSoftware`.
+    pub software: Option<bool>,
+    /// `IsInstalled`.
+    pub installed: Option<bool>,
+    /// `IUpdate2::RebootRequired`: it needs a restart to finish.
+    pub restart_required: Option<bool>,
+    /// `RecommendedHardDiskSpace`, in megabytes.
+    pub recommended_disk_mb: Option<u64>,
 }
 
 impl RawUpdate {
@@ -217,6 +259,10 @@ pub struct RawScan {
     pub after: RawEnvironment,
     /// The result, or the HRESULT of the call that failed, if a call gave one.
     pub search: Result<RawSearch, Option<u32>>,
+    /// The searches for the revisions that were to be checked (`WU-34`). One that failed is missing.
+    pub checks: Vec<(UpdateIdentity, RawSearch)>,
+    /// What is installed. Read only if one of `checks` found nothing.
+    pub installed: Option<RawSearch>,
 }
 
 /// What the backend's thread has finished.
@@ -226,21 +272,47 @@ pub enum PatchEvent {
     Scan(Box<RawScan>),
     /// A look between scans.
     Look(Box<RawEnvironment>),
+    /// A download or an install is prepared and waits for an order (`WU-117`).
+    Ready(Box<RawReady>),
+    /// A download or an install has ended.
+    Worked(Box<RawWork>),
+    /// The connection costs money now, and operation `.0` asked to be told (`WU-45`).
+    Metered(u64),
 }
 
 /// The operating system's update interface, on a thread of its own (`WU-26`). No method waits for it.
 pub trait PatchBackend: fmt::Debug {
-    /// Starts the search of `WU-19` as operation `number`. `false` if the thread could not take it.
-    fn start_scan(&mut self, number: u64) -> bool;
+    /// Starts the search of `WU-19` as operation `number`, and after it one for each of `checks` (`WU-34`). `false`
+    /// if the thread could not take it.
+    fn start_scan(&mut self, number: u64, checks: Vec<UpdateIdentity>) -> bool;
 
-    /// Asks for that search to be cancelled. A request, which may not be honoured (`WU-28`).
+    /// Asks for that operation to be cancelled. A request, which may not be honoured (`WU-28`).
     fn request_abort(&mut self, number: u64);
 
-    /// Starts a look at the environment. `false` if the thread could not take it.
-    fn start_look(&mut self) -> bool;
+    /// Starts a look at the environment, with or without `IsBusy`. `false` if the thread could not take it.
+    fn start_look(&mut self, busy: bool) -> bool;
+
+    /// Prepares a download or an install and starts nothing (`WU-117`). A backend that cannot do either, as every
+    /// one in a shipped agent, answers `false`.
+    fn start_work(&mut self, _request: WorkRequest) -> bool {
+        false
+    }
+
+    /// Goes on with the prepared operation. `false` if it no longer can, and then nothing starts.
+    fn go_on(&mut self, _order: WorkOrder) -> bool {
+        false
+    }
+
+    /// Gives up the prepared operation `number`.
+    fn stand_down(&mut self, _number: u64) {}
 
     /// What has finished since the last call, oldest first.
     fn poll(&mut self) -> Option<PatchEvent>;
+
+    /// Whether the thread ended without an answer to what it was doing. Said once; the next command gets a new one.
+    fn thread_died(&mut self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -403,8 +475,13 @@ pub fn judge_manager(env: &RawEnvironment) -> UpdateManager {
         Some(_) => return UpdateManager::Unknown,
         None => {}
     }
-    let managed = env.services.as_ref().is_some_and(|services| services.iter().any(|service| service.managed));
-    if managed || policy_names_a_server(policy) { UpdateManager::Elsewhere } else { UpdateManager::None }
+    let managed = env.services.as_ref().map(|services| services.iter().any(|service| service.managed));
+    match managed {
+        _ if policy_names_a_server(policy) => UpdateManager::Elsewhere,
+        Some(true) => UpdateManager::Elsewhere,
+        Some(false) => UpdateManager::None,
+        None => UpdateManager::Unknown,
+    }
 }
 
 const UNKNOWN_SOURCE: PatchSource = PatchSource { kind: SourceKind::Unknown, service_id: None };
@@ -501,6 +578,18 @@ struct Merged<'a> {
     licence_open: bool,
     asks_user: bool,
     unreadable: bool,
+    software: bool,
+    installed: Option<bool>,
+    restart_required: Option<bool>,
+}
+
+/// Whether any entry says so. `None` if none does and one could not be read.
+fn any(one: Option<bool>, other: Option<bool>) -> Option<bool> {
+    match (one, other) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
 }
 
 impl<'a> Merged<'a> {
@@ -515,6 +604,9 @@ impl<'a> Merged<'a> {
             licence_open: raw.licence_accepted != Some(true),
             asks_user: raw.can_request_input != Some(false),
             unreadable: raw.unreadable(),
+            software: raw.software == Some(true),
+            installed: raw.installed,
+            restart_required: raw.restart_required,
         }
     }
 
@@ -536,12 +628,16 @@ impl<'a> Merged<'a> {
             licence_open: self.licence_open || other.licence_open,
             asks_user: self.asks_user || other.asks_user,
             unreadable: self.unreadable || other.unreadable,
+            software: self.software && other.software,
+            installed: any(self.installed, other.installed),
+            restart_required: any(self.restart_required, other.restart_required),
         }
     }
 }
 
-/// What the built-in policy makes of an update, for an agent that has no policy of this family (`WU-63`).
-const fn decide_without_policy(update: &Merged<'_>, classification: Classification, unmatched: bool) -> PatchDecision {
+/// What the built-in policy makes of an update that nothing rules out, for an agent that has no policy of this family
+/// (`WU-63`).
+const fn built_in_decision(optional: bool, classification: Classification) -> PatchDecision {
     let wanted = matches!(
         classification,
         Classification::CriticalUpdates
@@ -550,14 +646,16 @@ const fn decide_without_policy(update: &Merged<'_>, classification: Classificati
             | Classification::Updates
             | Classification::ServicePacks
     );
+    if optional || !wanted { PatchDecision::Excluded } else { PatchDecision::AwaitingApproval }
+}
+
+const fn decide_without_policy(update: &Merged<'_>, classification: Classification, unmatched: bool) -> PatchDecision {
     if update.beta || matches!(classification, Classification::Upgrades | Classification::Unknown) {
         PatchDecision::Excluded
     } else if unmatched || update.unreadable {
         PatchDecision::Held
-    } else if update.optional || !wanted {
-        PatchDecision::Excluded
     } else {
-        PatchDecision::AwaitingApproval
+        built_in_decision(update.optional, classification)
     }
 }
 
@@ -686,6 +784,7 @@ impl fmt::Debug for PatchSessionCtx<'_> {
 struct RunningScan {
     trigger: ScanTrigger,
     started: Moment,
+    started_mono_ms: u64,
     limit_passed: bool,
 }
 
@@ -702,6 +801,10 @@ pub struct PatchEngine {
     worker: Worker,
     running: Option<RunningScan>,
     looking: bool,
+    /// When the look that runs began, by the clock that stops in sleep.
+    look_began_ms: u64,
+    /// That look has passed its limit. Nothing else can use the thread.
+    look_hangs: bool,
     next_look_mono_ms: u64,
     /// When the next scan starts and why. `None` until the first tick.
     next_scan: Option<(u64, ScanTrigger)>,
@@ -715,6 +818,53 @@ pub struct PatchEngine {
     /// The report that `last_new_report_mono_ms` counts, so that a resend is not held back.
     last_sent_sequence: Option<u64>,
     paused_for_session: bool,
+
+    journal: Journal,
+    work: Option<RunningWork>,
+    /// How long the machine has been awake since the agent started, as far as the ticks show (`WU-27`).
+    awake_ms: u64,
+    next_inherited_look_ms: u64,
+    next_inherited_scan_ms: u64,
+    /// The last look found Windows not busy.
+    inherited_is_quiet: bool,
+    /// The policy and what it allows, as the last tick was told.
+    allowed: Option<(Sha256Hex, BTreeSet<UpdateIdentity>)>,
+    /// What stops the next update (`PR-192`).
+    blocked: Option<BlockedReason>,
+    /// Something has to be checked by a scan as soon as there is nothing else to do (`WU-34`).
+    verify_due: bool,
+    /// The last scan of this process was incomplete only because of a restart (`WU-41`).
+    restart_only: bool,
+    /// When the last scan began that says what the machine needs (`WU-18`).
+    last_full_scan_ms: Option<u64>,
+    /// The slot for which a scan was made, and the last one in which an install began.
+    scanned_slot: Option<u64>,
+    begun_slot: Option<u64>,
+    /// Something else that waits for the machine has its turn until then (`WU-39`).
+    turn_until_ms: u64,
+    /// Offered, and not finished before the machine restarts.
+    waiting_for_restart: BTreeSet<UpdateIdentity>,
+    /// Downloaded since the last scan, and found missing since then.
+    fetched: BTreeSet<UpdateIdentity>,
+    evicted: BTreeSet<UpdateIdentity>,
+    no_room: BTreeSet<UpdateIdentity>,
+    failed_downloads: BTreeMap<UpdateIdentity, u8>,
+    rests: BTreeMap<UpdateIdentity, Rest>,
+    rest: Option<Rest>,
+    metered_until_ms: u64,
+    suspicion: Suspicion,
+}
+
+/// Whether an outcome made the server refuse a report, and which (`PR-193`, item 3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Suspicion {
+    /// None did.
+    #[default]
+    None,
+    /// One of these may have. The next report carries none, to find out.
+    Bare(Vec<Id>),
+    /// One of these did. Each report carries one, the last first.
+    Alone(Vec<Id>),
 }
 
 impl PatchEngine {
@@ -729,7 +879,19 @@ impl PatchEngine {
                 PatchState::default()
             }
         };
-        Self::with_state(state)
+        let (mut journal, error) = Journal::open(driver.storage());
+        if let Some(error) = error {
+            driver.log().record(LogEvent::StoreFailure { area: "patch_journal", error });
+        }
+        let now = driver.mono_clock().now_ms();
+        let changed = journal.on_start(moment(driver, &ServerTimeEstimator::new(), now));
+        // `WU-31`: Windows may still work on what an earlier process asked for.
+        let worker = if journal.installing_in().is_some() { Worker::inheriting(0) } else { Worker::new() };
+        let engine = Self { journal, worker, ..Self::with_state(state) };
+        if changed {
+            engine.save_journal(driver);
+        }
+        engine
     }
 
     fn with_state(state: PatchState) -> Self {
@@ -738,6 +900,8 @@ impl PatchEngine {
             worker: Worker::new(),
             running: None,
             looking: false,
+            look_began_ms: 0,
+            look_hangs: false,
             next_look_mono_ms: 0,
             next_scan: None,
             next_regular_mono_ms: 0,
@@ -747,17 +911,54 @@ impl PatchEngine {
             last_new_report_mono_ms: None,
             last_sent_sequence: None,
             paused_for_session: false,
+            journal: Journal::default(),
+            work: None,
+            awake_ms: 0,
+            next_inherited_look_ms: 0,
+            next_inherited_scan_ms: 0,
+            inherited_is_quiet: false,
+            allowed: None,
+            blocked: None,
+            verify_due: false,
+            restart_only: false,
+            last_full_scan_ms: None,
+            scanned_slot: None,
+            begun_slot: None,
+            turn_until_ms: 0,
+            waiting_for_restart: BTreeSet::new(),
+            fetched: BTreeSet::new(),
+            evicted: BTreeSet::new(),
+            no_room: BTreeSet::new(),
+            failed_downloads: BTreeMap::new(),
+            rests: BTreeMap::new(),
+            rest: None,
+            metered_until_ms: 0,
+            suspicion: Suspicion::None,
         }
     }
 
     /// Forgets everything about the device this agent was (`WU-116`). An operation that still runs keeps its
-    /// number, so its completion is not taken for a later one.
-    pub fn reset(&mut self, storage: &dyn Storage) {
-        let worker = self.worker.clone();
-        let running = self.running.take();
-        let looking = self.looking;
-        *self = Self { worker, running, looking, ..Self::with_state(PatchState::default()) };
-        let _ = storage.remove_file(PATCH_STATE_PATH);
+    /// number, so its completion is not taken for a later one, and its result is not reported to the new tenant.
+    pub fn reset(&mut self, driver: &dyn AgentDriver) {
+        let mut journal = std::mem::take(&mut self.journal);
+        journal.forget_device();
+        *self = Self {
+            worker: self.worker.clone(),
+            running: self.running.take(),
+            looking: self.looking,
+            look_began_ms: self.look_began_ms,
+            look_hangs: self.look_hangs,
+            work: self.orphaned_work(),
+            awake_ms: self.awake_ms,
+            journal,
+            ..Self::with_state(PatchState::default())
+        };
+        let _ = driver.storage().remove_file(PATCH_STATE_PATH);
+        if self.journal.is_empty() {
+            let _ = driver.storage().remove_file(PATCH_JOURNAL_PATH);
+        } else {
+            self.save_journal(driver);
+        }
     }
 
     /// The latest report, whether or not the server has it.
@@ -778,23 +979,30 @@ impl PatchEngine {
         self.worker.state()
     }
 
-    /// Starts and finishes scans and looks. Never waits, and works with or without a connection.
+    /// Starts and finishes scans, looks, downloads and installs. Never waits, and works with or without a connection.
     pub fn tick(
         &mut self,
         driver: &mut dyn AgentDriver,
         estimator: &ServerTimeEstimator,
         timing: &PatchTiming,
+        inputs: PatchInputs<'_>,
         now: u64,
     ) {
         if driver.patch_backend().is_none() {
             return;
         }
-        let slept = self.last_tick_mono_ms.is_some_and(|last| now.saturating_sub(last) > SLEEP_GAP_MS);
+        let passed = self.last_tick_mono_ms.map_or(0, |last| now.saturating_sub(last));
+        let slept = passed > SLEEP_GAP_MS;
         self.last_tick_mono_ms = Some(now);
+        if !slept {
+            self.awake_ms = self.awake_ms.saturating_add(passed);
+        }
+        self.meet_permission(driver, estimator, inputs.permission, now);
 
         // The limit first, so that a completion which arrives with it is late (`WU-28`).
-        match self.worker.tick(now) {
+        match self.worker.tick(self.operation_clock(now)) {
             WorkerAction::Nothing => {}
+            WorkerAction::RequestAbort if self.work.is_some() => self.work_limit_passed(driver, estimator, now),
             WorkerAction::RequestAbort => self.limit_passed(driver, estimator, timing, now),
             WorkerAction::ReportStuck => {
                 driver.log().record(LogEvent::PatchScanStuck);
@@ -806,9 +1014,34 @@ impl PatchEngine {
                 PatchEvent::Scan(raw) => self.scan_ended(driver, estimator, timing, *raw, now),
                 PatchEvent::Look(env) => {
                     self.looking = false;
+                    self.look_hangs = false;
                     self.look_ended(driver, estimator, &env, now);
                 }
+                PatchEvent::Ready(raw) => self.work_ready(driver, estimator, inputs, *raw, now),
+                PatchEvent::Worked(raw) => self.work_ended(driver, estimator, *raw, now),
+                PatchEvent::Metered(number) => self.metered(driver, estimator, number, now),
             }
+        }
+        if driver.patch_backend().is_some_and(PatchBackend::thread_died) {
+            self.thread_died(driver, estimator, timing, now);
+        }
+        if self.looking && self.awake_ms.saturating_sub(self.look_began_ms) >= LOOK_LIMIT_MS {
+            self.look_hung(driver, estimator, now);
+        }
+        if self.worker.is_inheriting() && self.worker.current_number().is_none() {
+            // `WU-31`: until it is known what came of an earlier process's install, only looks and scans.
+            if self.looking {
+                return;
+            }
+            // The scan first, or looks that are always due would keep it waiting.
+            if self.inherited_is_quiet && now >= self.next_inherited_scan_ms {
+                self.next_inherited_scan_ms = now.saturating_add(INHERITED_SCAN_MS);
+                self.start_scan(driver, estimator, timing, ScanTrigger::Verify, now);
+            } else if now >= self.next_inherited_look_ms {
+                self.next_inherited_look_ms = now.saturating_add(INHERITED_LOOK_MS);
+                self.start_look(driver, true);
+            }
+            return;
         }
 
         let (due, trigger) = match self.next_scan {
@@ -822,9 +1055,55 @@ impl PatchEngine {
         }
         if now >= self.next_look_mono_ms {
             self.next_look_mono_ms = now.saturating_add(timing.look_interval_ms);
-            self.looking = driver.patch_backend().is_some_and(PatchBackend::start_look);
+            self.start_look(driver, false);
         } else if now >= due {
             self.start_scan(driver, estimator, timing, trigger, now);
+        } else {
+            self.work_on(driver, estimator, timing, inputs, now);
+        }
+    }
+
+    fn start_look(&mut self, driver: &mut dyn AgentDriver, busy: bool) {
+        self.looking = driver.patch_backend().is_some_and(|backend| backend.start_look(busy));
+        self.look_began_ms = self.awake_ms;
+    }
+
+    /// A look neither ended nor can be cancelled. Its thread is lost to everything else, and the report says so. An
+    /// earlier process's install still has to come to its end (`WU-31`).
+    fn look_hung(&mut self, driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) {
+        self.inherited_is_quiet = false;
+        if self.worker.is_inheriting() {
+            self.look_at_inherited(driver, None);
+        }
+        if !self.look_hangs {
+            self.look_hangs = true;
+            driver.log().record(LogEvent::PatchScanStuck);
+            self.publish(driver, estimator, now);
+        }
+    }
+
+    /// The backend's thread is gone, and with it whatever it was doing.
+    fn thread_died(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
+        timing: &PatchTiming,
+        now: u64,
+    ) {
+        if self.looking {
+            self.looking = false;
+            self.look_hangs = false;
+            if self.worker.is_inheriting() {
+                self.look_at_inherited(driver, None);
+            }
+        }
+        let env = RawEnvironment::default;
+        if self.work.is_some() {
+            self.work_vanished(driver, estimator, now);
+        } else if let Some(number) = self.worker.current_number() {
+            let raw =
+                RawScan { number, before: env(), after: env(), search: Err(None), checks: Vec::new(), installed: None };
+            self.scan_ended(driver, estimator, timing, raw, now);
         }
     }
 
@@ -847,16 +1126,20 @@ impl PatchEngine {
             self.next_regular_mono_ms = now.saturating_add(with_jitter(driver, timing.scan_interval_ms));
         }
         self.next_scan = Some((self.next_regular_mono_ms, ScanTrigger::Schedule));
+        self.verify_due = false;
         let Ok(op) = self.worker.start(OperationKind::Scan, now) else { return };
         let started = moment(driver, estimator, now);
-        if driver.patch_backend().is_some_and(|backend| backend.start_scan(op)) {
-            self.running = Some(RunningScan { trigger, started, limit_passed: false });
+        if driver.patch_backend().is_some_and(|backend| backend.start_scan(op, self.journal.to_check())) {
+            self.running = Some(RunningScan { trigger, started, started_mono_ms: now, limit_passed: false });
         } else {
             // The thread is gone. The attempt ends here, and the worker is free again.
             self.worker.completed(op, Completion::Scan { complete: false }, now);
             let env = RawEnvironment::default();
-            let raw = RawScan { number: op, before: env.clone(), after: env, search: Err(None) };
-            self.finish(driver, estimator, timing, RunningScan { trigger, started, limit_passed: false }, raw, now);
+            let search = Err(None);
+            let raw =
+                RawScan { number: op, before: env.clone(), after: env, search, checks: Vec::new(), installed: None };
+            let running = RunningScan { trigger, started, started_mono_ms: now, limit_passed: false };
+            self.finish(driver, estimator, timing, running, raw, now);
         }
     }
 
@@ -926,6 +1209,9 @@ impl PatchEngine {
         raw: RawScan,
         now: u64,
     ) {
+        self.meet_boot(driver, estimator, &raw.after, now);
+        self.settle(driver, estimator, &raw, running.started_mono_ms, now);
+        self.close_inherited(driver);
         let (before, after) = (judge_source(&raw.before), judge_source(&raw.after));
         let source = if before == after { after } else { UNKNOWN_SOURCE };
         let mut report = self.draft(driver, estimator, now);
@@ -974,8 +1260,52 @@ impl PatchEngine {
             hresult,
         });
         self.after_attempt(driver, timing, result, only_restart, now);
-        report.control = self.control(report.attempt.as_ref());
+        report.control = self.control(&report);
+        self.complete(&mut report);
         self.keep(driver, report);
+    }
+
+    /// Takes what a scan that ended in time says about earlier installs, and about what may follow (`WU-34`, `WU-41`).
+    fn settle(
+        &mut self,
+        driver: &dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
+        raw: &RawScan,
+        started: u64,
+        now: u64,
+    ) {
+        let at = moment(driver, estimator, now);
+        let mut changed = false;
+        for (identity, own) in &raw.checks {
+            if let Some((quality, finding)) = work::finding(identity, own, raw.installed.as_ref()) {
+                changed |= self.journal.on_search(identity, quality, finding, at);
+            }
+        }
+        if changed {
+            self.save_journal(driver);
+        }
+        let Ok(search) = &raw.search else {
+            self.restart_only = false;
+            return;
+        };
+        self.restart_only = SearchQuality::of(search.code, search.warnings.as_deref()) == SearchQuality::RestartWarning;
+        if self.worker.state() == WorkerState::Idle && search.code == 2 && search.warnings == Some(Vec::new()) {
+            self.last_full_scan_ms = Some(started);
+        }
+        let waits = |update: &&RawUpdate| update.restart_required != Some(false);
+        let waiting = search.updates.iter().filter(waits).filter_map(identity);
+        if SearchQuality::of(search.code, search.warnings.as_deref()) == SearchQuality::Unusable {
+            // What a partial answer does not name, it does not deny.
+            self.waiting_for_restart.extend(waiting);
+            return;
+        }
+        self.waiting_for_restart = waiting.collect();
+        // The scan says what is there.
+        self.fetched.clear();
+        self.evicted.clear();
+        let offered: BTreeSet<_> = search.updates.iter().filter_map(identity).collect();
+        self.failed_downloads.retain(|identity, _| offered.contains(identity));
+        self.journal.forget_tries(|identity| offered.contains(identity));
     }
 
     /// Plans what follows an attempt (`WU-18`).
@@ -1138,12 +1468,23 @@ impl PatchEngine {
         env: &RawEnvironment,
         now: u64,
     ) {
+        self.inherited_is_quiet = env.busy == Some(false);
+        self.meet_boot(driver, estimator, env, now);
+        if self.worker.is_inheriting() {
+            self.look_at_inherited(driver, env.busy);
+        }
         let mut report = self.draft(driver, estimator, now);
         self.apply_environment(&mut report, env);
+        report.control = self.control(&report);
         self.keep_if_changed(driver, report);
     }
 
-    fn refresh_control(&mut self, driver: &mut dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) {
+    fn refresh_control(&mut self, driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) {
+        self.publish(driver, estimator, now);
+    }
+
+    /// Makes a new report if the present state is not what the last one says (`WU-98`).
+    fn publish(&mut self, driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) {
         let report = self.draft(driver, estimator, now);
         self.keep_if_changed(driver, report);
     }
@@ -1151,13 +1492,17 @@ impl PatchEngine {
     fn apply_environment(&self, report: &mut PatchReport, env: &RawEnvironment) {
         report.manager = judge_manager(env);
         report.source = judge_source(env);
+        // An update of ours that waits for a restart is a need of its own, whatever the machine says of itself.
+        let ours = self.journal.waits_for_restart();
+        let cause = if ours { RestartCause::Ownrmm } else { RestartCause::Other };
         report.restart = match (env.restart_required, report.restart) {
-            (None, _) => RestartReport::Unknown,
-            (Some(false), _) => RestartReport::None,
-            (Some(true), needed @ RestartReport::Needed(_)) => needed,
-            (Some(true), _) => RestartReport::Needed(PatchRestart {
+            (Some(true), RestartReport::Needed(needed)) => RestartReport::Needed(PatchRestart { cause, ..needed }),
+            (_, RestartReport::Needed(needed)) if ours => RestartReport::Needed(PatchRestart { cause, ..needed }),
+            (None, _) if !ours => RestartReport::Unknown,
+            (Some(false), _) if !ours => RestartReport::None,
+            _ => RestartReport::Needed(PatchRestart {
                 state: RestartState::Pending,
-                cause: RestartCause::Other,
+                cause,
                 since: report.collected,
                 until_ms: None,
                 snoozes_used: 0,
@@ -1166,17 +1511,47 @@ impl PatchEngine {
         };
     }
 
-    fn control(&self, attempt: Option<&ScanAttempt>) -> PatchControl {
-        let missing = attempt.is_some_and(|attempt| {
+    fn control(&self, report: &PatchReport) -> PatchControl {
+        let missing = report.attempt.as_ref().is_some_and(|attempt| {
             attempt.result == ScanResult::Failed && attempt.hresult.is_some_and(|code| UNAVAILABLE.contains(&code))
         });
-        if self.worker.state() == WorkerState::Stuck {
+        if self.worker.state() == WorkerState::Stuck || self.look_hangs {
             PatchControl::Held(HeldReason::WuaStuck)
         } else if missing {
             PatchControl::Held(HeldReason::WuaUnavailable)
-        } else {
+        } else if self.allowed.is_none() {
             PatchControl::Observe
+        } else {
+            match report.manager {
+                UpdateManager::None | UpdateManager::SourceOnly => PatchControl::Enforce,
+                UpdateManager::Elsewhere => PatchControl::Held(HeldReason::ManagedElsewhere),
+                UpdateManager::Unknown => PatchControl::Held(HeldReason::ManagerUnknown),
+            }
         }
+    }
+
+    /// Fills in what the engine knows and a scan does not.
+    fn complete(&self, report: &mut PatchReport) {
+        report.policy_sha256 = self.allowed.as_ref().map(|(policy, _)| *policy);
+        report.blocked = if report.control == PatchControl::Enforce { self.blocked } else { None };
+        report.outcomes = self.outcomes_to_send();
+        if let Some(snapshot) = &mut report.snapshot {
+            self.judge_updates(&mut snapshot.updates);
+        }
+    }
+
+    /// The outcomes that the server has not confirmed, at most as many as fit (`WU-98`, `PR-193`).
+    fn outcomes_to_send(&self) -> Vec<PatchOutcome> {
+        let waiting = self.journal.unconfirmed();
+        let mut chosen: Vec<PatchOutcome> = match &self.suspicion {
+            Suspicion::None => waiting.into_iter().take(MAX_PATCH_OUTCOMES).cloned().collect(),
+            Suspicion::Bare(_) => Vec::new(),
+            Suspicion::Alone(ids) => {
+                waiting.into_iter().filter(|outcome| ids.last() == Some(&outcome.outcome_id)).cloned().collect()
+            }
+        };
+        chosen.sort_by(|a, b| a.outcome_id.cmp(&b.outcome_id));
+        chosen
     }
 
     /// The next report: what the last one said, at the present time, under a new identifier (`WU-116`).
@@ -1201,7 +1576,8 @@ impl PatchEngine {
             missed_window: None,
         });
         report.collected = collected;
-        report.control = self.control(report.attempt.as_ref());
+        report.control = self.control(&report);
+        self.complete(&mut report);
         report
     }
 
@@ -1325,10 +1701,25 @@ impl PatchEngine {
         self.in_flight = None;
         match ack.status {
             PatchAckStatus::Accepted | PatchAckStatus::Duplicate => {
+                let sent = report.outcomes.clone();
                 self.state.confirmed = true;
+                // `PR-193`, item 2: only in the state in which that report carried them.
+                if self.journal.confirm(&sent) {
+                    self.save_journal(driver);
+                }
+                if let Some(report) = &mut self.state.report {
+                    report.outcomes.clear();
+                }
                 self.save(driver);
                 let duplicate = ack.status == PatchAckStatus::Duplicate;
                 driver.log().record(LogEvent::PatchReportDelivered { sequence: ack.sequence, duplicate });
+                self.suspicion = match std::mem::take(&mut self.suspicion) {
+                    // Without the outcomes it was accepted, so one of them was at fault.
+                    Suspicion::Bare(ids) => Suspicion::Alone(ids),
+                    Suspicion::Alone(ids) => next_alone(ids),
+                    Suspicion::None => Suspicion::None,
+                };
+                self.send_what_is_left(driver, estimator, now);
             }
             PatchAckStatus::Stale => {
                 // The record was lost and the count began again. The present state goes out after the stored one.
@@ -1344,11 +1735,34 @@ impl PatchEngine {
                 match reason {
                     PatchRejectReason::ArchivedTenant => self.paused_for_session = true,
                     PatchRejectReason::InvalidReport => {
+                        let sent: Vec<Id> = report.outcomes.iter().map(|outcome| outcome.outcome_id.clone()).collect();
                         self.state.confirmed = true;
                         self.save(driver);
+                        self.suspicion = match std::mem::take(&mut self.suspicion) {
+                            Suspicion::Alone(ids) => {
+                                for id in &sent {
+                                    self.journal.drop_outcome(id);
+                                }
+                                self.save_journal(driver);
+                                next_alone(ids)
+                            }
+                            Suspicion::None if !sent.is_empty() => Suspicion::Bare(sent),
+                            // Refused without any: they are not at fault, and stay unconfirmed.
+                            Suspicion::None | Suspicion::Bare(_) => return,
+                        };
+                        let report = self.draft(driver, estimator, now);
+                        self.keep(driver, report);
                     }
                 }
             }
+        }
+    }
+
+    /// Outcomes that the confirmed report did not carry make a new one (`WU-116`).
+    fn send_what_is_left(&mut self, driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) {
+        if !self.outcomes_to_send().is_empty() {
+            let report = self.draft(driver, estimator, now);
+            self.keep(driver, report);
         }
     }
 
@@ -1370,8 +1784,17 @@ impl PatchEngine {
     #[must_use]
     pub fn next_wake_mono_ms(&self, now: u64, has_patch: bool, timing: &PatchTiming) -> u64 {
         let mut wake = self.next_look_mono_ms.min(self.next_scan.map_or(now, |(due, _)| due));
-        if self.looking || self.running.is_some() {
+        if self.worker.is_inheriting() {
+            // The ordinary times do not count meanwhile, and may lie in the past.
+            let scan = if self.inherited_is_quiet { self.next_inherited_scan_ms } else { u64::MAX };
+            wake = self.next_inherited_look_ms.min(scan);
+        }
+        if self.look_hangs {
+            wake = now.saturating_add(ALLOWED_WAKE_MS);
+        } else if self.looking || self.running.is_some() || self.work.is_some() || self.verify_due {
             wake = now.saturating_add(POLL_WAKE_MS);
+        } else if self.allowed.is_some() {
+            wake = wake.min(now.saturating_add(ALLOWED_WAKE_MS));
         }
         if has_patch && !self.paused_for_session && !self.state.confirmed {
             let send = match (&self.in_flight, self.last_new_report_mono_ms) {
@@ -1383,6 +1806,12 @@ impl PatchEngine {
         }
         wake
     }
+}
+
+/// Goes on to the next suspect.
+fn next_alone(mut ids: Vec<Id>) -> Suspicion {
+    ids.pop();
+    if ids.is_empty() { Suspicion::None } else { Suspicion::Alone(ids) }
 }
 
 fn identity(raw: &RawUpdate) -> Option<UpdateIdentity> {

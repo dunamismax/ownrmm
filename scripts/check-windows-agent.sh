@@ -95,4 +95,15 @@ SQLX_OFFLINE=true cargo clippy \
   --target "$TARGET" \
   -- -D warnings
 
+echo "Checking Windows target (${TARGET}) for ownrmm-agent --features dev-ca,lab-install (all targets)..."
+SQLX_OFFLINE=true cargo clippy \
+  --config "$cfg_override" \
+  --config "$inc_override" \
+  -p ownrmm-agent \
+  --features dev-ca,lab-install \
+  --all-targets \
+  --locked \
+  --target "$TARGET" \
+  -- -D warnings
+
 echo "Windows agent clippy check passed (${TARGET}; note: aws-lc-sys C build, linking, and runtime tests still run on Windows CI and lab VMs)."

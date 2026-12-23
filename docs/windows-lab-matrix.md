@@ -199,3 +199,41 @@ Recorded 2026-12-22. What the machines answered about Windows Update itself is i
 - **The native test suite** was run as `SYSTEM`: 94 passed and 2 failed, because both make a "standard user" from their own token, which cannot be done from `SYSTEM`. Over SSH seven others fail instead, because nobody is signed in and DPAPI has no key for the logon. CI's runner has neither limit.
 - **Not seen:** a feature update on offer, one update in two revisions, a real MDM enrolment, and the Configuration Manager client.
 - The four disposable VMs were restored to their newest clean checkpoint and passed `check-clean`.
+
+---
+
+## 9. Downloading and installing updates (`P3.1c`)
+
+Recorded 2026-12-22. What the machines answered about Windows itself is in [patching.md, section 16](spec/patching.md#16-what-microsofts-documentation-does-not-settle). This is what the agent did.
+
+- **Builds.** `x86_64-pc-windows-msvc` release builds made on the build VM. The *plain* one, without a feature, is what ships: `scripts/agent-cannot-install.sh` found none of the calls that download or install in it, and refused the lab build, which has all of them. The *lab* one has `--features dev-ca,lab-install` and, in the sources sent to the VM only, a scan every 3 minutes, a look every 20 seconds, a report every 5 seconds at most and 1 minute in place of the 15 minutes of `WU-36` and `WU-45`.
+- **How an update came to be on offer.** The machines were up to date. The .NET cumulative update (`KB5139772`, `KB5139806`), and on Windows 11 the cumulative update of Windows (`KB5143899`), were removed by hand and the VM restarted. The agent was then told what to install by `lab-install.json`. Every restart was made by hand.
+- **The service against a real server.** The lab build was installed with `install.ps1` and reported to an `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. Each outcome was read from `device_patch_outcomes`.
+
+| Case | Machine | What happened |
+| --- | --- | --- |
+| No permission | All three | It scanned and reported `observe`. With an update on offer and downloaded, it did nothing. An order file without the agent's own protected ACL was refused |
+| A good install | Windows Server 2019 | Started, `installed_unverified` 17 s later, `verified` by the agent's own search 5 s after that. Windows' package list and update history agreed, with `OwnRMM` as the client |
+| Download, then install | Windows 10 LTSC | `downloaded` after 4 s, then `installed_unverified`, then `verified` |
+| The service killed 6 s into an install | Windows Server 2019 | The next process found `IsBusy` true and reported `unknown`. Windows finished 2 s later. The next search, with the restart warning, made it `restart_pending` with the cause `ownrmm`. After a restart: `verified` |
+| Power cut 3 s into an install | Windows Server 2019 | After the boot: `not_installed`, which Windows' package list confirmed. Not tried again in that window. The boot key was gone |
+| A failed install | Windows 10 LTSC | Its content had been deleted, and Windows still called it downloaded. `failed` with `0x80246010`. This changed the rule (`WU-118`) |
+| Windows busy with somebody else's install | Windows Server 2019 | `blocked` was `busy`, nothing started. Afterwards it found that the update waited for a restart, scanned, and left it alone |
+| A restart due, not ours | Windows 10 LTSC | Reported as `pending` with the cause `other`. The update was not installed again |
+| Content deleted by hand, on each version | All three | Windows called it downloaded, and the install failed with `0x80246010` within 2 s on Windows 10, Windows 11 and Server 2019 alike |
+| A metered connection | Windows 10 LTSC | `blocked` was `metered` and nothing was downloaded. After the mark was removed the download started |
+| Too little room | Windows Server 2019 | With a minimum above the 55 GB that were free: attention `low_disk`, nothing started |
+| Too little of the window left | Windows Server 2019 | With 20 minutes left: `no_window` |
+| The update service stopped during a scan | Windows 11 Pro | `failed`, `0x8024001e` |
+
+| The cumulative update of Windows itself | Windows 11 Pro `26H2` | Its content had been deleted, so the first install failed with `0x80246010`, and the agent downloaded it again by itself. The connection was marked as metered during that download: it was cancelled (`5`, `0x8024000b`), recorded as `not_started`, and followed by a scan. With the mark gone: downloaded in 94 s, installed in 2 minutes, `restart_pending`, and after a restart `verified`, with the build at `26300.10253` |
+| A success that was none | Windows 11 Pro | Three times Windows returned 2 with a restart required after 0.5 to 3 s. After the restart the agent recorded `not_installed`, and the package list and the build number agreed |
+| The service killed 30 s into the cumulative update | Windows 11 Pro | `IsBusy` said false for other processes throughout, so the next process of the agent could only search. It reported `unknown`, then `restart_pending` once its search had found the update, then `verified` after a restart, with the build at `26300.10253`. An earlier version of the agent had trusted `IsBusy` (`WU-31`) |
+| No permission taken from anywhere else | Windows 10 LTSC, Windows 11 Pro | After `lab-install.json` was removed, `control` was `observe` again with the next report |
+
+- **Item 1, watched:** no restart was planned by Windows after any install through this interface, with `AUOptions` 2 and without ([patching.md, section 16, item 1](spec/patching.md#16-what-microsofts-documentation-does-not-settle)).
+- **Seen on real Windows:** an HRESULT for an update, a busy Windows, a pending restart (ours and not ours), low disk space, a metered pause, a cancelled download, content that was gone, a late end after the agent had been killed.
+- **Only with the simulated driver:** several updates in one download of which some fail, licence terms, an update that asks the user, a completion after the limit of 3 or 6 hours, a journal that cannot be written, and an outcome that the server refuses. No update on offer had open licence terms or could ask for input.
+- **Found by the lab and changed in the rules or the code:** `WU-20`, `WU-31`, `WU-33`, `WU-36`, `WU-45`, `WU-118`. On Windows Server 2019 the agent first took "class not registered" for an unknown cost and downloaded nothing. A verified install had counted as one of three failures, and an install that the agent did not live to see had not used up its window.
+- **Native tests** on the build VM: as `SYSTEM`, `wu_117_work_is_prepared_and_given_up_without_starting_anything` passed. The whole suite over SSH had the same seven failures as in section 8, for the same reason.
+- The four disposable VMs were restored to their newest clean checkpoint and passed `check-clean`. No update was installed on the build VM.

@@ -17,23 +17,23 @@ use crate::patch::*;
 use crate::sim::{ScriptedRecv, SessionTranscript, SimulatedDriver, SimulatedPatchBackend, SimulatedTransport};
 use crate::transport::EnrollResult;
 
-const HOUR: u64 = 3_600_000;
-const NOW_MS: u64 = 1_797_900_000_000;
-const WINDOWS_UPDATE: &str = "9482f4b4-e343-43b6-b170-9a65bc822c77";
+pub(super) const HOUR: u64 = 3_600_000;
+pub(super) const NOW_MS: u64 = 1_797_900_000_000;
+pub(super) const WINDOWS_UPDATE: &str = "9482f4b4-e343-43b6-b170-9a65bc822c77";
 const MICROSOFT_UPDATE: &str = "7971f918-a847-4430-9279-4a52d1efe18d";
 const WSUS: &str = "3da21691-e39d-4da6-8a4b-b43877bcb1b7";
-const SECURITY: &str = "0fa1201d-4330-4fa8-8ae9-b877473b6441";
-const DEFINITIONS: &str = "e0789628-ce08-4437-be74-2495b842f43b";
-const DEAD_SERVER: u32 = 0x8024_0438;
+pub(super) const SECURITY: &str = "0fa1201d-4330-4fa8-8ae9-b877473b6441";
+pub(super) const DEFINITIONS: &str = "e0789628-ce08-4437-be74-2495b842f43b";
+pub(super) const DEAD_SERVER: u32 = 0x8024_0438;
 /// 2026-12-08, a second Tuesday.
-const PATCH_TUESDAY: u64 = 1_796_688_000_000;
+pub(super) const PATCH_TUESDAY: u64 = 1_796_688_000_000;
 
-fn service(id: &str, managed: bool, default_au: bool) -> RawUpdateService {
+pub(super) fn service(id: &str, managed: bool, default_au: bool) -> RawUpdateService {
     RawUpdateService { service_id: id.to_uppercase(), managed, default_au }
 }
 
 /// A machine that nobody manages, as the lab machines were.
-fn plain() -> RawEnvironment {
+pub(super) fn plain() -> RawEnvironment {
     RawEnvironment {
         services: Some(vec![service(WINDOWS_UPDATE, false, true)]),
         policy: Some(BTreeMap::new()),
@@ -42,27 +42,29 @@ fn plain() -> RawEnvironment {
         configuration_manager: Some(false),
         restart_required: Some(false),
         pause: RawPause::Absent,
+        boot: RawBoot::Absent,
+        busy: None,
     }
 }
 
-fn number(value: u32) -> RawPolicyValue {
+pub(super) fn number(value: u32) -> RawPolicyValue {
     RawPolicyValue::Number(value)
 }
 
-fn with_policy(values: &[(&str, RawPolicyValue)]) -> RawEnvironment {
+pub(super) fn with_policy(values: &[(&str, RawPolicyValue)]) -> RawEnvironment {
     let policy = values.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect();
     RawEnvironment { policy: Some(policy), ..plain() }
 }
 
-fn wsus_policy() -> [(&'static str, RawPolicyValue); 2] {
+pub(super) fn wsus_policy() -> [(&'static str, RawPolicyValue); 2] {
     [("UseWUServer", number(1)), ("WUServer", RawPolicyValue::Text("http://wsus.example.invalid:8530".to_owned()))]
 }
 
-fn update_id(n: u32) -> String {
+pub(super) fn update_id(n: u32) -> String {
     format!("{n:08X}-0000-4000-8000-000000000000")
 }
 
-fn update(n: u32, revision: i32) -> RawUpdate {
+pub(super) fn update(n: u32, revision: i32) -> RawUpdate {
     RawUpdate {
         update_id: Some(update_id(n)),
         revision: Some(revision),
@@ -80,10 +82,14 @@ fn update(n: u32, revision: i32) -> RawUpdate {
         max_download_bytes: Some(1_594_518_896),
         changed_ms: Some(PATCH_TUESDAY),
         supersedes: Vec::new(),
+        software: Some(true),
+        installed: Some(false),
+        restart_required: Some(false),
+        recommended_disk_mb: Some(0),
     }
 }
 
-fn found(code: i32, warnings: &[u32], updates: Vec<RawUpdate>) -> Result<RawSearch, Option<u32>> {
+pub(super) fn found(code: i32, warnings: &[u32], updates: Vec<RawUpdate>) -> Result<RawSearch, Option<u32>> {
     let returned = u32::try_from(updates.len()).expect("few");
     Ok(RawSearch { code, warnings: Some(warnings.to_vec()), updates, returned })
 }
@@ -119,7 +125,7 @@ impl Bench {
 
     fn tick(&mut self) {
         let now = self.driver.clock.now_ms();
-        self.engine.tick(&mut self.driver, &self.estimator, &self.timing, now);
+        self.engine.tick(&mut self.driver, &self.estimator, &self.timing, PatchInputs::default(), now);
     }
 
     /// Passes time as a machine that is awake does, a minute at a time.
@@ -162,11 +168,11 @@ impl Bench {
     }
 }
 
-fn snapshot(report: &PatchReport) -> &PatchSnapshot {
+pub(super) fn snapshot(report: &PatchReport) -> &PatchSnapshot {
     report.snapshot.as_ref().expect("a snapshot")
 }
 
-fn attempt(report: &PatchReport) -> &ScanAttempt {
+pub(super) fn attempt(report: &PatchReport) -> &ScanAttempt {
     report.attempt.as_ref().expect("an attempt")
 }
 
@@ -654,7 +660,7 @@ fn wu_98_a_machine_without_the_interface_says_that_it_cannot_scan() {
     // A system that has no such interface at all sends nothing (`WU-1`).
     bench.driver.patch = None;
     let mut engine = PatchEngine::open(&SimulatedDriver::new(3));
-    engine.tick(&mut bench.driver, &bench.estimator, &bench.timing, 1);
+    engine.tick(&mut bench.driver, &bench.estimator, &bench.timing, PatchInputs::default(), 1);
     assert!(engine.report().is_none());
 }
 
@@ -678,7 +684,7 @@ fn wu_116_the_record_survives_a_restart_and_a_damaged_one_is_lost_as_a_whole() {
     raw[middle] ^= 1;
     crate::store::write_atomic(bench.driver.storage(), PATCH_STATE_PATH, &raw, bench.driver.rng()).expect("written");
     assert!(PatchEngine::open(&bench.driver).report().is_none());
-    bench.engine.reset(bench.driver.storage());
+    bench.engine.reset(&bench.driver);
     assert!(bench.engine.report().is_none());
     assert!(bench.driver.storage().read_file(PATCH_STATE_PATH, 1 << 21).is_err(), "nothing of one tenant is left");
 }
@@ -687,14 +693,14 @@ fn wu_116_the_record_survives_a_restart_and_a_damaged_one_is_lost_as_a_whole() {
 // Through the agent's loop
 // ---------------------------------------------------------------------------------------------------------
 
-struct Loop {
-    agent: AgentLoop,
-    driver: SimulatedDriver,
-    transport: SimulatedTransport,
-    machine: SimulatedPatchBackend,
+pub(super) struct Loop {
+    pub agent: AgentLoop,
+    pub driver: SimulatedDriver,
+    pub transport: SimulatedTransport,
+    pub machine: SimulatedPatchBackend,
 }
 
-fn enrolled(answer: Result<RawSearch, Option<u32>>) -> Loop {
+pub(super) fn enrolled(answer: Result<RawSearch, Option<u32>>) -> Loop {
     let mut driver = SimulatedDriver::new(11);
     driver.enrollment_token = Some(EnrollmentToken::from_random(&[0x53; 32]));
     let machine = SimulatedPatchBackend::default();
@@ -717,7 +723,7 @@ fn enrolled(answer: Result<RawSearch, Option<u32>>) -> Loop {
 
 impl Loop {
     /// One connection to a server that announces `features`.
-    fn connect(&mut self, features: &[&str], script: Vec<ScriptedRecv>) -> Vec<Framed<AgentFrame>> {
+    pub(super) fn connect(&mut self, features: &[&str], script: Vec<ScriptedRecv>) -> Vec<Framed<AgentFrame>> {
         let welcome = Welcome {
             session_id: Id::parse("00000001-0000-4000-8000-000000000422").expect("session id"),
             server_time_ms: NOW_MS + self.driver.clock.now_ms(),
@@ -734,7 +740,7 @@ impl Loop {
     }
 }
 
-fn reports(frames: &[Framed<AgentFrame>]) -> Vec<(u64, PatchReport)> {
+pub(super) fn reports(frames: &[Framed<AgentFrame>]) -> Vec<(u64, PatchReport)> {
     let report = |f: &Framed<AgentFrame>| match &f.frame {
         AgentFrame::PatchReport(report) => Some((f.seq, (**report).clone())),
         _ => None,
@@ -742,12 +748,12 @@ fn reports(frames: &[Framed<AgentFrame>]) -> Vec<(u64, PatchReport)> {
     frames.iter().filter_map(report).collect()
 }
 
-fn ack(seq: u64, re: u64, ack: PatchReportAck) -> ScriptedRecv {
+pub(super) fn ack(seq: u64, re: u64, ack: PatchReportAck) -> ScriptedRecv {
     let framed = Framed { seq, re: Some(re), frame: ServerFrame::PatchReportAck(ack) };
     ScriptedRecv::Text(framed.encode(&EffectiveLimits::BUILT_IN).expect("a valid answer"))
 }
 
-fn answer(report: &PatchReport, status: PatchAckStatus) -> PatchReportAck {
+pub(super) fn answer(report: &PatchReport, status: PatchAckStatus) -> PatchReportAck {
     PatchReportAck {
         report_id: report.report_id.clone(),
         sequence: report.sequence,
@@ -757,7 +763,7 @@ fn answer(report: &PatchReport, status: PatchAckStatus) -> PatchReportAck {
     }
 }
 
-fn wait(ms: u64) -> ScriptedRecv {
+pub(super) fn wait(ms: u64) -> ScriptedRecv {
     ScriptedRecv::Tick { advance_ms: ms }
 }
 

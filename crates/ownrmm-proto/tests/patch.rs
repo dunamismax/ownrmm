@@ -10,6 +10,8 @@ use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::patch::*;
 
 const NOW: u64 = 1_800_000_000_000;
+const DEAD: u32 = 0x8024_0438;
+const RESTART: u32 = WARNING_RESTART_REQUIRED;
 const KIND: [OperationKind; 3] = [OperationKind::Scan, OperationKind::Download, OperationKind::Install];
 
 fn id(byte: u8) -> Id {
@@ -212,8 +214,6 @@ fn wu_9_and_wu_11_an_absent_severity_stays_absent_and_a_title_is_cleaned() {
 
 #[test]
 fn wu_20_and_wu_21_only_a_clean_search_is_complete_and_a_failed_one_makes_no_snapshot() {
-    const DEAD: u32 = 0x8024_0438;
-    const RESTART: u32 = WARNING_RESTART_REQUIRED;
     let cases: [(i32, &[u32], bool, ScanResult, bool); 18] = [
         (2, &[], true, ScanResult::Succeeded, true),
         // WU-23: an empty scan is a good answer.
@@ -267,15 +267,31 @@ fn wu_32_and_wu_33_each_update_answers_for_itself() {
         (None, Unknown),
     ];
     for (code, outcome) in install {
-        assert_eq!(OutcomeState::of_install(code, false, false), outcome, "install, code {code:?}");
-        let with_restart = if outcome == InstalledUnverified { RestartPending } else { outcome };
-        assert_eq!(OutcomeState::of_install(code, true, false), with_restart, "its own restart, code {code:?}");
-        assert_eq!(OutcomeState::of_install(code, false, true), with_restart, "the batch's restart, code {code:?}");
-        let download = if outcome == InstalledUnverified { Downloaded } else { outcome };
-        assert_eq!(OutcomeState::of_download(code), download, "download, code {code:?}");
+        let (no, yes) = (Some(false), Some(true));
+        assert_eq!(OutcomeState::of_install(code, no, no), outcome, "install, code {code:?}");
+        let worked = outcome == InstalledUnverified;
+        let with_restart = if worked { RestartPending } else { outcome };
+        for (own, operation) in [(yes, no), (no, yes), (yes, None), (None, yes)] {
+            let read = OutcomeState::of_install(code, own, operation);
+            assert_eq!(read, with_restart, "code {code:?}, restart {own:?} and {operation:?}");
+        }
+        // A restart that could not be read is not "no restart".
+        let unread = if worked { Unknown } else { outcome };
+        for (own, operation) in [(None, no), (no, None), (None, None)] {
+            assert_eq!(OutcomeState::of_install(code, own, operation), unread, "code {code:?}");
+        }
+        // Every outcome of a download is final, and one that the agent stopped itself did not fail.
+        let (download, stopped) = match code {
+            Some(2) => (Downloaded, Downloaded),
+            Some(0) => (NotStarted, NotStarted),
+            _ => (Failed, NotStarted),
+        };
+        assert_eq!(OutcomeState::of_download(code, false), download, "download, code {code:?}");
+        assert_eq!(OutcomeState::of_download(code, true), stopped, "stopped download, code {code:?}");
+        assert!(!download.is_open() && !stopped.is_open());
     }
     // A batch of three that Windows calls a success: one worked, one failed, one did not answer.
-    let batch = [Some(2), Some(4), None].map(|code| OutcomeState::of_install(code, false, false));
+    let batch = [Some(2), Some(4), None].map(|code| OutcomeState::of_install(code, Some(false), Some(false)));
     assert_eq!(batch, [InstalledUnverified, Failed, Unknown]);
     assert!(batch.iter().all(|outcome| !outcome.is_installed()), "no result closes an update by itself");
 }
@@ -284,7 +300,7 @@ fn wu_32_and_wu_33_each_update_answers_for_itself() {
 fn wu_34_only_a_complete_later_search_settles_an_outcome() {
     use OutcomeState::*;
     let good = VerifyingSearch {
-        complete: true,
+        quality: SearchQuality::Clean,
         began_after_outcome: true,
         nothing_before: 0,
         finding: SearchFinding::Installed,
@@ -303,11 +319,15 @@ fn wu_34_only_a_complete_later_search_settles_an_outcome() {
             let expected = if judged { settled } else { outcome };
             assert_eq!(outcome.after_search(&search), expected, "{outcome:?} and {finding:?}");
             for weak in [
-                VerifyingSearch { complete: false, ..search },
+                VerifyingSearch { quality: SearchQuality::Unusable, ..search },
                 VerifyingSearch { began_after_outcome: false, ..search },
             ] {
                 assert_eq!(outcome.after_search(&weak), outcome, "{outcome:?} and {weak:?}");
             }
+            // Every search on a machine that waits for a restart says so. It can still show that one update does.
+            let waiting = VerifyingSearch { quality: SearchQuality::RestartWarning, ..search };
+            let expected = if finding == SearchFinding::RestartRequired { expected } else { outcome };
+            assert_eq!(outcome.after_search(&waiting), expected, "{outcome:?} and {waiting:?}");
         }
     }
     // Only a boot ends the wait for a restart, and it proves nothing about the update.
@@ -326,6 +346,25 @@ fn wu_34_only_a_complete_later_search_settles_an_outcome() {
     assert_eq!(open, [Unknown, InstalledUnverified, RestartPending, Unresolved]);
     let installed: Vec<_> = OutcomeState::ALL.iter().copied().filter(|outcome| outcome.is_installed()).collect();
     assert_eq!(installed, [Verified]);
+}
+
+#[test]
+fn wu_34_a_restart_warning_is_the_only_one_that_a_search_may_carry() {
+    use SearchQuality::*;
+    let cases: [(i32, Option<&[u32]>, SearchQuality); 9] = [
+        (2, Some(&[]), Clean),
+        (2, Some(&[RESTART]), RestartWarning),
+        (2, Some(&[RESTART, RESTART]), RestartWarning),
+        (2, Some(&[RESTART, DEAD]), Unusable),
+        (2, Some(&[DEAD]), Unusable),
+        (2, None, Unusable),
+        (3, Some(&[RESTART]), Unusable),
+        (3, Some(&[]), Unusable),
+        (4, Some(&[]), Unusable),
+    ];
+    for (code, warnings, quality) in cases {
+        assert_eq!(SearchQuality::of(code, warnings), quality, "code {code}, {warnings:x?}");
+    }
 }
 
 /// A worker that has made its first complete scan.
@@ -419,6 +458,42 @@ fn wu_31_a_new_process_always_scans_first_and_a_cancelled_scan_does_not_count() 
     assert!(worker.completed(scan, COMPLETE, 6));
     assert_eq!(worker.state(), WorkerState::RescanRequired);
     assert_eq!(worker.cancel(7), WorkerAction::Nothing, "nothing runs");
+}
+
+#[test]
+fn wu_31_an_install_of_an_earlier_process_lets_nothing_but_a_scan_start() {
+    let mut worker = Worker::inheriting(1_000);
+    assert_eq!((worker.state(), worker.current_kind()), (WorkerState::Inherited, None));
+    assert_eq!(worker.start(OperationKind::Install, 1_000), Err(StartRefusal::Busy));
+    assert_eq!(worker.start(OperationKind::Download, 1_000), Err(StartRefusal::Busy));
+    assert_eq!(worker.cancel(1_001), WorkerAction::Nothing, "it is not this process's to cancel");
+    let scan = worker.start(OperationKind::Scan, 1_000).expect("a scan may start");
+    assert_eq!(worker.state(), WorkerState::Running);
+    assert!(worker.completed(scan, COMPLETE, 1_002));
+    assert_eq!(worker.state(), WorkerState::Inherited, "a scan does not end it");
+    let mut ended = worker.clone();
+    ended.inherited_ended();
+    assert_eq!(ended.state(), WorkerState::RescanRequired, "and what it left is in doubt all the same");
+
+    // Windows 11 says that it is not busy in the middle of an install.
+    let last = 999 + INSTALL_LIMIT_MS;
+    for busy in [Some(false), Some(true), None] {
+        assert_eq!(worker.look_at_inherited(last, busy), WorkerAction::Nothing);
+        assert_eq!(worker.state(), WorkerState::Inherited);
+    }
+    let mut quiet = worker.clone();
+    assert_eq!(quiet.look_at_inherited(last + 1, Some(false)), WorkerAction::Nothing);
+    assert_eq!(quiet.state(), WorkerState::RescanRequired, "after its limit that is enough");
+    for busy in [Some(true), None] {
+        let mut worker = worker.clone();
+        assert_eq!(worker.look_at_inherited(last + 1, busy), WorkerAction::ReportStuck);
+        assert_eq!(worker.state(), WorkerState::Stuck);
+        assert_eq!(worker.look_at_inherited(last + 2, busy), WorkerAction::Nothing, "said once");
+        assert_eq!(worker.start(OperationKind::Install, last + 2), Err(StartRefusal::Busy));
+        assert_eq!(worker.look_at_inherited(last + 3, Some(false)), WorkerAction::Nothing);
+        assert_eq!(worker.state(), WorkerState::RescanRequired);
+        assert_eq!(worker.look_at_inherited(last + 4, busy), WorkerAction::Nothing, "it is over");
+    }
 }
 
 #[test]

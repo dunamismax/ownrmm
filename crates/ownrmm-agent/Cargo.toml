@@ -12,6 +12,9 @@ publish.workspace = true
 # Allows local developer and lab runs to supply a development certificate authority and port
 # explicitly (`PR-1`, `PR-3`). No release build enables it.
 dev-ca = ["ownrmm-agent-core/dev-ca"]
+# Lets a lab machine download and install the updates that `lab-install.json` names (`WU-4`, `P3.1c`). No release build
+# enables it: scripts/ci-agent-build.sh fails if the finished program can install anything.
+lab-install = ["ownrmm-agent-core/lab-install"]
 
 [dependencies]
 ownrmm-proto.workspace = true

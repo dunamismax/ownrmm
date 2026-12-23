@@ -86,7 +86,7 @@ classify() {
     scripts/ci-rust-toolchain.sh) echo "rust server agent ops" ;;
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh | scripts/ci-postgres-version.sh) echo "rust server ops" ;;
-    scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh) echo "agent ops" ;;
+    scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh | scripts/agent-cannot-install.sh) echo "agent ops" ;;
     web/*) echo "server web" ;;
     site/*) echo web ;;
     scripts/* | deploy/* | installer/*) echo ops ;;

@@ -1193,6 +1193,16 @@ impl EventLog for StderrEventLog {
                     "{{\"event\":\"patch_scan_finished\",\"trigger\":\"{trigger}\",\"result\":\"{result}\",\"source\":\"{source}\",\"hresult\":{hresult}}}"
                 );
             }
+            LogEvent::PatchWorkStarted { operation, updates } => {
+                eprintln!("{{\"event\":\"patch_work_started\",\"operation\":\"{operation}\",\"updates\":{updates}}}");
+            }
+            LogEvent::PatchWorkFinished { operation, code, hresult } => {
+                let code = code.map_or_else(|| "null".to_owned(), |code| code.to_string());
+                let hresult = hresult.map_or_else(|| "null".to_owned(), |code| format!("\"0x{code:08x}\""));
+                eprintln!(
+                    "{{\"event\":\"patch_work_finished\",\"operation\":\"{operation}\",\"code\":{code},\"hresult\":{hresult}}}"
+                );
+            }
             LogEvent::PatchScanStuck => {
                 eprintln!("{{\"event\":\"patch_scan_stuck\"}}");
             }

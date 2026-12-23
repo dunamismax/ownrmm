@@ -777,6 +777,7 @@ Report a vulnerability in private, through GitHub's private vulnerability report
 | Thread count / listening ports | `13` threads / `0` TCP, `0` UDP | `12` threads / `0` TCP, `0` UDP | `0` listening ports |
 
 - **`dev-ca` build gate (`PR-1`, `PR-3`).** Release builds of `ownrmm-agent` never enable `dev-ca` and refuse `--dev-ca`, `--port` and `--connect` (`pr_1_pr_3_release_build_refuses_dev_ca_port_and_connect_flags` and `crates/ownrmm-agent-core/tests/release_trust.rs`, also verified on the CI `+crt-static` release binary across clean Windows 10, Windows 11, and Windows Server 2019 lab VMs).
+- **`lab-install` build gate (`WU-4`, `P3.1c`).** Nothing that ships can download or install a Windows update before `P3.2a` reads the policy that allows it. The calls are compiled only with this feature, and the backend of a build without it refuses every request (`wu_4_the_shipped_backend_refuses_every_download_and_install`). `PatchPermission::from_policy` answers nothing for every policy, and only a test or a build with the feature can make a permission by hand (`wu_4_no_policy_frame_or_cached_policy_starts_an_install`). `scripts/ci-agent-build.sh` reads each finished program for the names of those calls and fails if one is there; without the name of the search, its counter-check, it fails as well.
 
 
 - Say what you found, how to reproduce it on a lab instance, and what it lets someone do. A report needs no exploit.

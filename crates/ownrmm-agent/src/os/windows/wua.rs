@@ -1,12 +1,12 @@
-//! The Windows Update Agent, read only (`docs/spec/patching.md`, `WU-12` to `WU-20`, `WU-26` to `WU-29`; `P3.1b`).
+//! The Windows Update Agent (`docs/spec/patching.md`, `WU-12` to `WU-20`, `WU-26` to `WU-29`, `WU-34`; `P3.1b`).
 //!
 //! One thread makes every call, with a COM apartment of its own. The agent's loop sends it commands over a bounded
 //! channel and never waits for it. A search is asynchronous, so that it can be cancelled: the thread waits for the
 //! completion callback and looks at the cancellation flag meanwhile. It keeps no time limit itself. The limits are
 //! `ownrmm_agent_core::patch`'s, which also decides what every value means.
 //!
-//! Nothing here downloads, installs, hides or accepts anything, adds a service, sets `ServerSelection`, or writes to
-//! the registry. The interfaces are called by name through `IDispatch`, which every one of them has. That leaves one
+//! Nothing in this file downloads, installs, hides or accepts anything, adds a service, sets `ServerSelection`, or
+//! writes to the registry. What does is `wua_work`, which is not part of a shipped agent (`WU-4`). The interfaces are called by name through `IDispatch`, which every one of them has. That leaves one
 //! foreign layout to get right in place of some fifteen.
 
 #![expect(unsafe_code, reason = "raw COM calls live only under crates/ownrmm-agent/src/os/")]
@@ -22,9 +22,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ownrmm_agent_core::patch::{
-    MAX_SEARCH_UPDATES, PatchBackend, PatchEvent, RawEnvironment, RawPause, RawPolicyValue, RawScan, RawSearch,
-    RawUpdate, RawUpdateService,
+    MAX_SEARCH_UPDATES, PatchBackend, PatchEvent, RawBoot, RawEnvironment, RawPause, RawPolicyValue, RawScan,
+    RawSearch, RawUpdate, RawUpdateService,
 };
+#[cfg(feature = "lab-install")]
+use ownrmm_agent_core::patch::{WorkOrder, WorkRequest};
+use ownrmm_proto::encoding::Id;
+use ownrmm_proto::patch::UpdateIdentity;
 use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK, SysFreeString};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
@@ -57,6 +61,16 @@ const CRITERIA: &str = "(IsInstalled=0 and Type='Software' and DeploymentAction=
                         (IsInstalled=0 and Type='Software' and DeploymentAction='OptionalInstallation')";
 /// Who asks, for Windows' own update history (`WU-17`).
 const CLIENT_NAME: &str = "OwnRMM";
+/// Everything that is installed (`WU-34`).
+const INSTALLED_CRITERIA: &str = "(IsInstalled=1 and Type='Software' and DeploymentAction='Installation') or \
+                                  (IsInstalled=1 and Type='Software' and DeploymentAction='OptionalInstallation')";
+/// `utSoftware`.
+const TYPE_SOFTWARE: i32 = 1;
+
+/// The volatile key that names the present boot (`WU-114`). It is gone after a shutdown, so nothing of it is left behind
+/// by an uninstall.
+pub(super) const BOOT_KEY: &str = r"SOFTWARE\OwnRMMAgentBoot";
+pub(super) const BOOT_VALUE: &str = "Id";
 
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
 const POLICY_AU_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
@@ -102,15 +116,15 @@ struct IDispatchVtbl {
 }
 
 /// An HRESULT that a call returned.
-type Fault = u32;
+pub(super) type Fault = u32;
 
 const NULL_GUID: GUID = GUID::from_u128(0);
 
-fn fault(hr: HRESULT) -> Fault {
+pub(super) fn fault(hr: HRESULT) -> Fault {
     hr.cast_unsigned()
 }
 
-fn fault_of(error: &WmiError) -> Option<Fault> {
+pub(super) fn fault_of(error: &WmiError) -> Option<Fault> {
     match *error {
         WmiError::AccessDenied => Some(0x8007_0005),
         WmiError::NotApplicable => Some(0x8004_0154),
@@ -120,10 +134,10 @@ fn fault_of(error: &WmiError) -> Option<Fault> {
 }
 
 /// An automation object. Dropping it releases it.
-struct Object(ComPtr);
+pub(super) struct Object(ComPtr);
 
 impl Object {
-    fn create(class: &GUID) -> Result<Self, Fault> {
+    pub(super) fn create(class: &GUID) -> Result<Self, Fault> {
         let mut raw = ptr::null_mut();
         // SAFETY: the thread has a COM apartment (`ComApartmentGuard`), and `raw` is a valid place for the pointer.
         let hr = unsafe { CoCreateInstance(class, ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_IDISPATCH, &mut raw) };
@@ -134,7 +148,7 @@ impl Object {
     }
 
     /// The object that a VARIANT holds, with a reference of its own.
-    fn from_variant(value: &OwnedVariant) -> Result<Self, Fault> {
+    pub(super) fn from_variant(value: &OwnedVariant) -> Result<Self, Fault> {
         // SAFETY: `value` is an initialized VARIANT, and the pointer is read only for the two types that hold one.
         let held = unsafe {
             let inner = &(*value.as_ptr()).Anonymous.Anonymous;
@@ -161,7 +175,7 @@ impl Object {
     }
 
     /// A VARIANT that holds this object and a reference to it.
-    fn to_variant(&self) -> OwnedVariant {
+    pub(super) fn to_variant(&self) -> OwnedVariant {
         variant_of(self.0.as_ptr(), VT_DISPATCH)
     }
 
@@ -227,15 +241,15 @@ impl Object {
         self.invoke(name, DISPATCH_PROPERTYGET, Vec::new())
     }
 
-    fn set(&self, name: &str, value: OwnedVariant) -> Result<(), Fault> {
+    pub(super) fn set(&self, name: &str, value: OwnedVariant) -> Result<(), Fault> {
         self.invoke(name, DISPATCH_PROPERTYPUT, vec![value]).map(drop)
     }
 
-    fn call(&self, name: &str, args: Vec<OwnedVariant>) -> Result<OwnedVariant, Fault> {
+    pub(super) fn call(&self, name: &str, args: Vec<OwnedVariant>) -> Result<OwnedVariant, Fault> {
         self.invoke(name, DISPATCH_METHOD, args)
     }
 
-    fn object(&self, name: &str) -> Result<Self, Fault> {
+    pub(super) fn object(&self, name: &str) -> Result<Self, Fault> {
         Self::from_variant(&self.property(name)?)
     }
 
@@ -246,11 +260,11 @@ impl Object {
         }
     }
 
-    fn flag(&self, name: &str) -> Option<bool> {
+    pub(super) fn flag(&self, name: &str) -> Option<bool> {
         self.property(name).ok()?.extract().as_bool()
     }
 
-    fn int(&self, name: &str) -> Option<i32> {
+    pub(super) fn int(&self, name: &str) -> Option<i32> {
         match self.property(name).ok()?.extract() {
             WmiValue::I64(number) => i32::try_from(number).ok(),
             WmiValue::U64(number) => i32::try_from(number).ok(),
@@ -259,7 +273,7 @@ impl Object {
     }
 
     /// The items of a collection, at most `most`, and how many it says it has.
-    fn items(&self, most: usize) -> Result<(Vec<OwnedVariant>, usize), Fault> {
+    pub(super) fn items(&self, most: usize) -> Result<(Vec<OwnedVariant>, usize), Fault> {
         let count = self.int("Count").and_then(|count| usize::try_from(count).ok()).ok_or(fault(E_POINTER))?;
         let mut items = Vec::new();
         for index in 0..count.min(most) {
@@ -278,7 +292,7 @@ impl Object {
 }
 
 /// A VARIANT with a counted reference to `raw`, which is a live interface pointer.
-fn variant_of(raw: *mut c_void, vt: u16) -> OwnedVariant {
+pub(super) fn variant_of(raw: *mut c_void, vt: u16) -> OwnedVariant {
     let mut value = OwnedVariant::new();
     // SAFETY: slot 1 of every interface is `AddRef`. The VARIANT owns that reference and gives it back when it is
     // cleared; both pointer arms of the union have one form.
@@ -328,28 +342,30 @@ fn whole_number(value: &OwnedVariant) -> Option<u64> {
 // The completion callback
 // ---------------------------------------------------------------------------------------------------------
 
+/// A search, a download and an install each have a callback interface of their own, and all have this one form.
 #[repr(C)]
-struct SearchCompletedVtbl {
+struct CallbackVtbl {
     base: IUnknownVtbl,
     invoke: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
 }
 
-/// `ISearchCompletedCallback`. It wakes the thread and does nothing else (`WU-26`).
+/// A callback of the kind `interface`. It wakes the thread and does nothing else (`WU-26`).
 #[repr(C)]
-struct SearchCompleted {
-    vtbl: *const SearchCompletedVtbl,
+pub(super) struct Callback {
+    vtbl: *const CallbackVtbl,
     references: AtomicU32,
+    interface: GUID,
     done: SyncSender<()>,
 }
 
-static SEARCH_COMPLETED: SearchCompletedVtbl = SearchCompletedVtbl {
+static CALLBACK: CallbackVtbl = CallbackVtbl {
     base: IUnknownVtbl { query_interface: completed_query, add_ref: completed_add_ref, release: completed_release },
     invoke: completed_invoke,
 };
 
-impl SearchCompleted {
-    fn create(done: SyncSender<()>) -> Option<ComPtr> {
-        let object = Box::new(Self { vtbl: &raw const SEARCH_COMPLETED, references: AtomicU32::new(1), done });
+impl Callback {
+    pub(super) fn create(interface: GUID, done: SyncSender<()>) -> Option<ComPtr> {
+        let object = Box::new(Self { vtbl: &raw const CALLBACK, references: AtomicU32::new(1), interface, done });
         ComPtr::new(Box::into_raw(object).cast::<c_void>())
     }
 }
@@ -363,7 +379,9 @@ unsafe extern "system" fn completed_query(this: *mut c_void, iid: *const GUID, o
     let same = |known: &GUID| {
         (wanted.data1, wanted.data2, wanted.data3, wanted.data4) == (known.data1, known.data2, known.data3, known.data4)
     };
-    if same(&IID_IUNKNOWN) || same(&IID_SEARCH_COMPLETED) {
+    // SAFETY: `this` was made by `Callback::create` and lives while somebody holds a reference, as the caller does.
+    let own = unsafe { (*this.cast::<Callback>()).interface };
+    if same(&IID_IUNKNOWN) || same(&own) {
         // SAFETY: `this` is the object behind this table, and `out` was checked above.
         unsafe {
             completed_add_ref(this);
@@ -378,25 +396,25 @@ unsafe extern "system" fn completed_query(this: *mut c_void, iid: *const GUID, o
 }
 
 unsafe extern "system" fn completed_add_ref(this: *mut c_void) -> u32 {
-    // SAFETY: `this` was made by `SearchCompleted::create` and lives while somebody holds a reference.
-    let object = unsafe { &*this.cast::<SearchCompleted>() };
+    // SAFETY: `this` was made by `Callback::create` and lives while somebody holds a reference.
+    let object = unsafe { &*this.cast::<Callback>() };
     object.references.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 unsafe extern "system" fn completed_release(this: *mut c_void) -> u32 {
     // SAFETY: as in `completed_add_ref`.
-    let left = unsafe { &*this.cast::<SearchCompleted>() }.references.fetch_sub(1, Ordering::Release) - 1;
+    let left = unsafe { &*this.cast::<Callback>() }.references.fetch_sub(1, Ordering::Release) - 1;
     if left == 0 {
         fence(Ordering::Acquire);
         // SAFETY: that was the last reference, so the box that `create` leaked has no other user.
-        drop(unsafe { Box::from_raw(this.cast::<SearchCompleted>()) });
+        drop(unsafe { Box::from_raw(this.cast::<Callback>()) });
     }
     left
 }
 
 unsafe extern "system" fn completed_invoke(this: *mut c_void, _job: *mut c_void, _args: *mut c_void) -> HRESULT {
     // SAFETY: Windows holds a reference while it calls.
-    let object = unsafe { &*this.cast::<SearchCompleted>() };
+    let object = unsafe { &*this.cast::<Callback>() };
     // A full channel already says "done", and a closed one has nobody left to tell.
     let _ = object.done.try_send(());
     S_OK
@@ -509,9 +527,30 @@ fn read_pause() -> RawPause {
     }
 }
 
+/// What names this boot, if anything did (`WU-114`). A key that is there and says nothing usable is no answer.
+pub(super) fn read_boot() -> RawBoot {
+    match open_hklm_readonly(BOOT_KEY) {
+        Ok(None) => RawBoot::Absent,
+        Ok(Some(key)) => match query_raw_value(&key, BOOT_VALUE, MAX_POLICY_TEXT_BYTES) {
+            Ok(Some((REG_SZ, bytes))) => Id::parse(&registry_text(&bytes)).map_or(RawBoot::Unreadable, RawBoot::Is),
+            Ok(_) | Err(_) => RawBoot::Unreadable,
+        },
+        Err(_) => RawBoot::Unreadable,
+    }
+}
+
+/// `IsBusy`, asked by an installer of its own, so that it speaks for the whole machine (`WU-31`).
+fn read_busy() -> Option<bool> {
+    let session = new_session().ok()?;
+    let installer = Object::from_variant(&session.call("CreateUpdateInstaller", Vec::new()).ok()?).ok()?;
+    installer.flag("IsBusy")
+}
+
 /// Reads everything around a search. Needs a COM apartment.
-fn read_environment() -> RawEnvironment {
+pub(super) fn read_environment(busy: bool) -> RawEnvironment {
     RawEnvironment {
+        boot: read_boot(),
+        busy: if busy { read_busy() } else { None },
         services: read_services(),
         policy: read_policy(),
         mdm_registered: read_mdm_registered(),
@@ -528,7 +567,7 @@ fn read_environment() -> RawEnvironment {
 // The search (WU-19)
 // ---------------------------------------------------------------------------------------------------------
 
-fn read_update(item: &OwnedVariant) -> RawUpdate {
+pub(super) fn read_update(item: &OwnedVariant) -> RawUpdate {
     let Ok(update) = Object::from_variant(item) else { return RawUpdate::default() };
     let identity = update.object("Identity").ok();
     let categories = update.object("Categories").and_then(|categories| categories.items(MAX_LIST));
@@ -560,6 +599,10 @@ fn read_update(item: &OwnedVariant) -> RawUpdate {
         max_download_bytes: update.property("MaxDownloadSize").ok().as_ref().and_then(whole_number),
         changed_ms: update.property("LastDeploymentChangeTime").ok().as_ref().and_then(date_ms),
         supersedes: update.texts("SupersededUpdateIDs").unwrap_or_default(),
+        software: update.int("Type").map(|kind| kind == TYPE_SOFTWARE),
+        installed: update.flag("IsInstalled"),
+        restart_required: update.flag("RebootRequired"),
+        recommended_disk_mb: update.int("RecommendedHardDiskSpace").and_then(|size| u64::try_from(size).ok()),
     }
 }
 
@@ -574,19 +617,43 @@ fn read_warnings(result: &Object) -> Option<Vec<u32>> {
     (count == 0 || !codes.is_empty()).then_some(codes)
 }
 
-fn search(number: u64, abort: &AtomicU64) -> Result<RawSearch, Fault> {
+/// A session that says who asks (`WU-17`).
+pub(super) fn new_session() -> Result<Object, Fault> {
     let session = Object::create(&CLSID_UPDATE_SESSION)?;
     session.set("ClientApplicationID", OwnedVariant::from_string(CLIENT_NAME).map_err(|_| fault(E_POINTER))?)?;
+    Ok(session)
+}
+
+/// A search for one revision, whatever its state (`WU-34`, `WU-117`). Both parts are read values, a UUID and a number.
+pub(super) fn criteria_for(update: &UpdateIdentity) -> String {
+    let one = |action: &str| {
+        format!(
+            "(UpdateID='{}' and RevisionNumber={} and DeploymentAction='{action}')",
+            update.update_id().as_str(),
+            update.revision()
+        )
+    };
+    format!("{} or {}", one("Installation"), one("OptionalInstallation"))
+}
+
+/// One search, and the live update behind each entry.
+pub(super) fn search(
+    session: &Object,
+    criteria: &str,
+    online: bool,
+    number: u64,
+    abort: &AtomicU64,
+) -> Result<(RawSearch, Vec<OwnedVariant>), Fault> {
     let searcher = Object::from_variant(&session.call("CreateUpdateSearcher", Vec::new())?)?;
-    searcher.set("Online", OwnedVariant::from_bool(true))?;
+    searcher.set("Online", OwnedVariant::from_bool(online))?;
 
     let (done, finished) = mpsc::sync_channel(1);
-    let callback = SearchCompleted::create(done).ok_or(fault(E_POINTER))?;
-    let criteria = OwnedVariant::from_string(CRITERIA).map_err(|_| fault(E_POINTER))?;
+    let callback = Callback::create(IID_SEARCH_COMPLETED, done).ok_or(fault(E_POINTER))?;
+    let criteria = OwnedVariant::from_string(criteria).map_err(|_| fault(E_POINTER))?;
     let job =
         searcher.call("BeginSearch", vec![criteria, variant_of(callback.as_ptr(), VT_UNKNOWN), OwnedVariant::new()])?;
     let job = Object::from_variant(&job)?;
-    wait_for(&job, &finished, number, abort);
+    wait_for(&job, &finished, number, abort, || {});
 
     let result = searcher.call("EndSearch", vec![job.to_variant()]).and_then(|result| Object::from_variant(&result));
     // `CleanUp` waits for the operation, which has ended, and never runs in the callback (`WU-26`).
@@ -595,17 +662,47 @@ fn search(number: u64, abort: &AtomicU64) -> Result<RawSearch, Fault> {
 
     let code = result.int("ResultCode").ok_or(fault(E_POINTER))?;
     let (items, count) = result.object("Updates")?.items(MAX_SEARCH_UPDATES)?;
-    Ok(RawSearch {
+    let raw = RawSearch {
         code,
         warnings: read_warnings(&result),
         updates: items.iter().map(read_update).collect(),
         returned: u32::try_from(count).unwrap_or(u32::MAX),
-    })
+    };
+    Ok((raw, items))
 }
 
-/// Waits until the search has ended, however long that takes, and passes a cancellation on once. The limit is the
-/// caller's (`WU-27`), who also decides that an operation is stuck.
-fn wait_for(job: &Object, finished: &Receiver<()>, number: u64, abort: &AtomicU64) {
+/// The search of `WU-19`, and after it those that settle earlier installs (`WU-34`).
+fn scan(number: u64, checks: &[UpdateIdentity], abort: &AtomicU64) -> RawScan {
+    let before = read_environment(false);
+    let session = new_session();
+    let one = |criteria: &str| match &session {
+        Ok(session) => search(session, criteria, true, number, abort).map(|(raw, _)| raw),
+        Err(error) => Err(*error),
+    };
+    let main = one(CRITERIA).map_err(Some);
+    let mut answers = Vec::new();
+    if main.is_ok() {
+        for update in checks {
+            // One that fails is left out, and its outcome stays as it is.
+            if let Ok(raw) = one(&criteria_for(update)) {
+                answers.push((update.clone(), raw));
+            }
+        }
+    }
+    let nothing_found = answers.iter().any(|(_, raw)| raw.returned == 0);
+    let installed = if nothing_found { one(INSTALLED_CRITERIA).ok() } else { None };
+    RawScan { number, before, after: read_environment(false), search: main, checks: answers, installed }
+}
+
+/// Waits until the operation has ended, however long that takes, and passes a cancellation on once. The limit is the
+/// engine's (`WU-27`), which also decides that an operation is stuck. `meanwhile` is called at every look.
+pub(super) fn wait_for(
+    job: &Object,
+    finished: &Receiver<()>,
+    number: u64,
+    abort: &AtomicU64,
+    mut meanwhile: impl FnMut(),
+) {
     let mut asked = false;
     loop {
         match finished.recv_timeout(WAIT_SLICE) {
@@ -621,6 +718,7 @@ fn wait_for(job: &Object, finished: &Receiver<()>, number: u64, abort: &AtomicU6
             asked = true;
             let _ = job.call("RequestAbort", Vec::new());
         }
+        meanwhile();
     }
 }
 
@@ -628,30 +726,45 @@ fn wait_for(job: &Object, finished: &Receiver<()>, number: u64, abort: &AtomicU6
 // The thread (WU-26)
 // ---------------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-enum Command {
-    Scan(u64),
-    Look,
+#[derive(Debug)]
+pub(super) enum Command {
+    Scan(u64, Vec<UpdateIdentity>),
+    /// With `IsBusy` or without.
+    Look(bool),
+    #[cfg(feature = "lab-install")]
+    Work(WorkRequest),
+    #[cfg(feature = "lab-install")]
+    Go(WorkOrder),
+    #[cfg(feature = "lab-install")]
+    StandDown(u64),
 }
 
-fn run(command: Command, abort: &AtomicU64) -> PatchEvent {
+/// Does one command. `false` if there is nobody left to tell.
+fn run(command: Command, abort: &AtomicU64, inbox: &Receiver<Command>, outbox: &SyncSender<PatchEvent>) -> bool {
     // An apartment for each command: between two scans nothing of Windows Update stays loaded in the agent.
-    let apartment = ComApartmentGuard::init_mta();
-    match (command, apartment) {
-        (Command::Look, Ok(_apartment)) => PatchEvent::Look(Box::new(read_environment())),
-        (Command::Look, Err(_)) => PatchEvent::Look(Box::default()),
-        (Command::Scan(number), Ok(_apartment)) => {
-            let before = read_environment();
-            let search = search(number, abort).map_err(Some);
-            PatchEvent::Scan(Box::new(RawScan { number, before, after: read_environment(), search }))
-        }
-        (Command::Scan(number), Err(error)) => PatchEvent::Scan(Box::new(RawScan {
+    #[cfg(not(feature = "lab-install"))]
+    let _ = inbox;
+    let event = match (command, ComApartmentGuard::init_mta()) {
+        (Command::Look(busy), Ok(_apartment)) => PatchEvent::Look(Box::new(read_environment(busy))),
+        (Command::Look(_), Err(_)) => PatchEvent::Look(Box::default()),
+        (Command::Scan(number, checks), Ok(_apartment)) => PatchEvent::Scan(Box::new(scan(number, &checks, abort))),
+        (Command::Scan(number, _), Err(error)) => PatchEvent::Scan(Box::new(RawScan {
             number,
             before: RawEnvironment::default(),
             after: RawEnvironment::default(),
             search: Err(fault_of(&error)),
+            checks: Vec::new(),
+            installed: None,
         })),
-    }
+        #[cfg(feature = "lab-install")]
+        (Command::Work(request), apartment) => {
+            return super::wua_work::run(&request, apartment, abort, inbox, outbox);
+        }
+        // An order for work that has been given up already.
+        #[cfg(feature = "lab-install")]
+        (Command::Go(_) | Command::StandDown(_), _) => return true,
+    };
+    outbox.send(event).is_ok()
 }
 
 #[derive(Debug)]
@@ -666,6 +779,8 @@ struct WuaThread {
 #[derive(Debug, Default)]
 pub struct WuaBackend {
     thread: Option<WuaThread>,
+    /// It ended by itself, and nobody has been told yet.
+    died: bool,
     /// The operation that is to be cancelled. Numbers start at 1 (`WU-28`).
     abort: Arc<AtomicU64>,
 }
@@ -674,13 +789,14 @@ impl WuaBackend {
     fn send(&mut self, command: Command) -> bool {
         // One that has ended, which only a panic does, is replaced. One that hangs in a command is not.
         if self.thread.as_ref().is_none_or(|thread| thread.handle.is_finished()) {
-            // The engine has one operation or one look under way at a time, so one place is enough in each.
-            let (commands, inbox) = mpsc::sync_channel::<Command>(1);
-            let (outbox, events) = mpsc::sync_channel::<PatchEvent>(1);
+            // The engine has one operation or one look under way at a time. Work takes up to two commands and three
+            // events, and a command given up may still lie there when the next one comes.
+            let (commands, inbox) = mpsc::sync_channel::<Command>(4);
+            let (outbox, events) = mpsc::sync_channel::<PatchEvent>(4);
             let abort = Arc::clone(&self.abort);
             let started = thread::Builder::new().name("ownrmm-wua".to_owned()).spawn(move || {
                 while let Ok(command) = inbox.recv() {
-                    if outbox.send(run(command, &abort)).is_err() {
+                    if !run(command, &abort, &inbox, &outbox) {
                         return;
                     }
                 }
@@ -693,20 +809,50 @@ impl WuaBackend {
 }
 
 impl PatchBackend for WuaBackend {
-    fn start_scan(&mut self, number: u64) -> bool {
-        self.send(Command::Scan(number))
+    fn start_scan(&mut self, number: u64, checks: Vec<UpdateIdentity>) -> bool {
+        self.send(Command::Scan(number, checks))
     }
 
     fn request_abort(&mut self, number: u64) {
         self.abort.store(number, Ordering::Release);
     }
 
-    fn start_look(&mut self) -> bool {
-        self.send(Command::Look)
+    fn start_look(&mut self, busy: bool) -> bool {
+        self.send(Command::Look(busy))
+    }
+
+    // Without the feature the trait's own answers stand: it cannot (`WU-4`).
+    #[cfg(feature = "lab-install")]
+    fn start_work(&mut self, request: WorkRequest) -> bool {
+        self.send(Command::Work(request))
+    }
+
+    #[cfg(feature = "lab-install")]
+    fn go_on(&mut self, order: WorkOrder) -> bool {
+        // Only the thread that prepared it can go on. A new one would drop the order.
+        self.thread.as_ref().is_some_and(|thread| !thread.handle.is_finished()) && self.send(Command::Go(order))
+    }
+
+    #[cfg(feature = "lab-install")]
+    fn stand_down(&mut self, number: u64) {
+        self.send(Command::StandDown(number));
     }
 
     fn poll(&mut self) -> Option<PatchEvent> {
-        self.thread.as_ref()?.events.try_recv().ok()
+        match self.thread.as_ref()?.events.try_recv() {
+            Ok(event) => Some(event),
+            Err(mpsc::TryRecvError::Empty) => None,
+            // Everything it had to say has been taken, and only a panic ends it while somebody listens.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.thread = None;
+                self.died = true;
+                None
+            }
+        }
+    }
+
+    fn thread_died(&mut self) -> bool {
+        std::mem::take(&mut self.died)
     }
 }
 
@@ -719,12 +865,12 @@ mod tests {
     #[test]
     fn wu_26_the_callback_counts_its_references_and_only_says_done() {
         let (done, finished) = mpsc::sync_channel(1);
-        let callback = SearchCompleted::create(done).expect("an object");
+        let callback = Callback::create(IID_SEARCH_COMPLETED, done).expect("an object");
         let this = callback.as_ptr();
         let mut out = ptr::null_mut();
         // SAFETY: `this` is a live object of this module, called through its own table as COM would.
         unsafe {
-            let vtbl = &*(*this.cast::<SearchCompleted>()).vtbl;
+            let vtbl = &*(*this.cast::<Callback>()).vtbl;
             assert_eq!((vtbl.base.query_interface)(this, &IID_SEARCH_COMPLETED, &mut out), S_OK);
             assert_eq!(out, this);
             assert_eq!((vtbl.base.release)(this), 1, "the query took a reference and this gave it back");

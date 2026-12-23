@@ -23,6 +23,8 @@ pub mod uninstall;
 pub mod verify_inventory;
 pub mod wmi;
 pub mod wua;
+#[cfg(feature = "lab-install")]
+mod wua_work;
 
 #[cfg(test)]
 mod tests;

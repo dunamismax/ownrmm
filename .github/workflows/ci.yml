@@ -293,6 +293,17 @@ jobs:
       - name: Build the executable the import check must fail on, and see it fail
         run: ./scripts/ci-agent-build.sh --dynamic-crt "$TARGET"
 
+      # The code that downloads and installs updates is in no program that ships (WU-4): the first build above fails
+      # if it is. It is checked and tested here, in a directory of its own and after the upload. The tests prepare work
+      # for an update that does not exist and give it up.
+      - name: Check and test the update installer (lab feature, never uploaded)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        env:
+          CARGO_TARGET_DIR: target/lab-install
+        run: |
+          cargo clippy -p ownrmm-agent --features dev-ca,lab-install --all-targets --locked -- -D warnings
+          cargo test -p ownrmm-agent --features dev-ca,lab-install --locked wu_
+
   # The browser tests that need a real ownrmm-server (web/e2e, tagged @server),
   # which the web gate skips by name: it has no Rust toolchain and no database.
   # This job has both. It builds the server and the console from this commit,

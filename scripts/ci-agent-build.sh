@@ -20,6 +20,9 @@ set -euo pipefail
 # (scripts/pe-imports.sh --no-c-runtime), because .cargo/config.toml links the
 # runtime statically.
 #
+# No executable may be able to download or install an update before the agent can
+# read a policy that says so (scripts/agent-cannot-install.sh).
+#
 # --dynamic-crt builds the fixture that check must fail on: the same agent,
 # linked against the runtime's DLLs as Rust does without +crt-static, in a
 # directory of its own. It fails unless the check refuses that executable and
@@ -124,6 +127,14 @@ if [[ "$built_for" == "$host" ]]; then
   run=ok
 else
   echo "Not run: built for $built_for, and this runner is $host."
+fi
+
+# `WU-4`: nothing that is shipped can download or install an update yet.
+./scripts/agent-cannot-install.sh --self-test
+if [[ "$windows" == yes ]]; then
+  ./scripts/agent-cannot-install.sh --windows "$exe"
+else
+  ./scripts/agent-cannot-install.sh "$exe"
 fi
 
 imports="-"

@@ -721,7 +721,7 @@ pub fn observe_defender_with_policy(_policy_json_path: Option<&Path>) -> Result<
 #[cfg(windows)]
 pub fn observe_updates(limit_s: u64) -> Result<String, String> {
     use ownrmm_agent_core::clock::{ServerTimeEstimator, SystemWallClock, WallClock};
-    use ownrmm_agent_core::patch::{PatchEngine, PatchTiming};
+    use ownrmm_agent_core::patch::{PatchEngine, PatchInputs, PatchTiming};
     use ownrmm_agent_core::sim::SimulatedDriver;
 
     // The engine keeps its record in this driver's memory. Only the update interface under it is real.
@@ -733,7 +733,7 @@ pub fn observe_updates(limit_s: u64) -> Result<String, String> {
     let step = std::time::Duration::from_millis(200);
     for _ in 0..limit_s.saturating_mul(5) {
         let now = driver.clock.advance_mono_ms(200);
-        engine.tick(&mut driver, &ServerTimeEstimator::new(), &timing, now);
+        engine.tick(&mut driver, &ServerTimeEstimator::new(), &timing, PatchInputs::default(), now);
         if let Some(report) = engine.report().filter(|report| report.attempt.is_some()) {
             let value = report.to_value().map_err(|_| "the report breaks a rule of PR-192".to_owned())?;
             return String::from_utf8(ownrmm_proto::json::to_canonical(&value)).map_err(|error| error.to_string());
