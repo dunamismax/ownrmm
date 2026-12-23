@@ -1,7 +1,7 @@
-//! The OwnRMM operator tool: bootstrap, enrollment tokens, the offline release signer and the audit verifier.
+//! The OwnRMM operator tool: the first operator, account recovery, the audit verifier, backups and restores.
 //!
-//! Today it has three commands: `bootstrap`, `operator recover` and `audit verify`. The others arrive with the
-//! steps that need them (`P1.3`, `P4.5`).
+//! `USAGE` lists its commands. Two more arrive with the steps that need them: the offline release signer
+//! (`P4.5`) and the tool that signs scripts (`P4.6s`).
 
 mod recovery;
 

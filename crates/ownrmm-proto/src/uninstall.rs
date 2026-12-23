@@ -168,7 +168,7 @@ impl UninstallMechanism {
 pub enum UninstallActorKind {
     /// Named Windows account captured from the invoking token or session.
     WindowsAccount,
-    /// Named POSIX user account (Phase 8 macOS/Linux).
+    /// Named POSIX user account. No agent sends it: no macOS or Linux agent is planned (Q-138).
     UnixUser,
     /// Explicitly removed by `NT AUTHORITY\SYSTEM` or `root`.
     System,
@@ -210,7 +210,7 @@ pub enum UninstallRecordActorKind {
     Operator,
     /// Endpoint-reported Windows user or domain account.
     WindowsAccount,
-    /// Endpoint-reported POSIX user account (Phase 8).
+    /// Endpoint-reported POSIX user account. No agent sends it: no macOS or Linux agent is planned (Q-138).
     UnixUser,
     /// Endpoint-reported `NT AUTHORITY\SYSTEM` or `root`.
     System,

@@ -1,6 +1,6 @@
 [package]
 name = "ownrmm-agent"
-description = "The OwnRMM agent binary and its Windows, macOS and Linux backends."
+description = "The OwnRMM agent binary and its Windows backend."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

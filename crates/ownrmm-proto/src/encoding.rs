@@ -367,16 +367,16 @@ impl<'de> Deserialize<'de> for Version {
     }
 }
 
-/// The operating-system families an agent runs on.
+/// The operating-system families the wire can name. An agent is built for Windows alone (D-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum OsFamily {
     /// Windows 10, 11 and Server (D-26).
     Windows,
-    /// macOS (Phase 8, after 1.0).
+    /// macOS: a value of the wire format. No macOS agent is planned (Q-138).
     Macos,
-    /// Linux (Phase 8, after 1.0).
+    /// Linux: a value of the wire format. No Linux agent is planned (Q-138).
     Linux,
 }
 

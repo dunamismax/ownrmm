@@ -2,8 +2,8 @@
 //! (`P2.6d`; `docs/spec/alerting.md`, `AL-22` to `AL-28`; `docs/spec/threat-model.md`, `TM-34`, `TM-38`).
 //!
 //! Every operator-configured outbound network call — both synchronous test-sends and asynchronous real
-//! deliveries (webhooks, future SMTP/channel adapters in `P2.6e`, Backblaze B2 checks in `P4.2b`, and OIDC
-//! discovery/JWKS/token requests in `P5.4`) — goes through [`OutboundClient`].
+//! deliveries (webhooks and the other alert channels of `P2.6e`; after 1.0 also Backblaze B2 checks in
+//! `P11.5` and OIDC discovery/JWKS/token requests in `P5.4`) — goes through [`OutboundClient`].
 //!
 //! Security guarantees:
 //! - Strictly validates URL length, scheme (`https` only), zero userinfo/credentials (`@`), canonical host
@@ -80,7 +80,7 @@ pub const DEFAULT_OUTBOUND_RESPONSE_HEADERS_MAX: usize = 16 * KIB;
 /// Default outbound response body byte ceiling (`64 KiB`, `AL-27.3`).
 pub const DEFAULT_OUTBOUND_RESPONSE_BODY_MAX: usize = 64 * KIB;
 
-/// Hard upper bound for per-request response body overrides (`512 KiB`, `AL-27.3` for `P4.2b`/`P5.4`).
+/// Hard upper bound for per-request response body overrides (`512 KiB`, `AL-27.3` for `P11.5`/`P5.4`).
 pub const OUTBOUND_RESPONSE_BODY_HARD_MAX: usize = 512 * KIB;
 
 /// Extra raw wire-byte allowance above the decoded body limit for chunked framing and trailers (`AL-27.3`).
@@ -1322,7 +1322,7 @@ impl OutboundClient {
     /// Resolves `host` (if DNS), validates **every** returned IP against [`check_allowed_ip`], and connects
     /// strictly to a checked [`SocketAddr`] within `total_deadline` (`AL-22`, `AL-24`, `AL-25`).
     ///
-    /// Reusable by HTTPS and future SMTP (`P2.6e`, ports `465`/`587`) transports.
+    /// Used by the HTTPS and SMTP (`P2.6e`, ports `465`/`587`) transports.
     ///
     /// # Errors
     ///

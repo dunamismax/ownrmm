@@ -250,7 +250,7 @@ fn mt_42_a_claim_takes_the_oldest_first_respects_four_total_slots_and_leaves_wha
 fn mt_34_the_policy_does_not_hide_the_tenant_leading_indexes() {
     run(async {
         let Some((database, mut admin)) = two_tenants().await else { return };
-        // Four more tenants of 2,500 devices each: the size 1.0 is proven at, in every one of them, with 20
+        // Four more tenants of 2,500 devices each, five times the fleet 1.0 is proven with (D-23), with 20
         // jobs a device. 10,000 devices and 200,000 jobs in all.
         let started = std::time::Instant::now();
         must(

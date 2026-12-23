@@ -588,10 +588,10 @@ pub fn collect_inventory(sections: &[InventorySection]) -> Result<Vec<FinalizedS
     Ok(out)
 }
 
-/// Collects native inventory sections (unsupported on non-Windows platforms before Phase 8).
+/// Collects native inventory sections (unsupported on non-Windows platforms).
 #[cfg(not(windows))]
 pub fn collect_inventory(_sections: &[InventorySection]) -> Result<Vec<FinalizedSection>, String> {
-    Err("`collect-inventory` is supported only on Windows in 1.0 (macOS/Linux arrive in Phase 8)".to_owned())
+    Err("`collect-inventory` is supported only on Windows".to_owned())
 }
 
 /// Runs the native Windows inventory-delivery verification suite (`P1.6f`).
@@ -625,7 +625,7 @@ pub fn verify_inventory_delivery(
     _state_dir: &Path,
     _check_ancestors_admin_only: bool,
 ) -> Result<InventoryDeliveryReport, String> {
-    Err("`verify-inventory-delivery` is supported only on Windows in 1.0 (macOS/Linux arrive in Phase 8)".to_owned())
+    Err("`verify-inventory-delivery` is supported only on Windows".to_owned())
 }
 
 /// Output of a read-only local Defender observation pass (`P2.2b`, `P2.3a`, `observe-defender`).

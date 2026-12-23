@@ -1,6 +1,6 @@
 [package]
 name = "ownrmm-cli"
-description = "The OwnRMM operator tool: bootstrap, tokens, the offline release signer and the audit verifier."
+description = "The OwnRMM operator tool: the first operator, account recovery, the audit verifier, backups and restores."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

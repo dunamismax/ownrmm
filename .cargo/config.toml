@@ -28,9 +28,8 @@ rustflags = ["-C", "target-feature=+crt-static"]
 # that ship already assembled inside the crate, because rustls turns that
 # fallback on. With this at 0 a Windows x86-64 build without NASM fails instead
 # (builder/main.rs, use_prebuilt_nasm). It changes nothing on any other target.
-# It is the default of an open question that P1.5a raised in BUILD.md (may a
-# build link assembler objects that ship inside a crate?), until the owner
-# decides otherwise.
+# The owner decided on 2026-12-22 that no build links assembler objects that
+# ship inside a crate (Q-92).
 [env]
 AWS_LC_SYS_USE_SYSTEM = "0"
 AWS_LC_SYS_PREBUILT_NASM = "0"

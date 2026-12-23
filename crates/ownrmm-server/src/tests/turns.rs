@@ -356,7 +356,7 @@ fn timed(flight: tokio::task::JoinHandle<Reply>, from: Instant) -> tokio::task::
     })
 }
 
-/// The measurement Q-82 waits for (`BUILD.md`): how long a withdrawal waits behind slow changes, with the
+/// The measurement behind Q-82 (`docs/decisions.md`): how long a withdrawal waits behind slow changes, with the
 /// turn. It takes about half a minute and asserts nothing, so it is opt-in:
 /// `OWNRMM_MEASURE_Q82=1 cargo test -p ownrmm-server --locked --lib q_82 -- --ignored --nocapture`.
 ///

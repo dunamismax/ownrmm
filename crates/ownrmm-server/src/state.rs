@@ -1415,7 +1415,7 @@ mod tests {
             assert!(waiting >= 1 && bodies >= 1 && upgrades >= 1);
             assert!(waiting + bodies + upgrades < connections, "{waiting} + {bodies} + {upgrades} of {connections}");
         }
-        // On the agent listener what is left holds the fleet 1.0 is proven with: 2,500 channels (D-23).
+        // On the agent listener what is left holds 2,500 channels, the fleet of `P17.2`. 1.0 proves 500 (D-23).
         assert!(bounds.agent_connections - bounds.agent_waiting - bounds.agent_bodies - bounds.agent_upgrades >= 2_500);
     }
 

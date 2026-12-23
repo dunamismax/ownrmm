@@ -84,7 +84,7 @@ subtle = { version = "=2.6.1", default-features = false }
 # crate's tree. Each is taken without its default features, and so without
 # `getrandom`, `std`, PEM or PKCS#8: a verification uses no secret and draws no
 # random byte, and a key arrives as the bytes OwnRMM's own readers took from a
-# COSE key (OA-84). No code calls either yet: the verifier is P1.2x.
+# COSE key (OA-84). The verifier is ownrmm_db::credentials (P1.2x).
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 rsa = { version = "=0.10.0", default-features = false, features = ["pkcs1v15"] }
 
