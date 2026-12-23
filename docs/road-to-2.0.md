@@ -1,6 +1,6 @@
 # OwnRMM — Road to 2.0
 
-What comes after `v1.0.0`, and what does not. [BUILD.md](../BUILD.md) holds 1.0. The owner cut this plan down on 2026-12-22 (D-27, Q-138): OwnRMM is for Windows sysadmins, and it wins on containment and on Windows hardening, not on the number of features.
+What comes after `v1.0.0`, and what does not. [BUILD.md](../BUILD.md) holds 1.0. The owner cut this plan down on 2026-12-22 (D-27, Q-138, Q-140): OwnRMM is for Windows sysadmins, and it wins on containment and on Windows hardening, not on the number of features.
 
 ## Road to 2.0
 
@@ -32,24 +32,34 @@ Phases and steps keep the numbers they had, because specs, code and history name
 
 - Spec: `docs/spec/baselines.md`, one section for each family, with the interfaces used, what owns a setting when the agent cannot, and each source with its date. Like the Defender baseline, it is read twice before code is built from it.
 
-- [ ] **P9.1 · BitLocker and recovery keys** · Track P, D, S, A, W · Depends on: v1.0.0, P2.1 (closed), P2.4 (closed), P4.7
+- [ ] **P9.6 · Escrow that the server cannot open** · Track P, D, S, A · Depends on: v1.0.0, P4.6
+  - Spec: TM-6, TM-23, TM-32, TM-34, TM-53; PR-143, PR-144, PR-149, PR-152; MT-80, MT-95, MT-98; `docs/spec/baselines.md`. Touches: signing tool, agent, sealed columns, threat model.
+  - Sessions, in this order: a. the spec and its keys; b. the agent; c. the signing tool; d. adding and removing an operator.
+  - [ ] In signed-script mode the agent encrypts each secret on the PC, before it is sent, to keys that only operators hold. The server stores what it cannot open. An operator reads a secret with the signing tool on their own PC (Q-140). A tenant without the mode keeps the sealed column and the reveal in the browser, and the console says which of the two applies.
+  - [ ] The agent takes the operators' encryption keys only from the list that the tenant root key signs (Q-10). A server that adds a key of its own, replaces one or replays an old list is refused. These keys are separate from the keys that sign.
+  - [ ] Losing one key does not lock anybody out. The tool can make a recovery key that is kept offline, and the console warns while a tenant has only one key that can open its secrets. The guide says plainly that when every key is lost, OwnRMM cannot recover what is stored.
+  - [ ] An operator who is added can read what is already stored only after one who could read it encrypts it again for them. Removing an operator rotates every secret they could open, and the console shows what is still waiting for a PC to come online.
+  - [ ] The server records who fetched which secret. The spec says what that proves, since the secret is opened on the operator's PC and not on the server.
+  - [ ] The hostile-server test, given the database, the server's keys and every frame type, gets no secret it can open. It cannot make the agent or the tool send one in the clear.
+
+- [ ] **P9.1 · BitLocker and recovery keys** · Track P, D, S, A, W · Depends on: P9.6, P2.1 (closed), P2.4 (closed), P4.7
   - Spec: TM-23, TM-32, TM-34, TM-53; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/baselines.md`. Touches: volume escrow and recovery UI.
   - Sessions, in this order: a. escrow and recovery; b. enforcement; c. revealing a key; d. rotation.
   - [ ] A policy can require BitLocker on the OS drive and on fixed data drives, with the encryption method and the protector the policy names. The agent turns BitLocker on and reads the result back. A drive that Group Policy or an MDM (mobile device management) system controls is reported as managed elsewhere.
-  - [ ] The agent reads each recovery password on the device, and the password is stored sealed. When a key changes on the device, the new key replaces the stored one, and the previous key is kept for 90 days.
+  - [ ] The agent reads each recovery password on the device, and the password is stored as `P9.6` says. When a key changes on the device, the new key replaces the stored one, and the previous key is kept for 90 days.
   - [ ] Revealing a key needs the role and a fresh step-up, and writes one audit entry that names the device and the volume. A policy can rotate the key after a reveal. An auditor sees that a key exists, but never the key itself.
   - [ ] The threat model states what a server that holds every disk's key is worth to a thief, and what sealing and step-up leave to that thief.
-  - [ ] In signed-script mode a server that has been taken over cannot read a recovery key. Q-140 decides how. The hostile-server test asks for every stored key and gets none it can open.
+  - [ ] In signed-script mode a server that has been taken over cannot read a recovery key (`P9.6`). The hostile-server test asks for every stored key and gets none it can open.
   - Note: HHS's breach guidance treats encrypted data as secured only if the key is kept apart from the data ([HHS](https://www.hhs.gov/hipaa/for-professionals/breach-notification/guidance/index.html)). The recovery password is readable through WMI ([GetKeyProtectorNumericalPassword](https://learn.microsoft.com/en-us/windows/win32/secprov/getkeyprotectornumericalpassword-win32-encryptablevolume)).
   - [ ] The agent enables protection only after recoverability is confirmed. Tests verify that the volume can be recovered after an interrupted escrow and after a restore. A test rotates the key on the lab volume and opens the volume with the expected key, then tests the 90-day boundary. Q-46 also governs how a key is revealed.
 
 - [ ] **P9.2 · Local administrator passwords** · Track P, D, S, A, W · Depends on: P9.1
   - Spec: TM-23, TM-34, TM-53; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/baselines.md`. Touches: local account rotation.
   - Sessions, in this order: a. rotation; b. the administrators allowlist; c. conflict with another password provider.
-  - [ ] A policy names a local administrator account for each device. The agent sets a random password of the length the policy gives, rotates it on a schedule and after each reveal, and sends it to the server sealed. Revealing it works as it does for a BitLocker key.
+  - [ ] A policy names a local administrator account for each device. The agent sets a random password of the length the policy gives, rotates it on a schedule and after each reveal, and sends it to the server as `P9.6` says. Revealing it works as it does for a BitLocker key.
   - [ ] Membership of the local Administrators group is desired state, with an allowlist. This extends D-20's alert on an unexpected administrator.
   - [ ] A device where Windows LAPS already backs up to Active Directory or Entra ID is reported and left alone, so that a password never has two managers.
-  - [ ] In signed-script mode the password is protected from the server as `P9.1` protects a recovery key (Q-140).
+  - [ ] In signed-script mode a server that has been taken over cannot read a password (`P9.6`). The hostile-server test covers it.
   - Note: Windows LAPS backs up only to Active Directory or Entra ID ([LAPS CSP](https://learn.microsoft.com/en-us/windows/client-management/mdm/laps-csp)), so a workgroup PC has no Microsoft escrow at all.
   - [ ] A test loses the reply during a rotation. It proves that the device can recover locally, that there is one usable current credential, and that nobody is locked out. The agent never takes ownership of the account from another provider.
 

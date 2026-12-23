@@ -31,7 +31,7 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 **Q-125 came out of the lab in `P3.1b` on 2026-12-22, and the owner decided it the same day.** Asked whether unrated security updates should get the critical 14-day target or 30 days, the owner answered: "Yes, 14 days".
 
 
-**Q-130 to Q-139 came out of a review of the whole plan on 2026-12-22,** after a comparison with other self-hosted RMMs. The owner answered each one that day and closed Q-54 with them. They are the reason for D-29, the shorter road to 2.0 and the changes to D-13 and D-23. Q-140 came out of the same review and is open in [BUILD.md](../BUILD.md#open-questions).
+**Q-130 to Q-139 came out of a review of the whole plan on 2026-12-22,** after a comparison with other self-hosted RMMs. The owner answered each one that day and closed Q-54 with them. They are the reason for D-29, the shorter road to 2.0 and the changes to D-13 and D-23. Q-140 came out of the same review, and the owner decided it the same day.
 
 ## Decided questions
 
@@ -172,8 +172,9 @@ Q-1 to Q-4 are the plan's own questions and Q-5 to Q-20 came out of the plan rev
 | Q-135 | **How do schedules and triggered scripts work in signed-script mode?** | **Decided (2026-12-22):** one signature covers one exact script, its targets, its times or trigger, and an end date, and is renewed when it ends. The alternatives were a signature for each run, which rules out unattended work, or no automation in the mode. | P4.6d |
 | Q-136 | **What moves out of 1.0?** | **Decided (2026-12-22):** single sign-on (`P5.4`), the Backblaze B2 check (now `P11.5`), RustDesk install and repair (now `P10.7`), and the load test with 2,500 devices (now `P17.2`). 1.0 proves 500 devices instead. | D-23 |
 | Q-137 | **Do the owner's own PCs wait for the public kit?** | **Decided (2026-12-22):** no. The shadow run starts once signing, updates, containment, the audit and a restore drill are done. The kit and the documentation site are built meanwhile. The owner still approves each enrollment. | P6.4, P5.3a |
-| Q-138 | **What stays on the road to 2.0?** The owner chose from every step after 1.0. | **Decided (2026-12-22):** 30 steps in six releases and 2.0, starting with Windows hardening (D-27). Everything else is [not planned](road-to-2.0.md#not-planned), with one line each saying why. | D-27 |
+| Q-138 | **What stays on the road to 2.0?** The owner chose from every step after 1.0. | **Decided (2026-12-22):** 30 steps (31 since Q-140) in six releases and 2.0, starting with Windows hardening (D-27). Everything else is [not planned](road-to-2.0.md#not-planned), with one line each saying why. | D-27 |
 | Q-139 | **Must an outside person review the security of OwnRMM before 1.0?** | **Decided (2026-12-22):** no. The adversarial review by separate sessions (`P6.2`) stands. OwnRMM never claims an outside review it has not had, and says plainly that there was none. | P6.2 |
+| Q-140 | **Who can read an escrowed BitLocker key or administrator password?** Sealed under a key that the server holds, a server that has been taken over could read every one, which breaks D-29. | **Decided (2026-12-22):** only the operators, in signed-script mode. Each is encrypted on the PC to keys only they hold, and read with the signing tool. The cost: one more step (`P9.6`), no reveal from a phone or a borrowed PC, and no recovery from OwnRMM once every key is lost. | P9.6, P9.1, P9.2 |
 
 **Q-21 update (owner, 2026-12-15).** The Windows 11 Enterprise LTSC VM is the persistent Rust build and test machine. Keep its compiler and build cache between runs. The other four VMs remain compiler-free and return to their clean checkpoints after each session. Native development tests supplement the clean Windows matrix and CI.
 
