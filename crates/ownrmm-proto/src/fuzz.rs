@@ -23,6 +23,10 @@ use crate::remote_access::{
     RUSTDESK_DEFAULT_PORT, RustDeskConfigSource, normalize_rustdesk_host, parse_rustdesk_endpoint, parse_rustdesk_toml,
 };
 use crate::sign::{Envelope, KeyFamily, PublicKey, SigningKey};
+use crate::terminal::{
+    TerminalClosed, TerminalInput, TerminalLeaseFrame, TerminalOpen, TerminalOutput, TerminalRef, TerminalRefused,
+    TerminalResize, is_terminal_answer,
+};
 use crate::uninstall::UninstallHistoryCursor;
 use crate::webauthn::{
     AssertionResponse, AttestationObject, AuthenticatorData, ClientData, CoseKey, EcdsaSignature, Expect, Reason,
@@ -51,6 +55,28 @@ pub fn decode_everything(data: &[u8]) {
             assert_eq!(ack.to_value().map(PatchReportAck::from_value), Ok(Ok(ack)), "its answer round-trips");
         }
     }
+    if let Ok(value) = json::parse(data, FRAME_BYTES_TO_AGENT) {
+        macro_rules! round_trips {
+            ($($body:ident),*) => {$(
+                if let Ok(body) = $body::from_value(value.clone()) {
+                    let again = json::encode(&body, FRAME_BYTES_TO_AGENT)
+                        .map(|bytes| json::parse(&bytes, FRAME_BYTES_TO_AGENT).and_then($body::from_value));
+                    assert_eq!(again, Ok(Ok(body)), "a terminal frame's body round-trips");
+                }
+            )*};
+        }
+        round_trips!(
+            TerminalOpen,
+            TerminalRef,
+            TerminalRefused,
+            TerminalInput,
+            TerminalLeaseFrame,
+            TerminalResize,
+            TerminalOutput,
+            TerminalClosed
+        );
+    }
+    let _ = is_terminal_answer(data);
     if let Ok(text) = std::str::from_utf8(data) {
         let title = clean_title(text);
         assert_eq!(clean_title(&title).trim(), title.trim(), "a clean title stays as it is");

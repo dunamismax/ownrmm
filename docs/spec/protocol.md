@@ -20,7 +20,7 @@ How an OwnRMM agent talks to the server: enrollment, the authenticated channel, 
 
 The other specs this one meets: [threat-model.md](threat-model.md) says what each control here is for, and [multi-tenancy.md](multi-tenancy.md) says how the server looks up a token or a device key before it knows the tenant.
 
-Contents: [1. Roles and words](#1-roles-and-words) · [2. Transport](#2-transport) · [3. Encoding](#3-encoding) · [4. Signatures](#4-signatures) · [5. Enrollment](#5-enrollment) · [6. The channel and its handshake](#6-the-channel-and-its-handshake) · [7. Frames](#7-frames) · [8. Liveness](#8-liveness) · [9. Capabilities](#9-capabilities) · [10. Jobs](#10-jobs) · [11. Output](#11-output) · [12. Policy delivery](#12-policy-delivery) · [13. Updates and the release manifest](#13-updates-and-the-release-manifest) · [14. Reconnection](#14-reconnection) · [15. Revocation](#15-revocation) · [16. Limits](#16-limits) · [17. Errors and close codes](#17-errors-and-close-codes) · [18. Versions and compatibility](#18-versions-and-compatibility) · [19. Reserved for later phases](#19-reserved-for-later-phases) · [Second pass](#second-pass) · [After the second pass](#after-the-second-pass) · [Review amendments](#review-amendments--2026-12-12) · [The job contract](#the-job-contract--2026-12-13-p14a) · [Tenant lifecycle and enrollment contracts](#tenant-lifecycle-and-enrollment-contracts--2026-12-14-p13a) · [Inventory](#inventory--2026-12-14-p16a) · [Policy documents](#policy-documents--2026-12-16-p21a) · [Policy reports and delivery](#policy-reports-and-delivery--2026-12-16-p24a) · [Event log monitoring](#event-log-monitoring--2026-12-21-p26c) · [Agent uninstall](#agent-uninstall--2026-12-21-p26f)
+Contents: [1. Roles and words](#1-roles-and-words) · [2. Transport](#2-transport) · [3. Encoding](#3-encoding) · [4. Signatures](#4-signatures) · [5. Enrollment](#5-enrollment) · [6. The channel and its handshake](#6-the-channel-and-its-handshake) · [7. Frames](#7-frames) · [8. Liveness](#8-liveness) · [9. Capabilities](#9-capabilities) · [10. Jobs](#10-jobs) · [11. Output](#11-output) · [12. Policy delivery](#12-policy-delivery) · [13. Updates and the release manifest](#13-updates-and-the-release-manifest) · [14. Reconnection](#14-reconnection) · [15. Revocation](#15-revocation) · [16. Limits](#16-limits) · [17. Errors and close codes](#17-errors-and-close-codes) · [18. Versions and compatibility](#18-versions-and-compatibility) · [19. Reserved for later phases](#19-reserved-for-later-phases) · [Second pass](#second-pass) · [After the second pass](#after-the-second-pass) · [Review amendments](#review-amendments--2026-12-12) · [The job contract](#the-job-contract--2026-12-13-p14a) · [Tenant lifecycle and enrollment contracts](#tenant-lifecycle-and-enrollment-contracts--2026-12-14-p13a) · [Inventory](#inventory--2026-12-14-p16a) · [Policy documents](#policy-documents--2026-12-16-p21a) · [Policy reports and delivery](#policy-reports-and-delivery--2026-12-16-p24a) · [Event log monitoring](#event-log-monitoring--2026-12-21-p26c) · [Agent uninstall](#agent-uninstall--2026-12-21-p26f) · [The interactive terminal](#the-interactive-terminal--2026-12-22-p43a)
 
 ---
 
@@ -220,6 +220,11 @@ Enrollment turns a short-lived token into a device record that holds the agent's
   | `remote_access.report_ack` | server → agent | acknowledgment of a remote-access observation report (PR-189). Feature `remote-access.v1` |
   | `patch.report` | agent → server | what the last scan for updates found, and what the agent does about it (PR-192). Feature `patch.v1` |
   | `patch.report_ack` | server → agent | acknowledgment of a patch report (PR-193). Feature `patch.v1` |
+  | `terminal.open` | server → agent | start one interactive shell (PR-197). Feature `terminal.v1` |
+  | `terminal.opened`, `terminal.refused` | agent → server | the answer to it (PR-197). Feature `terminal.v1` |
+  | `terminal.input`, `terminal.resize`, `terminal.lease`, `terminal.close` | server → agent | what the operator typed, a new size, the authority's new end, and the end (PR-198). Feature `terminal.v1` |
+  | `terminal.output` | agent → server | what the shell printed, and how much input it took (PR-198). Feature `terminal.v1` |
+  | `terminal.closed` | agent → server | the last frame about a terminal (PR-199). Feature `terminal.v1` |
   | `update.offer` | server → agent | a signed release manifest ([section 13](#13-updates-and-the-release-manifest)) |
   | `update.status` | agent → server | what the agent did with an offer |
   | `bye` | server → agent | the server is about to close, and why |
@@ -598,6 +603,7 @@ Only the fields of PR-140 travel in `welcome.limits`. Other limits below apply i
 | Release manifest payload; release file | 4 KiB; 64 MiB | the offer is refused |
 | `error` frames a side has had to send to one peer | 10 a minute | that side closes with `4400` |
 | `policy.set` to one device | 1 a minute | the server waits |
+| Everything about an interactive terminal | [terminal.md](terminal.md#10-the-limits-in-one-place), section 10 | the terminal ends, or its frames wait. The connection stays open |
 | Frames waiting to be sent on one connection, each side | 64 | PR-115 |
 | Unauthenticated connection, memory held by the server | 16 KiB | the server reads no more (PR-43) |
 
@@ -640,7 +646,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines seven features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187) and `patch.v1` (PR-191).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines eight features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191) and `terminal.v1` (PR-196).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -653,7 +659,7 @@ These are named here so that v1 leaves room for them. Each is specified, as a fe
 | Inventory | `P1.6` | specified in `P1.6a` as feature `inventory.v1` (`inventory.chunk`, `inventory.ack`; PR-163 to PR-167 and [inventory.md](inventory.md)) |
 | Compliance and drift reports | `P2.1`, `P2.4a` | compiled and source policy document format in `P2.1a` (PR-168 to PR-172); feature `policy.report.v1` (`policy.report`, `policy.report_ack`) and policy delivery/ack state machine in `P2.4a` (PR-173 to PR-177) |
 | Metrics beyond the heartbeat | `P2.6` | bounded Windows Event Log checkpoints specified in `P2.6c` as feature `event-log.v1` (`event_log.report`, `event_log.report_ack`; PR-178 to PR-181 and [alerting.md](alerting.md), `AL-12`) |
-| Interactive terminal | `P4.3` | frames of type `terminal.*`; a session is a job-like object with an author and an audit entry; no transcript is kept (Q-11) |
+| Interactive terminal | `P4.3` | specified in `P4.3a` as feature `terminal.v1` (PR-196 to PR-199 and [terminal.md](terminal.md)); no transcript is kept (Q-11) |
 | Signed-script mode | `P4.6` | the purposes `ownrmm.v1.script` and `ownrmm.v1.operator-keys` (PR-22), and the two requirements of PR-143 |
 | Update rollout and rollback | `P4.5` | the manifest and its checks (section 13) |
 
@@ -1469,3 +1475,40 @@ PR-195 is new. PR-104, PR-107 and PR-112 each name it, and nothing else about th
 - The text did not say what it leaves open. It now names a silent connection, a stalled attempt, a wait the server stated, `4401`, `unsupported_protocol`, and an agent that cannot reach the server.
 
 *Load, for `P6.1` to measure.* A simulation of 2,500 agents that all run a script through an outage gives about 3,300 attempts a minute, against about 230 with the normal waits. When the server is back, its busiest second sees 76 of them; a server restart brings about 107 today. Section 16 allows one address 600 channel attempts a minute, so about 450 such agents behind one address reach it. In the simulation 800 behind one address had 200 refused once and all back within 2 minutes, and 2,500 took about 6.5 minutes. The limit is unchanged.
+
+## The interactive terminal · 2026-12-22 (`P4.3a`)
+
+Paired with [terminal.md](terminal.md) (`RT-1` to `RT-50`), which says what every value means, when it is sent and what ends a terminal. No frame of version 1 changes. The bodies and their readers are in `ownrmm_proto::terminal`. The frames join `AgentFrame` and `ServerFrame` in `P4.3b`, the step that first sends one.
+
+- **PR-196.** *Feature `terminal.v1` (PR-122, PR-149).*
+  1. It depends on no other feature. The server announces it only once it enforces the authority of [terminal.md](terminal.md#2-authority), section 2 (RT-45).
+  2. Neither side sends a `terminal.*` frame unless both announced it. A receiver that reads one when it is not in force, or before `hello` (PR-58), answers `error` with `not_allowed` and does nothing else with it.
+  3. A terminal is bound to the connection its `terminal.open` arrived on (RT-17, RT-18). Nothing about it is sent on any later connection, by either side.
+  4. A frame that names a terminal the receiver does not hold on this connection does nothing and is not answered, with the three exceptions of RT-19. This is the one place where PR-116's `not_allowed` is not sent: both sides go on sending for a moment after an end they have not read yet.
+  5. No name can be added to a list of these rules later without a feature of its own: a reader refuses a frame with a name it does not know.
+
+- **PR-197.** *Opening.* `terminal.open`, server → agent:
+
+  | Member | Value |
+  | --- | --- |
+  | `terminal_id` | the terminal, made for it alone (PR-16) |
+  | `shell` | `powershell` or `cmd` (RT-31) |
+  | `cols`, `rows` | 20 to 500 and 5 to 200 |
+  | `lease_until_ms` | the first lease, a time of the server's clock (RT-13) |
+  | `idle_s`, `life_s` | the limits of RT-27: 60 to 900, and 60 to 14,400 |
+
+  The agent answers once, with `re` set to its `seq`: `terminal.opened` `{"terminal_id"}` when the shell runs, or `terminal.refused` `{"terminal_id", "reason"}` with a reason of RT-15: `signed_mode`, `unsupported`, `stopping`, `machine_busy`, `busy`, `expired` or `failed_to_start`. The server never sends an opening twice, so nothing can start two shells, and no start grant (PR-147) is needed: an opening is good on one connection, for less than 30 seconds, and is not kept by the agent.
+
+- **PR-198.** *While it is open.* None of these has an `re`, and none is answered but by what it says. The server sends no `terminal.input` and no `terminal.resize` before it has read `terminal.opened` (RT-29).
+
+  | Frame | Members |
+  | --- | --- |
+  | `terminal.input`, server → agent | `terminal_id`; `offset`, how many input bytes came before; `active`, whether the operator did something (RT-28); `data`, 0 to 4,096 bytes, base64url, and empty only when `active` is `true` |
+  | `terminal.resize`, server → agent | `terminal_id`; `cols`, `rows` |
+  | `terminal.lease`, server → agent | `terminal_id`; `lease_until_ms`; `output_received`, how many output bytes the browser has confirmed (RT-23); `frames_received`, how many `terminal.output` frames of this terminal the server has read (RT-21) |
+  | `terminal.close`, server → agent | `terminal_id`. It gives no reason: why an operator lost their authority is not the machine's to know |
+  | `terminal.output`, agent → server | `terminal_id`; `offset`, how many output bytes came before; `data`, 0 to 16,384 bytes, base64url; `input_received`, how many input bytes the pseudo-terminal has taken (RT-22). With no `data` it only confirms input |
+
+- **PR-199.** *`terminal.closed` (agent → server).* The agent sends it once, as the last frame about a terminal it did not refuse, if the connection still stands. A terminal that ends while its shell is starting (RT-29) gets it in place of `terminal.opened`. Its members are `terminal_id`; `reason`, one of `exited`, `closed`, `lease_expired`, `idle`, `life_over`, `failed`, `protocol`, `stopping` and `suspended` (RT-33); `exit_code`, only with `exited` and in the range of PR-79, absent if it could not be read; `tree_ended` and `output_dropped`, booleans (RT-34).
+
+*What it adds to earlier rules.* On `4403` an agent ends its terminals as PR-112 ends its jobs (RT-35), and before the machine sleeps it ends them as well (RT-49). PR-130 counts an open terminal as a running job, and PR-195 does not (RT-35, RT-38). PR-152 stands: an agent in signed-script mode refuses every opening, and no signed opening is planned (RT-4, Q-133).

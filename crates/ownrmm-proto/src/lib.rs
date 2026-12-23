@@ -39,6 +39,7 @@ pub mod policy;
 pub mod policy_report;
 pub mod remote_access;
 pub mod sign;
+pub mod terminal;
 pub mod uninstall;
 pub mod webauthn;
 

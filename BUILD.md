@@ -11,15 +11,15 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
-| **Next step** | `P3.1 · The Windows Update Agent driver` (Track A), and beside it the containment work, which now comes first in Phase 4: `P4.6a` (signed intent, Track P, once `P4.3a` has landed, since both edit `protocol.md`) and `P4.4a` (protected provisioning, Track A). `P3.2c`, `P4.2a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too. |
-| **In progress** | `P3.1` is being proved on the lab VMs, with uncommitted work in the agent crates. `P4.3a` is written and read, and waits for the coordinating session to land it: `docs/spec/terminal.md`, the terminal types in `ownrmm-proto`, and additions to three specs. |
+| **Next step** | `P3.1 · The Windows Update Agent driver` (Track A), and beside it the containment work, which now comes first in Phase 4: `P4.6a` (signed intent, Track P) and `P4.4a` (protected provisioning, Track A). `P3.2c`, `P4.2a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too, and `P4.3b` (the terminal's processes) once `P3.1` has left Track A and the lab VMs. |
+| **In progress** | `P3.1` is being proved on the lab VMs, with uncommitted work in the agent crates. |
 | **Background run** | None. CI passed on `2b71f76` (run `51207210257`), which covers `P3.1c`: the Windows gate had 1,207 tests pass and none fail, and the shipped Windows programs hold none of the calls that install updates. The scheduled macOS run of 2026-12-22 (`51102059667`, on `f3e1603`) is marked failed but ran no test: GitHub never assigned it a runner. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design). |
 | **Live site** | `ownrmm-server` `6a775dd`, deployed 2026-12-22 with migration `0019`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
 | **`main`** | Ahead of the live server by `P3.1b` and `P3.1c`: the `patch.v1` feature, new names in the patch report, and migration `0020`, which is additive and not deployed. The site's new text (the refocused plan) is not deployed either. |
-| **Last updated** | 2026-12-22. The plan was cut down and refocused. The agent can download and install updates, in lab builds only: nothing that ships can do it before `P3.2a` (`P3.1c`). See the [handoff](#handoff-log). |
+| **Last updated** | 2026-12-23. The rules for the interactive shell are written (`P4.3a`), and nothing opens one yet. The plan was cut down and refocused on 2026-12-22. The agent can download and install updates, in lab builds only: nothing that ships can do it before `P3.2a` (`P3.1c`). See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -135,7 +135,7 @@ Each risk has a step that checks it and a fallback if the check fails.
 
 When a new design or operational question comes up, add a row with a sensible default, marked as a default, and keep moving unless it is an **Owner gate**. Use each default until the owner decides otherwise.
 
-The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below. (`Q-128` and `Q-129` belong to `P4.3a` and are recorded with it.)
+The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
 **None is open.** A new one takes the next free number, in a table with the columns ID, Question, Answer and Needed by.
 
@@ -287,6 +287,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A test disconnects the agent after it receives the policy. The agent enforces the cached approvals, window and reboot limits, including through a restart. While the time is uncertain, it starts no newly approved work (P2.4).
   - [ ] Prove that devices under P6.4's observation-only policy neither install updates nor start reboots. Immediately before an install and before a restart, the agent checks the policy, the user sessions and the window again. Snoozes survive a reboot. Tests cover conflicting replies, a locked user, a newly connected user, a stale reply and a lost notice. The agent never catches up a missed reboot, and never interrupts a Windows Update Agent operation in progress when the window closes.
   - Note (from `P3.1c`): this step also builds the hold on Windows' own automatic updating (`WU-16`, `Q-119`), with its record and its removal by the uninstaller, and the check for battery power (`Q-127`). In the lab Windows planned no restart after an install through this interface, with the hold and without it (`patching.md`, section 16, item 1). The hold is still needed against what Windows installs by itself.
+  - Note (from `P4.3a`): an open terminal counts as a running script for WU-39 and WU-41 (RT-38). `patching.md` should say so in one sentence when it is next edited.
 
 - [ ] **P3.2 · Rings, approvals, windows and reboots** · Track A, S, W · Depends on: P3.2d, P2.6 (closed)
   - Spec: TM-19, TM-23, TM-52, TM-54; PR-92 to PR-96, PR-146, PR-149; MT-63, MT-69, MT-95, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: availability events, patch UI and lab.
@@ -434,25 +435,25 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] **The hostile-server proof.** One test server, given the database, the server's keys and every frame type, tries on Windows 10, Windows 11 and Windows Server to run code, open a shell, replace the agent, turn off each protection, add an exclusion, decline an update, force a reboot and remove the agent. Every attempt fails and is reported. The result is a dated table in `docs/`, and `P6.2` repeats it.
   - [ ] Only after that do the README and the site state the promise of D-29, with its limits beside it.
 
-- [ ] **P4.3a · Specify terminal lifecycle** · Track P · Depends on: P1.4
-  - Spec: TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: protocol and API.
-  - [ ] The spec states the terminal's bounds on frame size and rate, how a resize works, the idle and hard time limits, what happens when authorization is lost, teardown when either side disconnects, and how a crash is audited. No terminal input, no transcript and no replayable join credential appears in any log.
-
-- [ ] **P4.3b · Contain terminal processes** · Track A · Depends on: P4.3a, P1.6 (open, waived by Q-114)
-  - Spec: TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Verified on Windows lab machines and in CI. Touches: PTY trait and os/windows.
+- [ ] **P4.3b · Contain terminal processes** · Track A · Depends on: P4.3a (closed), P1.6 (open, waived by Q-114)
+  - Spec: [terminal.md](docs/spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Verified on Windows lab machines and in CI. Touches: PTY trait and os/windows.
   - [ ] The agent runs terminals through ConPTY on every supported Windows (D-26). ConPTY sits behind a trait, so that tests can stand in for it.
   - [ ] Test a disconnect under heavy output, a resize, a timeout, and a stop of the agent service. In each case, verify that the whole process tree in the job ends, its handles close, and input cannot reconnect to another session.
+  - Note (from `P4.3a`): `terminal.md`, section 11, lists what the lab answers first. This step adds the `terminal.*` frames to `AgentFrame` and `ServerFrame` with the arms on both sides, because both match without a default arm, so it needs Tracks P, S and A in one commit. The agent may announce `terminal.v1`; the server must not before `P4.3c` (RT-45). The agent's loop waits up to 30 seconds for Defender today, which RT-30 does not allow while a terminal is open: plan that as a part of its own.
 
 - [ ] **P4.3c · Enforce the session lease** · Track D, S · Depends on: P4.3b
-  - Spec: TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: terminal routes, session and audit.
+  - Spec: [terminal.md](docs/spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: terminal routes, session and audit.
   - [ ] Opening a terminal session requires the role that allows it and a fresh step-up. A session has an idle timeout and a hard maximum length. It ends when the operator's sign-in session ends. It is recorded in the audit log as Q-11 decides.
   - [ ] Verify that terminals are off by default for technicians, and that turning them on in the tenant's settings requires proof and writes an audit entry. Test each way a session must end: terminals disabled, the operator's role lost, the device archived, sign-out, an abandoned browser tab, and a server restart. Count the open and end records in the audit log. Reject any reuse of an ended session, and deliver none of its buffered input or output.
+  - Note (from `P4.3a`), still to build here: a tenant-owned table `terminals` (MT-160), one cross-tenant function (MT-161), an entry point of the access layer that judges input without the proof's age (MT-159, item 5), and the browser's frames of RT-43 in `api.rs`. `restore quarantine-db` and `restore release` each gain a line (MT-160, item 5).
+  - Note (from `P4.3a`): **the switch for technicians' terminals is still to build.** No route writes it yet (MT-162).
+  - Note (from `P4.3a`): **a server that regains its active role takes a new presence epoch** (MT-160, item 4). Today one that gets its fence back after another server took the epoch keeps its old one. This was read in the code and not tested.
 
 - [ ] **P4.3 · The interactive shell** · Track W · Depends on: P4.3c, P1.8 (closed)
-  - Spec: TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: web terminal, design and e2e.
+  - Spec: [terminal.md](docs/spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: web terminal, design and e2e.
   - [ ] The browser terminal works under the strict Content-Security-Policy (Q-13), and can be used by keyboard and with a screen reader.
   - [ ] Follow Q-13 first: try xterm.js under the policy before writing a terminal. Using the keyboard and a screen reader, enter and leave the terminal, send a command, and hear its output and a disconnection. The terminal ignores control sequences that ask it to navigate elsewhere or to use the clipboard. The tests include a live Windows lab machine as the endpoint.
-  - Note (from `P0.4`): in a tenant with signed-script mode, a terminal the server opens is code the server runs. The threat model's TM-18 requires that it be refused there unless it carries an operator's signature, or signed-script mode protects nothing. Design the terminal's opening frame with `P4.6` in mind.
+  - Note (from `P0.4`): in a tenant with signed-script mode, a terminal the server opens is code the server runs. The shell is refused there, by the server and by the agent (Q-133, RT-4).
   - Note (owner, 2026-12-22, Q-133): signed-script mode is now the default, so this shell opens only in a tenant that was created without it. The console says why and points to a signed script or RustDesk. No signed shell is planned.
 
 - [ ] **P4.1a · Observe the relay** · Track P, A, S · Depends on: P1.6 (open, waived by Q-114), P2.6 (closed)
@@ -637,7 +638,7 @@ Ideas that are not decisions. Each becomes a step only if the owner adds it. Bef
 
 - **The lab script still trusts GitHub's filtered list of runs** (found in `P1.14`). `scripts/lab-windows.sh:216` picks the agent build to download from the runs GitHub filters by `status`, the list that once named an older run (`Q-80`). A stale list could fetch an older build; `--run <id>` avoids it. `scripts/ci-filter.sh --last-pass` shows how to read the unfiltered list.
 
-- **Code and specs still speak of macOS and Linux agents as coming in Phase 8** (found in the plan review of 2026-12-22): `crates/ownrmm-agent/src/os/mod.rs` (two messages a user can see), `crates/ownrmm-proto/src/encoding.rs` and `uninstall.rs`, `docs/spec/protocol.md`, `docs/spec/multi-tenancy.md` (which also names `P16.1`) and `docs/spec/terminal.md` (`RT-1`, `RT-29`; and `RT-4` leaves room for a signed terminal, which `Q-133` does not plan). `crates/ownrmm-server/src/outbound.rs` calls the B2 check `P4.2b`; it is `P11.5`. Correct each the next time its file is edited. The wire values stay.
+- **Code and specs still speak of macOS and Linux agents as coming in Phase 8** (found in the plan review of 2026-12-22): `crates/ownrmm-agent/src/os/mod.rs` (two messages a user can see), `crates/ownrmm-proto/src/encoding.rs` and `uninstall.rs`, `docs/spec/protocol.md` and `docs/spec/multi-tenancy.md` (which also names `P16.1`). `crates/ownrmm-server/src/outbound.rs` calls the B2 check `P4.2b`; it is `P11.5`. Correct each the next time its file is edited. The wire values stay.
 
 When you find work you are not doing now, add it here or as a step, never only in chat or a commit message.
 
@@ -646,6 +647,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 ## Handoff log
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
+
+**2026-12-23 · Track P · Closed `P4.3a · Specify terminal lifecycle`.**
+
+- `docs/spec/terminal.md` has RT-1 to RT-50. The frames are PR-196 to PR-199, the route, its record and the technicians' switch MT-159 to MT-162, and TM-58 and TM-59 are new controls. The types are in `ownrmm_proto::terminal`. No frame is sent yet, and `types.ts` did not change.
+- A terminal is one browser connection, one agent connection and one process tree, and ends with any of them, so there is nothing to join and no credential to steal. A 30-second lease ends it on the agent when nobody can reach it.
+- One independent reader read it twice, and another read the last corrections three times. They found 8 critical and about 40 major problems, all corrected. The worst: input approved before a sign-out could still be typed after it, a line typed ahead could run after a night's sleep, and a terminal's record could stay open with nobody to end it.
+- 13 facts that Microsoft's pages leave open wait for the lab (section 11). The first to settle is whether a pseudoconsole works for a service and leaves no console host behind.
+- Raised `Q-128` (the limits of time and number) and `Q-129` (one proof covers a terminal until it ends). The owner kept both defaults on 2026-12-22. No terminal opens in signed-script mode, and no signed one is planned (`Q-133`). Not deployed (`Deploy: N/A`). **Next:** `P4.6a`; `P4.3b` when Track A is free.
 
 **2026-12-22 · Track O, W · Refocused the plan on containment and Windows.**
 
@@ -661,11 +670,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The lab answered items 1, 5, 6, 9 and 12 of section 16 on Windows 10, 11 and Server 2019. Windows planned no restart after an install through this interface, with `AUOptions` 2 and without, for up to an hour. Windows 11 says that it is not busy in the middle of an install, and twice called an install a success that had changed nothing.
 - Proven on real machines: good installs, a failed one, the service killed and the power cut in the middle of one, a busy Windows, a metered connection, low disk space and a cancelled download ([the lab matrix](docs/windows-lab-matrix.md), section 9). Only simulated: licence terms, an update that asks the user, partial success in one operation, and an end after the time limit.
 - Raised `Q-126` (a pause in Settings counts) and `Q-127` (no install by policy on battery). The owner kept both defaults on 2026-12-22. Not deployed (`Deploy: N/A`): no server code changed. **Next:** `P3.1`.
-
-**2026-12-22 · Track P, D, S, A · Closed `P3.1b · Scan and report`.**
-
-- The agent scans for updates on a thread of its own and reports them; the server stores a report before it confirms it. It only looks: nothing is downloaded, installed or restarted, and the update settings of every lab machine were the same before and after each scan.
-- The lab answered items 2, 3, 4, 10, 13 and 14 of section 16 and changed rules before the code. The two that matter most: one dead source of two ends as "succeeded with errors" and no update, which would have emptied the last good list, and a machine whose user paused updates in Settings would have read as fully patched (new item 16).
-- The server keeps two tables (`MT-158`): the latest report as a document, with the first receipt of its list, and each outcome once. The second is there from the start because an agent forgets what the server confirms. The history stays `P3.3a`'s.
-- Gate: CI passed on `ff9ac3a`, its Windows jobs included; locally 1,121 Rust tests passed, clippy, the workspace rules, `sqlx-prepare.sh --check`, `check-windows-agent.sh`, the web gate, and five lab VMs ([the lab matrix](docs/windows-lab-matrix.md), section 8). A fresh-context reader found 1 critical and 13 major problems in the rules, all corrected; the corrections were not read again. Not seen in the lab: a feature update, an update in two revisions, a real MDM enrolment, Configuration Manager.
-- The owner decided `Q-125` the same day: a security update that Microsoft did not rate takes the tenant's critical target (`WU-106`). Not deployed (`Deploy: N/A`): migration `0020` is additive and goes first. **Next:** `P3.1c`.

@@ -15,6 +15,24 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.3a`)
+
+- [x] **P4.3a · Specify terminal lifecycle** · Track P · Depends on: P1.4
+  - Spec: TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: protocol and API.
+  - [x] The spec states the terminal's bounds on frame size and rate, how a resize works, the idle and hard time limits, what happens when authorization is lost, teardown when either side disconnects, and how a crash is audited. No terminal input, no transcript and no replayable join credential appears in any log.
+    Evidence: 2026-12-23, the commit "Write the terminal rules before the code (P4.3a)". `docs/spec/terminal.md` holds RT-1 to RT-50 with 12 dated Microsoft sources, and PR-196 to PR-199, MT-159 to MT-162, TM-58 and TM-59 are in their own specs. `ownrmm-proto` has 211 passing tests, 17 of them for this step, and 25 of 25 deliberate breakages were caught. Two readers who had not written it read it; the second read only what the first one's corrections had changed (section 15). Nothing was run on Windows: section 11 lists 13 questions for the lab.
+  - Deployed: not applicable. No server code changed.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P3.1b`)
+
+**2026-12-22 · Track P, D, S, A · Closed `P3.1b · Scan and report`.**
+
+- The agent scans for updates on a thread of its own and reports them; the server stores a report before it confirms it. It only looks: nothing is downloaded, installed or restarted, and the update settings of every lab machine were the same before and after each scan.
+- The lab answered items 2, 3, 4, 10, 13 and 14 of section 16 and changed rules before the code. The two that matter most: one dead source of two ends as "succeeded with errors" and no update, which would have emptied the last good list, and a machine whose user paused updates in Settings would have read as fully patched (new item 16).
+- The server keeps two tables (`MT-158`): the latest report as a document, with the first receipt of its list, and each outcome once. The second is there from the start because an agent forgets what the server confirms. The history stays `P3.3a`'s.
+- Gate: CI passed on `ff9ac3a`, its Windows jobs included; locally 1,121 Rust tests passed, clippy, the workspace rules, `sqlx-prepare.sh --check`, `check-windows-agent.sh`, the web gate, and five lab VMs ([the lab matrix](windows-lab-matrix.md), section 8). A fresh-context reader found 1 critical and 13 major problems in the rules, all corrected; the corrections were not read again. Not seen in the lab: a feature update, an update in two revisions, a real MDM enrolment, Configuration Manager.
+- The owner decided `Q-125` the same day: a security update that Microsoft did not rate takes the tenant's critical target (`WU-106`). Not deployed (`Deploy: N/A`): migration `0020` is additive and goes first. **Next:** `P3.1c`.
+
 ## Evidence and notes moved from `BUILD.md` on 2026-12-22 (five open steps of Phase 1)
 
 The steps themselves are still open in `BUILD.md`. These lines were moved to shorten it.
