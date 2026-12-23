@@ -178,6 +178,9 @@ impl RunningProcess {
     }
 }
 
+/// How long a job that has asked for its start keeps its place without a connection (`WU-39`). Most breaks are shorter.
+const PLACE_KEPT_OFFLINE_MS: u64 = 15 * 60_000;
+
 /// Core job engine combining the durable journal, parameter custody, live output spooling, and the
 /// `PR-153`/`PR-154` start-grant state machine.
 #[derive(Debug, Default)]
@@ -191,6 +194,10 @@ pub struct JobEngine {
     unspooled_sent: BTreeSet<Id>,
     /// An update is being installed: nothing new starts (`WU-39`).
     held: bool,
+    /// Since when there has been no connection, and whether that is long enough for a job that has asked for its start to
+    /// give its place up to an update (`WU-39`).
+    offline_since_ms: Option<u64>,
+    cut_off: bool,
 }
 
 impl JobEngine {
@@ -925,6 +932,7 @@ impl JobOfferHandler for JobEngine {
     }
 
     fn on_session_started(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        (self.offline_since_ms, self.cut_off) = (None, false);
         // Reset live streaming send offsets to last acknowledged offsets for the new connection.
         for proc in self.running.values_mut() {
             proc.sent_offset = proc.acked_offset;
@@ -965,6 +973,9 @@ impl JobOfferHandler for JobEngine {
     fn on_offline_tick(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore) {
         // PR-108, PR-78, TM-15: finish already-running jobs offline, NEVER start any waiting job!
         self.poll_running_processes(driver, store, None);
+        let now = driver.mono_clock().now_ms();
+        let since = *self.offline_since_ms.get_or_insert(now);
+        self.cut_off = now.saturating_sub(since) >= PLACE_KEPT_OFFLINE_MS;
     }
 
     fn on_job_start_grant(
@@ -1342,6 +1353,10 @@ impl JobOfferHandler for JobEngine {
         // PR-130, PR-153 item 1: a job with an attempt counts as running for PR-130 so no update installs
         // between a grant and its process.
         !self.running.is_empty() || self.active_attempt_count() > 0
+    }
+
+    fn holds_machine(&self) -> bool {
+        !self.running.is_empty() || (self.active_attempt_count() > 0 && !self.cut_off)
     }
 
     fn hold_starts(&mut self, held: bool) {

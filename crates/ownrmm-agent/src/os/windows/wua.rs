@@ -6,8 +6,9 @@
 //! `ownrmm_agent_core::patch`'s, which also decides what every value means.
 //!
 //! Nothing in this file downloads, installs, hides or accepts anything, adds a service, sets `ServerSelection`, or
-//! writes to the registry. What does is `wua_work`, which is not part of a shipped agent (`WU-4`). The interfaces are called by name through `IDispatch`, which every one of them has. That leaves one
-//! foreign layout to get right in place of some fifteen.
+//! writes to the registry. What does is `wua_work`, which is not part of a shipped agent (`WU-4`). The interfaces are
+//! called by name through `IDispatch`, which every one of them has. That leaves one foreign layout to get right in place
+//! of some fifteen.
 
 #![expect(unsafe_code, reason = "raw COM calls live only under crates/ownrmm-agent/src/os/")]
 
@@ -23,7 +24,7 @@ use std::time::Duration;
 
 use ownrmm_agent_core::patch::{
     MAX_SEARCH_UPDATES, PatchBackend, PatchEvent, RawBoot, RawEnvironment, RawPause, RawPolicyValue, RawScan,
-    RawSearch, RawUpdate, RawUpdateService,
+    RawSearch, RawUpdate, RawUpdateService, ScanRequest,
 };
 #[cfg(feature = "lab-install")]
 use ownrmm_agent_core::patch::{WorkOrder, WorkRequest};
@@ -41,7 +42,9 @@ use windows_sys::Win32::System::Variant::{VARIANT, VT_DATE, VT_DECIMAL, VT_DISPA
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
 
 use super::handle::to_wide_null;
-use super::registry::{enum_key_value_names, hklm_key_exists, open_hklm_readonly, query_raw_value, read_key_u32};
+use super::registry::{
+    RegReadError, enum_key_value_names, hklm_key_exists, open_hklm_readonly, query_raw_value, read_key_u32,
+};
 use super::wmi::{
     CLSID_UPDATE_SESSION, ComApartmentGuard, ComPtr, IID_IUNKNOWN, IUnknownVtbl, OwnedVariant, WmiError, WmiValue,
 };
@@ -528,15 +531,21 @@ fn read_pause() -> RawPause {
 }
 
 /// What names this boot, if anything did (`WU-114`). A key that is there and says nothing usable is no answer.
-pub(super) fn read_boot() -> RawBoot {
-    match open_hklm_readonly(BOOT_KEY) {
-        Ok(None) => RawBoot::Absent,
-        Ok(Some(key)) => match query_raw_value(&key, BOOT_VALUE, MAX_POLICY_TEXT_BYTES) {
-            Ok(Some((REG_SZ, bytes))) => Id::parse(&registry_text(&bytes)).map_or(RawBoot::Unreadable, RawBoot::Is),
-            Ok(_) | Err(_) => RawBoot::Unreadable,
-        },
+fn read_boot() -> RawBoot {
+    match hklm_key_exists(BOOT_KEY) {
+        Ok(false) => RawBoot::Absent,
+        Ok(true) => boot_name().ok().flatten().map_or(RawBoot::Unreadable, RawBoot::Is),
         Err(_) => RawBoot::Unreadable,
     }
+}
+
+/// The name in the boot key. `Ok(None)` if there is none, or none that could be one.
+pub(super) fn boot_name() -> Result<Option<Id>, RegReadError> {
+    let Some(key) = open_hklm_readonly(BOOT_KEY)? else { return Ok(None) };
+    Ok(match query_raw_value(&key, BOOT_VALUE, MAX_POLICY_TEXT_BYTES)? {
+        Some((REG_SZ, bytes)) => Id::parse(&registry_text(&bytes)).ok(),
+        _ => None,
+    })
 }
 
 /// `IsBusy`, asked by an installer of its own, so that it speaks for the whole machine (`WU-31`).
@@ -672,7 +681,8 @@ pub(super) fn search(
 }
 
 /// The search of `WU-19`, and after it those that settle earlier installs (`WU-34`).
-fn scan(number: u64, checks: &[UpdateIdentity], abort: &AtomicU64) -> RawScan {
+fn scan(request: &ScanRequest, abort: &AtomicU64) -> RawScan {
+    let number = request.number;
     let before = read_environment(false);
     let session = new_session();
     let one = |criteria: &str| match &session {
@@ -682,15 +692,15 @@ fn scan(number: u64, checks: &[UpdateIdentity], abort: &AtomicU64) -> RawScan {
     let main = one(CRITERIA).map_err(Some);
     let mut answers = Vec::new();
     if main.is_ok() {
-        for update in checks {
+        for update in &request.checks {
             // One that fails is left out, and its outcome stays as it is.
             if let Ok(raw) = one(&criteria_for(update)) {
                 answers.push((update.clone(), raw));
             }
         }
     }
-    let nothing_found = answers.iter().any(|(_, raw)| raw.returned == 0);
-    let installed = if nothing_found { one(INSTALLED_CRITERIA).ok() } else { None };
+    let wanted = main.as_ref().is_ok_and(|main| request.wants_installed(main, &answers));
+    let installed = if wanted { one(INSTALLED_CRITERIA).ok() } else { None };
     RawScan { number, before, after: read_environment(false), search: main, checks: answers, installed }
 }
 
@@ -728,7 +738,7 @@ pub(super) fn wait_for(
 
 #[derive(Debug)]
 pub(super) enum Command {
-    Scan(u64, Vec<UpdateIdentity>),
+    Scan(ScanRequest),
     /// With `IsBusy` or without.
     Look(bool),
     #[cfg(feature = "lab-install")]
@@ -747,9 +757,9 @@ fn run(command: Command, abort: &AtomicU64, inbox: &Receiver<Command>, outbox: &
     let event = match (command, ComApartmentGuard::init_mta()) {
         (Command::Look(busy), Ok(_apartment)) => PatchEvent::Look(Box::new(read_environment(busy))),
         (Command::Look(_), Err(_)) => PatchEvent::Look(Box::default()),
-        (Command::Scan(number, checks), Ok(_apartment)) => PatchEvent::Scan(Box::new(scan(number, &checks, abort))),
-        (Command::Scan(number, _), Err(error)) => PatchEvent::Scan(Box::new(RawScan {
-            number,
+        (Command::Scan(request), Ok(_apartment)) => PatchEvent::Scan(Box::new(scan(&request, abort))),
+        (Command::Scan(request), Err(error)) => PatchEvent::Scan(Box::new(RawScan {
+            number: request.number,
             before: RawEnvironment::default(),
             after: RawEnvironment::default(),
             search: Err(fault_of(&error)),
@@ -809,8 +819,8 @@ impl WuaBackend {
 }
 
 impl PatchBackend for WuaBackend {
-    fn start_scan(&mut self, number: u64, checks: Vec<UpdateIdentity>) -> bool {
-        self.send(Command::Scan(number, checks))
+    fn start_scan(&mut self, request: ScanRequest) -> bool {
+        self.send(Command::Scan(request))
     }
 
     fn request_abort(&mut self, number: u64) {

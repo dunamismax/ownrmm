@@ -1,15 +1,16 @@
-//! The journal of downloads and installs (`docs/spec/patching.md`, `WU-36`, `WU-38`, `WU-116`; `P3.1c`).
+//! The journal of downloads and installs, and of what a scan found that OwnRMM did not install
+//! (`docs/spec/patching.md`, `WU-34`, `WU-36`, `WU-38`, `WU-116`; `P3.1c`, `P3.1`).
 //!
 //! An intent is on disk before anything starts, and what became of it afterwards. The journal is a record of its own,
 //! so that a damaged report cannot take it along, and the other way round.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::patch::{
-    MAX_PATCH_OUTCOMES, OutcomeOperation, OutcomeState, PatchOutcome, SearchFinding, SearchQuality, UpdateIdentity,
-    VerifyingSearch, read_outcome, write_outcome,
+    MAX_PATCH_OUTCOMES, OutcomeOperation, OutcomeState, PatchOutcome, PatchSource, SearchFinding, SearchQuality,
+    SourceKind, UpdateIdentity, VerifyingSearch, read_outcome, write_outcome,
 };
 
 use super::{RawBoot, number};
@@ -24,17 +25,21 @@ const KIND_PATCH_JOURNAL: &str = "patch_journal.v1";
 const MAX_JOURNAL_BYTES: usize = 2 * 1024 * 1024;
 /// Most outcomes, and most revisions whose tries are remembered (`WU-116`).
 pub const MAX_JOURNAL_ENTRIES: usize = 1_024;
+/// Outcomes `observed` leave this much of the journal to installs, which do not start when it is full (`WU-41`).
+const MAX_WITH_OBSERVED: usize = MAX_JOURNAL_ENTRIES / 2;
+/// Most updates whose disappearance is followed up: everything one scan can offer, and as many again that are gone.
+const MAX_WATCHED: usize = 2 * super::MAX_SEARCH_UPDATES;
 /// Most installs of one revision that the policy starts (`WU-36`).
 pub const MAX_INSTALL_TRIES: u8 = 3;
 
-/// One download or install, from its intent on (`WU-38`).
+/// One download or install, from its intent on (`WU-38`), or something that a scan observed (`WU-34`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub outcome: PatchOutcome,
-    /// The boot in which it started (`WU-114`). A download may have none.
+    /// The boot in which it started (`WU-114`). A download may have none, and what was observed has none.
     pub boot: Option<Id>,
-    /// The policy that allowed it.
-    pub policy: Sha256Hex,
+    /// The policy that allowed it. Nothing allowed what OwnRMM did not do.
+    pub policy: Option<Sha256Hex>,
     /// Started, and no result yet. Its state is `unknown` until there is one.
     pub running: bool,
     /// How many clean searches in a row have found nothing (`WU-34`).
@@ -46,7 +51,13 @@ pub(super) struct Entry {
     /// The agent that started it ended before it did. While Windows may still work on it, no search can say that it
     /// is not installed (`WU-31`).
     pub outlived: bool,
+    /// The machine has booted since it started. Windows may finish it, or take it back, for a while after that
+    /// (`WU-34`).
+    pub crossed: bool,
 }
+
+/// Updates, each with the source that offered it.
+pub(super) type Watched = BTreeMap<UpdateIdentity, PatchSource>;
 
 /// How often a revision was tried (`WU-36`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,6 +70,8 @@ pub(super) struct Tries {
     pub refused_slot: Option<u64>,
     /// How often Windows refused to start it in that slot.
     pub refused: u8,
+    /// The slot in which it was installed once more because its content was gone (`WU-118`).
+    pub redone_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,6 +81,9 @@ pub(super) struct Journal {
     /// An install runs, or ran when the agent ended, in this boot (`WU-31`). It says nothing about whose it is, so it
     /// outlives a new enrollment.
     installing_in: Option<Id>,
+    /// The updates of the last complete scan, and those of earlier ones that are no longer offered and of which it is not
+    /// known yet whether somebody installed them (`WU-34`). Each with the source that offered it.
+    watched: Watched,
     /// What a revision without an entry in `tries` has used up. Above 0 only after a journal was damaged.
     floor: u8,
     next_order: u64,
@@ -122,12 +138,13 @@ impl Journal {
                 Ok(Value::Array(vec![
                     write_outcome(&entry.outcome).map_err(|_| StoreError::EncodeFailed)?,
                     id_or_null(entry.boot.as_ref()),
-                    Value::Str(entry.policy.to_string()),
+                    entry.policy.map_or(Value::Null, |policy| Value::Str(policy.to_string())),
                     Value::Bool(entry.running),
                     number(u64::from(entry.nothing)),
                     Value::Bool(entry.confirmed),
                     number(entry.order),
                     Value::Bool(entry.outlived),
+                    Value::Bool(entry.crossed),
                 ]))
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
@@ -139,12 +156,22 @@ impl Journal {
                 or_null(tries.used_slot),
                 or_null(tries.refused_slot),
                 number(u64::from(tries.refused)),
+                or_null(tries.redone_slot),
+            ])
+        });
+        let watched = self.watched.iter().map(|(identity, source)| {
+            Value::Array(vec![
+                Value::Str(identity.update_id().as_str().to_owned()),
+                number(u64::from(identity.revision())),
+                Value::Str(source.kind.as_str().to_owned()),
+                id_or_null(source.service_id.as_ref()),
             ])
         });
         let members = BTreeMap::from([
             ("entries".to_owned(), Value::Array(entries)),
             ("tries".to_owned(), Value::Array(tries.collect())),
             ("installing_in".to_owned(), id_or_null(self.installing_in.as_ref())),
+            ("watched".to_owned(), Value::Array(watched.collect())),
             ("floor".to_owned(), number(u64::from(self.floor))),
             ("next_order".to_owned(), number(self.next_order)),
         ]);
@@ -158,40 +185,57 @@ impl Journal {
         let mut entries = BTreeMap::new();
         for row in rows {
             let Value::Array(row) = row else { return None };
-            let [outcome, boot, Value::Str(policy), Value::Bool(running), nothing, Value::Bool(confirmed), order, end] =
+            let [outcome, boot, policy, Value::Bool(running), nothing, Value::Bool(confirmed), order, ends @ ..] =
                 row.as_slice()
             else {
                 return None;
             };
-            let entry = Entry {
-                outcome: read_outcome(outcome.clone()).ok()?,
-                boot: maybe(boot, id)?,
-                policy: Sha256Hex::parse(policy).ok()?,
-                running: *running,
-                nothing: small(nothing)?,
-                confirmed: *confirmed,
-                order: uint(order)?,
-                outlived: *end == Value::Bool(true),
-            };
+            let [Value::Bool(outlived), Value::Bool(crossed)] = ends else { return None };
+            let entry =
+                Entry {
+                    outcome: read_outcome(outcome.clone()).ok()?,
+                    boot: maybe(boot, id)?,
+                    policy: maybe(policy, |value| {
+                        if let Value::Str(text) = value { Sha256Hex::parse(text).ok() } else { None }
+                    })?,
+                    running: *running,
+                    nothing: small(nothing)?,
+                    confirmed: *confirmed,
+                    order: uint(order)?,
+                    outlived: *outlived,
+                    crossed: *crossed,
+                };
             entries.insert(entry.outcome.outcome_id.clone(), entry);
         }
         let Some(Value::Array(rows)) = members.remove("tries") else { return None };
         let mut tries = BTreeMap::new();
         for row in rows {
             let Value::Array(row) = row else { return None };
-            let [update_id, revision, installs, used_slot, refused_slot, refused] = row.as_slice() else { return None };
+            let [update_id, revision, installs, used_slot, refused_slot, refused, redone_slot] = row.as_slice() else {
+                return None;
+            };
             let identity = UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()?;
             let read = Tries {
                 installs: small(installs)?,
                 used_slot: maybe(used_slot, uint)?,
                 refused_slot: maybe(refused_slot, uint)?,
                 refused: small(refused)?,
+                redone_slot: maybe(redone_slot, uint)?,
             };
             tries.insert(identity, read);
+        }
+        let Some(Value::Array(rows)) = members.remove("watched") else { return None };
+        let mut watched = BTreeMap::new();
+        for row in rows {
+            let Value::Array(row) = row else { return None };
+            let [update_id, revision, Value::Str(kind), service] = row.as_slice() else { return None };
+            let identity = UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()?;
+            watched.insert(identity, PatchSource { kind: SourceKind::parse(kind)?, service_id: maybe(service, id)? });
         }
         Some(Self {
             entries,
             tries,
+            watched,
             installing_in: maybe(members.get("installing_in")?, id)?,
             floor: small(members.get("floor")?)?,
             next_order: uint(members.get("next_order")?)?,
@@ -219,12 +263,13 @@ impl Journal {
         let entry = Entry {
             outcome,
             boot: boot.cloned(),
-            policy,
+            policy: Some(policy),
             running: true,
             nothing: 0,
             confirmed: false,
             order: self.next_order,
             outlived: false,
+            crossed: false,
         };
         if install {
             // Counted before it runs, so that a crash in the middle has used up an attempt and its slot.
@@ -234,6 +279,50 @@ impl Journal {
             self.installing_in = boot.cloned();
         }
         self.entries.insert(entry.outcome.outcome_id.clone(), entry);
+    }
+
+    /// The updates whose disappearance from the offer is to be followed up (`WU-34`).
+    pub const fn watched(&self) -> &Watched {
+        &self.watched
+    }
+
+    /// An install of ours accounts for this one.
+    pub fn stop_watching(&mut self, identity: &UpdateIdentity) {
+        self.watched.remove(identity);
+    }
+
+    /// What a complete scan offered, and which of the others are still to be looked for. `true` if anything changed.
+    pub fn watch(&mut self, offered: &BTreeSet<UpdateIdentity>, source: &PatchSource, unsettled: Watched) -> bool {
+        let mut watched: BTreeMap<_, _> = offered.iter().map(|identity| (identity.clone(), source.clone())).collect();
+        for (identity, source) in unsettled {
+            if watched.len() < MAX_WATCHED {
+                watched.insert(identity, source);
+            }
+        }
+        let changed = watched != self.watched;
+        self.watched = watched;
+        changed
+    }
+
+    /// Writes down what a scan found and OwnRMM did not do (`WU-34`). `false` if there is no room for it.
+    pub fn observe(&mut self, outcome: PatchOutcome) -> bool {
+        if self.entries.len() >= MAX_WITH_OBSERVED {
+            return false;
+        }
+        self.next_order = self.next_order.saturating_add(1);
+        let entry = Entry {
+            outcome,
+            boot: None,
+            policy: None,
+            running: false,
+            nothing: 0,
+            confirmed: false,
+            order: self.next_order,
+            outlived: false,
+            crossed: false,
+        };
+        self.entries.insert(entry.outcome.outcome_id.clone(), entry);
+        true
     }
 
     pub fn entry_mut(&mut self, outcome_id: &Id) -> Option<&mut Entry> {
@@ -262,14 +351,15 @@ impl Journal {
         self.tries.entry(identity.clone()).or_insert(new)
     }
 
-    /// Whether an install of this revision still has to be checked. It is not tried again before that.
+    /// Whether an install of this revision, by whomever, still has to be checked. It is not tried again before that.
     pub fn has_open_install(&self, identity: &UpdateIdentity) -> bool {
         self.entries.values().any(|entry| entry.outcome.identity == *identity && entry.outcome.state.is_open())
     }
 
     /// Whether the machine waits for a restart of its own accord in this boot because of an install of ours (`WU-74`).
     pub fn waits_for_restart(&self) -> bool {
-        self.entries.values().any(|entry| entry.outcome.state == OutcomeState::RestartPending)
+        let ours = |entry: &Entry| entry.outcome.operation == OutcomeOperation::Install;
+        self.entries.values().any(|entry| ours(entry) && entry.outcome.state == OutcomeState::RestartPending)
     }
 
     /// Whether an install of an earlier process, started in the boot that `installing_in` names, still has no result
@@ -283,9 +373,14 @@ impl Journal {
         self.entries.values().any(|entry| entry.outlived)
     }
 
-    /// Whether a scan could settle something.
+    /// Whether the machine has booted since an install of ours that is still open.
+    pub fn has_crossed(&self) -> bool {
+        self.entries.values().any(|entry| entry.crossed && entry.outcome.state.is_open())
+    }
+
+    /// Whether a scan could settle an install of ours.
     pub fn has_work_for_a_scan(&self) -> bool {
-        self.entries.values().any(Entry::can_be_checked)
+        self.entries.values().any(|entry| !entry.was_observed() && entry.can_be_checked())
     }
 
     /// The revisions whose installs a scan should check, none twice (`WU-34`).
@@ -310,6 +405,11 @@ impl Journal {
             entry.confirmed = false;
             changed = true;
         }
+        // The machine may have booted. If a restart is due still, the first scan says so.
+        for entry in self.entries.values_mut().filter(|entry| !entry.was_observed() && entry.waits_by_search()) {
+            entry.set(OutcomeState::InstalledUnverified, now);
+            changed = true;
+        }
         changed
     }
 
@@ -322,11 +422,17 @@ impl Journal {
             RawBoot::Is(present) => boot == Some(present),
         };
         let mut changed = false;
-        for entry in self.entries.values_mut() {
+        // Where no boot is named, a search said that a restart is due, and a search says when it no longer is.
+        let ours = |entry: &&mut Entry| entry.outcome.operation == OutcomeOperation::Install && entry.boot.is_some();
+        for entry in self.entries.values_mut().filter(ours) {
+            if entry.crossed || !entry.outcome.state.is_open() || same(entry.boot.as_ref()) {
+                continue;
+            }
+            entry.crossed = true;
+            changed = true;
             let next = entry.outcome.state.after_boot();
-            if next != entry.outcome.state && !same(entry.boot.as_ref()) {
+            if next != entry.outcome.state {
                 entry.set(next, now);
-                changed = true;
             }
         }
         if self.installing_in.is_some() && !same(self.installing_in.as_ref()) {
@@ -336,16 +442,19 @@ impl Journal {
         changed
     }
 
-    /// Takes what a search found for one revision (`WU-34`). `true` if anything changed.
+    /// Takes what a search found for one revision (`WU-34`). `true` if anything changed. `settled` is false if Windows
+    /// may still finish or take back what it did at the last boot, and `present` names this one, if anything does.
     pub fn on_search(
         &mut self,
         identity: &UpdateIdentity,
         quality: SearchQuality,
         finding: SearchFinding,
+        settled: bool,
+        present: Option<&Id>,
         now: ownrmm_proto::patch::Moment,
     ) -> bool {
         let still_running = self.installing_in.is_some();
-        let mut changed = false;
+        let (mut changed, mut worked) = (false, false);
         for entry in self.entries.values_mut() {
             if entry.outcome.identity != *identity || !entry.can_be_checked() {
                 continue;
@@ -354,9 +463,18 @@ impl Journal {
             if entry.outlived && still_running && !positive {
                 continue;
             }
+            if !settled && (entry.crossed || entry.was_observed()) && finding != SearchFinding::RestartRequired {
+                continue;
+            }
             // One operation runs at a time, so a scan that has just ended began after every outcome that is here.
             let search = VerifyingSearch { quality, began_after_outcome: true, nothing_before: entry.nothing, finding };
-            let next = entry.outcome.state.after_search(&search);
+            // Where a search said that a restart is due, the next one may say otherwise.
+            let state = entry.outcome.state;
+            let from = if entry.waits_by_search() { state.after_boot() } else { state };
+            let next = match from.after_search(&search) {
+                same if same == from => state,
+                next => next,
+            };
             if quality == SearchQuality::Clean {
                 let nothing = finding == SearchFinding::Nothing;
                 let count = if nothing { entry.nothing.saturating_add(1) } else { 0 };
@@ -366,9 +484,16 @@ impl Journal {
             if next != entry.outcome.state {
                 entry.set(next, now);
                 changed = true;
+                worked |= next == OutcomeState::Verified && !entry.was_observed();
+                if entry.crossed {
+                    // The boot that is named there is over. If nothing names this one (`WU-114`), no boot can end the
+                    // wait, and the next start of the agent does.
+                    entry.boot = present.cloned();
+                    entry.crossed = present.is_none();
+                }
             }
         }
-        if changed && finding == SearchFinding::Installed && quality == SearchQuality::Clean {
+        if worked {
             // It worked. If somebody removes it and it is offered again, that is a new beginning (`WU-36`).
             self.tries_mut(identity).installs = 0;
         }
@@ -418,11 +543,21 @@ impl Journal {
 }
 
 impl Entry {
+    /// Whether somebody else did it (`WU-34`).
+    fn was_observed(&self) -> bool {
+        self.outcome.operation == OutcomeOperation::Observed
+    }
+
+    /// Whether it waits for a restart because a search said so, in a boot that has no name.
+    fn waits_by_search(&self) -> bool {
+        self.outcome.state == OutcomeState::RestartPending && self.boot.is_none()
+    }
+
     fn can_be_checked(&self) -> bool {
-        self.outcome.operation == OutcomeOperation::Install
+        self.outcome.operation != OutcomeOperation::Download
             && !self.running
             && self.outcome.state.is_open()
-            && self.outcome.state != OutcomeState::RestartPending
+            && (self.outcome.state != OutcomeState::RestartPending || self.waits_by_search())
     }
 
     pub fn set(&mut self, state: OutcomeState, now: ownrmm_proto::patch::Moment) {

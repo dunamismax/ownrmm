@@ -585,6 +585,12 @@ pub trait JobOfferHandler: fmt::Debug {
         self.jobs_running() > 0
     }
 
+    /// Whether a script runs or could start soon, so that no update is installed (`WU-39`). A job that has asked for its
+    /// start gives its place up once the connection has been gone for a while: without one it cannot start.
+    fn holds_machine(&self) -> bool {
+        self.is_busy_for_update()
+    }
+
     /// Whether to ask for no new start for now, because an update is being installed (`WU-39`). A job that waits
     /// keeps its expiry.
     fn hold_starts(&mut self, _held: bool) {}
@@ -908,7 +914,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             #[cfg(any(test, feature = "lab-install"))]
             let permission = permission.or_else(|| driver.lab_patch_permission());
             // A remote uninstall that waits goes before the next install, as a script does (`WU-39`).
-            let machine_in_use = self.job_handler.is_busy_for_update() || self.pending_remote_uninstall.is_some();
+            let machine_in_use = self.job_handler.holds_machine() || self.pending_remote_uninstall.is_some();
             let inputs = PatchInputs { permission: permission.as_ref(), machine_in_use };
             self.patch_engine.tick(driver, &self.time_estimator, &self.config.patch, inputs, now);
             // `WU-39`: one operation that changes the machine at a time.

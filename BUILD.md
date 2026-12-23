@@ -11,15 +11,15 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
-| **Next step** | `P3.1 · The Windows Update Agent driver` (Track A), and beside it the containment work, which now comes first in Phase 4: `P4.6a` (signed intent, Track P) and `P4.4a` (protected provisioning, Track A). `P3.2c`, `P4.2a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too, and `P4.3b` (the terminal's processes) once `P3.1` has left Track A and the lab VMs. |
-| **In progress** | `P3.1` is being proved on the lab VMs, with uncommitted work in the agent crates. |
-| **Background run** | None. CI passed on `2b71f76` (run `51207210257`), which covers `P3.1c`: the Windows gate had 1,207 tests pass and none fail, and the shipped Windows programs hold none of the calls that install updates. The scheduled macOS run of 2026-12-22 (`51102059667`, on `f3e1603`) is marked failed but ran no test: GitHub never assigned it a runner. |
+| **Next step** | Containment comes first in Phase 4: `P4.6a` (signed intent, Track P) and `P4.4a` (protected provisioning, Track A). In Phase 3, `P3.2a · Calculate eligibility` (Track P) is ready now. `P3.2a` and `P4.6a` both need Track P, so they cannot run together. `P4.3b` (the terminal's processes, Track A) is ready too, but not beside `P4.4a`. So are `P3.2c` (Tracks P and A), `P4.2a` and `P1.10` (the walkthrough, by a fresh session, Q-115). |
+| **In progress** | Nothing. |
+| **Background run** | None. CI on the `P3.1` commit, its Windows jobs included, is still to be checked. CI passed on `2b71f76` (run `51207210257`), which covers `P3.1c`: the Windows gate had 1,207 tests pass and none fail, and the shipped Windows programs hold none of the calls that install updates. The scheduled macOS run of 2026-12-22 (`51102059667`, on `f3e1603`) is marked failed but ran no test: GitHub never assigned it a runner. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design). |
 | **Live site** | `ownrmm-server` `6a775dd`, deployed 2026-12-22 with migration `0019`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
-| **`main`** | Ahead of the live server by `P3.1b` and `P3.1c`: the `patch.v1` feature, new names in the patch report, and migration `0020`, which is additive and not deployed. The site's new text (the refocused plan) is not deployed either. |
-| **Last updated** | 2026-12-23. The rules for the interactive shell are written (`P4.3a`), and nothing opens one yet. The plan was cut down and refocused on 2026-12-22. The agent can download and install updates, in lab builds only: nothing that ships can do it before `P3.2a` (`P3.1c`). See the [handoff](#handoff-log). |
+| **`main`** | Ahead of the live server by `P3.1b`, `P3.1c` and `P3.1`: the `patch.v1` feature, new names in the patch report, and migration `0020`, which is additive and not deployed. The site's new text (the refocused plan) is not deployed either. |
+| **Last updated** | 2026-12-23. The Windows Update driver is proven on Windows 10, 11 and Server 2019, also through interrupted installs and rollbacks, and agents report what somebody else installed (`P3.1`). Nothing that ships can install before `P3.2a`. The rules for the interactive shell are written (`P4.3a`), and nothing opens one yet. See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -258,17 +258,12 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 ## Phase 3 · Windows Update
 
-- [ ] **P3.1 · The Windows Update Agent driver** · Track A · Depends on: P3.1c (closed)
-  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: Windows update integration.
-  - [ ] The driver is verified on Windows 10, Windows 11 and Windows Server lab machines, including a failed install and a reboot in the middle of one.
-  - [ ] Compare each revision's own result with the installed state after the reboot. A successful status for the whole batch cannot, alone, close an update. Outcomes that stay unresolved are recorded separately.
-  - Note (from `P3.1c`): most of this ran already: a failed install, a service killed and a power cut in the middle of one, each settled by a search after the boot ([the lab matrix](docs/windows-lab-matrix.md), section 9). Left to do: the outcomes `observed`, for what OwnRMM did not install (`WU-34`); a restart in the middle of an install on Windows 10 and 11, not only on Server 2019; and an install that Windows rolls back by itself. Only a build with `lab-install` can install (`WU-4`; [the agent manual](crates/ownrmm-agent/AGENTS.md)).
-
-- [ ] **P3.2a · Calculate eligibility** · Track P · Depends on: P3.1, P2.1 (closed)
+- [ ] **P3.2a · Calculate eligibility** · Track P · Depends on: P3.1 (closed), P2.1 (closed)
   - Spec: TM-19, TM-23, TM-52, TM-54; PR-92 to PR-96, PR-146, PR-149; MT-63, MT-69, MT-95, `docs/spec/patching.md` (P3.1a). Touches: policy, time fixtures, patching spec.
   - [ ] Rings `Canary` (+0 days), `Standard` (+7) and `Critical` (+14, or manual approval) defer an update from its release date. Categories can be included or excluded, and a KB can be approved, declined or held at any level of the cascade.
   - [ ] Maintenance windows are in the device's local time, and a test shows they survive a daylight-saving change. Nothing installs outside a window unless an operator says so.
   - Note (from `P3.1c`): this step opens the door. `PatchPermission::from_policy` in `crates/ownrmm-agent-core/src/patch/work.rs` answers "nothing" for every policy, and the calls that install are compiled only with the feature `lab-install` (`crates/ownrmm-agent/src/os/windows/wua_work.rs`). When the policy can be read, both change, and `scripts/agent-cannot-install.sh` with its CI step goes. Do that last, after eligibility, windows and the hold of `WU-16` are there. The attention `repeated_failure` must then also end with a new approval (`WU-36`).
+  - Note (from `P3.1`): after a boot the hold of `WU-34` lasts 30 to 40 minutes. A window that is meant to install again after its own restart has to be long enough for that; say so when a policy is saved.
   - [ ] Tests cover missing release evidence, a hold and an approval that conflict, supersedence, windows that cross midnight, local times that are skipped or repeated, a change of time zone, and resume. A slot whose local time does not exist is skipped, and a repeated occurrence is used once. When eligibility is unknown, the update is deferred. Scoped overrides are written to the audit log.
 
 - [ ] **P3.2b · Approve and distribute** · Track P, D, S, W · Depends on: P3.2a, P2.4
@@ -287,7 +282,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [ ] A test disconnects the agent after it receives the policy. The agent enforces the cached approvals, window and reboot limits, including through a restart. While the time is uncertain, it starts no newly approved work (P2.4).
   - [ ] Prove that devices under P6.4's observation-only policy neither install updates nor start reboots. Immediately before an install and before a restart, the agent checks the policy, the user sessions and the window again. Snoozes survive a reboot. Tests cover conflicting replies, a locked user, a newly connected user, a stale reply and a lost notice. The agent never catches up a missed reboot, and never interrupts a Windows Update Agent operation in progress when the window closes.
   - Note (from `P3.1c`): this step also builds the hold on Windows' own automatic updating (`WU-16`, `Q-119`), with its record and its removal by the uninstaller, and the check for battery power (`Q-127`). In the lab Windows planned no restart after an install through this interface, with the hold and without it (`patching.md`, section 16, item 1). The hold is still needed against what Windows installs by itself.
-  - Note (from `P4.3a`): an open terminal counts as a running script for WU-39 and WU-41 (RT-38). `patching.md` should say so in one sentence when it is next edited.
+  - Note (from `P3.1`): no restart by policy starts in the first 30 minutes after the agent's start, and none for an outcome that names no boot (`WU-34`, `WU-79`).
 
 - [ ] **P3.2 · Rings, approvals, windows and reboots** · Track A, S, W · Depends on: P3.2d, P2.6 (closed)
   - Spec: TM-19, TM-23, TM-52, TM-54; PR-92 to PR-96, PR-146, PR-149; MT-63, MT-69, MT-95, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: availability events, patch UI and lab.
@@ -299,6 +294,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - Spec: TM-24, TM-35, TM-36; PR-149; MT-80, MT-95, `docs/spec/patching.md` (P3.1a). Touches: patch history, scope queries, servicing data.
   - [ ] Verify the Microsoft lifecycle sources, each versioned and dated, by edition, build, entitlement and time. For a full rolling year, store each update's revision, its release evidence, its install, and each exception's actor and reason. Anything whose date is unknown stays outside the verified targets and remains visible.
   - Note (from `P3.1b`): a feature update is recognised by the classification `upgrades` (`WU-8`). None was on offer in the lab, so the first machine that is offered one confirms it. The history can start from `device_patch_reports` and `device_patch_outcomes` (`MT-158`); `patch_status` is still empty. The cumulative update of Windows never names the one it replaces (`WU-51`, `WU-112`), so this step decides how a skipped month ends.
+  - Note (from `P3.1`): observed outcomes add about one a day for Defender definitions, so look at the bound of 4,096 again (`MT-158`, item 5). `observed` is evidence for `WU-100` and `WU-105` like an install of OwnRMM's own.
 
 - [ ] **P3.3b · Browse compliance** · Track S, W · Depends on: P3.3a
   - Spec: TM-24, TM-35, TM-36; PR-149; MT-80, MT-95, `docs/spec/patching.md` (P3.1a). Touches: patch dashboard, API.
@@ -648,6 +644,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-23 · Track A · Closed `P3.1 · The Windows Update Agent driver`.**
+
+- Agents now report what they did not install: an update that vanishes from the offer is looked for among what is installed, and becomes an outcome `observed`. This is in every build, shipped ones too. Installing is still only in lab builds.
+- A fresh reader checked the last corrections of `P3.1c` and found 3 major and 6 minor faults; a second one read the answers and found 2 major and 6 minor. All are corrected, in the code or in the rules, with a test for each fault in the code. The last corrections were read by nobody but their author.
+- No search is final now before the agent has been awake for 30 minutes after a boot. In the lab Windows 10 had no mark of a restart any more 15 seconds after a boot, and a second later it restarted by itself to take the update back.
+- Proven on real machines: an ordinary restart and a power cut in the middle of an install on Windows 10 and 11, a rollback by Windows itself on both, and updates installed by somebody else on Windows 10 and Server 2019. The lab builds waited 2 minutes instead of 30; the full time ran only in the simulator ([the lab matrix](docs/windows-lab-matrix.md), section 10).
+- Not deployed (`Deploy: N/A`): no server code changed. **Next:** `P4.6a` or `P3.2a` (both Track P), and `P4.4a` or `P4.3b` (both Track A).
+
 **2026-12-23 · Track P · Closed `P4.3a · Specify terminal lifecycle`.**
 
 - `docs/spec/terminal.md` has RT-1 to RT-50. The frames are PR-196 to PR-199, the route, its record and the technicians' switch MT-159 to MT-162, and TM-58 and TM-59 are new controls. The types are in `ownrmm_proto::terminal`. No frame is sent yet, and `types.ts` did not change.
@@ -662,11 +666,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **Added to 1.0:** `P4.6s` (the signing tool), `P4.6d` (sign a schedule once), and `P4.7a`, `P4.7b` and `P4.7` (the protection floor and the hostile-server proof). **Moved out of 1.0:** single sign-on, the B2 check, RustDesk install and repair, and the 2,500-device target, now 500.
 - **Reordered:** containment comes first in Phase 4, `P4.6a` can start now, and the owner's own PCs no longer wait for the public kit. After 1.0 there are 30 steps instead of 45, and the rest is under [Not planned](docs/road-to-2.0.md#not-planned).
 - **Not done here:** the threat model, protocol, multi-tenancy and terminal specs still describe the old default. They had another session's uncommitted edits. `P4.6a` and `P4.7a` change them before any code. The owner decided `Q-140` the same day: a server cannot open escrowed keys and passwords, which adds `P9.6` after 1.0.
-
-**2026-12-22 · Track A, P · Closed `P3.1c · Download and install`.**
-
-- The agent can download and install Windows updates, one at a time, with every check made again immediately before, the intent on disk first, and a search afterwards that decides what really happened. **No agent that ships can do it yet:** the calls are compiled only with the feature `lab-install`, no policy gives permission before `P3.2a`, and CI reads each finished program for those calls.
-- Two fresh-context readers found 3 critical and 26 major problems, one in the rules before the code and one in the code after the lab. All are corrected or placed in a later step (`patching.md`, section 20). The last corrections were read by nobody but their author.
-- The lab answered items 1, 5, 6, 9 and 12 of section 16 on Windows 10, 11 and Server 2019. Windows planned no restart after an install through this interface, with `AUOptions` 2 and without, for up to an hour. Windows 11 says that it is not busy in the middle of an install, and twice called an install a success that had changed nothing.
-- Proven on real machines: good installs, a failed one, the service killed and the power cut in the middle of one, a busy Windows, a metered connection, low disk space and a cancelled download ([the lab matrix](docs/windows-lab-matrix.md), section 9). Only simulated: licence terms, an update that asks the user, partial success in one operation, and an end after the time limit.
-- Raised `Q-126` (a pause in Settings counts) and `Q-127` (no install by policy on battery). The owner kept both defaults on 2026-12-22. Not deployed (`Deploy: N/A`): no server code changed. **Next:** `P3.1`.

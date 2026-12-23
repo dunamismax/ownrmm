@@ -3201,6 +3201,13 @@ fn p2_6_pr_188_windows_toolhelp_running_processes_contains_current_exe_and_no_ha
     );
 }
 
+/// One test at a time talks to the Windows Update Agent, as the agent does with its one thread (`WU-26`). With two of them
+/// in one process Windows sometimes could not list the registered services (3 of 19 runs, and 0 of 20 in turn).
+fn update_interface() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Waits for the update thread's next answer, at most `limit`.
 fn update_event(
     backend: &mut super::wua::WuaBackend,
@@ -3221,6 +3228,7 @@ fn update_event(
 fn wu_13_wu_14_a_look_reads_the_services_the_policy_and_the_restart_and_never_blocks() {
     use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
     let _shared = handle_activity_shared();
+    let _turn = update_interface();
     let mut backend = super::wua::WuaBackend::default();
     assert_eq!(backend.poll(), None, "nothing was asked");
     let begun = std::time::Instant::now();
@@ -3254,6 +3262,7 @@ fn wu_4_the_shipped_backend_refuses_every_download_and_install() {
     use ownrmm_agent_core::patch::{PatchBackend, WorkOrder};
     use ownrmm_proto::patch::OperationKind;
     let _shared = handle_activity_shared();
+    let _turn = update_interface();
     let mut backend = super::wua::WuaBackend::default();
     for kind in [OperationKind::Download, OperationKind::Install] {
         let request = some_work(kind);
@@ -3272,6 +3281,7 @@ fn wu_117_work_is_prepared_and_given_up_without_starting_anything() {
     use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
     use ownrmm_proto::patch::OperationKind;
     let _shared = handle_activity_shared();
+    let _turn = update_interface();
     let mut backend = super::wua::WuaBackend::default();
     let limit = std::time::Duration::from_secs(120);
     for kind in [OperationKind::Download, OperationKind::Install] {
@@ -3304,14 +3314,15 @@ fn wu_117_work_is_prepared_and_given_up_without_starting_anything() {
 #[test]
 #[ignore = "a real online search for updates; set OWNRMM_TEST_WUA_SCAN=1 on a lab machine"]
 fn wu_19_a_real_scan_ends_and_answers_for_its_own_number() {
-    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
+    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent, ScanRequest};
     if std::env::var("OWNRMM_TEST_WUA_SCAN").as_deref() != Ok("1") {
         println!("SKIPPED: OWNRMM_TEST_WUA_SCAN is not 1");
         return;
     }
     let _shared = handle_activity_shared();
+    let _turn = update_interface();
     let mut backend = super::wua::WuaBackend::default();
-    assert!(backend.start_scan(7, Vec::new()));
+    assert!(backend.start_scan(ScanRequest { number: 7, ..ScanRequest::default() }));
     let Some(PatchEvent::Scan(raw)) = update_event(&mut backend, std::time::Duration::from_secs(600)) else {
         panic!("a scan ends with a scan");
     };
@@ -3327,20 +3338,21 @@ fn wu_19_a_real_scan_ends_and_answers_for_its_own_number() {
 #[test]
 #[ignore = "a real online search for updates; set OWNRMM_TEST_WUA_SCAN=1 on a lab machine"]
 fn wu_28_a_cancelled_search_ends_and_the_next_one_works() {
-    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};
+    use ownrmm_agent_core::patch::{PatchBackend, PatchEvent, ScanRequest};
     if std::env::var("OWNRMM_TEST_WUA_SCAN").as_deref() != Ok("1") {
         println!("SKIPPED: OWNRMM_TEST_WUA_SCAN is not 1");
         return;
     }
     let _shared = handle_activity_shared();
+    let _turn = update_interface();
     let mut backend = super::wua::WuaBackend::default();
     let limit = std::time::Duration::from_secs(300);
-    assert!(backend.start_scan(1, Vec::new()));
+    assert!(backend.start_scan(ScanRequest { number: 1, ..ScanRequest::default() }));
     backend.request_abort(1);
     let Some(PatchEvent::Scan(cancelled)) = update_event(&mut backend, limit) else { panic!("it ends") };
     println!("cancelled: {:x?}", cancelled.search.as_ref().map(|search| (search.code, search.returned)));
     assert_eq!(cancelled.number, 1);
-    assert!(backend.start_scan(2, Vec::new()));
+    assert!(backend.start_scan(ScanRequest { number: 2, ..ScanRequest::default() }));
     let Some(PatchEvent::Scan(next)) = update_event(&mut backend, limit) else { panic!("the next one ends") };
     assert_eq!((next.number, next.search.expect("a good search").code), (2, 2));
 }

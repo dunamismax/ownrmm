@@ -15,6 +15,27 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-23 (`P3.1`)
+
+- [x] **P3.1 · The Windows Update Agent driver** · Track A · Depends on: P3.1c (closed)
+  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: Windows update integration.
+  - [x] The driver is verified on Windows 10, Windows 11 and Windows Server lab machines, including a failed install and a reboot in the middle of one.
+    Evidence: 2026-12-23, the commit "Prove the Windows Update driver and report what others installed (P3.1)"; [the lab matrix](windows-lab-matrix.md), sections 9 and 10. A failed install: Windows 10 LTSC, Windows 11 and Server 2019 (`P3.1c`). A restart or power cut in the middle of one: Windows 10 22H2 and LTSC 21H2 and Windows 11 26H2 (`P3.1`), Server 2019 (`P3.1c`), each read from the database of a real server. The native Windows tests ran on the build VM; CI's Windows jobs run after the push.
+  - [x] Compare each revision's own result with the installed state after the reboot. A successful status for the whole batch cannot, alone, close an update. Outcomes that stay unresolved are recorded separately.
+    Evidence: 2026-12-23, the same commit. Four installs that Windows had called a success ended as `not_installed` after the boot, three of them taken back by Windows with `0x80070002`, and none was ever `verified`. Unresolved outcomes are states of their own (`WU-35`). Tests `wu_32_*`, `wu_33_*` and `wu_34_*` in `crates/ownrmm-agent-core/src/tests/patch_work.rs`.
+  - Note (from `P3.1c`): most of this ran already: a failed install, a service killed and a power cut in the middle of one, each settled by a search after the boot ([the lab matrix](windows-lab-matrix.md), section 9). Left to do: the outcomes `observed`, for what OwnRMM did not install (`WU-34`); a restart in the middle of an install on Windows 10 and 11, not only on Server 2019; and an install that Windows rolls back by itself. Only a build with `lab-install` can install (`WU-4`; [the agent manual](../crates/ownrmm-agent/AGENTS.md)).
+  - Deployed: not applicable. No server code changed.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P3.1c`)
+
+**2026-12-22 · Track A, P · Closed `P3.1c · Download and install`.**
+
+- The agent can download and install Windows updates, one at a time, with every check made again immediately before, the intent on disk first, and a search afterwards that decides what really happened. **No agent that ships can do it yet:** the calls are compiled only with the feature `lab-install`, no policy gives permission before `P3.2a`, and CI reads each finished program for those calls.
+- Two fresh-context readers found 3 critical and 26 major problems, one in the rules before the code and one in the code after the lab. All are corrected or placed in a later step (`patching.md`, section 20). The last corrections were read by nobody but their author.
+- The lab answered items 1, 5, 6, 9 and 12 of section 16 on Windows 10, 11 and Server 2019. Windows planned no restart after an install through this interface, with `AUOptions` 2 and without, for up to an hour. Windows 11 says that it is not busy in the middle of an install, and twice called an install a success that had changed nothing.
+- Proven on real machines: good installs, a failed one, the service killed and the power cut in the middle of one, a busy Windows, a metered connection, low disk space and a cancelled download ([the lab matrix](windows-lab-matrix.md), section 9). Only simulated: licence terms, an update that asks the user, partial success in one operation, and an end after the time limit.
+- Raised `Q-126` (a pause in Settings counts) and `Q-127` (no install by policy on battery). The owner kept both defaults on 2026-12-22. Not deployed (`Deploy: N/A`): no server code changed. **Next:** `P3.1`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.3a`)
 
 - [x] **P4.3a · Specify terminal lifecycle** · Track P · Depends on: P1.4

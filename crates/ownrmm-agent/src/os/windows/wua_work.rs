@@ -38,7 +38,7 @@ use super::wmi::{
     WmiError,
 };
 use super::wua::{
-    BOOT_KEY, BOOT_VALUE, Callback, Command, Fault, Object, criteria_for, fault, fault_of, new_session, read_boot,
+    BOOT_KEY, BOOT_VALUE, Callback, Command, Fault, Object, boot_name, criteria_for, fault, fault_of, new_session,
     read_environment, search, variant_of, wait_for,
 };
 use crate::os::inventory_net_accounts_parse::classify_nlm_connection_cost;
@@ -112,7 +112,8 @@ fn name_boot() {
         }
         Err(_) => return,
     }
-    if matches!(read_boot(), ownrmm_agent_core::patch::RawBoot::Is(_)) {
+    // Only what is known to name nothing is written over: another name would make this boot look like a new one.
+    if !matches!(boot_name(), Ok(None)) {
         return;
     }
     let mut id = [0; 16];
@@ -227,7 +228,7 @@ fn carry_out(
     order: &WorkOrder,
     abort: &AtomicU64,
     outbox: &SyncSender<PatchEvent>,
-    licences_accepted: &mut bool,
+    licences_accepted: &mut Vec<UpdateIdentity>,
 ) -> Result<RawOperation, RawFault> {
     let refused = |error: Fault| RawFault::Refused(Some(error));
     let collection = Object::create(&CLSID_UPDATE_COLLECTION).map_err(refused)?;
@@ -236,10 +237,10 @@ fn carry_out(
         let Some((_, update, licence_open)) = found else { return Err(RawFault::Refused(None)) };
         if *licence_open && order.accept_licences {
             update.call("AcceptEula", Vec::new()).map_err(|error| RawFault::Licence(Some(error)))?;
+            licences_accepted.push(wanted.clone());
         }
         collection.call("Add", vec![update.to_variant()]).map_err(refused)?;
     }
-    *licences_accepted = order.accept_licences;
 
     let install = request.kind == OperationKind::Install;
     let (maker, begin, end, completed, progress) = if install {
@@ -337,7 +338,7 @@ pub(super) fn run(
             Ok(Command::Scan(..) | Command::Look(_) | Command::Work(_)) | Err(_) => return false,
         }
     };
-    let mut licences_accepted = false;
+    let mut licences_accepted = Vec::new();
     let result = carry_out(request, &prepared, &order, abort, outbox, &mut licences_accepted);
     // The objects go before the apartment does.
     drop(prepared);

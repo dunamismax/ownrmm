@@ -16,6 +16,7 @@ use crate::clock::{MonotonicClock, ServerTimeEstimator};
 use crate::os::StorageError;
 use crate::patch::*;
 use crate::sim::{FaultRule, ScriptedRecv, SimulatedDriver, SimulatedPatchBackend, SimulatedPatchMachine, WriteFault};
+use crate::store::open_record;
 
 const MINUTE: u64 = 60_000;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -180,7 +181,13 @@ fn wu_4_without_a_permission_nothing_is_downloaded_or_installed() {
     let report = site.report();
     assert_eq!((report.control, report.policy_sha256, report.blocked), (PatchControl::Observe, None, None));
     assert!(snapshot(&report).updates.iter().all(|update| update.decision == PatchDecision::AwaitingApproval));
-    assert!(site.driver.storage.raw_file(PATCH_JOURNAL_PATH).is_none(), "nothing was ever intended");
+    // The journal knows what was offered, and of nothing that was started.
+    let journal = site.driver.storage.raw_file(PATCH_JOURNAL_PATH).expect("a journal");
+    let journal = open_record("patch_journal.v1", &journal, 65_536, 65_536).expect("an intact one");
+    let journal = String::from_utf8(journal).expect("text");
+    for nothing in [r#""entries":[]"#, r#""tries":[]"#, r#""installing_in":null"#] {
+        assert!(journal.contains(nothing), "nothing was ever intended: {journal}");
+    }
 }
 
 #[test]
@@ -506,7 +513,7 @@ fn wu_30_a_late_completion_is_read_and_starts_nothing() {
     let stray = RawWork {
         number: number + 7,
         result: Err(RawFault::Lost(None)),
-        licences_accepted: false,
+        licences_accepted: Vec::new(),
         environment: site.see(|machine| machine.environment.clone()),
     };
     site.machine.push(PatchEvent::Worked(Box::new(stray)));
@@ -612,6 +619,9 @@ fn wu_74_an_update_that_waits_for_a_restart_is_not_installed_again_and_a_boot_se
         });
         site.restart_agent();
         site.settle();
+        let doubtful = [(who(1, 1), OutcomeState::InstalledUnverified), (who(2, 1), OutcomeState::InstalledUnverified)];
+        assert_eq!(site.states(), doubtful, "Windows may still be at it");
+        site.run(35 * MINUTE);
         let settled = [(who(1, 1), OutcomeState::Verified), (who(2, 1), OutcomeState::NotInstalled)];
         assert_eq!(site.states(), settled);
         assert_eq!(site.report().restart, RestartReport::None);
@@ -984,6 +994,9 @@ fn wu_31_an_install_that_outlives_the_agent_is_waited_for() {
     });
     site.restart_agent();
     site.settle();
+    assert!(!site.engine.holds_machine());
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Unknown)], "Windows may still finish it, or take it back");
+    site.run(35 * MINUTE);
     assert_eq!(site.states(), [(who(1, 1), OutcomeState::NotInstalled)]);
     assert_eq!(site.orders().len(), 1, "it has had its turn in this slot");
 }
@@ -1259,6 +1272,680 @@ fn wu_116_a_new_enrollment_hears_nothing_of_the_old_one() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// What OwnRMM did not install (WU-34)
+// ---------------------------------------------------------------------------------------------------------
+
+fn there(n: u32, revision: i32) -> RawUpdate {
+    RawUpdate { installed: Some(true), ..update(n, revision) }
+}
+
+/// A shipped agent, which can install nothing, on a machine that was offered these.
+fn watching(updates: Vec<RawUpdate>) -> Site {
+    let mut site = Site::new(updates);
+    site.set(|machine| (machine.works, machine.environment.boot) = (false, RawBoot::Absent));
+    site.settle();
+    assert_eq!(site.scans(), 1);
+    site.run(35 * MINUTE);
+    site
+}
+
+fn installed(site: &Site, answer: Result<RawSearch, Option<u32>>) {
+    site.set(|machine| machine.installed = answer.ok());
+}
+
+fn offer(site: &Site, answer: Result<RawSearch, Option<u32>>) {
+    site.set(|machine| machine.search = Some(answer));
+}
+
+#[test]
+fn wu_34_what_somebody_else_installed_is_observed_once() {
+    let offered = vec![update(1, 1), update(2, 1), update(3, 1), update(4, 1), update(5, 1)];
+    let mut site = watching(offered);
+    assert!(site.report().outcomes.is_empty());
+    // 1 was installed at the machine, 2 was replaced by an update that names it, 3 by its own next revision, 4 was
+    // withdrawn, and 5 is still offered.
+    offer(&site, found(2, &[], vec![update(5, 1)]));
+    let names_it = RawUpdate { supersedes: vec![update_id(2)], ..there(9, 1) };
+    installed(&site, found(2, &[], vec![there(1, 1), names_it, there(3, 2)]));
+    let before = site.driver.clock.now_ms();
+    site.run(24 * HOUR);
+    let expected = [
+        (who(1, 1), OutcomeState::Verified),
+        (who(2, 1), OutcomeState::Superseded),
+        (who(3, 1), OutcomeState::Superseded),
+    ];
+    assert_eq!(site.states(), expected);
+    for outcome in &site.report().outcomes {
+        assert_eq!(outcome.operation, OutcomeOperation::Observed);
+        assert_eq!((outcome.licence_accepted, outcome.hresult), (false, None));
+        assert!(outcome.started.at_ms <= outcome.changed.at_ms && outcome.started.at_ms > NOW_MS + before);
+    }
+    // Final and confirmed, so it is said once. Nothing asks what is installed any more either.
+    site.confirm();
+    installed(&site, Err(None));
+    site.run(72 * HOUR);
+    assert!(site.report().outcomes.is_empty());
+    let wants = |machine: &SimulatedPatchMachine| {
+        machine.asked.wants_installed(&found(2, &[], vec![update(5, 1)]).expect("a search"), &[])
+    };
+    assert!(!site.see(wants));
+
+    // Removed by somebody, offered again and installed again: that is another outcome.
+    offer(&site, found(2, &[], vec![update(1, 1), update(5, 1)]));
+    site.run(24 * HOUR);
+    assert!(site.report().outcomes.is_empty());
+    offer(&site, found(2, &[], vec![update(5, 1)]));
+    installed(&site, found(2, &[], vec![there(1, 1)]));
+    site.run(24 * HOUR);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)]);
+}
+
+#[test]
+fn wu_34_an_update_that_is_gone_is_looked_for_until_a_search_can_say() {
+    let whole = |updates| found(2, &[], updates);
+    let unread = RawUpdate { update_id: None, ..there(8, 1) };
+    let cut = RawSearch { returned: 2, ..whole(vec![there(8, 1)]).expect("a search") };
+    // Each of these leaves it open: no answer, a warning, a code, an entry that could not be read, too many of them,
+    // two entries that disagree, and a property that is missing.
+    let doubtful = [
+        Err(None),
+        found(2, &[DEAD_SERVER], vec![there(1, 1)]),
+        found(2, &[RESTART], vec![there(1, 1)]),
+        found(3, &[], vec![there(1, 1)]),
+        whole(vec![unread]),
+        Ok(cut),
+        whole(vec![there(1, 1), update(1, 1)]),
+        whole(vec![RawUpdate { restart_required: None, ..there(1, 1) }]),
+        whole(vec![RawUpdate { supersedes: vec![update_id(1)], restart_required: None, ..there(9, 1) }]),
+    ];
+    for answer in doubtful {
+        let mut site = watching(vec![update(1, 1)]);
+        offer(&site, whole(Vec::new()));
+        installed(&site, answer.clone());
+        site.run(48 * HOUR);
+        assert!(site.report().outcomes.is_empty(), "{answer:x?}");
+        // Also a new process still knows that it is to be looked for.
+        site.restart_agent();
+        installed(&site, whole(vec![there(1, 1)]));
+        site.run(HOUR);
+        assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)], "{answer:x?}");
+    }
+
+    // Neither it nor a successor is there. There is no outcome, and no later search looks for it.
+    let mut site = watching(vec![update(1, 1)]);
+    offer(&site, whole(Vec::new()));
+    installed(&site, whole(vec![there(7, 1)]));
+    site.run(24 * HOUR);
+    installed(&site, whole(vec![there(1, 1)]));
+    site.run(24 * HOUR);
+    assert!(site.report().outcomes.is_empty());
+}
+
+#[test]
+fn wu_34_a_list_that_is_not_whole_says_of_nothing_that_it_is_gone() {
+    let paused = RawPause::Until("2099-01-01T00:00:00Z".to_owned());
+    let nothing = || found(2, &[], Vec::new());
+    let unreadable = RawUpdate { beta: None, ..update(2, 1) };
+    let partial = [
+        (found(2, &[RESTART], Vec::new()), RawPause::Absent),
+        (found(3, &[DEAD_SERVER], vec![update(2, 1)]), RawPause::Absent),
+        (found(2, &[], vec![unreadable]), RawPause::Absent),
+        (found(4, &[], Vec::new()), RawPause::Absent),
+        (Err(Some(DEAD_SERVER)), RawPause::Absent),
+        // The monthly updates are missing from every search while somebody has paused them, without a warning.
+        (nothing(), paused),
+        (nothing(), RawPause::Unreadable),
+    ];
+    for (answer, pause) in partial {
+        let mut site = watching(vec![update(1, 1)]);
+        offer(&site, answer.clone());
+        site.set(|machine| machine.environment.pause = pause.clone());
+        installed(&site, found(2, &[], vec![there(7, 1)]));
+        site.run(48 * HOUR);
+        assert!(site.report().outcomes.is_empty(), "{answer:x?} {pause:?}");
+        // The next whole list is compared with the last whole one.
+        offer(&site, nothing());
+        site.set(|machine| machine.environment.pause = RawPause::Absent);
+        installed(&site, found(2, &[], vec![there(1, 1)]));
+        site.run(24 * HOUR);
+        assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)], "{answer:x?} {pause:?}");
+    }
+}
+
+#[test]
+fn wu_34_what_was_observed_to_wait_for_a_restart_is_nobodys_restart() {
+    // It vanished from the offer, and the machine still has to restart for it, or for what replaces it.
+    let itself = RawUpdate { restart_required: Some(true), ..there(1, 1) };
+    let successor = RawUpdate { supersedes: vec![update_id(1)], restart_required: Some(true), ..there(9, 1) };
+    for (waits, then) in [(itself, OutcomeState::Verified), (successor, OutcomeState::Superseded)] {
+        let mut site = watching(vec![update(1, 1), update(2, 1)]);
+        offer(&site, found(2, &[], vec![update(2, 1)]));
+        installed(&site, found(2, &[], vec![waits.clone()]));
+        site.set(|machine| machine.environment.restart_required = Some(true));
+        site.run(24 * HOUR);
+        assert_eq!(site.states(), [(who(1, 1), OutcomeState::RestartPending)]);
+        let RestartReport::Needed(restart) = site.report().restart else { panic!("a restart is needed") };
+        assert_eq!(restart.cause, RestartCause::Other, "OwnRMM never restarts for it (WU-74)");
+
+        // The server knows. The searches that follow say the same, or nothing, and neither makes a new state.
+        site.confirm();
+        site.set(|machine| {
+            let own = if waits.supersedes.is_empty() { vec![waits.clone()] } else { Vec::new() };
+            machine.checks.insert(who(1, 1), found(2, &[], own).expect("a search"));
+        });
+        site.run(24 * HOUR);
+        offer(&site, found(2, &[RESTART], vec![update(2, 1)]));
+        site.set(|machine| {
+            machine.checks.insert(who(1, 1), found(2, &[RESTART], Vec::new()).expect("a search"));
+        });
+        site.run(48 * HOUR);
+        assert!(site.report().outcomes.is_empty(), "{:?}", site.states());
+
+        // The machine restarts. No boot was named for it, so the first whole scan says what came of it.
+        site.restart_agent();
+        offer(&site, found(2, &[], vec![update(2, 1)]));
+        site.set(|machine| {
+            machine.environment.restart_required = Some(false);
+            let done = RawUpdate { restart_required: Some(false), ..waits.clone() };
+            let own = if waits.supersedes.is_empty() { vec![done.clone()] } else { Vec::new() };
+            machine.checks.insert(who(1, 1), found(2, &[], own).expect("a search"));
+            machine.installed = found(2, &[], vec![done]).ok();
+        });
+        site.run(HOUR);
+        assert_eq!(site.states(), [(who(1, 1), then)], "one outcome, and not a second one");
+        assert_eq!(site.report().outcomes[0].operation, OutcomeOperation::Observed);
+    }
+}
+
+#[test]
+fn wu_34_an_install_of_ours_is_not_observed_as_well() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.permission = Some(allow(&[who(1, 1)], Some(48 * HOUR)));
+    while site.orders().is_empty() {
+        site.driver.clock.advance_both_ms(1);
+        site.tick();
+    }
+    offer(&site, found(2, &[], Vec::new()));
+    site.set(|machine| {
+        machine.checks.insert(who(1, 1), found(2, &[], vec![there(1, 1)]).expect("a search"));
+        machine.installed = found(2, &[], vec![there(1, 1)]).ok();
+    });
+    site.run(24 * HOUR);
+    let own = |site: &Site| site.report().outcomes.iter().map(|outcome| outcome.operation).collect::<Vec<_>>();
+    assert_eq!(
+        (site.states(), own(&site)),
+        (vec![(who(1, 1), OutcomeState::Verified)], vec![OutcomeOperation::Install])
+    );
+    site.confirm();
+    site.run(48 * HOUR);
+    assert!(site.report().outcomes.is_empty());
+
+    // One that failed is not what made it vanish. Somebody installed it by hand.
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.permission = Some(allow(&[who(1, 1)], Some(48 * HOUR)));
+    site.set(|machine| machine.outcome = operation(4, false, vec![item(4, 0x8007_0643, false)]));
+    site.run(HOUR);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Failed)]);
+    offer(&site, found(2, &[], Vec::new()));
+    installed(&site, found(2, &[], vec![there(1, 1)]));
+    site.run(24 * HOUR);
+    let mut both: Vec<_> = site.report().outcomes.iter().map(|outcome| (outcome.operation, outcome.state)).collect();
+    both.sort_by_key(|(operation, _)| operation.as_str());
+    let expected =
+        [(OutcomeOperation::Install, OutcomeState::Failed), (OutcomeOperation::Observed, OutcomeState::Verified)];
+    assert_eq!(both, expected);
+}
+
+/// What replaces an update may be rolled back too, as long as it waits for a restart.
+#[test]
+fn wu_34_a_successor_that_waits_for_a_restart_settles_no_install_of_ours() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.permission = Some(allow(&[who(1, 1)], Some(48 * HOUR)));
+    let successor =
+        |restart| RawUpdate { supersedes: vec![update_id(1)], restart_required: Some(restart), ..there(9, 1) };
+    site.set(|machine| {
+        machine.checks.insert(who(1, 1), found(2, &[], Vec::new()).expect("a search"));
+        machine.installed = found(2, &[], vec![successor(true)]).ok();
+    });
+    site.run(HOUR);
+    assert_eq!(site.orders().len(), 1);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::InstalledUnverified)]);
+    site.set(|machine| machine.installed = found(2, &[], vec![successor(false)]).ok());
+    site.run(24 * HOUR);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Superseded)]);
+}
+
+#[test]
+fn wu_34_what_was_observed_is_on_disk_or_not_known() {
+    let mut site = watching(vec![update(1, 1)]);
+    offer(&site, found(2, &[], Vec::new()));
+    installed(&site, found(2, &[], vec![there(1, 1)]));
+    site.driver
+        .storage
+        .inject_fault(FaultRule::persistent(PATCH_JOURNAL_PATH, WriteFault::CreateTemp(StorageError::NoSpace)));
+    site.run(24 * HOUR);
+    assert!(site.report().outcomes.is_empty(), "nothing is claimed that a restart of the agent would forget");
+    site.driver.storage.clear_faults();
+    site.run(24 * HOUR);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)]);
+    site.restart_agent();
+    site.run(HOUR);
+    assert_eq!(site.states().len(), 1);
+    // Another tenant hears nothing of it, and nothing of what the old one was offered (`WU-116`).
+    offer(&site, found(2, &[], vec![update(2, 1)]));
+    site.run(24 * HOUR);
+    site.engine.reset(&site.driver);
+    offer(&site, found(2, &[], Vec::new()));
+    installed(&site, found(2, &[], vec![there(1, 1), there(2, 1)]));
+    site.run(24 * HOUR);
+    assert!(site.report().outcomes.is_empty());
+}
+
+#[test]
+fn wu_116_what_was_observed_leaves_room_for_installs() {
+    let many = u32::try_from(MAX_JOURNAL_ENTRIES / 2 + 20).expect("small");
+    let mut site = watching((1..=many).map(|n| update(n, 1)).collect());
+    offer(&site, found(2, &[], Vec::new()));
+    installed(&site, found(2, &[], (1..=many).map(|n| there(n, 1)).collect()));
+    site.run(24 * HOUR);
+    // The server takes 64 at a time. What had no room is found by the next scans.
+    let mut seen = BTreeSet::new();
+    for _ in 0..40 {
+        for (identity, state) in site.states() {
+            assert_eq!(state, OutcomeState::Verified);
+            assert!(seen.insert(identity), "each once");
+        }
+        site.confirm();
+        if site.report().outcomes.is_empty() {
+            site.run(24 * HOUR);
+        }
+    }
+    assert_eq!(seen.len(), usize::try_from(many).expect("small"));
+
+    // No server takes them, and an install still finds room.
+    let many = u32::try_from(MAX_JOURNAL_ENTRIES - 1).expect("small");
+    let mut site = Site::new((1..=many).map(|n| update(n, 1)).collect());
+    site.run(35 * MINUTE);
+    offer(&site, found(2, &[], vec![downloaded(5_000), downloaded(5_001)]));
+    installed(&site, found(2, &[], (1..=many).map(|n| there(n, 1)).collect()));
+    site.run(24 * HOUR);
+    site.permission = Some(allow(&[who(5_000, 1), who(5_001, 1)], Some(24 * HOUR)));
+    site.run(HOUR);
+    assert_eq!(site.orders().len(), 2, "{:?}", site.report().blocked);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The first minutes after a boot (WU-34)
+// ---------------------------------------------------------------------------------------------------------
+
+/// A machine that has installed update 1, waits for a restart and restarts, with the agent.
+fn restarted(outcome: OutcomeState) -> Site {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.set(|machine| machine.outcome = operation(2, true, vec![item(2, 0, true)]));
+    site.permission = Some(allow(&[who(1, 1)], Some(48 * HOUR)));
+    site.settle();
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::RestartPending)]);
+    site.set(|machine| machine.environment.boot = RawBoot::Absent);
+    site.restart_agent();
+    answers(&site, outcome);
+    site.settle();
+    site
+}
+
+/// What a search for update 1 finds from now on.
+fn answers(site: &Site, state: OutcomeState) {
+    let (installed, waits) = match state {
+        OutcomeState::Verified => (true, false),
+        OutcomeState::NotInstalled => (false, false),
+        _ => (false, true),
+    };
+    let entry = RawUpdate { installed: Some(installed), restart_required: Some(waits), ..downloaded(1) };
+    site.set(|machine| {
+        machine.search = Some(found(2, &[], if installed { Vec::new() } else { vec![entry.clone()] }));
+        machine.checks.insert(who(1, 1), found(2, &[], vec![entry]).expect("a search"));
+    });
+}
+
+/// In the lab Windows 10 had no mark of a restart any more 15 seconds after a boot, and then restarted once more to take
+/// the update back. What a search says in such a moment is therefore not the last word.
+#[test]
+fn wu_34_what_a_search_finds_just_after_a_boot_is_not_the_last_word() {
+    let (good, bad) = (OutcomeState::Verified, OutcomeState::NotInstalled);
+    for (early, late) in [(good, bad), (bad, good), (good, good), (bad, bad)] {
+        let mut site = restarted(early);
+        site.run(20 * MINUTE);
+        assert_eq!(site.states(), [(who(1, 1), OutcomeState::InstalledUnverified)], "{early:?}");
+        assert_eq!(site.orders().len(), 1, "and nothing is installed meanwhile");
+        answers(&site, late);
+        // Not at the next scan of the schedule, but as soon as it can be known.
+        site.run(15 * MINUTE);
+        assert_eq!(site.states(), [(who(1, 1), late)], "{early:?}");
+        assert_eq!(site.orders().len(), 1, "it has had its turn in this slot");
+    }
+
+    // Another update is ready, and waits until Windows has had its time.
+    let mut site = restarted(good);
+    offer(&site, found(2, &[], vec![downloaded(2)]));
+    site.permission = Some(allow(&[who(1, 1), who(2, 1)], Some(48 * HOUR)));
+    site.set(|machine| machine.environment.boot = boot(2));
+    site.restart_agent();
+    site.run(25 * MINUTE);
+    assert_eq!((site.orders().len(), site.report().blocked), (1, Some(BlockedReason::RescanRequired)));
+    let state = |site: &Site| {
+        site.report().outcomes.iter().find(|outcome| outcome.identity == who(1, 1)).map(|outcome| outcome.state)
+    };
+    let mut before = state(&site);
+    while site.orders().len() == 1 {
+        before = state(&site);
+        site.driver.clock.advance_both_ms(250);
+        site.tick();
+    }
+    assert_eq!(before, Some(OutcomeState::Verified), "the scan goes before the next install (WU-83)");
+
+    // That scan fails, and until one succeeds nothing new starts.
+    let mut site = restarted(good);
+    offer(&site, found(2, &[], vec![downloaded(2)]));
+    site.permission = Some(allow(&[who(1, 1), who(2, 1)], Some(48 * HOUR)));
+    site.set(|machine| machine.environment.boot = boot(2));
+    site.restart_agent();
+    site.run(25 * MINUTE);
+    offer(&site, Err(Some(DEAD_SERVER)));
+    site.run(3 * HOUR);
+    assert_eq!((site.orders().len(), site.report().blocked), (1, Some(BlockedReason::RescanRequired)));
+    offer(&site, found(2, &[], vec![downloaded(2)]));
+    site.run(9 * HOUR);
+    assert_eq!(site.orders().len(), 2);
+
+    // Windows restarts a second time by itself, and the agent with it: the time begins again.
+    let mut site = restarted(good);
+    site.run(25 * MINUTE);
+    site.restart_agent();
+    answers(&site, bad);
+    site.run(20 * MINUTE);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::InstalledUnverified)]);
+    site.run(15 * MINUTE);
+    assert_eq!(site.states(), [(who(1, 1), bad)]);
+
+    // What one try after the other takes back is given up after the third.
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.set(|machine| machine.outcome = operation(2, true, vec![item(2, 0, true)]));
+    for slot in 1..=5 {
+        let slot = Some(OpenSlot { id: slot, left_ms: 48 * HOUR });
+        site.permission = Some(PatchPermission::by_hand(policy(), BTreeSet::from([who(1, 1)]), slot));
+        site.run(2 * HOUR);
+        site.set(|machine| machine.environment.boot = RawBoot::Absent);
+        site.restart_agent();
+        answers(&site, good);
+        site.run(20 * MINUTE);
+        answers(&site, bad);
+        site.run(20 * MINUTE);
+        site.set(|machine| machine.environment.boot = boot(9));
+    }
+    assert_eq!(site.orders().len(), 3);
+    assert_eq!(snapshot(&site.report()).updates[0].attention, Some(AttentionReason::RepeatedFailure));
+}
+
+#[test]
+fn wu_34_a_second_restart_that_an_update_needs_is_not_forgotten() {
+    for name in [RawBoot::Absent, boot(2)] {
+        let mut site = restarted(OutcomeState::RestartPending);
+        site.set(|machine| {
+            machine.environment.boot = name.clone();
+            machine.environment.restart_required = Some(true);
+        });
+        // One look after the other, and scans too. No boot happens, so nothing changes.
+        for _ in 0..20 {
+            site.run(20 * MINUTE);
+            assert_eq!(site.states(), [(who(1, 1), OutcomeState::RestartPending)], "{name:?}");
+            let RestartReport::Needed(restart) = site.report().restart else { panic!("a restart is needed") };
+            assert_eq!(restart.cause, RestartCause::Ownrmm);
+        }
+        // The second restart.
+        site.set(|machine| machine.environment = RawEnvironment { boot: RawBoot::Absent, ..plain() });
+        // At once, and also if no scan succeeds for hours, nothing waits for a restart any more (`WU-83`).
+        site.set(|machine| machine.search = Some(Err(Some(DEAD_SERVER))));
+        site.restart_agent();
+        for _ in 0..10 {
+            site.run(5 * MINUTE);
+            assert_eq!(site.states(), [(who(1, 1), OutcomeState::InstalledUnverified)], "{name:?}");
+            assert_eq!(site.report().restart, RestartReport::None);
+        }
+        answers(&site, OutcomeState::Verified);
+        site.run(9 * HOUR);
+        assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)], "{name:?}");
+        assert_eq!(site.report().restart, RestartReport::None);
+    }
+}
+
+#[test]
+fn wu_34_what_vanished_just_after_a_boot_is_looked_for_again_soon() {
+    let mut site = watching(vec![update(1, 1)]);
+    site.restart_agent();
+    offer(&site, found(2, &[], Vec::new()));
+    installed(&site, found(2, &[], vec![there(1, 1)]));
+    site.run(20 * MINUTE);
+    assert!(site.report().outcomes.is_empty(), "Windows may still take it back");
+    let scans = site.scans();
+    site.run(15 * MINUTE);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)]);
+    assert_eq!(site.scans(), scans + 1, "one more scan, and not a day later");
+
+    // The same if the scan began before the half hour was over and ended after it.
+    let mut site = watching(vec![update(1, 1)]);
+    offer(&site, found(2, &[], Vec::new()));
+    installed(&site, found(2, &[], vec![there(1, 1)]));
+    site.set(|machine| machine.hangs = true);
+    site.restart_agent();
+    site.run(35 * MINUTE);
+    let number = site.see(|machine| *machine.started.last().expect("a scan"));
+    site.set(|machine| machine.hangs = false);
+    site.machine.end_scan(number);
+    site.tick();
+    assert!(site.report().outcomes.is_empty());
+    site.run(5 * MINUTE);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)]);
+}
+
+/// Several entries of one successor are one update, and have to agree (`WU-115`).
+#[test]
+fn wu_34_a_successor_whose_entries_disagree_proves_nothing() {
+    let entry = |installed, restart| RawUpdate {
+        supersedes: vec![update_id(1)],
+        installed,
+        restart_required: Some(restart),
+        ..update(9, 1)
+    };
+    let (yes, no) = (Some(true), Some(false));
+    for (entries, expected) in [
+        (vec![entry(yes, false), entry(yes, false)], Some(OutcomeState::Superseded)),
+        (vec![entry(yes, false), entry(yes, true)], Some(OutcomeState::RestartPending)),
+        (vec![entry(yes, false), entry(no, false)], None),
+        (vec![entry(None, false)], None),
+    ] {
+        let mut site = watching(vec![update(1, 1)]);
+        offer(&site, found(2, &[], Vec::new()));
+        installed(&site, found(2, &[], entries.clone()));
+        site.run(24 * HOUR);
+        let state = site.report().outcomes.first().map(|outcome| outcome.state);
+        assert_eq!(state, expected, "{entries:x?}");
+        if expected.is_none() {
+            installed(&site, found(2, &[], vec![entry(yes, false)]));
+            site.run(24 * HOUR);
+            assert_eq!(site.states(), [(who(1, 1), OutcomeState::Superseded)], "it was still looked for");
+        }
+    }
+}
+
+#[test]
+fn wu_34_another_source_that_does_not_have_an_update_does_not_end_the_search_for_it() {
+    let mut site = watching(vec![update(1, 1)]);
+    // A server of the company, which offers nothing.
+    let plain_boot = site.see(|machine| machine.environment.clone());
+    site.set(|machine| {
+        machine.environment = RawEnvironment { boot: RawBoot::Absent, ..with_policy(&wsus_policy()) };
+        machine.environment.services = Some(vec![service("3da21691-e39d-4da6-8a4b-b43877bcb1b7", true, true)]);
+    });
+    offer(&site, found(2, &[], Vec::new()));
+    installed(&site, found(2, &[], Vec::new()));
+    site.run(24 * HOUR);
+    assert_eq!(site.report().source.kind, SourceKind::Wsus);
+    // It was installed there in the end, and the machine is back at Windows Update.
+    installed(&site, found(2, &[], vec![there(1, 1)]));
+    site.set(|machine| machine.environment = plain_boot);
+    site.run(24 * HOUR);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)]);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// What the second reader of the driver found
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn wu_18_a_slot_whose_first_install_was_held_up_gets_another_scan() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.run(6 * HOUR);
+    site.permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
+    site.settle();
+    assert_eq!(site.orders().len(), 1, "a scan for the window, and then the install");
+
+    // The same, and a script runs from just after that scan on, for longer than the scan is good for.
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.run(6 * HOUR);
+    site.permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
+    let scans = site.scans();
+    while site.scans() == scans {
+        site.driver.clock.advance_both_ms(1);
+        site.tick();
+    }
+    site.script_runs = true;
+    site.run(5 * HOUR);
+    assert_eq!((site.scans(), site.orders().len()), (scans + 1, 0));
+    site.script_runs = false;
+    site.settle();
+    assert!(site.scans() > scans + 1);
+    assert_eq!(site.orders().len(), 1, "the rest of the window is not lost");
+}
+
+#[test]
+fn q_126_a_pause_that_has_ended_no_longer_counts() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    // An hour from the start, by the machine's own clock.
+    site.set(|machine| machine.environment.pause = RawPause::Until("2026-12-21T17:00:00Z".to_owned()));
+    let ends = 1_797_872_400_000;
+    site.driver.clock.set_wall_ms(ends - HOUR);
+    site.permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
+    site.run(30 * MINUTE);
+    assert_eq!((site.report().blocked, site.orders().len()), (Some(BlockedReason::Paused), 0));
+    assert!(snapshot(&site.report()).incomplete.contains(&IncompleteReason::Paused));
+    site.run(HOUR);
+    assert_eq!(site.orders().len(), 1, "without waiting for the next scan");
+}
+
+#[test]
+fn wu_34_a_restart_that_one_of_several_entries_needs_is_seen() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
+    let entry =
+        |installed, waits| RawUpdate { installed: Some(installed), restart_required: Some(waits), ..downloaded(1) };
+    site.set(|machine| {
+        let mixed = found(2, &[], vec![entry(true, false), entry(false, true)]).expect("a search");
+        machine.checks.insert(who(1, 1), mixed);
+    });
+    site.run(HOUR);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::RestartPending)]);
+}
+
+#[test]
+fn wu_41_a_scan_that_timed_out_says_nothing_about_a_restart() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    offer(&site, found(2, &[RESTART], vec![downloaded(1)]));
+    site.permission = Some(allow(&[who(1, 1)], Some(48 * HOUR)));
+    site.settle();
+    assert_eq!(site.report().blocked, Some(BlockedReason::RestartFirst));
+    site.set(|machine| machine.hangs = true);
+    let scans = site.scans();
+    while site.scans() == scans {
+        site.run(HOUR);
+    }
+    site.run(2 * HOUR);
+    let number = site.see(|machine| *machine.started.last().expect("a scan"));
+    site.machine.end_scan(number);
+    site.tick();
+    assert_eq!(attempt(&site.report()).result, ScanResult::TimedOut);
+    site.settle();
+    assert_ne!(site.report().blocked, Some(BlockedReason::RestartFirst));
+}
+
+#[test]
+fn wu_118_a_refusal_does_not_use_up_the_second_try_with_new_content() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
+    site.set(|machine| machine.outcome = operation(4, false, vec![item(4, 0x8024_0009, false)]));
+    site.settle();
+    site.set(|machine| machine.outcome = operation(4, false, vec![item(4, 0x8024_6010, false)]));
+    site.run(16 * MINUTE);
+    site.set(|machine| machine.outcome = None);
+    // The live update says that its content is gone, and is there again after the download.
+    offer(&site, found(2, &[], vec![update(1, 1)]));
+    site.settle();
+    offer(&site, found(2, &[], vec![downloaded(1)]));
+    site.run(HOUR);
+    let installs = site.kinds().iter().filter(|kind| **kind == OperationKind::Install).count();
+    assert_eq!(installs, 3, "{:?}", site.kinds());
+}
+
+#[test]
+fn wu_33_a_download_has_no_outcome_before_it_has_ended() {
+    let mut site = Site::new(vec![update(1, 1)]);
+    site.set(|machine| machine.work_hangs = true);
+    site.permission = Some(allow(&[who(1, 1)], None));
+    site.settle();
+    site.run(6 * HOUR + 20 * MINUTE);
+    assert_eq!(site.report().control, PatchControl::Held(HeldReason::WuaStuck));
+    assert!(site.report().outcomes.is_empty(), "nothing final is said of something that still runs");
+    site.confirm();
+    site.machine.end_work();
+    site.tick();
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Downloaded)]);
+}
+
+#[test]
+fn wu_41_what_was_read_minutes_ago_starts_no_install() {
+    for (minutes, orders) in [(1, 1), (3, 0)] {
+        let mut site = Site::new(vec![downloaded(1)]);
+        site.permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
+        while site.see(|machine| machine.requests.is_empty()) {
+            site.driver.clock.advance_both_ms(1);
+            site.tick();
+        }
+        // The answer is there, and the agent sees it this much later.
+        site.driver.clock.advance_both_ms(minutes * MINUTE);
+        site.tick();
+        assert_eq!(site.orders().len(), orders, "{minutes}");
+    }
+}
+
+#[test]
+fn wu_43_each_update_says_for_itself_whether_its_terms_were_accepted() {
+    let open = |n| RawUpdate { licence_accepted: Some(false), ..update(n, 1) };
+    let mut site = Site::new(vec![open(1), open(2)]);
+    site.set(|machine| machine.work_hangs = true);
+    site.permission = Some(allow(&[who(1, 1), who(2, 1)], None).accepting_licences());
+    site.settle();
+    let number = site.see(|machine| machine.orders[0].number);
+    site.machine.push(PatchEvent::Worked(Box::new(RawWork {
+        number,
+        result: Err(RawFault::Licence(Some(0x8024_0023))),
+        licences_accepted: vec![who(1, 1)],
+        environment: plain(),
+    })));
+    site.tick();
+    let accepted: Vec<_> =
+        site.report().outcomes.iter().map(|outcome| (outcome.identity.clone(), outcome.licence_accepted)).collect();
+    assert!(accepted.contains(&(who(1, 1), true)) && accepted.contains(&(who(2, 1), false)), "{accepted:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Through the agent's loop
 // ---------------------------------------------------------------------------------------------------------
 
@@ -1355,10 +2042,21 @@ fn wu_39_an_install_and_a_script_never_overlap() {
         machine.work_hangs = false;
     }
     let orders = agent.machine.0.lock().expect("machine").orders.len();
-    agent.connect(&features, vec![wait(HOUR); 24]);
+    for _ in 0..24 {
+        agent.connect(&features, vec![wait(HOUR)]);
+    }
     assert_eq!(agent.machine.0.lock().expect("machine").orders.len(), orders, "a script holds its place");
     let report = agent.agent.patch_engine().report().expect("a report").clone();
     assert_eq!(report.blocked, Some(BlockedReason::ScriptRunning));
+
+    // The server is gone. Without it the script cannot start, and the update need not wait for it (`WU-57`).
+    let start = agent.driver.clock.now_ms();
+    let ordered = |agent: &Loop| agent.machine.0.lock().expect("machine").orders.len();
+    while ordered(&agent) == orders {
+        assert!(agent.driver.clock.now_ms() < start + 2 * HOUR, "it waits for ever");
+        let _ = agent.agent.step(&mut agent.driver, &mut agent.transport);
+    }
+    assert!(agent.driver.clock.now_ms() >= start + 15 * MINUTE, "a short break changes nothing");
 }
 
 /// The agent ends in the middle of an install, with a script waiting. Its next process must not let the script start.
@@ -1493,7 +2191,7 @@ fn pr_193_an_outcome_is_dropped_only_in_the_state_that_was_confirmed() {
         machine.checks.insert(who(1, 1), found(2, &[], vec![installed]).expect("a search"));
     });
     site.restart_agent();
-    site.settle();
+    site.run(35 * MINUTE);
     assert_eq!(site.states(), [(who(1, 1), OutcomeState::Verified)]);
     let now = site.driver.clock.now_ms();
     site.engine.on_report_ack(&site.driver, &site.estimator, &answer(&old, PatchAckStatus::Accepted), now);

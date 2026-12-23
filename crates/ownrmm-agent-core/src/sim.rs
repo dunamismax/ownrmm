@@ -50,7 +50,7 @@ use crate::os::{
 };
 use crate::patch::{
     PatchBackend, PatchEvent, RawEnvironment, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawScan,
-    RawSearch, RawWork, WorkOrder, WorkRequest,
+    RawSearch, RawWork, ScanRequest, WorkOrder, WorkRequest,
 };
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
@@ -1298,8 +1298,8 @@ pub struct SimulatedPatchMachine {
     pub checks: BTreeMap<UpdateIdentity, RawSearch>,
     /// What is installed.
     pub installed: Option<RawSearch>,
-    /// The revisions that the last scan was asked to check.
-    pub checked: Vec<UpdateIdentity>,
+    /// What the last scan was asked for.
+    pub asked: ScanRequest,
     /// Whether it can prepare work at all. A shipped backend cannot.
     pub works: bool,
     /// What it reads before work. The environment is the present one, and `found` is filled from `search` if it is
@@ -1338,11 +1338,12 @@ impl SimulatedPatchBackend {
         self.with(|machine| {
             let environment = machine.environment.clone();
             let search = machine.search.clone().unwrap_or(Err(None));
-            let wanted = std::mem::take(&mut machine.checked);
-            let checks =
-                wanted.iter().filter_map(|id| Some((id.clone(), machine.checks.get(id)?.clone()))).collect::<Vec<_>>();
-            machine.checked = wanted;
-            let installed = machine.installed.clone();
+            let answer = |id: &UpdateIdentity| Some((id.clone(), machine.checks.get(id)?.clone()));
+            // Nothing else is asked after a search that failed.
+            let asked = if search.is_ok() { machine.asked.checks.as_slice() } else { &[] };
+            let checks = asked.iter().filter_map(answer).collect::<Vec<_>>();
+            let wanted = search.as_ref().is_ok_and(|search| machine.asked.wants_installed(search, &checks));
+            let installed = if wanted { machine.installed.clone() } else { None };
             let raw = RawScan { number, before: environment.clone(), after: environment, search, checks, installed };
             machine.events.push_back(PatchEvent::Scan(Box::new(raw)));
         });
@@ -1359,7 +1360,8 @@ impl SimulatedPatchBackend {
             let worked = RawOperation { code: Some(2), restart_required: Some(false), items };
             let result = machine.outcome.clone().unwrap_or(Ok(worked));
             let environment = machine.environment.clone();
-            let raw = RawWork { number: order.number, result, licences_accepted: true, environment };
+            let licences_accepted = order.updates.clone();
+            let raw = RawWork { number: order.number, result, licences_accepted, environment };
             machine.events.push_back(PatchEvent::Worked(Box::new(raw)));
         });
     }
@@ -1371,9 +1373,10 @@ impl SimulatedPatchBackend {
 }
 
 impl PatchBackend for SimulatedPatchBackend {
-    fn start_scan(&mut self, number: u64, checks: Vec<UpdateIdentity>) -> bool {
+    fn start_scan(&mut self, request: ScanRequest) -> bool {
+        let number = request.number;
         let hangs = self.with(|machine| {
-            machine.checked = checks;
+            machine.asked = request;
             machine.started.push(number);
             machine.hangs
         });

@@ -12,14 +12,15 @@ use std::collections::BTreeSet;
 
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::patch::{
-    AttentionReason, BlockedReason, Classification, Completion, IncompleteReason, OfferedUpdate, OperationKind,
-    OutcomeOperation, OutcomeState, PatchControl, PatchDecision, PatchOutcome, ScanTrigger, SearchFinding,
-    SearchQuality, UpdateIdentity, UpdateManager, WorkerAction, WorkerState,
+    AttentionReason, BlockedReason, Classification, Completion, OfferedUpdate, OperationKind, OutcomeOperation,
+    OutcomeState, PatchControl, PatchDecision, PatchOutcome, ScanTrigger, SearchFinding, SearchQuality, UpdateIdentity,
+    UpdateManager, WorkerAction, WorkerState,
 };
 
 use super::journal::MAX_INSTALL_TRIES;
 use super::{
-    HOUR_MS, Merged, PatchEngine, PatchTiming, RawBoot, RawEnvironment, RawSearch, identity, judge_manager, moment,
+    HOUR_MS, MINUTE_MS, Merged, PatchEngine, PatchTiming, RawBoot, RawEnvironment, RawSearch, RawUpdate, identity,
+    judge_manager, moment,
 };
 use crate::clock::ServerTimeEstimator;
 use crate::os::{AgentDriver, LogEvent};
@@ -33,6 +34,8 @@ const FRESH_SCAN_MS: u64 = 4 * HOUR_MS;
 const REST_MS: u64 = HOUR_MS / 4;
 /// How long whatever waits for the machine has to take it between two installs (`WU-39`). A script needs one tick to ask.
 const TURN_MS: u64 = 2_000;
+/// How old what was read immediately before an install may be (`WU-41`). It is one search in Windows' own store.
+const INSTALL_FRESH_MS: u64 = 2 * MINUTE_MS;
 /// How often Windows may refuse to start one revision in one slot (`WU-36`).
 const MAX_REFUSALS: u8 = 4;
 /// Most updates in one download.
@@ -284,8 +287,8 @@ pub struct RawWork {
     pub number: u64,
     /// How it ended.
     pub result: Result<RawOperation, RawFault>,
-    /// Whether the licence terms that were to be accepted were (`WU-43`).
-    pub licences_accepted: bool,
+    /// The updates whose licence terms the agent accepted (`WU-43`).
+    pub licences_accepted: Vec<UpdateIdentity>,
     /// Read immediately after it.
     pub environment: RawEnvironment,
 }
@@ -535,6 +538,12 @@ impl PatchEngine {
         }
     }
 
+    /// Whether an earlier install has crossed a boot, and no scan has said yet what became of it. Windows may still finish
+    /// it, or take it back and restart by itself (`WU-34`, `WU-83`).
+    fn has_to_look_after_boot(&self) -> bool {
+        !self.looked_after_boot && self.journal.has_crossed()
+    }
+
     /// Chooses by what the last scan said. The checks that count are made again on the live update (`WU-41`).
     fn next_step(&mut self, permission: &PatchPermission, in_use: bool, certain: bool, now: u64) -> Step {
         let Some(report) = &self.state.report else { return Step::Wait(None) };
@@ -570,8 +579,9 @@ impl PatchEngine {
             let reason = if self.restart_only { BlockedReason::RestartFirst } else { BlockedReason::RescanRequired };
             return Step::Wait(Some(reason));
         }
-        if snapshot.incomplete.contains(&IncompleteReason::Paused) {
-            return Step::Wait(Some(BlockedReason::Paused));
+        // Whether updates are paused is read immediately before an operation, and not taken from the scan.
+        if self.has_to_look_after_boot() {
+            return Step::Wait(Some(BlockedReason::RescanRequired));
         }
         if !certain {
             return Step::Wait(Some(BlockedReason::ClockUncertain));
@@ -731,7 +741,7 @@ impl PatchEngine {
         if !driver.patch_backend().is_some_and(|backend| backend.go_on(order)) {
             // The thread is gone, and with it everything it had prepared.
             let (result, environment) = (Err(RawFault::Refused(None)), RawEnvironment::default());
-            let raw = RawWork { number: work.number, result, licences_accepted: false, environment };
+            let raw = RawWork { number: work.number, result, licences_accepted: Vec::new(), environment };
             self.work_ended(driver, estimator, raw, now);
         }
     }
@@ -751,10 +761,12 @@ impl PatchEngine {
         let blocked = |reason| (None, Some(Stop::Blocked(reason)));
         // 1. The operation is inside its limit, the policy still says `enforce`, nobody else decides, and the time is
         //    certain.
-        //    What was read too long ago, or for another device, is not of this moment.
-        let fresh = now.saturating_sub(work.asked_ms) <= REST_MS && !work.orphaned;
-        if self.worker.state() != WorkerState::Running || !fresh {
+        //    What was read for another device, or too long ago, is not of this moment.
+        if self.worker.state() != WorkerState::Running || work.orphaned || self.has_to_look_after_boot() {
             return (None, Some(Stop::Changed));
+        }
+        if now.saturating_sub(work.asked_ms) > if install { INSTALL_FRESH_MS } else { REST_MS } {
+            return (None, Some(Stop::Unreadable));
         }
         let Some(permission) = inputs.permission else { return (None, Some(Stop::NotAllowed)) };
         let Ok(machine) = &raw.machine else { return (None, Some(Stop::Unreadable)) };
@@ -899,12 +911,14 @@ impl PatchEngine {
         }
         let at = moment(driver, estimator, now);
         for (_, outcome_id) in &work.started {
-            if let Some(entry) = self.journal.entry_mut(outcome_id) {
+            // A download has only final outcomes, so it gets none before it has ended (`WU-33`).
+            if work.kind == OperationKind::Install
+                && let Some(entry) = self.journal.entry_mut(outcome_id)
+            {
                 entry.running = false;
-                let install = work.kind == OperationKind::Install;
                 // Should the agent end before it does, the next one must not believe "not installed" (`WU-31`).
-                entry.outlived = install;
-                entry.set(if install { OutcomeState::Unknown } else { OutcomeState::Failed }, at);
+                entry.outlived = true;
+                entry.set(OutcomeState::Unknown, at);
             }
         }
         self.save_journal(driver);
@@ -919,7 +933,8 @@ impl PatchEngine {
         } else {
             let (result, environment) = (Err(RawFault::Adrift(None)), RawEnvironment::default());
             // Nobody knows whether they were. "Not accepted" would hide an act that the operator answers for.
-            let raw = RawWork { number: work.number, result, licences_accepted: true, environment };
+            let licences_accepted = work.started.iter().map(|(update, _)| update.clone()).collect();
+            let raw = RawWork { number: work.number, result, licences_accepted, environment };
             self.work_ended(driver, estimator, raw, now);
         }
     }
@@ -968,7 +983,7 @@ impl PatchEngine {
             if let Some(entry) = self.journal.entry_mut(outcome_id) {
                 entry.running = false;
                 entry.outcome.hresult = hresult;
-                entry.outcome.licence_accepted &= raw.licences_accepted;
+                entry.outcome.licence_accepted &= raw.licences_accepted.contains(update);
                 entry.outlived = adrift;
                 entry.set(state, at);
             }
@@ -1035,18 +1050,22 @@ impl PatchEngine {
         // The intent counted it. It has used up none.
         tries.installs = tries.installs.saturating_sub(1);
         tries.used_slot = None;
+        if again {
+            // Once more in this slot, and then in the next one.
+            if tries.redone_slot == slot {
+                tries.used_slot = slot;
+            }
+            tries.redone_slot = slot;
+            self.fetched.remove(update);
+            self.evicted.insert(update.clone());
+            return;
+        }
         if tries.refused_slot != slot {
             (tries.refused_slot, tries.refused) = (slot, 0);
         }
         tries.refused = tries.refused.saturating_add(1);
-        // Once more in this slot, and then in the next one.
-        if tries.refused >= if again { 2 } else { MAX_REFUSALS } {
+        if tries.refused >= MAX_REFUSALS {
             tries.used_slot = slot;
-        }
-        if again {
-            self.fetched.remove(update);
-            self.evicted.insert(update.clone());
-            return;
         }
         let reason = match (&raw.result, hresult) {
             // Windows was not busy when it was asked, so it means the other half of this code.
@@ -1132,38 +1151,96 @@ pub(super) fn finding(
     let quality = SearchQuality::of(own.code, own.warnings.as_deref());
     let entries = own.updates.iter().filter(|update| identity(update).as_ref() == Some(wanted)).map(Merged::new);
     if let Some(update) = entries.clone().reduce(Merged::join) {
+        if update.restart_required == Some(true) {
+            return Some((quality, SearchFinding::RestartRequired));
+        }
         // Several entries of one identity that disagree prove no install (`WU-115`).
         if update.installed == Some(true) && !entries.map(|entry| entry.installed).all(|own| own == Some(true)) {
             return None;
         }
-        let finding = match (update.restart_required?, update.installed) {
-            (true, _) => SearchFinding::RestartRequired,
-            (false, Some(true)) => SearchFinding::Installed,
-            (false, Some(false)) => SearchFinding::NotInstalled,
-            (false, None) => return None,
-        };
+        update.restart_required?;
+        let finding = if update.installed? { SearchFinding::Installed } else { SearchFinding::NotInstalled };
         return Some((quality, finding));
     }
-    // Something was returned that could not be read, and it may be this one.
-    let all_read = |search: &RawSearch| {
-        usize::try_from(search.returned) == Ok(search.updates.len())
-            && search.updates.iter().all(|update| identity(update).is_some())
-    };
     let installed = installed?;
     let worse = SearchQuality::of(installed.code, installed.warnings.as_deref());
     let quality = if worse == SearchQuality::Clean { quality } else { worse };
-    let replaces = |update: &super::RawUpdate| {
-        let later = identity(update)
-            .is_some_and(|other| other.update_id() == wanted.update_id() && other.revision() > wanted.revision());
-        let names_it = update.supersedes.iter().any(|id| id.eq_ignore_ascii_case(wanted.update_id().as_str()));
-        update.installed == Some(true) && (later || names_it)
-    };
-    if installed.updates.iter().any(replaces) {
-        Some((quality, SearchFinding::ReplacedByInstalled))
-    } else if all_read(own) && all_read(installed) {
-        Some((quality, SearchFinding::Nothing))
-    } else {
-        None
+    match successor(wanted, installed) {
+        Successor::There => Some((quality, SearchFinding::ReplacedByInstalled)),
+        // It is not finished before the machine restarts, and may still be rolled back.
+        Successor::Waits | Successor::Unclear => None,
+        Successor::None => all_read(own).then_some((quality, SearchFinding::Nothing)),
+    }
+}
+
+/// Whether everything that this search returned could be read. What could not may be the one that is looked for.
+fn all_read(search: &RawSearch) -> bool {
+    usize::try_from(search.returned) == Ok(search.updates.len())
+        && search.updates.iter().all(|update| identity(update).is_some())
+}
+
+/// Whether `update` takes the place of `wanted`: a later revision, or one that names it.
+fn replaces(update: &RawUpdate, wanted: &UpdateIdentity) -> bool {
+    let later = identity(update)
+        .is_some_and(|other| other.update_id() == wanted.update_id() && other.revision() > wanted.revision());
+    let names_it = update.supersedes.iter().any(|id| id.eq_ignore_ascii_case(wanted.update_id().as_str()));
+    later || names_it
+}
+
+/// What takes the place of an update.
+enum Successor {
+    /// Something that is installed and finished.
+    There,
+    /// Something that needs a restart to finish.
+    Waits,
+    /// A property or an entry that decides could not be read.
+    Unclear,
+    /// Nothing.
+    None,
+}
+
+fn successor(wanted: &UpdateIdentity, installed: &RawSearch) -> Successor {
+    let named = |update: &&RawUpdate| replaces(update, wanted);
+    let successors: BTreeSet<_> = installed.updates.iter().filter(named).filter_map(identity).collect();
+    let mut answer = if all_read(installed) { Successor::None } else { Successor::Unclear };
+    for one in successors {
+        // Every entry of it has to be installed, and one that waits for a restart is enough (`WU-115`).
+        let entries = installed.updates.iter().filter(|update| identity(update).as_ref() == Some(&one));
+        let there = entries.clone().all(|update| update.installed == Some(true));
+        let waits = entries.map(Merged::new).reduce(Merged::join).and_then(|entry| entry.restart_required);
+        match (there, waits) {
+            (true, Some(false)) => return Successor::There,
+            (_, Some(true)) => answer = Successor::Waits,
+            _ if matches!(answer, Successor::None) => answer = Successor::Unclear,
+            _ => {}
+        }
+    }
+    answer
+}
+
+/// What the search for everything that is installed says about an update that is no longer offered and that OwnRMM did
+/// not install (`WU-34`). `None` if it settles nothing, `Some(None)` if neither the update nor a successor is there.
+pub(super) fn among_installed(wanted: &UpdateIdentity, installed: Option<&RawSearch>) -> Option<Option<OutcomeState>> {
+    let installed = installed?;
+    if SearchQuality::of(installed.code, installed.warnings.as_deref()) != SearchQuality::Clean {
+        return None;
+    }
+    let own = installed.updates.iter().filter(|update| identity(update).as_ref() == Some(wanted)).map(Merged::new);
+    if own.clone().next().is_some() {
+        // Several entries of one identity that disagree prove no install (`WU-115`).
+        let all = own.clone().all(|entry| entry.installed == Some(true));
+        let restart = own.reduce(Merged::join)?.restart_required?;
+        return match (restart, all) {
+            (true, _) => Some(Some(OutcomeState::RestartPending)),
+            (false, true) => Some(Some(OutcomeState::Verified)),
+            (false, false) => None,
+        };
+    }
+    match successor(wanted, installed) {
+        Successor::There => Some(Some(OutcomeState::Superseded)),
+        Successor::Waits => Some(Some(OutcomeState::RestartPending)),
+        Successor::Unclear => None,
+        Successor::None => Some(None),
     }
 }
 
