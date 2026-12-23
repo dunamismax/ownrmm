@@ -163,7 +163,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; as
 | `crates/ownrmm-server/`, `crates/ownrmm-cli/` | [crates/ownrmm-server/AGENTS.md](crates/ownrmm-server/AGENTS.md) | Server/CLI commands, protocol/API rules, route tables, guard order, turns/`Kept`, authz, server pitfalls |
 | `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/` | [crates/ownrmm-agent/AGENTS.md](crates/ownrmm-agent/AGENTS.md) | Agent commands, Windows/static-CRT/Session 0 rules, `check-windows-agent.sh`, `lab-windows.sh`, Windows pitfalls |
 | `web/`, `site/` | [web/AGENTS.md](web/AGENTS.md) | Console/site commands, strict CSP, design tokens, TLS local origin, site deploy, WebKit/Playwright pitfalls |
-| Settled `Q-n` decisions | [docs/decisions.md](docs/decisions.md) | All 124 owner-settled `Q-n` answers |
+| Settled `Q-n` decisions | [docs/decisions.md](docs/decisions.md) | All 126 owner-settled `Q-n` answers |
 | Post-1.0 roadmap | [docs/road-to-2.0.md](docs/road-to-2.0.md) | Phases 7–17 and the 2.0 release checklist |
 
 ### Clean room & spec first
