@@ -1,0 +1,10 @@
+# Vectors for signed intent
+
+`vectors.json` holds 122 signed statements, key lists, withdrawals and trust changes, and what a PC has to answer to each ([signed-intent.md](../../../../docs/spec/signed-intent.md), `SI-n`). `make.mjs` writes it with Node alone and shares no code with the crate. `tests/intent.rs` asks the Rust code for every answer, and compares the bytes and signatures of what both can write.
+
+```sh
+node crates/ownrmm-proto/fixtures/intent/make.mjs            # writes vectors.json
+node crates/ownrmm-proto/fixtures/intent/make.mjs --check    # fails if vectors.json is not what it would write
+```
+
+The keys come from public words in `make.mjs`. They are for tests and protect nothing.

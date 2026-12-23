@@ -41,6 +41,7 @@ Phases and steps keep the numbers they had, because specs, code and history name
   - [ ] An operator who is added can read what is already stored only after one who could read it encrypts it again for them. Removing an operator rotates every secret they could open, and the console shows what is still waiting for a PC to come online.
   - [ ] The server records who fetched which secret. The spec says what that proves, since the secret is opened on the operator's PC and not on the server.
   - [ ] The hostile-server test, given the database, the server's keys and every frame type, gets no secret it can open. It cannot make the agent or the tool send one in the clear.
+  - Note (from `P4.6a`): a key list may hold keys with a use that older agents skip whole ([signed-intent.md](spec/signed-intent.md), SI-12), so escrow keys need no list of their own.
 
 - [ ] **P9.1 · BitLocker and recovery keys** · Track P, D, S, A, W · Depends on: P9.6, P2.1 (closed), P2.4 (closed), P4.7
   - Spec: TM-23, TM-32, TM-34, TM-53; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/baselines.md`. Touches: volume escrow and recovery UI.

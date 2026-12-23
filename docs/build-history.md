@@ -15,6 +15,26 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.6a`)
+
+- [x] **P4.6a · Define signed intent** · Track P · Depends on: P1.4 (closed)
+  - Spec: TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Touches: protocol, canonical vectors.
+  - [x] The spec defines a signed intent that binds Q-10's trust provisioning, the signer, the device, the immutable script, the full execution parameters, the limits, freshness and cancellation. Review how an intent could be replayed across machines, key lists, schedules and restores. Any execution path without a verified equivalent is denied.
+  - Note (from `P1.2r`): PR-152 now names the one source of freshness that does not depend on the server (time passed on the clock of PR-53 since the agent last verified something the independent signer signed) and the rollback of an endpoint that defeats anti-replay state. Close that case or state it as what remains.
+  - [x] The spec covers what becomes of a tenant that exists before the mode is built, a PC enrolled before its tenant had a root key, and a tenant created without the mode that wants it later. A PC that is not in the mode is counted and shown as such, never assumed to be protected.
+  - Note (owner, 2026-12-22): the mode is the default for a new tenant (Q-131), so it has to work for a sysadmin on an ordinary day. This step depends on no other open step and can start now.
+  - Evidence: 2026-12-23, the commit "Define what an operator signs (P4.6a)". [signed-intent.md](spec/signed-intent.md) holds SI-1 to SI-42, with every way to run code (SI-33), replay case by case (section 12), the three kinds of tenant and PC (SI-35 to SI-38) and what remains (section 13). `ownrmm-proto` has 233 passing tests, 22 of them for this step. 122 vectors written by a second implementation in Node agree byte for byte and in every verdict. Of 51 deliberate breakages 50 were caught, and the other changes no answer. The fuzzer made 437,319 runs over every decoder with no finding. Two readers who had not written it read the rules, the second one the code as well, and the coordinating session alone read the last three corrections (section 14).
+  - Deployed: not applicable. No program uses it yet.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (the plan refocused)
+
+**2026-12-22 · Track O, W · Refocused the plan on containment and Windows.**
+
+- The owner went through the plan one question at a time (Q-130 to Q-139). OwnRMM is for Windows sysadmins, and its first promise is **hacked server, safe fleet** (D-29). Signed scripts are on by default (D-13), and a PC refuses policy that weakens its protection without a signature.
+- **Added to 1.0:** `P4.6s` (the signing tool), `P4.6d` (sign a schedule once), and `P4.7a`, `P4.7b` and `P4.7` (the protection floor and the hostile-server proof). **Moved out of 1.0:** single sign-on, the B2 check, RustDesk install and repair, and the 2,500-device target, now 500.
+- **Reordered:** containment comes first in Phase 4, `P4.6a` can start now, and the owner's own PCs no longer wait for the public kit. After 1.0 there are 30 steps instead of 45, and the rest is under [Not planned](road-to-2.0.md#not-planned).
+- **Not done here:** the threat model, protocol, multi-tenancy and terminal specs still describe the old default. They had another session's uncommitted edits. `P4.6a` and `P4.7a` change them before any code. The owner decided `Q-140` the same day: a server cannot open escrowed keys and passwords, which adds `P9.6` after 1.0.
+
 ## Finished step moved from `BUILD.md` on 2026-12-23 (`P3.1`)
 
 - [x] **P3.1 · The Windows Update Agent driver** · Track A · Depends on: P3.1c (closed)

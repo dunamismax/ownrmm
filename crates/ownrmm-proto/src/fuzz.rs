@@ -13,6 +13,7 @@ use crate::api::{
 use crate::channel::{Auth, Challenge, Welcome, decode_agent_frame, decode_server_frame};
 use crate::encoding::{Id, Sha256Hex, Version, b64_decode, b64_encode};
 use crate::enroll::{EnrollResponse, EnrollmentToken, ErrorBody, verify_enroll_request};
+use crate::intent;
 use crate::inventory::{InventorySection, decode_canonical_section};
 use crate::json;
 use crate::limits::{ENROLL_REQUEST_BYTES, EffectiveLimits, FRAME_BYTES_TO_AGENT};
@@ -167,6 +168,7 @@ pub fn decode_everything(data: &[u8]) {
     }
 
     webauthn(data);
+    intent::fuzz(data);
 
     for section in InventorySection::ALL {
         if let Ok(parsed) = decode_canonical_section(section, data) {

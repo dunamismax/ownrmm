@@ -4,7 +4,8 @@
 //! This crate is pure. It has no I/O, no async runtime and no system clock, so the server, the agent and the
 //! tests share one deterministic implementation. Time and randomness are passed in.
 //!
-//! It is built from `docs/spec/protocol.md`, and [`webauthn`] from `docs/spec/operator-accounts.md`. A test
+//! It is built from `docs/spec/protocol.md`, [`webauthn`] from `docs/spec/operator-accounts.md`, and [`intent`]
+//! from `docs/spec/signed-intent.md`. A test
 //! that proves a rule carries the rule's identifier in its name (`pr_24_...`, `oa_64_...`), so
 //! `grep -ri "pr_24" crates/` finds the proof.
 //!
@@ -28,6 +29,7 @@ pub mod error;
 pub mod event_log;
 #[doc(hidden)]
 pub mod fuzz;
+pub mod intent;
 pub mod inventory;
 pub mod job;
 pub mod json;

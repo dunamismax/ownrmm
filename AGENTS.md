@@ -55,7 +55,7 @@ Use `D-n`, [docs/decisions.md](docs/decisions.md), and `Q-n` defaults rather tha
   - **Inner loop:** run only what changed (`cargo test -p <crate> --locked`, `pnpm check`, targeted Vitest/Chromium specs).
   - **Session gate before pushing** (for every area changed):
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` (with a disposable `OWNRMM_TEST_DATABASE_URL`, `OWNRMM_TEST_DATABASE_REQUIRED=1` and `DATABASE_URL` unset); `./scripts/check-workspace.sh`; `./scripts/sqlx-prepare.sh --check` if SQL/migrations changed; `./scripts/check-windows-agent.sh` if `ownrmm-agent` or `ownrmm-agent-core` changed. Never mask exit codes with `| tail` without `pipefail`.
-    - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy/test -p ownrmm-proto --all-targets --all-features --locked`, regenerate `web/src/lib/api/types.ts` ([§7](#7-commands)), run the web gate, fuzz changed decoders, and run the WebAuthn fixture `node` checks if fixtures/rules changed.
+    - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy/test -p ownrmm-proto --all-targets --all-features --locked`, regenerate `web/src/lib/api/types.ts` ([§7](#7-commands)), run the web gate, fuzz changed decoders, and run the WebAuthn and signed-intent fixture `node` checks if fixtures/rules changed.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`. If `web/scripts/`, Playwright config, or `@server` tests changed, run `pnpm e2e:server` in all five projects.
     - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-lab-windows.sh`). New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs/prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/`, `licenses/`):** no suite required, except `docs/spec/multi-tenancy.md` (`cargo test -p ownrmm-server --locked`) and `docs/design.md` (`pnpm test` in `web/`).
@@ -117,9 +117,10 @@ cargo test -p ownrmm-proto --all-features --locked
 # Regenerate TS wire types after editing crates/ownrmm-proto/src/api.rs:
 cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts
 
-# WebAuthn fixtures (Node only) & proto fuzzing (from crates/ownrmm-proto/, nightly + cargo-fuzz):
+# WebAuthn and signed-intent fixtures (Node only) & proto fuzzing (from crates/ownrmm-proto/, nightly + cargo-fuzz):
 node crates/ownrmm-proto/fixtures/webauthn/make.mjs --check
 node crates/ownrmm-proto/fixtures/webauthn/check.mjs && node crates/ownrmm-proto/fixtures/webauthn/check.mjs --self-test
+node crates/ownrmm-proto/fixtures/intent/make.mjs --check
 cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=180 -max_len=8192
 ```
 
@@ -169,7 +170,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; as
 ### Clean room & spec first
 
 - **Clean room (D-1):** never read, copy or translate source from any other RMM or remote-support product. Build from primary vendor documentation (cited in specs) and OwnRMM specs. Never adopt another product’s branding or appearance.
-- **Spec first:** write numbered rules (`PR-n`, `MT-n`, `TM-n`, `DF-n`, `OA-n`, `AL-n`, `IN-n`, `WU-n`, `RT-n`) under `docs/spec/` before code; IDs are permanent (withdrawn IDs stay marked *withdrawn*). Tests include their rule ID in the test name or first comment (`git grep -iE "PR[-_]74([^0-9]|$)" -- crates`).
+- **Spec first:** write numbered rules (`PR-n`, `MT-n`, `TM-n`, `DF-n`, `OA-n`, `AL-n`, `IN-n`, `WU-n`, `RT-n`, `SI-n`) under `docs/spec/` before code; IDs are permanent (withdrawn IDs stay marked *withdrawn*). Tests include their rule ID in the test name or first comment (`git grep -iE "PR[-_]74([^0-9]|$)" -- crates`).
 - **Vendor lists** (ASR GUIDs, Defender settings, update categories) are extracted by script from fetched primary docs, compared with the page and dated — never typed from memory.
 - **Second reading (Q-87):** before coding new rules or substantive rule changes, the authoring session runs a fresh-context subagent reader (given spec, code and cases, not author reasoning), incorporates fixes, logs them at the spec's end, and proceeds in the same run.
 
@@ -269,7 +270,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | `docs/build-history.md` | Finished steps/phases & older handoffs. **Do not read** during normal work; paste newest first at marker |
 | [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | Project overview, dev setup/testing, reporting a vulnerability. When a step ships something the README or `site/` lists as still to build, move it to the built list in the same commit |
 | [licenses/](licenses/) | `rust-crates.md`, `web-packages.md`, `agent-dependencies.md`, `brand.md` |
-| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`), `patching.md` (`WU-n`), `terminal.md` (`RT-n`), `remote-access-catalog.md`; after 1.0: `baselines.md`, `software.md`, `tools.md`, `monitoring.md`, `integrations.md`, `hardening.md` |
+| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`), `patching.md` (`WU-n`), `terminal.md` (`RT-n`), `signed-intent.md` (`SI-n`), `remote-access-catalog.md`; after 1.0: `baselines.md`, `software.md`, `tools.md`, `monitoring.md`, `integrations.md`, `hardening.md` |
 | [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md) | Tables/locks/plans/sizes; enforced server security bounds/routes/headers/idle budgets |
 | [docs/design.md](docs/design.md), [docs/brand/](docs/brand/README.md) | Console tokens/contrast (`tokens.spec.ts` parity) and brand generator (`node docs/brand/draw.mjs`); `node docs/brand/console.mjs` retakes the console screenshots with made-up data |
 | [docs/lab-walkthrough.md](docs/lab-walkthrough.md), [installer/windows/README.md](installer/windows/README.md) | Lab-only Windows walkthrough for evaluators (`P1.10`); the unsigned install and uninstall scripts (`P1.6h`) |

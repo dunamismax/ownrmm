@@ -19,15 +19,28 @@ pub enum Purpose {
     Handshake,
     /// `ownrmm.v1.release-manifest`: the owner's release key vouches for an agent release.
     ReleaseManifest,
-    /// `ownrmm.v1.script`: reserved for signed-script mode (`P4.6`).
+    /// `ownrmm.v1.script`: an operator allows one run of one script on one PC (`SI-15`).
     Script,
-    /// `ownrmm.v1.operator-keys`: reserved for signed-script mode (`P4.6`).
+    /// `ownrmm.v1.withdrawal`: an operator takes such a statement back (`SI-21`).
+    Withdrawal,
+    /// `ownrmm.v1.operator-keys`: a tenant's root key names the operator keys it trusts (`SI-11`).
     OperatorKeys,
+    /// `ownrmm.v1.trust-change`: a tenant's root key takes one PC out of signed-script mode or gives it
+    /// another root key (`SI-7`).
+    TrustChange,
 }
 
 impl Purpose {
     /// Every purpose of v1.
-    pub const ALL: [Self; 5] = [Self::Enroll, Self::Handshake, Self::ReleaseManifest, Self::Script, Self::OperatorKeys];
+    pub const ALL: [Self; 7] = [
+        Self::Enroll,
+        Self::Handshake,
+        Self::ReleaseManifest,
+        Self::Script,
+        Self::Withdrawal,
+        Self::OperatorKeys,
+        Self::TrustChange,
+    ];
 
     /// The purpose string that is signed and that travels in an envelope.
     #[must_use]
@@ -37,7 +50,9 @@ impl Purpose {
             Self::Handshake => "ownrmm.v1.handshake",
             Self::ReleaseManifest => "ownrmm.v1.release-manifest",
             Self::Script => "ownrmm.v1.script",
+            Self::Withdrawal => "ownrmm.v1.withdrawal",
             Self::OperatorKeys => "ownrmm.v1.operator-keys",
+            Self::TrustChange => "ownrmm.v1.trust-change",
         }
     }
 
@@ -47,8 +62,8 @@ impl Purpose {
         match self {
             Self::Enroll | Self::Handshake => KeyFamily::Device,
             Self::ReleaseManifest => KeyFamily::Release,
-            Self::Script => KeyFamily::Operator,
-            Self::OperatorKeys => KeyFamily::TenantRoot,
+            Self::Script | Self::Withdrawal => KeyFamily::Operator,
+            Self::OperatorKeys | Self::TrustChange => KeyFamily::TenantRoot,
         }
     }
 }
