@@ -2320,6 +2320,109 @@ pub enum JobOutputStreamFrame {
     End(JobStreamEnd),
 }
 
+// ------------------------------------------------ signing requests and who may sign (MT-163, MT-164)
+
+/// One key that may sign scripts for a tenant (`MT-163`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SigningKeyInfo {
+    /// The key's short name (`PR-97`): 16 hexadecimal characters.
+    pub key_id: String,
+    /// Whose it is, as the root holder wrote it.
+    pub name: String,
+}
+
+/// The tenant's list of operators' keys, as the server has it (`MT-163`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SigningKeyListInfo {
+    /// The list's number.
+    pub serial: u64,
+    /// When the root holder signed it.
+    pub signed_ms: u64,
+    /// When it ends. After that no script of this tenant can be signed.
+    pub expires_ms: u64,
+    /// The keys that may sign scripts.
+    pub keys: Vec<SigningKeyInfo>,
+    /// The list as it was signed, for the root holder's tool (`SI-52`). It holds no trust line.
+    pub envelope: String,
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/signing`, and what `PUT` answers (`MT-163`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantSigningInfo {
+    /// Whether the server records this tenant as being in signed-script mode. It says nothing about any PC.
+    pub signed_script_mode: bool,
+    /// The list, or `null` when the tenant has none.
+    pub key_list: Option<SigningKeyListInfo>,
+}
+
+/// `PUT /api/v1/tenants/{tenant_id}/signing` (`MT-163`, item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTenantSigningRequest {
+    /// The text of the file that the root holder's tool wrote (`SI-52`).
+    pub file: String,
+    /// Whether a list under another root key may take the place of the stored one.
+    pub replace_root: bool,
+}
+
+/// What became of a signing request (`MT-164`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SigningRequestState {
+    /// Nobody has used the code yet.
+    Waiting,
+    /// A tool has read it.
+    Opened,
+    /// It is signed and can run.
+    Signed,
+    /// Its jobs were made.
+    Ran,
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/signing-requests` (`201 Created`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct CreatedSigningRequest {
+    /// The request.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// The code to type into the signing tool. It is shown once.
+    pub code: String,
+    /// When the request and its code end.
+    pub ends_ms: u64,
+    /// How many devices it is for.
+    pub devices: u32,
+}
+
+impl fmt::Debug for CreatedSigningRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedSigningRequest")
+            .field("id", &self.id)
+            .field("devices", &self.devices)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/signing-requests/{request_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SigningRequestInfo {
+    /// The request.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// What became of it.
+    pub state: SigningRequestState,
+    /// When it ends.
+    pub ends_ms: u64,
+    /// How many devices it is for.
+    pub devices: u32,
+}
+
 // ------------------------------------------------ rules: schedules, enrollment scripts, remediations (MT-155)
 
 /// A day of the week in the time zone of a schedule (`MT-147`).
@@ -4592,6 +4695,13 @@ pub fn typescript() -> String {
         JobInfo::decl(&config),
         CreatedJobs::decl(&config),
         CancelJobResponse::decl(&config),
+        SigningKeyInfo::decl(&config),
+        SigningKeyListInfo::decl(&config),
+        TenantSigningInfo::decl(&config),
+        UpdateTenantSigningRequest::decl(&config),
+        SigningRequestState::decl(&config),
+        CreatedSigningRequest::decl(&config),
+        SigningRequestInfo::decl(&config),
         JobOutputPiece::decl(&config),
         JobOutputPage::decl(&config),
         JobStreamEnd::decl(&config),

@@ -52,6 +52,7 @@ mod rules;
 mod secure_boot_alerts;
 mod service_alerts;
 mod signin;
+mod signing;
 mod sites_tokens;
 mod turns;
 mod uninstall;

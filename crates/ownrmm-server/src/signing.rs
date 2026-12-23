@@ -1,0 +1,863 @@
+//! Runs that wait for an operator's signatures, and who may sign for a tenant (`docs/spec/multi-tenancy.md`, `MT-163`,
+//! `MT-164`; `docs/spec/signed-intent.md`, section 15).
+//!
+//! **This is the honest server's half, and it protects no PC.** The signing tool believes nothing of what
+//! [`open`] answers, and a PC believes nothing but the signature. What is judged here spares an operator a refusal
+//! that would come later.
+//!
+//! A request lives in memory alone ([`Registry`]). The tool's two routes write nothing durable, take no turn and start
+//! nothing: the jobs are made by [`run`], in the operator's own session, through the one path that every library run
+//! takes (`crate::jobs::plan_library_run`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use axum::Extension;
+use axum::body::Body;
+use axum::extract::{RawPathParams, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use ownrmm_db::{
+    AuditRecord, Hold, Role, TenantScope, TenantSigning, TenantSigningSettings, secret_env_fits_sealed_bound,
+};
+use ownrmm_proto::api::{
+    CREDENTIAL_REQUEST_BYTES, CreatedJobs, CreatedSigningRequest, EmptyRequest, JOB_REQUEST_BYTES,
+    RunLibraryScriptRequest, SMALL_REQUEST_BYTES, ScriptParameter, SigningKeyInfo, SigningKeyListInfo,
+    SigningRequestInfo, SigningRequestState, TenantSigningInfo, UpdateTenantSigningRequest, resolve_library_parameters,
+};
+use ownrmm_proto::audit::AuditActor;
+use ownrmm_proto::encoding::{FixedBytes, Id, OsFamily, Sha256Hex};
+use ownrmm_proto::intent::{
+    AcceptedStatement, KeyList, KeyListFile, OpenSigningRequest, RequestProblem, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS,
+    SecretAsked, SignedRequest, SigningCode, SigningRequest, SigningTarget, Target, TrustAnchor,
+};
+use ownrmm_proto::job::interpreter_supports_os;
+use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::sign::{Envelope, KeyFamily, PublicKey};
+use zeroize::Zeroize;
+
+use crate::access::Granted;
+use crate::authz::{Condition, Facts};
+use crate::client::ClientKey;
+use crate::entropy::{new_id, random_bytes};
+use crate::jobs::{RunSecrets, job_summary, plan_library_run, queue_library_run, verify_offer_wire_bounds};
+use crate::ratelimit::Decision;
+use crate::respond::{self, Refusal, SigningProblem};
+use crate::session::database_refusal;
+use crate::state::{AppState, Listener, Shared};
+
+/// The name of the path parameter that names a signing request.
+pub const REQUEST_PARAMETER: &str = "request_id";
+
+fn answer(result: Result<Response, Refusal>) -> Response {
+    result.unwrap_or_else(|refusal| refusal.response(Listener::Operator))
+}
+
+fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
+    parameters
+        .iter()
+        .find(|(name, _)| *name == REQUEST_PARAMETER)
+        .and_then(|(_, value)| Id::parse(value).ok())
+        .ok_or(Refusal::NotFound)
+}
+
+// ------------------------------------------------------------------------------------------------- the registry
+
+/// What was fixed when a request was prepared (`MT-164`, item 2).
+struct Prepared {
+    /// The run as the console asked for it, with this request's identifier and no secret.
+    run: RunLibraryScriptRequest,
+    /// The parameters that the version declares.
+    declared: Vec<ScriptParameter>,
+    /// What the tool is shown. Its key list and its time are filled in when it is opened.
+    view: SigningRequest,
+}
+
+/// The signatures that were handed in, and the secrets that came with them. The secrets are wiped with it.
+struct Signed {
+    signer: PublicKey,
+    /// The signatures as they came, to know the same ones again.
+    came_as: Sha256Hex,
+    statements: Vec<AcceptedStatement>,
+    secrets: BTreeMap<String, String>,
+}
+
+impl Drop for Signed {
+    fn drop(&mut self) {
+        self.secrets.values_mut().for_each(Zeroize::zeroize);
+        for salt in self.statements.iter_mut().filter_map(|statement| statement.salt.as_mut()) {
+            salt.0.0.zeroize();
+        }
+    }
+}
+
+enum Phase {
+    Waiting,
+    Opened,
+    Signed(Arc<Signed>),
+    Ran,
+}
+
+struct Entry {
+    id: Id,
+    operator: Id,
+    tenant: Id,
+    code_sha256: Sha256Hex,
+    /// On the monotonic clock.
+    ends_mono_ms: u64,
+    /// On the wall clock, to be shown.
+    ends_ms: u64,
+    prepared: Arc<Prepared>,
+    phase: Phase,
+    /// The runs of it that are being made at this moment.
+    running: usize,
+}
+
+/// Every signing request of this server (`MT-164`): bounded, in memory, gone with the process.
+#[derive(Default)]
+pub struct Registry(Mutex<Vec<Entry>>);
+
+impl fmt::Debug for Registry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registry").field("requests", &self.entries().len()).finish()
+    }
+}
+
+/// What a code or an operator finds.
+struct Found {
+    id: Id,
+    operator: Id,
+    tenant: Id,
+    prepared: Arc<Prepared>,
+}
+
+impl Registry {
+    // Every change under the lock is one assignment or one call of `Vec`, so a panic elsewhere leaves nothing half done.
+    fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn living(&self, now_mono_ms: u64) -> MutexGuard<'_, Vec<Entry>> {
+        let mut entries = self.entries();
+        entries.retain(|entry| entry.ends_mono_ms > now_mono_ms);
+        entries
+    }
+
+    /// Adds a request. The operator's oldest gives way when they have as many as they may; a full server refuses.
+    fn insert(&self, entry: Entry, now_mono_ms: u64, per_operator: usize, most: usize) -> Result<(), Refusal> {
+        let mut entries = self.living(now_mono_ms);
+        let own = entries.iter().filter(|other| other.operator == entry.operator).count();
+        if own >= per_operator {
+            // They are in the order they were made.
+            if let Some(oldest) = entries.iter().position(|other| other.operator == entry.operator) {
+                entries.remove(oldest);
+            }
+        }
+        if entries.len() >= most {
+            return Err(Refusal::Unavailable);
+        }
+        entries.push(entry);
+        Ok(())
+    }
+
+    /// The request that waits for this code. One that has run is found by no code any more.
+    fn by_code(&self, code_sha256: &Sha256Hex, now_mono_ms: u64) -> Option<Found> {
+        self.living(now_mono_ms)
+            .iter()
+            .find(|entry| entry.code_sha256 == *code_sha256 && !matches!(entry.phase, Phase::Ran))
+            .map(Entry::found)
+    }
+
+    /// An operator's own request, under the tenant they made it in.
+    fn of_operator<T>(
+        &self,
+        operator: &Id,
+        tenant: &Id,
+        id: &Id,
+        now_mono_ms: u64,
+        read: impl FnOnce(&Entry) -> T,
+    ) -> Option<T> {
+        self.living(now_mono_ms)
+            .iter()
+            .find(|entry| entry.id == *id && entry.operator == *operator && entry.tenant == *tenant)
+            .map(read)
+    }
+
+    fn opened(&self, id: &Id) {
+        if let Some(entry) = self.entries().iter_mut().find(|entry| entry.id == *id)
+            && matches!(entry.phase, Phase::Waiting)
+        {
+            entry.phase = Phase::Opened;
+        }
+    }
+
+    /// Keeps signatures. `false` when others were kept already, or the request is gone.
+    fn signed(&self, id: &Id, signed: Signed) -> bool {
+        let mut entries = self.entries();
+        let Some(entry) = entries.iter_mut().find(|entry| entry.id == *id) else { return false };
+        match &entry.phase {
+            Phase::Waiting | Phase::Opened => {
+                entry.phase = Phase::Signed(Arc::new(signed));
+                true
+            }
+            Phase::Signed(kept) => kept.came_as == signed.came_as,
+            Phase::Ran => false,
+        }
+    }
+
+    fn ran(&self, id: &Id) {
+        if let Some(entry) = self.entries().iter_mut().find(|entry| entry.id == *id) {
+            entry.phase = Phase::Ran;
+        }
+    }
+
+    fn remove(&self, id: &Id) {
+        self.entries().retain(|entry| entry.id != *id);
+    }
+
+    /// Forgets a request that nobody is running and that has not run. `false` otherwise: `cancelled` would be a lie,
+    /// because the jobs are there, or may be on their way into the database.
+    fn cancel(&self, id: &Id) -> bool {
+        let mut entries = self.entries();
+        let too_late =
+            entries.iter().any(|entry| entry.id == *id && (entry.running > 0 || matches!(entry.phase, Phase::Ran)));
+        if !too_late {
+            entries.retain(|entry| entry.id != *id);
+        }
+        !too_late
+    }
+
+    /// Finds an operator's own request and counts the run, under one lock: a cancel comes before both or after both.
+    fn begin(self: &Arc<Self>, operator: &Id, tenant: &Id, id: &Id, now_mono_ms: u64) -> Begun {
+        let mut entries = self.living(now_mono_ms);
+        let Some(entry) =
+            entries.iter_mut().find(|entry| entry.id == *id && entry.operator == *operator && entry.tenant == *tenant)
+        else {
+            return Begun::Gone;
+        };
+        match &entry.phase {
+            Phase::Ran => Begun::Gone,
+            Phase::Waiting | Phase::Opened => Begun::NotSigned,
+            Phase::Signed(signed) => {
+                entry.running += 1;
+                Begun::Run {
+                    prepared: Arc::clone(&entry.prepared),
+                    signed: Arc::clone(signed),
+                    running: Running { registry: Arc::clone(self), id: id.clone() },
+                }
+            }
+        }
+    }
+
+    fn run_is_over(&self, id: &Id) {
+        if let Some(entry) = self.entries().iter_mut().find(|entry| entry.id == *id) {
+            entry.running = entry.running.saturating_sub(1);
+        }
+    }
+}
+
+/// What a run finds.
+enum Begun {
+    /// It ran, or this server does not know it any more.
+    Gone,
+    /// Its signatures have not come.
+    NotSigned,
+    /// It can run, and is counted as running.
+    Run { prepared: Arc<Prepared>, signed: Arc<Signed>, running: Running },
+}
+
+/// A run in progress, counted until it is over, however it ends.
+struct Running {
+    registry: Arc<Registry>,
+    id: Id,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.registry.run_is_over(&self.id);
+    }
+}
+
+impl Entry {
+    fn found(&self) -> Found {
+        Found {
+            id: self.id.clone(),
+            operator: self.operator.clone(),
+            tenant: self.tenant.clone(),
+            prepared: Arc::clone(&self.prepared),
+        }
+    }
+
+    fn info(&self) -> SigningRequestInfo {
+        SigningRequestInfo {
+            id: self.id.clone(),
+            state: match self.phase {
+                Phase::Waiting => SigningRequestState::Waiting,
+                Phase::Opened => SigningRequestState::Opened,
+                Phase::Signed(_) => SigningRequestState::Signed,
+                Phase::Ran => SigningRequestState::Ran,
+            },
+            ends_ms: self.ends_ms,
+            devices: u32::try_from(self.prepared.view.targets.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// Wipes a request when it ends, whether or not anybody asks for it again (`MT-164`, item 6).
+fn wipe_at_end(registry: Weak<Registry>, id: Id, life: Duration) {
+    tokio::spawn(async move {
+        tokio::time::sleep(life).await;
+        if let Some(registry) = registry.upgrade() {
+            registry.remove(&id);
+        }
+    });
+}
+
+// ----------------------------------------------------------------------------------------- who may sign (MT-163)
+
+/// The stored list, verified under the stored root key. `None` when the tenant has none, or what is stored is none.
+fn stored_list(tenant: &Id, signing: &TenantSigning) -> Option<(KeyList, Envelope)> {
+    let root = PublicKey::from_bytes(KeyFamily::TenantRoot, &signing.root_key).ok()?;
+    let anchor = TrustAnchor::new(tenant.clone(), root, signing.serial).ok()?;
+    let envelope: Envelope = json::decode(signing.key_list.as_bytes(), JOB_REQUEST_BYTES).ok()?;
+    let list = KeyList::read(&envelope, &anchor).ok()?;
+    Some((list, envelope))
+}
+
+/// The list that is in force at `now_ms`.
+fn list_in_force(
+    tenant: &Id,
+    settings: Option<TenantSigningSettings>,
+    now_ms: u64,
+) -> Result<(KeyList, Envelope), Refusal> {
+    settings
+        .and_then(|settings| settings.signing)
+        .and_then(|signing| stored_list(tenant, &signing))
+        .filter(|(list, _)| list.expires_ms() > now_ms)
+        .ok_or(Refusal::Signing(SigningProblem::NoKeyList))
+}
+
+fn signing_info(tenant: &Id, settings: Option<TenantSigningSettings>) -> TenantSigningInfo {
+    let signed_script_mode = settings.as_ref().is_some_and(|settings| settings.signed_script_mode);
+    let signing = settings.and_then(|settings| settings.signing);
+    let key_list = signing.as_ref().and_then(|signing| stored_list(tenant, signing)).zip(signing.as_ref()).map(
+        |((list, _), signing)| SigningKeyListInfo {
+            serial: list.serial(),
+            signed_ms: list.signed_ms(),
+            expires_ms: list.expires_ms(),
+            keys: list
+                .signers()
+                .map(|(key, name)| SigningKeyInfo { key_id: key.key_id(), name: name.to_owned() })
+                .collect(),
+            envelope: signing.key_list.clone(),
+        },
+    );
+    TenantSigningInfo { signed_script_mode, key_list }
+}
+
+fn no_query(query: Option<&str>) -> Result<(), Refusal> {
+    if query.is_none_or(str::is_empty) { Ok(()) } else { Err(Refusal::BadRequest) }
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/signing`: who may sign scripts for this tenant (`MT-163`, item 1). It answers no
+/// trust line: an install takes that from the tool, never from here (`SI-6`).
+pub async fn show_keys(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request: Request,
+) -> Response {
+    answer(try_show_keys(&state.0, granted, request.uri().query()).await)
+}
+
+async fn try_show_keys(state: &Shared, granted: Granted, query: Option<&str>) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    no_query(query)?;
+    let tenant = cleared.scope()?.tenant().clone();
+    let mut reading = cleared.tenant_read(state).await?;
+    let settings = reading.tx.tenant_signing().await.map_err(|error| database_refusal(state, &error))?;
+    Ok(respond::body(StatusCode::OK, &signing_info(&tenant, settings)))
+}
+
+/// `PUT /api/v1/tenants/{tenant_id}/signing`: stores the list that the root holder signed (`MT-163`, items 2 to 4).
+pub async fn store_keys(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request: Request,
+) -> Response {
+    let query = request.uri().query().map(str::to_owned);
+    answer(try_store_keys(&state.0, granted, query.as_deref(), request.into_body()).await)
+}
+
+async fn try_store_keys(
+    state: &Shared,
+    granted: Granted,
+    query: Option<&str>,
+    body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none().holds(Condition::LoosensTenantSetting))?;
+    no_query(query)?;
+    let request: UpdateTenantSigningRequest = respond::read_json(body, JOB_REQUEST_BYTES).await?;
+    let not_a_list = Refusal::Signing(SigningProblem::ListFile);
+    let file = KeyListFile::parse(&request.file).map_err(|_| not_a_list)?;
+    let tenant = cleared.scope()?.tenant().clone();
+    let actor = cleared.operator().id.clone();
+    if *file.anchor.tenant_id() != tenant {
+        return Err(not_a_list);
+    }
+    let new = TenantSigning {
+        root_key: file.anchor.root().to_bytes(),
+        key_list: serde_json::to_string(&file.envelope).map_err(|_| Refusal::Internal)?,
+        serial: file.list.serial(),
+        expires_ms: file.list.expires_ms(),
+    };
+
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
+    let now_ms = change.now_ms;
+    if file.list.expires_ms() <= now_ms || file.list.signed_ms() > now_ms.saturating_add(SIGNER_CLOCK_MS) {
+        return Err(not_a_list);
+    }
+    let settings = change.tx.tenant_signing().await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let same_root = settings.signing.as_ref().is_none_or(|old| old.root_key == new.root_key);
+    if let Some(old) = &settings.signing {
+        if *old == new {
+            // MT-72: nothing changed, and nothing is written.
+            change.commit(state).await?;
+            return Ok(respond::body(StatusCode::OK, &signing_info(&tenant, Some(settings))));
+        }
+        if !same_root && !request.replace_root {
+            return Err(Refusal::Signing(SigningProblem::RootDiffers));
+        }
+        if same_root && new.serial <= old.serial {
+            return Err(Refusal::Signing(SigningProblem::ListOld));
+        }
+    }
+    change.tx.store_tenant_signing(&new, now_ms).await.map_err(failed)?;
+    let number = |value: u64| Value::Int(i64::try_from(value).unwrap_or(i64::MAX));
+    change.tx.audit(AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::Operator(actor),
+        action: "tenant.signing_update".to_owned(),
+        target: Some(("tenant".to_owned(), Some(tenant.clone()))),
+        detail: BTreeMap::from([
+            ("expires_ms".to_owned(), number(new.expires_ms)),
+            ("keys".to_owned(), Value::Array(file.list.signers().map(|(key, _)| Value::Str(key.key_id())).collect())),
+            ("root_key_id".to_owned(), Value::Str(file.anchor.root().key_id())),
+            ("root_replaced".to_owned(), Value::Bool(!same_root)),
+            ("serial".to_owned(), number(new.serial)),
+        ]),
+    });
+    change.commit(state).await?;
+    let settings = TenantSigningSettings { signing: Some(new), ..settings };
+    Ok(respond::body(StatusCode::OK, &signing_info(&tenant, Some(settings))))
+}
+
+// ------------------------------------------------------------------------------------- the console's half (MT-164)
+
+/// `POST /api/v1/tenants/{tenant_id}/signing-requests`: prepares a library run for signing (`MT-164`, item 2).
+pub async fn prepare(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request_body: Body,
+) -> Response {
+    answer(try_prepare(&state.0, granted, request_body).await)
+}
+
+async fn try_prepare(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let mut run: RunLibraryScriptRequest = respond::read_json(request_body, JOB_REQUEST_BYTES).await?;
+    let id = new_id().map_err(|_| Refusal::Internal)?;
+    run.request_id = id.clone();
+    let code = SigningCode::from_random(random_bytes().map_err(|_| Refusal::Internal)?);
+    let operator = cleared.operator().id.clone();
+    let tenant = cleared.scope()?.tenant().clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let mut plan = plan_library_run(state, &cleared, &run, RunSecrets::Later, None).await?;
+    let now_ms = plan.change.now_ms;
+    let settings = plan.change.tx.tenant_signing().await.map_err(failed)?;
+    let (_, key_list) = list_in_force(&tenant, settings, now_ms)?;
+    let devices = plan.change.tx.signing_devices(&run.device_ids).await.map_err(failed)?;
+    // A device that has not said its name yet cannot be signed for: a PC refuses a statement for another name.
+    if devices.len() != run.device_ids.len() {
+        return Err(Refusal::Conflict);
+    }
+    let mut targets = Vec::with_capacity(devices.len());
+    for device in devices {
+        targets.push(SigningTarget {
+            job_id: new_id().map_err(|_| Refusal::Internal)?,
+            target: Target {
+                device_id: device.id,
+                device_key: FixedBytes(device.public_key),
+                hostname: device.hostname,
+            },
+            site: device.site,
+        });
+    }
+    let mut secrets: Vec<SecretAsked> = plan
+        .declared
+        .iter()
+        .filter(|parameter| parameter.secret)
+        .map(|parameter| SecretAsked { name: parameter.name.clone(), required: parameter.required })
+        .collect();
+    secrets.sort_by(|a, b| a.name.cmp(&b.name));
+    let view = SigningRequest {
+        request_id: id.clone(),
+        tenant_id: tenant.clone(),
+        server_ms: now_ms,
+        expires_ms: plan.expires_ms,
+        interpreter: plan.version.interpreter,
+        body: plan.version.body.clone(),
+        args: Vec::new(),
+        env: plan.resolved.public_env.clone(),
+        stdin: None,
+        secrets,
+        timeout_s: plan.timeout_s,
+        output_cap_bytes: u64::from(plan.output_cap_bytes),
+        targets,
+        key_list,
+    };
+    let declared = std::mem::take(&mut plan.declared);
+    // Nothing was changed. The locks and the operator's turn go before anything else is done.
+    plan.change.tx.rolled_back().await;
+    view.check(now_ms).map_err(|_| Refusal::BadRequest)?;
+
+    let life = state.bounds.signing_request_life;
+    let life_ms = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
+    let now_mono_ms = state.clock.monotonic_ms();
+    let devices = u32::try_from(view.targets.len()).unwrap_or(u32::MAX);
+    let entry = Entry {
+        id: id.clone(),
+        operator,
+        tenant,
+        code_sha256: code.sha256(),
+        ends_mono_ms: now_mono_ms.saturating_add(life_ms),
+        ends_ms: now_ms.saturating_add(life_ms),
+        prepared: Arc::new(Prepared { run, declared, view }),
+        phase: Phase::Waiting,
+        running: 0,
+    };
+    let ends_ms = entry.ends_ms;
+    let bounds = &state.bounds;
+    state.signing.insert(entry, now_mono_ms, bounds.signing_requests_per_operator, bounds.signing_requests)?;
+    wipe_at_end(Arc::downgrade(&state.signing), id.clone(), life);
+    Ok(respond::body(StatusCode::CREATED, &CreatedSigningRequest { id, code: code.shown(), ends_ms, devices }))
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/signing-requests/{request_id}`: what became of an operator's own request. The
+/// console asks every few seconds, and a `GET` renews no session (`Q-45`).
+pub async fn show_request(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+) -> Response {
+    answer(try_show_request(&state.0, granted, &parameters))
+}
+
+fn try_show_request(state: &Shared, granted: Granted, parameters: &RawPathParams) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let id = named(parameters)?;
+    let tenant = cleared.scope()?.tenant();
+    let info = state
+        .signing
+        .of_operator(&cleared.operator().id, tenant, &id, state.clock.monotonic_ms(), Entry::info)
+        .ok_or(Refusal::NotFound)?;
+    Ok(respond::body(StatusCode::OK, &info))
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/signing-requests/{request_id}/cancel`: forgets a request.
+pub async fn cancel(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_cancel(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_cancel(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let id = named(parameters)?;
+    let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let tenant = cleared.scope()?.tenant();
+    let now_mono_ms = state.clock.monotonic_ms();
+    state.signing.of_operator(&cleared.operator().id, tenant, &id, now_mono_ms, |_| ()).ok_or(Refusal::NotFound)?;
+    if !state.signing.cancel(&id) {
+        return Err(Refusal::Conflict);
+    }
+    Ok(respond::no_content())
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/signing-requests/{request_id}/run`: makes the jobs of a signed request
+/// (`MT-164`, item 5).
+pub async fn run(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request_body: Body,
+) -> Response {
+    answer(try_run(&state.0, granted, &parameters, request_body).await)
+}
+
+async fn try_run(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    request_body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let id = named(parameters)?;
+    let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let operator = cleared.operator().id.clone();
+    let tenant = cleared.scope()?.tenant().clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let (prepared, signed, running) = match state.signing.begin(&operator, &tenant, &id, state.clock.monotonic_ms()) {
+        Begun::Run { prepared, signed, running } => (prepared, signed, running),
+        Begun::NotSigned => return Err(Refusal::Signing(SigningProblem::NotSigned)),
+        // Whatever jobs it made are the answer (PR-158).
+        Begun::Gone => {
+            let mut reading = cleared.tenant_read(state).await?;
+            let ids = reading.tx.jobs_of_request(&operator, &id).await.map_err(failed)?;
+            if ids.is_empty() {
+                return Err(Refusal::NotFound);
+            }
+            let records = reading.tx.job_records_by_ids(&ids).await.map_err(failed)?;
+            let jobs = records.iter().map(job_summary).collect();
+            return Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: id, jobs }));
+        }
+    };
+    let mut request = prepared.run.clone();
+    request.parameters.extend(signed.secrets.iter().map(|(name, value)| (name.clone(), value.clone())));
+
+    let end_ms = prepared.view.expires_ms;
+    let mut plan = plan_library_run(state, &cleared, &request, RunSecrets::Given, Some(end_ms)).await?;
+    // Under the tenant's row: the list, and the names of the devices, are what a PC would judge by now.
+    let settings = plan.change.tx.tenant_signing().await.map_err(failed)?;
+    let (list, _) = list_in_force(&tenant, settings, plan.change.now_ms)?;
+    let stale = Refusal::Signing(SigningProblem::Stale);
+    if list.script_key(&signed.signer.key_id()) != Some(&signed.signer) {
+        return Err(Refusal::Signing(SigningProblem::KeyUnknown));
+    }
+    let devices = plan.change.tx.signing_devices(&request.device_ids).await.map_err(failed)?;
+    let as_signed = |target: &Target| {
+        devices.iter().any(|device| {
+            device.id == target.device_id
+                && device.public_key == target.device_key.0
+                && device.hostname == target.hostname
+        })
+    };
+    if !signed.statements.iter().all(|one| as_signed(&one.statement.target)) {
+        return Err(stale);
+    }
+    // In the commit's own step: the secrets go when the jobs are there, whether or not the browser still is. The count
+    // goes with it, so that a cancel is refused until the commit has an answer.
+    let (registry, ran) = (Arc::clone(&state.signing), id.clone());
+    let on_commit = move || {
+        registry.ran(&ran);
+        drop(running);
+    };
+    let jobs = queue_library_run(state, plan, &request, Some(&signed.statements), on_commit).await?;
+    Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: id, jobs }))
+}
+
+// ---------------------------------------------------------------------------------------- the tool's half (MT-164)
+
+/// The limit on the tool's requests, spent before a body is read.
+fn limited(state: &Shared, client: ClientKey) -> Result<(), Refusal> {
+    match state.signing_tool.check(client, state.clock.monotonic_ms()) {
+        Decision::Allowed => Ok(()),
+        Decision::Limited { retry_after_s } => Err(Refusal::RateLimited { retry_after_s }),
+    }
+}
+
+/// What a code opens now: the request, and the tenant's list, if its operator may still run a script there. Every way
+/// to fail that is about the code or the operator is one answer (`MT-164`, item 3).
+async fn found_by_code(state: &Shared, code: &str) -> Result<(Found, KeyList, Envelope), Refusal> {
+    let code = SigningCode::parse(code).map_err(|_| Refusal::NotFound)?;
+    let found = state.signing.by_code(&code.sha256(), state.clock.monotonic_ms()).ok_or(Refusal::NotFound)?;
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let scope = TenantScope::for_operator(&state.db, &found.operator, &found.tenant)
+        .await
+        .map_err(failed)?
+        .filter(|scope| !scope.is_read_only() && scope.role().is_some_and(|role| role != Role::Auditor))
+        .ok_or(Refusal::NotFound)?;
+    let mut tx = scope.begin_read(&state.db).await.map_err(failed)?;
+    let settings = tx.tenant_signing().await.map_err(failed)?;
+    tx.rollback().await;
+    let (list, envelope) = list_in_force(&found.tenant, settings, state.wall.now_ms())?;
+    Ok((found, list, envelope))
+}
+
+/// `POST /api/v1/signing/open`: the request that a code stands for, as the signing tool shows it.
+pub async fn open(
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientKey>,
+    request_body: Body,
+) -> Response {
+    answer(try_open(&state.0, client, request_body).await)
+}
+
+async fn try_open(state: &Shared, client: ClientKey, request_body: Body) -> Result<Response, Refusal> {
+    limited(state, client)?;
+    let request: OpenSigningRequest = respond::read_json(request_body, CREDENTIAL_REQUEST_BYTES).await?;
+    let (found, _, key_list) = found_by_code(state, &request.code.0).await?;
+    let mut view = found.prepared.view.clone();
+    view.server_ms = state.wall.now_ms();
+    view.key_list = key_list;
+    state.signing.opened(&found.id);
+    Ok(respond::body(StatusCode::OK, &view))
+}
+
+/// `POST /api/v1/signing/submit`: takes the signatures of a request, and starts nothing (`MT-164`, item 4).
+pub async fn submit(
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientKey>,
+    request_body: Body,
+) -> Response {
+    answer(try_submit(&state.0, client, request_body).await)
+}
+
+async fn try_submit(state: &Shared, client: ClientKey, request_body: Body) -> Result<Response, Refusal> {
+    limited(state, client)?;
+    let mut request: SignedRequest = respond::read_json(request_body, SIGNED_REQUEST_BYTES).await?;
+    let (found, list, _) = found_by_code(state, &request.code.0).await?;
+    let now_ms = state.wall.now_ms();
+    if request.signed_ms > now_ms.saturating_add(SIGNER_CLOCK_MS) {
+        return Err(Refusal::Signing(SigningProblem::Clock));
+    }
+    let prepared = &found.prepared;
+    check_secrets(state, prepared, &request.secrets, now_ms)?;
+    let statements = prepared.view.accept(&request, &list).map_err(|problem| {
+        Refusal::Signing(match problem {
+            RequestProblem::Signer(_) => SigningProblem::KeyUnknown,
+            RequestProblem::Secrets => SigningProblem::Secret,
+            RequestProblem::Ended => SigningProblem::Stale,
+            _ => SigningProblem::Mismatch,
+        })
+    })?;
+    let signer = *list.script_key(&request.key_id).ok_or(Refusal::Signing(SigningProblem::KeyUnknown))?;
+    let came_as = Sha256Hex::of(&serde_json::to_vec(&request.signatures).map_err(|_| Refusal::Internal)?);
+    let signed = Signed { signer, came_as, statements, secrets: std::mem::take(&mut request.secrets) };
+    if state.signing.signed(&found.id, signed) { Ok(respond::no_content()) } else { Err(Refusal::NotFound) }
+}
+
+/// Whether the script takes these secrets, and an agent's frame and the sealed column hold them.
+fn check_secrets(
+    state: &Shared,
+    prepared: &Prepared,
+    secrets: &BTreeMap<String, String>,
+    now_ms: u64,
+) -> Result<(), Refusal> {
+    let refused = Refusal::Signing(SigningProblem::Secret);
+    let mut parameters = prepared.run.parameters.clone();
+    parameters.extend(secrets.iter().map(|(name, value)| (name.clone(), value.clone())));
+    let view = &prepared.view;
+    let on_windows = interpreter_supports_os(view.interpreter, OsFamily::Windows);
+    let resolved = resolve_library_parameters(&prepared.declared, &parameters, on_windows).map_err(|_| refused)?;
+    if !secret_env_fits_sealed_bound(&resolved.secret_values) {
+        return Err(refused);
+    }
+    verify_offer_wire_bounds(
+        now_ms,
+        view.expires_ms,
+        view.timeout_s,
+        u32::try_from(view.output_cap_bytes).unwrap_or(u32::MAX),
+        view.interpreter,
+        &view.body,
+        &view.args,
+        &resolved.public_env,
+        &resolved.secret_values,
+        &resolved.secret_env,
+        None,
+        state.bounds.channel_frame_bytes_to_agent,
+    )
+    .map_err(|_| refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt_164_a_request_that_is_being_run_is_not_cancelled_and_a_run_that_ends_is_not_counted() {
+        let registry = Arc::new(Registry::default());
+        let id = Id::from_bytes([1; 16]);
+        assert!(registry.cancel(&id), "nothing is there to run");
+        let view = SigningRequest {
+            request_id: id.clone(),
+            tenant_id: id.clone(),
+            server_ms: 0,
+            expires_ms: 1,
+            interpreter: ownrmm_proto::api::Interpreter::Powershell,
+            body: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            secrets: Vec::new(),
+            timeout_s: 1,
+            output_cap_bytes: 0,
+            targets: Vec::new(),
+            key_list: Envelope {
+                purpose: String::new(),
+                key_id: String::new(),
+                payload: ownrmm_proto::encoding::Bytes(Vec::new()),
+                signature: FixedBytes([0; 64]),
+            },
+        };
+        let run = RunLibraryScriptRequest {
+            request_id: id.clone(),
+            library: ownrmm_proto::api::ScriptLibrary::Tenant,
+            script_version_id: id.clone(),
+            device_ids: Vec::new(),
+            parameters: BTreeMap::new(),
+            timeout_s: None,
+            output_cap_bytes: None,
+            expires_in_s: None,
+        };
+        let entry = Entry {
+            id: id.clone(),
+            operator: id.clone(),
+            tenant: id.clone(),
+            code_sha256: Sha256Hex::of(b"code"),
+            ends_mono_ms: 10,
+            ends_ms: 10,
+            prepared: Arc::new(Prepared { run, declared: Vec::new(), view }),
+            phase: Phase::Opened,
+            running: 0,
+        };
+        registry.insert(entry, 0, 4, 64).expect("room");
+        assert!(matches!(registry.begin(&id, &id, &id, 0), Begun::NotSigned));
+        let signer = ownrmm_proto::sign::SigningKey::from_seed(KeyFamily::Operator, &[7; 32]).public_key();
+        let came_as = Sha256Hex::of(b"signatures");
+        let signed = Signed { signer, came_as, statements: Vec::new(), secrets: BTreeMap::new() };
+        assert!(registry.signed(&id, signed));
+        let other = Id::from_bytes([2; 16]);
+        for (operator, tenant, request) in [(&other, &id, &id), (&id, &other, &id), (&id, &id, &other)] {
+            assert!(matches!(registry.begin(operator, tenant, request, 0), Begun::Gone));
+        }
+        let run = || match registry.begin(&id, &id, &id, 0) {
+            Begun::Run { running, .. } => running,
+            _ => panic!("it can run"),
+        };
+        let (one, two) = (run(), run());
+        drop(one);
+        assert!(!registry.cancel(&id));
+        drop(two);
+        assert!(registry.by_code(&Sha256Hex::of(b"code"), 9).is_some());
+        // What has run is not cancelled any more: its jobs are there.
+        registry.ran(&id);
+        assert!(!registry.cancel(&id));
+        assert!(matches!(registry.begin(&id, &id, &id, 0), Begun::Gone));
+        assert!(registry.of_operator(&id, &id, &id, 9, Entry::info).is_some());
+        assert!(registry.of_operator(&id, &id, &id, 10, Entry::info).is_none(), "it ends at its end");
+        assert!(registry.cancel(&id), "nothing is left to cancel");
+    }
+}

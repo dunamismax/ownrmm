@@ -4,6 +4,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type {
+		CreatedSigningRequest,
 		CreateScriptRequest,
 		CreateScriptVersionRequest,
 		DeviceSummary,
@@ -14,7 +15,8 @@
 		ScriptInfo,
 		ScriptLibrary,
 		ScriptParameter,
-		ScriptVersionInfo
+		ScriptVersionInfo,
+		TenantSigningInfo
 	} from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
@@ -41,11 +43,15 @@
 	import {
 		canEditGlobalLibrary,
 		canEditTenantLibrary,
+		canManageSigningKeys,
 		canReadGlobalScriptLibrary,
 		canReadScriptLibrary,
 		canRunLibraryScript,
 		canRunUnapprovedOrAdHoc
 	} from '#lib/console/permissions.ts';
+	import { canSignRuns, SIGNED_EXPIRES_IN_S, withoutSecrets } from '#lib/console/signing.ts';
+	import SigningKeysPanel from '#lib/console/signing/SigningKeysPanel.svelte';
+	import SignRunPanel from '#lib/console/signing/SignRunPanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -123,17 +129,30 @@
 	let runError = $state<string | null>(null);
 	let createdJobs = $state<JobSummary[]>([]);
 
+	// Signed runs (MT-163, MT-164)
+	let signing = $state<TenantSigningInfo | null>(null);
+	let signingFailed = $state(false);
+	let signingRequest = $state<CreatedSigningRequest | null>(null);
+	let signingLoadSeq = 0;
+
 	let scriptsLoadSeq = 0;
 	let versionsLoadSeq = 0;
 	let devicesLoadSeq = 0;
 
 	const session = $derived(consoleStore.session);
+	const signable = $derived(canSignRuns(signing, Date.now()));
+	const signedOnly = $derived(signing?.signed_script_mode ?? false);
+	let withoutSignature = $state(false);
+	/** SI-48: a run that will be signed asks for no secret here. */
+	const forSigning = $derived(signedOnly || (signable && !withoutSignature));
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
 	const selectedTenant = $derived(consoleStore.selectedTenant);
 	const isTenantArchived = $derived(selectedTenant?.archived ?? false);
 
 	const canReadTenant = $derived(canReadScriptLibrary(session, selectedTenantId));
 	const canReadGlobal = $derived(canReadGlobalScriptLibrary(session));
+	/** Until it is known how this tenant runs scripts, there is no form: it would ask for a secret it must not have. */
+	const signingUnknown = $derived(selectedTenantId !== null && canReadTenant && signing === null);
 	const canReadAny = $derived(canReadTenant || canReadGlobal);
 	const effectiveLibrary = $derived<ScriptLibrary | null>(
 		activeLibrary === 'tenant' && canReadTenant
@@ -251,6 +270,35 @@
 		}
 		void loadTenantDevices(tenantId);
 	});
+
+	// Who may sign for this tenant, and so whether a run can be signed at all.
+	$effect(() => {
+		const tenantId = selectedTenantId;
+		signingLoadSeq++;
+		signing = null;
+		signingFailed = false;
+		signingRequest = null;
+		if (consoleStore.status !== 'signed_in' || !tenantId || !canReadTenant) return;
+		void loadSigning(tenantId);
+	});
+
+	async function loadSigning(tenantId: string) {
+		const seq = ++signingLoadSeq;
+		signingFailed = false;
+		try {
+			const found = await consoleStore.api.getTenantSigning(tenantId);
+			if (seq === signingLoadSeq) setSigning(found);
+		} catch {
+			if (seq === signingLoadSeq) signingFailed = true;
+		}
+	}
+
+	function setSigning(found: TenantSigningInfo) {
+		signing = found;
+		if (canSignRuns(found, Date.now()) && runExpiresInS === '86400') {
+			runExpiresInS = String(SIGNED_EXPIRES_IN_S);
+		}
+	}
 
 	// Initialize parameter values when the selected version changes.
 	$effect(() => {
@@ -683,6 +731,8 @@
 
 		const parameters: Record<string, string> = {};
 		for (const param of selectedVersion.parameters) {
+			// The signing tool asks for a secret, and the server gets none before that.
+			if (forSigning && param.secret) continue;
 			const value = paramValues[param.name] ?? '';
 			const problem = validateScriptParameterValue(param, value);
 			if (problem) {
@@ -721,16 +771,23 @@
 		runningScript = true;
 		const tenantId = selectedTenantId;
 		try {
-			const result = await consoleStore.api.runLibraryScript(tenantId, {
+			const run = {
 				request_id: generateRequestId(),
 				library: selectedVersion.library,
 				script_version_id: selectedVersion.id,
 				device_ids: [...selectedDeviceIds],
-				parameters,
+				parameters: forSigning
+					? withoutSecrets(selectedVersion.parameters, parameters)
+					: parameters,
 				timeout_s: timeoutS,
 				output_cap_bytes: outputCap,
 				expires_in_s: expiresInS
-			});
+			};
+			if (forSigning) {
+				signingRequest = await consoleStore.api.createSigningRequest(tenantId, run);
+				return;
+			}
+			const result = await consoleStore.api.runLibraryScript(tenantId, run);
 			// Clear secret parameter values from component state immediately after submission (TM-50).
 			const cleared: Record<string, string> = { ...paramValues };
 			for (const param of selectedVersion.parameters) {
@@ -758,6 +815,16 @@
 			}
 		} finally {
 			runningScript = false;
+		}
+	}
+
+	async function handleSignedRun(jobs: JobSummary[]) {
+		const tenantId = selectedTenantId;
+		signingRequest = null;
+		if (jobs.length === 1 && jobs[0] && tenantId) {
+			await goto(resolve('/jobs/[tenantId]/[jobId]', { tenantId, jobId: jobs[0].id }));
+		} else {
+			createdJobs = jobs;
 		}
 	}
 
@@ -1412,7 +1479,43 @@
 									</div>
 								{/if}
 
-								<form class="section-grid" onsubmit={handleRunScript} novalidate>
+								{#if signingRequest && selectedTenantId}
+									{#key signingRequest.id}
+										<SignRunPanel
+											tenantId={selectedTenantId}
+											request={signingRequest}
+											onran={(jobs) => void handleSignedRun(jobs)}
+											onclosed={() => (signingRequest = null)}
+										/>
+									{/key}
+								{/if}
+
+								{#if signingUnknown}
+									{#if signingFailed}
+										<div class="notice notice-critical" role="alert">
+											<p>
+												The server did not say whether this tenant runs signed scripts only, so
+												nothing can be run from here.
+											</p>
+											<button
+												type="button"
+												class="button"
+												onclick={() => selectedTenantId && void loadSigning(selectedTenantId)}
+											>
+												Try again
+											</button>
+										</div>
+									{:else}
+										<p class="text-muted" role="status">Looking up how this tenant runs scripts…</p>
+									{/if}
+								{/if}
+
+								<form
+									class="section-grid"
+									onsubmit={handleRunScript}
+									hidden={signingRequest !== null || signingUnknown}
+									novalidate
+								>
 									<fieldset class="os-fieldset">
 										<legend>Target devices ({selectedDeviceIds.length} selected)</legend>
 										{#if loadingDevices}
@@ -1443,9 +1546,27 @@
 										{/if}
 									</fieldset>
 
+									{#if signable && !signedOnly}
+										<label class="check">
+											<input
+												type="checkbox"
+												disabled={runningScript}
+												bind:checked={withoutSignature}
+											/>
+											<span>Run without a signature</span>
+										</label>
+									{/if}
+
+									{#if forSigning && selectedVersion.parameters.some((param) => param.secret)}
+										<p class="field-hint" data-testid="secrets-in-the-tool">
+											The signing tool asks for the secret parameters of this script. Do not type
+											them anywhere on this page.
+										</p>
+									{/if}
+
 									{#if selectedVersion.parameters.length > 0}
 										<div class="form-grid">
-											{#each selectedVersion.parameters as param (param.name)}
+											{#each selectedVersion.parameters.filter((one) => !(forSigning && one.secret)) as param (param.name)}
 												<div class="field">
 													<label for="run-param-{param.name}">
 														{param.name}
@@ -1565,19 +1686,40 @@
 									</div>
 
 									<div class="row-actions">
-										<button
-											type="submit"
-											class="button button-primary"
-											disabled={runningScript || selectedDeviceIds.length === 0}
-										>
-											{runningScript ? 'Queueing run…' : 'Run script'}
-										</button>
+										{#if forSigning && !signable}
+											<p class="notice notice-warn" role="note">
+												This tenant runs signed scripts only, and has no list of signing keys that
+												is good now.
+											</p>
+										{:else}
+											<button
+												type="submit"
+												class="button button-primary"
+												disabled={runningScript || selectedDeviceIds.length === 0}
+											>
+												{#if forSigning}
+													{runningScript ? 'Preparing…' : 'Sign and run'}
+												{:else}
+													{runningScript ? 'Queueing run…' : 'Run script'}
+												{/if}
+											</button>
+										{/if}
 									</div>
 								</form>
 							</div>
 						{/if}
 					{/if}
 				</section>
+			{/if}
+
+			{#if signing && selectedTenantId}
+				<SigningKeysPanel
+					tenantId={selectedTenantId}
+					tenantName={selectedTenant?.name ?? 'this tenant'}
+					{signing}
+					canManage={canManageSigningKeys(session, selectedTenantId, isTenantArchived)}
+					onchanged={setSigning}
+				/>
 			{/if}
 
 			<dialog bind:this={archiveDialog} class="dialog" aria-labelledby="archive-script-title">

@@ -39,6 +39,7 @@ mod remote_access;
 mod roles;
 mod rules;
 mod scope;
+mod signing;
 mod tenants;
 mod uninstall;
 mod withdrawal;
@@ -133,6 +134,9 @@ pub use rules::{
     RuleRunRecord, RuleRunStatus, RuleRunStep, RuleSchedule, RuleScript, RuleStopReason, RuleTrigger, SaveRuleOutcome,
 };
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
+pub use signing::{
+    JobSignature, JobSignatures, SigningDevice, TenantSigning, TenantSigningSettings, seal_statement_salt,
+};
 pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,
     Tenant,

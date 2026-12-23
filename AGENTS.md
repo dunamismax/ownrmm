@@ -112,6 +112,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test -p ownrmm-proto --all-features --locked
+cargo test -p ownrmm-cli --bin ownrmm-cli --locked   # the signing tool against a server that lies
 ./scripts/check-workspace.sh                    # needs jq; ./scripts/test-check-workspace.sh tests it
 
 # Regenerate TS wire types after editing crates/ownrmm-proto/src/api.rs:
@@ -212,6 +213,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for area-specific pitfa
 - **Limit tests must exceed the limit:** assert fixture size (`P0.5`).
 - **macOS `sed` != GNU `sed`:** avoid `0,/re/`, `\n` replacements, or one-line `c\` in cross-platform scripts; use `awk` or `perl -0pe`.
 - **Stand-in crates in `test-check-workspace.sh`** break once a crate becomes a real dependency (the test uses the real crate when pinned).
+- **A new request on an existing page breaks the older mocked browser tests** (`P4.6s1`): a mock that does not answer it gives a 502. Run the whole Chromium suite, not only the new file.
 - **Test-only crates can start shipping:** compare `cargo tree -e no-dev --target all` against shipping sections of `licenses/rust-crates.md` (`P1.1`).
 - **Long spec pages truncate when fetched as web pages** (`P1.2c`): `curl` the dated URL and strip tags before citing step numbers.
 - **Process substitution (`done < <(cmd)`) hides `cmd` failure** (`P1.2f`): write to a temp file and check exit status.
@@ -276,6 +278,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | [docs/design.md](docs/design.md), [docs/brand/](docs/brand/README.md) | Console tokens/contrast (`tokens.spec.ts` parity) and brand generator (`node docs/brand/draw.mjs`); `node docs/brand/console.mjs` retakes the console screenshots with made-up data |
 | [docs/lab-walkthrough.md](docs/lab-walkthrough.md), [installer/windows/README.md](installer/windows/README.md), [installer/windows/provisioning-proof/README.md](installer/windows/provisioning-proof/README.md) | Lab-only Windows walkthrough for evaluators (`P1.10`); the unsigned install and uninstall scripts (`P1.6h`); the proof of what Windows Installer writes down (`P4.4a`) |
 | [docs/windows-lab-matrix.md](docs/windows-lab-matrix.md), [docs/console-accessibility.md](docs/console-accessibility.md), [docs/compliance-matrix-benchmark.md](docs/compliance-matrix-benchmark.md) | Dated verification records: the agent on each Windows version, WCAG 2.2 AA, the 2,500-device compliance matrix |
+| [docs/signing.md](docs/signing.md) | The operators' guide to signed scripts: keys, lists, signing, and what to do when a key is lost (`P4.6s1`) |
 | [docs/community-priorities.md](docs/community-priorities.md) | Practitioner research and roadmap rationale |
 | [deploy/README.md](deploy/README.md), [deploy/site/README.md](deploy/site/README.md) | Server host runbook (`P1.9a`+) and `ownrmm.com` deploy runbook (`P0.7`) |
 | Planned docs | `docs/release-signing.md` (`P4.5`), `docs/self-hosting.md` (`P5.3`), `docs/load-test.md` (`P6.1`), `docs/security-review.md` (`P6.2`), `docs/shadow-run.md` (`P6.4`) |

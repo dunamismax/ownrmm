@@ -282,6 +282,14 @@ impl Db {
                 AND to_regclass('app.device_remote_access_observations') IS NOT NULL
                 AND to_regclass('app.device_patch_reports') IS NOT NULL
                 AND to_regclass('app.device_patch_outcomes') IS NOT NULL
+                AND to_regprocedure('app.erase_job_statement()') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'jobs'
+                      AND a.attname = 'statement_salt_sealed' AND NOT a.attisdropped
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

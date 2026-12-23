@@ -263,6 +263,14 @@ pub struct Bounds {
     pub turn_waiting: usize,
     /// Requests that carry a setup token, from one client address (OA-74).
     pub setup_requests: Rule,
+    /// Requests of the signing tool, from one client address (MT-164, item 3).
+    pub signing_tool: Rule,
+    /// How long a signing request and its code live (MT-164, item 6).
+    pub signing_request_life: Duration,
+    /// The signing requests one operator has at once. One more takes the place of the oldest.
+    pub signing_requests_per_operator: usize,
+    /// The signing requests the server holds at once. One more is answered `503`.
+    pub signing_requests: usize,
     /// How long a setup token lives when the request that issues it names no time (OA-25).
     pub setup_token_lifetime: Duration,
     /// The shortest life a request may ask for a setup token.
@@ -623,6 +631,10 @@ impl Default for Bounds {
             turn_waiting_per_operator: 24,
             turn_waiting: 128,
             setup_requests: Rule::SETUP_REQUESTS,
+            signing_tool: Rule::SIGNING_TOOL,
+            signing_request_life: Duration::from_secs(30 * 60),
+            signing_requests_per_operator: 4,
+            signing_requests: 64,
             setup_token_lifetime: Duration::from_secs(3_600),
             setup_token_lifetime_least: Duration::from_secs(600),
             setup_token_lifetime_most: Duration::from_secs(86_400),
@@ -896,6 +908,10 @@ pub(crate) struct Shared {
     pub(crate) passkey_verifications: AtomicU64,
     /// Requests that carry a setup token, by client address (OA-74).
     pub(crate) setup_requests: Limiter,
+    /// Requests of the signing tool, by client address (MT-164).
+    pub(crate) signing_tool: Limiter,
+    /// The runs that wait for their signatures (MT-164). They live here and nowhere else.
+    pub(crate) signing: Arc<crate::signing::Registry>,
     /// Requests without the proxy's mark since the last log line about them, for each listener.
     pub(crate) unmarked: [AtomicU64; 2],
     /// When the last log line about unmarked requests was written, on the monotonic clock.
@@ -1111,6 +1127,8 @@ impl AppState {
             passkey_decoy,
             passkey_verifications: AtomicU64::new(0),
             setup_requests: Limiter::new(bounds.setup_requests, bounds.limiter_keys),
+            signing_tool: Limiter::new(bounds.signing_tool, bounds.limiter_keys),
+            signing: Arc::default(),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
             watermark_notify: (mode == ServerMode::Active && config.state_dir.is_some())
@@ -1236,6 +1254,11 @@ mod tests {
         // `docs/spec/operator-accounts.md`, OA-73 and OA-74.
         assert_eq!(bounds.sign_in_ceremonies, Rule { limit: 30, window_ms: 300_000 });
         assert_eq!(bounds.setup_requests, Rule { limit: 10, window_ms: 300_000 });
+        assert_eq!(bounds.signing_tool, Rule { limit: 20, window_ms: 300_000 });
+        assert_eq!(
+            (bounds.signing_request_life, bounds.signing_requests_per_operator, bounds.signing_requests),
+            (Duration::from_secs(1_800), 4, 64)
+        );
         assert_eq!(
             (bounds.setup_token_lifetime, bounds.setup_token_lifetime_least, bounds.setup_token_lifetime_most),
             (Duration::from_secs(3_600), Duration::from_secs(600), Duration::from_secs(86_400))

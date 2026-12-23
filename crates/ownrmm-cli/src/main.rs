@@ -1,9 +1,11 @@
-//! The OwnRMM operator tool: the first operator, account recovery, the audit verifier, backups and restores.
+//! The OwnRMM operator tool: the first operator, account recovery, the audit verifier, backups and restores, and the
+//! tool that signs scripts.
 //!
-//! `USAGE` lists its commands. Two more arrive with the steps that need them: the offline release signer
-//! (`P4.5`) and the tool that signs scripts (`P4.6s`).
+//! `USAGE` lists its commands. The offline release signer arrives with `P4.5`. Signing needs no database, and nothing
+//! of it runs on the server.
 
 mod recovery;
+mod signing;
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +32,30 @@ pub(crate) const SEALING_KEYS_VARIABLE: &str = "OWNRMM_SEALING_KEYS";
 const SETUP_TOKEN_LIFETIME_MS: u64 = 3_600_000;
 
 const USAGE: &str = "usage: ownrmm-cli <command>
+
+ON AN OPERATOR'S OWN PC (docs/signing.md)
+
+  sign           Sign a script that was prepared in the console. Asks for the code the console shows,
+                 shows everything that will run and where, and asks for your passphrase.
+
+  signing new-key
+                 Make your signing key on this PC, and print the line for whoever holds the root key.
+  signing show-key
+                 Print that line again, and where the key file is.
+  signing add-tenant [--ca <pem-file>]
+                 Enter a tenant: its trust line, your own name for it, and the console's address.
+                 --ca adds the certificate of a maker of your own, for a server that uses one.
+  signing tenants
+                 Print the tenants that were entered.
+
+  signing new-root <folder>
+                 Make a tenant's root key and its first list of operators' keys. Keep the folder offline.
+  signing keys <folder>
+                 Sign the next list of operators' keys: add one, remove one, or only a new end date.
+  signing trust <folder>
+                 Print the tenant's trust line, which each operator enters in their own tool.
+
+ON THE SERVER
 
   bootstrap <email> <name>
                  Create the first operator of an instance, a super_admin, and print the password and
@@ -87,7 +113,11 @@ const USAGE: &str = "usage: ownrmm-cli <command>
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    if let Some(command) = signing::Command::read(&arguments) {
+        return signing::run(&command);
+    }
+    match arguments.as_slice() {
         ["audit", "verify", rest @ ..] => recovery::audit_verify_args(rest),
         ["backup", "snapshot", dump_file, anchor_file] => recovery::backup_snapshot(dump_file, anchor_file),
         ["sealing", "verify"] => recovery::sealing_verify(),

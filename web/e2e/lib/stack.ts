@@ -116,6 +116,8 @@ export type IsolatedStack = {
 	agentOrigin: string;
 	operator: { email: string; name: string; password: string; totpSecret: string };
 	totp: TotpSequence;
+	/** The origin's own certificate as PEM, for a client that is told to trust it: the signing tool. */
+	certificate: string;
 	/**
 	 * Moves a rule's next slot back by a day, as if the rule had been saved the day before, so that the
 	 * worker finds the slot of the last 24 hours due. It changes the row from outside the server, as the
@@ -349,6 +351,7 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 			agentOrigin,
 			operator: { ...operator, password, totpSecret },
 			totp: new TotpSequence(totpSecret),
+			certificate: tls.cert,
 			makeScheduleDue: (ruleId) => {
 				if (!/^[0-9a-f-]{36}$/.test(ruleId)) throw new Error('not the id of a rule');
 				const moved = spawnSync(

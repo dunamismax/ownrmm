@@ -258,6 +258,17 @@ impl KeyList {
         self.expires_ms
     }
 
+    /// Each key that may sign statements about scripts, with the name the root holder gave it.
+    pub fn signers(&self) -> impl Iterator<Item = (&PublicKey, &str)> {
+        self.script.iter().map(|(key, name)| (key, name.as_str()))
+    }
+
+    /// The key with this `key_id` that may sign statements about scripts. No two keys of a list share one.
+    #[must_use]
+    pub fn script_key(&self, key_id: &str) -> Option<&PublicKey> {
+        self.script_keys().find(|key| key.key_id() == key_id)
+    }
+
     /// Whether `anchor` is the one whose root key signed this list, for the same tenant.
     pub(super) fn is_under(&self, anchor: &TrustAnchor) -> bool {
         self.root == *anchor.root() && self.tenant_id == *anchor.tenant_id() && self.serial >= anchor.min_list_serial()

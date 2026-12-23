@@ -239,7 +239,7 @@ The model holds only while these do. Each is the owner's or the instance adminis
 - The owner's code-hosting accounts, the DNS account for the business domain and the Tailscale account are protected by a second factor.
 - The release key and each tenant root key are created and kept as `docs/release-signing.md` (`P4.5`) and the signed-script guide (`P4.6`) will say, and are never pasted into a conversation with an agent or a person.
 - The host is patched, and its other sites are kept under the platform contract.
-- Operators use passkeys where they can, and their workstations are themselves managed.
+- Operators use passkeys where they can. Their workstations are patched and protected, **but the PC where the signing tool runs is not managed by the same server** unless its agent enforces signed scripts: a server that has been taken over would otherwise run its own code there and take the key (SI-54).
 - A managed machine's local administrators are people its tenant trusts with that machine.
 - The host's clock is right. Token expiry, session and step-up age, and job expiry are all read from it; an attacker who can set it can stretch every one of them.
 - No machine image is captured from an enrolled machine, and no enrolled machine is rolled back to a snapshot that holds the agent's running memory and then reconnected (PR-147).

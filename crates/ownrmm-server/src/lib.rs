@@ -92,6 +92,7 @@ pub mod serve;
 pub mod session;
 pub mod setup;
 pub mod signin;
+pub mod signing;
 pub mod sites;
 pub mod slack;
 pub mod smtp;

@@ -1,0 +1,338 @@
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page, type Route } from '@playwright/test';
+import type {
+	DeviceSummary,
+	RunLibraryScriptRequest,
+	ScriptInfo,
+	ScriptVersionInfo,
+	SessionInfo,
+	SigningKeyListInfo,
+	SigningRequestState,
+	TenantInfo,
+	TenantSigningInfo
+} from '../src/lib/api/types.ts';
+import { watch, WCAG_TAGS } from './lib/watch.ts';
+
+// Signing on the scripts page (P4.6s, MT-163, MT-164) against made-up answers: who may sign, a list that
+// ends or has ended, a file under another root key, what is sent, each state of a request, hostile names,
+// and WCAG 2.2 AA in both themes. e2e/signing-server.e2e.ts signs with the real tool.
+
+const TENANT = '11111111-1111-4111-8111-111111111111';
+const DEVICE = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+const SCRIPT = '55555555-5555-4555-8555-555555555551';
+const VERSION = '66666666-6666-4666-8666-666666666661';
+const REQUEST = '77777777-7777-4777-8777-777777777771';
+const OPERATOR = '00000000-0000-4000-8000-000000000001';
+const BASE = `**/api/v1/tenants/${TENANT}`;
+const HOSTILE = '<img src=x onerror=window.__xss=1>';
+const DAY = 24 * 60 * 60 * 1000;
+
+const json = (route: Route, body: unknown, status = 200) =>
+	route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+const listOf = (items: unknown[]) => ({ items, next_cursor: null });
+const refused = (route: Route, status: number, error: string, message = 'Refused.') =>
+	json(route, { error, message }, status);
+
+const SCRIPT_INFO: ScriptInfo = {
+	id: SCRIPT,
+	library: 'tenant',
+	name: 'Restart a service',
+	description: '',
+	created_by: OPERATOR,
+	created_ms: Date.UTC(2026, 11, 15),
+	archived_ms: null
+};
+const VERSION_INFO: ScriptVersionInfo = {
+	id: VERSION,
+	script_id: SCRIPT,
+	library: 'tenant',
+	version: 1,
+	interpreter: 'powershell',
+	body: 'Restart-Service $env:SERVICE',
+	body_sha256: '1'.repeat(64),
+	parameters: [
+		{ name: 'SERVICE', type: 'string', description: '', required: true, secret: false },
+		{ name: 'TOKEN', type: 'string', description: '', required: true, secret: true }
+	],
+	os_families: ['windows'],
+	timeout_s: 60,
+	output_cap_bytes: 65_536,
+	approved_for_technicians: true,
+	approved_by: OPERATOR,
+	approved_ms: Date.UTC(2026, 11, 15),
+	created_by: OPERATOR,
+	created_ms: Date.UTC(2026, 11, 15)
+};
+
+const keyList = (expiresMs: number): SigningKeyListInfo => ({
+	serial: 5,
+	signed_ms: Date.now() - DAY,
+	expires_ms: expiresMs,
+	keys: [{ key_id: '0123456789abcdef', name: `Ada ${HOSTILE}` }],
+	envelope: '{"purpose":"ownrmm.v1.operator-keys"}'
+});
+
+type Fake = {
+	/** The server does not say how this tenant runs scripts. */
+	unreadable: boolean;
+	/** The jobs of the request are being made. */
+	running: boolean;
+	signing: TenantSigningInfo;
+	state: SigningRequestState | 'gone';
+	sent: { path: string; method: string; body: unknown }[];
+};
+
+async function mount(
+	page: Page,
+	signing: TenantSigningInfo,
+	role: 'tenant_admin' | 'technician' = 'tenant_admin'
+): Promise<Fake> {
+	const fake: Fake = { signing, state: 'waiting', sent: [], unreadable: false, running: false };
+	const session: SessionInfo = {
+		operator: {
+			id: OPERATOR,
+			email: 'ada@example.test',
+			display_name: 'Synthetic Ada',
+			is_super_admin: false
+		},
+		tenants: [{ tenant_id: TENANT, name: 'Harbour Clinic', role }],
+		expires_ms: Date.now() + 12 * 60 * 60 * 1000,
+		step_up_until_ms: Date.now() + 5 * 60 * 1000
+	};
+	const tenant: TenantInfo = { id: TENANT, name: 'Harbour Clinic', archived: false, role };
+	const device = {
+		id: DEVICE,
+		hostname: 'RECEPTION-1',
+		connected: true,
+		revoked_ms: null
+	} as Partial<DeviceSummary>;
+	await page.addInitScript(() => localStorage.setItem('ownrmm.session', '1'));
+	await page.route('**/api/v1/session', (route) => json(route, session));
+	await page.route(BASE, (route) => json(route, tenant));
+	await page.route(`${BASE}/devices**`, (route) => json(route, listOf([device])));
+	await page.route(`${BASE}/scripts`, (route) => json(route, listOf([SCRIPT_INFO])));
+	await page.route(`${BASE}/scripts/${SCRIPT}/versions`, (route) =>
+		json(route, listOf([VERSION_INFO]))
+	);
+	await page.route(`${BASE}/signing`, (route) => {
+		if (route.request().method() === 'GET') {
+			return fake.unreadable ? refused(route, 503, 'unavailable') : json(route, fake.signing);
+		}
+		const body = route.request().postDataJSON() as { file: string; replace_root: boolean };
+		fake.sent.push({ path: 'signing', method: 'PUT', body });
+		if (body.file === 'other root' && !body.replace_root) {
+			return refused(route, 409, 'signing_root_differs');
+		}
+		if (body.file === 'not a list') {
+			return refused(route, 400, 'signing_list_file', 'This file is not a list of signing keys.');
+		}
+		fake.signing = { ...fake.signing, key_list: keyList(Date.now() + 180 * DAY) };
+		return json(route, fake.signing);
+	});
+	await page.route(`${BASE}/signing-requests**`, (route) => {
+		fake.sent.push({ path: 'prepare', method: 'POST', body: route.request().postDataJSON() });
+		return json(
+			route,
+			{ id: REQUEST, code: 'K7QF-2MXD', ends_ms: Date.now() + 30 * 60_000, devices: 1 },
+			201
+		);
+	});
+	await page.route(`${BASE}/signing-requests/**`, (route) => {
+		const action = new URL(route.request().url()).pathname.split(`${REQUEST}`)[1] ?? '';
+		if (action !== '') fake.sent.push({ path: action, method: 'POST', body: null });
+		if (action === '/cancel') {
+			return fake.running ? refused(route, 409, 'conflict') : route.fulfill({ status: 204 });
+		}
+		if (fake.state === 'gone') return refused(route, 404, 'not_found');
+		if (action === '/run') return json(route, { request_id: REQUEST, jobs: [] }, 201);
+		return json(route, {
+			id: REQUEST,
+			state: fake.state,
+			ends_ms: Date.now() + 30 * 60_000,
+			devices: 1
+		});
+	});
+	return fake;
+}
+
+async function openRunForm(page: Page) {
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	await page.getByRole('button', { name: 'Inspect & run' }).first().click();
+	await page.locator('#run-param-SERVICE').fill('Spooler');
+	await page.getByRole('checkbox', { name: /RECEPTION-1/ }).check();
+}
+
+async function expectAccessible(page: Page, label: string) {
+	const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
+	expect(results.violations, `${label}: ${JSON.stringify(results.violations, null, 2)}`).toEqual(
+		[]
+	);
+	const state = await page.evaluate(() => ({
+		overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+		styles: document.querySelectorAll('[style], style').length,
+		injected: document.querySelectorAll('img[src="x"]').length
+	}));
+	expect(state.overflow, `${label}: horizontal overflow`).toBeLessThanOrEqual(0);
+	expect(state, label).toMatchObject({ styles: 0, injected: 0 });
+}
+
+const signing = (key_list: SigningKeyListInfo | null, mode = false): TenantSigningInfo => ({
+	signed_script_mode: mode,
+	key_list
+});
+
+test('MT-164: prepares a run without the secret, shows the code to type, and starts it once it is signed', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)), 'technician');
+	await openRunForm(page);
+	// SI-48: the page does not ask for the secret, unless the run is not to be signed.
+	await expect(page.locator('#run-param-TOKEN')).toHaveCount(0);
+	await expect(page.getByTestId('secrets-in-the-tool')).toBeVisible();
+	await page.getByRole('checkbox', { name: 'Run without a signature' }).check();
+	await page.locator('#run-param-TOKEN').fill('typed here by habit');
+	await expect(page.getByRole('button', { name: 'Run script' })).toBeVisible();
+	await page.getByRole('checkbox', { name: 'Run without a signature' }).uncheck();
+	await page.getByRole('button', { name: 'Sign and run' }).click();
+	const panel = page.getByTestId('sign-run');
+	await expect(page.getByTestId('signing-code')).toHaveText('K7QF-2MXD');
+	const body = fake.sent[0]?.body as RunLibraryScriptRequest;
+	expect(body.parameters).toEqual({ SERVICE: 'Spooler' });
+	expect(body.expires_in_s).toBe(259_200);
+	// SI-45: nothing here is offered for copying, and the page says to type.
+	await expect(panel.getByRole('button', { name: /copy/i })).toHaveCount(0);
+	await expect(panel).toContainText('Never paste anything from this page into a command line');
+	await expect(page.getByTestId('signing-state')).toHaveText('Waiting for the signing tool.');
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `a code, ${scheme}`);
+	}
+	fake.state = 'opened';
+	await expect(page.getByTestId('signing-state')).toContainText('The signing tool has it');
+	fake.state = 'signed';
+	await expect(panel).toHaveCount(0);
+	expect(fake.sent.map((one) => one.path)).toEqual(['prepare', '/run']);
+	expect(seen.errors).toEqual([]);
+});
+
+test('MT-164: a request that ended says that nothing was started, and one can be cancelled', async ({
+	page
+}) => {
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	await openRunForm(page);
+	await page.getByRole('button', { name: 'Sign and run' }).click();
+	await page.getByRole('button', { name: 'Cancel this request' }).click();
+	await expect(page.getByTestId('sign-run')).toHaveCount(0);
+	expect(fake.sent.at(-1)?.path).toBe('/cancel');
+	await page.getByRole('button', { name: 'Sign and run' }).click();
+	fake.state = 'gone';
+	await expect(page.getByTestId('sign-run')).toContainText('Nothing was started');
+	await page.getByRole('button', { name: 'Close' }).click();
+	await expect(page.getByRole('button', { name: 'Sign and run' })).toBeVisible();
+});
+
+test('MT-164: a cancel that is refused says so, and the page then starts nothing by itself', async ({
+	page
+}) => {
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	await openRunForm(page);
+	await page.getByRole('button', { name: 'Sign and run' }).click();
+	fake.running = true;
+	await page.getByRole('button', { name: 'Cancel this request' }).click();
+	const panel = page.getByTestId('sign-run');
+	await expect(panel.getByRole('alert')).toContainText('It was too late to cancel');
+	// It looks again by itself. Signatures that are there now start nothing: somebody asked to cancel.
+	fake.state = 'signed';
+	await expect(panel.getByTestId('signing-state')).toContainText('it is not started from here');
+	await expect(panel.getByRole('alert')).toHaveCount(0);
+	await expect(panel.getByRole('button', { name: 'Start the script' })).toBeVisible();
+	expect(fake.sent.map((one) => one.path)).toEqual(['prepare', '/cancel']);
+	// The jobs that another run made are looked up.
+	fake.state = 'ran';
+	await expect(panel).toHaveCount(0);
+	expect(fake.sent.map((one) => one.path)).toEqual(['prepare', '/cancel', '/run']);
+});
+
+test('MT-163: nothing can be run until the page knows how this tenant runs scripts', async ({
+	page
+}) => {
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY), true));
+	fake.unreadable = true;
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	await page.getByRole('button', { name: 'Inspect & run' }).first().click();
+	const alert = page.getByRole('alert').filter({ hasText: 'nothing can be run from here' });
+	await expect(alert).toBeVisible();
+	await expect(page.locator('#run-param-TOKEN')).not.toBeVisible();
+	await expect(page.getByRole('button', { name: 'Run script' })).not.toBeVisible();
+	await expectAccessible(page, 'an unknown mode');
+	fake.unreadable = false;
+	await alert.getByRole('button', { name: 'Try again' }).click();
+	await expect(page.getByRole('button', { name: 'Sign and run' })).toBeVisible();
+	await expect(page.locator('#run-param-TOKEN')).toHaveCount(0);
+	await expect(alert).toHaveCount(0);
+});
+
+test('MT-163: says who may sign and when the list ends, and offers a signature only while it is good', async ({
+	page
+}) => {
+	const fake = await mount(page, signing(null));
+	await openRunForm(page);
+	const keys = page.getByTestId('signing-keys');
+	await expect(keys).toContainText('This tenant has no list yet');
+	await expect(page.getByRole('button', { name: 'Run script' })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Sign and run' })).toHaveCount(0);
+	for (const [ends, words, signable] of [
+		[Date.now() - 1, 'This list has ended', false],
+		[Date.now() + 20 * DAY, 'This list ends soon', true]
+	] as const) {
+		fake.signing = signing(keyList(ends));
+		await openRunForm(page);
+		await expect(keys).toContainText(words);
+		await expect(keys).toContainText(`Ada ${HOSTILE}`);
+		await expect(page.getByRole('button', { name: 'Sign and run' })).toHaveCount(signable ? 1 : 0);
+	}
+	await expectAccessible(page, 'the keys');
+	// In signed-script mode there is no way around the signature.
+	fake.signing = signing(keyList(Date.now() + 180 * DAY), true);
+	await openRunForm(page);
+	await expect(page.getByRole('checkbox', { name: 'Run without a signature' })).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Sign and run' })).toBeVisible();
+});
+
+test('MT-163: a list under another root key is stored only after somebody has said so', async ({
+	page
+}) => {
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	await openRunForm(page);
+	const keys = page.getByTestId('signing-keys');
+	const upload = (text: string) =>
+		keys.getByLabel(/Upload a new list/).setInputFiles({
+			name: 'key-list.json',
+			mimeType: 'application/json',
+			buffer: Buffer.from(text)
+		});
+	await upload('not a list');
+	await expect(keys.getByRole('alert')).toContainText('not a list of signing keys');
+	await upload('other root');
+	await expect(keys.getByRole('alert')).toContainText('another root key');
+	await keys.getByRole('button', { name: 'Keep the old one' }).click();
+	await expect(keys.getByRole('alert')).toHaveCount(0);
+	await upload('other root');
+	await keys.getByRole('button', { name: 'Replace the root key' }).click();
+	await expect(keys.getByRole('status')).toContainText('Stored the list');
+	expect(fake.sent.map((one) => (one.body as { replace_root: boolean }).replace_root)).toEqual([
+		false,
+		false,
+		false,
+		true
+	]);
+});
+
+test('MT-163: a technician sees who may sign and cannot change it', async ({ page }) => {
+	await mount(page, signing(keyList(Date.now() + 180 * DAY)), 'technician');
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	const keys = page.getByTestId('signing-keys');
+	await expect(keys).toContainText('Ada');
+	await expect(keys.getByLabel(/Upload a new list/)).toHaveCount(0);
+});

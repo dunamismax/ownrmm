@@ -21,6 +21,7 @@ use crate::convert;
 use crate::credentials::{CredentialError, Sealed, SealedPlace, SealingKeys};
 use crate::error::{Error, ErrorKind};
 use crate::scope::TenantTx;
+use crate::signing::JobSignatures;
 
 /// Maximum jobs one device may hold across `sent`, `acknowledged`, `granted` and `running` (PR-76, PR-145, MT-42).
 pub const DEVICE_MAX_ACTIVE_JOBS: u32 = 4;
@@ -1146,11 +1147,18 @@ impl TenantTx {
     /// `(tenant_id, author_operator_id, request_id, device_id)` collides, [`ErrorKind::Invalid`] when a
     /// parameter breaks PR-71/PR-72/PR-144 or MT-91 audit headroom, or another database error.
     pub async fn enqueue_job(&mut self, job: &NewJob) -> Result<(), Error> {
-        self.insert_job(job, None).await
+        self.insert_job(job, None, sha256(job.body.as_bytes())).await
     }
 
     /// [`TenantTx::enqueue_job`], and the rule and the occurrence the job comes from, if it does (MT-146).
-    pub(crate) async fn insert_job(&mut self, job: &NewJob, origin: Option<RuleOrigin>) -> Result<(), Error> {
+    /// `body_sha256` is the hash of `job.body`: whoever makes many jobs of one script works it out once.
+    pub(crate) async fn insert_job(
+        &mut self,
+        job: &NewJob,
+        origin: Option<RuleOrigin>,
+        body_sha256: [u8; 32],
+    ) -> Result<(), Error> {
+        debug_assert_eq!(body_sha256, sha256(job.body.as_bytes()), "the hash is another script's");
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         self.held.check_before_heads()?;
         let ValidatedNewJob { args, env, secret_key_version, secret_env_sealed } =
@@ -1174,7 +1182,7 @@ impl TenantTx {
             convert::uuid(&job.author)?,
             interpreter_name(job.interpreter),
             job.body,
-            &sha256(job.body.as_bytes())[..],
+            &body_sha256[..],
             args,
             env,
             job.stdin.as_deref(),
@@ -1279,6 +1287,24 @@ impl TenantTx {
         request_fingerprint: [u8; 32],
         jobs: &[NewJob],
     ) -> Result<EnqueueRequestOutcome, Error> {
+        self.enqueue_signed_job_request(author, request_id, request_fingerprint, jobs, None).await
+    }
+
+    /// [`TenantTx::enqueue_job_request`] for a signed run: each job is stored with its statement, or none is
+    /// (`MT-164`, items 5 and 7). `signatures` holds one for each of `jobs`.
+    ///
+    /// # Errors
+    ///
+    /// As [`TenantTx::enqueue_job_request`], and [`ErrorKind::Invalid`] when a job has no signature or one that does
+    /// not go with it.
+    pub async fn enqueue_signed_job_request(
+        &mut self,
+        author: &Id,
+        request_id: &Id,
+        request_fingerprint: [u8; 32],
+        jobs: &[NewJob],
+        signatures: Option<&JobSignatures>,
+    ) -> Result<EnqueueRequestOutcome, Error> {
         let author_uuid = convert::uuid(author)?;
         self.held.require_exclusive(Place::Operator, author_uuid)?;
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
@@ -1325,8 +1351,21 @@ impl TenantTx {
         }
 
         let mut created = Vec::with_capacity(jobs.len());
+        // One script for however many devices, as a rule: its text is hashed again only when it is another one.
+        let mut hashed: Option<(&str, [u8; 32])> = None;
         for job in jobs {
-            self.enqueue_job(job).await?;
+            let body_sha256 = match hashed {
+                Some((body, hash)) if body == job.body => hash,
+                _ => sha256(job.body.as_bytes()),
+            };
+            hashed = Some((&job.body, body_sha256));
+            self.insert_job(job, None, body_sha256).await?;
+            if let Some(signatures) = signatures {
+                let signature = signatures
+                    .get(&job.id)
+                    .ok_or_else(|| Error::new(ErrorKind::Invalid, "a job of a signed request has no signature"))?;
+                self.store_job_signature(&job.id, signature).await?;
+            }
             created.push(job.id.clone());
         }
         Ok(EnqueueRequestOutcome::Created(created))

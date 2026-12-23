@@ -1,0 +1,145 @@
+# Signing scripts
+
+How an operator signs a script, so that a PC can tell that a person wanted it to run and not only the server. The rules behind this guide are in [spec/signed-intent.md](spec/signed-intent.md).
+
+> **Where this stands (2026-12-23).** In **signed-script mode** a PC runs only what an operator has signed. This guide is about the signing half of it. The signing tool works, and the server stores each signature with its job. **No PC checks a signature yet, so no PC is in that mode.** Until the next steps build it, a signed script runs like any other, and signing protects nothing. There is no release to download yet either: the tool is built from this repository.
+
+## What you need
+
+- **Your own PC with Windows 10 or 11** (macOS and Linux work too), and the one program `ownrmm-cli.exe`. Nothing else has to be installed.
+- **A PC that OwnRMM does not manage.** If a server is taken over, it can run its own code on any PC that does not check signatures yet, and could read your key there. The tool refuses to make or use a key on a PC where the OwnRMM agent is installed.
+- **The program from a source you trust**, which is never the OwnRMM server. Take it from where you got the server's release, and compare its checksum. For now that means building it: `cargo build -p ownrmm-cli --release --locked`.
+- **A terminal window** of at least 60 columns and 15 lines. The tool shows everything in it, a page at a time.
+
+Two kinds of key are involved:
+
+| Key | Who has it | What it does | Where it is |
+| --- | --- | --- | --- |
+| **Root key**, one for each tenant | One or two people you trust most | Signs the list of who may sign scripts, about twice a year | On a USB stick, offline |
+| **Your signing key** | Each operator, one each | Signs scripts, every day | On your own PC, sealed with your passphrase |
+
+The server has neither. It holds only the list, which is public.
+
+## Set up a tenant
+
+You do this once. If you are the only operator, you do all of it yourself, in ten minutes.
+
+**1. Make your signing key.** On your own PC:
+
+```text
+ownrmm-cli signing new-key
+```
+
+Choose a passphrase of four or five random words, 12 characters at least. The tool prints one line that starts with `ownrmm-operator-v1.` It is no secret. Give it to whoever holds the root key, in person or by a message from an account they already trust, and not through OwnRMM.
+
+**2. Make the root key.** Put in a USB stick, say `E:`, and run:
+
+```text
+ownrmm-cli signing new-root E:\clinic
+```
+
+The tool asks for the tenant's identifier. It is in the console, on the **Scripts** page under **Signing keys**. Then it asks for a passphrase for the root key, twice, and makes the key. After that it asks for each operator's line with a name, and for how long the list is good: press Enter for 180 days. Last it shows the whole list and asks for the root key's passphrase once more, to sign it. If you stop before that, the key is there and only the list is missing: go on with `ownrmm-cli signing keys E:\clinic`. It asks for a downloaded list, which you do not have yet: press Enter, and say yes when it asks whether this is the tenant's first list.
+
+When the list is signed, the tool prints a line that starts with `ownrmm-trust-v1.` This is the **trust line**. It is also in `trust-line.txt` in the same folder.
+
+**3. Upload the list.** On the same page of the console, upload `key-list.json` from that folder. You have to be an administrator of the tenant or a super admin, and if you signed in or confirmed more than five minutes ago, the console asks you to confirm that it is you. The list on the page shows each name with the number of its key, which `ownrmm-cli signing show-key` prints too. Then take the USB stick out and put it in a safe place.
+
+**4. Enter the tenant in your tool.** Every operator does this once for each tenant:
+
+```text
+ownrmm-cli signing add-tenant
+```
+
+It asks for the trust line, for a name of your own choice, and for the address of the console. **Take the trust line from whoever holds the root key, never from the server.** Whoever gives you that line decides whose keys you believe in. The tool does not try the address yet: you find out with the first script whether it is right. If your server has a certificate from a maker of your own, add `--ca` and the maker's PEM file.
+
+## Sign a script
+
+This is the daily part. One signature covers up to 100 PCs.
+
+The script has to be in the library. To put one there, open **Scripts** in the console, press **New script**, fill in the form and press **Save script**.
+
+1. In the console, open **Scripts**, press **Inspect & run** beside the script (a script you have just saved is open already), choose its version, choose the PCs, fill in the parameters, and press **Sign and run**. The page does not ask for secret parameters: the tool does. An administrator can run a script that is not approved for technicians; a technician cannot.
+2. The console shows a code such as `K7QF-2MXD`. On your own PC run `ownrmm-cli sign` and **type the code**.
+3. Read what the tool shows: the tenant, the limits, every parameter, every PC and the whole script. Press Enter for the next page, and once more at the end. Esc or Ctrl-C stops at any moment, and until the tool says that it is sending the signatures, nothing is signed.
+4. Type the secret parameters, if there are any. Then type your passphrase. That signs it for every PC in the list. Enter alone signs nothing.
+5. Go back to the console. It starts the script by itself and shows the result. If you read for more than five minutes, it may first ask you to confirm that it is you.
+
+The code is good for 30 minutes and for one request. If you leave the tool before you sign, type the same code again. A signed script waits three days for a PC that is off, unless you change **Queue expiry (seconds)** in the form: 259200 is three days.
+
+The tool writes every time in UTC and says so. The console shows your PC's own time, so the same moment looks different in the two.
+
+**Three habits that matter.**
+
+- **Believe the tool, not the page.** The page comes from the server. If the two differ, stop, and find out why.
+- **Never paste anything from the console into a command line.** A web page decides what is copied from it. That is why there is no copy button. Type the code.
+- **Never type your passphrase anywhere but at the tool's last question.** If a script asks for a secret with a name like `PASSPHRASE`, do not sign it.
+
+### What the tool warns of
+
+| It says | What to do |
+| --- | --- |
+| Two or more PCs have the same name | Compare their sites. The server says which PC is which |
+| A name was another PC when you last signed | Was it reinstalled or replaced? If nobody knows, stop |
+| You signed this same script before, and that signature is still good | The tool does not know whether it has run, so it says this after a finished run too. Look in the console. If it has finished and you want it again, go on. If it still waits, let it, or cancel it there first |
+| Characters that cannot be seen, written as `<U+202E>` | An honest script seldom needs them. Look at that line closely |
+| Characters outside plain ASCII | Normal in a comment or a name in another language. In a command or an address, a letter may imitate another |
+| Some lines end in CR LF and some in LF | Usually a script that was put together from two files. The screen cannot show the difference |
+| The clocks differ | Set the clock that is wrong. The tool does not sign when your PC is more than 10 minutes ahead |
+| The list of keys ends soon | Ask the root holder for a new one |
+| The server may have your signatures all the same | Something failed after you signed. Look in the console before you sign again |
+
+## Look after the keys
+
+### Back up a key
+
+Copy the file, and keep the copy apart from the PC. `ownrmm-cli signing show-key` prints where your own key is. For a root key, copy the whole folder to a second USB stick and keep the two in different places. The copy is sealed with the same passphrase, so you need both. Whoever finds a copy can try passphrases on it for as long as they like: a long passphrase is what protects it. Keep the passphrase in a password manager or on paper, and not beside the copy.
+
+Copy the root key's folder again after each new list, because the last list is in it.
+
+### Add a second operator
+
+1. They run `ownrmm-cli signing new-key` on their own PC and hand their line to the root holder.
+2. The root holder downloads the current list in the console and runs `ownrmm-cli signing keys E:\clinic`. The tool asks for the downloaded file. Enter alone goes on from the copy beside the root key, and then nobody notices if that copy is an old one. Then it asks whether each key on the list stays, and then for new lines.
+3. The root holder uploads the new `key-list.json`.
+4. The new operator runs `ownrmm-cli signing add-tenant` with the trust line, which `ownrmm-cli signing trust E:\clinic` prints again.
+
+The trust line's last two parts change with each list. Operators who have entered an older one need not enter it again. Give the newest one to whoever is new.
+
+**Every key on the list can sign every script for every PC of the tenant.** The server keeps a technician to approved scripts, but a PC knows keys and not roles. If the server is taken over, a technician's key is worth as much as an administrator's. Put only people on the list whom you would trust with that.
+
+### Remove an operator, or replace a lost key
+
+Sign a new list with `ownrmm-cli signing keys`, and answer `remove` for the key. Upload it at once. For a lost key, the operator moves the old file away, makes a new key, and hands over the new line.
+
+- **A PC goes by the newest list it was given.** A server that was taken over can hold a new list back, and the old key then works until the old list ends. That is why a list has an end. A shorter one is safer and means more visits to the USB stick.
+- **If somebody else may have the key and its passphrase,** remove it first and ask questions later. On a PC where a script they signed has run, a new list is not enough: rebuild that PC.
+- **If you only forgot the passphrase,** the key is lost all the same. Nobody can reset it.
+
+### Before the list ends
+
+The console and the tool say so 30 days ahead. Run `ownrmm-cli signing keys`, keep every key, and upload the new list. After the end nobody can sign, and PCs in signed-script mode will run no script until a new list arrives.
+
+### When the root key is lost
+
+If every copy of the root key is gone, or its passphrase is, then **for the tenant's PCs nobody can ever again**:
+
+- add an operator, or remove one. A key that should go stays good until the list ends;
+- extend the list. When it ends, PCs in signed-script mode run no script at all;
+- take a PC out of signed-script mode from far away, or give it another root key from far away.
+
+What works until the list ends: the operators on it go on signing. Use that time. Make a new root key with `signing new-root`, upload its first list (the console asks whether you mean to replace the root key), hand out the new trust line, and give the new root key to **each PC, on that PC, as an administrator**. The commands for the PC are not built yet.
+
+If the root key was **stolen**, do the same at once. Whoever has it can put their own key on a list, and together with the server run anything on every PC of the tenant.
+
+## Bring PCs that are enrolled already into signed-script mode
+
+This is not built yet. One thing to know before you plan it: a PC can be told to join by a script that OwnRMM itself sends, which is the only practical way for a large fleet. That is a leap of faith. If the server was already taken over at that moment, it can give the PC its own root key, or pretend that the PC joined. It gains nothing it did not have, since such a PC runs whatever the server sends. But it proves nothing. For the PCs that matter most, join them on the PC itself or through Group Policy, or compare the trust line there.
+
+## What a signature does not do
+
+- It does not make the server deliver a script, or tell the truth about its result.
+- It does not keep a secret from the server. The server has to deliver the secret, so it can read it.
+- It does not cover what a script downloads while it runs.
+- It does not help on a PC where somebody else is an administrator, or against a changed signing tool.
+
+The full list is in [the specification, section 13](spec/signed-intent.md#13-what-remains).

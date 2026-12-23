@@ -58,6 +58,8 @@ impl Rule {
     pub const STEP_UP_ATTEMPTS: Self = Self { limit: 10, window_ms: 5 * MINUTE_MS };
     /// Requests that carry a setup token, from one client address (OA-74).
     pub const SETUP_REQUESTS: Self = Self { limit: 10, window_ms: 5 * MINUTE_MS };
+    /// Requests of the signing tool, from one client address (`MT-164`, item 3).
+    pub const SIGNING_TOOL: Self = Self { limit: 20, window_ms: 5 * MINUTE_MS };
 }
 
 /// What a limiter said about one event.

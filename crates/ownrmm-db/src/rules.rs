@@ -2214,6 +2214,7 @@ impl TenantTx {
         let named = Named::by(&run.rule, Some(run.occurrence));
         let expires = convert::ms(expires_ms)?;
         let mut jobs = Vec::with_capacity(due.len());
+        let body_sha256 = sha256(run.version.body.as_bytes());
         for (device, id) in due.iter().zip(job_ids) {
             let job = NewJob {
                 id: id.clone(),
@@ -2235,7 +2236,7 @@ impl TenantTx {
                 request_id: None,
                 request_fingerprint: None,
             };
-            self.insert_job(&job, Some(origin)).await?;
+            self.insert_job(&job, Some(origin), body_sha256).await?;
             let detail = job_detail(&named, &run.rule.id, &run.version, &definition.script, &env, &job.device, expires);
             self.audit(AuditRecord {
                 time_ms: now_ms,

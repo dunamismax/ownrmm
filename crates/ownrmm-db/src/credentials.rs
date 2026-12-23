@@ -9,6 +9,8 @@
 //! - **A password** is only ever compared, so only its Argon2id hash is kept, in PHC form (RFC 9106).
 //! - **A value that must be read back** (a TOTP seed) is kept *sealed*: XChaCha20-Poly1305 under a key that
 //!   is never in the database, bound to the column and the row it was sealed for.
+//! - **A signing key's file** on an operator's own PC is sealed the same way, under a key that Argon2id makes from a
+//!   passphrase ([`KeyFile`], SI-43).
 //! - **A TOTP code** is RFC 6238 with HMAC-SHA-1, six digits and a 30-second step, which is what
 //!   authenticator apps implement.
 //! - **A passkey's response** is verified by [`verify_assertion`] and [`verify_registration`], and by nothing
@@ -28,8 +30,10 @@ use ownrmm_proto::encoding::{Id, b64_decode, b64_encode};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
+mod key_file;
 mod passkey;
 
+pub use key_file::{KEY_FILE_PARAMS, KeyFile, KeyFileKind};
 #[cfg(any(test, feature = "test-support"))]
 pub use passkey::SoftwareKey;
 pub use passkey::{
@@ -232,6 +236,8 @@ pub enum SealedPlace {
     JobSecretEnv,
     /// `alert_routes.secret_sealed`, for the route's row (`P2.6`).
     AlertRouteSecret,
+    /// `jobs.statement_salt_sealed`, for the job's row (`P4.6s`, SI-18).
+    JobStatementSalt,
 }
 
 impl SealedPlace {
@@ -247,6 +253,7 @@ impl SealedPlace {
             Self::CeremonyPendingSeed => "ceremonies.pending_seed_sealed",
             Self::JobSecretEnv => "jobs.secret_env_sealed",
             Self::AlertRouteSecret => "alert_routes.secret_sealed",
+            Self::JobStatementSalt => "jobs.statement_salt_sealed",
         }
     }
 }

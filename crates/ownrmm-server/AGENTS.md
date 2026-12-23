@@ -89,8 +89,18 @@ OWNRMM_REVISION=$(git rev-parse HEAD) cargo build -p ownrmm-server --locked
 - **A setup route asks `access::setup_lookup`, then `FoundSetup::change`, and commits with `Setup::commit`** (OA-27, OA-77). The token is judged on the pool before any turn, under its operator's row and its own, and after the last lock. Nothing is hashed, verified or begun for a token the first refuses, and every refused token is `Refusal::SetupRefused` with one `operator.setup_failed` entry. A request that must keep a ceremony consumed commits before it answers its refusal (OA-14). One that must ask the pool for more after giving its transaction up awaits `Kept::rolled_back` first.
 - **A ceremony's cookie and its options are `ceremony.rs`'s** (OA-17, OA-60). No handler writes a cookie's attributes, an RP ID or a list of algorithms itself; the RP ID is `RelyingParty::rp_id`, and a route that takes a passkey answers `404` when `state.relying_party` is `None` (OA-3).
 - **A secret that passes through an answer is in that one answer.** A setup token and a new TOTP seed are made, hashed or sealed, and returned in the response of the request that made them, and nothing can read either back. Their request and answer types show sizes alone in `Debug`, and an audit entry names a token by its identifier.
+- **A signed run takes the one path of every library run** (`P4.6s1`; MT-164). `jobs::plan_library_run` judges it and `jobs::queue_library_run` makes the jobs, for `POST /jobs`, for preparing a signing request (which rolls back) and for running one. A new check of a run goes there and nowhere else. Signing requests live in memory (`signing::Registry`): the tool's two open routes store nothing durable and start nothing.
 - **A permit for blocking work goes into the worker.** A request's future is dropped when its client hangs up, and the blocking worker runs on. A permit that the async caller holds is then free while the work it bounds is still running (`password::Turns::take`).
 - **A periodic worker sleeps before its first pass and races each pass against the stop** (`P2.7b`; [docs/security.md](../../docs/security.md), section 6). One that asks the pool at once opens a connection at the start, and with the database down it holds every shutdown up for five seconds. Only the tests that run without a database show it (`tests::lifecycle`, `tests/program.rs`).
+
+## The signing tool (`crates/ownrmm-cli/src/signing/`)
+
+It is the trust boundary of signed scripts: the server is hostile there, also in its own error messages ([signed-intent.md](../../docs/spec/signed-intent.md#15-the-signing-tool), SI-43 to SI-55).
+
+- **No text of the server's reaches the terminal but through `text.rs`** (`Row`, `one_line`), and no message of the server's at all: `sign::words` maps known codes to the tool's own words. The scripted screen of the tests fails on any control character.
+- **A new member of `SigningRequest` does not compile until `sign::document` shows it.** Only a `Reviewed`, which was shown to its end, can be signed.
+- **A question goes through `screen::ask` or `ask_hidden`,** which throw away what was typed ahead. Never read standard input directly.
+- `cargo test -p ownrmm-cli --bin ownrmm-cli --locked` runs the tool against a server that lies, and judges what it signed with the check a PC will use. `web/e2e/signing-server.e2e.ts` runs the real program in a real terminal.
 
 ## Testing pitfalls
 

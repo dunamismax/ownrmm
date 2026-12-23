@@ -24,6 +24,7 @@ sha1.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

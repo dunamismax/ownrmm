@@ -489,6 +489,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let alert = format!("{{{}}}", crate::alerts::ALERT_PARAMETER);
         let alert_route = format!("{{{}}}", crate::alert_routes::ROUTE_PARAMETER);
         let rule = format!("{{{}}}", crate::rules::RULE_PARAMETER);
+        let signing = format!("{{{}}}", crate::signing::REQUEST_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -514,7 +515,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&family, "defender")
                     .replace(&alert, fixture_alert.as_str())
                     .replace(&alert_route, fixture_alert_route.as_str())
-                    .replace(&rule, fixture_rule.as_str());
+                    .replace(&rule, fixture_rule.as_str())
+                    .replace(&signing, "00000000-0000-4000-8000-000000000000");
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -544,6 +546,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                 || path.ends_with("/cancel")
                 || path.ends_with("/acknowledge")
                 || path.ends_with("/test")
+                || (path.contains("/signing-requests/") && path.ends_with("/run"))
             {
                 Some(r#"{"unexpected":true}"#)
             } else {
@@ -607,6 +610,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                             if stale
                                 && (row.step_up == StepUp::Always
                                     || (*method == "POST" && path.ends_with("/enrollment-tokens"))
+                                    || (*method == "PUT" && path.ends_with("/signing"))
                                     || (*action == Action::EditGlobalLibraryAndPolicy
                                         && (path == "/api/v1/scripts" || path.starts_with("/api/v1/scripts/")))) =>
                         {
@@ -616,6 +620,11 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                         // a tenant route's gate answers `not_found` (MT-65); a non-tenant route's `404`
                         // comes from its handler.
                         Grant::Yes => {
+                            // A signing request lives in memory, and nobody has one here: its handler says so.
+                            if *method == "GET" && path.contains("/signing-requests/") {
+                                assert_eq!((status, code.as_str()), (404, "not_found"), "{who}");
+                                continue;
+                            }
                             let refused_by_gate = if row.section == Section::Tenant {
                                 GATE_REFUSALS.contains(&code.as_str())
                             } else {
@@ -1227,8 +1236,8 @@ mod integration {
     #[test]
     fn oa_70_oa_87_mt_98_open_routes_allowlist_and_authentication_protocols() {
         ownrmm_db::testing::run(async {
-            // 1. Exact open-route allowlist (MT-98, OA-70, OA-87).
-            const EXPECTED_OPEN: [(Verb, &str); 9] = [
+            // 1. Exact open-route allowlist (MT-98, OA-70, OA-87, MT-164).
+            const EXPECTED_OPEN: [(Verb, &str); 11] = [
                 (Verb::Get, "/healthz"),
                 (Verb::Post, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/passkey/options"),
@@ -1238,6 +1247,9 @@ mod integration {
                 (Verb::Post, "/api/v1/setup/passkey/confirm"),
                 (Verb::Post, "/api/v1/setup/password"),
                 (Verb::Post, "/api/v1/setup/password/confirm"),
+                // The signing tool's two, which its code authenticates (MT-164). `tests/signing.rs` tests them.
+                (Verb::Post, "/api/v1/signing/open"),
+                (Verb::Post, "/api/v1/signing/submit"),
             ];
             let all_routes = operator_routes();
             let actual_open: Vec<(Verb, &str)> =
@@ -2041,7 +2053,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 113] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 119] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2153,6 +2165,12 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/run"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/cancel"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/signing"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/signing"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -4999,6 +5017,22 @@ mod integration {
                 &cast,
                 &admin_account,
                 &mut members,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
+            // =========================================================================
+            // 10. Who may sign, and signing requests (P4.6s, MT-163, MT-164: 6 routes)
+            // =========================================================================
+            Box::pin(walk_signing_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
+                &primary_site,
+                &primary_token_id,
                 &mut audit,
                 &routes,
                 &mut walked_seen,
@@ -8312,6 +8346,138 @@ mod integration {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The six routes of `MT-163` and `MT-164`, each with resources that exist, for every member and proof.
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_signing_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        site: &SiteInfo,
+        token: &Id,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        use super::super::signing::{list_file, signing_device, signing_script};
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let tenant = &cast.tenant_a;
+        let keys = format!("/api/v1/tenants/{tenant}/signing");
+        let requests = format!("/api/v1/tenants/{tenant}/signing-requests");
+        let nobodys = format!("{requests}/00000000-0000-4000-8000-000000000000");
+        let (one, run, cancel) = (
+            "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}",
+            "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/run",
+            "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/cancel",
+        );
+        let mut access_of = |verb: Verb, path: &'static str| -> Access {
+            walked_seen.insert((verb, path));
+            let found = routes.iter().find(|r| r.verb == verb && r.path == path);
+            found.unwrap_or_else(|| panic!("missing route {verb:?} {path}")).access
+        };
+        let device = signing_device(world, admin_account, tenant, &site.id, token, 77).await;
+        let admin_s = world.session(admin_account).await;
+        let version = signing_script(world, &admin_s, tenant, "Walk Signed", json!([])).await;
+        world.database.approve_script_version(&version, &admin_account.id).await;
+        for (method, path) in [
+            ("GET", keys.clone()),
+            ("PUT", keys.clone()),
+            ("POST", requests.clone()),
+            ("GET", nobodys.clone()),
+            ("POST", format!("{nobodys}/run")),
+            ("POST", format!("{nobodys}/cancel")),
+        ] {
+            let body = (method != "GET").then_some("{}");
+            let reply = world.call(method, &path, None, body).await;
+            assert_eq!((reply.status, error_code(&reply).as_str()), (401, "unauthenticated"), "{method} {path}");
+        }
+        audit.sync(world, tenant, admin_account).await;
+
+        // PUT and GET .../signing. Storing always asks for a fresh proof: the condition holds whatever the body says.
+        let put = access_of(Verb::Put, "/api/v1/tenants/{tenant_id}/signing");
+        let get = access_of(Verb::Get, "/api/v1/tenants/{tenant_id}/signing");
+        let mut serial = 1;
+        for m in members.iter_mut() {
+            for proof in all_proofs {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let who = format!("signing {} {proof:?}", m.account.email);
+                let fresh = matches!(proof, Proof::FreshTotp | Proof::FreshPasskey);
+                let expect = match gate_expect(put, m, proof) {
+                    GateExpect::Allow if !fresh => GateExpect::StepUpRequired,
+                    other => other,
+                };
+                let file = list_file(tenant, 1, serial, world.now_ms(), &[(2, "Walk")]);
+                let body = json!({ "file": file, "replace_root": false }).to_string();
+                let r = world.call("PUT", &keys, Some(&s), Some(&body)).await;
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty(), "{who}");
+                match expect {
+                    GateExpect::Allow => {
+                        assert_eq!(r.status, 200, "{who}: {}", r.text());
+                        assert_eq!(actions(&t), ["tenant.signing_update"], "{who}");
+                        assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        serial += 1;
+                    }
+                    other => {
+                        assert_gate_refusal(&r, other, &who);
+                        assert!(t.is_empty(), "{who}");
+                    }
+                }
+                let r = world.call("GET", &keys, Some(&s), None).await;
+                match gate_expect(get, m, proof) {
+                    GateExpect::Allow => assert_eq!(r.status, 200, "{who}: {}", r.text()),
+                    other => assert_gate_refusal(&r, other, &who),
+                }
+            }
+        }
+        assert!(serial > 1, "somebody stored a list");
+
+        // Preparing, looking, running and cancelling. None of them writes an entry, as nothing here is signed.
+        let prepare = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests");
+        let rest = [access_of(Verb::Get, one), access_of(Verb::Post, run), access_of(Verb::Post, cancel)];
+        assert!(rest.iter().all(|access| *access == prepare), "one row of the table for the four");
+        for m in members.iter_mut() {
+            for proof in all_proofs {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let who = format!("signing-requests {} {proof:?}", m.account.email);
+                let body = json!({
+                    "request_id": new_id().expect("id").as_str(), "library": "tenant",
+                    "script_version_id": version.as_str(), "device_ids": [device.as_str()], "parameters": {},
+                    "timeout_s": null, "output_cap_bytes": null, "expires_in_s": null,
+                })
+                .to_string();
+                let r = world.call("POST", &requests, Some(&s), Some(&body)).await;
+                match gate_expect(prepare, m, proof) {
+                    GateExpect::Allow => {
+                        assert_eq!(r.status, 201, "{who}: {}", r.text());
+                        let made: ownrmm_proto::api::CreatedSigningRequest =
+                            serde_json::from_slice(&r.body).expect("a signing request");
+                        let own = format!("{requests}/{}", made.id);
+                        assert_eq!(world.call("GET", &own, Some(&s), None).await.status, 200, "{who}");
+                        let r = world.call("POST", &format!("{own}/run"), Some(&s), Some("{}")).await;
+                        assert_eq!((r.status, error_code(&r).as_str()), (409, "signing_not_signed"), "{who}");
+                        let r = world.call("POST", &format!("{own}/cancel"), Some(&s), Some("{}")).await;
+                        assert_eq!(r.status, 204, "{who}");
+                        assert_eq!(world.call("GET", &own, Some(&s), None).await.status, 404, "{who}");
+                    }
+                    other => {
+                        for (method, path) in [
+                            ("GET", nobodys.clone()),
+                            ("POST", format!("{nobodys}/run")),
+                            ("POST", format!("{nobodys}/cancel")),
+                        ] {
+                            let r = world.call(method, &path, Some(&s), (method != "GET").then_some("{}")).await;
+                            assert_gate_refusal(&r, other, &who);
+                        }
+                        assert_gate_refusal(&r, other, &who);
+                    }
+                }
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty() && t.is_empty(), "{who}");
             }
         }
     }

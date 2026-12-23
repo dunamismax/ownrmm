@@ -21,28 +21,29 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
-    AuditRecord, CancelJobOutcome, EnqueueRequestOutcome, ErrorKind, Hold, JobOutputChunk, JobRecord,
-    JobState as DbJobState, NewJob, Role, ScriptVersionRecord, TenantTx, seal_job_secret_env,
-    secret_env_fits_sealed_bound, worst_case_result_audit_bytes,
+    AuditRecord, CancelJobOutcome, EnqueueRequestOutcome, ErrorKind, Hold, JobOutputChunk, JobRecord, JobSignature,
+    JobSignatures, JobState as DbJobState, LockedRunDevice, NewJob, Role, ScriptVersionRecord, TenantTx,
+    seal_job_secret_env, seal_statement_salt, secret_env_fits_sealed_bound, worst_case_result_audit_bytes,
 };
 use ownrmm_proto::api::{
     CancelJobResponse, CreatedJobs, EmptyRequest, Interpreter, JOB_REQUEST_BYTES, JobInfo, JobOutputPage,
-    JobOutputPiece, JobState, JobSummary, OsFamily, Page, RunAdHocScriptRequest, RunLibraryScriptRequest,
-    SMALL_REQUEST_BYTES, ScriptLibrary, has_case_insensitive_env_collision, interpreter_supports_os,
-    is_reserved_env_name, is_valid_env_name, resolve_library_parameters,
+    JobOutputPiece, JobState, JobSummary, OsFamily, Page, ResolvedParameters, RunAdHocScriptRequest,
+    RunLibraryScriptRequest, SMALL_REQUEST_BYTES, ScriptLibrary, ScriptParameter, has_case_insensitive_env_collision,
+    interpreter_supports_os, is_reserved_env_name, is_valid_env_name, resolve_library_parameters,
 };
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::channel::{Framed, ServerFrame};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, b64_decode, b64_encode, hex_encode, sha256};
+use ownrmm_proto::intent::{AcceptedStatement, Action as SignedAction};
 use ownrmm_proto::job::{FullOffer, JobOffer, JobRef, Reminder, Script};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
 
-use crate::access::Granted;
+use crate::access::{Change, Cleared, Granted};
 use crate::authz::{Action, Condition, Facts};
 use crate::entropy::{new_id, random_bytes};
 use crate::library::parse_stored_parameters;
-use crate::respond::{self, Refusal};
+use crate::respond::{self, Refusal, SigningProblem};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
 
@@ -99,7 +100,7 @@ const fn library_str(library: ScriptLibrary) -> &'static str {
     }
 }
 
-fn job_summary(rec: &JobRecord) -> JobSummary {
+pub(crate) fn job_summary(rec: &JobRecord) -> JobSummary {
     JobSummary {
         id: rec.id.clone(),
         device_id: rec.device.clone(),
@@ -213,7 +214,7 @@ fn verify_job_audit_bounds(
 /// Verifies that the complete wire `FullOffer` (including opened secret values) fits within the configured
 /// agent frame ceiling (PR-70) and passes `FullOffer::validate()`.
 #[allow(clippy::too_many_arguments)]
-fn verify_offer_wire_bounds(
+pub(crate) fn verify_offer_wire_bounds(
     created_ms: u64,
     expires_ms: u64,
     timeout_s: u32,
@@ -378,6 +379,45 @@ pub async fn run_library(
 async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none())?;
     let request: RunLibraryScriptRequest = respond::read_json(request_body, JOB_REQUEST_BYTES).await?;
+    let plan = plan_library_run(state, &cleared, &request, RunSecrets::Given, None).await?;
+    let jobs = queue_library_run(state, plan, &request, None, || ()).await?;
+    Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: request.request_id, jobs }))
+}
+
+/// What a library run says about its secret parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunSecrets {
+    /// Their values are among the request's parameters.
+    Given,
+    /// Their values are typed into the signing tool later, and the request may hold none (`SI-48`).
+    Later,
+}
+
+/// A library run that was judged under its locks, which it still holds, and has made nothing yet.
+pub(crate) struct LibraryPlan {
+    pub(crate) change: Change<TenantTx>,
+    actor: Id,
+    tenant_id: Id,
+    pub(crate) devices: Vec<LockedRunDevice>,
+    pub(crate) version: ScriptVersionRecord,
+    /// The parameters that the version declares.
+    pub(crate) declared: Vec<ScriptParameter>,
+    pub(crate) resolved: ResolvedParameters,
+    pub(crate) timeout_s: u32,
+    pub(crate) output_cap_bytes: u32,
+    pub(crate) expires_ms: u64,
+}
+
+/// Judges a run of a library version under every lock that it needs (`MT-70`, `MT-71`, `MT-95`, `MT-99`). `POST /jobs`,
+/// a signing request that is prepared and one that is run all go through here (`MT-164`). `signed_end_ms` is the end
+/// that was signed, for a run that has its signatures.
+pub(crate) async fn plan_library_run(
+    state: &Shared,
+    cleared: &Cleared,
+    request: &RunLibraryScriptRequest,
+    secrets: RunSecrets,
+    signed_end_ms: Option<u64>,
+) -> Result<LibraryPlan, Refusal> {
     validate_device_ids(&request.device_ids, state.bounds.job_devices_max)?;
     if let Some(timeout_s) = request.timeout_s
         && !(1..=86_400).contains(&timeout_s)
@@ -448,16 +488,26 @@ async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -
     }
 
     let declared = parse_stored_parameters(&version.parameters)?;
-    let resolved = resolve_library_parameters(&declared, &request.parameters, target_includes_windows)
-        .map_err(|_| Refusal::BadRequest)?;
+    let resolved = match secrets {
+        RunSecrets::Given => resolve_library_parameters(&declared, &request.parameters, target_includes_windows),
+        // Without the secret ones a value for one of them is a parameter that nobody declared, and is refused.
+        RunSecrets::Later => {
+            let public: Vec<ScriptParameter> = declared.iter().filter(|param| !param.secret).cloned().collect();
+            resolve_library_parameters(&public, &request.parameters, target_includes_windows)
+        }
+    }
+    .map_err(|_| Refusal::BadRequest)?;
 
     let timeout_s = request.timeout_s.unwrap_or(version.timeout_s);
     let output_cap_bytes = request.output_cap_bytes.unwrap_or(version.output_cap_bytes);
     if !(1..=86_400).contains(&timeout_s) || u64::from(output_cap_bytes) > OUTPUT_CAP_BYTES {
         return Err(Refusal::BadRequest);
     }
-    let expires_ms = now_ms.checked_add(expiry_delta_ms).ok_or(Refusal::BadRequest)?;
-    let fingerprint = fingerprint_library_run(&request, &resolved.public_env, &resolved.secret_env)?;
+    let expires_ms = match signed_end_ms {
+        None => now_ms.checked_add(expiry_delta_ms).ok_or(Refusal::BadRequest)?,
+        Some(end_ms) if end_ms > now_ms => end_ms,
+        Some(_) => return Err(Refusal::Signing(SigningProblem::Stale)),
+    };
 
     // Reject oversized secret payloads (3x canonical escape expansion) with 400 before sealing, and check wire
     // & MT-91 audit bounds once for the batch (every UUID is identically 36 ASCII bytes).
@@ -478,49 +528,104 @@ async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -
         None,
         state.bounds.channel_frame_bytes_to_agent,
     )?;
-
-    let env_audit_val =
-        Value::Object(resolved.public_env.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect());
-    let secret_env_audit_val = Value::Array(resolved.secret_env.iter().cloned().map(Value::Str).collect());
-    let body_sha256_hex = hex_encode(&version.body_sha256);
-    let make_audit = |job_id: Id, device_id: &Id| -> Result<AuditRecord, Refusal> {
-        Ok(AuditRecord {
-            time_ms: now_ms,
-            actor: AuditActor::Operator(actor.clone()),
-            action: "job.create".to_owned(),
-            target: Some(("job".to_owned(), Some(job_id))),
-            detail: BTreeMap::from([
-                ("args".to_owned(), Value::Array(Vec::new())),
-                ("body_sha256".to_owned(), Value::Str(body_sha256_hex.clone())),
-                ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
-                ("env".to_owned(), env_audit_val.clone()),
-                ("expires_ms".to_owned(), Value::Int(i64::try_from(expires_ms).map_err(|_| Refusal::BadRequest)?)),
-                ("interpreter".to_owned(), Value::Str(interpreter_str(version.interpreter).to_owned())),
-                ("library".to_owned(), Value::Str(library_str(request.library).to_owned())),
-                ("output_cap_bytes".to_owned(), Value::Int(i64::from(output_cap_bytes))),
-                ("request_id".to_owned(), Value::Str(request.request_id.as_str().to_owned())),
-                ("script_id".to_owned(), Value::Str(version.script_id.as_str().to_owned())),
-                ("script_version".to_owned(), Value::Int(i64::from(version.version))),
-                ("script_version_id".to_owned(), Value::Str(version.id.as_str().to_owned())),
-                ("secret_env".to_owned(), secret_env_audit_val.clone()),
-                ("timeout_s".to_owned(), Value::Int(i64::from(timeout_s))),
-            ]),
-        })
+    let plan = LibraryPlan {
+        change,
+        actor,
+        tenant_id,
+        devices: locked_devices,
+        version,
+        declared,
+        resolved,
+        timeout_s,
+        output_cap_bytes,
+        expires_ms,
     };
-    let sample_audit = make_audit(Id::from_bytes([0; 16]), &locked_devices[0].id)?;
+    let will_be_signed = secrets == RunSecrets::Later || signed_end_ms.is_some();
+    let signed_by = will_be_signed.then_some("0000000000000000");
+    let sample_audit = plan.audit(request, Id::from_bytes([0; 16]), &plan.devices[0].id, signed_by)?;
     verify_job_audit_bounds(
-        &tenant_id,
-        &locked_devices[0].id,
+        &plan.tenant_id,
+        &plan.devices[0].id,
         &[],
-        &resolved.public_env,
-        &resolved.secret_env,
+        &plan.resolved.public_env,
+        &plan.resolved.secret_env,
         &sample_audit,
     )?;
+    Ok(plan)
+}
+
+impl LibraryPlan {
+    /// The `job.create` entry of one job. `signed_by` is the `key_id` of the key that signed it (`SI-51`, item 3).
+    fn audit(
+        &self,
+        request: &RunLibraryScriptRequest,
+        job_id: Id,
+        device_id: &Id,
+        signed_by: Option<&str>,
+    ) -> Result<AuditRecord, Refusal> {
+        let (version, resolved) = (&self.version, &self.resolved);
+        let env = resolved.public_env.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect();
+        let secret_env = resolved.secret_env.iter().cloned().map(Value::Str).collect();
+        let expires_ms = i64::try_from(self.expires_ms).map_err(|_| Refusal::BadRequest)?;
+        let mut detail = BTreeMap::from([
+            ("args".to_owned(), Value::Array(Vec::new())),
+            ("body_sha256".to_owned(), Value::Str(hex_encode(&version.body_sha256))),
+            ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
+            ("env".to_owned(), Value::Object(env)),
+            ("expires_ms".to_owned(), Value::Int(expires_ms)),
+            ("interpreter".to_owned(), Value::Str(interpreter_str(version.interpreter).to_owned())),
+            ("library".to_owned(), Value::Str(library_str(request.library).to_owned())),
+            ("output_cap_bytes".to_owned(), Value::Int(i64::from(self.output_cap_bytes))),
+            ("request_id".to_owned(), Value::Str(request.request_id.as_str().to_owned())),
+            ("script_id".to_owned(), Value::Str(version.script_id.as_str().to_owned())),
+            ("script_version".to_owned(), Value::Int(i64::from(version.version))),
+            ("script_version_id".to_owned(), Value::Str(version.id.as_str().to_owned())),
+            ("secret_env".to_owned(), Value::Array(secret_env)),
+            ("timeout_s".to_owned(), Value::Int(i64::from(self.timeout_s))),
+        ]);
+        if let Some(key_id) = signed_by {
+            detail.insert("signed_by".to_owned(), Value::Str(key_id.to_owned()));
+        }
+        Ok(AuditRecord {
+            time_ms: self.change.now_ms,
+            actor: AuditActor::Operator(self.actor.clone()),
+            action: "job.create".to_owned(),
+            target: Some(("job".to_owned(), Some(job_id))),
+            detail,
+        })
+    }
+
+    /// The script that a PC would be offered for each of these jobs, secrets included.
+    fn script(&self) -> Script {
+        let mut script = Script::new(self.version.interpreter, self.version.body.clone());
+        script.env.clone_from(&self.resolved.public_env);
+        script.env.extend(self.resolved.secret_values.iter().map(|(name, value)| (name.clone(), value.clone())));
+        script.secret_env.clone_from(&self.resolved.secret_env);
+        script
+    }
+}
+
+/// Makes the jobs of a plan and commits them, or finds the ones that the same request made before (PR-158). With
+/// `signed`, each job takes the identifier that was signed for its device, is compared once more with what was signed
+/// (`MT-164`, item 5), and is stored with its statement. `on_commit` runs in the commit's own step, so it runs whenever
+/// the jobs are made, also for a client that has gone by then.
+pub(crate) async fn queue_library_run(
+    state: &Shared,
+    mut plan: LibraryPlan,
+    request: &RunLibraryScriptRequest,
+    signed: Option<&[AcceptedStatement]>,
+    on_commit: impl FnOnce() + Send + 'static,
+) -> Result<Vec<JobSummary>, Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let stale = Refusal::Signing(SigningProblem::Stale);
+    let fingerprint = fingerprint_library_run(request, &plan.resolved.public_env, &plan.resolved.secret_env)?;
+    let now_ms = plan.change.now_ms;
 
     // Short-circuit PR-158 replay or conflict before cloning bodies or sealing per-device secrets.
-    let existing = change
+    let existing = plan
+        .change
         .tx
-        .find_job_request(&actor, &request.request_id, fingerprint, &request.device_ids)
+        .find_job_request(&plan.actor, &request.request_id, fingerprint, &request.device_ids)
         .await
         .map_err(failed)?;
     let job_ids = match existing {
@@ -528,47 +633,81 @@ async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -
         Some(EnqueueRequestOutcome::Duplicate(ids)) => ids,
         Some(EnqueueRequestOutcome::Created(_)) => return Err(Refusal::Internal),
         None => {
-            let mut new_jobs = Vec::with_capacity(locked_devices.len());
-            let mut audit_records = Vec::with_capacity(locked_devices.len());
-            for dev in &locked_devices {
-                let job_id = new_id().map_err(|_| Refusal::Internal)?;
-                let sealed = if resolved.secret_values.is_empty() {
+            let mut new_jobs = Vec::with_capacity(plan.devices.len());
+            let mut audit_records = Vec::with_capacity(plan.devices.len());
+            let mut signatures = JobSignatures::new();
+            let script = plan.script();
+            // The hash of the script's text is worked out once, for however many devices.
+            let action = match signed.and_then(<[AcceptedStatement]>::first) {
+                None => None,
+                Some(one) => Some(
+                    SignedAction::of(&script, plan.timeout_s, u64::from(plan.output_cap_bytes), one.salt.as_ref())
+                        .map_err(|_| stale)?,
+                ),
+            };
+            for dev in &plan.devices {
+                let accepted = match signed {
+                    None => None,
+                    Some(accepted) => {
+                        Some(accepted.iter().find(|one| one.statement.target.device_id == dev.id).ok_or(stale)?)
+                    }
+                };
+                let job_id = match accepted {
+                    None => new_id().map_err(|_| Refusal::Internal)?,
+                    Some(accepted) => accepted.statement.statement_id.clone(),
+                };
+                let sealed = if plan.resolved.secret_values.is_empty() {
                     None
                 } else {
                     let nonce: [u8; 24] = random_bytes().map_err(|_| Refusal::Internal)?;
                     Some(
-                        seal_job_secret_env(&state.sealing_keys, &job_id, nonce, &resolved.secret_values)
+                        seal_job_secret_env(&state.sealing_keys, &job_id, nonce, &plan.resolved.secret_values)
                             .map_err(|_| Refusal::Internal)?,
                     )
                 };
+                if let (Some(accepted), Some(action)) = (accepted, &action) {
+                    accepted.covers(plan.expires_ms, &script, action).map_err(|_| stale)?;
+                    signatures.insert(job_id.clone(), job_signature(state, &job_id, accepted)?);
+                }
                 let (tenant_script_version, global_script_version) = match request.library {
-                    ScriptLibrary::Tenant => (Some(version.id.clone()), None),
-                    ScriptLibrary::Global => (None, Some(version.id.clone())),
+                    ScriptLibrary::Tenant => (Some(plan.version.id.clone()), None),
+                    ScriptLibrary::Global => (None, Some(plan.version.id.clone())),
                 };
                 new_jobs.push(NewJob {
                     id: job_id.clone(),
                     device: dev.id.clone(),
-                    author: actor.clone(),
+                    author: plan.actor.clone(),
                     tenant_script_version,
                     global_script_version,
-                    interpreter: version.interpreter,
-                    body: version.body.clone(),
+                    interpreter: plan.version.interpreter,
+                    body: plan.version.body.clone(),
                     args: Vec::new(),
-                    env: resolved.public_env.clone(),
+                    env: plan.resolved.public_env.clone(),
                     stdin: None,
-                    secret_env: resolved.secret_env.clone(),
+                    secret_env: plan.resolved.secret_env.clone(),
                     secret_env_sealed: sealed,
-                    timeout_s,
-                    output_cap_bytes,
+                    timeout_s: plan.timeout_s,
+                    output_cap_bytes: plan.output_cap_bytes,
                     created_ms: now_ms,
-                    expires_ms,
+                    expires_ms: plan.expires_ms,
                     request_id: Some(request.request_id.clone()),
                     request_fingerprint: Some(fingerprint),
                 });
-                audit_records.push(make_audit(job_id, &dev.id)?);
+                let signed_by = accepted.map(|accepted| accepted.envelope.key_id.as_str());
+                audit_records.push(plan.audit(request, job_id, &dev.id, signed_by)?);
             }
 
-            let outcome = match change.tx.enqueue_job_request(&actor, &request.request_id, fingerprint, &new_jobs).await
+            let outcome = match plan
+                .change
+                .tx
+                .enqueue_signed_job_request(
+                    &plan.actor,
+                    &request.request_id,
+                    fingerprint,
+                    &new_jobs,
+                    signed.is_some().then_some(&signatures),
+                )
+                .await
             {
                 Ok(outcome) => outcome,
                 Err(error) if matches!(error.kind(), ErrorKind::Invalid | ErrorKind::Check) => {
@@ -581,7 +720,7 @@ async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -
                 EnqueueRequestOutcome::Duplicate(ids) => ids,
                 EnqueueRequestOutcome::Created(ids) => {
                     for record in audit_records {
-                        change.tx.audit(record);
+                        plan.change.tx.audit(record);
                     }
                     ids
                 }
@@ -589,10 +728,22 @@ async fn try_run_library(state: &Shared, granted: Granted, request_body: Body) -
         }
     };
 
-    let records = change.tx.job_records_by_ids(&job_ids).await.map_err(failed)?;
-    change.commit(state).await?;
-    let jobs = records.iter().map(job_summary).collect();
-    Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: request.request_id, jobs }))
+    let records = plan.change.tx.job_records_by_ids(&job_ids).await.map_err(failed)?;
+    plan.change.commit_then(state, on_commit).await?;
+    Ok(records.iter().map(job_summary).collect())
+}
+
+/// What is stored beside a signed job: the statement's envelope, and its salt, sealed (`SI-51`, item 3).
+fn job_signature(state: &Shared, job_id: &Id, accepted: &AcceptedStatement) -> Result<JobSignature, Refusal> {
+    let salt_sealed = match &accepted.salt {
+        None => None,
+        Some(salt) => {
+            let nonce: [u8; 24] = random_bytes().map_err(|_| Refusal::Internal)?;
+            Some(seal_statement_salt(&state.sealing_keys, job_id, nonce, &salt.0.0).map_err(|_| Refusal::Internal)?)
+        }
+    };
+    let statement = serde_json::to_string(&accepted.envelope).map_err(|_| Refusal::Internal)?;
+    Ok(JobSignature { statement, salt_sealed })
 }
 
 /// `POST /api/v1/tenants/{tenant_id}/jobs/ad-hoc`: runs an ad-hoc script on one or more devices of this

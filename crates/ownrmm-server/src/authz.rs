@@ -28,7 +28,8 @@ pub enum Condition {
     CreatesToken,
     /// The change is to a tag and weakens a Defender policy (MT-63).
     TagChangeWeakensDefender,
-    /// The change turns signed-script mode off or technician terminals on (MT-71).
+    /// The change turns signed-script mode off or technician terminals on, or changes the root key or the list of
+    /// keys that may sign (MT-71, MT-163).
     LoosensTenantSetting,
     /// The change is to a global script, or to a global policy in a way that weakens Defender.
     GlobalScriptOrWeakerPolicy,
@@ -60,7 +61,9 @@ impl Condition {
             Self::WeakensDefender => "when it weakens Defender (MT-63)",
             Self::CreatesToken => "to create",
             Self::TagChangeWeakensDefender => "for a tag, when it weakens Defender (MT-63)",
-            Self::LoosensTenantSetting => "when it turns signed-script mode off or technician terminals on (MT-71)",
+            Self::LoosensTenantSetting => {
+                "when it turns signed-script mode off or technician terminals on, or changes who may sign (MT-71)"
+            }
             Self::GlobalScriptOrWeakerPolicy => "for a script (MT-71); for a policy when it weakens Defender (MT-63)",
             Self::ChangesSignIn => "for how operators sign in (MT-71)",
         }

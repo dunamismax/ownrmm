@@ -1,6 +1,6 @@
 [package]
 name = "ownrmm-cli"
-description = "The OwnRMM operator tool: the first operator, account recovery, the audit verifier, backups and restores."
+description = "The OwnRMM operator tool: the first operator, account recovery, the audit verifier, backups and restores, and the tool that signs scripts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,13 @@ publish.workspace = true
 [dependencies]
 ownrmm-proto.workspace = true
 ownrmm-db.workspace = true
+crossterm.workspace = true
 getrandom.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 ownrmm-db = { workspace = true, features = ["test-support"] }

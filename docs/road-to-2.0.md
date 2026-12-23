@@ -281,7 +281,7 @@ Single sign-on was 1.0's until 2026-12-22 (Q-136). Its steps keep their numbers.
   - Spec: TM-17, TM-18, TM-23; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/hardening.md`. Touches: assertion and trusted-key verification.
   - Sessions: (a) the assertion, then (b) validating the command.
   - [ ] A high-risk command carries a WebAuthn assertion made by the operator's own passkey over the command's bytes. The agent checks it against keys it trusts independently of the server. Step-up therefore holds even against a server that has been taken over.
-  - [ ] It adds to `P4.6s`'s signing tool and does not replace it. The page that asks for the passkey comes from the server, so the operator is shown what a taken-over console could still disguise, and a tenant can require the signing tool instead (Q-134).
+  - [ ] It adds to `P4.6s1`'s signing tool and does not replace it. The page that asks for the passkey comes from the server, so the operator is shown what a taken-over console could still disguise, and a tenant can require the signing tool instead (Q-134).
   - [ ] Tests show the challenge is bound to the digest of the canonical command, the origin, the relying party (RP), the nonce, user verification, the expiry and the target. Each case changes one field. A written result shows what a compromised console can still misrepresent.
 
 - [ ] **P15.5 · Uninstall needs a code** · Track P, D, S, A, W · Depends on: P4.4

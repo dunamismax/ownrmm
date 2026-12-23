@@ -75,6 +75,10 @@ chacha20poly1305 = { version = "=0.11.0", default-features = false, features = [
 hmac = "=0.13.0"
 sha1 = { version = "=0.11.0", default-features = false }
 subtle = { version = "=2.6.1", default-features = false }
+# Wipes a signing key's seed and what opens it (P4.6s, SI-43), in ownrmm-db and
+# ownrmm-cli. A plain `fill(0)` just before a value goes is taken out by the
+# compiler. In every tree already, through ed25519-dalek.
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 # A passkey's signature (P1.2n), in ownrmm-db alone and for verification alone:
 # p256 checks ES256 (ECDSA over P-256 with SHA-256) and rsa checks RS256
@@ -99,6 +103,11 @@ rustls = { version = "=0.23.49", default-features = false, features = ["std", "a
 # `ownrmm-agent-core` and `ownrmm-server`. Adds only rustls-pki-types and zero C
 # code. License is CDLA-Permissive-2.0.
 webpki-roots = "=1.0.12"
+# The signing tool's terminal (P4.6s, SI-45 to SI-50), in ownrmm-cli alone: hidden
+# input, throwing away what was typed ahead, and the window's size need the
+# console's own calls, and `unsafe` is forbidden there. Taken without its default
+# features: no colours beyond what `events` brings, no clipboard, no async stream.
+crossterm = { version = "=0.29.0", default-features = false, features = ["events", "windows"] }
 # Windows operating-system bindings for the Windows agent service, ACL/custody
 # verification, DPAPI device-key protection, Session 0 Job Object process/pipe
 # containment, handle/socket inspection, and hardware/OS inventory collection

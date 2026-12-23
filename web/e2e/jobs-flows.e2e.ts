@@ -13,7 +13,8 @@ import type {
 	ScriptInfo,
 	ScriptVersionInfo,
 	SessionInfo,
-	TenantInfo
+	TenantInfo,
+	TenantSigningInfo
 } from '../src/lib/api/types.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
@@ -89,6 +90,17 @@ async function seedSignedIn(page: Page, session: SessionInfo) {
 			status: 200,
 			contentType: 'application/json',
 			body: JSON.stringify(info)
+		});
+	});
+	// No list of signing keys: e2e/signing-flows.e2e.ts covers a tenant that has one.
+	await page.route(`**/api/v1/tenants/${TENANT_A}/signing`, async (route) => {
+		await route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				signed_script_mode: false,
+				key_list: null
+			} satisfies TenantSigningInfo)
 		});
 	});
 }

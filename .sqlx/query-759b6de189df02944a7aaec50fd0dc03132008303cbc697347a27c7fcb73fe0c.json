@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT signed_script_mode, signing_root_key, signing_key_list, signing_list_serial,\n                      round(extract(epoch FROM signing_list_expires_at) * 1000)::bigint AS \"expires_ms\"\n               FROM app.tenant_settings\n               WHERE tenant_id = $1 AND id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "signed_script_mode",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "signed_script_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "signing_root_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "signing_root_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "signing_key_list",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "signing_key_list"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "signing_list_serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "signing_list_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "759b6de189df02944a7aaec50fd0dc03132008303cbc697347a27c7fcb73fe0c"
+}

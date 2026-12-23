@@ -796,6 +796,41 @@ async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) 
         }
     }
 
+    // 5. jobs.statement_salt_sealed, under the version that the job's secrets name.
+    after = None;
+    loop {
+        let rows = sqlx::query!(
+            r#"SELECT id,
+                      statement_salt_sealed AS "statement_salt_sealed!",
+                      secret_key_version AS "secret_key_version!"
+               FROM app.jobs
+               WHERE statement_salt_sealed IS NOT NULL
+                 AND ($1::uuid IS NULL OR id > $1)
+               ORDER BY id
+               LIMIT $2"#,
+            after,
+            PAGE,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(last.id);
+        let count = checked.entry(SealedPlace::JobStatementSalt.column_name()).or_insert(0);
+        for row in rows {
+            *count = count.saturating_add(1);
+            check_sealed_row(
+                keys,
+                SealedPlace::JobStatementSalt,
+                row.id,
+                row.statement_salt_sealed,
+                row.secret_key_version,
+                &mut failures,
+            );
+        }
+    }
+
     Ok(SealedColumnsReport { checked, failures })
 }
 

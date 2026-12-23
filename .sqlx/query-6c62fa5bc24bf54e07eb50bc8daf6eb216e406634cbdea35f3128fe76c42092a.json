@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n               SET statement = $3, statement_salt_sealed = $4\n               WHERE tenant_id = $1 AND id = $2\n                 AND state = 'queued' AND statement IS NULL\n                 AND ($5::integer IS NULL OR secret_key_version = $5)\n                 AND ($4::bytea IS NULL) = (secret_env_sealed IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6c62fa5bc24bf54e07eb50bc8daf6eb216e406634cbdea35f3128fe76c42092a"
+}

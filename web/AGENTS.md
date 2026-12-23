@@ -64,6 +64,7 @@ node site/scripts/smoke.js https://ownrmm.com --public --revision <commit>   # f
 
 ## Testing pitfalls
 
+- **A test process serves the console's origin itself, so it must not block** (`P4.6s1`). `spawnSync` of a program that asks that origin waits until its time is up. `web/e2e/lib/signing-tool.ts` runs the signing tool with `spawn`, in a terminal made by `terminal.py` (Python's standard library; the tool refuses to run without one).
 - **Close sockets and streams in tests.** A WebSocket or event stream left open hangs Chromium and WebKit at teardown.
 - **Assert on browser console errors.** A Content-Security-Policy refusal is only a console message: the page still looks right.
 - **Playwright file arguments come before `--project`.**

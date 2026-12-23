@@ -2430,6 +2430,96 @@ cancel_owed: boolean,
  */
 changed: boolean, };
 
+export type SigningKeyInfo = { 
+/**
+ * The key's short name (`PR-97`): 16 hexadecimal characters.
+ */
+key_id: string, 
+/**
+ * Whose it is, as the root holder wrote it.
+ */
+name: string, };
+
+export type SigningKeyListInfo = { 
+/**
+ * The list's number.
+ */
+serial: number, 
+/**
+ * When the root holder signed it.
+ */
+signed_ms: number, 
+/**
+ * When it ends. After that no script of this tenant can be signed.
+ */
+expires_ms: number, 
+/**
+ * The keys that may sign scripts.
+ */
+keys: Array<SigningKeyInfo>, 
+/**
+ * The list as it was signed, for the root holder's tool (`SI-52`). It holds no trust line.
+ */
+envelope: string, };
+
+export type TenantSigningInfo = { 
+/**
+ * Whether the server records this tenant as being in signed-script mode. It says nothing about any PC.
+ */
+signed_script_mode: boolean, 
+/**
+ * The list, or `null` when the tenant has none.
+ */
+key_list: SigningKeyListInfo | null, };
+
+export type UpdateTenantSigningRequest = { 
+/**
+ * The text of the file that the root holder's tool wrote (`SI-52`).
+ */
+file: string, 
+/**
+ * Whether a list under another root key may take the place of the stored one.
+ */
+replace_root: boolean, };
+
+export type SigningRequestState = "waiting" | "opened" | "signed" | "ran";
+
+export type CreatedSigningRequest = { 
+/**
+ * The request.
+ */
+id: string, 
+/**
+ * The code to type into the signing tool. It is shown once.
+ */
+code: string, 
+/**
+ * When the request and its code end.
+ */
+ends_ms: number, 
+/**
+ * How many devices it is for.
+ */
+devices: number, };
+
+export type SigningRequestInfo = { 
+/**
+ * The request.
+ */
+id: string, 
+/**
+ * What became of it.
+ */
+state: SigningRequestState, 
+/**
+ * When it ends.
+ */
+ends_ms: number, 
+/**
+ * How many devices it is for.
+ */
+devices: number, };
+
 export type JobOutputPiece = { 
 /**
  * Chunk identifier.

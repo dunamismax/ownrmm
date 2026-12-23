@@ -1,0 +1,247 @@
+//! A tenant's root key and key list, and the statement a job was signed with (`docs/spec/multi-tenancy.md`, `MT-163`,
+//! `MT-164`; `docs/spec/signed-intent.md`, `SI-51`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use ownrmm_proto::encoding::Id;
+
+use crate::authority::{Hold, Place};
+use crate::convert;
+use crate::credentials::{CredentialError, Sealed, SealedPlace, SealingKeys};
+use crate::error::{Error, ErrorKind};
+use crate::scope::TenantTx;
+
+/// What the server keeps of who may sign for a tenant (`MT-163`). Every member is public.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantSigning {
+    /// The 32 bytes of the tenant's root public key.
+    pub root_key: [u8; 32],
+    /// The key list's envelope, as text.
+    pub key_list: String,
+    /// The list's serial.
+    pub serial: u64,
+    /// When the list ends.
+    pub expires_ms: u64,
+}
+
+/// The tenant's settings that say who may sign, and whether it is in signed-script mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantSigningSettings {
+    /// `tenant_settings.signed_script_mode`: what the server records, and not a fact about any PC (`SI-38`).
+    pub signed_script_mode: bool,
+    /// The root key and the list, if the tenant has them.
+    pub signing: Option<TenantSigning>,
+}
+
+/// What a job was signed with, stored beside it (`SI-51`, item 3).
+#[derive(Clone, PartialEq, Eq)]
+pub struct JobSignature {
+    /// The statement's envelope, as text.
+    pub statement: String,
+    /// The sealed salt of its secret parameters, when it has any ([`seal_statement_salt`]).
+    pub salt_sealed: Option<Sealed>,
+}
+
+impl fmt::Debug for JobSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobSignature")
+            .field("statement_bytes", &self.statement.len())
+            .field("has_salt", &self.salt_sealed.is_some())
+            .finish()
+    }
+}
+
+/// The signature of each job of one request, by the job's identifier.
+pub type JobSignatures = BTreeMap<Id, JobSignature>;
+
+/// Seals a statement's salt for its job (`SI-18`, `PR-144`).
+///
+/// # Errors
+///
+/// [`CredentialError::Sealed`] when the cipher refuses.
+pub fn seal_statement_salt(
+    keys: &SealingKeys,
+    job_id: &Id,
+    nonce: [u8; 24],
+    salt: &[u8; 32],
+) -> Result<Sealed, CredentialError> {
+    keys.seal(SealedPlace::JobStatementSalt, job_id, nonce, salt)
+}
+
+fn signing_from_row(
+    root_key: Option<Vec<u8>>,
+    key_list: Option<String>,
+    serial: Option<i64>,
+    expires_ms: Option<i64>,
+) -> Result<Option<TenantSigning>, Error> {
+    let (Some(root_key), Some(key_list), Some(serial), Some(expires_ms)) = (root_key, key_list, serial, expires_ms)
+    else {
+        return Ok(None);
+    };
+    let root_key = <[u8; 32]>::try_from(root_key)
+        .map_err(|_| Error::new(ErrorKind::Invalid, "a stored root key is not 32 bytes"))?;
+    Ok(Some(TenantSigning {
+        root_key,
+        key_list,
+        serial: convert::unsigned(serial)?,
+        expires_ms: convert::unsigned(expires_ms)?,
+    }))
+}
+
+impl TenantTx {
+    /// Reads who may sign for this tenant. It takes no lock: whoever changes it holds the tenant's row exclusively
+    /// (`MT-163`), so a transaction that holds that row shared reads what will stay true until it ends.
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-value error.
+    pub async fn tenant_signing(&mut self) -> Result<Option<TenantSigningSettings>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT signed_script_mode, signing_root_key, signing_key_list, signing_list_serial,
+                      round(extract(epoch FROM signing_list_expires_at) * 1000)::bigint AS "expires_ms"
+               FROM app.tenant_settings
+               WHERE tenant_id = $1 AND id = $1"#,
+            self.tenant,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|row| {
+            Ok(TenantSigningSettings {
+                signed_script_mode: row.signed_script_mode,
+                signing: signing_from_row(
+                    row.signing_root_key,
+                    row.signing_key_list,
+                    row.signing_list_serial,
+                    row.expires_ms,
+                )?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Stores a tenant's root key and key list (`MT-163`, item 2). The caller holds the tenant's row exclusively, has
+    /// read [`TenantTx::tenant_signing`] under it, has judged the new list, and writes the audit entry.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] without the tenant's row, [`ErrorKind::Check`] for a value the table refuses, or a
+    /// database error.
+    pub async fn store_tenant_signing(&mut self, signing: &TenantSigning, now_ms: u64) -> Result<(), Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        self.held.take(Place::TenantSettings, self.tenant, Hold::Exclusive)?;
+        sqlx::query!(
+            r#"UPDATE app.tenant_settings
+               SET signing_root_key = $2,
+                   signing_key_list = $3,
+                   signing_list_serial = $4,
+                   signing_list_expires_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond',
+                   updated_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'
+               WHERE tenant_id = $1 AND id = $1"#,
+            self.tenant,
+            &signing.root_key[..],
+            signing.key_list,
+            convert::ms(signing.serial)?,
+            convert::ms(signing.expires_ms)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Puts a signature beside a job that this transaction has just inserted. No lock is noted: nobody can wait for a
+    /// row that is not committed (`MT-95`, "Rows of one kind").
+    pub(crate) async fn store_job_signature(&mut self, job: &Id, signature: &JobSignature) -> Result<(), Error> {
+        let version = signature
+            .salt_sealed
+            .as_ref()
+            .map(|sealed| i32::try_from(sealed.key_version))
+            .transpose()
+            .map_err(|_| Error::new(ErrorKind::Invalid, "a sealing key version is out of range"))?;
+        // The salt is sealed under the version that `secret_key_version` names: one column says it for both.
+        let stored = sqlx::query!(
+            r#"UPDATE app.jobs
+               SET statement = $3, statement_salt_sealed = $4
+               WHERE tenant_id = $1 AND id = $2
+                 AND state = 'queued' AND statement IS NULL
+                 AND ($5::integer IS NULL OR secret_key_version = $5)
+                 AND ($4::bytea IS NULL) = (secret_env_sealed IS NULL)"#,
+            self.tenant,
+            convert::uuid(job)?,
+            signature.statement,
+            signature.salt_sealed.as_ref().map(|sealed| sealed.bytes.as_slice()),
+            version,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        if stored.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::Invalid, "a signature does not go with its job"))
+        }
+    }
+
+    /// The jobs that an operator's request made, in ascending order of device (`PR-158`, `MT-164`, item 5): what
+    /// answers a run whose first answer was lost.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn jobs_of_request(&mut self, author: &Id, request_id: &Id) -> Result<Vec<Id>, Error> {
+        let found = sqlx::query_scalar!(
+            "SELECT id FROM app.jobs
+             WHERE tenant_id = $1 AND author_operator_id = $2 AND request_id = $3
+             ORDER BY device_id, id",
+            self.tenant,
+            convert::uuid(author)?,
+            convert::uuid(request_id)?,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        Ok(found.into_iter().map(convert::id).collect())
+    }
+
+    /// The name and the public key of each of these devices, and the name of its site, in ascending order of
+    /// identifier: what a signing request says about its PCs (`MT-164`, item 2). A device with no name, or none of
+    /// this tenant, is left out.
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-value error.
+    pub async fn signing_devices(&mut self, device_ids: &[Id]) -> Result<Vec<SigningDevice>, Error> {
+        let uuids = device_ids.iter().map(convert::uuid).collect::<Result<Vec<_>, _>>()?;
+        let rows = sqlx::query!(
+            r#"SELECT d.id, d.hostname AS "hostname!", k.public_key, s.name AS site
+               FROM app.devices AS d
+               JOIN app.device_keys AS k ON k.tenant_id = d.tenant_id AND k.device_id = d.id
+               JOIN app.sites AS s ON s.tenant_id = d.tenant_id AND s.id = d.site_id
+               WHERE d.tenant_id = $1 AND d.id = ANY($2) AND d.hostname IS NOT NULL
+               ORDER BY d.id"#,
+            self.tenant,
+            &uuids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let public_key = <[u8; 32]>::try_from(row.public_key)
+                    .map_err(|_| Error::new(ErrorKind::Invalid, "a stored device key is not 32 bytes"))?;
+                Ok(SigningDevice { id: convert::id(row.id), hostname: row.hostname, public_key, site: row.site })
+            })
+            .collect()
+    }
+}
+
+/// What a signing request says about one PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningDevice {
+    /// The device.
+    pub id: Id,
+    /// The name it reported last.
+    pub hostname: String,
+    /// Its public key (`D-11`).
+    pub public_key: [u8; 32],
+    /// Its site's name.
+    pub site: String,
+}

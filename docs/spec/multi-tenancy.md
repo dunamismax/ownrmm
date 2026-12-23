@@ -209,7 +209,7 @@ Each setting's family spec declares which kind it is.
 | Uninstall an agent | yes | yes | no | no | yes |
 | Manage sites, tags, alert routes and backup monitors | yes | yes | no | no | for a tag, when it weakens Defender (MT-63) |
 | Give or remove a tenant role in this tenant | yes | yes | no | no | yes (MT-71) |
-| Change the tenant's settings, signed-script mode included | yes | yes | no | no | when it turns signed-script mode off or technician terminals on (MT-71) |
+| Change the tenant's settings, signed-script mode included | yes | yes | no | no | when it turns signed-script mode off or technician terminals on, or changes who may sign (MT-71) |
 | **On the platform** | | | | | |
 | Create a tenant | yes | no | no | no | |
 | Archive a tenant | yes | no | no | no | yes (MT-71) |
@@ -228,7 +228,7 @@ Each setting's family spec declares which kind it is.
   - Creating, editing or approving a library script, a tenant's or the global one, and creating, editing or deleting a schedule or a triggered remediation. A script written into a library and then run, or set to run later, is an ad-hoc script by another name.
   - Giving a tenant role, creating or changing an operator, and making a `super_admin`. Each can hand an attacker a second way in that outlives the session.
   - Changing how operators sign in (an identity provider's settings, `P5.4`).
-  - Turning signed-script mode off, or technician terminals on, for a tenant.
+  - Turning signed-script mode off, or technician terminals on, for a tenant, and storing its root key or its list of operators' keys (MT-163).
   - Revoking a device, and archiving a tenant. A revoked machine returns only when someone enrolls it again by hand, so a stolen session could otherwise cut a whole tenant off.
   - Changing one's own passkeys, password or TOTP.
 
@@ -325,7 +325,7 @@ Done on 2026-12-10, by the author and by one independent reading that checked ev
     | 5 | A ceremony | nothing | What consumes it (OA-14) |
     | 6 | An operator's passkey rows, then their password row, then their TOTP row | nothing | What changes one, and what judges a code and records its time step |
     | 7 | Any other row of the platform, but for the global library's (place 13): the global policy, a server setting, a record of a view across tenants (MT-94) | nothing | What changes or makes it |
-    | 8 | The tenant's row | Every change inside the tenant, by an operator, a device or a worker: an enrollment, a claim, a grant, a result and the handling of a sweep's pair included | An archive (MT-97), a change that is judged for weakening (MT-63), a change to anyone's role in the tenant, creating, renaming or deleting a site or creating an enrollment token (MT-105), creating or saving a rule (MT-146), and a change of `technician_terminals` or `signed_script_mode` (MT-159) |
+    | 8 | The tenant's row | Every change inside the tenant, by an operator, a device or a worker: an enrollment, a claim, a grant, a result and the handling of a sweep's pair included | An archive (MT-97), a change that is judged for weakening (MT-63), a change to anyone's role in the tenant, creating, renaming or deleting a site or creating an enrollment token (MT-105), creating or saving a rule (MT-146), a change of `technician_terminals` or `signed_script_mode` (MT-159), and storing a tenant's root key and key list (MT-163) |
     | 9 | A role's row in that tenant | The change its operator makes as the actor in that tenant, unless the actor is a `super_admin`, who holds no row (MT-66) | A change to that role |
     | 10 | An enrollment token | nothing | An enrollment (PR-34), a revocation |
     | 11 | A device | nothing | What changes it or serializes its claims (PR-145) |
@@ -2129,3 +2129,36 @@ Paired with [terminal.md](terminal.md) (`RT-n`) and `PR-196` to `PR-199`. `P4.3c
   1. `GET /api/v1/tenants/{tenant_id}/terminal-policy` (`Action::SeeDevices`, no audit entry) returns `{"technician_terminals", "signed_script_mode"}`. The console needs both to say why no terminal is offered. In signed-script mode the switch has no effect, because no terminal opens there at all (Q-133, RT-4).
   2. `PUT` on the same path (`Action::ChangeTenantSettings`) takes `{"technician_terminals": <boolean>}` and nothing else. Turning it **on** is the condition `LoosensTenantSetting` and needs a fresh proof. Turning it off needs none. Which of the two it is, is judged from the stored value under the lock. The transaction takes the tenant's row exclusively (place 8), then the settings' (13), then the chain's head (14).
   3. A request that changes nothing writes nothing (MT-72). Otherwise it appends one entry, `tenant.terminal_policy_update`, with the new value. A change to off ends the technicians' terminals of that tenant in the step that commits it (MT-159, item 9).
+
+## Signing requests · 2026-12-23 (`P4.6s`)
+
+Paired with [signed-intent.md](signed-intent.md#15-the-signing-tool), section 15. The permission table does not change. Everything here is about an honest server: against one that has been taken over, the signature protects and these rules do not.
+
+- **MT-163.** *A tenant's root key and key list (MT-7, MT-46, MT-64, MT-65, MT-71, MT-72, MT-95; SI-11, SI-13, SI-40, SI-52).* `tenant_settings` gains four columns that are all set or all null: `signing_root_key` (32 bytes), `signing_key_list` (the envelope, as text), and that list's `signing_list_serial` and `signing_list_expires_at`. All are public. The two routes have the forms of MT-145 for the errors, the query string and an archived tenant.
+  1. `GET /api/v1/tenants/{tenant_id}/signing` (`Action::SeeDevices`, no audit entry) returns whether the tenant is in signed-script mode, and the list: its serial, when it was signed, when it ends, the name and `key_id` of each key that may sign scripts, and the envelope as text, for the download of SI-52. Without a list it is `null`. **The answer holds no trust line** and no root key: an install takes that line from the tool and never from here (SI-6).
+  2. `PUT` on the same path (`Action::ChangeTenantSettings`) takes `{"file", "replace_root"}`. It establishes `LoosensTenantSetting`, so it always needs a fresh proof. The file must be the form of SI-52, its trust line must name this tenant, its root key must have signed the list, and the list must not have ended or be dated more than 10 minutes ahead. The transaction holds the tenant's row exclusively (place 8) and then the settings' (13).
+  3. A list with the same root needs a higher serial than the stored one. The same list again changes nothing and writes nothing (MT-72). Any other is `409 signing_list_old`. A list under another root is `409 signing_root_differs`, unless the request says `replace_root: true`. That changes what this server stores, and nothing on a PC (SI-7). The console says so before it asks.
+  4. A change appends `tenant.signing_update` with the root key's `key_id`, whether the root was replaced, the serial, the end and the `key_id` of each key. Names are not in it: they are the root holder's text.
+- **MT-164.** *Signing requests (MT-37, MT-64 to MT-67, MT-70 to MT-72, MT-95, MT-99; PR-144, PR-158; SI-45, SI-48, SI-50, SI-51).* A signing request is a run that waits for its signatures. **It lives in the server's memory alone.** Nothing about it is durable before there are jobs, so no table, backup or restore has to know of it. A restart loses it, and the operator prepares it again.
+  1. *The routes of the console*, all under `/api/v1/tenants/{tenant_id}/signing-requests` and behind `Action::RunApprovedScript`:
+
+     | Route | Answer |
+     | --- | --- |
+     | `POST` on the path itself | `201`: the request's identifier, its code, once, and when it ends |
+     | `GET /{request_id}` | `200`: whether it waits, was opened, is signed or has run, and the number of PCs |
+     | `POST /{request_id}/run` | `201`, the jobs, as `POST /jobs` answers |
+     | `POST /{request_id}/cancel` | `204`, or `409 conflict` while it is being run and once it has run |
+
+     A request is a run of a library version. An ad-hoc script has none (Q-150): it is saved in the library first, and runs as a version that is not approved for technicians.
+
+     A request is its operator's: anybody else gets `404`, and so does the operator under another tenant's path. It belongs to the operator and not to one session, so that a session that ends while they read costs nothing but a new sign-in.
+  2. *Preparing* takes the body of `POST /jobs` (MT-70) and judges it in the same way, under the same locks: the role, the proof for a version that is not approved for technicians (MT-71, MT-99), the devices, the version, the parameters and every size. A value for a secret parameter is refused (SI-48), and so is a tenant without a key list that is in force. The transaction changes nothing and is rolled back. What each secret's length could still make too large is judged when it is handed in. What the tool will be shown is fixed now: the text, the parameters with their defaults, the limits, the end, and for each device its `job_id`, key, name and site.
+  3. *The routes of the tool* are `POST /api/v1/signing/open`, which takes the code, and `POST /api/v1/signing/submit`, which takes the code, the signatures, the salts and the secrets. They are open: the code is their authentication. Both take the operator origin in `Origin`, as every change does (TM-27). Requests are limited to 20 in 5 minutes for each client address, before the body is read. A code that is unknown, used or over is `404 not_found`, always the same. So is one whose operator is disabled, or may no longer run a script in this tenant: that is looked up each time, and nothing is changed. Neither route takes a turn or a lock, writes anything durable or starts anything.
+  4. *Handing in* carries the code, the request's identifier, the signing key's `key_id`, `signed_ms`, one signature and, with a secret, one salt for each device, and the secrets. The signatures must be one for each device, by a key that the stored list names for scripts, and each must fit the statement that the server makes from the request itself. The secrets must be what the version declares, and fit the sizes of PR-70 and PR-144. Otherwise nothing is kept, the request still waits, and the answer says what is wrong: `signing_key_unknown`, `signing_mismatch`, `signing_clock` or `signing_secret`. Signatures that were accepted are not replaced. The same ones again are accepted again, so a tool that lost the answer can ask once more.
+  5. *Running* is a run (MT-70, MT-95, MT-99, PR-158) with the request's identifier as its `request_id`. The operator's session is judged as for any run, again under the locks, and so are the version's approval, the devices and the sizes. Beside that: the signing key is on the list that is stored now; each device still has the name that was signed; and what would be sent is what was signed, member for member (SI-30, row 16). If not, it is `409 signing_stale`, and the operator prepares it again. The jobs, their statements, their salts and the audit entries are one transaction. A missing or stale proof is `403` as everywhere, and the request stays: the console asks for the proof and runs it again. Running a second time returns the same jobs. A run is found and counted in one step, so a cancel comes before both or is refused. Once somebody has asked to cancel, the console starts nothing by itself, also when the cancel failed. **So does running one that the server has forgotten:** it looks in `jobs` for this operator's `request_id` before it answers `404`, so that an answer lost to a restart never makes anybody sign twice.
+  6. *Bounds.* 30 minutes for each request; 4 for each operator, where a new one takes the place of the oldest; 64 on the server, where one more is `503`. A body of at most 512 KiB on the three routes that take a run or signatures. The secrets of a request are wiped when its jobs are stored, when it is cancelled, and by a timer when it ends. They are never logged and never in an answer.
+  7. *The job.* `jobs` gains `statement` (the envelope as text, at most 48 KiB) and `statement_salt_sealed` (sealed for this column and this job, under `secret_key_version`). A salt needs a statement and sealed secrets beside it. A trigger clears the salt whenever the secrets are cleared, and the statement when the job reaches a final state (SI-51). Neither is in any answer.
+
+### Independent reading · 2026-12-23 (`P4.6s`)
+
+See [signed-intent.md](signed-intent.md#16-independent-reading-of-the-tool), section 16, for both specs.

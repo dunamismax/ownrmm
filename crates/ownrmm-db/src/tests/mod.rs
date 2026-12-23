@@ -25,6 +25,7 @@ mod queue;
 mod recovery;
 mod remote_access;
 mod rules;
+mod signing;
 mod uninstall;
 mod upgrade;
 mod withdrawal;

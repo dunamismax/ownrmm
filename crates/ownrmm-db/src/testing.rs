@@ -156,6 +156,17 @@ pub struct AlertStateRow {
     pub has_lease: bool,
 }
 
+/// See [`TestDatabase::hold_audit_entries`].
+#[derive(Debug)]
+pub struct HeldEntries(PgConnection);
+
+impl HeldEntries {
+    /// Lets the entries be written again.
+    pub async fn give_back(self) {
+        let _ = self.0.close().await;
+    }
+}
+
 impl TestDatabase {
     /// Makes a database for one test. `None` means the test must return at once without asserting anything:
     /// [`URL_VARIABLE`] is not set, and a line on standard error says so.
@@ -719,6 +730,41 @@ impl TestDatabase {
         }
     }
 
+    /// Gives a device another name, as a PC that was renamed reports it (`MT-164`, item 5).
+    ///
+    /// # Panics
+    ///
+    /// If the update fails.
+    pub async fn rename_device(&self, device: &ownrmm_proto::encoding::Id, name: &str) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let result = sqlx::query("UPDATE app.devices SET hostname = $2 WHERE id = $1::text::uuid")
+            .bind(device.as_str())
+            .bind(name)
+            .execute(&mut connection)
+            .await;
+        let _ = connection.close().await;
+        match result {
+            Ok(done) => assert_eq!(done.rows_affected(), 1),
+            Err(error) => panic!("renaming a device failed: {}", crate::Error::from(error)),
+        }
+    }
+
+    /// Lets no audit entry be written until the hold is given back. The entries are the first thing a commit writes, so
+    /// a change that has taken every lock then waits inside its commit.
+    ///
+    /// # Panics
+    ///
+    /// If the table cannot be locked.
+    pub async fn hold_audit_entries(&self) -> HeldEntries {
+        let mut connection = self.connect_as_superuser(true).await;
+        for statement in ["BEGIN", "LOCK TABLE app.audit_events IN SHARE MODE"] {
+            if let Err(error) = sqlx::query(statement).execute(&mut connection).await {
+                panic!("holding the audit entries failed: {}", crate::Error::from(error));
+            }
+        }
+        HeldEntries(connection)
+    }
+
     /// Moves a job's `expires_at` backward in PostgreSQL so `app.x_due_job_expiry` sees it immediately
     /// against PostgreSQL's own `now()` (`MT-93`, `PR-84`, `PR-146`). Test-only helper.
     ///
@@ -840,6 +886,7 @@ impl TestDatabase {
                     OR position(lower($1) in lower(env::text)) > 0
                     OR position(lower($1) in lower(array_to_string(secret_env, ','))) > 0
                     OR position(lower($1) in lower(coalesce(refusal_reason, ''))) > 0
+                    OR position(lower($1) in lower(coalesce(statement, ''))) > 0
                     OR position(lower($1) in lower(encode(body_sha256, 'hex'))) > 0
                     OR position(lower($1) in lower(coalesce(encode(request_fingerprint, 'hex'), ''))) > 0
                     OR position(lower($1) in lower(coalesce(encode(output_sha256, 'hex'), ''))) > 0

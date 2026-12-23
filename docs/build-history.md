@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.6s1`)
+
+- [x] **P4.6s1 · The signing tool, from the console to the job** · Track P, D, S, W · Depends on: P4.6a
+  - Spec: [signed-intent.md](spec/signed-intent.md), section 15 (SI-43 to SI-55); MT-163, MT-164.
+  - [x] The operator prepares a script and its targets in the console. The tool on their own PC fetches the request, shows the whole script, the parameters, the limits, the end date and the targets, and signs only what it showed. It makes the operator's key and the tenant root key on that PC, and never sends either.
+  - [x] The tool believes nothing the server says about what it is signing. The spec states how it knows which PC a name stands for (SI-15, SI-31, SI-49). A server that shows one script and sends another, swaps a target, hides a parameter or adds a PC is caught by the tool or refused by the check that the agent will run. Each case is a test.
+  - [x] Text from the server cannot draw over what the tool shows.
+  - [x] It runs on Windows 10 with nothing else installed.
+  - [x] The guide says how to back up a key, add a second operator, replace a lost key, and what can no longer be done when the tenant root key is lost.
+  - Evidence: `web/e2e/signing-server.e2e.ts` goes from the first key to the script's output with the real console, server, database and `ownrmm-cli` in a terminal, in all five browser projects. The tool's 54 tests put it against a server that lies and judge what it signed with `check_script`; with the final code they also pass natively on Windows 10 Pro 22H2 (10.0.19045), where Ctrl-C stopped the final tool while it sealed a key. The whole path was run once with the tool on that VM, before the corrections of the last reading. The release build is 7.2 MB and imports no C runtime DLL, and the VM has none. Server 407 tests, database 220, proto and policy 298, from a clean export of this commit; the whole browser suite with a real server in all five projects, 460 passed, 5 skipped; clippy clean for macOS and, cross-compiled, for Windows; the fuzzer made 92,461 runs with no finding. The agent's side is the pure check of `P4.6a`: no agent runs it yet.
+  - Three readers (Q-87): 23 faults in the rules, 16 in the code, and 12 in the corrections to the code, all corrected (section 16 of the spec). The last three corrections were read by nobody but their author.
+  - Two cold trials of the guide by fresh agents with no other source. The first stopped at the upload, which nobody was there to approve, and found eleven unclear places. The second, with the owner approving the upload, went from the first key to the result of a signed script in the console, added a second operator, and left and resumed the tool. Its scripted times (141 s to set up, 173 s to the first result) say nothing about a person. The unclear places of both are corrected, but for two: a job's page does not say that its run was signed (a note under `P4.6`), and a cancelled request goes back to the form without a word. Not tried by it: secret parameters, a script of several pages, and starting a new list from the console's download. `P4.6s2` still asks for a person.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P3.1`)
+
+**2026-12-23 · Track A · Closed `P3.1 · The Windows Update Agent driver`.**
+
+- Agents now report what they did not install: an update that vanishes from the offer is looked for among what is installed, and becomes an outcome `observed`. This is in every build, shipped ones too. Installing is still only in lab builds.
+- A fresh reader checked the last corrections of `P3.1c` and found 3 major and 6 minor faults; a second one read the answers and found 2 major and 6 minor. All are corrected, in the code or in the rules, with a test for each fault in the code. The last corrections were read by nobody but their author.
+- No search is final now before the agent has been awake for 30 minutes after a boot. In the lab Windows 10 had no mark of a restart any more 15 seconds after a boot, and a second later it restarted by itself to take the update back.
+- Proven on real machines: an ordinary restart and a power cut in the middle of an install on Windows 10 and 11, a rollback by Windows itself on both, and updates installed by somebody else on Windows 10 and Server 2019. The lab builds waited 2 minutes instead of 30; the full time ran only in the simulator ([the lab matrix](windows-lab-matrix.md), section 10).
+- Not deployed (`Deploy: N/A`): no server code changed. **Next:** `P4.6a` or `P3.2a` (both Track P), and `P4.4a` or `P4.3b` (both Track A).
+
 ## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.4a`)
 
 - [x] **P4.4a · Prove protected provisioning** · Track A, O · Depends on: P1.6 (open, waived by Q-114), P2.6f (closed)

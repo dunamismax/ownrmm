@@ -36,6 +36,7 @@ import type {
 	SoftwareSearchHit,
 	TagInfo,
 	TenantInfo,
+	TenantSigningInfo,
 	TenantSummary
 } from '../src/lib/api/types.ts';
 import { ASR_RULES } from '../src/lib/console/policy.ts';
@@ -530,6 +531,22 @@ async function mountConsoleFixtures(page: Page) {
 		created_by: ADMIN_SESSION.operator.id,
 		created_ms: COLLECTED_MS
 	};
+	await page.route(`**/api/v1/tenants/${TENANT_A}/signing`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				signed_script_mode: false,
+				key_list: {
+					serial: 5,
+					signed_ms: COLLECTED_MS,
+					expires_ms: Date.now() + 180 * 24 * 60 * 60 * 1000,
+					keys: [{ key_id: '0123456789abcdef', name: 'Ada Admin' }],
+					envelope: '{"purpose":"ownrmm.v1.operator-keys"}'
+				}
+			} satisfies TenantSigningInfo)
+		})
+	);
 	await page.route(`**/api/v1/tenants/${TENANT_A}/scripts`, (route) =>
 		route.fulfill({
 			status: 200,

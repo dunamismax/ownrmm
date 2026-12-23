@@ -24,6 +24,7 @@ import type {
 	CreatedJobs,
 	CreatedOperator,
 	CreatedScript,
+	CreatedSigningRequest,
 	CreateEnrollmentTokenRequest,
 	CreateOperatorRequest,
 	CreatePolicyRequest,
@@ -94,12 +95,14 @@ import type {
 	SignInRequest,
 	SiteInfo,
 	SiteOfflineMembersPage,
+	SigningRequestInfo,
 	SoftwareSearchHit,
 	StepUpRequest,
 	TagInfo,
 	TagUpdateResponse,
 	TenantInfo,
 	TenantRemoteAccessPolicyResponse,
+	TenantSigningInfo,
 	TenantSummary,
 	TestAlertRouteResponse,
 	UninstallSource,
@@ -108,7 +111,8 @@ import type {
 	UpdateGlobalPolicyRequest,
 	UpdatePolicyRequest,
 	UpdateTagRequest,
-	UpdateTenantRemoteAccessPolicyRequest
+	UpdateTenantRemoteAccessPolicyRequest,
+	UpdateTenantSigningRequest
 } from '#lib/api/types.ts';
 
 /**
@@ -2006,6 +2010,83 @@ export class ApiClient {
 			actionLabel: 'update the tenant remote-access policy',
 			submissionKey: `update-remote-access-policy:${tenantId}`,
 			tenantScoped: true
+		});
+	}
+
+	/** Who may sign scripts for a tenant (MT-163). */
+	getTenantSigning(tenantId: string): Promise<TenantSigningInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signing`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	updateTenantSigning(
+		tenantId: string,
+		body: UpdateTenantSigningRequest
+	): Promise<TenantSigningInfo> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signing`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'store the list of signing keys',
+			submissionKey: `update-signing:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Prepares a library run for the signing tool (MT-164). It starts nothing. */
+	createSigningRequest(
+		tenantId: string,
+		body: RunLibraryScriptRequest
+	): Promise<CreatedSigningRequest> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signing-requests`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'prepare this script for signing',
+			submissionKey: `create-signing-request:${body.request_id}`,
+			tenantScoped: true
+		});
+	}
+
+	getSigningRequest(tenantId: string, requestId: string): Promise<SigningRequestInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signing-requests/${encodeURIComponent(requestId)}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	runSigningRequest(tenantId: string, requestId: string): Promise<CreatedJobs> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signing-requests/${encodeURIComponent(requestId)}/run`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'start this signed script',
+			submissionKey: `run-signing-request:${requestId}`,
+			tenantScoped: true
+		});
+	}
+
+	cancelSigningRequest(tenantId: string, requestId: string): Promise<void> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signing-requests/${encodeURIComponent(requestId)}/cancel`,
+			body: {},
+			authenticated: true,
+			submissionKey: `cancel-signing-request:${requestId}`,
+			tenantScoped: true,
+			expectEmpty: true
 		});
 	}
 }

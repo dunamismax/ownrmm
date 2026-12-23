@@ -1,0 +1,394 @@
+//! What the tool keeps on the operator's PC: the key, the tenants it knows, and what it signed (`SI-43`, `SI-44`,
+//! `SI-49`, item 5).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use ownrmm_db::credentials::{KeyFile, KeyFileKind};
+use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex};
+use ownrmm_proto::intent::{SigningRequest, SigningTarget, TrustAnchor};
+use ownrmm_proto::json;
+use serde::{Deserialize, Serialize};
+
+/// The most a file of the tool's own may hold: more than the bounds below ever come to.
+const FILE_BYTES: usize = 64 * 1024 * 1024;
+/// The names that are remembered. The oldest go first.
+const NAMES: usize = 10_000;
+/// The PCs of the acts that are remembered, all together. The oldest acts go first.
+const SIGNED_PCS: usize = 10_000;
+
+/// Something about the tool's own files that stops it, in words for whoever sits there.
+pub type Problem = String;
+
+/// A tenant that the operator entered (`SI-44`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownTenant {
+    /// The operator's own name for it.
+    pub name: String,
+    /// The server's address: `https://rmm.example.org`.
+    pub server: String,
+    /// The trust line, from whoever holds the root key.
+    pub trust: String,
+    /// Certificates to trust beside the public ones, as PEM text, for a server with a certificate of its own maker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<String>,
+}
+
+impl KnownTenant {
+    /// What the trust line says. It was checked when it was entered.
+    pub fn anchor(&self) -> Option<TrustAnchor> {
+        TrustAnchor::parse(&self.trust).ok()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantsFile {
+    format: u32,
+    tenants: Vec<KnownTenant>,
+}
+
+/// One PC of something that was signed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedPc {
+    job_id: Id,
+    device_id: Id,
+    device_key: FixedBytes<32>,
+    hostname: String,
+}
+
+/// One act of signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedAct {
+    tenant_id: Id,
+    signed_ms: u64,
+    expires_ms: u64,
+    /// A hash of what runs, without the secrets.
+    runs: Sha256Hex,
+    pcs: Vec<SignedPc>,
+}
+
+/// Which PC a name was, the last time something was signed for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeenName {
+    tenant_id: Id,
+    hostname: String,
+    device_key: FixedBytes<32>,
+    signed_ms: u64,
+}
+
+/// What the tool remembers of what it signed. It holds no script and no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    format: u32,
+    acts: Vec<SignedAct>,
+    names: Vec<SeenName>,
+}
+
+/// What the record says about a request that is about to be shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Remembered {
+    /// How many of its PCs can still run the same thing from an earlier signature, and when the last of those ends.
+    pub still_good: Option<(usize, u64)>,
+    /// The names that were another PC the last time, and when that was.
+    pub other_pc: Vec<(String, u64)>,
+}
+
+impl Default for Record {
+    fn default() -> Self {
+        Self { format: 1, acts: Vec::new(), names: Vec::new() }
+    }
+}
+
+/// What a request runs, as one hash: the script and what it is given, but not the secrets, the PCs, the end or the two
+/// limits. A server that asks for the same script again with a limit changed by one does not make it another one.
+fn runs(request: &SigningRequest) -> Sha256Hex {
+    let SigningRequest { interpreter, body, args, env, stdin, .. } = request;
+    let all = (interpreter, body, args, env, stdin);
+    Sha256Hex::of(&serde_json::to_vec(&all).unwrap_or_default())
+}
+
+impl Record {
+    /// What there is to warn of (`SI-49`, item 5).
+    pub fn about(&self, request: &SigningRequest, now_ms: u64) -> Remembered {
+        let runs = runs(request);
+        let mut good = std::collections::BTreeSet::new();
+        let mut last_end = 0;
+        for act in &self.acts {
+            if act.tenant_id == request.tenant_id && act.runs == runs && act.expires_ms > now_ms {
+                for pc in &act.pcs {
+                    // The same job once more, after a lost answer, is no second run: a PC uses up its identifier
+                    // (`SI-26`). It remembers that until the end it saw, so with another end it is another run.
+                    let same_job =
+                        |target: &SigningTarget| target.job_id == pc.job_id && act.expires_ms == request.expires_ms;
+                    if request
+                        .targets
+                        .iter()
+                        .any(|target| target.target.device_key == pc.device_key && !same_job(target))
+                    {
+                        good.insert(pc.device_key.0);
+                        last_end = last_end.max(act.expires_ms);
+                    }
+                }
+            }
+        }
+        let mut other_pc = Vec::new();
+        for target in &request.targets {
+            // One request can hold two PCs with one name: each of them is known by it afterwards.
+            let mut known = self.names.iter().filter(|seen| {
+                seen.tenant_id == request.tenant_id && same_name(&seen.hostname, &target.target.hostname)
+            });
+            if let Some(first) = known.clone().next()
+                && !known.any(|seen| seen.device_key == target.target.device_key)
+            {
+                other_pc.push((target.target.hostname.clone(), first.signed_ms));
+            }
+        }
+        Remembered { still_good: (!good.is_empty()).then_some((good.len(), last_end)), other_pc }
+    }
+
+    /// How many names and how many signed PCs it holds.
+    #[cfg(test)]
+    pub fn counts(&self) -> (usize, usize) {
+        (self.names.len(), self.acts.iter().map(|act| act.pcs.len()).sum())
+    }
+
+    /// Adds an act, and forgets what is over.
+    pub fn add(&mut self, request: &SigningRequest, signed_ms: u64) {
+        self.acts.retain(|act| act.expires_ms > signed_ms);
+        let again: std::collections::BTreeSet<String> =
+            request.targets.iter().map(|one| one.target.hostname.to_lowercase()).collect();
+        self.names.retain(|seen| seen.tenant_id != request.tenant_id || !again.contains(&seen.hostname.to_lowercase()));
+        let mut pcs = Vec::with_capacity(request.targets.len());
+        for one in &request.targets {
+            let target = &one.target;
+            self.names.push(SeenName {
+                tenant_id: request.tenant_id.clone(),
+                hostname: target.hostname.clone(),
+                device_key: target.device_key,
+                signed_ms,
+            });
+            pcs.push(SignedPc {
+                job_id: one.job_id.clone(),
+                device_id: target.device_id.clone(),
+                device_key: target.device_key,
+                hostname: target.hostname.clone(),
+            });
+        }
+        let over = self.names.len().saturating_sub(NAMES);
+        self.names.drain(..over);
+        self.acts.push(SignedAct {
+            tenant_id: request.tenant_id.clone(),
+            signed_ms,
+            expires_ms: request.expires_ms,
+            runs: runs(request),
+            pcs,
+        });
+        while self.acts.len() > 1 && self.acts.iter().map(|act| act.pcs.len()).sum::<usize>() > SIGNED_PCS {
+            self.acts.remove(0);
+        }
+    }
+}
+
+/// Whether two names are one to Windows, and to a person: without regard to case.
+fn same_name(one: &str, other: &str) -> bool {
+    one.to_lowercase() == other.to_lowercase()
+}
+
+/// The tool's folder.
+#[derive(Debug, Clone)]
+pub struct Home(PathBuf);
+
+/// Where the account's own files of this tool belong, or `None` when the system does not say.
+fn default_folder() -> Option<PathBuf> {
+    let from = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        // `LOCALAPPDATA` and not `APPDATA`: the latter can be copied to a file server.
+        from("LOCALAPPDATA").map(|folder| folder.join("OwnRMM").join("signing"))
+    } else {
+        from("XDG_CONFIG_HOME")
+            .or_else(|| from("HOME").map(|home| home.join(".config")))
+            .map(|folder| folder.join("ownrmm").join("signing"))
+    }
+}
+
+impl Home {
+    /// The folder of the account that runs the tool.
+    pub fn of_account() -> Option<Self> {
+        default_folder().map(Self)
+    }
+
+    #[cfg(test)]
+    pub fn at(folder: PathBuf) -> Self {
+        Self(folder)
+    }
+
+    /// The operator's key file.
+    pub fn key_path(&self) -> PathBuf {
+        self.0.join("operator-key.json")
+    }
+
+    fn tenants_path(&self) -> PathBuf {
+        self.0.join("tenants.json")
+    }
+
+    fn record_path(&self) -> PathBuf {
+        self.0.join("signed.json")
+    }
+
+    /// Writes a whole record.
+    fn store_record(&self, record: &Record) -> Result<(), Problem> {
+        let text = serde_json::to_string(record).map_err(|_| "The record cannot be written.")?;
+        replace(&self.record_path(), &text)
+    }
+
+    #[cfg(test)]
+    pub fn put_record(&self, record: &Record) -> Result<(), Problem> {
+        self.make().and_then(|()| self.store_record(record))
+    }
+
+    /// Makes the folder, for this account alone.
+    pub fn make(&self) -> Result<(), Problem> {
+        make_folder(&self.0)
+    }
+
+    /// The operator's key, or words for why there is none.
+    pub fn operator_key(&self) -> Result<KeyFile, Problem> {
+        let path = self.key_path();
+        let text =
+            read(&path)?.ok_or("There is no signing key on this PC yet. Make one with: ownrmm-cli signing new-key")?;
+        let file = KeyFile::parse(&text).map_err(|_| format!("{} is not a key file.", path.display()))?;
+        if *file.kind() == KeyFileKind::Operator {
+            Ok(file)
+        } else {
+            Err(format!("{} holds a root key and not an operator's key.", path.display()))
+        }
+    }
+
+    /// The tenants the operator entered.
+    pub fn tenants(&self) -> Result<Vec<KnownTenant>, Problem> {
+        let path = self.tenants_path();
+        let Some(text) = read(&path)? else { return Ok(Vec::new()) };
+        let file: TenantsFile = json::decode(text.trim_ascii().as_bytes(), FILE_BYTES)
+            .map_err(|_| format!("{} cannot be read. Enter the tenants again.", path.display()))?;
+        if file.format != 1 || file.tenants.iter().any(|tenant| tenant.anchor().is_none()) {
+            return Err(format!("{} cannot be read by this version of the tool.", path.display()));
+        }
+        Ok(file.tenants)
+    }
+
+    /// Stores the tenants.
+    pub fn store_tenants(&self, tenants: Vec<KnownTenant>) -> Result<(), Problem> {
+        self.make()?;
+        let text = serde_json::to_string_pretty(&TenantsFile { format: 1, tenants })
+            .map_err(|_| "The tenants cannot be written.")?;
+        replace(&self.tenants_path(), &text)
+    }
+
+    /// What was signed. `Ok(None)` when there is no record yet, and an error when there is one that cannot be read.
+    pub fn record(&self) -> Result<Option<Record>, Problem> {
+        let path = self.record_path();
+        let Some(text) = read(&path)? else { return Ok(None) };
+        json::decode::<Record>(text.trim_ascii().as_bytes(), FILE_BYTES)
+            .ok()
+            .filter(|record| record.format == 1)
+            .map(Some)
+            .ok_or_else(|| format!("{} cannot be read.", path.display()))
+    }
+
+    /// Adds a request to what was signed. A record that cannot be read is put aside and never written over: it may
+    /// hold what somebody needs to take a statement back (`SI-53`).
+    pub fn remember(&self, request: &SigningRequest, signed_ms: u64) -> Result<(), Problem> {
+        self.make()?;
+        let path = self.record_path();
+        let mut record = match self.record() {
+            Ok(record) => record.unwrap_or_default(),
+            Err(_) => {
+                let aside = self.0.join(format!("signed-unreadable-{signed_ms}.json"));
+                fs::rename(&path, &aside)
+                    .map_err(|error| format!("{} cannot be put aside: {}.", path.display(), error.kind()))?;
+                Record::default()
+            }
+        };
+        record.add(request, signed_ms);
+        self.store_record(&record)
+    }
+}
+
+/// Makes a folder that this account alone can open. On Windows the account's own folders are that already.
+pub fn make_folder(folder: &Path) -> Result<(), Problem> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(folder).map_err(|error| format!("{} cannot be made: {}.", folder.display(), error.kind()))
+}
+
+/// Reads one of the tool's files, or `None` when it is not there.
+pub fn read(path: &Path) -> Result<Option<String>, Problem> {
+    let too_large = fs::metadata(path).is_ok_and(|meta| meta.len() > FILE_BYTES as u64);
+    if too_large {
+        return Err(format!("{} is too large to be one of this tool's files.", path.display()));
+    }
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{} cannot be read: {}.", path.display(), error.kind())),
+    }
+}
+
+/// Writes a file that must not be there yet (`SI-43`, item 5).
+pub fn create(path: &Path, text: &str) -> Result<(), Problem> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            format!("{} is there already, and this tool never writes over it.", path.display())
+        }
+        kind => format!("{} cannot be written: {kind}.", path.display()),
+    })?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("{} cannot be written: {}.", path.display(), error.kind()))
+}
+
+/// Puts a text in the place of a file, whole or not at all.
+pub fn replace(path: &Path, text: &str) -> Result<(), Problem> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".new");
+    let beside = PathBuf::from(beside);
+    match fs::remove_file(&beside) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{} is in the way: {}.", beside.display(), error.kind()));
+        }
+        _ => {}
+    }
+    create(&beside, text)?;
+    fs::rename(&beside, path).map_err(|error| format!("{} cannot be written: {}.", path.display(), error.kind()))
+}
+
+/// Groups the PCs of a request by name, to find the names that occur more than once.
+pub fn repeated_names(request: &SigningRequest) -> Vec<String> {
+    let mut count = BTreeMap::new();
+    for target in &request.targets {
+        // Windows compares names without regard to case, and so does a person.
+        *count.entry(target.target.hostname.to_lowercase()).or_insert(0_usize) += 1;
+    }
+    count.into_iter().filter(|(_, count)| *count > 1).map(|(name, _)| name).collect()
+}

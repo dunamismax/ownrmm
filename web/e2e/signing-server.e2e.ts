@@ -1,0 +1,207 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, test } from '@playwright/test';
+import { SigningTool } from './lib/signing-tool.ts';
+import { SimulatedAgent } from './lib/sim-agent.ts';
+import {
+	NO_STACK,
+	SERVER_TAG,
+	STACK,
+	startIsolatedStack,
+	type IsolatedStack
+} from './lib/stack.ts';
+import { watch } from './lib/watch.ts';
+
+// A script from the console through the real signing tool to a PC and back (P4.6s; SI-43 to SI-52, MT-163,
+// MT-164): the console, ownrmm-server, PostgreSQL and `ownrmm-cli` in a terminal, over TLS.
+
+const PASSPHRASE = 'four random words here';
+const ROOT_PASSPHRASE = 'another four random words';
+
+test.describe('signing a script against a real server', { tag: SERVER_TAG }, () => {
+	test.skip(!STACK, NO_STACK);
+
+	let stack: IsolatedStack | undefined;
+	let folder = '';
+
+	test.beforeAll(async () => {
+		if (!STACK) return;
+		stack = await startIsolatedStack();
+		folder = mkdtempSync(join(tmpdir(), 'ownrmm-signing-e2e-'));
+	});
+
+	test.afterAll(async () => {
+		await stack?.stop();
+		stack = undefined;
+		if (folder !== '') rmSync(folder, { recursive: true, force: true });
+	});
+
+	test('from the first key to the result: keys, list, code, signature, job', async ({
+		browser
+	}) => {
+		test.setTimeout(240_000);
+		if (!stack) throw new Error('isolated stack not started');
+		const tool = new SigningTool(join(folder, 'home'));
+		const context = await browser.newContext({ ignoreHTTPSErrors: true });
+		const agent = new SimulatedAgent(stack, { hostname: 'RECEPTION-1' });
+		try {
+			const page = await context.newPage();
+			const seen = watch(page);
+			await page.goto(stack.origin, { waitUntil: 'networkidle' });
+			await page.getByLabel('Email address').fill(stack.operator.email);
+			await page.getByLabel('Password').fill(stack.operator.password);
+			await page.getByLabel('Authenticator code').fill(await stack.totp.nextCode());
+			await page.getByRole('button', { name: 'Sign in with password' }).click();
+			await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+
+			// A tenant, a site and a PC.
+			await page.getByLabel('Tenant name').fill('Harbour Clinic');
+			await page.getByRole('button', { name: 'Create tenant' }).click();
+			await expect(page.getByText('Tenant "Harbour Clinic" created.')).toBeVisible();
+			const tenantId = await page.getByLabel('Active tenant').inputValue();
+			const nav = page.getByRole('navigation', { name: 'Console' });
+			await nav.getByRole('link', { name: 'Sites & tokens' }).click();
+			await page.getByLabel('New site name').fill('Front desk');
+			await page.getByRole('button', { name: 'Create site' }).click();
+			await expect(page.getByText('Site "Front desk" created.')).toBeVisible();
+			await page.getByRole('button', { name: 'Create enrollment token' }).click();
+			const token = await page.getByTestId('issued-enrollment-token').textContent();
+			expect((await agent.enroll(token?.trim() ?? '')).status).toBe(200);
+			await agent.connect();
+
+			// A script with a public and a secret parameter.
+			await nav.getByRole('link', { name: 'Scripts' }).click();
+			await page.getByRole('button', { name: 'New script' }).click();
+			await page.getByLabel('Script name').fill('Restart a service');
+			await page.getByLabel('Script body').fill('Restart-Service $env:SERVICE\n# \u202edone');
+			await page.getByRole('button', { name: 'Add parameter' }).click();
+			await page.getByLabel('Environment variable name').first().fill('SERVICE');
+			await page.getByRole('button', { name: 'Add parameter' }).click();
+			await page.getByLabel('Environment variable name').nth(1).fill('TOKEN');
+			await page.getByLabel('Secret (sealed until delivery, audited by name only)').nth(1).check();
+			await page.getByRole('button', { name: 'Save script' }).click();
+			await expect(page.getByText(/created with version 1/)).toBeVisible();
+
+			// Without a list nothing can be signed, and the page says so.
+			const keys = page.getByTestId('signing-keys');
+			await expect(keys).toContainText('This tenant has no list yet');
+			await expect(keys).toContainText(tenantId);
+			await expect(page.getByRole('button', { name: 'Sign and run' })).toHaveCount(0);
+
+			// The operator's key, the root key and the first list, on the operator's own PC.
+			const made = await tool.run(
+				['signing', 'new-key'],
+				[
+					['Passphrase: ', PASSPHRASE],
+					['once more: ', PASSPHRASE]
+				]
+			);
+			expect(made.code, made.shown).toBe(0);
+			expect(made.shown).not.toContain(PASSPHRASE);
+			const line = /ownrmm-operator-v1\.\S+/.exec(made.shown)?.[0] ?? '';
+			const root = join(folder, 'stick');
+			const listed = await tool.run(
+				['signing', 'new-root', root],
+				[
+					['Signing keys): ', tenantId],
+					['Passphrase: ', ROOT_PASSPHRASE],
+					['once more: ', ROOT_PASSPHRASE],
+					['no more): ', line],
+					['Whose key is it? ', 'Ada'],
+					['no more): ', ''],
+					['at most 400): ', ''],
+					['Enter alone: stop): ', ROOT_PASSPHRASE]
+				]
+			);
+			expect(listed.code, listed.shown).toBe(0);
+			const trust = readFileSync(join(root, 'trust-line.txt'), 'utf8').trim();
+
+			await keys.getByLabel(/Upload a new list/).setInputFiles(join(root, 'key-list.json'));
+			await expect(keys.getByText('Stored the list of signing keys.')).toBeVisible();
+			await expect(keys).toContainText('Ada');
+
+			const ca = join(folder, 'maker.pem');
+			writeFileSync(ca, stack.certificate);
+			const entered = await tool.run(
+				['signing', 'add-tenant', '--ca', ca],
+				[
+					['ownrmm-trust-v1...): ', trust],
+					['What you want to call this tenant: ', 'The harbour one'],
+					['https://rmm.example.org: ', stack.origin]
+				]
+			);
+			expect(entered.code, entered.shown).toBe(0);
+
+			// The daily part.
+			await page.locator('#run-param-SERVICE').fill('Spooler');
+			await page.getByRole('checkbox', { name: /RECEPTION-1/ }).check();
+			await page.getByRole('button', { name: 'Sign and run' }).click();
+			const code = (await page.getByTestId('signing-code').textContent()) ?? '';
+			expect(code).toMatch(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/);
+			const offered = agent.waitForFrame((frame) => frame.t === 'job.offer', 90_000);
+			const signed = await tool.run(
+				['sign'],
+				[
+					['console shows: ', code.toLowerCase()],
+					['-- Enter: go on.', ''],
+					['\nTOKEN: ', 'typed-in-the-tool'],
+					['TOKEN once more: ', 'typed-in-the-tool'],
+					['sign nothing): ', PASSPHRASE]
+				]
+			);
+			expect(signed.code, signed.shown).toBe(0);
+			for (const part of [
+				'The harbour one',
+				'SERVICE = Spooler',
+				'RECEPTION-1',
+				'Front desk',
+				'     1 | Restart-Service $env:SERVICE',
+				'     2 | # <U+202E>done',
+				'!! The script has 1 character that cannot be seen',
+				'Signed for 1 PC.'
+			]) {
+				expect(signed.shown).toContain(part);
+			}
+			expect(signed.shown).not.toContain('typed-in-the-tool');
+
+			// The console starts it by itself, with what was signed and the secret that the tool sent.
+			await expect(page).toHaveURL(new RegExp(`/jobs/${tenantId}/[0-9a-f-]+$`), {
+				timeout: 15_000
+			});
+			const offer = (await offered) as {
+				job_id: string;
+				script: { body: string; env: Record<string, string>; secret_env: string[] };
+			};
+			expect(page.url()).toContain(offer.job_id);
+			expect(offer.script.env).toEqual({ SERVICE: 'Spooler', TOKEN: 'typed-in-the-tool' });
+			agent.sendJobAckAccepted(offer.job_id);
+			expect((await agent.requestJobStart(offer.job_id)).granted).toBe(true);
+			const startedMs = Date.now();
+			agent.sendJobStatusRunning(offer.job_id, startedMs);
+			const output = Buffer.from('Spooler restarted\n');
+			await agent.sendJobOutput(offer.job_id, 'stdout', 0, output);
+			await agent.sendJobResult(offer.job_id, {
+				state: 'finished',
+				exitCode: 0,
+				startedMs,
+				finishedMs: Date.now(),
+				outputBytes: output.length,
+				outputKeptBytes: output.length,
+				outputSha256: createHash('sha256').update(output).digest('hex')
+			});
+			await expect(page.getByTestId('job-output-log')).toContainText('Spooler restarted');
+			await expect(page.locator('body')).not.toContainText('typed-in-the-tool');
+
+			// The code is spent, and without a terminal the tool does nothing at all.
+			const again = await tool.run(['sign'], [['console shows: ', code]]);
+			expect(again.code).toBe(1);
+			expect(again.shown).toContain('The server does not know this code');
+			expect(seen.errors).toEqual([]);
+		} finally {
+			await agent.disconnect();
+			await context.close();
+		}
+	});
+});

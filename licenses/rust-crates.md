@@ -308,6 +308,27 @@ Run while the agent is compiled, by `aws-lc-sys`'s build script, with no byte in
 
 `jobserver` also brings `getrandom` `0.4.4` and `r-efi` (both listed above) into the build script's tree, on some targets: neither is linked into the agent by it.
 
+### The signing tool's terminal
+
+Added on 2026-12-23 (`P4.6s`), read from `cargo metadata --locked`, `cargo info` and `cargo tree -p ownrmm-cli -e no-dev --target all`. `crossterm` is a direct dependency of `ownrmm-cli` alone: it is in the operator tool, not in the server and never in the agent. The tool has to hide what is typed, to throw away what was typed ahead or pasted, and to know the size of the window ([signed-intent.md](../docs/spec/signed-intent.md#15-the-signing-tool), SI-45 to SI-50). Each needs a call to the operating system that Rust's library does not have, and `unsafe` is forbidden in that crate. `crossterm` is taken without its default features, with `events` and `windows`.
+
+`zeroize` was in every binary already. It is now a direct dependency of `ownrmm-cli`, `ownrmm-db` and `ownrmm-server` as well, to wipe keys, passphrases and secrets.
+
+For its connection to the server the tool uses `rustls` and `webpki-roots`, which are in this ledger under [the agent's TLS](#the-agents-tls). `mio`, `parking_lot`, `errno`, `signal-hook-registry` and `bitflags` were in the tool already, through `sqlx` and `tokio`. **`rustix` and `linux-raw-sys` were linked into tests only and now ship in the operator tool** (on macOS and Linux).
+
+| Crate | Version | License | Purpose |
+| --- | --- | --- | --- |
+| `crossterm` | `0.29.0` | MIT | The terminal: hidden input, discarding input, the window's size |
+| `crossterm_winapi` | `0.9.1` | MIT | Brought in by `crossterm` (Windows) |
+| `document-features` | `0.2.12` | MIT OR Apache-2.0 | Brought in by `crossterm`; runs only while it is compiled |
+| `linux-raw-sys` | `0.12.1` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Brought in by `rustix` (Linux) |
+| `litrs` | `1.1.0` | MIT OR Apache-2.0 | Brought in by `document-features`; runs only while it is compiled |
+| `rustix` | `1.1.6` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Brought in by `crossterm` (macOS and Linux) |
+| `signal-hook` | `0.3.18` | Apache-2.0/MIT | Brought in by `crossterm`, `signal-hook-mio` (macOS and Linux) |
+| `signal-hook-mio` | `0.2.5` | MIT OR Apache-2.0 | Brought in by `crossterm` (macOS and Linux) |
+| `winapi` | `0.3.9` | MIT/Apache-2.0 | Brought in by `crossterm`, `crossterm_winapi` (Windows) |
+| `winapi-i686-pc-windows-gnu`, `winapi-x86_64-pc-windows-gnu` | `0.4.0` | MIT/Apache-2.0 | Brought in by `winapi` for targets that OwnRMM does not build |
+
 ### Tests and code generation only
 
 Never in a release build of any binary: `proptest` is a dev-dependency, and `ts-rs` is a dev-dependency and an optional dependency behind the `typescript` feature, which only the TypeScript generator enables. `ts-rs` is taken with `no-serde-warnings` (`P1.2a`), which adds no crate: it silences the warning ts-rs prints for a serde attribute it has no use for.
@@ -319,12 +340,12 @@ Never in a release build of any binary: `proptest` is a dev-dependency, and `ts-
 | `core_detect` | `1.0.0` | MIT/Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `fastrand` | `2.5.0` | Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `tempfile` |
 | `fnv` | `1.0.7` | Apache-2.0 / MIT | `ownrmm-proto` (tests and the generator) | Brought in by `rusty-fork` |
-| `linux-raw-sys` | `0.12.1` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `rustix` |
+| `linux-raw-sys` | `0.12.1` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator), and since `P4.6s` the operator tool (above) | Brought in by `rustix` |
 | `proptest` | `1.12.0` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Property tests of every message |
 | `quick-error` | `1.2.3` | MIT/Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `rusty-fork` |
 | `rand_xorshift` | `0.5.0` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `regex-syntax` | `0.8.12` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
-| `rustix` | `1.1.6` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `tempfile` |
+| `rustix` | `1.1.6` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `ownrmm-proto` (tests and the generator), and since `P4.6s` the operator tool (above) | Brought in by `tempfile` |
 | `rusty-fork` | `0.3.1` | MIT/Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest` |
 | `tempfile` | `3.27.0` | MIT OR Apache-2.0 | `ownrmm-proto` (tests and the generator) | Brought in by `proptest`, `rusty-fork` |
 | `termcolor` | `1.4.1` | Unlicense OR MIT | `ownrmm-proto` (tests and the generator) | Brought in by `ts-rs-macros` |

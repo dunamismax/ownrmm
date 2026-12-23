@@ -12,7 +12,7 @@ use super::{
     Clocks, Field, Refusal, SMALL_STATEMENT_BYTES, STATEMENT_BYTES, STATEMENT_LIFE_MS, body, check_envelope,
     life_is_valid, open_with, read_payload, take_kind, write_payload,
 };
-use crate::encoding::{FixedBytes, Id, Sha256Hex, require};
+use crate::encoding::{Bytes, FixedBytes, Id, Sha256Hex, require};
 use crate::error::{DecodeError, EncodeError};
 use crate::job::{FullOffer, Interpreter, Script, is_valid_env_name};
 use crate::limits::OUTPUT_CAP_BYTES;
@@ -147,6 +147,23 @@ impl Action {
         })
     }
 
+    /// The same action for the next PC of one request: only the commitments to the secrets differ, by their salt. The
+    /// script is not hashed again, which for 100 PCs and a long script is most of the work.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Mismatch`] with [`Field::SecretEnv`] when the script has a secret parameter and there is no salt.
+    pub fn with_salt(&self, script: &Script, salt: Option<&SecretSalt>) -> Result<Self, Refusal> {
+        let mut action = self.clone();
+        for (name, commitment) in &mut action.secret_env {
+            let (Some(value), Some(salt)) = (script.env.get(name), salt) else {
+                return Err(Refusal::Mismatch(Field::SecretEnv));
+            };
+            *commitment = salt.commit(name, value);
+        }
+        Ok(action)
+    }
+
     fn is_valid(&self) -> bool {
         self.args.len() <= 64
             && self.env.len() + self.secret_env.len() <= 64
@@ -202,6 +219,54 @@ impl ScriptStatement {
         require(self.is_valid())?;
         Envelope::seal(key, Purpose::Script, &key.public_key().key_id(), self.to_payload()?)
             .map_err(|_| EncodeError(DecodeError::Invalid))
+    }
+
+    /// This statement with a signature that was made somewhere else, as the server puts the two together again
+    /// (`SI-50`, item 3).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Malformed`] when no such statement can be signed, and [`Refusal::BadSignature`] when the signature
+    /// is not `key`'s over exactly this statement.
+    pub fn with_signature(&self, key: &PublicKey, signature: &FixedBytes<64>) -> Result<Envelope, Refusal> {
+        if !self.is_valid() {
+            return Err(Refusal::Malformed);
+        }
+        let envelope = Envelope {
+            purpose: Purpose::Script.as_str().to_owned(),
+            key_id: key.key_id(),
+            payload: Bytes(self.to_payload().map_err(|_| Refusal::Malformed)?),
+            signature: *signature,
+        };
+        envelope.open(Purpose::Script, key).map_err(|_| Refusal::BadSignature)?;
+        Ok(envelope)
+    }
+
+    /// Row 16 of `SI-30`: whether an offer is what was signed.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Mismatch`] with the first member that differs.
+    pub fn covers(&self, offer: &FullOffer, salt: Option<&SecretSalt>) -> Result<(), Refusal> {
+        // Taking the value apart makes a member that is added later, and not compared here, an error.
+        let FullOffer { job_id, created_ms: _, expires_ms, timeout_s, output_cap_bytes, script } = offer;
+        if self.statement_id != *job_id {
+            return Err(Refusal::Mismatch(Field::JobId));
+        }
+        if self.expires_ms != *expires_ms {
+            return Err(Refusal::Mismatch(Field::ExpiresMs));
+        }
+        let offered = Action::of(script, *timeout_s, *output_cap_bytes, salt)?;
+        self.covers_action(&offered)
+    }
+
+    /// The part of row 16 of `SI-30` that is about what runs.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Mismatch`] with the first member that differs.
+    pub fn covers_action(&self, offered: &Action) -> Result<(), Refusal> {
+        self.action.first_difference(offered).map_or(Ok(()), |field| Err(Refusal::Mismatch(field)))
     }
 
     pub(crate) fn to_payload(&self) -> Result<Vec<u8>, EncodeError> {
@@ -416,17 +481,7 @@ fn check(asked: &Asked<'_>, pc: &Pc<'_>, started: Option<&Started>) -> Result<Au
     // Row 15.
     pc.ledger.check(&statement.statement_id, statement.signed_ms, &opened.sha256, started)?;
     // Row 16.
-    let FullOffer { job_id, created_ms: _, expires_ms, timeout_s, output_cap_bytes, script } = asked.offer;
-    if statement.statement_id != *job_id {
-        return Err(Refusal::Mismatch(Field::JobId));
-    }
-    if statement.expires_ms != *expires_ms {
-        return Err(Refusal::Mismatch(Field::ExpiresMs));
-    }
-    let offered = Action::of(script, *timeout_s, *output_cap_bytes, asked.salt)?;
-    if let Some(field) = statement.action.first_difference(&offered) {
-        return Err(Refusal::Mismatch(field));
-    }
+    statement.covers(asked.offer, asked.salt)?;
     let signer = keys.name_of(&envelope.key_id).to_owned();
     Ok(Authorized { statement, payload_sha256: opened.sha256, signer })
 }

@@ -283,14 +283,15 @@ fn mt_77_every_security_definer_function_is_on_the_list_and_built_as_mt_35_says(
         .await;
         assert_eq!(definers, CROSS_TENANT_FUNCTIONS);
 
-        // Everything else in the schema is the one helper, and it is not SECURITY DEFINER.
+        // Everything else in the schema is the helper and the one trigger's function (SI-51), and neither is
+        // SECURITY DEFINER.
         let others = texts(
             &mut admin,
             "SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
              WHERE n.nspname = 'app' AND NOT p.prosecdef ORDER BY 1",
         )
         .await;
-        assert_eq!(others, ["current_tenant"]);
+        assert_eq!(others, ["current_tenant", "erase_job_statement"]);
 
         for function in CROSS_TENANT_FUNCTIONS {
             let row = sqlx::query(

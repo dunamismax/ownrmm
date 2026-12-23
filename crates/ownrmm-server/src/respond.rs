@@ -111,6 +111,70 @@ impl RuleProblem {
     }
 }
 
+/// Why something about signing was refused (`MT-163`, `MT-164`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningProblem {
+    /// `signing_no_key_list`: the tenant has no list of operators' keys that is in force.
+    NoKeyList,
+    /// `signing_key_unknown`: the key is not on the tenant's list.
+    KeyUnknown,
+    /// `signing_mismatch`: a signature does not fit what this request is.
+    Mismatch,
+    /// `signing_clock`: the signer's clock is ahead of the server's.
+    Clock,
+    /// `signing_secret`: a secret is not one that the script takes, or is too large.
+    Secret,
+    /// `signing_stale`: something changed since it was prepared, or it has ended.
+    Stale,
+    /// `signing_not_signed`: the request still waits for its signatures.
+    NotSigned,
+    /// `signing_list_file`: the file is no key list for this tenant.
+    ListFile,
+    /// `signing_list_old`: the server has this list or a newer one.
+    ListOld,
+    /// `signing_root_differs`: the list is under another root key.
+    RootDiffers,
+}
+
+impl SigningProblem {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::KeyUnknown | Self::Mismatch | Self::Clock | Self::Secret | Self::ListFile => StatusCode::BAD_REQUEST,
+            Self::NoKeyList | Self::Stale | Self::NotSigned | Self::ListOld | Self::RootDiffers => StatusCode::CONFLICT,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::NoKeyList => "signing_no_key_list",
+            Self::KeyUnknown => "signing_key_unknown",
+            Self::Mismatch => "signing_mismatch",
+            Self::Clock => "signing_clock",
+            Self::Secret => "signing_secret",
+            Self::Stale => "signing_stale",
+            Self::NotSigned => "signing_not_signed",
+            Self::ListFile => "signing_list_file",
+            Self::ListOld => "signing_list_old",
+            Self::RootDiffers => "signing_root_differs",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::NoKeyList => "This tenant has no list of signing keys that is good now.",
+            Self::KeyUnknown => "That key is not on this tenant's list of signing keys.",
+            Self::Mismatch => "The signatures do not fit this request.",
+            Self::Clock => "The signing PC's clock is ahead of the server's.",
+            Self::Secret => "A secret parameter is not what the script takes.",
+            Self::Stale => "Something changed since this was signed, or it has ended. Prepare and sign it again.",
+            Self::NotSigned => "This request is not signed yet.",
+            Self::ListFile => "This file is not a list of signing keys for this tenant, or the list has ended.",
+            Self::ListOld => "The server already has this list or a newer one.",
+            Self::RootDiffers => "This list was signed by another root key than the one stored for this tenant.",
+        }
+    }
+}
+
 /// A refusal the server itself makes, before or instead of a handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -163,6 +227,8 @@ pub enum Refusal {
     DeviceAgentRemoved,
     /// A rule was not saved (`MT-155`).
     Rule(RuleProblem),
+    /// Something about signing was refused (`MT-163`, `MT-164`).
+    Signing(SigningProblem),
     /// Something the server depends on did not answer.
     Unavailable,
     /// The server failed. The log says how; the answer does not.
@@ -188,6 +254,7 @@ impl Refusal {
             | Self::DeviceAlreadyRemoved
             | Self::DeviceAgentRemoved => StatusCode::CONFLICT,
             Self::Rule(problem) => problem.status(),
+            Self::Signing(problem) => problem.status(),
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest | Self::PasskeyRefused => StatusCode::BAD_REQUEST,
@@ -226,6 +293,7 @@ impl Refusal {
             Self::DeviceAlreadyRemoved => "device_already_removed",
             Self::DeviceAgentRemoved => "device_agent_removed",
             Self::Rule(problem) => problem.code(),
+            Self::Signing(problem) => problem.code(),
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
@@ -256,6 +324,7 @@ impl Refusal {
             Self::DeviceAlreadyRemoved => "This device's agent has already been removed.",
             Self::DeviceAgentRemoved => "This device's agent has been removed.",
             Self::Rule(problem) => problem.message(),
+            Self::Signing(problem) => problem.message(),
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
         }

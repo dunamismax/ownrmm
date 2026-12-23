@@ -238,6 +238,15 @@ export function canEditGlobalLibrary(session: SessionInfo | null): boolean {
 	return session?.operator.is_super_admin === true;
 }
 
+/** MT-163: storing the root key and the list of signing keys is a tenant setting (Action::ChangeTenantSettings). */
+export function canManageSigningKeys(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	return canEditTenantLibrary(session, tenantId, archived);
+}
+
 /** MT-116: every role in a tenant may see policies, assignments, tags, and a device's effective policy. */
 export function canSeePolicies(session: SessionInfo | null, tenantId: string | null): boolean {
 	return effectiveTenantRole(session, tenantId) !== null;

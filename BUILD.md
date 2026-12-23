@@ -11,15 +11,15 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
-| **Next step** | Containment comes first in Phase 4: `P4.4b` (the MSI's lifecycle, Track A) is ready, beside one step of Track P: `P4.6s` (the signing tool, Tracks P and S) first, then `P4.7a` (the protection floor's rules, Track P). In Phase 3, `P3.2a · Calculate eligibility` (Track P) is ready. **These three and also `P4.3b`, `P3.2c`, `P4.1a` and `P4.2a` all need Track P, so only one of the seven runs at a time;** the last four need Track A as well, so none of them runs beside `P4.4b`. `P1.10` (the walkthrough, Track O) is ready for a fresh session (Q-115). |
-| **In progress** | Nothing. |
+| **Next step** | **The owner has paused new runs (2026-12-23): start none until they say so.** `P4.4b` (the MSI's lifecycle, Track A) lands next. Then, in the owner's order, containment first: `P4.6b` (trust on the PC, Tracks A and S) once `P4.4b` is in, and `P4.7a` (the protection floor's rules, Track P), which is ready now. In Phase 3, `P3.2a · Calculate eligibility` (Track P) is ready. **These two and also `P4.3b`, `P3.2c`, `P4.1a` and `P4.2a` need Track P, so only one of the six runs at a time;** the last four need Track A as well, so none of them runs beside `P4.4b` or `P4.6b`. `P1.10` (the walkthrough, Track O) is ready for a fresh session (Q-115). |
+| **In progress** | `P4.4b` (Track A): its files are in the working tree and not committed yet. Leave `crates/ownrmm-agent*`, `installer/`, `.github/`, `scripts/` and `docs/windows-lab-matrix.md` alone until it lands. |
 | **Background run** | None. CI passed on `a00b795` (run `51352089355`), which covers `P4.4a`, and on `c96e739` (run `51351710143`), which covers `P4.6a`. The new job `Installer input proof` passed its first run there, on Windows Server 2025: 25 of 25 cases. Before them it passed on `e3b4fa4` (run `51329491420`), which fixed the site-offline alert test (`al_17_p2_6c_…`) that had failed the run on `caede82`: the test expected its own flush to save a reconnect that the server's flusher can save first, and the server was right. Run `51329146070` on `8da6831` failed only because the site's menu ran past a 320 px screen, which `78f8e8b` fixed. `P3.1` and `P4.3a` were proven by run `51321029110` on `a135541`: the Windows gate had 1,245 tests pass and none fail, and Linux 1,422. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design). |
 | **Live site** | `ownrmm-server` `6a775dd`, deployed 2026-12-22 with migration `0019`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `56a93f2`, deployed 2026-12-23. It leads with containment as a goal, says the checks are not built yet (D-29), and shows Defender compliance. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
-| **`main`** | Ahead of the live server by `P3.1b`, `P3.1c` and `P3.1`: the `patch.v1` feature, new names in the patch report, and migration `0020`, which is additive and not deployed. `P4.6a` added types and checks to `ownrmm-proto` that no program calls yet. |
-| **Last updated** | 2026-12-23. The rules for signed scripts are written and their checks are in `ownrmm-proto` (`P4.6a`). No PC is protected by them yet. An installer property cannot keep the enrollment token secret, and a protected file can, on Windows 10, 11 and Server 2019 (`P4.4a`). The Windows Update driver is proven on Windows 10, 11 and Server 2019, also through interrupted installs and rollbacks, and agents report what somebody else installed (`P3.1`). Nothing that ships can install before `P3.2a`. The rules for the interactive shell are written (`P4.3a`), and nothing opens one yet. See the [handoff](#handoff-log). |
+| **`main`** | Ahead of the live server by `P3.1b`, `P3.1c` and `P3.1`: the `patch.v1` feature, new names in the patch report, and migration `0020`, which is additive and not deployed. `P4.6s1` adds migration `0021`, also additive and not deployed, the routes for signing and the console's signing panels. |
+| **Last updated** | 2026-12-23. The signing tool works from the console to the job (`P4.6s1`). No PC checks a signature yet, so signing protects nothing today. An installer property cannot keep the enrollment token secret, and a protected file can, on Windows 10, 11 and Server 2019 (`P4.4a`). The Windows Update driver is proven on Windows 10, 11 and Server 2019, also through interrupted installs and rollbacks, and agents report what somebody else installed (`P3.1`). Nothing that ships can install before `P3.2a`. The rules for the interactive shell are written (`P4.3a`), and nothing opens one yet. See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -129,7 +129,7 @@ Each risk has a step that checks it and a fallback if the check fails.
 | R-14 | The sealing key or the release key is compromised. | P4.5, P6.3 | Freeze the rollout. Rotate the exposed underlying secrets, not only the wrapping keys. Treat as untrusted every endpoint that could have accepted an unauthorized release. Recover from known-good media under the owner's control. |
 | R-15 | A migration fails, or the host runs short of disk space. | P1.9c, P2.6a | Stop before cutover. Verify the incumbent release (the one still serving) and the reserve. Preserve the dumps and the audit log. Recover space only through verified retention. Rehearse the forward repair on the failing snapshot first. |
 | R-16 | A step is too large for one session. | Every phase | Keep the step's integration test. Split out, as its own step, the first dependency that can be verified independently, and record what remains before switching tracks. |
-| R-17 | Signing every script is so much trouble that people turn signed-script mode off. | P4.6s, P1.10 | Time the whole path, from writing a script to its first result, with somebody who did not build it. Fix the signing tool before weakening the default. Any change to the default is the owner's (Q-131). |
+| R-17 | Signing every script is so much trouble that people turn signed-script mode off. | P4.6s2, P1.10 | Time the whole path, from writing a script to its first result, with somebody who did not build it. Fix the signing tool before weakening the default. Any change to the default is the owner's (Q-131). |
 
 ## Open questions
 
@@ -137,7 +137,12 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-**None is open.** A new one takes the next free number (`Q-149`; `Q-145` was never used), in a table with the columns ID, Question, Answer and Needed by.
+A new one takes the next free number (`Q-151`; `Q-145` was never used).
+
+| ID | Question | Answer | Needed by |
+| --- | --- | --- | --- |
+| Q-149 | **May an operator sign on a PC that OwnRMM itself manages?** A server that was taken over can run its own code on such a PC, read the key file and wait for the passphrase, which breaks D-29 for the whole tenant. | **Default until the owner answers: no.** The tool refuses, with no switch. The cost: whoever signs needs a PC without the agent, at least until `P4.6c`. The cost of a "yes, once that PC's agent enforces signatures": a local question to the agent, about half a day in `P4.6c`. | P4.6c |
+| Q-150 | **May a script be signed that is not in the library?** The API can run an ad-hoc script, but the console has no page for it. | **Default until the owner answers: no.** It is saved in the library first, which takes one form and leaves a version to look back at. The cost: `POST /jobs/ad-hoc` is refused in signed-script mode (`P4.6c`). The cost of a "yes": the ad-hoc body in signing requests, about half a day, and a console page if it is to be used from there. | P4.6c |
 
 ## Phase overview
 
@@ -206,7 +211,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 - [ ] RustDesk connects in one click and is checked against the tenant's relay; Duplicati health is reported with no backup secret on the server (`P4.1`, `P4.2`, D-19).
 - [ ] The agent and its installer are code-signed; an update is accepted only when the offline release key signed it, and a broken update rolls itself back (`P4.4`, `P4.5`, D-12, D-22).
 - [ ] **A server that the tests have deliberately made malicious cannot run its own code on a PC, replace its agent, or weaken its Defender, update or reboot policy, in a tenant created with the defaults (`P4.5`, `P4.6`, `P4.7`, D-13, D-29).**
-- [ ] Somebody who did not build it can create a tenant key, sign a script and see its result by following the guide (`P4.6s`, `P5.5`).
+- [ ] Somebody who did not build it can create a tenant key, sign a script and see its result by following the guide (`P4.6s2`, `P5.5`).
 - [ ] The audit log is append-only, its chain verifies end to end after a restore, and its head is anchored off the host (`P0.6`, `P6.3`, D-15).
 - [ ] The console passes WCAG 2.2 AA in both themes, enforces a strict Content-Security-Policy and makes no third-party request; the agent endpoint serves no operator route (`P1.1`, `P1.8`, D-8, D-16).
 - [ ] The Docker Compose kit brings up a working instance on a clean machine, and the self-hosting guide matches it (`P5.3`).
@@ -323,11 +328,13 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] Also test a repair, an upgrade cancelled halfway, a retry, a pending restart, an uninstall while offline, and a reinstall. The device's identity and trust survive every upgrade. An unauthorized downgrade is rejected. Verify what cleanup does and what a final removal deletes. One generic agent binary and one MSI for each target architecture work against two different server hosts.
   - Note (from `P4.6a`): the install also takes the trust line of SI-6. It is no secret, but whoever can change it chooses who may run code, so it needs the same protection against changes as the enrollment input.
   - Note (from `P4.4a`): the input is a protected file that the package names or finds in a fixed place (Q-146). An action that runs as `LocalSystem` checks it through one open handle and writes the service's protected copy, a commit action erases the input, and a rollback action erases the copy (Q-147). No property ever holds the token, and no row of the package's own `RemoveFile`, `MoveFile` or `DuplicateFile` tables names the input, because Windows Installer keeps a copy of what it deletes. Run each package through [the proof](installer/windows/provisioning-proof/README.md) as one more case ([the lab matrix, section 11](docs/windows-lab-matrix.md#11-what-windows-installer-writes-down-p44a)).
+  - Note (from `P4.6s1`): the signing tool refuses to work on a PC with the agent (SI-54). It looks for `OwnRMM` under Program Files and ProgramData and for the service `OwnRMMAgent`. If the MSI lets all three be changed, it has to leave a mark in a fixed place.
 
 - [ ] **P4.4c · Isolate signing** · Track O · Depends on: P4.4b · **Owner gate:** signing account, cost and any change to the workflow security check separately
   - Spec: TM-2, TM-39, TM-40, TM-42 to TM-46; PR-27 to PR-39, PR-133; MT-69, MT-95. Touches: CI, scripts/check-workflows.sh and tests.
   - [ ] The agent and the MSI are Authenticode-signed and timestamped in CI through the owner's signing account. The workflow can sign only from `main`, and its credentials can do nothing but sign.
   - [ ] The workflow check (`scripts/check-workflows.sh`) makes no exception by default. Prove that forks, pull requests, other refs, untrusted artifacts and every other job get no signing authority. On each architecture, verify the signer's identity, the timestamp and the digest. Keep Authenticode signing separate from the release key of Q-9.
+  - Note (from `P4.6s1`): `ownrmm-cli.exe` for operators has no build job and no release yet. `cargo build -p ownrmm-cli --release --locked` for `x86_64-pc-windows-msvc` links the C runtime statically by `.cargo/config.toml`. It should be built, signed and checked like the agent (`scripts/pe-imports.sh --no-c-runtime`).
 
 - [ ] **P4.4 · The installer and code signing** · Track A, O · Depends on: P4.4c · **Owner gate:** the signing account and its cost (Q-3)
   - Spec: TM-2, TM-39, TM-40, TM-42 to TM-46; PR-27 to PR-39, PR-133; MT-69, MT-95. Verified on Windows lab machines and in CI. Touches: installer and deployment guide.
@@ -372,28 +379,29 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - Note (from `P0.5`): `ownrmm_proto::manifest` signs and verifies a manifest already, with the checks of PR-100 in order. `RELEASE_PUBLIC_KEYS` there is empty, so a build accepts no update until this step adds the owner's public keys (one to three, Q-27); the development key is trusted only with the `dev-release-key` feature, and CI must check that a release build of the agent does not enable it (PR-98).
   - Note (from `P0.4`): the manifest and the agent's checks are PR-97 to PR-103, PR-130 and PR-142. Two things are this step's to settle: how the owner knows that the file whose hash he signs was built from the source he reviewed (threat model, TM-46), and how the two release keys the owner decided on are made and kept apart (Q-27).
 
-- [ ] **P4.6s · The signing tool** · Track P, S · Depends on: P4.6a (closed)
-  - Spec: [signed-intent.md](docs/spec/signed-intent.md) (section 11 names each step's rules); TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-152; MT-89. Touches: `ownrmm-cli`, signing requests in the API, console.
-  - [ ] The operator prepares a script and its targets in the console. The tool on their own PC fetches the request, shows the whole script, the parameters, the limits, the end date and the targets, and signs only what it showed. It makes the operator's key and the tenant root key on that PC, as Q-10 decides, and never sends either.
-  - [ ] The tool believes nothing the server says about what it is signing. The spec states how it knows which PC a name stands for. A server that shows one script and sends another, swaps a target, hides a parameter or adds a PC is caught by the tool or refused by the agent. Each case is a test.
-  - [ ] Text from the server cannot draw over what the tool shows: control characters, bidirectional text and very long lines are made visible.
-  - [ ] It runs on Windows 10 and 11 with nothing else installed. Somebody who did not build it signs a script and sees its result by following the guide, and the time is recorded (R-17).
-  - [ ] The guide says how to back up a key, add a second operator, replace a lost key, and what can no longer be done when the tenant root key is lost.
-  - Note (from `P4.6a`): section 11 of the spec lists what this step takes and still decides. One statement names one PC, so signing for forty PCs makes forty statements in one act (SI-15). The statement carries the PC's own key and name, and the PC refuses if either differs, which is how a swapped target fails (SI-31). The tool takes operators' keys only as the line of SI-40, never from the server.
-
-- [ ] **P4.6b · Provision and revoke trust** · Track A, S · Depends on: P4.6a (closed), P4.6s, P4.4b
+- [ ] **P4.6b · Provision and revoke trust** · Track A, S · Depends on: P4.6a (closed), P4.6s1 (closed), P4.4b
   - Spec: [signed-intent.md](docs/spec/signed-intent.md) (section 11 names each step's rules); TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Verified on Windows lab machines and in CI. Touches: CLI, installer, agent trust store.
   - [ ] The mode is a one-way ratchet from the server's side (PR-143). Leaving it, or replacing the tenant root key, takes one of two things. One is a statement signed by the tenant root key under a purpose of its own, bound to that device and to a sequence number so it cannot be replayed. The other is an administrator's action on the machine itself. The root key and the mode are kept in the agent's configuration, writable only by `SYSTEM` and Administrators, with inherited permissions removed. Tested: a test server that sends every frame and policy it can still leaves the agent in the mode.
   - [ ] Trust is provisioned on the machine itself before its first contact with the server. Test an expired, a reordered and a revoked key list, a loss of trustworthy time, a reinstall and a stale cache. The agent rejects any rollback to a weaker configuration.
   - [ ] The signing tool, not the console, gives the operator the tenant root key's fingerprint for the install. An install that names neither a root key nor the choice to go without one stops and says so. A server that hands out an install command without the root key is caught.
   - Note (from `P4.6a`): the install takes the whole trust line of SI-6, which holds the whole root public key, instead of a short fingerprint. An enrolled PC that joins sets the mark (SI-5). One record holds what changes, and the configuration shows that it should be there (SI-9). This step adds the frames for the key list, a trust change, a withdrawal and the PC's report. An agent that can hold an anchor and has no check yet refuses every offer (SI-42).
+  - Note (from `P4.6s1`): the server has the tenant's key list: `TenantTx::tenant_signing`, and `KeyListFile` for the file. The trust line comes from `ownrmm-cli signing trust` and is also in `trust-line.txt` beside the root key. The console shows no trust line and must not start to (SI-6, MT-163). Trust changes (`leave`, `replace_root`) still have no command: add one to `ownrmm-cli signing`, for the root holder, with the frame. `docs/signing.md` has two places that wait for this step's commands.
 
-- [ ] **P4.6c · Verify before spawn** · Track A, S · Depends on: P4.6b, P4.6s
+- [ ] **P4.6s2 · Finish the signing tool** · Track P, S, W · Depends on: P4.6s1 (closed), P4.6b
+  - Spec: [signed-intent.md](docs/spec/signed-intent.md), sections 11 and 15; SI-21, SI-53. Touches: `ownrmm-cli`, signing requests, console.
+  - [ ] The tool takes back a statement (SI-21) from its own record or from the statement itself, never from what the server says about it, and the frame of `P4.6b` carries it.
+  - [ ] It runs on Windows 11 with nothing else installed (Windows 10: done in `P4.6s1`).
+  - [ ] A person who did not build it signs a script and sees its result by following [the guide](docs/signing.md), and the time is recorded (R-17). The walkthrough of `P1.10` can carry it.
+  - Note (from `P4.6s1`): `signed.json` beside the operator's key has each `job_id`, PC, time and end, which is what a withdrawal needs after the server has erased the statement (SI-49, item 5).
+
+- [ ] **P4.6c · Verify before spawn** · Track A, S · Depends on: P4.6b, P4.6s1 (closed)
   - Spec: [signed-intent.md](docs/spec/signed-intent.md) (section 11 names each step's rules); TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Verified on Windows lab machines and in CI. Touches: agent dispatcher, CLI signer, scheduler.
   - [ ] A tenant can require that every script carry an operator's Ed25519 signature. The agent verifies it against keys it trusts independently of the server (Q-10) and refuses anything else, an ad-hoc script included.
   - [ ] With the mode on, a test server that tries to run an unsigned or altered script on an endpoint fails.
   - [ ] Alter each bound field on its own, one at a time. Test a repeat after a restart of the agent and after a restart of the server, stale trust, and automatic jobs.
   - Note (from `P4.6a`): `ownrmm_proto::intent::check_script` is the check, `Ledger::use_once` uses it up and is written durably before `running`, and only `check_start` gives leave to create the process (SI-28, SI-29, SI-32). How a statement travels with `job.offer` is this step's, and so are the reasons in `job.ack`: `AckReason`, `AgentFrame` and `ServerFrame` are matched without a default arm, so the new values need Tracks P, S and A in one commit. The journal keeps the output cap after it was lowered and does not keep which names are secret; both are needed as offered. The server's size check of PR-71 has to count the statement, at most 48 KiB in the frame.
+  - Note (from `P4.6s1`): each signed job has its statement in `jobs.statement` (the envelope as text) and its salt in `jobs.statement_salt_sealed` (`SealedPlace::JobStatementSalt`). `claim_queued_jobs` and `device_reconnect_work` do not read them yet. The trigger `jobs_erase_statement` erases both. `SI-54` may be relaxed for an agent that enforces `script` (Q-149).
+  - Note (from `P4.6s1`): `POST /jobs` and `/jobs/ad-hoc` still make unsigned jobs in a tenant in the mode. SI-34 is this step's. An ad-hoc script has no signing request (Q-150).
 
 - [ ] **P4.6d · Sign a schedule once** · Track P, S, A · Depends on: P4.6c, P2.7 (closed)
   - Spec: [signed-intent.md](docs/spec/signed-intent.md) (section 11 names each step's rules); TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-146 to MT-156. Verified on Windows lab machines and in CI. Touches: rules, agent dispatcher, signing tool.
@@ -401,13 +409,16 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] The spec says what the agent can know by itself about a trigger. An alert or an enrollment is the server's word, so the signature's own limit on how often a script may run is what bounds a server that invents one.
   - [ ] The console warns before a signature ends, and a rule whose signature has ended stops and raises an alert. Tests cover daylight saving, a clock the agent does not trust, a PC that was off, and a rule changed after it was signed.
   - Note (from `P4.6a`): a schedule is a new `kind` in `ownrmm.v1.script` with the same `action` (SI-19). The mark is not for it: it keeps a bounded record of its own, from which nothing is dropped before its end (SI-27).
+  - Note (from `P4.6s1`): a signing request holds a run and lives 30 minutes in memory. A rule's signature has to be stored with the rule.
 
-- [ ] **P4.6 · Signed scripts by default** · Track A, S, W · Depends on: P4.6c, P4.6d, P4.5
+- [ ] **P4.6 · Signed scripts by default** · Track A, S, W · Depends on: P4.6c, P4.6d, P4.6s2, P4.5
   - Spec: [signed-intent.md](docs/spec/signed-intent.md) (section 11 names each step's rules); TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Verified on Windows lab machines and in CI. Touches: execution matrix, web, agent integration.
   - [ ] A new tenant is in the mode unless its creator chooses otherwise, with step-up, a plain warning and an audit entry. The console leads the first operator through making the tenant root key and signing a first script.
   - [ ] MT-156 changes from refusing rules in such a tenant to requiring `P4.6d`'s signature. What writes `signed_script_mode` holds the tenant's row exclusively. A test sets off each of the three triggers and counts the jobs made, and shows what becomes of unsigned jobs that were queued before the mode was set.
   - [ ] List every path by which the agent starts a process, including repair and terminal input. On each path, show that a hostile server is refused, that a correctly signed request runs, and that revocation is enforced. Count the processes actually launched. PR-152 bars a terminal that is authorized only when it opens.
   - [ ] The interactive shell is refused by the server and by the agent (Q-133). `P4.1`, `P4.3` and every later step that starts a process add their paths to this list when they land.
+  - Note (from `P4.6s1`): the console's **Signing keys** panel is on the Scripts page. It says that no PC checks signatures yet: take that out when they do, and in `docs/signing.md` as well.
+  - Note (from `P4.6s1`): a job's page does not say that its run was signed, or by whom. `JobInfo` has no field for it, and the audit entry has the key's identifier.
 
 - [ ] **P4.7a · Specify the protection floor** · Track P · Depends on: P4.6a (closed), P2.4 (closed)
   - Spec: [signed-intent.md](docs/spec/signed-intent.md) (section 11 names each step's rules); TM-17 to TM-21, TM-52, TM-54; PR-92 to PR-96, PR-143, PR-146, PR-149, PR-152; DF-39 to DF-50; `docs/spec/patching.md`. Touches: protocol, threat model, Defender and patching specs.
@@ -641,6 +652,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-23 · Tracks P, D, S, W · Closed `P4.6s1 · The signing tool, from the console to the job`.**
+
+- An operator prepares a run in the console, types a code of eight letters and digits into `ownrmm-cli sign` on their own PC, reads everything there and types a passphrase. One act signs for up to 100 PCs, and the console starts the jobs. **No PC checks a signature yet,** so nothing is protected by this.
+- The server never holds a key, never shows a secret, and gives no trust line away. Signing requests live in its memory for 30 minutes. Migration `0021` stores a tenant's key list, and each signed job's statement and sealed salt, which a trigger erases.
+- The reading of the rules found that an operator's own PC may be managed by the server it should not trust. The tool refuses to work beside the agent (SI-54, `Q-149`).
+- `P4.6s` is split: `P4.6s2` has the withdrawal (needs `P4.6b`), Windows 11, and a person timed with the guide (R-17).
+- Raised `Q-149` and `Q-150`, each with a default in use. New in the operator tool alone: `crossterm`. Not deployed. **Next:** `P4.6b` once `P4.4b` has landed, or `P4.7a`.
+
 **2026-12-23 · Tracks A, O · Closed `P4.4a · Prove protected provisioning`.**
 
 - An installer property cannot carry the enrollment token. Hidden as well as Windows Installer allows, and kept off every command line, it is still written to `C:\Windows\Installer\inprogressinstallinfo.ipi`. On Server 2019 a real standard user read it there during ordinary installations, and a killed installation leaves the file behind. That path stops, as Q-49 decides.
@@ -656,11 +675,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Two fresh readers found 4 critical and 16 major problems, all corrected. The worst: the server could have given a reinstalled PC its old identifier, and with it every old script; it could have slipped its own key onto the list; and one signature from a wrong clock could have stopped a PC for good. The very last corrections were read by the coordinating session alone.
 - PR-152's rollback case is bounded and stated, not closed: a PC put back to an earlier state forgets what it ran and which keys were removed, until the signatures end.
 - Raised `Q-141` to `Q-144`. The owner kept the four defaults the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6s` (Tracks P and S) or `P4.7a` (Track P).
-
-**2026-12-23 · Track A · Closed `P3.1 · The Windows Update Agent driver`.**
-
-- Agents now report what they did not install: an update that vanishes from the offer is looked for among what is installed, and becomes an outcome `observed`. This is in every build, shipped ones too. Installing is still only in lab builds.
-- A fresh reader checked the last corrections of `P3.1c` and found 3 major and 6 minor faults; a second one read the answers and found 2 major and 6 minor. All are corrected, in the code or in the rules, with a test for each fault in the code. The last corrections were read by nobody but their author.
-- No search is final now before the agent has been awake for 30 minutes after a boot. In the lab Windows 10 had no mark of a restart any more 15 seconds after a boot, and a second later it restarted by itself to take the update back.
-- Proven on real machines: an ordinary restart and a power cut in the middle of an install on Windows 10 and 11, a rollback by Windows itself on both, and updates installed by somebody else on Windows 10 and Server 2019. The lab builds waited 2 minutes instead of 30; the full time ran only in the simulator ([the lab matrix](docs/windows-lab-matrix.md), section 10).
-- Not deployed (`Deploy: N/A`): no server code changed. **Next:** `P4.6a` or `P3.2a` (both Track P), and `P4.4a` or `P4.3b` (both Track A).

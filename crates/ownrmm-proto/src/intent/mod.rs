@@ -1,7 +1,7 @@
 //! Signed-script mode: what an operator signs, and how a PC checks it (`docs/spec/signed-intent.md`, `SI-n`).
 //!
-//! **Nothing in the server or the agent calls this yet.** `P4.6s` signs with it, `P4.6b` keeps the trust on
-//! the PC with it, and `P4.6c` creates a process only with what [`check_start`] returns.
+//! **No agent calls this yet.** The signing tool and the server use [`request`]. `P4.6b` keeps the trust on the PC
+//! with this module, and `P4.6c` creates a process only with what [`check_start`] returns.
 //!
 //! Everything here is judged against an attacker who holds the server (`SI-1`). So nothing takes the server's
 //! word for a fact it could lie about: the caller passes in what the PC knows by itself, as a [`Pc`].
@@ -9,6 +9,7 @@
 //! - [`trust`]: the anchor a PC is given, the list of operator keys, a change of trust, and what a PC reports.
 //! - [`script`]: the statement for one run of one script, its withdrawal, and the check.
 //! - [`ledger`]: which statements were used.
+//! - [`request`]: a run that waits for its signatures, between the server and the signing tool.
 
 use std::collections::BTreeMap;
 
@@ -23,10 +24,16 @@ use crate::limits::{JOB_LIFE_MS, KIB};
 use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SignatureError};
 
 pub mod ledger;
+pub mod request;
 pub mod script;
 pub mod trust;
 
 pub use ledger::{Ledger, Started};
+pub use request::{
+    AcceptedStatement, CodeText, KEY_LIST_FILE_BYTES, KeyListFile, OpenSigningRequest, RequestProblem,
+    SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SignedRequest, SigningCode,
+    SigningRequest, SigningTarget, TargetSignature,
+};
 pub use script::{
     Action, Asked, Authorized, MayStart, Pc, ScriptStatement, SecretSalt, Target, Withdrawal, Withdrawn, check_script,
     check_start, check_withdrawal,
@@ -420,7 +427,17 @@ pub(crate) fn fuzz(data: &[u8]) {
         if let Ok(key) = operator_key_from_line(text) {
             assert_eq!(operator_key_line(&key), text, "an operator's line has one form");
         }
+        if let Ok(code) = SigningCode::parse(text) {
+            assert_eq!(SigningCode::parse(&code.shown()), Ok(code), "a code reads as it is shown");
+        }
+        let _ = KeyListFile::parse(text);
     }
+    if let Ok(request) = json::decode::<SigningRequest>(data, SIGNING_REQUEST_BYTES)
+        && request.check(request.server_ms).is_ok()
+    {
+        assert!((1..=SIGNING_TARGETS).contains(&request.targets.len()));
+    }
+    let _ = json::decode::<SignedRequest>(data, SIGNED_REQUEST_BYTES);
     if let Ok(ledger) = serde_json::from_slice::<Ledger>(data) {
         assert!(ledger.len() <= ledger::LEDGER_ENTRIES);
     }
