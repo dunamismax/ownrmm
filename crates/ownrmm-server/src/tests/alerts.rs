@@ -1477,6 +1477,13 @@ async fn flush_presence_rows(world: &World, rows: &[Presence]) {
     assert_eq!(updated, u64::try_from(rows.len()).expect("len fits u64"));
 }
 
+/// The device as the API reads it from PostgreSQL, not from the server's memory.
+async fn stored_device(world: &World, cookie: &str, tenant: &Id, device: &Id) -> ownrmm_proto::api::DeviceInfo {
+    let reply = world.call("GET", &format!("/api/v1/tenants/{tenant}/devices/{device}"), Some(cookie), None).await;
+    assert_eq!(reply.status, 200, "device: {}", reply.text());
+    serde_json::from_slice(&reply.body).expect("DeviceInfo")
+}
+
 async fn trigger_site_offline_sweep(world: &World) {
     let before = world.state().0.site_offline.sweeps_completed();
     world.state().0.site_offline.request_sweep();
@@ -1758,6 +1765,8 @@ fn al_17_p2_6c_site_grouped_device_offline_ten_drop_nine_restore_tenth_restore_a
         // Heartbeat -> PresenceTracker::flush -> SiteOfflineSweeper -> incident resolves cleanly!
         world.wall().advance_ms(5_000);
         let t4 = world.now_ms();
+        let before = stored_device(world, &tech_s, &tenant, redrop_id).await;
+        assert_eq!((before.connected, before.last_seen_ms), (false, Some(t0.saturating_sub(200_000))));
         let mut ws = TestWsClient::connect(world.server.running.agent, CLIENT, SUBPROTOCOL_V1).await;
         let _welcome = ws.authenticate(redrop_id, redrop_key, t4).await;
         ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
@@ -1770,7 +1779,11 @@ fn al_17_p2_6c_site_grouped_device_offline_ten_drop_nine_restore_tenth_restore_a
             .flush_once(&world.db, world.state().0.clock.monotonic_ms())
             .await
             .expect("presence flush after reconnect");
-        assert!(flush_rep.updated >= 1);
+        // The server's own flusher may have saved the reconnect already, and this flush then finds nothing due. It
+        // waits for a flush under way, so by now the row is stored either way. No write may be dropped.
+        assert_eq!(flush_rep.updated, u64::try_from(flush_rep.attempted).expect("attempted fits u64"));
+        let after = stored_device(world, &tech_s, &tenant, redrop_id).await;
+        assert_eq!((after.connected, after.last_seen_ms), (true, Some(t4)), "the reconnect must be stored");
 
         trigger_site_offline_sweep(world).await;
 
